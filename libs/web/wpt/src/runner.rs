@@ -8,8 +8,9 @@
 //! thread or a realm. Time inside a page is virtual: timers and animation
 //! frames advance a session clock, so an `async_test` or a `reftest-wait`
 //! page finishes without sleeping.
-use crate::discovery::{parse_metadata, resolve_href};
+use crate::discovery::{is_print, metadata, resolve_href, PageMetadata};
 use crate::shims::{self, REPORT_PREFIX};
+use crate::testdriver::{reply_script, Command};
 use crate::{
     RefRelation, ReftestLink, WptCase, WptCaseResult, WptOutcome, WptReport, WptRunConfig, WptSubtestResult, WptTestKind,
 };
@@ -18,20 +19,25 @@ use makepad_web_paint::{
     diff_framebuffers, encode_ppm, rasterize_display_list, render_diff_image, PixelDiff, RgbaFramebuffer,
     SoftwareResources, SoftwareTextMeasurer,
 };
-use makepad_web_runtime::{PageSession, ResourceOp, RuntimeConfig, RuntimeEvent};
-use makepad_web_types::{Color, DisplayList, PageCommand, PageEvent, Size};
+use makepad_web_runtime::{PageSession, PrintSettings, ResourceOp, RuntimeConfig, RuntimeEvent};
+use makepad_web_types::{Color, DisplayList, EdgeSizes, PageCommand, PageEvent, Size};
 use std::collections::HashMap;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::mpsc::{sync_channel, Receiver};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-/// Virtual time a testharness page gets before it counts as timed out.
-const HARNESS_VIRTUAL_MS: f64 = 5_000.0;
+/// Virtual time a testharness page gets before it counts as timed out, as wptrunner allows, and
+/// what one with `<meta name=timeout content=long>` gets.
+const HARNESS_VIRTUAL_MS: f64 = 10_000.0;
+const LONG_HARNESS_VIRTUAL_MS: f64 = 60_000.0;
 /// Animation frames a `reftest-wait` page gets to take the class off.
 const REFTEST_WAIT_FRAMES: usize = 200;
 const FRAME: Duration = Duration::from_millis(16);
+/// The paper of print reftests: 5 by 3 inches with margins of half an inch.
+const PAPER: PrintSettings = PrintSettings { page: Size::new(480.0, 288.0), margins: EdgeSizes::all(48.0) };
 /// How deep a reference's own references are followed.
 const MAX_REF_CHAIN: usize = 4;
 
@@ -59,6 +65,9 @@ fn content_type(path: &str) -> &'static str {
     match path.rsplit('.').next().unwrap_or("") {
         "html" | "htm" => "text/html; charset=utf-8",
         "xht" | "xhtml" => "text/html; charset=utf-8",
+        // Use the runtime's XML document parser for CSS tests and references.
+        // Top-level application/xml currently displays the source as text.
+        "xml" => "application/xhtml+xml",
         "css" => "text/css",
         "js" | "mjs" => "text/javascript",
         "png" => "image/png",
@@ -71,6 +80,16 @@ fn content_type(path: &str) -> &'static str {
         "json" => "application/json",
         _ => "application/octet-stream",
     }
+}
+
+/// Only the file name selects the scheme. Variants can themselves contain URLs.
+pub(crate) fn page_name(path: &str) -> &str {
+    path.split(['?', '#']).next().unwrap_or(path).rsplit('/').next().unwrap_or(path)
+}
+
+pub(crate) fn secure_page(path: &str) -> bool {
+    let name = page_name(path);
+    name.contains(".https.") || name.contains(".serviceworker.")
 }
 
 /// An XHTML page as the HTML that builds the same tree; other files as they are.
@@ -110,9 +129,17 @@ impl WptFsTransport {
         if let Some((bytes, ty)) = s.files.get(path) {
             return Some((as_html(path, bytes.clone()), ty));
         }
-        // A reference every suite shares stands in when the checkout is a partial one.
-        let shared = || shims::shared_reference(path).or_else(|| shims::missing_fallback(path))
-            .map(|(text, ty)| (as_html(path, text.as_bytes().to_vec()), ty));
+        // Fallbacks never replace explicit virtual files or checkout files.
+        let shared = || {
+            if let Some(resource) = crate::script_tests::resource(self, path) {
+                return Some(resource);
+            }
+            if path == shims::WEBIDL_PARSER {
+                return self.resolve(shims::WEBIDL_BUNDLE);
+            }
+            shims::shared_reference(path).or_else(|| shims::missing_fallback(path))
+                .map(|(text, ty)| (as_html(path, text.as_bytes().to_vec()), ty))
+        };
         let Some(root) = s.root.as_ref() else { return shared() };
         if path.split('/').any(|p| p == ".." || p.contains('\\')) {
             return None;
@@ -331,27 +358,44 @@ pub(crate) fn parse_json(text: &str) -> Option<Json> {
 struct Session {
     page: PageSession,
     scripted: bool,
+    wake: Receiver<()>,
     origin: String,
+    secure_origin: String,
     resources: SoftwareResources,
     measurer: SoftwareTextMeasurer,
     console: Vec<String>,
+    failure: Option<String>,
     commands: Vec<String>,
-    input: crate::testdriver::InputState,
+    input: crate::testdriver::TestDriver,
     eval_results: Vec<(u64, bool, String)>,
 }
 
 impl Session {
     fn new(viewport: Size, server: &crate::WptLoopbackServer, enable_js: bool) -> Self {
-        let config = RuntimeConfig { enable_js, fetch_workers: 2, enable_ahem_font: true, ..RuntimeConfig::default() };
+        // Only a wakeup is queued. A poll drains the actual results from the runtime.
+        let (notify, wake) = sync_channel(1);
+        let mut config = RuntimeConfig {
+            enable_js, fetch_workers: 2, enable_ahem_font: true,
+            wake: Some(Arc::new(move || { let _ = notify.try_send(()); })),
+            ..RuntimeConfig::default()
+        };
+        let mut input = crate::testdriver::TestDriver::new(&mut config);
+        input.touch_scrolls = true;
+        config.ws_transport = Some(Arc::new(server.transport()));
+        let mut page = PageSession::with_transport(viewport, config, server.transport());
+        page.set_hosted_popups(true);
         Self {
-            page: PageSession::with_transport(viewport, config, server.transport()),
+            page,
             scripted: enable_js,
+            wake,
             origin: server.origin(),
+            secure_origin: server.secure_origin(),
             resources: SoftwareResources::default(),
             measurer: SoftwareTextMeasurer::default(),
             console: Vec::new(),
+            failure: None,
             commands: Vec::new(),
-            input: Default::default(),
+            input,
             eval_results: Vec::new(),
         }
     }
@@ -396,6 +440,22 @@ impl Session {
                     ResourceOp::PutImageRgba { handle, width, height, rgba } => {
                         self.resources.images.insert(handle, RgbaFramebuffer { width, height, rgba });
                     }
+                    ResourceOp::PutImageEncoded { handle, width, height, rgba, encoded, max_dim } => {
+                        let rgba = match rgba {
+                            Some(pixels) => Arc::unwrap_or_clone(pixels),
+                            None => match makepad_image_decode::decode_bounded(&encoded, max_dim, &makepad_image_decode::Limits::WEB) {
+                                Ok(image) if (image.width, image.height) == (width as usize, height as usize) => image.into_first_frame(),
+                                _ => {
+                                    self.failure = Some(format!("could not restore {width}x{height} image"));
+                                    continue;
+                                }
+                            },
+                        };
+                        self.resources.images.insert(handle, RgbaFramebuffer { width, height, rgba });
+                    }
+                    ResourceOp::RemoveImage { handle } => {
+                        self.resources.images.remove(&handle);
+                    }
                     ResourceOp::PutCanvasRgba { handle, width, height, rgba } => {
                         self.resources.canvases.insert(handle, RgbaFramebuffer { width, height, rgba });
                     }
@@ -410,7 +470,11 @@ impl Session {
                     }
                     _ => {}
                 },
-                RuntimeEvent::Page(PageEvent::Console { message, .. }) => {
+                RuntimeEvent::Page(PageEvent::Crashed(reason)) => self.failure = Some(format!("crashed: {reason}")),
+                RuntimeEvent::Page(PageEvent::Console { level, message }) => {
+                    if level >= 3 && message.starts_with("Script aborted") {
+                        self.failure = Some(message.clone());
+                    }
                     if let Some(cmd) = message.strip_prefix(crate::testdriver::PREFIX) { self.commands.push(cmd.into()); }
                     else { self.console.push(message); }
                 }
@@ -425,18 +489,37 @@ impl Session {
         for cmd in std::mem::take(&mut self.commands) {
             let Some((id, plan)) = self.input.decode(&cmd) else { continue };
             let reply = match plan {
-                Ok(ticks) => {
+                Ok(Command::Input(ticks)) => {
                     for tick in ticks {
+                        if tick.touch_scroll == Some(true) {
+                            let ev = self.page.set_scroll_gesture_active(true, &mut self.measurer);
+                            self.take(ev);
+                        }
                         for input in tick.events {
                             let ev = self.page.handle_command(PageCommand::Input(input), &mut self.measurer);
+                            self.take(ev);
+                        }
+                        if tick.touch_scroll == Some(false) {
+                            let ev = self.page.set_scroll_gesture_active(false, &mut self.measurer);
                             self.take(ev);
                         }
                         let ev = self.page.advance_time(tick.duration, true, &mut self.measurer);
                         self.take(ev);
                     }
-                    format!("window.__wptTdResolve({id})")
+                    reply_script(id, Ok(None))
                 }
-                Err(reason) => format!("window.__wptTdReject({id}, '{reason}')"),
+                Ok(Command::Computed { label, path }) => match self.page.a11y_computed(&path, &mut self.measurer) {
+                    Ok((role, name)) => reply_script(id, Ok(Some(if label { &name } else { &role }))),
+                    Err(reason) => reply_script(id, Err(reason)),
+                },
+                Ok(Command::Answer(json)) => reply_script(id, Ok(Some(&json))),
+                Ok(Command::Visible(visible)) => {
+                    let ev = self.page.set_visibility(visible, &mut self.measurer);
+                    self.take(ev);
+                    reply_script(id, Ok(None))
+                }
+                Ok(Command::Permission { name, granted }) => reply_script(id, self.page.set_permission(&name, granted).map(|()| None)),
+                Err(reason) => reply_script(id, Err(reason)),
             };
             self.eval(0, &reply);
         }
@@ -444,11 +527,25 @@ impl Session {
 
     /// Loads `path`; false when it is still loading at `deadline`.
     fn load(&mut self, path: &str, deadline: Instant) -> bool {
+        let origin = if secure_page(path) { &self.secure_origin } else { &self.origin };
+        let url = format!("{origin}/{path}");
+        // A fragment-only navigation scrolls the current document. Each CSS
+        // variant needs a new document and a fresh execution of its scripts.
+        if path.starts_with("css/") && url.split_once('#').is_some_and(|(base, _)| {
+            self.page.url().split('#').next() == Some(base)
+        }) {
+            let ev = self.page.handle_command(PageCommand::Navigate { url: "about:blank".into() }, &mut self.measurer);
+            self.take(ev);
+        }
         self.console.clear();
+        self.failure = None;
         self.commands.clear();
-        self.input = Default::default();
+        self.input.reset();
+        self.page.forget_permissions();
+        self.input.clear_cookies();
         self.eval_results.clear();
-        let url = format!("{}/{path}", self.origin);
+        let ev = self.page.set_visibility(true, &mut self.measurer);
+        self.take(ev);
         let ev = self.page.handle_command(PageCommand::Navigate { url }, &mut self.measurer);
         self.take(ev);
         let mut advanced = Duration::ZERO;
@@ -484,8 +581,54 @@ impl Session {
         self.take(ev);
     }
 
-    fn snapshot(&self) -> Option<RgbaFramebuffer> {
-        self.page.display_list().map(|list| rasterize_display_list(list, &self.resources))
+    fn snapshot(&self, path: &str, verify_scenes: bool) -> Result<RgbaFramebuffer, Verdict> {
+        use makepad_web_paint::{flatten_scene, FallbackOrder, FontFaceBytes, PaintDamage, PaintIndex, SceneEmitter,
+            SceneIndex, SceneInputs, SceneOverrides, SceneSpatial, ShaperCatalog};
+        use makepad_web_types::{Rect, SceneLimits};
+        let list = self.page.display_list().ok_or_else(|| Verdict::new(WptOutcome::Error, format!("{path} painted no frame")))?;
+        let reference = rasterize_display_list(list, &self.resources);
+        if !verify_scenes { return Ok(reference); }
+        let tree = self.page.paint_tree();
+        let viewport = list.viewport;
+        // The catalog interns specifications. Both rasterizations resolve
+        // them against this page's same set of software font resources.
+        let fonts = ShaperCatalog::new(std::array::from_fn(|_| FontFaceBytes::empty("")), FallbackOrder::BundledFirst);
+        let scene = SceneEmitter::new(SceneLimits::DEFAULT).emit(tree, viewport, &SceneInputs {
+            placement_id: 1, dpi: 1., fonts: &fonts, index: &PaintIndex::build(tree), resource_gen: &|_| 1,
+            resource_rev: 1, wheel_listeners: &[], embedded_frames: &[], anim_tracks: &[], damage: PaintDamage::All,
+        }).scene;
+        scene.validate(1, &SceneLimits::DEFAULT)
+            .map_err(|error| Verdict::new(WptOutcome::Error, format!("{path} produced an invalid scene ({error})")))?;
+        let (index, live) = (SceneIndex::new(&scene), SceneOverrides::default());
+        let spatial = SceneSpatial::new(&scene, &index, &live);
+        let visible = spatial.visible_blocks(Rect::new(0., 0., viewport.width, viewport.height));
+        let actual = rasterize_display_list(&flatten_scene(&spatial, &fonts, Some(&visible)), &self.resources);
+        if actual.width != reference.width || actual.height != reference.height || actual.rgba != reference.rgba {
+            let diff = diff_framebuffers(&reference, &actual);
+            let mut error = Verdict::new(WptOutcome::Error, format!("{path} scene differs from display list by {} pixels at {:?}",
+                diff.diff_pixels, diff.diff_bbox));
+            error.diff = Some(diff);
+            return Err(error);
+        }
+        Ok(actual)
+    }
+
+    /// The document as it prints, page by page. What only shows in print is asked for by the
+    /// first print and arrives with the polls after it.
+    fn print(&mut self, deadline: Instant) -> Vec<RgbaFramebuffer> {
+        const SETTLING_PRINTS: usize = 3;
+        let mut prints = 0;
+        loop {
+            let printed = self.page.print(&PAPER, &mut self.measurer);
+            prints += 1;
+            if printed.pending { let _ = self.wake.recv_timeout(Duration::from_millis(50)); }
+            let ev = self.page.poll(&mut self.measurer);
+            let arrived = ev.iter().any(|e| matches!(e, RuntimeEvent::Resource(_)));
+            self.take(ev);
+            if Instant::now() >= deadline || !printed.pending && !(arrived && prints < SETTLING_PRINTS) {
+                return printed.pages.iter().map(|p| rasterize_display_list(&p.list, &self.resources)).collect();
+            }
+        }
     }
 
     fn report(&self) -> Option<&str> {
@@ -512,6 +655,15 @@ impl Verdict {
     }
 }
 
+/// How the pages of `test` differ from those of `reference` (the page that differs most), and
+/// whether every one is within `fuzzy`. A screenshot is a single page.
+fn compare_pages(test: &[RgbaFramebuffer], reference: &[RgbaFramebuffer], fuzzy: &crate::FuzzySpec) -> (usize, PixelDiff, bool) {
+    let diffs: Vec<_> = test.iter().zip(reference).map(|(a, b)| diff_framebuffers(a, b)).collect();
+    let within = !test.is_empty() && test.len() == reference.len() && diffs.iter().all(|d| fuzzy.matches(d));
+    let (at, worst) = diffs.into_iter().enumerate().max_by_key(|(at, d)| (d.diff_pixels, std::cmp::Reverse(*at))).unwrap_or_default();
+    (at, worst, within)
+}
+
 struct Worker<'a> {
     transport: &'a crate::WptLoopbackServer,
     config: &'a WptRunConfig,
@@ -527,9 +679,14 @@ impl Worker<'_> {
         slot.get_or_insert_with(|| Session::new(viewport, transport, scripted))
     }
 
+    fn page_metadata(&self, path: &str) -> PageMetadata {
+        let Some((bytes, _)) = self.transport.resolve(path) else { return PageMetadata::default() };
+        let svg = path.starts_with("css/") && page_name(path).ends_with(".svg");
+        metadata(&String::from_utf8_lossy(&bytes), svg)
+    }
+
     fn page_has_script(&self, path: &str) -> (bool, Vec<ReftestLink>) {
-        let Some((bytes, _)) = self.transport.resolve(path) else { return (false, Vec::new()) };
-        let meta = parse_metadata(&String::from_utf8_lossy(&bytes));
+        let meta = self.page_metadata(path);
         let refs = meta.links.iter().map(|(relation, href)| ReftestLink {
             relation: *relation,
             ref_path: resolve_href(path, href),
@@ -538,11 +695,19 @@ impl Worker<'_> {
         (meta.has_script, refs.collect())
     }
 
-    /// Renders `path` as a reftest screenshot: after load, after
-    /// `reftest-wait` comes off, with the frame's pictures.
-    fn render(&mut self, path: &str, scripted: bool, deadline: Instant) -> Result<RgbaFramebuffer, Verdict> {
+    /// Reftests compare the painted frame, or with `print` the pages the document asks to have
+    /// compared. Crashtests require the same rendering pipeline plus a clean load and removal of
+    /// both wait classes.
+    fn render(&mut self, path: &str, kind: WptTestKind, has_script: bool, print: bool, deadline: Instant) -> Result<Vec<RgbaFramebuffer>, Verdict> {
+        let crash = kind == WptTestKind::Crashtest;
+        let scripted = crash || has_script;
+        if crash && self.transport.resolve(path).is_none() {
+            return Err(Verdict::new(WptOutcome::Error, format!("missing document {path}")));
+        }
+        let pages = if print { self.page_metadata(path).pages } else { Vec::new() };
         self.next_eval += 2;
         let (id, rendered_id) = (self.next_eval - 1, self.next_eval);
+        let verify_scenes = self.config.verify_scenes;
         let s = self.session(scripted);
         if !s.load(path, deadline) {
             return Err(Verdict::new(WptOutcome::Timeout, format!("{path} did not finish loading")));
@@ -550,16 +715,43 @@ impl Worker<'_> {
         if scripted {
             s.dispatch_input();
             s.frame();
-            let check = "document.documentElement.classList.contains('reftest-wait')";
-            if s.eval(id, check).as_deref() == Some("true") {
+            let wait = |s: &mut Session| -> Result<bool, Verdict> {
+                if crash {
+                    if let Some(why) = &s.failure {
+                        return Err(Verdict::new(WptOutcome::Error, why.clone()));
+                    }
+                    if s.page.stats().js_errors > 0 {
+                        return Err(Verdict::new(WptOutcome::Error, format!("script error: {}", s.errors())));
+                    }
+                }
+                let check = if crash {
+                    "!!document.documentElement && (document.documentElement.classList.contains('test-wait') || document.documentElement.classList.contains('reftest-wait'))"
+                } else {
+                    "!!document.documentElement && document.documentElement.classList.contains('reftest-wait')"
+                };
+                match s.eval(id, check).as_deref() {
+                    Some("true") => Ok(true),
+                    Some("false") => Ok(false),
+                    _ if crash => Err(Verdict::new(WptOutcome::Error, "could not check document root")),
+                    _ => Ok(false),
+                }
+            };
+            if wait(s)? {
                 // WPT reftest spec: fire `TestRendered` on the root element after the initial render.
-                let _ = s.eval(rendered_id, "document.documentElement.dispatchEvent(new Event('TestRendered'))");
+                let _ = s.eval(rendered_id, "document.documentElement.dispatchEvent(new Event('TestRendered', { bubbles: true }))");
                 s.frame();
                 let mut frames = 0;
                 let mut waited = 0.0;
-                while s.eval(id, check).as_deref() == Some("true") {
-                    if frames == REFTEST_WAIT_FRAMES || waited >= HARNESS_VIRTUAL_MS || Instant::now() >= deadline {
-                        return Err(Verdict::new(WptOutcome::Timeout, format!("{path} kept reftest-wait")));
+                while wait(s)? {
+                    if (!crash && (frames == REFTEST_WAIT_FRAMES || waited >= HARNESS_VIRTUAL_MS)) || Instant::now() >= deadline {
+                        let class = if crash { "test-wait or reftest-wait" } else { "reftest-wait" };
+                        return Err(Verdict::new(WptOutcome::Timeout, format!("{path} kept {class}")));
+                    }
+                    if crash && !s.page.is_loading() && !s.page.has_pending_raf() && s.page.next_wakeup().is_none() && s.commands.is_empty() {
+                        let _ = s.wake.recv_timeout(deadline.saturating_duration_since(Instant::now()));
+                        let ev = s.page.poll(&mut s.measurer);
+                        s.take(ev);
+                        continue;
                     }
                     s.dispatch_input();
                     if s.page.is_loading() && !s.page.has_pending_raf() {
@@ -580,7 +772,27 @@ impl Worker<'_> {
                 }
             }
         }
-        s.snapshot().ok_or_else(|| Verdict::new(WptOutcome::Error, format!("{path} painted no frame")))
+        // The screenshot comes two animation frames after the page is ready.
+        for _ in 0..if crash { 0 } else { 2 } {
+            if s.page.has_pending_raf() { s.frame(); }
+        }
+        if crash {
+            let origin = if secure_page(path) { &s.secure_origin } else { &s.origin };
+            let expected = format!("{origin}/{path}");
+            if s.page.is_loading() || percent_decode(s.page.url()) != percent_decode(&expected)
+                || s.page.title() == "Could not load page" {
+                return Err(Verdict::new(WptOutcome::Error, format!("{path} did not commit a document")));
+            }
+        }
+        if print {
+            let compared = |page: usize| pages.is_empty() || pages.iter().any(|(first, last)| (*first..=*last).contains(&page));
+            return Ok(s.print(deadline).into_iter().enumerate().filter(|(i, _)| compared(i + 1)).map(|(_, page)| page).collect());
+        }
+        let frame = s.snapshot(path, verify_scenes)?;
+        if crash && Instant::now() >= deadline {
+            return Err(Verdict::new(WptOutcome::Timeout, format!("{path} exceeded the page deadline")));
+        }
+        Ok(vec![frame])
     }
 
     /// Compares `test` against `refs` (any match, every mismatch), following
@@ -588,15 +800,16 @@ impl Worker<'_> {
     fn compare(
         &mut self,
         id: &str,
-        test: &RgbaFramebuffer,
+        test: &[RgbaFramebuffer],
         refs: &[ReftestLink],
         variant: &str,
+        print: bool,
         depth: usize,
         deadline: Instant,
     ) -> Result<Verdict, Verdict> {
         let mut match_seen = false;
         let mut matched = false;
-        let mut first_fail: Option<(Verdict, RgbaFramebuffer)> = None;
+        let mut first_fail: Option<(Verdict, Vec<RgbaFramebuffer>)> = None;
         let mut last_diff = None;
         for link in refs {
             if link.relation == RefRelation::Match && matched {
@@ -608,23 +821,23 @@ impl Worker<'_> {
                 std::borrow::Cow::Owned(format!("{}{variant}", link.ref_path))
             };
             let (reference, chain) = if link.ref_path == "about:blank" {
-                let blank = DisplayList { viewport: self.config.viewport, background: Color::WHITE, ..Default::default() };
-                (rasterize_display_list(&blank, &SoftwareResources::default()), Vec::new())
+                let viewport = if print { PAPER.page } else { self.config.viewport };
+                let blank = DisplayList { viewport, background: Color::WHITE, ..Default::default() };
+                (vec![rasterize_display_list(&blank, &SoftwareResources::default())], Vec::new())
             } else {
                 let (scripted, chain) = self.page_has_script(&ref_path);
                 if self.transport.resolve(&link.ref_path).is_none() {
                     return Err(Verdict::new(WptOutcome::Error, format!("missing reference {}", link.ref_path)));
                 }
-                (self.render(&ref_path, scripted, deadline)?, chain)
+                (self.render(&ref_path, WptTestKind::Reftest, scripted, print, deadline)?, chain)
             };
-            let diff = diff_framebuffers(test, &reference);
+            let (page, diff, within) = compare_pages(test, &reference, &link.fuzzy);
             last_diff = Some(diff);
-            let within = link.fuzzy.matches(&diff);
             let ok = match link.relation {
                 RefRelation::Match => {
                     match_seen = true;
                     within && (depth + 1 >= MAX_REF_CHAIN || chain.is_empty()
-                        || self.compare(id, &reference, &chain, variant, depth + 1, deadline)?.outcome == WptOutcome::Pass)
+                        || self.compare(id, &reference, &chain, variant, print, depth + 1, deadline)?.outcome == WptOutcome::Pass)
                 }
                 RefRelation::Mismatch => !within,
             };
@@ -635,6 +848,11 @@ impl Worker<'_> {
                 let mut v = Verdict::new(WptOutcome::Fail, format!(
                     "{what} {}: {} pixels differ, max channel delta {}", link.ref_path, diff.diff_pixels, diff.max_channel_delta
                 ));
+                if test.len() != reference.len() {
+                    v.detail.push_str(&format!(", {} pages against {}", test.len(), reference.len()));
+                } else if print {
+                    v.detail.push_str(&format!(" on page {}", page + 1));
+                }
                 v.diff = Some(diff);
                 if link.relation == RefRelation::Mismatch {
                     if depth == 0 {
@@ -658,62 +876,102 @@ impl Worker<'_> {
         Ok(v)
     }
 
-    fn dump(&self, id: &str, test: &RgbaFramebuffer, reference: &RgbaFramebuffer) {
+    /// Writes every page of both.
+    fn dump(&self, id: &str, test: &[RgbaFramebuffer], reference: &[RgbaFramebuffer]) {
         let Some(dir) = &self.config.dump_diff_dir else { return };
-        let stem = id.replace(['/', '\\'], "__");
         let _ = std::fs::create_dir_all(dir);
-        for (kind, fb) in [("test", test), ("ref", reference)] {
-            let _ = std::fs::write(dir.join(format!("{stem}.{kind}.ppm")), encode_ppm(fb));
+        for page in 0..test.len().max(reference.len()) {
+            let mut stem = id.replace(['/', '\\'], "__");
+            if page > 0 { stem.push_str(&format!(".page{}", page + 1)); }
+            let write = |kind: &str, fb: &RgbaFramebuffer| {
+                let _ = std::fs::write(dir.join(format!("{stem}.{kind}.ppm")), encode_ppm(fb));
+            };
+            let (test, reference) = (test.get(page), reference.get(page));
+            if let Some(fb) = test { write("test", fb); }
+            if let Some(fb) = reference { write("ref", fb); }
+            if let (Some(test), Some(reference)) = (test, reference) { write("diff", &render_diff_image(test, reference)); }
         }
-        let _ = std::fs::write(dir.join(format!("{stem}.diff.ppm")), encode_ppm(&render_diff_image(test, reference)));
     }
 
     fn reftest(&mut self, case: &WptCase, path: &str, deadline: Instant) -> Verdict {
-        let test = match self.render(path, case.has_script, deadline) {
-            Ok(fb) => fb,
+        let print = is_print(path);
+        let test = match self.render(path, case.kind, case.has_script, print, deadline) {
+            Ok(pages) => pages,
             Err(v) => return v,
         };
-        let variant = path.strip_prefix(&case.rel_path).unwrap_or("");
-        match self.compare(&case.id, &test, &case.refs, variant, 0, deadline) {
+        let variant = if path.starts_with("css/") {
+            path.find(['?', '#']).map_or("", |start| &path[start..])
+        } else {
+            path.strip_prefix(&case.rel_path).unwrap_or("")
+        };
+        match self.compare(&case.id, &test, &case.refs, variant, print, 0, deadline) {
             Ok(v) | Err(v) => v,
         }
     }
 
     /// Runs a `check-layout-th.js` or `testharness.js` page until its
-    /// report line, advancing virtual time while it waits.
+    /// report line, advancing virtual time while it waits. A page that
+    /// times out still reports the subtests it finished, as upstream's
+    /// harness timeout does (the built-in harness only: the rest time out).
     fn harness(&mut self, path: &str, deadline: Instant) -> Verdict {
+        self.next_eval += 1;
+        let timeout_eval = self.next_eval;
+        let worker = path.starts_with("css/") && page_name(path).ends_with(".any.worker.html");
+        let long = self.transport.resolve(path).is_some_and(|(page, _)| metadata(&String::from_utf8_lossy(&page), false).long);
+        let budget = if long { LONG_HARNESS_VIRTUAL_MS } else { HARNESS_VIRTUAL_MS };
         let s = self.session(true);
-        if !s.load(path, deadline) {
-            return Verdict::new(WptOutcome::Timeout, "page did not finish loading");
-        }
+        let mut timed_out = (!s.load(path, deadline)).then(|| "page did not finish loading".to_owned());
         let mut waited = 0.0;
-        while s.report().is_none() {
+        while timed_out.is_none() && s.report().is_none() {
             if !s.commands.is_empty() && Instant::now() < deadline {
                 s.dispatch_input();
                 continue;
             }
+            // Dedicated workers run on the wall clock, independently of window timers.
+            if worker && Instant::now() < deadline {
+                let start = Instant::now();
+                let _ = s.wake.recv_timeout(FRAME.min(deadline.saturating_duration_since(start)));
+                let ev = s.page.advance_time(start.elapsed(), true, &mut s.measurer);
+                s.take(ev);
+                continue;
+            }
             let idle = s.commands.is_empty() && !s.page.has_pending_raf() && s.page.next_wakeup().is_none();
-            if idle || waited >= HARNESS_VIRTUAL_MS || Instant::now() >= deadline {
+            // Fetch promises can still be outstanding after load with no timers or
+            // animation frames. Let the worker signal delivery before declaring a stall.
+            if idle && waited < budget && Instant::now() < deadline {
+                let left = deadline.saturating_duration_since(Instant::now());
+                if s.wake.recv_timeout(left.min(Duration::from_millis(500))).is_ok() {
+                    let ev = s.page.poll(&mut s.measurer);
+                    s.take(ev);
+                    continue;
+                }
+            }
+            if idle || waited >= budget || Instant::now() >= deadline {
                 let why = if idle { "no report and nothing left to run" } else { "no report in time" };
                 let errors = s.errors();
-                return Verdict::new(WptOutcome::Timeout, if errors.is_empty() { why.to_owned() } else { format!("{why}: {errors}") });
+                timed_out = Some(if errors.is_empty() { why.to_owned() } else { format!("{why}: {errors}") });
+                break;
             }
             let step = s.page.next_wakeup().unwrap_or(FRAME).clamp(Duration::ZERO, FRAME);
             let ev = s.page.advance_time(step, true, &mut s.measurer);
             s.take(ev);
             waited += step.as_secs_f64() * 1000.0 + 0.001;
         }
+        if let Some(why) = timed_out {
+            let _ = s.eval(timeout_eval, &format!("typeof {0} == 'function' && {0}()", shims::HARNESS_TIMEOUT_FN));
+            let mut v = Verdict::new(WptOutcome::Timeout, why);
+            v.subtests = s.report().and_then(parse_json).map_or_else(Vec::new, |json| subtests_of(&json));
+            if !v.subtests.is_empty() {
+                let passed = v.subtests.iter().filter(|t| t.passed).count();
+                v.detail = format!("{} ({passed}/{} subtests passed before the timeout)", v.detail, v.subtests.len());
+            }
+            return v;
+        }
         let report = s.report().unwrap_or("");
         let Some(json) = parse_json(report) else {
             return Verdict::new(WptOutcome::Error, "unreadable report");
         };
-        let subtests: Vec<WptSubtestResult> = json.get("tests").and_then(Json::as_arr).map_or_else(Vec::new, |tests| {
-            tests.iter().map(|t| WptSubtestResult {
-                name: t.get("name").and_then(Json::as_str).unwrap_or("").to_owned(),
-                passed: t.get("status").and_then(Json::as_f64) == Some(0.0),
-                message: t.get("message").and_then(Json::as_str).map(str::to_owned),
-            }).collect()
-        });
+        let subtests = subtests_of(&json);
         let harness_status = json.get("status").and_then(Json::as_f64).unwrap_or(0.0);
         let failed: Vec<&WptSubtestResult> = subtests.iter().filter(|t| !t.passed).collect();
         let mut v = if harness_status != 0.0 {
@@ -732,44 +990,104 @@ impl Worker<'_> {
         v
     }
 
-    fn run(&mut self, case: &WptCase) -> WptCaseResult {
+    /// Runs the page at `path` (the case's, or one of its variants) within
+    /// the per-test timeout; a panic is an error.
+    fn run_page(&mut self, case: &WptCase, path: &str) -> Verdict {
+        let deadline = Instant::now() + self.config.per_test_timeout;
+        match catch_unwind(AssertUnwindSafe(|| match case.kind {
+            WptTestKind::Reftest => self.reftest(case, path, deadline),
+            WptTestKind::Crashtest => match self.render(path, case.kind, case.has_script, false, deadline) {
+                Ok(_) => Verdict::new(WptOutcome::Pass, ""),
+                Err(v) => v,
+            },
+            WptTestKind::CheckLayout | WptTestKind::Testharness => self.harness(path, deadline),
+        })) {
+            Ok(v) => {
+                if case.kind == WptTestKind::Crashtest && v.outcome != WptOutcome::Pass {
+                    self.scripted = None;
+                }
+                v
+            }
+            Err(panic) => {
+                // The sessions may be half-way through a change: start over.
+                self.static_session = None;
+                self.scripted = None;
+                let what = panic.downcast_ref::<&str>().map(|s| s.to_string())
+                    .or_else(|| panic.downcast_ref::<String>().cloned()).unwrap_or_default();
+                Verdict::new(WptOutcome::Error, format!("panic: {what}"))
+            }
+        }
+    }
+
+    /// Every variant runs, as WPT runs each as a test of its own: the case
+    /// takes the first variant that did not pass and holds the subtests of
+    /// all, one standing for a variant that reported none.
+    fn run_variants(&mut self, case: &WptCase) -> Verdict {
+        let base = case.rel_path.split(['?', '#']).next().unwrap_or(&case.rel_path);
+        let mut subtests = Vec::new();
+        let mut first_miss: Option<Verdict> = None;
+        let mut last = Verdict::new(WptOutcome::Pass, "");
+        for variant in &case.variants {
+            let path = format!("{base}{variant}");
+            let mut v = self.run_page(case, &path);
+            if v.subtests.is_empty() {
+                let passed = v.outcome == WptOutcome::Pass;
+                let message = (!passed).then(|| format!("{}: {}", v.outcome.name(), v.detail));
+                subtests.push(WptSubtestResult { name: path.clone(), passed, message });
+            } else {
+                subtests.extend(v.subtests.drain(..).map(|t| WptSubtestResult { name: format!("{path}: {}", t.name), ..t }));
+            }
+            if v.outcome == WptOutcome::Pass {
+                last = v;
+            } else if first_miss.is_none() {
+                v.detail = format!("{path}: {}", v.detail);
+                first_miss = Some(v);
+            }
+        }
+        let mut verdict = first_miss.unwrap_or(last);
+        verdict.subtests = subtests;
+        verdict
+    }
+
+    /// A synchronous layout or paint can wedge before the next deadline
+    /// check. Only a child process can contain that or a fatal native crash.
+    fn isolated_crash(&self, exe: &Path, path: &str) -> Verdict {
+        let config = self.config;
+        let mut cmd = std::process::Command::new(exe);
+        cmd.arg("--crash-page").arg(path)
+            .arg("--wpt-root").arg(config.wpt_root.as_ref().expect("checkout"))
+            .arg("--timeout-ms").arg(config.per_test_timeout.as_millis().to_string())
+            .arg("--viewport").arg(format!("{}x{}", config.viewport.width, config.viewport.height));
+        if !config.use_fast_shims { cmd.arg("--real-testharness"); }
+        if config.body_onload_stand_in { cmd.arg("--body-onload-stand-in"); }
+        if config.verify_scenes { cmd.arg("--verify-scenes"); }
+        let output = match cmd.output() {
+            Ok(output) => output,
+            Err(e) => return Verdict::new(WptOutcome::Error, format!("cannot start crashtest: {e}")),
+        };
+        if output.status.code() == Some(124) {
+            return Verdict::new(WptOutcome::Timeout, format!("{path} exceeded the page deadline"));
+        }
+        if !output.status.success() {
+            return Verdict::new(WptOutcome::Error, format!("crashtest process ended with {}", output.status));
+        }
+        let report = WptReport::from_json(&String::from_utf8_lossy(&output.stdout));
+        let Some(result) = report.and_then(|mut r| r.results.pop()) else {
+            return Verdict::new(WptOutcome::Error, "missing crashtest report");
+        };
+        Verdict::new(result.outcome, result.detail)
+    }
+
+    fn run(&mut self, case: &WptCase, crash_exe: Option<&Path>) -> WptCaseResult {
         let started = Instant::now();
         let verdict = if let Some(reason) = &case.skip_reason {
             Verdict::new(WptOutcome::Skip, reason.clone())
+        } else if let Some(exe) = crash_exe.filter(|_| case.kind == WptTestKind::Crashtest) {
+            self.isolated_crash(exe, &case.rel_path)
+        } else if case.variants.is_empty() {
+            self.run_page(case, &case.rel_path)
         } else {
-            let deadline = started + self.config.per_test_timeout;
-            match catch_unwind(AssertUnwindSafe(|| {
-                let mut run = |path: &str| match case.kind {
-                    WptTestKind::Reftest => self.reftest(case, path, deadline),
-                    WptTestKind::CheckLayout | WptTestKind::Testharness => self.harness(path, deadline),
-                };
-                if case.variants.is_empty() { return run(&case.rel_path) }
-                let base = case.rel_path.split(['?', '#']).next().unwrap_or(&case.rel_path);
-                let mut subtests = Vec::new();
-                let mut verdict = Verdict::new(WptOutcome::Pass, "");
-                for variant in &case.variants {
-                    let path = format!("{base}{variant}");
-                    verdict = run(&path);
-                    for t in &mut verdict.subtests { t.name = format!("{path}: {}", t.name) }
-                    subtests.append(&mut verdict.subtests);
-                    if verdict.outcome != WptOutcome::Pass {
-                        verdict.detail = format!("{path}: {}", verdict.detail);
-                        break;
-                    }
-                }
-                verdict.subtests = subtests;
-                verdict
-            })) {
-                Ok(v) => v,
-                Err(panic) => {
-                    // The sessions may be half-way through a change: start over.
-                    self.static_session = None;
-                    self.scripted = None;
-                    let what = panic.downcast_ref::<&str>().map(|s| s.to_string())
-                        .or_else(|| panic.downcast_ref::<String>().cloned()).unwrap_or_default();
-                    Verdict::new(WptOutcome::Error, format!("panic: {what}"))
-                }
-            }
+            self.run_variants(case)
         };
         WptCaseResult {
             id: case.id.clone(),
@@ -784,12 +1102,32 @@ impl Worker<'_> {
     }
 }
 
+/// The `tests` of a harness report; only `PASS` (status 0) passes.
+fn subtests_of(json: &Json) -> Vec<WptSubtestResult> {
+    json.get("tests").and_then(Json::as_arr).map_or_else(Vec::new, |tests| {
+        tests.iter().map(|t| WptSubtestResult {
+            name: t.get("name").and_then(Json::as_str).unwrap_or("").to_owned(),
+            passed: t.get("status").and_then(Json::as_f64) == Some(0.0),
+            message: t.get("message").and_then(Json::as_str).map(str::to_owned),
+        }).collect()
+    })
+}
+
 /// Runs the cases `config` selects on `config.threads` workers and scores
 /// them. Results keep the order of `cases`.
 pub fn run_wpt_cases(
     cases: &[WptCase],
     virtual_files: Arc<HashMap<String, (Vec<u8>, &'static str)>>,
     config: &WptRunConfig,
+) -> WptReport {
+    run_cases(cases, virtual_files, config, None)
+}
+
+pub(crate) fn run_cases(
+    cases: &[WptCase],
+    virtual_files: Arc<Files>,
+    config: &WptRunConfig,
+    crash_exe: Option<&Path>,
 ) -> WptReport {
     let started = Instant::now();
     let selected = config.select(cases);
@@ -810,7 +1148,7 @@ pub fn run_wpt_cases(
                 loop {
                     let i = cursor.fetch_add(1, Ordering::Relaxed);
                     let Some(case) = selected.get(i) else { break };
-                    let result = worker.run(case);
+                    let result = worker.run(case, crash_exe);
                     slots.lock().unwrap_or_else(|e| e.into_inner())[i] = Some(result);
                 }
             });

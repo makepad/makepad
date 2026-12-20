@@ -111,6 +111,40 @@ fn cache_storage_crud_vary_and_options() {
         "an insecure origin has neither caches nor service workers");
 }
 
+#[test]
+fn cache_put_collects_a_live_branch_before_replacing_an_entry() {
+    let (mut page, _) = open_page(&format!("{ORIGIN}/"), &[
+        ("/a", "text/plain", &[], "first"), ("/b", "text/plain", &[], "second"),
+    ]);
+    let log = run_log(&mut page, r#"
+        const c = await caches.open('stream');
+        await c.addAll(['/a', '/b']);
+        const read = async name => (await c.match(name)).text();
+        log.push(await read('/a'), await read('/b'));
+        const partial = new Response('range', { status: 206 });
+        try { await c.put('/a', partial); } catch (e) { log.push(e.name, await partial.text()); }
+        let source;
+        const response = new Response(new ReadableStream({ start(s) { source = s } }), {
+            headers: { 'X-Stream': 'yes' }, status: 201
+        });
+        const branch = response.clone();
+        const written = c.put('/a', branch);
+        source.enqueue(Uint8Array.of(65));
+        log.push(String(branch.bodyUsed), await read('/a'));
+        source.enqueue(Uint8Array.of(66));
+        source.close();
+        await written;
+        const hit = await c.match('/a');
+        log.push(await response.text(), hit.status + ':' + hit.headers.get('X-Stream') + ':' + await hit.text());
+        const failed = c.put('/b', new Response(new ReadableStream({ start(s) { source = s } })));
+        source.enqueue(Uint8Array.of(67));
+        source.error(new Error('interrupted'));
+        try { await failed; } catch (e) { log.push(e.message); }
+        log.push(await read('/b'));
+    "#);
+    assert_eq!(log, ["first", "second", "TypeError", "range", "true", "first", "AB", "201:yes:AB", "interrupted", "second"]);
+}
+
 const APP_SW: &str = r#"
     self.addEventListener('install', e => {
         e.waitUntil(caches.open('app-v1')
@@ -123,7 +157,10 @@ const APP_SW: &str = r#"
             e.respondWith(caches.match(e.request).then(r => r || Response.error()));
         }
     });
-    self.addEventListener('message', e => e.source.postMessage('echo:' + e.data + ':' + (e instanceof ExtendableEvent)));
+    self.addEventListener('message', e => {
+        if (e.ports.length) e.ports[0].postMessage(e.data + ':' + e.ports.length);
+        else e.source.postMessage('echo:' + e.data + ':' + (e instanceof ExtendableEvent));
+    });
 "#;
 
 #[test]
@@ -142,6 +179,11 @@ fn service_worker_register_install_activate_and_fetch_intercept() {
         const echo = new Promise(r => { sw.onmessage = e => r(e.data); });
         sw.controller.postMessage('hi');
         log.push('message:' + await echo);
+        const {port1, port2} = new MessageChannel();
+        const reply = new Promise(resolve => { port1.onmessage = e => resolve(e.data); });
+        sw.controller.postMessage('port', [port2]);
+        log.push(await reply);
+        port1.close();
         if (reg.active.state !== 'activated') await new Promise(r => reg.active.addEventListener('statechange', r, { once: true }));
         log.push('state:' + reg.active.state);
         log.push('cached:' + await (await caches.match('/app/data.json')).text());
@@ -152,6 +194,7 @@ fn service_worker_register_install_activate_and_fetch_intercept() {
         "controller:https://app.example/app/sw.js,true",
         "fetch:200,application/json,cache",
         "message:echo:hi:true",
+        "port:1",
         "state:activated",
         "cached:{\"from\":\"cache\"}",
     ], "the service worker installs, activates, claims the page and answers its fetch");

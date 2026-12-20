@@ -3,26 +3,48 @@
 //! 1 §8), split from `anim_interp.rs`.
 #![forbid(unsafe_code)]
 
-use super::{lerp, mix_color, mix_lp, positive};
-use makepad_web_css::{BackgroundPosition, BackgroundSize, Filter, LengthOrAuto};
+use super::{add_color, lerp, mix_color, Blend};
+use makepad_web_css::{BackgroundPosition, BackgroundSize, BoxStyle, Filter, LengthOrAuto, LengthPercentage, PropId};
 use makepad_web_types::Color;
 
-pub(crate) fn mix_pos(a: &BackgroundPosition, b: &BackgroundPosition, p: f32) -> BackgroundPosition {
-    BackgroundPosition { x: mix_lp(&a.x, &b.x, p, false), y: mix_lp(&a.y, &b.y, p, false) }
+impl Blend {
+    pub(crate) fn position(self, a: &BackgroundPosition, b: &BackgroundPosition) -> BackgroundPosition {
+        BackgroundPosition { x: self.length(&a.x, &b.x, false), y: self.length(&a.y, &b.y, false) }
+    }
+
+    pub(crate) fn perspective_origin(self, a: &BoxStyle, b: &BoxStyle, out: &mut BoxStyle) {
+        let center = BackgroundPosition { x: LengthPercentage::Percent(50.0), y: LengthPercentage::Percent(50.0) };
+        let pa = a.ext.as_ref().and_then(|e| e.perspective_origin.as_ref()).unwrap_or(&center);
+        let pb = b.ext.as_ref().and_then(|e| e.perspective_origin.as_ref()).unwrap_or(&center);
+        out.ext.get_or_insert_with(Default::default).perspective_origin = Some(self.position(pa, pb));
+    }
+
+    /// Each axis is a separate repeatable list (Backgrounds 4 §2.6).
+    pub(crate) fn bg_axis(self, a: &BoxStyle, b: &BoxStyle, out: &mut BoxStyle, is_y: bool) {
+        let a = a.bg_position_axis_iter(is_y);
+        let b = b.bg_position_axis_iter(is_y);
+        let zero = LengthPercentage::Percent(0.0);
+        let pairs = layer_pairs(a, b, &zero);
+        out.set_bg_position_axis(is_y, pairs.map(|(x, y)| self.length(x, y, false)).collect());
+    }
 }
 
-pub(crate) fn lcm_len(a: usize, b: usize) -> usize {
-    let (a, b) = (a.max(1), b.max(1));
+/// Repeat both computed lists over their least common multiple.
+pub(crate) fn layer_pairs<'a, T, I>(left: I, right: I, initial: &'a T) -> impl Iterator<Item = (&'a T, &'a T)>
+where I: ExactSizeIterator<Item = &'a T> + Clone {
+    let (a, b) = (left.len().max(1), right.len().max(1));
     let (mut x, mut y) = (a, b);
     while y != 0 {
         let t = x % y;
         x = y;
         y = t;
     }
-    ((a / x).saturating_mul(b)).min(64)
+    let count = ((a / x).saturating_mul(b)).min(64);
+    let repeat = |values: I| values.cycle().chain(std::iter::repeat(initial));
+    repeat(left).zip(repeat(right)).take(count)
 }
 
-pub(crate) fn filter_lacuna(f: &Filter) -> Filter {
+fn filter_lacuna(f: &Filter) -> Filter {
     match *f {
         Filter::Blur(_) => Filter::Blur(0.0),
         Filter::Brightness(_) => Filter::Brightness(1.0),
@@ -37,58 +59,88 @@ pub(crate) fn filter_lacuna(f: &Filter) -> Filter {
     }
 }
 
-pub(crate) fn filters_interpolable(a: &[Filter], a_css: Option<&str>, b: &[Filter], b_css: Option<&str>) -> bool {
-    if a_css.is_some() || b_css.is_some() {
-        return false;
-    }
-    if a.is_empty() && b.is_empty() {
-        return true;
-    }
-    a.iter().zip(b.iter()).all(|(x, y)| std::mem::discriminant(x) == std::mem::discriminant(y))
+/// The typed operations and any additional CSS for URL filters travel together.
+#[derive(Clone, Copy, PartialEq)]
+pub(crate) struct FilterList<'a> {
+    pub list: &'a [Filter],
+    pub css: Option<&'a str>,
 }
 
-pub(crate) fn mix_filter_list(
-    a: &[Filter], a_css: Option<&str>, b: &[Filter], b_css: Option<&str>, p: f32,
-) -> (Vec<Filter>, Option<String>) {
-    if !filters_interpolable(a, a_css, b, b_css) {
-        return if p < 0.5 {
-            (a.to_vec(), a_css.map(str::to_owned))
+impl<'a> FilterList<'a> {
+    pub fn get(b: &'a BoxStyle, prop: PropId) -> Self {
+        let (list, css) = if prop == PropId::Filter {
+            (&b.fx.filter, b.ext.as_ref().and_then(|e| e.filter_css.as_deref()))
         } else {
-            (b.to_vec(), b_css.map(str::to_owned))
+            (&b.fx.backdrop_filter, b.ext.as_ref().and_then(|e| e.backdrop_filter_css.as_deref()))
         };
+        Self { list, css }
     }
-    let len = a.len().max(b.len());
-    let mut out = Vec::with_capacity(len);
-    for i in 0..len {
-        let x = a.get(i).copied().unwrap_or_else(|| filter_lacuna(&b[i]));
-        let y = b.get(i).copied().unwrap_or_else(|| filter_lacuna(&a[i]));
-        let f = match (x, y) {
-            (Filter::Blur(u), Filter::Blur(v)) => Filter::Blur(positive(u, v, p)),
-            (Filter::Brightness(u), Filter::Brightness(v)) => Filter::Brightness(positive(u, v, p)),
-            (Filter::Contrast(u), Filter::Contrast(v)) => Filter::Contrast(positive(u, v, p)),
-            (Filter::Grayscale(u), Filter::Grayscale(v)) => Filter::Grayscale(lerp(u, v, p).clamp(0.0, 1.0)),
-            (Filter::Invert(u), Filter::Invert(v)) => Filter::Invert(lerp(u, v, p).clamp(0.0, 1.0)),
-            (Filter::Opacity(u), Filter::Opacity(v)) => Filter::Opacity(lerp(u, v, p).clamp(0.0, 1.0)),
-            (Filter::Saturate(u), Filter::Saturate(v)) => Filter::Saturate(positive(u, v, p)),
-            (Filter::Sepia(u), Filter::Sepia(v)) => Filter::Sepia(lerp(u, v, p).clamp(0.0, 1.0)),
-            (Filter::HueRotate(u), Filter::HueRotate(v)) => Filter::HueRotate(lerp(u, v, p)),
-            (
-                Filter::DropShadow { x: x1, y: y1, blur: b1, color: c1 },
-                Filter::DropShadow { x: x2, y: y2, blur: b2, color: c2 },
-            ) => Filter::DropShadow {
-                x: lerp(x1, x2, p),
-                y: lerp(y1, y2, p),
-                blur: positive(b1, b2, p),
-                color: mix_color(c1, c2, p),
-            },
-            _ => if p < 0.5 { x } else { y },
-        };
-        out.push(f);
+
+    pub fn store(out: &mut BoxStyle, prop: PropId, list: Vec<Filter>, css: Option<String>) {
+        if prop == PropId::Filter { out.fx_mut().filter = list; }
+        else { out.fx_mut().backdrop_filter = list; }
+        if css.is_some() || out.ext.is_some() {
+            let ext = out.ext.get_or_insert_with(Default::default);
+            if prop == PropId::Filter { ext.filter_css = css; }
+            else { ext.backdrop_filter_css = css; }
+        }
     }
-    (out, None)
+
+    pub fn interpolable(self, other: Self) -> bool {
+        self.css.is_none() && other.css.is_none()
+            && self.list.iter().zip(other.list).all(|(x, y)| std::mem::discriminant(x) == std::mem::discriminant(y))
+    }
 }
 
-pub(crate) fn expand_bg_size(s: &BackgroundSize) -> Option<(&LengthOrAuto, &LengthOrAuto)> {
+impl Blend {
+    pub(crate) fn filter_list(self, a: FilterList, b: FilterList, out: &mut BoxStyle, prop: PropId) {
+        if !a.interpolable(b) {
+            let pick = self.pick(a, b);
+            FilterList::store(out, prop, pick.list.to_vec(), pick.css.map(str::to_owned));
+            return;
+        }
+        // Interpolation clamps each amount to its range. Accumulation adds
+        // relative to the function's identity, without clamping the sum.
+        let amount = |x, y, identity, max| match self {
+            Self::Mix(p) => lerp(x, y, p).clamp(0.0, max),
+            Self::Add => x + y - identity,
+        };
+        let (a, b) = (a.list, b.list);
+        let len = a.len().max(b.len());
+        let mut list = Vec::with_capacity(len);
+        for i in 0..len {
+            let x = a.get(i).copied().unwrap_or_else(|| filter_lacuna(&b[i]));
+            let y = b.get(i).copied().unwrap_or_else(|| filter_lacuna(&a[i]));
+            use Filter::*;
+            list.push(match (x, y) {
+                (Blur(u), Blur(v)) => Blur(amount(u, v, 0.0, f32::MAX)),
+                (Brightness(u), Brightness(v)) => Brightness(amount(u, v, 1.0, f32::MAX)),
+                (Contrast(u), Contrast(v)) => Contrast(amount(u, v, 1.0, f32::MAX)),
+                (Grayscale(u), Grayscale(v)) => Grayscale(amount(u, v, 0.0, 1.0)),
+                (Invert(u), Invert(v)) => Invert(amount(u, v, 0.0, 1.0)),
+                (Opacity(u), Opacity(v)) => Opacity(amount(u, v, 1.0, 1.0)),
+                (Saturate(u), Saturate(v)) => Saturate(amount(u, v, 1.0, f32::MAX)),
+                (Sepia(u), Sepia(v)) => Sepia(amount(u, v, 0.0, 1.0)),
+                (HueRotate(u), HueRotate(v)) => HueRotate(self.number(u, v)),
+                (DropShadow { x, y, blur, color }, DropShadow { x: u, y: v, blur: r, color: c }) => DropShadow {
+                    x: self.number(x, u),
+                    y: self.number(y, v),
+                    blur: self.number(blur, r).max(0.0),
+                    color: match self { Self::Mix(p) => mix_color(color, c, p), Self::Add => add_color(color, c) },
+                },
+                _ => unreachable!("filter kinds match"),
+            });
+        }
+        FilterList::store(out, prop, list, None);
+    }
+}
+
+fn size_layers<'a>(a: &'a [BackgroundSize], b: &'a [BackgroundSize]) -> impl Iterator<Item = (&'a BackgroundSize, &'a BackgroundSize)> {
+    const AUTO: &BackgroundSize = &BackgroundSize::Auto;
+    layer_pairs(a.iter(), b.iter(), AUTO)
+}
+
+fn expand_bg_size(s: &BackgroundSize) -> Option<(&LengthOrAuto, &LengthOrAuto)> {
     match s {
         BackgroundSize::Auto => Some((&LengthOrAuto::Auto, &LengthOrAuto::Auto)),
         BackgroundSize::Explicit(w, h) => Some((w, h)),
@@ -97,14 +149,10 @@ pub(crate) fn expand_bg_size(s: &BackgroundSize) -> Option<(&LengthOrAuto, &Leng
 }
 
 pub(crate) fn bg_sizes_interpolable(a: &[BackgroundSize], b: &[BackgroundSize]) -> bool {
-    let n = lcm_len(a.len(), b.len());
-    let def = BackgroundSize::Auto;
     let dim_ok = |x: &LengthOrAuto, y: &LengthOrAuto| {
         matches!((x, y), (LengthOrAuto::Length(_), LengthOrAuto::Length(_)) | (LengthOrAuto::Auto, LengthOrAuto::Auto))
     };
-    (0..n).all(|i| {
-        let sa = a.get(i % a.len().max(1)).unwrap_or(&def);
-        let sb = b.get(i % b.len().max(1)).unwrap_or(&def);
+    size_layers(a, b).all(|(sa, sb)| {
         if matches!((sa, sb), (BackgroundSize::Cover, BackgroundSize::Cover) | (BackgroundSize::Contain, BackgroundSize::Contain)) {
             return true;
         }
@@ -113,31 +161,35 @@ pub(crate) fn bg_sizes_interpolable(a: &[BackgroundSize], b: &[BackgroundSize]) 
     })
 }
 
-pub(crate) fn mix_bg_sizes(a: &[BackgroundSize], b: &[BackgroundSize], p: f32) -> Vec<BackgroundSize> {
-    if !bg_sizes_interpolable(a, b) {
-        return if p < 0.5 { a.to_vec() } else { b.to_vec() };
+/// Whether two size lists compute differently: `auto` and `auto auto` are one size.
+pub(crate) fn bg_sizes_differ(a: &[BackgroundSize], b: &[BackgroundSize]) -> bool {
+    a.len() != b.len() || a.iter().zip(b).any(|(a, b)| a != b && expand_bg_size(a).is_none_or(|a| Some(a) != expand_bg_size(b)))
+}
+
+impl Blend {
+    pub(crate) fn bg_sizes(self, a: &[BackgroundSize], b: &[BackgroundSize]) -> Vec<BackgroundSize> {
+        if !bg_sizes_interpolable(a, b) { return self.pick(a, b).to_vec(); }
+        size_layers(a, b).map(|(x, y)| match (x, y) {
+            (BackgroundSize::Explicit(aw, ah), BackgroundSize::Explicit(bw, bh)) => {
+                let width = self.size(aw, bw, true);
+                let height = self.size(ah, bh, true);
+                if matches!(self, Self::Mix(_)) && width == LengthOrAuto::Auto && height == LengthOrAuto::Auto {
+                    BackgroundSize::Auto
+                } else {
+                    BackgroundSize::Explicit(width, height)
+                }
+            }
+            (BackgroundSize::Auto, _) | (_, BackgroundSize::Auto) if matches!(self, Self::Mix(_)) => BackgroundSize::Auto,
+            _ => y.clone(),
+        }).collect()
     }
-    let n = lcm_len(a.len(), b.len());
-    let def = BackgroundSize::Auto;
-    let mix_dim = |x: &LengthOrAuto, y: &LengthOrAuto| match (x, y) {
-        (LengthOrAuto::Length(u), LengthOrAuto::Length(v)) => LengthOrAuto::Length(mix_lp(u, v, p, true)),
-        _ => LengthOrAuto::Auto,
-    };
-    (0..n).map(|i| {
-        let sa = a.get(i % a.len().max(1)).unwrap_or(&def);
-        let sb = b.get(i % b.len().max(1)).unwrap_or(&def);
-        if matches!((sa, sb), (BackgroundSize::Cover, BackgroundSize::Cover) | (BackgroundSize::Contain, BackgroundSize::Contain)) {
-            return sa.clone();
+
+    pub(crate) fn size(self, a: &LengthOrAuto, b: &LengthOrAuto, nonnegative: bool) -> LengthOrAuto {
+        match (a, b) {
+            (LengthOrAuto::Length(x), LengthOrAuto::Length(y)) => LengthOrAuto::Length(self.length(x, y, nonnegative)),
+            _ => self.pick(a, b).clone(),
         }
-        let (aw, ah) = expand_bg_size(sa).unwrap();
-        let (bw, bh) = expand_bg_size(sb).unwrap();
-        let (w, h) = (mix_dim(aw, bw), mix_dim(ah, bh));
-        if w == LengthOrAuto::Auto && h == LengthOrAuto::Auto {
-            BackgroundSize::Auto
-        } else {
-            BackgroundSize::Explicit(w, h)
-        }
-    }).collect()
+    }
 }
 
 pub(crate) fn clip_interpolable(a: Option<[Option<f32>; 4]>, b: Option<[Option<f32>; 4]>) -> bool {

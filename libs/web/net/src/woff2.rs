@@ -1,7 +1,6 @@
 //! WOFF2 directory, Brotli stream and OpenType table reconstruction.
-use crate::font::{assemble_sfnt, table_count, valid_sfnt_flavor, FontDecodeError::*, FontLimits, Reader, Result};
+use crate::font::{assemble_sfnt, FontDecodeError::*, FontFormat, FontLimits, Reader, Result};
 use std::collections::BTreeMap;
-use std::io::{self, Write};
 
 impl Reader<'_> {
     fn ushort255(&mut self) -> Result<u16> {
@@ -25,23 +24,6 @@ impl Reader<'_> {
             }
         }
         Err(InvalidTable("invalid UIntBase128"))
-    }
-}
-
-struct LimitedWriter {
-    data: Vec<u8>,
-    limit: usize,
-}
-impl Write for LimitedWriter {
-    fn write(&mut self, data: &[u8]) -> io::Result<usize> {
-        if data.len() > self.limit.saturating_sub(self.data.len()) {
-            return Err(io::Error::other("excess Brotli output"));
-        }
-        self.data.extend_from_slice(data);
-        Ok(data.len())
-    }
-    fn flush(&mut self) -> io::Result<()> {
-        Ok(())
     }
 }
 
@@ -90,22 +72,11 @@ pub(crate) fn decode_woff2(bytes: &[u8], limits: &FontLimits) -> Result<Vec<u8>>
     if &h.array::<4>()? != b"wOF2" {
         return Err(UnsupportedFormat);
     }
-    let flavor = h.u32()?;
-    if &flavor.to_be_bytes() == b"ttcf" {
-        return Err(UnsupportedCollection);
+    let flavor = h.woff_flavor()?;
+    if h.u32()? as usize != bytes.len() {
+        return Err(InvalidHeader("inconsistent WOFF2 length"));
     }
-    if !valid_sfnt_flavor(flavor) {
-        return Err(UnsupportedFormat);
-    }
-    let file = bytes.get(..h.u32()? as usize).ok_or(Truncated)?;
-    let n = h.u16()? as usize;
-    table_count(n, limits)?;
-    if h.u16()? != 0 {
-        return Err(InvalidHeader("WOFF2 reserved field"));
-    }
-    if h.u32()? as usize > limits.max_output_bytes {
-        return Err(TooLarge);
-    }
+    let (n, _) = h.woff_sizes(FontFormat::Woff2, limits)?;
     let compressed = h.u32()? as usize;
     h.take(4)?;
     let meta = h.u32()? as usize;
@@ -113,25 +84,40 @@ pub(crate) fn decode_woff2(bytes: &[u8], limits: &FontLimits) -> Result<Vec<u8>>
     h.take(4)?;
     let private = h.u32()? as usize;
     let private_len = h.u32()? as usize;
+    let (entries, expected) = directory(&mut h, n, limits.max_output_bytes)?;
+    let comp = h.take(compressed)?;
+    // Optional blocks follow the previous block in order, with only zero alignment padding.
+    let padding = |r: &mut Reader, offset: usize| -> Result<()> {
+        let end = bytes.len() - r.0.len();
+        if offset != end.next_multiple_of(4) || r.take(offset - end)?.iter().any(|&b| b != 0) {
+            return Err(InvalidHeader("invalid WOFF2 block layout"));
+        }
+        Ok(())
+    };
     for (offset, len) in [(meta, meta_len), (private, private_len)] {
         if (offset == 0) != (len == 0) {
             return Err(InvalidHeader("inconsistent optional block"));
         }
-        Reader(file.get(offset..).ok_or(Truncated)?).take(len)?;
+        if offset != 0 {
+            padding(&mut h, offset)?;
+            h.take(len)?;
+        }
     }
-    let mut r = Reader(file.get(48..).ok_or(Truncated)?);
-    let (entries, expected) = directory(&mut r, n, limits.max_output_bytes)?;
-    let mut comp = r.take(compressed)?;
+    if !h.0.is_empty() {
+        if private != 0 {
+            return Err(InvalidHeader("data after private block"));
+        }
+        padding(&mut h, bytes.len())?;
+    }
     if comp.first().is_some_and(|b| b & 0x7f == 0x11) {
         return Err(DecompressFailed("large Brotli window"));
     }
-    let mut writer = LimitedWriter { data: Vec::new(), limit: expected };
-    brotli_decompressor::BrotliDecompress(&mut comp, &mut writer)
+    let tables = crate::decode::brotli(comp, expected)
         .map_err(|_| DecompressFailed("invalid WOFF2 Brotli stream"))?;
-    if writer.data.len() != expected {
+    if tables.len() != expected {
         return Err(InvalidTable("inconsistent Brotli stream length"));
     }
-    let mut stream = Reader(&writer.data);
+    let mut stream = Reader(&tables);
     let mut raw = BTreeMap::new();
     let mut transformed = BTreeMap::new();
     for e in entries {
@@ -158,15 +144,14 @@ pub(crate) fn decode_woff2(bytes: &[u8], limits: &FontLimits) -> Result<Vec<u8>>
         rebuilt.extend([(*b"glyf", g), (*b"loca", l)]);
         derived = Some(x);
     }
-    if let Some((mtx, orig)) = transformed.get(b"hmtx") {
+    if let Some((mtx, _)) = transformed.get(b"hmtx") {
         let glyphs = field(b"maxp", 4)? as usize;
         let metrics = field(b"hhea", 34)? as usize;
         if metrics == 0 || metrics > glyphs || glyphs > limits.max_glyphs {
             return Err(InvalidTable("invalid metric count"));
         }
-        if *orig != 2 * (metrics + glyphs) {
-            return Err(InvalidTable("inconsistent hmtx size"));
-        }
+        // Transformed hmtx origLength can include padding. The counts and flags
+        // determine the exact sizes of the reconstructed table and its input.
         let x = match derived {
             Some(x) => x,
             None => raw_xmins(
@@ -648,6 +633,75 @@ mod tests {
         }
         assert!(known_tag(63).is_err());
     }
+    #[test]
+    fn woff2_reserved_field_and_transformed_lengths() {
+        let limits = FontLimits::default();
+        let mut records = transformed(0);
+        let decode = |records: &[Record]| decode_webfont(&pack(records, 65536), &limits);
+        let expected = decode(&records).unwrap();
+        let mut w = pack(&records, 65536);
+        w[14..16].fill(255);
+        assert_eq!(decode_webfont(&w, &limits).unwrap(), expected);
+
+        records[5].2 = 12; // Original hmtx includes two bytes of padding.
+        for size in [1, 1000] {
+            records[3].2 = size;
+            assert_eq!(decode(&records).unwrap(), expected);
+        }
+        records[4].2 += 2;
+        assert_eq!(decode(&records), Err(InvalidTable("inconsistent loca size")));
+        records[4].2 -= 2;
+        records[5].3.extend([0, 0]);
+        assert_eq!(decode(&records), Err(InvalidTable("extra hmtx data")));
+        records[5].3.truncate(4);
+        assert_eq!(decode(&records), Err(Truncated));
+    }
+
+    #[test]
+    fn woff2_block_order_alignment_and_extent() {
+        let limits = FontLimits::default();
+        let mut w = pack(&transformed(0), 65536);
+        let expected = decode_webfont(&w, &limits).unwrap();
+        let decode = |w: &mut [u8]| {
+            let len = w.len() as u32;
+            w[8..12].copy_from_slice(&len.to_be_bytes());
+            decode_webfont(w, &limits)
+        };
+        let meta = w.len().next_multiple_of(4);
+        w.resize(meta, 0);
+        assert_eq!(decode(&mut w).unwrap(), expected);
+        let mut extra = w.clone();
+        extra.extend([0; 4]);
+        assert!(decode_webfont(&extra, &limits).is_err());
+        assert!(decode(&mut extra).is_err());
+
+        let xml = b"<metadata/>";
+        let data = brotli(xml);
+        w[28..32].copy_from_slice(&(meta as u32).to_be_bytes());
+        w[32..36].copy_from_slice(&(data.len() as u32).to_be_bytes());
+        w[36..40].copy_from_slice(&(xml.len() as u32).to_be_bytes());
+        w.extend(data);
+        assert_eq!(decode(&mut w).unwrap(), expected);
+        let end = w.len();
+        let private = end.next_multiple_of(4);
+        w.resize(private, 0);
+        w[40..44].copy_from_slice(&(private as u32).to_be_bytes());
+        w[44..48].copy_from_slice(&3u32.to_be_bytes());
+        w.extend([1, 2, 3]);
+        assert_eq!(decode(&mut w).unwrap(), expected);
+        for offset in [private - 4, end, private + 4] {
+            let mut bad = w.clone();
+            bad[40..44].copy_from_slice(&(offset as u32).to_be_bytes());
+            bad.resize(offset + 3, 0);
+            assert!(decode(&mut bad).is_err());
+        }
+        w[end] = 1;
+        assert!(decode(&mut w).is_err());
+        w[end] = 0;
+        w.push(0);
+        assert!(decode(&mut w).is_err());
+    }
+
     #[test]
     fn woff2_adversarial_fuzz_vectors() {
         let l = FontLimits::default();

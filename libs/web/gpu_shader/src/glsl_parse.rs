@@ -3,7 +3,7 @@
 //! Recursive-descent parser for GLSL ES 1.00 and GLSL ES 3.00 with AST node and
 //! nesting-depth budget enforcement.
 
-use std::collections::HashSet;
+use std::collections::HashMap;
 
 use makepad_web_types::GpuError;
 
@@ -15,36 +15,71 @@ pub fn parse_glsl(tokens: &[GlslToken], limits: &ShaderCompileLimits) -> Result<
     let mut p = Parser {
         toks: tokens,
         pos: 0,
-        structs: HashSet::new(),
+        scopes: vec![HashMap::new()],
+        hoisted: Vec::new(),
+        struct_serial: 0,
+        in_struct: false,
         budget: AstBudget::new(limits.max_ast_nodes, limits.max_nesting_depth),
     };
     p.parse_unit()
 }
 
-struct Parser<'a> {
+/// What a name means in one scope: a struct type (by its unit-wide unique name) or anything else.
+enum Bind {
+    Struct(String),
+    Other,
+}
+
+pub(crate) struct Parser<'a> {
     toks: &'a [GlslToken],
     pos: usize,
-    structs: HashSet<String>,
-    budget: AstBudget,
+    scopes: Vec<HashMap<String, Bind>>,
+    /// Struct definitions met while parsing the current declaration; they become unit-level
+    /// declarations under unique names so every later pass sees one flat struct namespace.
+    hoisted: Vec<GlslStructDef>,
+    struct_serial: u32,
+    in_struct: bool,
+    pub(crate) budget: AstBudget,
 }
 
 impl<'a> Parser<'a> {
-    fn peek(&self) -> &GlslToken {
+    pub(crate) fn lookup_struct(&self, name: &str) -> Option<&str> {
+        match self.scopes.iter().rev().find_map(|s| s.get(name))? {
+            Bind::Struct(unique) => Some(unique),
+            Bind::Other => None,
+        }
+    }
+
+    fn bind(&mut self, name: &str, bind: Bind) -> Result<(), GpuError> {
+        let clash = match (self.scopes.last().and_then(|s| s.get(name)), &bind) {
+            (Some(Bind::Struct(_)), _) | (Some(_), Bind::Struct(_)) => true,
+            _ => false,
+        };
+        if clash {
+            return Err(self.err(&format!("redefinition of '{name}'")));
+        }
+        if let Some(scope) = self.scopes.last_mut() {
+            scope.insert(name.to_string(), bind);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn peek(&self) -> &GlslToken {
         self.toks.get(self.pos).unwrap_or_else(|| self.toks.last().unwrap())
     }
 
-    fn peek_at(&self, offset: usize) -> &GlslTokKind {
+    pub(crate) fn peek_at(&self, offset: usize) -> &GlslTokKind {
         self.toks
             .get(self.pos + offset)
             .map(|t| &t.kind)
             .unwrap_or(&GlslTokKind::Eof)
     }
 
-    fn span(&self) -> Span {
+    pub(crate) fn span(&self) -> Span {
         self.peek().span
     }
 
-    fn bump(&mut self) -> GlslToken {
+    pub(crate) fn bump(&mut self) -> GlslToken {
         let t = self.peek().clone();
         if self.pos + 1 < self.toks.len() {
             self.pos += 1;
@@ -52,7 +87,7 @@ impl<'a> Parser<'a> {
         t
     }
 
-    fn eat(&mut self, k: &GlslTokKind) -> bool {
+    pub(crate) fn eat(&mut self, k: &GlslTokKind) -> bool {
         if &self.peek().kind == k {
             self.bump();
             true
@@ -61,35 +96,19 @@ impl<'a> Parser<'a> {
         }
     }
 
-    fn expect(&mut self, k: &GlslTokKind, what: &str) -> Result<(), GpuError> {
-        if self.eat(k) {
-            Ok(())
-        } else {
-            let s = self.span();
-            Err(GpuError::ShaderCompile(format!(
-                "GLSL line {}:{}: expected {what}, found {:?}",
-                s.line, s.col, self.peek().kind
-            )))
-        }
+    pub(crate) fn expect(&mut self, k: &GlslTokKind, what: &str) -> Result<(), GpuError> {
+        if self.eat(k) { return Ok(()); }
+        let s = self.span();
+        Err(GpuError::ShaderCompile(format!("GLSL line {}:{}: expected {what}, found {:?}", s.line, s.col, self.peek().kind)))
     }
 
-    fn expect_ident(&mut self, what: &str) -> Result<String, GpuError> {
-        match self.peek().kind.clone() {
-            GlslTokKind::Ident(s) => {
-                self.bump();
-                Ok(s)
-            }
-            _ => {
-                let sp = self.span();
-                Err(GpuError::ShaderCompile(format!(
-                    "GLSL line {}:{}: expected {what}, found {:?}",
-                    sp.line, sp.col, self.peek().kind
-                )))
-            }
-        }
+    pub(crate) fn expect_ident(&mut self, what: &str) -> Result<String, GpuError> {
+        if let GlslTokKind::Ident(s) = self.peek().kind.clone() { self.bump(); return Ok(s); }
+        let sp = self.span();
+        Err(GpuError::ShaderCompile(format!("GLSL line {}:{}: expected {what}, found {:?}", sp.line, sp.col, self.peek().kind)))
     }
 
-    fn err(&self, msg: &str) -> GpuError {
+    pub(crate) fn err(&self, msg: &str) -> GpuError {
         let s = self.span();
         GpuError::ShaderCompile(format!("GLSL line {}:{}: {msg}", s.line, s.col))
     }
@@ -107,11 +126,9 @@ impl<'a> Parser<'a> {
 
     fn parse_top_decl(&mut self, out: &mut Vec<GlslDecl>) -> Result<(), GpuError> {
         self.budget.node()?;
-        if self.eat(&GlslTokKind::KwPrecision) {
-            self.skip_precision_qual();
-            let _ = self.parse_base_type()?;
-            self.expect(&GlslTokKind::Semi, "';'")?;
-            out.push(GlslDecl::Precision);
+        if matches!(self.peek().kind, GlslTokKind::KwPrecision) {
+            let (prec, bt) = self.parse_precision_decl()?;
+            out.push(GlslDecl::Precision(prec, bt));
             return Ok(());
         }
         // Standalone `invariant gl_Position;`
@@ -120,8 +137,9 @@ impl<'a> Parser<'a> {
             && matches!(self.peek_at(2), GlslTokKind::Semi)
         {
             self.bump();
+            let name = self.expect_ident("variable name")?;
             self.bump();
-            self.bump();
+            out.push(GlslDecl::Invariant(name));
             return Ok(());
         }
 
@@ -138,26 +156,28 @@ impl<'a> Parser<'a> {
             return Ok(());
         }
 
-        // Check for `struct Name { ... } [var ...];`
-        if self.eat(&GlslTokKind::KwStruct) {
-            let sdef = self.parse_struct_def(span)?;
-            let sname = sdef.name.clone();
-            out.push(GlslDecl::StructDef(sdef));
-            if self.eat(&GlslTokKind::Semi) {
-                return Ok(());
-            }
-            let ty = GlslTypeSpec { base: GlslBaseType::Struct(sname), array_len: None, unsized_array: false };
+        let mut ty = self.parse_type_spec()?;
+        ty.has_precision |= quals.has_precision;
+        out.extend(self.hoisted.drain(..).map(GlslDecl::StructDef));
+        if self.eat(&GlslTokKind::Semi) {
+            // Empty declaration (e.g. `float;`) is valid in GLSL ES.
+            return Ok(());
+        }
+        // Empty declaration followed by declarator (`float, a = 0.0;`)
+        if self.eat(&GlslTokKind::Comma) {
             let vars = self.parse_var_declarators(quals, ty)?;
             for v in vars {
                 out.push(GlslDecl::GlobalVar(v));
             }
             return Ok(());
         }
-
-        let ty = self.parse_type_spec()?;
         // Could be a function declaration/definition or global variable(s).
         if matches!(self.peek().kind, GlslTokKind::Ident(_)) && matches!(self.peek_at(1), GlslTokKind::LParen) {
+            if quals.storage != GlslStorage::None || quals.is_const || quals.is_invariant {
+                return Err(self.err("function return type cannot have storage or invariant qualifiers"));
+            }
             let func = self.parse_function(ty, span)?;
+            out.extend(self.hoisted.drain(..).map(GlslDecl::StructDef));
             out.push(GlslDecl::Function(func));
             return Ok(());
         }
@@ -169,24 +189,42 @@ impl<'a> Parser<'a> {
         Ok(())
     }
 
+    /// Qualifiers in the spec's fixed order: layout, invariant, interpolation, storage, precision.
     fn parse_qualifiers(&mut self) -> Result<GlslQualifiers, GpuError> {
         let mut q = GlslQualifiers::default();
+        let mut last_rank = 0u8;
         loop {
-            match &self.peek().kind {
-                GlslTokKind::KwConst => { self.bump(); q.is_const = true; }
-                GlslTokKind::KwUniform => { self.bump(); q.storage = GlslStorage::Uniform; }
-                GlslTokKind::KwAttribute => { self.bump(); q.storage = GlslStorage::Attribute; }
-                GlslTokKind::KwVarying => { self.bump(); q.storage = GlslStorage::Varying; }
-                GlslTokKind::KwIn => { self.bump(); q.storage = GlslStorage::In; }
-                GlslTokKind::KwOut => { self.bump(); q.storage = GlslStorage::Out; }
-                GlslTokKind::KwFlat => { self.bump(); q.interp = GlslInterpQual::Flat; }
-                GlslTokKind::KwSmooth => { self.bump(); q.interp = GlslInterpQual::Smooth; }
-                GlslTokKind::KwCentroid | GlslTokKind::KwInvariant
-                | GlslTokKind::KwLowp | GlslTokKind::KwMediump | GlslTokKind::KwHighp => {
-                    self.bump();
-                }
-                GlslTokKind::KwLayout => {
-                    self.bump();
+            let rank = match &self.peek().kind {
+                GlslTokKind::KwLayout => 1,
+                GlslTokKind::KwInvariant => 2,
+                GlslTokKind::KwFlat | GlslTokKind::KwSmooth | GlslTokKind::KwNoPerspective => 3,
+                GlslTokKind::KwCentroid | GlslTokKind::KwSample => 4,
+                GlslTokKind::KwConst | GlslTokKind::KwUniform | GlslTokKind::KwAttribute
+                | GlslTokKind::KwVarying | GlslTokKind::KwIn | GlslTokKind::KwOut => 5,
+                GlslTokKind::KwLowp | GlslTokKind::KwMediump | GlslTokKind::KwHighp => 6,
+                _ => break,
+            };
+            if rank <= last_rank {
+                return Err(self.err("qualifiers are repeated or out of order"));
+            }
+            last_rank = rank;
+            match self.bump().kind {
+                GlslTokKind::KwConst => q.is_const = true,
+                GlslTokKind::KwUniform => q.storage = GlslStorage::Uniform,
+                GlslTokKind::KwAttribute => q.storage = GlslStorage::Attribute,
+                GlslTokKind::KwVarying => q.storage = GlslStorage::Varying,
+                GlslTokKind::KwIn => q.storage = GlslStorage::In,
+                GlslTokKind::KwOut => q.storage = GlslStorage::Out,
+                GlslTokKind::KwFlat => q.interp = GlslInterpQual::Flat,
+                GlslTokKind::KwSmooth => q.interp = GlslInterpQual::Smooth,
+                GlslTokKind::KwNoPerspective => q.interp = GlslInterpQual::NoPerspective,
+                GlslTokKind::KwCentroid => q.is_centroid = true,
+                GlslTokKind::KwSample => q.is_sample = true,
+                GlslTokKind::KwInvariant => q.is_invariant = true,
+                GlslTokKind::KwLowp => { q.has_precision = true; q.prec = Some(GlslPrec::Lowp); }
+                GlslTokKind::KwMediump => { q.has_precision = true; q.prec = Some(GlslPrec::Mediump); }
+                GlslTokKind::KwHighp => { q.has_precision = true; q.prec = Some(GlslPrec::Highp); }
+                _ => {
                     self.expect(&GlslTokKind::LParen, "'('")?;
                     while !matches!(self.peek().kind, GlslTokKind::RParen | GlslTokKind::Eof) {
                         let key = self.expect_ident("layout qualifier")?;
@@ -195,10 +233,19 @@ impl<'a> Parser<'a> {
                             match key.as_str() {
                                 "location" => q.location = Some(val),
                                 "binding" => q.binding = Some(val),
-                                _ => {}
+                                _ => q.layout_unknown = true,
                             }
-                        } else if key == "std140" {
-                            q.std140 = true;
+                        } else {
+                            match key.as_str() {
+                                "std140" => q.std140 = true,
+                                "row_major" => q.is_row_major = Some(true),
+                                "column_major" => q.is_row_major = Some(false),
+                                "depth_any" if q.depth.is_none() => q.depth = Some(GlslDepthQual::Any),
+                                "depth_less" if q.depth.is_none() => q.depth = Some(GlslDepthQual::Less),
+                                "depth_greater" if q.depth.is_none() => q.depth = Some(GlslDepthQual::Greater),
+                                "packed" | "shared" => q.layout_disallowed = true,
+                                _ => q.layout_unknown = true,
+                            }
                         }
                         if !self.eat(&GlslTokKind::Comma) {
                             break;
@@ -206,8 +253,16 @@ impl<'a> Parser<'a> {
                     }
                     self.expect(&GlslTokKind::RParen, "')'")?;
                 }
-                _ => break,
             }
+        }
+        if q.depth.is_some() && q.storage != GlslStorage::Out {
+            return Err(self.err("depth layout requires a fragment output"));
+        }
+        if q.interp == GlslInterpQual::NoPerspective && !matches!(q.storage, GlslStorage::In | GlslStorage::Out) {
+            return Err(self.err("noperspective requires a vertex output or fragment input"));
+        }
+        if q.is_sample && !matches!(q.storage, GlslStorage::In | GlslStorage::Out) {
+            return Err(self.err("sample requires a vertex output or fragment input"));
         }
         Ok(q)
     }
@@ -220,41 +275,61 @@ impl<'a> Parser<'a> {
         }
     }
 
-    fn skip_precision_qual(&mut self) {
-        while matches!(
-            self.peek().kind,
-            GlslTokKind::KwLowp | GlslTokKind::KwMediump | GlslTokKind::KwHighp
-        ) {
-            self.bump();
-        }
+    /// `precision <qualifier> <type>;`
+    fn parse_precision_decl(&mut self) -> Result<(GlslPrec, GlslBaseType), GpuError> {
+        self.bump();
+        let prec = match self.bump().kind {
+            GlslTokKind::KwLowp => GlslPrec::Lowp,
+            GlslTokKind::KwMediump => GlslPrec::Mediump,
+            GlslTokKind::KwHighp => GlslPrec::Highp,
+            _ => return Err(self.err("expected precision qualifier after 'precision'")),
+        };
+        let (bt, _) = self.parse_base_type()?;
+        self.expect(&GlslTokKind::Semi, "';'")?;
+        Ok((prec, bt))
     }
 
-    fn parse_base_type(&mut self) -> Result<GlslBaseType, GpuError> {
-        self.skip_precision_qual();
+    fn take_precision_qual(&mut self) -> bool {
+        let any = matches!(self.peek().kind, GlslTokKind::KwLowp | GlslTokKind::KwMediump | GlslTokKind::KwHighp);
+        if any {
+            self.bump();
+        }
+        any
+    }
+
+    fn parse_base_type(&mut self) -> Result<(GlslBaseType, bool), GpuError> {
+        let has_prec = self.take_precision_qual();
         match self.peek().kind.clone() {
-            GlslTokKind::KwVoid => { self.bump(); Ok(GlslBaseType::Void) }
+            GlslTokKind::KwVoid => { self.bump(); Ok((GlslBaseType::Void, has_prec)) }
+            GlslTokKind::TypeName(s) => {
+                let bt = GlslBaseType::from_builtin_name(&s).ok_or_else(|| self.err("unknown type"))?;
+                self.bump();
+                Ok((bt, has_prec))
+            }
             GlslTokKind::Ident(s) => {
-                if let Some(bt) = GlslBaseType::from_builtin_name(&s) {
-                    self.bump();
-                    Ok(bt)
-                } else if self.structs.contains(&s) {
-                    self.bump();
-                    Ok(GlslBaseType::Struct(s))
-                } else {
-                    Err(self.err(&format!("unknown type '{s}'")))
-                }
+                let unique = self.lookup_struct(&s).map(str::to_string).ok_or_else(|| self.err(&format!("unknown type '{s}'")))?;
+                self.bump();
+                Ok((GlslBaseType::Struct(unique), has_prec))
+            }
+            GlslTokKind::KwStruct => {
+                let span = self.span();
+                self.bump();
+                let sdef = self.parse_struct_def(span)?;
+                let base = GlslBaseType::Struct(sdef.name.clone());
+                self.hoisted.push(sdef);
+                Ok((base, has_prec))
             }
             _ => Err(self.err("expected type specifier")),
         }
     }
 
     fn parse_type_spec(&mut self) -> Result<GlslTypeSpec, GpuError> {
-        let base = self.parse_base_type()?;
+        let (base, has_precision) = self.parse_base_type()?;
         let (array_len, unsized_array) = self.parse_opt_array_dim()?;
-        Ok(GlslTypeSpec { base, array_len, unsized_array })
+        Ok(GlslTypeSpec { base, array_len, unsized_array, has_precision })
     }
 
-    fn parse_opt_array_dim(&mut self) -> Result<(Option<Box<GlslExpr>>, bool), GpuError> {
+    pub(crate) fn parse_opt_array_dim(&mut self) -> Result<(Option<Box<GlslExpr>>, bool), GpuError> {
         if !self.eat(&GlslTokKind::LBracket) {
             return Ok((None, false));
         }
@@ -267,13 +342,30 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_struct_def(&mut self, span: Span) -> Result<GlslStructDef, GpuError> {
-        let name = self.expect_ident("struct name")?;
+        if std::mem::replace(&mut self.in_struct, true) {
+            return Err(self.err("embedded struct definitions are not allowed"));
+        }
+        let declared = match self.peek().kind.clone() {
+            GlslTokKind::Ident(s) => { self.bump(); Some(s) }
+            _ => None,
+        };
+        // Only unit-level named structs keep their name: it is what links them across stages.
+        self.struct_serial += 1;
+        let name = match &declared {
+            Some(s) if self.scopes.len() == 1 => s.clone(),
+            Some(s) => format!("{s}__mp{}", self.struct_serial),
+            None => format!("anon__mp{}", self.struct_serial),
+        };
         self.expect(&GlslTokKind::LBrace, "'{'")?;
         let mut fields = Vec::new();
         while !matches!(self.peek().kind, GlslTokKind::RBrace | GlslTokKind::Eof) {
             let fspan = self.span();
-            let _ = self.parse_qualifiers()?;
-            let base_ty = self.parse_type_spec()?;
+            let fq = self.parse_qualifiers()?;
+            if fq != (GlslQualifiers { has_precision: fq.has_precision, prec: fq.prec, ..Default::default() }) {
+                return Err(self.err("struct members only take a precision qualifier"));
+            }
+            let mut base_ty = self.parse_type_spec()?;
+            base_ty.has_precision |= fq.has_precision;
             loop {
                 let fname = self.expect_ident("field name")?;
                 let (arr, unsized_arr) = self.parse_opt_array_dim()?;
@@ -282,7 +374,7 @@ impl<'a> Parser<'a> {
                     fty.array_len = arr;
                     fty.unsized_array = unsized_arr;
                 }
-                fields.push(GlslField { name: fname, ty: fty, span: fspan });
+                fields.push(GlslField { name: fname, ty: fty, prec: fq.prec, is_row_major: false, span: fspan });
                 if !self.eat(&GlslTokKind::Comma) {
                     break;
                 }
@@ -290,7 +382,13 @@ impl<'a> Parser<'a> {
             self.expect(&GlslTokKind::Semi, "';'")?;
         }
         self.expect(&GlslTokKind::RBrace, "'}'")?;
-        self.structs.insert(name.clone());
+        self.in_struct = false;
+        if fields.is_empty() {
+            return Err(self.err("struct needs at least one member"));
+        }
+        if let Some(declared) = declared {
+            self.bind(&declared, Bind::Struct(name.clone()))?;
+        }
         Ok(GlslStructDef { name, fields, span })
     }
 
@@ -300,8 +398,10 @@ impl<'a> Parser<'a> {
         let mut fields = Vec::new();
         while !matches!(self.peek().kind, GlslTokKind::RBrace | GlslTokKind::Eof) {
             let fspan = self.span();
-            let _ = self.parse_qualifiers()?;
+            let fq = self.parse_qualifiers()?;
             let base_ty = self.parse_type_spec()?;
+            let row_major = fq.is_row_major.or(quals.is_row_major).unwrap_or(false);
+            let layout_bad = fq.layout_disallowed;
             loop {
                 let fname = self.expect_ident("uniform block field")?;
                 let (arr, unsized_arr) = self.parse_opt_array_dim()?;
@@ -310,7 +410,10 @@ impl<'a> Parser<'a> {
                     fty.array_len = arr;
                     fty.unsized_array = unsized_arr;
                 }
-                fields.push(GlslField { name: fname, ty: fty, span: fspan });
+                fields.push(GlslField { name: fname, ty: fty, prec: fq.prec, is_row_major: row_major, span: fspan });
+                if layout_bad {
+                    return Err(self.err("packed/shared layout qualifier is not supported on uniform block member"));
+                }
                 if !self.eat(&GlslTokKind::Comma) {
                     break;
                 }
@@ -334,6 +437,7 @@ impl<'a> Parser<'a> {
             array_len,
             fields,
             binding: quals.binding,
+            layout_disallowed: quals.layout_disallowed,
             span,
         })
     }
@@ -359,6 +463,7 @@ impl<'a> Parser<'a> {
             } else {
                 None
             };
+            self.bind(&name, Bind::Other)?;
             out.push(GlslVarDecl { qualifiers, ty, name, init, span });
             if !self.eat(&GlslTokKind::Comma) {
                 break;
@@ -370,7 +475,9 @@ impl<'a> Parser<'a> {
 
     fn parse_function(&mut self, ret: GlslTypeSpec, span: Span) -> Result<GlslFunction, GpuError> {
         let name = self.expect_ident("function name")?;
+        self.bind(&name, Bind::Other)?;
         self.expect(&GlslTokKind::LParen, "'('")?;
+        self.scopes.push(HashMap::new());
         let mut params = Vec::new();
         if !matches!(self.peek().kind, GlslTokKind::RParen) {
             if matches!(self.peek().kind, GlslTokKind::KwVoid) && matches!(self.peek_at(1), GlslTokKind::RParen) {
@@ -379,18 +486,31 @@ impl<'a> Parser<'a> {
                 loop {
                     let pspan = self.span();
                     let mut is_const = false;
+                    let mut p_has_prec = false;
                     let mut dir = GlslParamDir::In;
+                    // Fixed order: const, direction, precision.
+                    let mut last_rank = 0u8;
                     loop {
-                        match self.peek().kind {
-                            GlslTokKind::KwConst => { self.bump(); is_const = true; }
-                            GlslTokKind::KwIn => { self.bump(); dir = GlslParamDir::In; }
-                            GlslTokKind::KwOut => { self.bump(); dir = GlslParamDir::Out; }
-                            GlslTokKind::KwInOut => { self.bump(); dir = GlslParamDir::InOut; }
-                            GlslTokKind::KwLowp | GlslTokKind::KwMediump | GlslTokKind::KwHighp => { self.bump(); }
+                        let rank = match self.peek().kind {
+                            GlslTokKind::KwConst => 1,
+                            GlslTokKind::KwIn | GlslTokKind::KwOut | GlslTokKind::KwInOut => 2,
+                            GlslTokKind::KwLowp | GlslTokKind::KwMediump | GlslTokKind::KwHighp => 3,
                             _ => break,
+                        };
+                        if rank <= last_rank {
+                            return Err(self.err("parameter qualifiers are repeated or out of order"));
+                        }
+                        last_rank = rank;
+                        match self.bump().kind {
+                            GlslTokKind::KwConst => is_const = true,
+                            GlslTokKind::KwOut => dir = GlslParamDir::Out,
+                            GlslTokKind::KwInOut => dir = GlslParamDir::InOut,
+                            GlslTokKind::KwIn => {}
+                            _ => p_has_prec = true,
                         }
                     }
                     let mut pty = self.parse_type_spec()?;
+                    pty.has_precision |= p_has_prec;
                     let pname = if let GlslTokKind::Ident(s) = self.peek().kind.clone() {
                         self.bump();
                         let (arr, unsized_arr) = self.parse_opt_array_dim()?;
@@ -398,10 +518,14 @@ impl<'a> Parser<'a> {
                             pty.array_len = arr;
                             pty.unsized_array = unsized_arr;
                         }
+                        self.bind(&s, Bind::Other)?;
                         s
                     } else {
                         String::new()
                     };
+                    if pty.unsized_array {
+                        return Err(self.err("array parameter needs a size"));
+                    }
                     params.push(GlslParam { dir, is_const, ty: pty, name: pname, span: pspan });
                     if !self.eat(&GlslTokKind::Comma) {
                         break;
@@ -410,24 +534,40 @@ impl<'a> Parser<'a> {
             }
         }
         self.expect(&GlslTokKind::RParen, "')'")?;
-        let body = if self.eat(&GlslTokKind::Semi) {
-            None
-        } else {
-            Some(self.parse_block_stmts()?)
-        };
-        Ok(GlslFunction { ret, name, params, body, span })
+        // Parameters share the scope of the function body.
+        let body = if self.eat(&GlslTokKind::Semi) { Ok(None) } else { self.parse_block_stmts(false).map(Some) };
+        self.scopes.pop();
+        Ok(GlslFunction { ret, name, params, body: body?, span })
     }
 
-    fn parse_block_stmts(&mut self) -> Result<Vec<GlslStmt>, GpuError> {
+    fn parse_block_stmts(&mut self, own_scope: bool) -> Result<Vec<GlslStmt>, GpuError> {
         self.budget.enter()?;
         self.expect(&GlslTokKind::LBrace, "'{'")?;
+        if own_scope {
+            self.scopes.push(HashMap::new());
+        }
         let mut stmts = Vec::new();
         while !matches!(self.peek().kind, GlslTokKind::RBrace | GlslTokKind::Eof) {
             stmts.push(self.parse_stmt()?);
         }
+        if own_scope {
+            self.scopes.pop();
+        }
         self.expect(&GlslTokKind::RBrace, "'}'")?;
         self.budget.leave();
         Ok(stmts)
+    }
+
+    /// A loop or branch body: a scope of its own, which a `for` body shares with the loop header.
+    fn parse_scoped_stmt(&mut self, shared_scope: bool) -> Result<GlslStmt, GpuError> {
+        if shared_scope && matches!(self.peek().kind, GlslTokKind::LBrace) {
+            self.budget.node()?;
+            return Ok(GlslStmt::Block(self.parse_block_stmts(false)?));
+        }
+        self.scopes.push(HashMap::new());
+        let stmt = self.parse_stmt();
+        self.scopes.pop();
+        stmt
     }
 
     fn looks_like_local_decl(&self) -> bool {
@@ -439,7 +579,9 @@ impl<'a> Parser<'a> {
             k += 1;
         }
         let is_ty = match self.peek_at(k) {
-            GlslTokKind::Ident(s) => GlslBaseType::from_builtin_name(s).is_some() || self.structs.contains(s),
+            GlslTokKind::TypeName(_) => true,
+            GlslTokKind::Ident(s) => self.lookup_struct(s).is_some(),
+            GlslTokKind::KwStruct => return true,
             _ => false,
         };
         if !is_ty {
@@ -456,38 +598,62 @@ impl<'a> Parser<'a> {
                 k += 1;
             }
         }
-        matches!(self.peek_at(k), GlslTokKind::Ident(_))
+        matches!(self.peek_at(k), GlslTokKind::Ident(_) | GlslTokKind::Semi | GlslTokKind::Comma)
     }
 
     fn parse_stmt(&mut self) -> Result<GlslStmt, GpuError> {
         self.budget.node()?;
         match self.peek().kind {
-            GlslTokKind::LBrace => Ok(GlslStmt::Block(self.parse_block_stmts()?)),
+            GlslTokKind::LBrace => Ok(GlslStmt::Block(self.parse_block_stmts(true)?)),
             GlslTokKind::Semi => { self.bump(); Ok(GlslStmt::Empty) }
+            GlslTokKind::KwPrecision => {
+                let (prec, bt) = self.parse_precision_decl()?;
+                Ok(GlslStmt::Precision(prec, bt))
+            }
             GlslTokKind::KwIf => {
                 self.budget.enter()?;
                 self.bump();
                 self.expect(&GlslTokKind::LParen, "'('")?;
                 let cond = self.parse_expr()?;
                 self.expect(&GlslTokKind::RParen, "')'")?;
-                let then_br = Box::new(self.parse_stmt()?);
-                let else_br = if self.eat(&GlslTokKind::KwElse) {
-                    Some(Box::new(self.parse_stmt()?))
-                } else {
-                    None
-                };
+                let then_br = Box::new(self.parse_scoped_stmt(false)?);
+                // Flatten `else if` chains iteratively so long cascades stay within stack/depth budgets.
+                let mut chain: Vec<(GlslExpr, Box<GlslStmt>)> = vec![(cond, then_br)];
+                let mut tail_else = None;
+                while self.eat(&GlslTokKind::KwElse) {
+                    if self.eat(&GlslTokKind::KwIf) {
+                        if chain.len() >= self.budget.max_depth {
+                            return Err(self.err("if/else chain exceeds maximum depth"));
+                        }
+                        self.budget.node()?;
+                        self.expect(&GlslTokKind::LParen, "'('")?;
+                        let ec = self.parse_expr()?;
+                        self.expect(&GlslTokKind::RParen, "')'")?;
+                        let et = Box::new(self.parse_scoped_stmt(false)?);
+                        chain.push((ec, et));
+                    } else {
+                        tail_else = Some(Box::new(self.parse_scoped_stmt(false)?));
+                        break;
+                    }
+                }
                 self.budget.leave();
-                Ok(GlslStmt::If { cond, then_br, else_br })
+                let mut cur = tail_else;
+                while let Some((c, t)) = chain.pop() {
+                    cur = Some(Box::new(GlslStmt::If { cond: c, then_br: t, else_br: cur }));
+                }
+                Ok(*cur.unwrap())
             }
             GlslTokKind::KwFor => {
                 self.budget.enter()?;
                 self.bump();
                 self.expect(&GlslTokKind::LParen, "'('")?;
+                self.scopes.push(HashMap::new());
                 let init = if self.eat(&GlslTokKind::Semi) {
                     None
                 } else if self.looks_like_local_decl() {
                     let quals = self.parse_qualifiers()?;
-                    let ty = self.parse_type_spec()?;
+                    let mut ty = self.parse_type_spec()?;
+                    ty.has_precision |= quals.has_precision;
                     Some(Box::new(GlslStmt::VarDecl(self.parse_var_declarators(quals, ty)?)))
                 } else {
                     let e = self.parse_expr()?;
@@ -508,7 +674,8 @@ impl<'a> Parser<'a> {
                     self.expect(&GlslTokKind::RParen, "')'")?;
                     Some(e)
                 };
-                let body = Box::new(self.parse_stmt()?);
+                let body = Box::new(self.parse_scoped_stmt(true)?);
+                self.scopes.pop();
                 self.budget.leave();
                 Ok(GlslStmt::For { init, cond, step, body })
             }
@@ -518,14 +685,14 @@ impl<'a> Parser<'a> {
                 self.expect(&GlslTokKind::LParen, "'('")?;
                 let cond = self.parse_expr()?;
                 self.expect(&GlslTokKind::RParen, "')'")?;
-                let body = Box::new(self.parse_stmt()?);
+                let body = Box::new(self.parse_scoped_stmt(false)?);
                 self.budget.leave();
                 Ok(GlslStmt::While { cond, body })
             }
             GlslTokKind::KwDo => {
                 self.budget.enter()?;
                 self.bump();
-                let body = Box::new(self.parse_stmt()?);
+                let body = Box::new(self.parse_scoped_stmt(false)?);
                 self.expect(&GlslTokKind::KwWhile, "'while'")?;
                 self.expect(&GlslTokKind::LParen, "'('")?;
                 let cond = self.parse_expr()?;
@@ -541,6 +708,7 @@ impl<'a> Parser<'a> {
                 let expr = self.parse_expr()?;
                 self.expect(&GlslTokKind::RParen, "')'")?;
                 self.expect(&GlslTokKind::LBrace, "'{'")?;
+                self.scopes.push(HashMap::new());
                 let mut cases = Vec::new();
                 while !matches!(self.peek().kind, GlslTokKind::RBrace | GlslTokKind::Eof) {
                     let label = if self.eat(&GlslTokKind::KwCase) {
@@ -562,6 +730,7 @@ impl<'a> Parser<'a> {
                     }
                     cases.push(GlslSwitchCase { label, stmts });
                 }
+                self.scopes.pop();
                 self.expect(&GlslTokKind::RBrace, "'}'")?;
                 self.budget.leave();
                 Ok(GlslStmt::Switch { expr, cases })
@@ -582,8 +751,14 @@ impl<'a> Parser<'a> {
             }
             _ if self.looks_like_local_decl() => {
                 let quals = self.parse_qualifiers()?;
-                let ty = self.parse_type_spec()?;
-                Ok(GlslStmt::VarDecl(self.parse_var_declarators(quals, ty)?))
+                let mut ty = self.parse_type_spec()?;
+                ty.has_precision |= quals.has_precision;
+                if self.eat(&GlslTokKind::Semi) {
+                    Ok(GlslStmt::Empty)
+                } else {
+                    let _ = self.eat(&GlslTokKind::Comma);
+                    Ok(GlslStmt::VarDecl(self.parse_var_declarators(quals, ty)?))
+                }
             }
             _ => {
                 let e = self.parse_expr()?;
@@ -591,222 +766,5 @@ impl<'a> Parser<'a> {
                 Ok(GlslStmt::Expr(e))
             }
         }
-    }
-
-    // --- Expressions (precedence climbing) ---
-
-    fn parse_expr(&mut self) -> Result<GlslExpr, GpuError> {
-        let mut lhs = self.parse_assign_expr()?;
-        while self.eat(&GlslTokKind::Comma) {
-            self.budget.node()?;
-            let sp = lhs.span;
-            let rhs = self.parse_assign_expr()?;
-            lhs = GlslExpr { kind: GlslExprKind::Comma(Box::new(lhs), Box::new(rhs)), span: sp };
-        }
-        Ok(lhs)
-    }
-
-    fn parse_assign_expr(&mut self) -> Result<GlslExpr, GpuError> {
-        let lhs = self.parse_ternary()?;
-        let op = match self.peek().kind {
-            GlslTokKind::Assign => Some(GlslAssignOp::Assign),
-            GlslTokKind::PlusAssign => Some(GlslAssignOp::Add),
-            GlslTokKind::MinusAssign => Some(GlslAssignOp::Sub),
-            GlslTokKind::StarAssign => Some(GlslAssignOp::Mul),
-            GlslTokKind::SlashAssign => Some(GlslAssignOp::Div),
-            GlslTokKind::PercentAssign => Some(GlslAssignOp::Rem),
-            GlslTokKind::AmpAssign => Some(GlslAssignOp::BitAnd),
-            GlslTokKind::PipeAssign => Some(GlslAssignOp::BitOr),
-            GlslTokKind::CaretAssign => Some(GlslAssignOp::BitXor),
-            GlslTokKind::ShlAssign => Some(GlslAssignOp::Shl),
-            GlslTokKind::ShrAssign => Some(GlslAssignOp::Shr),
-            _ => None,
-        };
-        if let Some(op) = op {
-            self.bump();
-            self.budget.node()?;
-            let sp = lhs.span;
-            let rhs = self.parse_assign_expr()?;
-            Ok(GlslExpr { kind: GlslExprKind::Assign(op, Box::new(lhs), Box::new(rhs)), span: sp })
-        } else {
-            Ok(lhs)
-        }
-    }
-
-    fn parse_ternary(&mut self) -> Result<GlslExpr, GpuError> {
-        let cond = self.parse_binary(1)?;
-        if self.eat(&GlslTokKind::Question) {
-            self.budget.enter()?;
-            self.budget.node()?;
-            let sp = cond.span;
-            let then_e = self.parse_expr()?;
-            self.expect(&GlslTokKind::Colon, "':'")?;
-            let else_e = self.parse_assign_expr()?;
-            self.budget.leave();
-            Ok(GlslExpr {
-                kind: GlslExprKind::Ternary(Box::new(cond), Box::new(then_e), Box::new(else_e)),
-                span: sp,
-            })
-        } else {
-            Ok(cond)
-        }
-    }
-
-    fn binop_info(kind: &GlslTokKind) -> Option<(u8, GlslBinOp)> {
-        Some(match kind {
-            GlslTokKind::OrOr => (1, GlslBinOp::Or),
-            GlslTokKind::CaretCaret => (2, GlslBinOp::Xor),
-            GlslTokKind::AndAnd => (3, GlslBinOp::And),
-            GlslTokKind::Pipe => (4, GlslBinOp::BitOr),
-            GlslTokKind::Caret => (5, GlslBinOp::BitXor),
-            GlslTokKind::Amp => (6, GlslBinOp::BitAnd),
-            GlslTokKind::EqEq => (7, GlslBinOp::Eq),
-            GlslTokKind::BangEq => (7, GlslBinOp::Ne),
-            GlslTokKind::Lt => (8, GlslBinOp::Lt),
-            GlslTokKind::Le => (8, GlslBinOp::Le),
-            GlslTokKind::Gt => (8, GlslBinOp::Gt),
-            GlslTokKind::Ge => (8, GlslBinOp::Ge),
-            GlslTokKind::Shl => (9, GlslBinOp::Shl),
-            GlslTokKind::Shr => (9, GlslBinOp::Shr),
-            GlslTokKind::Plus => (10, GlslBinOp::Add),
-            GlslTokKind::Minus => (10, GlslBinOp::Sub),
-            GlslTokKind::Star => (11, GlslBinOp::Mul),
-            GlslTokKind::Slash => (11, GlslBinOp::Div),
-            GlslTokKind::Percent => (11, GlslBinOp::Rem),
-            _ => return None,
-        })
-    }
-
-    fn parse_binary(&mut self, min_prec: u8) -> Result<GlslExpr, GpuError> {
-        let mut lhs = self.parse_unary()?;
-        while let Some((prec, op)) = Self::binop_info(&self.peek().kind) {
-            if prec < min_prec {
-                break;
-            }
-            self.bump();
-            self.budget.node()?;
-            let sp = lhs.span;
-            let rhs = self.parse_binary(prec + 1)?;
-            lhs = GlslExpr { kind: GlslExprKind::Binary(op, Box::new(lhs), Box::new(rhs)), span: sp };
-        }
-        Ok(lhs)
-    }
-
-    fn parse_unary(&mut self) -> Result<GlslExpr, GpuError> {
-        let sp = self.span();
-        let op = match self.peek().kind {
-            GlslTokKind::Plus => Some(GlslUnaryOp::Pos),
-            GlslTokKind::Minus => Some(GlslUnaryOp::Neg),
-            GlslTokKind::Bang => Some(GlslUnaryOp::Not),
-            GlslTokKind::Tilde => Some(GlslUnaryOp::BitNot),
-            GlslTokKind::PlusPlus => Some(GlslUnaryOp::PreInc),
-            GlslTokKind::MinusMinus => Some(GlslUnaryOp::PreDec),
-            _ => None,
-        };
-        if let Some(op) = op {
-            self.bump();
-            self.budget.enter()?;
-            self.budget.node()?;
-            let inner = self.parse_unary()?;
-            self.budget.leave();
-            Ok(GlslExpr { kind: GlslExprKind::Unary(op, Box::new(inner)), span: sp })
-        } else {
-            self.parse_postfix()
-        }
-    }
-
-    fn parse_postfix(&mut self) -> Result<GlslExpr, GpuError> {
-        let mut expr = self.parse_primary()?;
-        loop {
-            let sp = expr.span;
-            if self.eat(&GlslTokKind::LBracket) {
-                self.budget.node()?;
-                let idx = self.parse_expr()?;
-                self.expect(&GlslTokKind::RBracket, "']'")?;
-                expr = GlslExpr { kind: GlslExprKind::Index(Box::new(expr), Box::new(idx)), span: sp };
-            } else if self.eat(&GlslTokKind::Dot) {
-                self.budget.node()?;
-                let field = self.expect_ident("field or method name")?;
-                if self.eat(&GlslTokKind::LParen) {
-                    let args = self.parse_arg_list()?;
-                    expr = GlslExpr {
-                        kind: GlslExprKind::MethodCall { receiver: Box::new(expr), method: field, args },
-                        span: sp,
-                    };
-                } else {
-                    expr = GlslExpr { kind: GlslExprKind::Field(Box::new(expr), field), span: sp };
-                }
-            } else if self.eat(&GlslTokKind::PlusPlus) {
-                self.budget.node()?;
-                expr = GlslExpr { kind: GlslExprKind::Unary(GlslUnaryOp::PostInc, Box::new(expr)), span: sp };
-            } else if self.eat(&GlslTokKind::MinusMinus) {
-                self.budget.node()?;
-                expr = GlslExpr { kind: GlslExprKind::Unary(GlslUnaryOp::PostDec, Box::new(expr)), span: sp };
-            } else {
-                break;
-            }
-        }
-        Ok(expr)
-    }
-
-    fn parse_primary(&mut self) -> Result<GlslExpr, GpuError> {
-        self.budget.node()?;
-        let sp = self.span();
-        match self.peek().kind.clone() {
-            GlslTokKind::BoolLit(b) => { self.bump(); Ok(GlslExpr { kind: GlslExprKind::BoolLit(b), span: sp }) }
-            GlslTokKind::IntLit(v) => { self.bump(); Ok(GlslExpr { kind: GlslExprKind::IntLit(v), span: sp }) }
-            GlslTokKind::UintLit(v) => { self.bump(); Ok(GlslExpr { kind: GlslExprKind::UintLit(v), span: sp }) }
-            GlslTokKind::FloatLit(v) => { self.bump(); Ok(GlslExpr { kind: GlslExprKind::FloatLit(v), span: sp }) }
-            GlslTokKind::LParen => {
-                self.budget.enter()?;
-                self.bump();
-                let inner = self.parse_expr()?;
-                self.expect(&GlslTokKind::RParen, "')'")?;
-                self.budget.leave();
-                Ok(inner)
-            }
-            GlslTokKind::Ident(name) => {
-                self.bump();
-                // ES 3.00 array constructor: `float[4](...)` or `float[](...)`
-                let known_type = GlslBaseType::from_builtin_name(&name)
-                    .or_else(|| self.structs.contains(&name).then(|| GlslBaseType::Struct(name.clone())));
-                if let Some(elem) = known_type {
-                    if matches!(self.peek().kind, GlslTokKind::LBracket) {
-                        let save = self.pos;
-                        if let Ok((len, unsized_arr)) = self.parse_opt_array_dim() {
-                            if (len.is_some() || unsized_arr) && self.eat(&GlslTokKind::LParen) {
-                                let args = self.parse_arg_list()?;
-                                return Ok(GlslExpr {
-                                    kind: GlslExprKind::ArrayCtor { elem, len, args },
-                                    span: sp,
-                                });
-                            }
-                        }
-                        self.pos = save;
-                    }
-                }
-                if self.eat(&GlslTokKind::LParen) {
-                    let args = self.parse_arg_list()?;
-                    Ok(GlslExpr { kind: GlslExprKind::Call { callee: name, args }, span: sp })
-                } else {
-                    Ok(GlslExpr { kind: GlslExprKind::Ident(name), span: sp })
-                }
-            }
-            _ => Err(self.err("expected expression")),
-        }
-    }
-
-    fn parse_arg_list(&mut self) -> Result<Vec<GlslExpr>, GpuError> {
-        let mut args = Vec::new();
-        if !self.eat(&GlslTokKind::RParen) {
-            loop {
-                args.push(self.parse_assign_expr()?);
-                if !self.eat(&GlslTokKind::Comma) {
-                    break;
-                }
-            }
-            self.expect(&GlslTokKind::RParen, "')'")?;
-        }
-        Ok(args)
     }
 }

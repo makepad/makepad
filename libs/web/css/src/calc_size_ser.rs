@@ -38,7 +38,7 @@ pub(crate) fn weighted_size_sum(terms: &[(&[Token], f64)]) -> Option<String> {
         wrapped.push(Token::Function("calc".into()));
         wrapped.extend_from_slice(tokens);
         wrapped.push(Token::RightParen);
-        let mut p = Parser { t: &wrapped, pos: 0, depth: 0, allow_idents: true };
+        let mut p = Parser::specified(&wrapped, true);
         let node = p.parse_value()?;
         p.skip_ws();
         if p.pos < wrapped.len() {
@@ -86,7 +86,7 @@ fn serialize_math_fn_opts(tokens: &[Token], allow_idents: bool) -> Option<String
     if !matches!(tokens.first(), Some(Token::Function(n)) if is_math_function(n)) {
         return None;
     }
-    let mut p = Parser { t: tokens, pos: 0, depth: 0, allow_idents };
+    let mut p = Parser::specified(tokens, allow_idents);
     let node = p.parse_value()?;
     p.skip_ws();
     if p.pos < tokens.len() {

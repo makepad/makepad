@@ -1,7 +1,6 @@
 #![forbid(unsafe_code)]
 
-//! `GPUBindGroupLayout`, `GPUPipelineLayout`, `GPUBindGroup`, auto-layout synthesis,
-//! and deterministic `(group, binding)` flattening matching `wgsl_lower`.
+//! `GPUBindGroupLayout`, `GPUPipelineLayout` and `GPUBindGroup`.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -9,164 +8,97 @@ use makepad_js::error::JsResult;
 use makepad_js::vm::Vm;
 use makepad_js::{JsContext, JsValue};
 use makepad_web_types::{
-    GpuBindGroupLayoutEntry, GpuBindingType, GpuBufferId, GpuBufferUsage, GpuResourceBinding,
-    GpuSamplerDesc, GpuShaderStage, GpuTextureId, GpuTextureSampleType, GpuTextureUsage,
-    GpuTextureViewDimension, WgslEntryPointInfo,
+    GpuBindGroupLayoutEntry, GpuBindingType, GpuBufferId, GpuBufferUsage, GpuFilterMode, GpuResourceBinding,
+    GpuShaderStage, GpuTextureFormat, GpuTextureSampleType, GpuTextureUsage,
+    GpuTextureViewDimension,
 };
 
-use crate::adapter_device::record_device_error;
 use crate::constants::SHADER_STAGE_ALL_KNOWN;
+use crate::format_caps::{self, FormatFeatures};
+use crate::layout_compat::{check_storage_texture_formats, is_external, GroupAccess, TextureAccess};
+use crate::limit_checks::{check_binding_numbers, check_binding_slots, check_layout_groups};
 use crate::helpers::{
-    accessor, arg, collect_sequence, opt_bool, opt_label, opt_str, opt_u32, opt_u64, opt_u64_opt,
-    prop, with_state,
+    label_accessor, collect_sequence, opt_bool, opt_label, opt_str, opt_u64, opt_u64_opt, prop, req_u32,
+    with_state,
 };
-use crate::parse::{parse_texture_format, parse_texture_view_dimension};
-use crate::resources::TextureBacking;
-use crate::{GpuErrorKind, HostClass, WebGpuHostState};
-
-/// Deterministic flat slot assignment matching `wgsl_lower`'s `(group, binding)` ascending order.
-#[derive(Clone, Debug, Default)]
-pub(crate) struct FlattenedBindingMap {
-    pub uniform_slots: BTreeMap<(u32, u32), u32>,
-    pub storage_slots: BTreeMap<(u32, u32), u32>,
-    pub texture_slots: BTreeMap<(u32, u32), u32>,
-    pub sampler_slots: BTreeMap<(u32, u32), u32>,
-}
-
-impl FlattenedBindingMap {
-    pub(crate) fn build(groups: &[(u32, Vec<GpuBindGroupLayoutEntry>)]) -> Self {
-        let mut map = Self::default();
-        let (mut u_idx, mut s_idx, mut t_idx, mut samp_idx) = (0u32, 0u32, 0u32, 0u32);
-        let mut sorted: Vec<(u32, GpuBindGroupLayoutEntry)> = Vec::new();
-        for (group, entries) in groups {
-            for &entry in entries {
-                sorted.push((*group, entry));
-            }
-        }
-        sorted.sort_by_key(|&(g, e)| (g, e.binding));
-        for (group, entry) in sorted {
-            match entry.ty {
-                GpuBindingType::UniformBuffer { .. } => {
-                    map.uniform_slots.insert((group, entry.binding), u_idx);
-                    u_idx += 1;
-                }
-                GpuBindingType::StorageBuffer { .. } => {
-                    map.storage_slots.insert((group, entry.binding), s_idx);
-                    s_idx += 1;
-                }
-                GpuBindingType::Texture { .. } | GpuBindingType::StorageTexture { .. } => {
-                    map.texture_slots.insert((group, entry.binding), t_idx);
-                    t_idx += 1;
-                }
-                GpuBindingType::Sampler { .. } => {
-                    map.sampler_slots.insert((group, entry.binding), samp_idx);
-                    samp_idx += 1;
-                }
-            }
-        }
-        map
-    }
-}
+use crate::limits::ResolvedLimits;
+use crate::parse::DescriptorEnum;
+use crate::resources::{resource_view, TextureBacking, TextureViewState};
+use crate::{HostClass, WebGpuHostState};
 
 pub(crate) struct BindGroupLayoutState {
+    /// An automatic layout is exclusive to its originating pipeline.
+    pub exclusive_pipeline: Option<u64>,
     pub device_id: u64,
     pub entries: Vec<GpuBindGroupLayoutEntry>,
+    pub access: GroupAccess,
     pub valid: bool,
     pub label: String,
 }
 
 pub(crate) struct PipelineLayoutState {
+    pub device_id: u64,
     pub group_entries: Vec<Vec<GpuBindGroupLayoutEntry>>,
+    pub group_access: Vec<GroupAccess>,
+    /// Every bind group layout was valid and of this device, and the layout is within its limits.
+    pub valid: bool,
     pub label: String,
 }
 
-#[derive(Clone, Debug)]
-pub(crate) enum ResolvedBindResource {
-    UniformBuffer { buffer: GpuBufferId, offset: u64, size: Option<u64> },
-    StorageBuffer { buffer: GpuBufferId, offset: u64, size: Option<u64>, read_only: bool },
-    Texture {
-        texture: GpuTextureId,
-        base_mip: u32,
-        mip_count: u32,
-        base_layer: u32,
-        layer_count: u32,
-        dimension: GpuTextureViewDimension,
-    },
-    Sampler(GpuSamplerDesc),
+struct ResolvedBindEntry {
+    /// Resolve once at group zero. The same group may be bound at several indices.
+    resource: GpuResourceBinding,
+    /// Only buffers with dynamic offsets need validation at setBindGroup.
+    dyn_bounds: Option<DynBounds>,
 }
 
-#[derive(Clone, Debug)]
-pub(crate) struct ResolvedBindEntry {
-    pub binding: u32,
-    pub has_dynamic_offset: bool,
-    pub resource: ResolvedBindResource,
-    /// A dynamic-offset buffer entry: the offset alignment its binding type requires and its
-    /// buffer's size, checked against each `setBindGroup` offset.
-    pub dyn_bounds: Option<DynBounds>,
-}
-
-#[derive(Clone, Copy, Debug)]
-pub(crate) struct DynBounds {
-    pub align: u64,
-    pub buffer_size: u64,
+struct DynBounds {
+    align: u64,
+    buffer_size: u64,
 }
 
 impl ResolvedBindEntry {
-    pub(crate) fn to_gpu_binding(&self, group: u32, dynamic_offset: u64) -> GpuResourceBinding {
-        match &self.resource {
-            ResolvedBindResource::UniformBuffer { buffer, offset, size } => {
-                GpuResourceBinding::UniformBuffer {
-                    group,
-                    binding: self.binding,
-                    buffer: *buffer,
-                    offset: offset.saturating_add(dynamic_offset),
-                    size: *size,
-                }
-            }
-            ResolvedBindResource::StorageBuffer { buffer, offset, size, read_only } => {
-                GpuResourceBinding::StorageBuffer {
-                    group,
-                    binding: self.binding,
-                    buffer: *buffer,
-                    offset: offset.saturating_add(dynamic_offset),
-                    size: *size,
-                    read_only: *read_only,
-                }
-            }
-            ResolvedBindResource::Texture {
-                texture,
-                base_mip,
-                mip_count,
-                base_layer,
-                layer_count,
-                dimension,
-            } => GpuResourceBinding::Texture {
-                group,
-                binding: self.binding,
-                texture: *texture,
-                base_mip: *base_mip,
-                mip_count: *mip_count,
-                base_layer: *base_layer,
-                layer_count: *layer_count,
-                dimension: *dimension,
-            },
-            ResolvedBindResource::Sampler(sampler) => GpuResourceBinding::Sampler {
-                group,
-                binding: self.binding,
-                sampler: *sampler,
-            },
+    fn binding(&self) -> u32 {
+        match self.resource {
+            GpuResourceBinding::UniformBuffer { binding, .. }
+            | GpuResourceBinding::StorageBuffer { binding, .. }
+            | GpuResourceBinding::Texture { binding, .. }
+            | GpuResourceBinding::Sampler { binding, .. }
+            | GpuResourceBinding::InlineUniforms { slot: binding, .. } => binding,
         }
     }
 }
 
 pub(crate) struct BindGroupState {
-    pub entries: Vec<ResolvedBindEntry>,
-    pub dynamic_offset_count: usize,
+    pub layout_id: u64,
+    pub device_id: u64,
+    entries: Vec<ResolvedBindEntry>,
+    dynamic_offset_count: usize,
     pub valid: bool,
     pub label: String,
 }
 
 impl BindGroupState {
+    pub(crate) fn append_bindings(&self, index: u32, offsets: &[u32], out: &mut Vec<GpuResourceBinding>) {
+        let mut offsets = offsets.iter().copied();
+        out.reserve(self.entries.len());
+        for entry in &self.entries {
+            let mut resource = entry.resource.clone();
+            match &mut resource {
+                GpuResourceBinding::UniformBuffer { group, offset, .. }
+                | GpuResourceBinding::StorageBuffer { group, offset, .. } => {
+                    *group = index;
+                    if entry.dyn_bounds.is_some() {
+                        *offset = offset.saturating_add(u64::from(offsets.next().unwrap_or(0)));
+                    }
+                }
+                GpuResourceBinding::Texture { group, .. } | GpuResourceBinding::Sampler { group, .. } => *group = index,
+                GpuResourceBinding::InlineUniforms { .. } => {}
+            }
+            out.push(resource);
+        }
+    }
+
     /// `setBindGroup` validation of `offsets`: one per dynamic-offset entry (in binding
     /// order), each aligned to its binding type's offset alignment, and each entry's range
     /// moved by it still inside its buffer.
@@ -177,21 +109,21 @@ impl BindGroupState {
         if offsets.len() != self.dynamic_offset_count {
             return Err(format!("Expected {} dynamic offsets, got {}", self.dynamic_offset_count, offsets.len()));
         }
-        let dynamic = self.entries.iter().filter(|e| e.has_dynamic_offset);
-        for (e, &off) in dynamic.zip(offsets) {
-            let (Some(b), ResolvedBindResource::UniformBuffer { offset, size: Some(size), .. }
-                | ResolvedBindResource::StorageBuffer { offset, size: Some(size), .. }) = (e.dyn_bounds, &e.resource)
+        let dynamic = self.entries.iter().filter_map(|e| Some((e.dyn_bounds.as_ref()?, &e.resource)));
+        for ((b, resource), &off) in dynamic.zip(offsets) {
+            let (GpuResourceBinding::UniformBuffer { binding, offset, size: Some(size), .. }
+                | GpuResourceBinding::StorageBuffer { binding, offset, size: Some(size), .. }) = resource
             else {
                 continue;
             };
             let off = u64::from(off);
             if off % b.align != 0 {
-                return Err(format!("Dynamic offset {off} of binding {} is not a multiple of {}", e.binding, b.align));
+                return Err(format!("Dynamic offset {off} of binding {} is not a multiple of {}", binding, b.align));
             }
             if offset.checked_add(off).and_then(|o| o.checked_add(*size)).is_none_or(|end| end > b.buffer_size) {
                 return Err(format!(
                     "Dynamic offset {off} of binding {} moves its {size}-byte range at {offset} past the buffer's {} bytes",
-                    e.binding, b.buffer_size
+                    binding, b.buffer_size
                 ));
             }
         }
@@ -200,9 +132,9 @@ impl BindGroupState {
 }
 
 pub(crate) fn install(vm: &mut Vm, state: &mut WebGpuHostState) {
-    accessor(vm, state.proto(HostClass::GpuBindGroupLayout), "label", Some(bgl_get_label), Some(bgl_set_label));
-    accessor(vm, state.proto(HostClass::GpuPipelineLayout), "label", Some(pl_get_label), Some(pl_set_label));
-    accessor(vm, state.proto(HostClass::GpuBindGroup), "label", Some(bg_get_label), Some(bg_set_label));
+    label_accessor!(vm, state, GpuBindGroupLayout, bind_group_layouts.label);
+    label_accessor!(vm, state, GpuPipelineLayout, pipeline_layouts.label);
+    label_accessor!(vm, state, GpuBindGroup, bind_groups.label);
 }
 
 pub(crate) fn device_create_bind_group_layout(
@@ -210,28 +142,27 @@ pub(crate) fn device_create_bind_group_layout(
     this: JsValue,
     args: &[JsValue],
 ) -> JsResult<JsValue> {
-    let dev_id = with_state(cx, |vm, s| s.receiver_id(vm, this, HostClass::GpuDevice))?;
-    let desc = arg(args, 0);
-    if desc.is_nullish() {
-        return Err(cx.vm.type_error("createBindGroupLayout requires a descriptor"));
-    }
+    let (dev_id, desc) = HostClass::GpuDevice
+        .required_descriptor(cx, this, args, "createBindGroupLayout requires a descriptor")?;
     let label = opt_label(cx, desc)?;
     let entries_val = prop(cx, desc, "entries")?;
     let items = collect_sequence(cx, entries_val)?;
 
     let mut entries = Vec::with_capacity(items.len());
+    let mut accesses = GroupAccess::new();
     let mut seen = BTreeSet::new();
     let mut validation_err: Option<String> = None;
 
     for item in items {
-        let binding = opt_u32(cx, item, "binding", 0)?;
-        let vis_bits = opt_u32(cx, item, "visibility", 0)?;
+        let binding = req_u32(cx, item, "binding")?;
+        let vis_bits = req_u32(cx, item, "visibility")?;
         if !seen.insert(binding) {
             validation_err.get_or_insert_with(|| format!("Duplicate binding {binding} in GPUBindGroupLayout"));
         }
-        if vis_bits == 0 || (vis_bits & !SHADER_STAGE_ALL_KNOWN) != 0 {
+        if (vis_bits & !SHADER_STAGE_ALL_KNOWN) != 0 {
             validation_err.get_or_insert_with(|| format!("Invalid visibility flags {vis_bits:#x}"));
         }
+        let vertex = GpuShaderStage(vis_bits).contains(GpuShaderStage::VERTEX);
         let buf_v = prop(cx, item, "buffer")?;
         let samp_v = prop(cx, item, "sampler")?;
         let tex_v = prop(cx, item, "texture")?;
@@ -252,6 +183,10 @@ pub(crate) fn device_create_bind_group_layout(
             let min_binding_size = opt_u64(cx, buf_v, "minBindingSize", 0)?;
             match btype.as_str() {
                 "uniform" => GpuBindingType::UniformBuffer { has_dynamic_offset, min_binding_size },
+                "storage" if vertex => {
+                    validation_err.get_or_insert_with(|| format!("Storage buffer binding {binding} visible to VERTEX must be read-only"));
+                    GpuBindingType::StorageBuffer { read_only: false, has_dynamic_offset, min_binding_size }
+                }
                 "storage" => GpuBindingType::StorageBuffer { read_only: false, has_dynamic_offset, min_binding_size },
                 "read-only-storage" => GpuBindingType::StorageBuffer { read_only: true, has_dynamic_offset, min_binding_size },
                 _ => return Err(cx.vm.type_error(&format!("Invalid GPUBufferBindingType: {btype}"))),
@@ -265,36 +200,32 @@ pub(crate) fn device_create_bind_group_layout(
                 _ => return Err(cx.vm.type_error(&format!("Invalid GPUSamplerBindingType: {stype}"))),
             }
         } else if !tex_v.is_nullish() {
-            let stype = opt_str(cx, tex_v, "sampleType")?.unwrap_or_else(|| "float".to_string());
-            let sample_type = match stype.as_str() {
-                "float" => GpuTextureSampleType::Float,
-                "unfilterable-float" => GpuTextureSampleType::UnfilterableFloat,
-                "depth" => GpuTextureSampleType::Depth,
-                "sint" => GpuTextureSampleType::Sint,
-                "uint" => GpuTextureSampleType::Uint,
-                _ => return Err(cx.vm.type_error(&format!("Invalid GPUTextureSampleType: {stype}"))),
-            };
-            let dim_s = opt_str(cx, tex_v, "viewDimension")?.unwrap_or_else(|| "2d".to_string());
-            let dimension = parse_texture_view_dimension(&dim_s)
-                .ok_or_else(|| cx.vm.type_error(&format!("Invalid viewDimension: {dim_s}")))?;
+            let sample_type = GpuTextureSampleType::named_member(cx, tex_v, "sampleType", "GPUTextureSampleType")?
+                .unwrap_or(GpuTextureSampleType::Float);
+            let dimension = GpuTextureViewDimension::member(cx, tex_v, "viewDimension")?
+                .unwrap_or(GpuTextureViewDimension::D2);
             let multisampled = opt_bool(cx, tex_v, "multisampled", false)?;
+            if multisampled && (dimension != GpuTextureViewDimension::D2 || sample_type == GpuTextureSampleType::Float) {
+                validation_err.get_or_insert_with(|| format!("Multisampled binding {binding} needs viewDimension \"2d\" and a non-\"float\" sampleType"));
+            }
             GpuBindingType::Texture { dimension, sample_type, multisampled }
         } else if !stex_v.is_nullish() {
-            let access = opt_str(cx, stex_v, "access")?.unwrap_or_else(|| "write-only".to_string());
-            let read_write = match access.as_str() {
-                "write-only" | "read-only" => false,
-                "read-write" => true,
-                _ => return Err(cx.vm.type_error(&format!("Invalid storageTexture access: {access}"))),
-            };
-            let fmt_s = opt_str(cx, stex_v, "format")?
+            let access = TextureAccess::named_member(cx, stex_v, "access", "storageTexture access")?
+                .unwrap_or(TextureAccess::WriteOnly);
+            let format = GpuTextureFormat::named_member(cx, stex_v, "format", "storageTexture format")?
                 .ok_or_else(|| cx.vm.type_error("storageTexture.format is required"))?;
-            let format = parse_texture_format(&fmt_s)
-                .ok_or_else(|| cx.vm.type_error(&format!("Invalid storageTexture format: {fmt_s}")))?;
-            let dim_s = opt_str(cx, stex_v, "viewDimension")?.unwrap_or_else(|| "2d".to_string());
-            let dimension = parse_texture_view_dimension(&dim_s)
-                .ok_or_else(|| cx.vm.type_error(&format!("Invalid viewDimension: {dim_s}")))?;
-            GpuBindingType::StorageTexture { format, dimension, read_write }
+            let dimension = GpuTextureViewDimension::member(cx, stex_v, "viewDimension")?
+                .unwrap_or(GpuTextureViewDimension::D2);
+            if matches!(dimension, GpuTextureViewDimension::Cube | GpuTextureViewDimension::CubeArray) {
+                validation_err.get_or_insert_with(|| format!("Storage texture binding {binding} cannot be a cube view"));
+            }
+            if vertex && access != TextureAccess::ReadOnly {
+                validation_err.get_or_insert_with(|| format!("Storage texture binding {binding} visible to VERTEX must be read-only"));
+            }
+            accesses.insert(binding, access);
+            GpuBindingType::StorageTexture { format, dimension, read_write: access == TextureAccess::ReadWrite }
         } else {
+            accesses.insert(binding, TextureAccess::External);
             GpuBindingType::Texture {
                 dimension: GpuTextureViewDimension::D2,
                 sample_type: GpuTextureSampleType::Float,
@@ -305,21 +236,23 @@ pub(crate) fn device_create_bind_group_layout(
         entries.push(GpuBindGroupLayoutEntry { binding, visibility: GpuShaderStage(vis_bits), ty });
     }
     entries.sort_by_key(|e| e.binding);
+    if validation_err.is_none() {
+        if let Some((lim, feat)) = with_state(cx, |_, s| Ok(s.devices.get(&dev_id).map(|d| (d.limits, FormatFeatures::of(&d.features)))))? {
+            if let Err(msg) = check_binding_numbers(&entries, &lim)
+                .and_then(|()| check_binding_slots(entries.iter().map(|e| (e, is_external(&accesses, e.binding))), &lim))
+                .and_then(|()| check_storage_texture_formats(&entries, &accesses, feat))
+            {
+                validation_err = Some(msg);
+            }
+        }
+    }
 
-    let bgl_val = with_state(cx, |vm, s| {
-        let id = s.fresh_id();
-        let obj = s.alloc_host(vm, HostClass::GpuBindGroupLayout, id, vec![this]);
+    HostClass::GpuBindGroupLayout.create_validated(cx, dev_id, vec![this], validation_err, |s, id, valid| {
         s.bind_group_layouts.insert(
             id,
-            BindGroupLayoutState { device_id: dev_id, entries, valid: validation_err.is_none(), label },
+            BindGroupLayoutState { device_id: dev_id, exclusive_pipeline: None, entries, access: accesses, valid, label },
         );
-        Ok(JsValue::from_obj(obj))
-    })?;
-
-    if let Some(msg) = validation_err {
-        record_device_error(cx, dev_id, GpuErrorKind::Validation, &msg)?;
-    }
-    Ok(bgl_val)
+    })
 }
 
 pub(crate) fn device_create_pipeline_layout(
@@ -327,44 +260,43 @@ pub(crate) fn device_create_pipeline_layout(
     this: JsValue,
     args: &[JsValue],
 ) -> JsResult<JsValue> {
-    let dev_id = with_state(cx, |vm, s| s.receiver_id(vm, this, HostClass::GpuDevice))?;
-    let desc = arg(args, 0);
-    if desc.is_nullish() {
-        return Err(cx.vm.type_error("createPipelineLayout requires a descriptor"));
-    }
+    let (dev_id, desc) = HostClass::GpuDevice
+        .required_descriptor(cx, this, args, "createPipelineLayout requires a descriptor")?;
     let label = opt_label(cx, desc)?;
     let bgls_v = prop(cx, desc, "bindGroupLayouts")?;
     let items = collect_sequence(cx, bgls_v)?;
 
     let mut group_entries = Vec::with_capacity(items.len());
+    let mut group_access = Vec::with_capacity(items.len());
     let mut validation_err: Option<String> = None;
-    let max_groups = with_state(cx, |_, s| Ok(s.devices.get(&dev_id).map_or(4, |d| d.limits.max_bind_groups)))?;
-    if items.len() as u32 > max_groups {
-        validation_err = Some(format!("bindGroupLayouts length {} exceeds maxBindGroups {}", items.len(), max_groups));
-    }
     for item in items {
         if item.is_nullish() {
             group_entries.push(Vec::new());
+            group_access.push(GroupAccess::new());
         } else {
-            let entries = with_state(cx, |vm, s| {
+            let (entries, access, ok) = with_state(cx, |vm, s| {
                 let bgl_id = s.receiver_id(vm, item, HostClass::GpuBindGroupLayout)?;
-                Ok(s.bind_group_layouts.get(&bgl_id).map(|b| b.entries.clone()).unwrap_or_default())
+                Ok(s.bind_group_layouts.get(&bgl_id).map_or((Vec::new(), GroupAccess::new(), false), |b| {
+                    let usable = b.valid && b.device_id == dev_id && b.exclusive_pipeline.is_none();
+                    (b.entries.clone(), b.access.clone(), usable)
+                }))
             })?;
+            if !ok {
+                validation_err.get_or_insert_with(|| "A pipeline layout needs valid, non-exclusive bind group layouts of this device".into());
+            }
             group_entries.push(entries);
+            group_access.push(access);
+        }
+    }
+    if validation_err.is_none() {
+        if let Some(lim) = with_state(cx, |_, s| Ok(s.devices.get(&dev_id).map(|d| d.limits)))? {
+            validation_err = check_layout_groups(&group_entries, &group_access, &lim).err();
         }
     }
 
-    let pl_val = with_state(cx, |vm, s| {
-        let id = s.fresh_id();
-        let obj = s.alloc_host(vm, HostClass::GpuPipelineLayout, id, vec![this]);
-        s.pipeline_layouts.insert(id, PipelineLayoutState { group_entries, label });
-        Ok(JsValue::from_obj(obj))
-    })?;
-
-    if let Some(msg) = validation_err {
-        record_device_error(cx, dev_id, GpuErrorKind::Validation, &msg)?;
-    }
-    Ok(pl_val)
+    HostClass::GpuPipelineLayout.create_validated(cx, dev_id, vec![this], validation_err, |s, id, valid| {
+        s.pipeline_layouts.insert(id, PipelineLayoutState { device_id: dev_id, group_entries, group_access, valid, label });
+    })
 }
 
 pub(crate) fn device_create_bind_group(
@@ -372,29 +304,25 @@ pub(crate) fn device_create_bind_group(
     this: JsValue,
     args: &[JsValue],
 ) -> JsResult<JsValue> {
-    let dev_id = with_state(cx, |vm, s| s.receiver_id(vm, this, HostClass::GpuDevice))?;
-    let desc = arg(args, 0);
-    if desc.is_nullish() {
-        return Err(cx.vm.type_error("createBindGroup requires a GPUBindGroupDescriptor"));
-    }
+    let (dev_id, desc) = HostClass::GpuDevice
+        .required_descriptor(cx, this, args, "createBindGroup requires a GPUBindGroupDescriptor")?;
     let label = opt_label(cx, desc)?;
     let layout_v = prop(cx, desc, "layout")?;
-    let layout_id = with_state(cx, |vm, s| s.receiver_id(vm, layout_v, HostClass::GpuBindGroupLayout))?;
+    let layout_id = HostClass::GpuBindGroupLayout.receiver(cx, layout_v)?;
     let entries_v = prop(cx, desc, "entries")?;
     let items = collect_sequence(cx, entries_v)?;
 
-    let (layout_entries, layout_valid, ubo_align, ssbo_align) = with_state(cx, |vm, s| {
+    let (layout_map, layout_valid, lim, feat) = with_state(cx, |vm, s| {
         let bgl = s
             .bind_group_layouts
             .get(&layout_id)
             .ok_or_else(|| vm.type_error("Invalid GPUBindGroupLayout"))?;
-        let lim = s.devices.get(&dev_id).map(|d| d.limits);
-        Ok((
-            bgl.entries.clone(),
-            bgl.valid && bgl.device_id == dev_id,
-            u64::from(lim.map_or(256, |l| l.min_uniform_buffer_offset_alignment)),
-            u64::from(lim.map_or(256, |l| l.min_storage_buffer_offset_alignment)),
-        ))
+        let dev = s.devices.get(&dev_id);
+        let lim = dev.map_or(ResolvedLimits::SPEC_DEFAULT, |d| d.limits);
+        let feat = dev.map(|d| FormatFeatures::of(&d.features)).unwrap_or_default();
+        let entries: BTreeMap<_, _> = bgl.entries.iter()
+            .map(|&e| (e.binding, (e, is_external(&bgl.access, e.binding)))).collect();
+        Ok((entries, bgl.valid && bgl.device_id == dev_id, lim, feat))
     })?;
 
     let mut validation_err: Option<String> = if !layout_valid {
@@ -403,18 +331,18 @@ pub(crate) fn device_create_bind_group(
         None
     };
 
-    let layout_map: BTreeMap<u32, GpuBindGroupLayoutEntry> =
-        layout_entries.iter().map(|&e| (e.binding, e)).collect();
     let mut seen_bindings = BTreeSet::new();
     let mut resolved = Vec::with_capacity(items.len());
+    // The bind group keeps its resources alive (its internal slots), as the JS objects it names.
+    let mut internals = vec![this, layout_v];
 
     for item in items {
-        let binding = opt_u32(cx, item, "binding", 0)?;
+        let binding = req_u32(cx, item, "binding")?;
         if !seen_bindings.insert(binding) {
             validation_err.get_or_insert_with(|| format!("Duplicate binding {binding} in GPUBindGroup"));
             continue;
         }
-        let Some(&layout_entry) = layout_map.get(&binding) else {
+        let Some(&(layout_entry, external)) = layout_map.get(&binding) else {
             validation_err.get_or_insert_with(|| format!("Binding {binding} not present in GPUBindGroupLayout"));
             continue;
         };
@@ -424,7 +352,8 @@ pub(crate) fn device_create_bind_group(
             continue;
         }
 
-        let res = resolve_bind_entry(cx, dev_id, binding, layout_entry.ty, resource, ubo_align, ssbo_align)?;
+        internals.push(resource);
+        let res = resolve_bind_entry(cx, dev_id, layout_entry, external, resource, &lim, feat)?;
         match res {
             Ok(entry) => resolved.push(entry),
             Err(msg) => { validation_err.get_or_insert(msg); }
@@ -437,305 +366,164 @@ pub(crate) fn device_create_bind_group(
         });
     }
 
-    resolved.sort_by_key(|e| e.binding);
-    let dynamic_offset_count = resolved.iter().filter(|e| e.has_dynamic_offset).count();
-    let bg_val = with_state(cx, |vm, s| {
-        let id = s.fresh_id();
-        let obj = s.alloc_host(vm, HostClass::GpuBindGroup, id, vec![this, layout_v]);
-        s.bind_groups.insert(
-            id,
-            BindGroupState { entries: resolved, dynamic_offset_count, valid: validation_err.is_none(), label },
-        );
-        Ok(JsValue::from_obj(obj))
-    })?;
-
-    if let Some(msg) = validation_err {
-        record_device_error(cx, dev_id, GpuErrorKind::Validation, &msg)?;
-    }
-    Ok(bg_val)
+    resolved.sort_by_key(ResolvedBindEntry::binding);
+    let dynamic_offset_count = resolved.iter().filter(|e| e.dyn_bounds.is_some()).count();
+    HostClass::GpuBindGroup.create_validated(cx, dev_id, internals, validation_err, |s, id, valid| {
+        s.bind_groups.insert(id, BindGroupState { device_id: dev_id, layout_id, entries: resolved, dynamic_offset_count, valid, label });
+    })
 }
 
+/// `resource` bound to layout entry `entry`; `external`: an `externalTexture` entry.
 fn resolve_bind_entry(
     cx: &mut JsContext<'_>,
     dev_id: u64,
-    binding: u32,
-    expected_ty: GpuBindingType,
+    entry: GpuBindGroupLayoutEntry,
+    external: bool,
     resource: JsValue,
-    ubo_align: u64,
-    ssbo_align: u64,
+    lim: &ResolvedLimits,
+    feat: FormatFeatures,
 ) -> JsResult<Result<ResolvedBindEntry, String>> {
-    match expected_ty {
+    let binding = entry.binding;
+    match entry.ty {
         GpuBindingType::UniformBuffer { has_dynamic_offset, min_binding_size }
         | GpuBindingType::StorageBuffer { has_dynamic_offset, min_binding_size, .. } => {
-            let is_storage = matches!(expected_ty, GpuBindingType::StorageBuffer { .. });
-            let read_only = matches!(expected_ty, GpuBindingType::StorageBuffer { read_only: true, .. });
+            let is_storage = matches!(entry.ty, GpuBindingType::StorageBuffer { .. });
+            let read_only = matches!(entry.ty, GpuBindingType::StorageBuffer { read_only: true, .. });
             let req_usage = if is_storage { GpuBufferUsage::STORAGE } else { GpuBufferUsage::UNIFORM };
-            let align = if is_storage { ssbo_align } else { ubo_align };
-            let buf_v = prop(cx, resource, "buffer")?;
-            let offset = opt_u64(cx, resource, "offset", 0)?;
-            let size_opt = opt_u64_opt(cx, resource, "size")?;
-            with_state(cx, |vm, s| {
+            let (align, max_size) = if is_storage {
+                (u64::from(lim.min_storage_buffer_offset_alignment), lim.max_storage_buffer_binding_size)
+            } else {
+                (u64::from(lim.min_uniform_buffer_offset_alignment), lim.max_uniform_buffer_binding_size)
+            };
+            // `GPUBindingResource` is a `GPUBufferBinding` or a bare `GPUBuffer` (its whole range).
+            let bare = with_state(cx, |vm, s| Ok(s.try_id(vm, resource, HostClass::GpuBuffer).is_some()))?;
+            let (buf_v, offset, size_opt) = if bare {
+                (resource, 0, None)
+            } else {
+                let buf_v = prop(cx, resource, "buffer")?;
+                (buf_v, opt_u64(cx, resource, "offset", 0)?, opt_u64_opt(cx, resource, "size")?)
+            };
+            resolve_resource(cx, |vm, s| {
                 let Some(bid) = s.try_id(vm, buf_v, HostClass::GpuBuffer) else {
-                    return Ok(Err(format!("Binding {binding} expects a GPUBuffer binding resource")));
+                    return Err(format!("Binding {binding} expects a GPUBuffer binding resource"));
                 };
                 let Some(b) = s.buffers.get(&bid) else {
-                    return Ok(Err(format!("Binding {binding}: unknown GPUBuffer")));
+                    return Err(format!("Binding {binding}: unknown GPUBuffer"));
                 };
-                if b.device_id != dev_id || b.destroyed {
-                    return Ok(Err(format!("Binding {binding}: buffer destroyed or wrong device")));
+                if b.device_id != dev_id || !b.valid {
+                    return Err(format!("Binding {binding}: an invalid buffer or one of another device"));
                 }
+                // A destroyed buffer binds; a submit using the group fails.
+                let buffer = b.backend_id.unwrap_or(GpuBufferId(0));
                 if !b.usage.contains(req_usage) {
-                    return Ok(Err(format!("Binding {binding}: buffer lacks required usage")));
+                    return Err(format!("Binding {binding}: buffer lacks required usage"));
                 }
                 if offset % align != 0 {
-                    return Ok(Err(format!("Binding {binding}: offset {offset} not aligned to {align}")));
+                    return Err(format!("Binding {binding}: offset {offset} not aligned to {align}"));
                 }
                 let eff_size = size_opt.unwrap_or_else(|| b.size.saturating_sub(offset));
-                if offset.checked_add(eff_size).is_none_or(|e| e > b.size) || eff_size < min_binding_size {
-                    return Ok(Err(format!("Binding {binding}: buffer binding range invalid")));
+                if eff_size == 0 || offset.checked_add(eff_size).is_none_or(|e| e > b.size) || eff_size < min_binding_size {
+                    return Err(format!("Binding {binding}: buffer binding range invalid (empty, past the buffer, or under minBindingSize)"));
                 }
-                let buffer = b.backend_id.unwrap_or(GpuBufferId(0));
+                if eff_size > max_size {
+                    return Err(format!("Binding {binding}: binding size {eff_size} exceeds the device's {max_size}"));
+                }
+                if is_storage && eff_size % 4 != 0 {
+                    return Err(format!("Binding {binding}: storage binding size {eff_size} is not a multiple of 4"));
+                }
                 // The resolved extent: a dynamic offset moves the range, never shrinks it.
                 let size = Some(eff_size);
-                let res = if is_storage {
-                    ResolvedBindResource::StorageBuffer { buffer, offset, size, read_only }
+                let resource = if is_storage {
+                    GpuResourceBinding::StorageBuffer { group: 0, binding, buffer, offset, size, read_only }
                 } else {
-                    ResolvedBindResource::UniformBuffer { buffer, offset, size }
+                    GpuResourceBinding::UniformBuffer { group: 0, binding, buffer, offset, size }
                 };
                 let dyn_bounds = has_dynamic_offset.then_some(DynBounds { align, buffer_size: b.size });
-                Ok(Ok(ResolvedBindEntry { binding, has_dynamic_offset, resource: res, dyn_bounds }))
+                Ok(ResolvedBindEntry { resource, dyn_bounds })
             })
         }
-        GpuBindingType::Sampler { comparison, .. } => with_state(cx, |vm, s| {
+        GpuBindingType::Sampler { comparison, non_filtering } => resolve_resource(cx, |vm, s| {
             let Some(sid) = s.try_id(vm, resource, HostClass::GpuSampler) else {
-                return Ok(Err(format!("Binding {binding} expects a GPUSampler resource")));
+                return Err(format!("Binding {binding} expects a GPUSampler resource"));
             };
             let Some(samp) = s.samplers.get(&sid) else {
-                return Ok(Err(format!("Binding {binding}: unknown GPUSampler")));
+                return Err(format!("Binding {binding}: unknown GPUSampler"));
             };
-            if samp.device_id != dev_id || comparison != samp.desc.compare.is_some() {
-                return Ok(Err(format!("Binding {binding}: sampler device or comparison mode mismatch")));
+            if !samp.valid || samp.device_id != dev_id || comparison != samp.desc.compare.is_some() {
+                return Err(format!("Binding {binding}: an invalid sampler, of another device, or a comparison mode mismatch"));
             }
-            Ok(Ok(ResolvedBindEntry {
-                binding,
-                has_dynamic_offset: false,
+            let d = &samp.desc;
+            let filtering = [d.mag_filter, d.min_filter, d.mipmap_filter].contains(&GpuFilterMode::Linear);
+            if non_filtering && filtering {
+                return Err(format!("Binding {binding}: a \"non-filtering\" binding takes no filtering sampler"));
+            }
+            Ok(ResolvedBindEntry {
                 dyn_bounds: None,
-                resource: ResolvedBindResource::Sampler(samp.desc),
-            }))
+                resource: GpuResourceBinding::Sampler { group: 0, binding, sampler: samp.desc },
+            })
         }),
-        GpuBindingType::Texture { dimension, sample_type, multisampled } => with_state(cx, |vm, s| {
-            let Some(vid) = s.try_id(vm, resource, HostClass::GpuTextureView) else {
-                return Ok(Err(format!("Binding {binding} expects a GPUTextureView resource")));
-            };
-            let Some(v) = s.texture_views.get(&vid) else {
-                return Ok(Err(format!("Binding {binding}: unknown GPUTextureView")));
-            };
-            if v.device_id != dev_id || !v.texture_usage.contains(GpuTextureUsage::TEXTURE_BINDING) {
-                return Ok(Err(format!("Binding {binding}: texture lacks TEXTURE_BINDING usage")));
-            }
-            if v.dimension != dimension || (v.sample_count > 1) != multisampled {
-                return Ok(Err(format!("Binding {binding}: texture dimension/multisample mismatch")));
-            }
-            if sample_type == GpuTextureSampleType::Depth && !v.format.has_depth() {
-                return Ok(Err(format!("Binding {binding}: depth texture expected")));
-            }
-            let texture = match v.backing { TextureBacking::DeviceTexture(tid) => tid, _ => GpuTextureId(0) };
-            Ok(Ok(ResolvedBindEntry {
-                binding,
-                has_dynamic_offset: false,
-                dyn_bounds: None,
-                resource: ResolvedBindResource::Texture {
-                    texture,
-                    base_mip: v.base_mip_level,
-                    mip_count: v.mip_level_count,
-                    base_layer: v.base_array_layer,
-                    layer_count: v.array_layer_count,
-                    dimension: v.dimension,
-                },
-            }))
-        }),
-        GpuBindingType::StorageTexture { format, dimension, .. } => with_state(cx, |vm, s| {
-            let Some(vid) = s.try_id(vm, resource, HostClass::GpuTextureView) else {
-                return Ok(Err(format!("Binding {binding} expects a storage GPUTextureView resource")));
-            };
-            let Some(v) = s.texture_views.get(&vid) else {
-                return Ok(Err(format!("Binding {binding}: unknown GPUTextureView")));
-            };
-            if v.device_id != dev_id || !v.texture_usage.contains(GpuTextureUsage::STORAGE_BINDING) {
-                return Ok(Err(format!("Binding {binding}: texture lacks STORAGE_BINDING usage")));
-            }
-            if v.format != format || v.dimension != dimension {
-                return Ok(Err(format!("Binding {binding}: storage texture format/dimension mismatch")));
-            }
-            let texture = match v.backing { TextureBacking::DeviceTexture(tid) => tid, _ => GpuTextureId(0) };
-            Ok(Ok(ResolvedBindEntry {
-                binding,
-                has_dynamic_offset: false,
-                dyn_bounds: None,
-                resource: ResolvedBindResource::Texture {
-                    texture,
-                    base_mip: v.base_mip_level,
-                    mip_count: v.mip_level_count,
-                    base_layer: v.base_array_layer,
-                    layer_count: v.array_layer_count,
-                    dimension: v.dimension,
-                },
-            }))
-        }),
-    }
-}
-
-pub(crate) fn pick_entry_point<'a>(
-    entries: &'a [WgslEntryPointInfo],
-    stage: GpuShaderStage,
-    requested: Option<&str>,
-) -> Option<&'a WgslEntryPointInfo> {
-    if let Some(name) = requested {
-        entries.iter().find(|e| e.stage == stage && e.name == name)
-    } else {
-        entries.iter().find(|e| e.stage == stage)
-    }
-}
-
-pub(crate) fn synthesize_auto_layouts(
-    stages: &[(&[WgslEntryPointInfo], GpuShaderStage, Option<&str>)],
-) -> (Vec<Vec<GpuBindGroupLayoutEntry>>, FlattenedBindingMap) {
-    let mut merged: BTreeMap<u32, BTreeMap<u32, GpuBindGroupLayoutEntry>> = BTreeMap::new();
-    let mut max_group: Option<u32> = None;
-
-    for &(entries, stage, req_name) in stages {
-        if let Some(ep) = pick_entry_point(entries, stage, req_name) {
-            for (group, group_entries) in &ep.bind_groups {
-                max_group = Some(max_group.map_or(*group, |m| m.max(*group)));
-                let gmap = merged.entry(*group).or_default();
-                for &entry in group_entries {
-                    gmap.entry(entry.binding)
-                        .and_modify(|existing| {
-                            existing.visibility = existing.visibility.union(entry.visibility).union(stage);
-                        })
-                        .or_insert(GpuBindGroupLayoutEntry {
-                            binding: entry.binding,
-                            visibility: entry.visibility.union(stage),
-                            ty: entry.ty,
-                        });
+        GpuBindingType::Texture { dimension, sample_type, multisampled } => {
+            resolve_texture(cx, dev_id, binding, resource, GpuTextureUsage::TEXTURE_BINDING, |v| {
+                if v.dimension != dimension || (v.sample_count > 1) != multisampled {
+                    return Err(format!("Binding {binding}: texture dimension/multisample mismatch"));
                 }
-            }
+                if !format_caps::binds_as(v.format, v.aspect, sample_type, feat) {
+                    return Err(format!("Binding {binding}: a {:?} view does not bind as sample type {sample_type:?}", v.format));
+                }
+                let external_format = matches!(v.format, GpuTextureFormat::Rgba8Unorm | GpuTextureFormat::Bgra8Unorm | GpuTextureFormat::Rgba16Float);
+                if external && (v.mip_level_count != 1 || !external_format) {
+                    return Err(format!("Binding {binding}: an external texture view has one mip level and format rgba8unorm, bgra8unorm or rgba16float"));
+                }
+                Ok(Some(v.format))
+            })
+        }
+        GpuBindingType::StorageTexture { format, dimension, .. } => {
+            resolve_texture(cx, dev_id, binding, resource, GpuTextureUsage::STORAGE_BINDING, |v| {
+                if v.format != format || v.dimension != dimension || v.mip_level_count != 1 {
+                    return Err(format!("Binding {binding}: storage texture format/dimension mismatch, or more than one mip level"));
+                }
+                Ok(None)
+            })
         }
     }
-
-    let group_count = max_group.map_or(0, |m| m + 1);
-    let mut groups = Vec::with_capacity(group_count as usize);
-    let mut flat_input = Vec::with_capacity(group_count as usize);
-    for g in 0..group_count {
-        let entries: Vec<GpuBindGroupLayoutEntry> = merged.remove(&g).map(|m| m.into_values().collect()).unwrap_or_default();
-        flat_input.push((g, entries.clone()));
-        groups.push(entries);
-    }
-    (groups, FlattenedBindingMap::build(&flat_input))
 }
 
-pub(crate) fn explicit_layout_groups(
-    state: &WebGpuHostState,
-    pl_id: u64,
-) -> (Vec<Vec<GpuBindGroupLayoutEntry>>, FlattenedBindingMap) {
-    let groups = state.pipeline_layouts.get(&pl_id).map(|p| p.group_entries.clone()).unwrap_or_default();
-    let flat_input: Vec<(u32, Vec<GpuBindGroupLayoutEntry>)> =
-        groups.iter().enumerate().map(|(g, e)| (g as u32, e.clone())).collect();
-    (groups, FlattenedBindingMap::build(&flat_input))
+/// WebIDL conversion may throw. Resource validation produces a deferred device error instead.
+fn resolve_resource(
+    cx: &mut JsContext<'_>,
+    check: impl FnOnce(&Vm, &WebGpuHostState) -> Result<ResolvedBindEntry, String>,
+) -> JsResult<Result<ResolvedBindEntry, String>> {
+    with_state(cx, |vm, s| Ok(check(vm, s)))
 }
 
-fn bgl_get_label(cx: &mut JsContext<'_>, this: JsValue, _: &[JsValue]) -> JsResult<JsValue> {
-    with_state(cx, |vm, s| {
-        let id = s.receiver_id(vm, this, HostClass::GpuBindGroupLayout)?;
-        let l = s.bind_group_layouts.get(&id).map_or("", |x| x.label.as_str()).to_string();
-        Ok(vm.new_string(&l))
+fn resolve_texture(
+    cx: &mut JsContext<'_>, dev_id: u64, binding: u32, resource: JsValue, usage: GpuTextureUsage,
+    validate: impl FnOnce(&TextureViewState) -> Result<Option<GpuTextureFormat>, String>,
+) -> JsResult<Result<ResolvedBindEntry, String>> {
+    resolve_resource(cx, |vm, s| {
+        let v = resource_view(vm, s, resource)
+            .ok_or_else(|| format!("Binding {binding} expects a GPUTextureView or GPUTexture resource"))?;
+        if !v.valid || v.device_id != dev_id || !v.texture_usage.contains(usage) {
+            let name = if usage == GpuTextureUsage::TEXTURE_BINDING { "TEXTURE_BINDING" } else { "STORAGE_BINDING" };
+            return Err(format!("Binding {binding}: an invalid view, of another device, or without {name} usage"));
+        }
+        let sampled_format = validate(&v)?;
+        let TextureBacking::DeviceTexture(texture) = v.backing else {
+            return Err(format!("Binding {binding}: a canvas texture cannot be bound"));
+        };
+        Ok(ResolvedBindEntry {
+            dyn_bounds: None,
+            resource: GpuResourceBinding::Texture {
+                group: 0,
+                binding,
+                sampled_format,
+                texture,
+                base_mip: v.base_mip_level,
+                mip_count: v.mip_level_count,
+                base_layer: v.base_array_layer,
+                layer_count: v.array_layer_count,
+                dimension: v.dimension,
+            },
+        })
     })
-}
-fn bgl_set_label(cx: &mut JsContext<'_>, this: JsValue, args: &[JsValue]) -> JsResult<JsValue> {
-    let t = cx.to_string(arg(args, 0))?.to_string();
-    with_state(cx, |vm, s| {
-        let id = s.receiver_id(vm, this, HostClass::GpuBindGroupLayout)?;
-        if let Some(x) = s.bind_group_layouts.get_mut(&id) { x.label = t; }
-        Ok(JsValue::UNDEFINED)
-    })
-}
-fn pl_get_label(cx: &mut JsContext<'_>, this: JsValue, _: &[JsValue]) -> JsResult<JsValue> {
-    with_state(cx, |vm, s| {
-        let id = s.receiver_id(vm, this, HostClass::GpuPipelineLayout)?;
-        let l = s.pipeline_layouts.get(&id).map_or("", |x| x.label.as_str()).to_string();
-        Ok(vm.new_string(&l))
-    })
-}
-fn pl_set_label(cx: &mut JsContext<'_>, this: JsValue, args: &[JsValue]) -> JsResult<JsValue> {
-    let t = cx.to_string(arg(args, 0))?.to_string();
-    with_state(cx, |vm, s| {
-        let id = s.receiver_id(vm, this, HostClass::GpuPipelineLayout)?;
-        if let Some(x) = s.pipeline_layouts.get_mut(&id) { x.label = t; }
-        Ok(JsValue::UNDEFINED)
-    })
-}
-fn bg_get_label(cx: &mut JsContext<'_>, this: JsValue, _: &[JsValue]) -> JsResult<JsValue> {
-    with_state(cx, |vm, s| {
-        let id = s.receiver_id(vm, this, HostClass::GpuBindGroup)?;
-        let l = s.bind_groups.get(&id).map_or("", |x| x.label.as_str()).to_string();
-        Ok(vm.new_string(&l))
-    })
-}
-fn bg_set_label(cx: &mut JsContext<'_>, this: JsValue, args: &[JsValue]) -> JsResult<JsValue> {
-    let t = cx.to_string(arg(args, 0))?.to_string();
-    with_state(cx, |vm, s| {
-        let id = s.receiver_id(vm, this, HostClass::GpuBindGroup)?;
-        if let Some(x) = s.bind_groups.get_mut(&id) { x.label = t; }
-        Ok(JsValue::UNDEFINED)
-    })
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn deterministic_group_binding_flattening() {
-        let groups = vec![
-            (
-                1,
-                vec![
-                    GpuBindGroupLayoutEntry {
-                        binding: 2,
-                        visibility: GpuShaderStage::FRAGMENT,
-                        ty: GpuBindingType::UniformBuffer { has_dynamic_offset: false, min_binding_size: 0 },
-                    },
-                    GpuBindGroupLayoutEntry {
-                        binding: 0,
-                        visibility: GpuShaderStage::FRAGMENT,
-                        ty: GpuBindingType::Sampler { comparison: false, non_filtering: false },
-                    },
-                ],
-            ),
-            (
-                0,
-                vec![
-                    GpuBindGroupLayoutEntry {
-                        binding: 5,
-                        visibility: GpuShaderStage::VERTEX,
-                        ty: GpuBindingType::UniformBuffer { has_dynamic_offset: false, min_binding_size: 0 },
-                    },
-                    GpuBindGroupLayoutEntry {
-                        binding: 1,
-                        visibility: GpuShaderStage::FRAGMENT,
-                        ty: GpuBindingType::Texture {
-                            dimension: GpuTextureViewDimension::D2,
-                            sample_type: GpuTextureSampleType::Float,
-                            multisampled: false,
-                        },
-                    },
-                ],
-            ),
-        ];
-        let flat = FlattenedBindingMap::build(&groups);
-        assert_eq!(flat.uniform_slots.get(&(0, 5)), Some(&0));
-        assert_eq!(flat.uniform_slots.get(&(1, 2)), Some(&1));
-        assert_eq!(flat.texture_slots.get(&(0, 1)), Some(&0));
-        assert_eq!(flat.sampler_slots.get(&(1, 0)), Some(&0));
-    }
 }

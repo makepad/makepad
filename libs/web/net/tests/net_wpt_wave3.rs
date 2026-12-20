@@ -29,6 +29,7 @@ fn mock_route(
         &url(address),
         RawHttpResponse {
             status,
+            status_text: None,
             headers: headers(fields),
             body: body.into(),
         },
@@ -192,14 +193,14 @@ fn url_ipv6_serialization_path_caret_and_search_params() {
         assert_eq!(url(input).as_str(), expected, "IPv6 {input}");
     }
 
-    // WHATWG URL §1.3: `^` is NOT in the path percent-encode set, but IS in userinfo.
+    // WHATWG URL §1.3: `^` is in the path percent-encode set, and so in userinfo.
     assert_eq!(
         url("https://example.test/a^b/c").as_str(),
-        "https://example.test/a^b/c"
+        "https://example.test/a%5Eb/c"
     );
     assert_eq!(
         url("https://u^1:p^2@example.test/a^b").as_str(),
-        "https://u%5E1:p%5E2@example.test/a^b"
+        "https://u%5E1:p%5E2@example.test/a%5Eb"
     );
 
     // UrlSearchParams::has_value and delete_value (WHATWG URL Living Standard).
@@ -341,14 +342,15 @@ fn cors_duplicate_headers_mime_and_max_age_hardening() {
         ("Access-Control-Allow-Headers", "accept, content-type"),
     ];
 
-    // 1. Two 80-byte `Accept` headers combine to 162 bytes (> 128), requiring preflight!
+    // 1. A combined value is one list entry. Separate entries have their own
+    // 128-byte limits and share the 1024-byte budget across names.
     let mut mock = MockTransport::default();
     mock_route(&mut mock, "OPTIONS", target, 204, &cors_ok, b"");
     mock_route(&mut mock, "GET", target, 200, &cors_ok, b"ok");
     let mut client = FetchClient::new(mock);
     let mut req = FetchRequest::cors(url(target), origin.clone());
     let piece = "a".repeat(80);
-    req.headers = headers(&[("Accept", &piece), ("Accept", &piece)]);
+    req.headers = headers(&[("Accept", &format!("{piece}, {piece}"))]);
     assert_eq!(client.fetch(req).unwrap().body, b"ok");
     let methods: Vec<String> = client
         .transport
@@ -358,20 +360,38 @@ fn cors_duplicate_headers_mime_and_max_age_hardening() {
         .collect();
     assert_eq!(methods, vec!["OPTIONS", "GET"], "combined Accept > 128 bytes must preflight");
 
-    // 2. Duplicate `Content-Type: text/plain` combines to `text/plain, text/plain`,
-    // which is NOT a safelisted MIME essence and must trigger preflight.
-    let mut mock = MockTransport::default();
-    mock_route(&mut mock, "OPTIONS", target, 204, &cors_ok, b"");
-    mock_route(&mut mock, "POST", target, 200, &cors_ok, b"ok");
-    let mut client = FetchClient::new(mock);
-    let mut req = FetchRequest::cors(url(target), origin.clone());
-    req.method = "POST".into();
-    req.headers = headers(&[
-        ("Content-Type", "text/plain"),
-        ("Content-Type", "text/plain"),
-    ]);
-    assert_eq!(client.fetch(req).unwrap().body, b"ok");
-    assert_eq!(client.transport.requests()[0].method, "OPTIONS");
+    for (count, size, preflight) in [(2, 80, false), (8, 128, false), (9, 114, true), (1, 129, true)] {
+        let mut mock = MockTransport::default();
+        mock_route(&mut mock, "OPTIONS", target, 204, &cors_ok, b"");
+        mock_route(&mut mock, "GET", target, 200, &cors_ok, b"ok");
+        let mut client = FetchClient::new(mock);
+        let mut req = FetchRequest::cors(url(target), origin.clone());
+        let values = vec!["a".repeat(size); count];
+        req.headers = values.iter().map(|value| ("Accept".into(), value.clone())).collect();
+        assert_eq!(client.fetch(req).unwrap().body, b"ok");
+        let sent = client.transport.requests();
+        assert_eq!(sent.len(), 1 + usize::from(preflight));
+        assert_eq!(sent[0].method, if preflight { "OPTIONS" } else { "GET" });
+        let accept = sent.last().unwrap().headers.iter().find(|(k, _)| k.eq_ignore_ascii_case("accept")).unwrap();
+        assert_eq!(accept.1, values.join(", "));
+    }
+
+    // 2. A combined Content-Type is not a safelisted MIME essence. An unsafe
+    // entry also forces preflight even when followed by a safelisted entry.
+    for fields in [
+        headers(&[("Content-Type", "text/plain, text/plain")]),
+        headers(&[("Content-Type", "application/json"), ("Content-Type", "text/plain")]),
+    ] {
+        let mut mock = MockTransport::default();
+        mock_route(&mut mock, "OPTIONS", target, 204, &cors_ok, b"");
+        mock_route(&mut mock, "POST", target, 200, &cors_ok, b"ok");
+        let mut client = FetchClient::new(mock);
+        let mut req = FetchRequest::cors(url(target), origin.clone());
+        req.method = "POST".into();
+        req.headers = fields;
+        assert_eq!(client.fetch(req).unwrap().body, b"ok");
+        assert_eq!(client.transport.requests()[0].method, "OPTIONS");
+    }
 
     // 3. Invalid MIME `text/plain/extra` must trigger preflight.
     let mut mock = MockTransport::default();

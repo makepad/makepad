@@ -4,7 +4,7 @@
 #![forbid(unsafe_code)]
 
 use super::ext_prop;
-use crate::anim_interp::{mix_lp, mix_view_box, positive};
+use crate::anim_interp::{lerp, mix_lp, mix_view_box, positive, Blend};
 use makepad_web_css::tokenizer::serialize;
 use makepad_web_css::{parse_inline_style, CalcNode, ComputedStyle, Declaration, LengthOrAuto, LengthPercentage, PropId};
 use std::sync::Arc;
@@ -111,34 +111,36 @@ pub(crate) fn keyframe_composite(decls: &[Declaration]) -> Option<CompositeOp> {
         .find_map(|d| parse_composite_str(&serialize(&d.value)))
 }
 
-pub(crate) const SIZE_PROPS: [P; 7] = [P::Width, P::Height, P::MinWidth, P::MinHeight, P::MaxWidth, P::MaxHeight, P::FlexBasis];
-
-pub(crate) fn size_pair_needs_basis(id: P, a: &ComputedStyle, b: &ComputedStyle) -> bool {
-    ext_prop(a, id).is_some() || ext_prop(b, id).is_some()
-        || ![a, b].iter().all(|s| matches!(match id {
-            P::Width => &s.box_style.width, P::Height => &s.box_style.height,
-            P::MinWidth => &s.box_style.min_width, P::MinHeight => &s.box_style.min_height,
-            P::MaxWidth => &s.box_style.max_width, P::MaxHeight => &s.box_style.max_height,
-            _ => &s.box_style.flex_basis,
-        }, LengthOrAuto::Length(_)))
+/// Transitions operate on range-checked computed endpoints. A keyframe can
+/// retain infinity inside its interpolated calculation.
+#[derive(Clone, Copy)]
+pub(crate) enum Progress {
+    Keyframe(f32),
+    Transition(f32),
 }
 
-/// The `stretch(<length-percentage>)` lengths of a sizing property's two endpoints, which
-/// interpolate like the lengths themselves (CSS Sizing 4 §3.1.1).
-pub(crate) fn stretch_pair<'a>(id: P, a: &'a ComputedStyle, b: &'a ComputedStyle)
-    -> Option<(&'a makepad_web_css::LengthPercentage, &'a makepad_web_css::LengthPercentage)> {
-    match (size_value(&a.box_style, id)?, size_value(&b.box_style, id)?) {
-        (LengthOrAuto::Stretch(Some(x)), LengthOrAuto::Stretch(Some(y))) => Some((x, y)),
-        _ => None,
+impl Progress {
+    pub(super) fn fraction(self) -> f32 {
+        match self { Self::Keyframe(p) | Self::Transition(p) => p }
+    }
+
+    fn endpoint(self, value: f32) -> f32 {
+        match self {
+            Self::Keyframe(_) => value,
+            Self::Transition(_) if value.is_nan() => 0.,
+            Self::Transition(_) => value.clamp(f32::MIN, f32::MAX),
+        }
     }
 }
 
-fn size_value(s: &makepad_web_css::BoxStyle, id: P) -> Option<&LengthOrAuto> {
-    Some(match id {
-        P::Width => &s.width, P::Height => &s.height, P::MinWidth => &s.min_width, P::MinHeight => &s.min_height,
-        P::MaxWidth => &s.max_width, P::MaxHeight => &s.max_height, P::FlexBasis => &s.flex_basis,
-        _ => return None,
-    })
+pub(super) fn length_interpolable(id: P, a: &ComputedStyle, b: &ComputedStyle) -> Option<bool> {
+    use LengthOrAuto::{Length, Stretch};
+    let pair = (a.box_style.box_length(id)?, b.box_style.box_length(id)?);
+    let lengths = matches!(pair, (Length(_), Length(_)));
+    if !id.is_box_size() { return Some(lengths); }
+    Some((lengths && ext_prop(a, id).is_none() && ext_prop(b, id).is_none())
+        || matches!(pair, (Stretch(Some(_)), Stretch(Some(_))))
+        || a.interpolate_size_css(id, b, ext_prop(b, P::InterpolateSize) == Some("allow-keywords"), 0.5).is_some())
 }
 
 pub(crate) fn mix_sizing_extra(id: P, a: &ComputedStyle, b: &ComputedStyle, p: f32) -> Option<String> {
@@ -155,51 +157,51 @@ pub(crate) fn mix_sizing_extra(id: P, a: &ComputedStyle, b: &ComputedStyle, p: f
     Some(format!("{prefix}{}px", positive(x, y, p)))
 }
 
-pub(crate) fn mix_size_opt(a: &LengthOrAuto, b: &LengthOrAuto, p: f32, nonnegative: bool) -> LengthOrAuto {
-    match (a, b) {
-        (LengthOrAuto::Length(x), LengthOrAuto::Length(y)) => LengthOrAuto::Length(mix_lp(x, y, p, nonnegative)),
-        _ => if p < 0.5 { a.clone() } else { b.clone() },
-    }
-}
-
-pub(crate) fn sample_size_basis(prop: P, a: &ComputedStyle, b: &ComputedStyle, p: f32,
-    transition: bool, out: &mut ComputedStyle) -> bool {
-    if SIZE_PROPS.contains(&prop) && size_pair_needs_basis(prop, a, b) {
-        // A transition uses the after-change `interpolate-size`; an animation's keyframes
-        // carry the element's own value (CSS Values 5 §8.1.1).
-        let _ = transition;
-        if let Some((x, y)) = stretch_pair(prop, a, b) {
-            let mixed = LengthOrAuto::Stretch(Some(mix_lp(x, y, p, true)));
-            let bs = &mut out.box_style;
-            match prop {
-                P::Width => bs.width = mixed, P::Height => bs.height = mixed,
-                P::MinWidth => bs.min_width = mixed, P::MinHeight => bs.min_height = mixed,
-                P::MaxWidth => bs.max_width = mixed, P::MaxHeight => bs.max_height = mixed,
-                _ => bs.flex_basis = mixed,
-            }
+pub(super) fn sample_box_length(prop: P, a: &ComputedStyle, b: &ComputedStyle, progress: Progress, out: &mut ComputedStyle) -> bool {
+    use LengthOrAuto::{Length, Stretch};
+    let size = prop.is_box_size();
+    if !size && !matches!(prop, P::Top | P::Right | P::Bottom | P::Left) { return false; }
+    let x = a.box_style.box_length(prop).expect("size or inset");
+    let y = b.box_style.box_length(prop).expect("size or inset");
+    let p = progress.fraction();
+    let blend = Blend::Mix(p);
+    if size && (ext_prop(a, prop).is_some() || ext_prop(b, prop).is_some() || !matches!((x, y), (Length(_), Length(_)))) {
+        // stretch(<length-percentage>) interpolates its argument (CSS Sizing 4 §3.1.1).
+        if let (Stretch(Some(x)), Stretch(Some(y))) = (x, y) {
+            *out.box_style.box_length_mut(prop).expect("size") = Stretch(Some(mix_lp(x, y, p, true)));
             // The stored text would shadow the interpolated value when serialized.
-            if let Some(ext) = bs.ext.as_mut() { ext.set_extra(prop, None); }
+            if let Some(ext) = out.box_style.ext.as_mut() { ext.set_extra(prop, None); }
             return true;
         }
+        // A transition uses the after-change interpolate-size. Animation
+        // keyframes carry the element's own value (CSS Values 5 §8.1.1).
         let allow = ext_prop(b, P::InterpolateSize) == Some("allow-keywords");
         if let Some(css) = a.interpolate_size_css(prop, b, allow, p) {
             if out.box_style.set_calc_size(prop, &makepad_web_css::tokenize(&css), &Default::default()) { return true; }
         }
-        let value = ext_prop(if p < 0.5 { a } else { b }, prop).map(str::to_owned);
+        let value = ext_prop(blend.pick(a, b), prop).map(str::to_owned);
         if value.is_some() || out.box_style.ext.is_some() {
             out.box_style.ext.get_or_insert_with(Default::default).set_extra(prop, value);
         }
     }
-    false
+    let value = match (x, y) {
+        (Length(LengthPercentage::Px(x)), Length(LengthPercentage::Px(y))) if !x.is_finite() || !y.is_finite() => {
+            let v = lerp(progress.endpoint(*x), progress.endpoint(*y), p);
+            LengthOrAuto::px(if size { v.max(0.) } else { v })
+        }
+        _ if size => blend.size(x, y, true),
+        _ => return false,
+    };
+    *out.box_style.box_length_mut(prop).expect("size or inset") = value;
+    true
 }
-
 
 /// Adds two sizing values when one is an intrinsic keyword (or a `calc-size()`
 /// of one) and the other a length, which `interpolate-size: allow-keywords`
 /// makes possible: `fit-content` + `100px` is `calc-size(fit-content, 100px + size)`
 /// (CSS Values 5 §8.1.1). Returns `false` when ordinary length addition applies.
 pub(crate) fn composite_size_value(id: P, underlying: &ComputedStyle, value: &ComputedStyle, out: &mut ComputedStyle) -> bool {
-    if !SIZE_PROPS.contains(&id) || ext_prop(value, P::InterpolateSize) != Some("allow-keywords") {
+    if !id.is_box_size() || ext_prop(value, P::InterpolateSize) != Some("allow-keywords") {
         return false;
     }
     let css = |s: &ComputedStyle| makepad_web_css::serialize_computed_property(s, None, None, Default::default(), id.name());
@@ -237,6 +239,22 @@ mod tests {
             RuntimeEvent::Page(PageEvent::EvalResult { ok: true, value, .. }) => Some(value),
             _ => None,
         })
+    }
+
+    #[test]
+    fn computed_and_keyframe_lengths_clamp_at_different_stages() {
+        use super::{sample_box_length, ComputedStyle, LengthOrAuto, Progress, P};
+        let (mut a, mut b, mut out) = (ComputedStyle::default(), ComputedStyle::default(), ComputedStyle::default());
+        a.box_style.width = LengthOrAuto::px(f32::INFINITY);
+        b.box_style.width = LengthOrAuto::px(0.);
+        a.box_style.pos_mut().inset.left = LengthOrAuto::px(f32::NEG_INFINITY);
+        b.box_style.pos_mut().inset.left = LengthOrAuto::px(0.);
+        for (progress, expected) in [(Progress::Transition(0.5), f32::MAX * 0.5), (Progress::Keyframe(0.5), f32::MAX)] {
+            assert!(sample_box_length(P::Width, &a, &b, progress, &mut out));
+            assert!(sample_box_length(P::Left, &a, &b, progress, &mut out));
+            assert_eq!(out.box_style.width, LengthOrAuto::px(expected));
+            assert_eq!(out.box_style.pos.inset.left, LengthOrAuto::px(-expected));
+        }
     }
 
     #[test]

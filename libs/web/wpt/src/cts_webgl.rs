@@ -331,11 +331,37 @@ pub fn cases(tests: &[WebglTest], major: u32) -> Vec<CtsCase> {
     tests.iter().map(|t| CtsCase { id: t.path.clone(), dir: dir_of(&t.path), url_path: with_query_param(&t.path, &param), skip: None }).collect()
 }
 
+/// Live WebGL contexts one origin may hold during a CTS run before the oldest is evicted.
+pub const DEFAULT_WEBGL_CONTEXTS_PER_ORIGIN: u32 = 32;
+
+/// The JS op budget WebGL CTS pages get unless `--ops-budget` names one. Pages such as
+/// `uninitialized-test-2` and `multisample-corruption` compare whole readbacks pixel by pixel in
+/// page JavaScript; the wall-clock `--timeout-ms` still bounds every page.
+pub const DEFAULT_WEBGL_JS_OPS_BUDGET: u64 = 10_000_000_000;
+
+/// The wall-clock bound a WebGL CTS page gets unless `--timeout-ms` names one: the pages that
+/// compare readbacks in page JavaScript run for minutes. A page with nothing left to run still
+/// ends at once.
+pub const DEFAULT_WEBGL_TIMEOUT: Duration = Duration::from_secs(300);
+
+/// `config` with the WebGL suite's JS op budget and per-origin context cap unless the caller set
+/// them, and with `<video>` decoding on.
+pub fn webgl_run_config(config: &CtsRunConfig) -> CtsRunConfig {
+    let contexts = DEFAULT_WEBGL_CONTEXTS_PER_ORIGIN.saturating_mul(config.threads.max(1) as u32);
+    CtsRunConfig {
+        js_ops_budget: Some(config.js_ops_budget.unwrap_or(DEFAULT_WEBGL_JS_OPS_BUDGET)),
+        gpu_contexts_per_origin: Some(config.gpu_contexts_per_origin.unwrap_or(contexts)),
+        decode_media: true,
+        ..config.clone()
+    }
+}
+
 /// Runs `cases` on a server for `tests_root` plus `files` and scores them.
 pub fn run_cases(suite: &str, cases: &[CtsCase], tests_root: Option<PathBuf>, files: VirtualFiles, config: &CtsRunConfig) -> Result<CtsReport, String> {
-    let serve = CtsServeConfig { root: tests_root, files, html_prelude: Some(BRIDGE_JS.into()), substitute: false };
-    let grace = config.idle_grace;
-    run_suite(suite, cases, serve, config, &|s, case, deadline| run_case(s, case, deadline, grace))
+    let serve = CtsServeConfig { root: tests_root, files, html_prelude: Some(BRIDGE_JS.into()), wptserve: false };
+    let cfg = webgl_run_config(config);
+    let grace = cfg.idle_grace;
+    run_suite(suite, cases, serve, &cfg, &|s, case, deadline| run_case(s, case, deadline, grace))
 }
 
 /// `--suite webgl1|webgl2 --root <webgl cts checkout>`.

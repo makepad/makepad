@@ -6,7 +6,7 @@ use std::sync::OnceLock;
 /// The immediate operands an instruction reads after its mnemonic.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Imm {
-    None, Block, Else, End, Label, BrTable, Func, CallIndirect, Local, Global,
+    None, Block, Else, End, Label, BrTable, Func, CallIndirect, Local, Global, Tag,
     /// Optional table index (default 0).
     Table, TableCopy, TableInit, Elem,
     /// Optional memory index (default 0).
@@ -16,9 +16,10 @@ pub enum Imm {
     /// A memarg followed by a lane index.
     MemArgLane(u32),
     I32, I64, F32, F64, V128, Shuffle, Lane, Select, RefNull, Type,
+    Field, ArrayFixed, ArrayData, ArrayElem, ArrayCopy, Cast, BrCast,
 }
 
-/// Opcode prefix: none, 0xfc (misc) or 0xfd (vector).
+/// Opcode prefix: none, 0xfb (GC), 0xfc (misc) or 0xfd (vector).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Op { pub prefix: u8, pub code: u32, pub imm: Imm, pub feature: Option<&'static str> }
 
@@ -39,14 +40,7 @@ const BASE: &[(&str, u8, Imm)] = &[
     ("local.get", 0x20, Local), ("local.set", 0x21, Local), ("local.tee", 0x22, Local),
     ("global.get", 0x23, Global), ("global.set", 0x24, Global), ("table.get", 0x25, Table),
     ("table.set", 0x26, Table),
-    ("i32.load", 0x28, MemArg(2)), ("i64.load", 0x29, MemArg(3)), ("f32.load", 0x2a, MemArg(2)),
-    ("f64.load", 0x2b, MemArg(3)), ("i32.load8_s", 0x2c, MemArg(0)), ("i32.load8_u", 0x2d, MemArg(0)),
-    ("i32.load16_s", 0x2e, MemArg(1)), ("i32.load16_u", 0x2f, MemArg(1)), ("i64.load8_s", 0x30, MemArg(0)),
-    ("i64.load8_u", 0x31, MemArg(0)), ("i64.load16_s", 0x32, MemArg(1)), ("i64.load16_u", 0x33, MemArg(1)),
-    ("i64.load32_s", 0x34, MemArg(2)), ("i64.load32_u", 0x35, MemArg(2)), ("i32.store", 0x36, MemArg(2)),
-    ("i64.store", 0x37, MemArg(3)), ("f32.store", 0x38, MemArg(2)), ("f64.store", 0x39, MemArg(3)),
-    ("i32.store8", 0x3a, MemArg(0)), ("i32.store16", 0x3b, MemArg(1)), ("i64.store8", 0x3c, MemArg(0)),
-    ("i64.store16", 0x3d, MemArg(1)), ("i64.store32", 0x3e, MemArg(2)), ("memory.size", 0x3f, Mem),
+    ("memory.size", 0x3f, Mem),
     ("memory.grow", 0x40, Mem), ("i32.const", 0x41, I32), ("i64.const", 0x42, I64),
     ("f32.const", 0x43, F32), ("f64.const", 0x44, F64),
     ("ref.null", 0xd0, RefNull), ("ref.is_null", 0xd1, None), ("ref.func", 0xd2, Func),
@@ -54,10 +48,20 @@ const BASE: &[(&str, u8, Imm)] = &[
 
 /// Instructions from post-2.0 proposals the encoder supports: (name, opcode, imm, feature).
 const EXTRA: &[(&str, u8, Imm, &str)] = &[
+    ("throw", 0x08, Tag, "exceptions"), ("throw_ref", 0x0a, None, "exceptions"), ("try_table", 0x1f, Block, "exceptions"),
     ("return_call", 0x12, Func, "tail-call"), ("return_call_indirect", 0x13, CallIndirect, "tail-call"),
     ("call_ref", 0x14, Type, "function-references"), ("return_call_ref", 0x15, Type, "tail-call"),
     ("ref.eq", 0xd3, None, "gc"), ("ref.as_non_null", 0xd4, None, "function-references"),
     ("br_on_null", 0xd5, Label, "function-references"), ("br_on_non_null", 0xd6, Label, "function-references"),
+];
+
+/// Opcodes 0x28..=0x3e in order. The validator supplies the natural alignments.
+const MEMORY: &[&str] = &[
+    "i32.load", "i64.load", "f32.load", "f64.load",
+    "i32.load8_s", "i32.load8_u", "i32.load16_s", "i32.load16_u",
+    "i64.load8_s", "i64.load8_u", "i64.load16_s", "i64.load16_u", "i64.load32_s", "i64.load32_u",
+    "i32.store", "i64.store", "f32.store", "f64.store",
+    "i32.store8", "i32.store16", "i64.store8", "i64.store16", "i64.store32",
 ];
 
 /// Opcodes 0x45..=0xc4 in order.
@@ -82,6 +86,20 @@ const NUMERIC: &[&str] = &[
     "i32.extend8_s", "i32.extend16_s", "i64.extend8_s", "i64.extend16_s", "i64.extend32_s",
 ];
 
+/// 0xfb-prefixed instructions. Nullable tests and casts use the next opcode.
+const GC: &[(&str, u32, Imm)] = &[
+    ("struct.new", 0, Type), ("struct.new_default", 1, Type), ("struct.get", 2, Field),
+    ("struct.get_s", 3, Field), ("struct.get_u", 4, Field), ("struct.set", 5, Field),
+    ("array.new", 6, Type), ("array.new_default", 7, Type), ("array.new_fixed", 8, ArrayFixed),
+    ("array.new_data", 9, ArrayData), ("array.new_elem", 10, ArrayElem), ("array.get", 11, Type),
+    ("array.get_s", 12, Type), ("array.get_u", 13, Type), ("array.set", 14, Type),
+    ("array.len", 15, None), ("array.fill", 16, Type), ("array.copy", 17, ArrayCopy),
+    ("array.init_data", 18, ArrayData), ("array.init_elem", 19, ArrayElem),
+    ("ref.test", 20, Cast), ("ref.cast", 22, Cast), ("br_on_cast", 24, BrCast),
+    ("br_on_cast_fail", 25, BrCast), ("any.convert_extern", 26, None), ("extern.convert_any", 27, None),
+    ("ref.i31", 28, None), ("i31.get_s", 29, None), ("i31.get_u", 30, None),
+];
+
 /// 0xfc-prefixed instructions in opcode order.
 const MISC: &[(&str, Imm)] = &[
     ("i32.trunc_sat_f32_s", None), ("i32.trunc_sat_f32_u", None), ("i32.trunc_sat_f64_s", None),
@@ -93,7 +111,7 @@ const MISC: &[(&str, Imm)] = &[
 ];
 
 /// 0xfd-prefixed instructions: (opcode, name). Immediates follow from the opcode.
-const VECTOR: &[(u32, &str)] = &[
+const VECTOR: &[(u16, &str)] = &[
     (0, "v128.load"), (1, "v128.load8x8_s"), (2, "v128.load8x8_u"), (3, "v128.load16x4_s"),
     (4, "v128.load16x4_u"), (5, "v128.load32x2_s"), (6, "v128.load32x2_u"), (7, "v128.load8_splat"),
     (8, "v128.load16_splat"), (9, "v128.load32_splat"), (10, "v128.load64_splat"), (11, "v128.store"),
@@ -165,13 +183,13 @@ const VECTOR: &[(u32, &str)] = &[
     (0x113, "i32x4.relaxed_dot_i8x16_i7x16_add_s"),
 ];
 
-fn vector_imm(code: u32) -> Imm {
-    match code {
-        0 | 11 => MemArg(4),
-        1..=6 | 10 | 93 => MemArg(3),
-        7 => MemArg(0), 8 => MemArg(1), 9 | 92 => MemArg(2),
-        12 => V128, 13 => Shuffle, 21..=34 => Lane,
-        84..=91 => MemArgLane((code - 84) % 4),
+fn vector_imm(code: u16) -> Imm {
+    match (crate::simd::alignment(code), crate::simd::lane_count(code)) {
+        (Some(align), Some(_)) => MemArgLane(align),
+        (Some(align), _) => MemArg(align),
+        (_, Some(_)) => Lane,
+        _ if code == 12 => V128,
+        _ if code == 13 => Shuffle,
         _ => None,
     }
 }
@@ -186,15 +204,22 @@ fn table() -> &'static HashMap<&'static str, Op> {
         for &(name, code, imm, feature) in EXTRA {
             t.insert(name, Op { prefix: 0, code: u32::from(code), imm, feature: Some(feature) });
         }
+        for (code, &name) in (0x28..).zip(MEMORY) {
+            let imm = MemArg(crate::validate::memory_type(code).1);
+            t.insert(name, Op { prefix: 0, code: u32::from(code), imm, feature: Option::None });
+        }
         for (i, &name) in NUMERIC.iter().enumerate() {
             t.insert(name, Op { prefix: 0, code: 0x45 + i as u32, imm: None, feature: Option::None });
+        }
+        for &(name, code, imm) in GC {
+            t.insert(name, Op { prefix: 0xfb, code, imm, feature: Some("gc") });
         }
         for (i, &(name, imm)) in MISC.iter().enumerate() {
             t.insert(name, Op { prefix: 0xfc, code: i as u32, imm, feature: Option::None });
         }
         for &(code, name) in VECTOR {
             let feature = (code >= 0x100).then_some("relaxed-simd");
-            t.insert(name, Op { prefix: 0xfd, code, imm: vector_imm(code), feature });
+            t.insert(name, Op { prefix: 0xfd, code: u32::from(code), imm: vector_imm(code), feature });
         }
         t
     })
@@ -202,13 +227,10 @@ fn table() -> &'static HashMap<&'static str, Op> {
 
 pub fn lookup(name: &str) -> Option<Op> { table().get(name).copied() }
 
-/// Known instructions of proposals the encoder does not implement (GC, exceptions, threads,
+/// Known instructions of proposals the encoder does not implement (legacy exceptions, threads,
 /// stack switching). Their use is reported as unsupported, never as a malformed module.
 pub fn unsupported_proposal(name: &str) -> Option<&'static str> {
-    const GC: &[&str] = &["struct.", "array.", "ref.i31", "i31.", "ref.test", "ref.cast", "br_on_cast",
-        "any.convert_extern", "extern.convert_any"];
-    const EH: &[&str] = &["throw", "throw_ref", "try_table", "try", "catch", "catch_all", "rethrow", "delegate"];
-    if GC.iter().any(|p| name.starts_with(p)) { return Some("gc"); }
+    const EH: &[&str] = &["try", "rethrow", "delegate"];
     if EH.contains(&name) { return Some("exceptions"); }
     if name.contains(".atomic.") || name.starts_with("memory.atomic") || name == "atomic.fence" {
         return Some("threads");

@@ -37,12 +37,13 @@ fn main() -> Result<ExitCode, Box<dyn std::error::Error>> {
         return Err(format!("expected 260 .wast files, found {}", paths.len()).into());
     }
     let jit = Arc::new(RelaxWasmJit::new());
-    let (mut checks, mut passes, mut diffs) = (0, 0, 0);
+    let (mut checks, mut passes, mut diffs, mut directives) = (0, 0, 0, 0);
+    let mut failures = 0;
     for path in &paths {
         let src = fs::read(path)?;
         let a = run_script(&src);
         let b = run_script_with_jit(&src, Some(jit.clone()));
-        if a.fatal != b.fatal || a.checks.len() != b.checks.len() {
+        if a.fatal.is_some() || b.fatal.is_some() || a.checks.len() != b.checks.len() {
             eprintln!(
                 "{}: fatal {:?} / {:?}, check counts {} / {}",
                 path.display(),
@@ -65,7 +66,9 @@ fn main() -> Result<ExitCode, Box<dyn std::error::Error>> {
                 diffs += 1;
             }
         }
+        failures += a.checks.iter().filter(|c| c.status == Status::Fail).count();
         checks += a.checks.len();
+        directives += a.checks.iter().filter(|c| c.kind == "directive").count();
         passes += a.checks.iter().filter(|c| c.status == Status::Pass).count();
         println!("{}  {} checks  {} differences so far", path.strip_prefix(&root)?.display(), a.checks.len(), diffs);
     }
@@ -75,7 +78,8 @@ fn main() -> Result<ExitCode, Box<dyn std::error::Error>> {
         "compiled_funcs={} declined_funcs={} jit_calls={} interpreter_fallbacks={}",
         s.compiled_funcs, s.declined_funcs, s.jit_calls, s.interpreter_fallbacks
     );
-    let baseline_ok = paths.len() == 260 && passes >= 61_481 && checks >= 65_487;
+    // The full corpus has 65,452 checks. Successful registrations emit no directives.
+    let baseline_ok = paths.len() == 260 && passes == 65_452 && passes == checks && failures == 0 && directives == 0;
     Ok(if diffs == 0 && baseline_ok && s.compiled_funcs > 0 && s.jit_calls > 0 {
         ExitCode::SUCCESS
     } else {

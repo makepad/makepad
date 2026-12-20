@@ -12,5 +12,6 @@ video-codec = ["dep:makepad-platform-video"]
 makepad-web-types = { path = "../types" }
 makepad-webrtc = { path = "../../webrtc" }
 makepad-opus = { path = "../../opus" }
+makepad-lock-free = { path = "../../lock_free" }
 makepad-network = { path = "../../../platform/network" }
 makepad-platform-video = { path = "../../../platform/video", optional = true }

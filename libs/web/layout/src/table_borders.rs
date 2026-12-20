@@ -2,6 +2,7 @@
 
 use crate::box_tree::BoxNode;
 use crate::paintable::CollapsedSeg;
+use crate::table::vertical::Flow;
 use crate::table::Table;
 use makepad_web_types::{BorderStyle, Color, EdgeSizes, Rect};
 use std::ops::Range;
@@ -13,9 +14,9 @@ pub(crate) fn suppress_empty_cell_decoration(cell: &mut crate::paintable::Frag<'
         return;
     }
     let style = &mut std::sync::Arc::make_mut(&mut cell.style).box_style;
-    style.background_color = Color::TRANSPARENT;
-    style.background_images.clear();
-    style.border_style = [BorderStyle::None; 4];
+    style.paint_mut().background_color = Color::TRANSPARENT;
+    style.paint_mut().background_images.clear();
+    style.paint_mut().border_style = [BorderStyle::None; 4];
 }
 
 #[derive(Clone, Copy, Default, PartialEq)]
@@ -23,15 +24,22 @@ struct Slot {
     width: f32,
     style: BorderStyle,
     color: Color,
+    rank: u8,
 }
 
 impl Slot {
-    fn rank(self) -> u8 {
-        match self.style {
-            BorderStyle::Double => 4,
-            BorderStyle::Solid => 3,
-            BorderStyle::Dashed => 2,
-            BorderStyle::Dotted => 1,
+    fn rank(style: BorderStyle, relief: Option<&str>) -> u8 {
+        match style {
+            BorderStyle::Double => 8,
+            BorderStyle::Solid => match relief {
+                Some("ridge") => 4,
+                Some("outset") => 3,
+                Some("groove") => 2,
+                Some("inset") => 1,
+                _ => 7,
+            },
+            BorderStyle::Dashed => 6,
+            BorderStyle::Dotted => 5,
             BorderStyle::None | BorderStyle::Hidden => 0,
         }
     }
@@ -41,7 +49,7 @@ impl Slot {
         if other.style == BorderStyle::Hidden {
             *self = Self { width: 0.0, ..other };
         } else if self.style == BorderStyle::None || other.width > self.width
-            || (other.width == self.width && other.rank() > self.rank()) {
+            || (other.width == self.width && other.rank > self.rank) {
             *self = other;
         }
     }
@@ -69,29 +77,32 @@ impl EdgeGrid {
             {
                 continue;
             }
-            grid.offer_box(cell.node, cell.rows.clone(), cell.cols.clone());
-            // A row boundary underneath a rowspan isn't an edge of the grid.
+            grid.offer_box(cell.node, table.flow, cell.rows.clone(), cell.cols.clone());
+            // A row boundary underneath a rowspan isn't an edge of the grid,
+            // nor is a column boundary underneath a colspan.
+            let inside = Slot { style: BorderStyle::Hidden, ..Slot::default() };
             for line in &mut grid.horizontal[cell.rows.start + 1..cell.rows.end] {
-                line[cell.cols.clone()].fill(Slot { style: BorderStyle::Hidden, ..Slot::default() });
+                line[cell.cols.clone()].fill(inside);
+            }
+            for line in &mut grid.vertical[cell.cols.start + 1..cell.cols.end] {
+                line[cell.rows.clone()].fill(inside);
             }
         }
         for (r, row) in table.rows.iter().enumerate() {
             if !row.collapsed {
-                if let Some(node) = row.node {
-                    grid.offer_box(node, r..r + 1, 0..cols);
-                }
+                grid.offer_box(row.node, table.flow, r..r + 1, 0..cols);
             }
         }
         for group in &table.groups {
             if !group.collapsed {
-                grid.offer_box(group.node, group.rows.clone(), 0..cols);
+                grid.offer_box(group.node, table.flow, group.rows.clone(), 0..cols);
             }
         }
         for col in &table.cols {
             if !col.collapsed {
                 let c1 = col.cols.end.min(cols);
                 if col.cols.start < c1 {
-                    grid.offer_box(col.node, 0..rows, col.cols.start..c1);
+                    grid.offer_box(col.node, table.flow, 0..rows, col.cols.start..c1);
                 }
             }
         }
@@ -99,22 +110,25 @@ impl EdgeGrid {
             if !cg.collapsed {
                 let c1 = cg.cols.end.min(cols);
                 if cg.cols.start < c1 {
-                    grid.offer_box(cg.node, 0..rows, cg.cols.start..c1);
+                    grid.offer_box(cg.node, table.flow, 0..rows, cg.cols.start..c1);
                 }
             }
         }
-        grid.offer_box(node, 0..rows, 0..cols);
+        grid.offer_box(node, table.flow, 0..rows, 0..cols);
         grid
     }
 
-    fn offer_box(&mut self, node: &BoxNode<'_>, rows: Range<usize>, cols: Range<usize>) {
+    fn offer_box(&mut self, node: &BoxNode<'_>, flow: Flow, rows: Range<usize>, cols: Range<usize>) {
         if rows.is_empty() || cols.is_empty() { return }
         let bs = &node.style.box_style;
         let w = bs.border_width;
-        for (side, width) in [w.top, w.right, w.bottom, w.left].into_iter().enumerate() {
-            let style = bs.border_style[side];
+        let widths = [w.top, w.right, w.bottom, w.left];
+        // Slots are in the table's frame: its top, right, bottom and left.
+        for (side, physical) in flow.sides().into_iter().enumerate() {
+            let style = bs.paint.border_style[physical];
             if style == BorderStyle::None { continue }
-            let candidate = Slot { width, style, color: bs.border_color[side] };
+            let candidate = Slot { width: widths[physical], style, color: bs.paint.border_color[physical],
+                rank: Slot::rank(style, bs.border_relief(physical)) };
             let slots = match side {
                 0 => &mut self.horizontal[rows.start][cols.clone()],
                 1 => &mut self.vertical[cols.end][rows.clone()],
@@ -204,6 +218,20 @@ mod tests {
     use std::sync::Arc;
 
     #[test]
+    fn relief_borders_compete_by_computed_style_before_origin() {
+        let border = |relief, width| Slot { width, style: BorderStyle::Solid,
+            rank: Slot::rank(BorderStyle::Solid, relief), ..Slot::default() };
+        let mut winner = Slot::default();
+        for relief in [Some("inset"), Some("groove"), Some("outset"), Some("ridge"), None] {
+            let next = border(relief, 5.);
+            winner.offer(next);
+            assert_eq!(winner.rank, next.rank);
+        }
+        winner.offer(border(Some("inset"), 6.));
+        assert_eq!(winner.width, 6.);
+    }
+
+    #[test]
     fn collapsed_slots_resolve_spans_origins_hidden_and_style_before_merging() {
         use BorderStyle::{Dashed, Dotted, Double, Hidden, Solid};
         let node = |id, display, sides: &[(usize, f32, BorderStyle)], children| {
@@ -220,8 +248,8 @@ mod tests {
             for &(side, width, style) in sides {
                 let w = &mut bs.border_width;
                 *match side { 0 => &mut w.top, 1 => &mut w.right, 2 => &mut w.bottom, _ => &mut w.left } = width;
-                bs.border_style[side] = style;
-                bs.border_color[side] = Color::rgb(id as u8, 0, 0);
+                bs.paint_mut().border_style[side] = style;
+                bs.paint_mut().border_color[side] = Color::rgb(id as u8, 0, 0);
             }
             LayoutInputNode::element(id, "div", s, children)
         };
@@ -241,9 +269,9 @@ mod tests {
         assert_eq!(table.border_box.bottom() - grid.bottom(), 3., "outer bottom uses half the table border");
         assert_eq!(part(4).border_box.right() - part(4).padding_box.right(), 5., "span uses the larger half");
         for id in 1..=7 {
-            assert_eq!(part(id).style.box_style.border_style, [BorderStyle::None; 4]);
+            assert_eq!(part(id).style.box_style.paint.border_style, [BorderStyle::None; 4]);
         }
-        let edges = &table.collapsed_edges;
+        let edges = table.collapsed_edges();
         let edge = |source| edges.iter().find(|e| e.color.r == source).unwrap();
         assert_eq!(edge(2).rect, Rect::new(grid.x, grid.y - 4., grid.width, 8.), "two identical top slots merge");
         assert_eq!(edge(1).rect.y, grid.bottom() - 3.);
@@ -256,5 +284,35 @@ mod tests {
         assert_eq!((second.style, second.color.r, second.rect.width), (Double, 7, 10.));
         assert_eq!(winner(grid.right() - 2., grid.y).style, Double, "double beats solid at equal width");
         assert_eq!(winner(grid.right() - 2., part(6).border_box.y).color.r, 6, "row wins an exact group tie");
+    }
+
+    #[test]
+    fn a_colspan_cell_has_no_column_edge_inside() {
+        let styled = |display, border: f32| {
+            let mut s = ComputedStyle::default();
+            s.box_style.display = display;
+            Arc::make_mut(&mut s.inherited).border_collapse = BorderCollapse::Collapse;
+            if border > 0. {
+                s.box_style.border_width = EdgeSizes { top: border, right: border, bottom: border, left: border };
+                s.box_style.paint_mut().border_style = [BorderStyle::Solid; 4];
+            }
+            s
+        };
+        let mut sized = styled(Display::TableCell, 0.);
+        sized.box_style.height = LengthOrAuto::px(12.);
+        sized.box_style.width = LengthOrAuto::px(40.);
+        let mut cell = LayoutInputNode::element(4, "div", sized, vec![]);
+        if let LayoutInputNode::Element { table_span, .. } = &mut cell { table_span.cols = 2 }
+        let row = LayoutInputNode::element(3, "div", styled(Display::TableRow, 0.), vec![cell]);
+        // The columns' own borders would run through the middle of the cell.
+        let cols = [5, 6].map(|id| LayoutInputNode::element(id, "div", styled(Display::TableColumn, 2.), vec![]));
+        let [a, b] = cols;
+        let t = LayoutInputNode::element(1, "div", styled(Display::Table, 0.), vec![a, b, row]);
+        let tree = compute_layout(&t, Size::new(200., 100.), &mut FixedTextMeasurer);
+        let edges = tree.find(LayoutNodeId(1)).unwrap().collapsed_edges();
+        let mut columns: Vec<f32> = edges.iter().filter(|e| !e.horizontal).map(|e| e.rect.x).collect();
+        columns.sort_by(f32::total_cmp);
+        columns.dedup();
+        assert_eq!(columns.len(), 2, "only the two outer column edges remain: {columns:?}");
     }
 }

@@ -151,6 +151,12 @@ fn item_span(inner: &Inner<'_>, item: &FragItem) -> Option<(f32, f32)> {
     }
 }
 
+/// The trimmed half-em scales with the font, unlike fixed tracking.
+fn advance_change(ctx: &mut Ctx, t: &crate::paintable::FragText, font: &FontSpec, scaled: &FontSpec) -> f32 {
+    let trim = if t.trimmed { (scaled.size_px - font.size_px) * 0.5 } else { 0.0 };
+    ctx.measurer.measure_width(scaled, &t.text) - ctx.measurer.measure_width(font, &t.text) - trim
+}
+
 /// The scalable stretches of a line, sorted by x, with each text run's slope measured.
 fn line_runs(ctx: &mut Ctx, b: &BoxNode<'_>, inner: &Inner<'_>, line: &FragLine) -> Vec<Run> {
     let mut runs: Vec<Run> = Vec::new();
@@ -161,9 +167,8 @@ fn line_runs(ctx: &mut Ctx, b: &BoxNode<'_>, inner: &Inner<'_>, line: &FragLine)
         }
         let style = owner_style(inner, b, t.owner);
         let font = ctx.fonts.arc(t.font_id);
-        let w1 = ctx.measurer.measure_width(&font, &t.text);
-        let w2 = ctx.measurer.measure_width(&scaled_spec(&font, style, 2.0), &t.text);
-        runs.push(Run { x0: t.rect.x, x1: t.rect.right(), slope: (w2 - w1).max(0.0), delta: 0.0 });
+        let slope = advance_change(ctx, t, &font, &scaled_spec(&font, style, 2.0)).max(0.0);
+        runs.push(Run { x0: t.rect.x, x1: t.rect.right(), slope, delta: 0.0 });
     }
     runs.sort_by(|a, c| a.x0.total_cmp(&c.x0));
     let mut gaps = Vec::new();
@@ -313,7 +318,7 @@ fn scale_line(ctx: &mut Ctx, b: &BoxNode<'_>, inner: &mut Inner<'_>, li: usize, 
     // the unscaled atomics around the old baseline.
     let strut_id = ctx.fonts.intern_style(&b.style);
     let strut_font = ctx.fonts.arc(strut_id);
-    let (_, _, sa, sb) = scaled_metrics(ctx, &strut_font, &b.style, s);
+    let (strut_ascent, strut_descent, sa, sb) = scaled_metrics(ctx, &strut_font, &b.style, s);
     let (mut up, mut down) = (sa, sb);
     let mut places: Vec<VPlace> = Vec::new();
     for (idx, item) in inner.lines[li].items.iter().enumerate() {
@@ -341,12 +346,20 @@ fn scale_line(ctx: &mut Ctx, b: &BoxNode<'_>, inner: &mut Inner<'_>, li: usize, 
         let shift = scaled_shift(style, y + old_ascent - old_baseline, s);
         up = up.max(above - shift);
         down = down.max(below + shift);
+        if let FragItem::Text(t) = item {
+            if !matches!(b.kind, crate::box_tree::BoxKind::RubyLevel(..)) {
+                if let Some((over, under)) = crate::ruby::emphasis_extents(style, &t.text, font.size_px * s, ascent, descent) {
+                    up = up.max(over - shift - (sb - strut_descent).max(0.));
+                    down = down.max(under + shift - (sa - strut_ascent).max(0.));
+                }
+            }
+        }
         if let (FragItem::Text(t), Some(r)) = (item, runs.iter_mut().find(|r| {
             matches!(item, FragItem::Text(t) if (r.x0 - t.rect.x).abs() <= EPS && (r.x1 - t.rect.right()).abs() <= EPS)
         })) {
             // Measured, not extrapolated.
             let spec = scaled_spec(&font, style, s);
-            r.delta = ctx.measurer.measure_width(&spec, &t.text) - ctx.measurer.measure_width(&font, &t.text);
+            r.delta = advance_change(ctx, t, &font, &spec);
         }
         places.push(VPlace { idx, spec: scaled_spec(&font, style, s), ascent, descent, shift, edges });
     }
@@ -402,7 +415,7 @@ fn scale_line(ctx: &mut Ctx, b: &BoxNode<'_>, inner: &mut Inner<'_>, li: usize, 
 
 /// A baseline shift scaled with the font, unless set by a fixed `vertical-align` length.
 fn scaled_shift(style: &ComputedStyle, shift: f32, s: f32) -> f32 {
-    match style.box_style.vertical_align {
+    match style.box_style.misc.vertical_align {
         VerticalAlign::Length(_) => shift,
         _ => shift * s,
     }

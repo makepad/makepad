@@ -320,17 +320,14 @@ fn eval_script(cx: &mut JsContext<'_>, this: JsValue, args: &[JsValue]) -> Resul
         })
         .unwrap_or(cx.vm.global);
     let target_realm = cx.vm.realm_of_global(target).unwrap_or(cx.vm.current_realm);
-    let saved_realm = cx.vm.current_realm;
-    cx.vm.switch_realm(target_realm);
-    let result = (|| {
+    cx.in_realm(target_realm, |cx| {
         let f = crate::compile_script_closure(cx.vm, &src, "<evalScript>")?;
         cx.call(JsValue::from_obj(f), JsValue::from_obj(target), &[])
-    })();
-    cx.vm.switch_realm(saved_realm);
-    result
+    })
 }
 
 fn create_realm(cx: &mut JsContext<'_>, _this: JsValue, _args: &[JsValue]) -> Result<JsValue, JsException> {
+    cx.reserve_realm()?;
     let global = cx.vm.create_realm();
     cx.root(JsValue::from_obj(global));
     let obj = make_262_object(cx.vm, global, false);

@@ -2,7 +2,9 @@
 
 //! CSS Box Alignment 3 §5.2: `align-content` on block containers and table
 //! cells aligns all in-flow contents as one subject along the block axis, in
-//! horizontal and vertical writing modes.
+//! horizontal and vertical writing modes. §6.1: `justify-self` on block-level
+//! and absolutely positioned boxes, and the fragments of boxes broken across columns,
+//! out-of-flow ones included.
 
 use makepad_web_css::{parse_inline_style, ComputedStyle, PseudoState, SelectorElement, StyleEngine, ViewportCtx};
 use makepad_web_layout::{compute_layout, LayoutInputNode, LayoutNodeId, PaintableTree};
@@ -81,9 +83,11 @@ fn block_align_content_keywords_and_fallbacks() {
 fn block_align_content_safe_vs_unsafe_and_scroll_container_overflow() {
     // A 60px child in a 40px block: -20px of free space.
     for (overflow, kw, y) in [
-        ("visible", "center", -10.),
+        ("visible", "center", 0.),
+        ("visible", "unsafe center", -10.),
         ("visible", "safe center", 0.),
-        ("visible", "end", -20.),
+        ("visible", "end", 0.),
+        ("visible", "unsafe end", -20.),
         ("visible", "safe end", 0.),
         ("visible", "space-around", 0.),
         ("visible", "space-evenly", 0.),
@@ -162,7 +166,8 @@ fn block_align_content_vertical_lr_and_vertical_rl() {
         near(x(mode, "center", one()), center, &format!("{mode}: center"));
         near(x(mode, "end", one()), end, &format!("{mode}: end"));
         near(x(mode, "safe center", over()), safe_over, &format!("{mode}: safe center on overflow keeps block-start"));
-        near(x(mode, "center", over()), unsafe_over, &format!("{mode}: center on overflow spills both ways"));
+        near(x(mode, "center", over()), safe_over, &format!("{mode}: default safe overflow"));
+        near(x(mode, "unsafe center", over()), unsafe_over, &format!("{mode}: center on overflow spills both ways"));
     }
 
     // A nested vertical block keeps its child's block-start margin inside the subject.
@@ -204,19 +209,203 @@ fn table_cell_align_content_overrides_vertical_align() {
 }
 
 #[test]
-fn block_align_content_shifts_protruding_float_exclusions_consistently() {
-    // A non-BFC 100px block centers a 20px block + 80px left float (subject height 20px -> align_dy = +40px).
-    // The float fragment now spans y=40..120, protruding 20px past the container's bottom (y=100),
-    // so a following sibling line at y=100..119.2 must wrap beside the shifted float at x=50!
-    let t = layout(&n("width:200px", vec![
-        n("height:100px;align-content:center", vec![
-            n("float:left;width:50px;height:80px", vec![]),
-            n("height:20px", vec![]),
-        ]),
-        n("", vec![N::Text("next")]),
+fn block_alignment_contains_floats_and_isolates_their_exclusions() {
+    for (kw, height, y, next_x) in [
+        ("center", 100., 10., 0.),
+        ("center", 60., 0., 0.),
+        ("unsafe center", 60., -10., 0.),
+        ("normal", 60., 0., 50.),
+    ] {
+        let t = layout(&n("width:200px", vec![
+            n(format!("height:{height}px;align-content:{kw}"), vec![
+                n("float:left;width:50px;height:80px", vec![]),
+                n("height:20px", vec![]),
+            ]),
+            n("", vec![N::Text("next")]),
+        ]));
+        near(rect(&t, 2).y, y, "the float contributes to the alignment subject");
+        near(rect(&t, 3).y, y, "the block moves with the float");
+        let sib = t.find(LayoutNodeId(4)).unwrap();
+        near(sib.lines[0].rect.y, height, "following sibling starts below the container");
+        near(sib.lines[0].rect.x, next_x, "only normal lets a float exclude following lines");
+    }
+}
+
+#[test]
+fn block_justify_self_sizes_fit_content_and_places_along_the_inline_axis() {
+    // A 20px-wide child in a 100px block: 80px of free space.
+    let place = |container: &str, item: &str| {
+        let t = layout(&n(format!("width:100px;{container}"), vec![n(item.to_string(), vec![n("width:20px;height:10px", vec![])])]));
+        rect(&t, 1)
+    };
+    for (kw, x) in [("start", 0.), ("center", 40.), ("end", 80.), ("left", 0.), ("right", 80.), ("self-end", 80.),
+        ("flex-end", 80.), ("baseline", 0.)] {
+        let r = place("", &format!("justify-self:{kw}"));
+        near(r.width, 20., kw);
+        near(r.x, x, kw);
+    }
+    for (kw, x) in [("start", 80.), ("self-start", 0.), ("left", 0.), ("end", 0.)] {
+        near(place("direction:rtl", &format!("direction:ltr;justify-self:{kw}")).x, x, kw);
+    }
+    for kw in ["normal", "stretch", "auto"] {
+        near(place("", &format!("justify-self:{kw}")).width, 100., kw);
+    }
+    near(place("justify-items:center", "").x, 40., "auto takes the parent's justify-items");
+    near(place("", "justify-self:start;margin-left:auto").x, 80., "auto margins win");
+    near(place("", "width:150px;justify-self:safe end").x, 0., "safe end overflows to start");
+    near(place("", "width:150px;justify-self:unsafe end").x, -50., "unsafe end");
+    // Vertical flow: the inline axis is y.
+    let t = layout(&n("writing-mode:vertical-lr;height:100px", vec![n("justify-self:end", vec![n("width:10px;height:20px", vec![])])]));
+    near(rect(&t, 1).height, 20., "vertical fit-content");
+    near(rect(&t, 1).y, 80., "vertical end");
+}
+
+#[test]
+fn block_justify_self_auto_under_an_inline_parent_and_explicit_stretch_of_orthogonal_flows() {
+    // `justify-items` neither applies to the inline parent nor reaches past it.
+    let t = layout(&n("width:100px;justify-items:end", vec![
+        n("display:inline;justify-items:center", vec![n("min-width:10px;height:10px", vec![])]),
+        n("", vec![n("width:20px;height:10px", vec![])]),
     ]));
-    near(rect(&t, 2).y, 40., "protruding float fragment shifts with align_dy");
-    let sib = t.find(LayoutNodeId(4)).unwrap();
-    near(sib.lines[0].rect.y, 100., "following sibling starts right below the 100px container");
-    near(sib.lines[0].rect.x, 50., "following sibling line wraps around the shifted float exclusion");
+    near(rect(&t, 2).width, 100., "block in inline stretches");
+    near(rect(&t, 3).x, 80., "a block child takes justify-items");
+    // An orthogonal flow shrinks to its contents unless `stretch` is explicit.
+    for (kw, w) in [("normal", 10.), ("stretch", 100.)] {
+        let t = layout(&n("width:100px", vec![n(format!("writing-mode:vertical-rl;justify-self:{kw}"), vec![n("width:10px;height:10px", vec![])])]));
+        near(rect(&t, 1).width, w, kw);
+    }
+}
+
+#[test]
+fn abspos_alignment_overflow_stays_in_the_containing_block_unless_unsafe() {
+    // CB 0..100, IMCB 20..90: centered, then kept inside the CB grown by the IMCB.
+    for (width, kw, x) in [(20., "center", 45.), (80., "center", 15.), (95., "center", 5.), (120., "center", 0.),
+        (95., "unsafe center", 7.5), (120., "unsafe center", -5.), (120., "safe end", 0.)] {
+        let t = layout(&n("position:relative;width:100px;height:100px", vec![
+            n(format!("position:absolute;left:20px;right:10px;justify-self:{kw}"), vec![n(format!("width:{width}px;height:10px"), vec![])]),
+        ]));
+        near(rect(&t, 1).x, x, &format!("{width} {kw}"));
+    }
+}
+
+#[test]
+fn a_box_broken_by_a_pushed_line_fills_the_rest_of_its_column() {
+    // The 100px line does not fit below the 50px one, so it starts the second column.
+    let t = layout(&n("width:100px;height:100px;columns:2;column-gap:0;column-fill:auto", vec![
+        n("line-height:0", vec![
+            n("display:inline-block;width:50px;height:50px", vec![]),
+            n("display:inline-block;width:50px;height:100px", vec![]),
+        ]),
+    ]));
+    let frags: Vec<Rect> = t.nodes.iter().filter(|p| p.id == Some(LayoutNodeId(1))).map(|p| p.border_box).collect();
+    assert_eq!(frags.len(), 2, "{frags:?}");
+    near(frags[0].height, 100., "first fragment reaches the column end");
+    near(frags[1].x, 50., "second column");
+    near(frags[1].height, 100., "second fragment");
+}
+
+#[test]
+fn lines_of_an_absolutely_positioned_box_move_past_a_column_boundary() {
+    // The second 20px line would straddle the 100px column end, so it and the
+    // line after it start the second column.
+    let line = || n("line-height:0", vec![n("display:inline-block;width:50px;height:20px", vec![])]);
+    let multicol = |children| n("width:100px;height:100px;columns:2;column-gap:0;column-fill:auto",
+        vec![n("position:relative", children)]);
+    let t = layout(&multicol(vec![
+        n("height:70px", vec![]),
+        n("position:absolute;top:75px;left:0;width:50px", vec![line(), line(), line()]),
+    ]));
+    let at = |id| { let r = rect(&t, id); (r.x, r.y) };
+    assert_eq!([at(5), at(7), at(9)], [(0., 75.), (50., 0.), (50., 20.)]);
+    // The in-flow content ends at 30px, yet the column it ends in spans the full
+    // 100px for the absolutely positioned box running on past it.
+    let t = layout(&multicol(vec![
+        n("height:30px", vec![]),
+        n("position:absolute;top:20px;left:0;width:50px;height:150px", vec![]),
+    ]));
+    let frags: Vec<Rect> = t.nodes.iter().filter(|p| p.id == Some(LayoutNodeId(3))).map(|p| p.border_box).collect();
+    assert_eq!(frags, [Rect::new(0., 20., 50., 80.), Rect::new(50., 0., 50., 70.)]);
+    // A block whose first line must move has no break before that line, so the whole
+    // block starts the next column; its containing block is an inline box here.
+    let t = layout(&n("width:400px;height:100px;columns:2;column-gap:0;column-fill:auto;font-size:20px;line-height:30px", vec![
+        n("height:60px", vec![]),
+        n("", vec![N::Text("XX "), n("display:inline;position:relative", vec![N::Text("XX"),
+            n("position:absolute;top:0;left:0;width:100px;line-height:20px", vec![
+                n("", vec![N::Text("A")]), n("", vec![N::Text("B")]), n("", vec![N::Text("C")])])])]),
+    ]));
+    let frags = |id| t.nodes.iter().filter(|p| p.id == Some(LayoutNodeId(id))).map(|p| (p.border_box.x, p.border_box.y)).collect::<Vec<_>>();
+    assert_eq!([frags(7), frags(9), frags(11)], [vec![(36., 65.)], vec![(236., 0.)], vec![(236., 20.)]]);
+}
+
+#[test]
+fn absolute_stretch_only_transfers_a_definite_axis_through_the_ratio() {
+    for (justify, align, w, h) in [
+        ("start", "start", 20., 20.), ("stretch", "start", 40., 40.),
+        ("start", "stretch", 50., 50.), ("stretch", "stretch", 40., 50.),
+    ] {
+        let t = layout(&n("position:relative;width:60px;height:60px", vec![
+            n(format!("position:absolute;inset:5px 10px;justify-self:{justify};align-self:{align};\
+                aspect-ratio:1;min-width:20px;min-height:20px"), vec![]),
+        ]));
+        assert_eq!(rect(&t, 1), Rect::new(10., 5., w, h));
+    }
+}
+
+#[test]
+fn vertical_stretch_respects_table_minima_and_parallel_percentages() {
+    for h in [20.0f32, 60.] {
+        let t = layout(&n("position:relative;width:40px;height:40px", vec![
+            n("position:absolute;display:table;writing-mode:vertical-rl;inset:5px;align-self:stretch",
+                vec![n(format!("width:10px;height:{h}px"), vec![])]),
+        ]));
+        near(rect(&t, 1).height, h.max(30.), "table inline size includes its cells");
+    }
+    for (align, size) in [("start", 20.), ("stretch", 50.)] {
+        let t = layout(&n("position:relative;width:60px;height:60px", vec![
+            n(format!("position:absolute;inset:5px 10px;justify-self:start;align-self:{align};writing-mode:vertical-rl"),
+                vec![n("width:100%;height:100%;min-width:20px;min-height:20px;aspect-ratio:1", vec![])]),
+        ]));
+        near(rect(&t, 1).width, size, "child transfers only a definite axis");
+        near(rect(&t, 1).height, size, "cyclic child percentage contributes its minimum");
+    }
+}
+
+#[test]
+fn anchored_container_exports_only_the_selected_fallback() {
+    for (height, selected) in [(20, None), (80, Some("flip-block")), (300, None)] {
+        let tree = layout(&n("position:relative;width:200px;height:200px", vec![
+            n("anchor-name:--a;width:40px;height:40px;margin-top:0;position:relative;top:40px", vec![]),
+            n(format!("position:absolute;position-anchor:--a;position-area:top;position-try-fallbacks:flip-block;                width:20px;height:{height}px;container-type:anchored"), vec![]),
+        ]));
+        let style = &tree.nodes[tree.index_of(LayoutNodeId(2)).unwrap()].style;
+        let entry = makepad_web_css::ContainerEntry::new(style, None, None);
+        assert!(entry.anchored);
+        assert_eq!(entry.fallback.as_deref(), selected);
+    }
+}
+
+#[test]
+fn motion_transforms_share_geometry_and_leave_layout_coordinates_alone() {
+    let point = |css: &str| {
+        let t = layout(&n("position:relative;width:300px;height:200px", vec![
+            n(format!("position:absolute;left:40px;top:20px;width:40px;height:20px;{css}"), vec![]),
+        ]));
+        assert_eq!(rect(&t, 1), Rect::new(40., 20., 40., 20.));
+        makepad_web_css::map_point(t.node_transform(1).unwrap(), makepad_web_types::Point::new(60., 30.))
+    };
+    let beveled = layout(&n("position:relative;width:100px;height:100px;border-radius:50px;corner-shape:bevel", vec![
+        n("width:10px;height:10px;offset-path:border-box;offset-distance:12.5%;offset-rotate:0deg", vec![]),
+    ]));
+    let m = beveled.node_transform(1).unwrap();
+    near(m[4], 70., "halfway along a bevel");
+    near(m[5], 20., "the top-right chord");
+    let ray = point("offset-path:ray(90deg sides);offset-distance:50%");
+    near(ray.x, 225., "halfway from the center to the right edge");
+    near(ray.y, 100., "center line");
+    let ellipse = point("offset-path:ellipse(100px 50px);offset-distance:-25%");
+    near(ellipse.x, 150., "ellipse center x");
+    near(ellipse.y, 50., "negative distance wraps to the top");
+    let path = point("offset-path:path('M0 0 H100 V100 Z');offset-distance:60px;transform:translateX(10px)");
+    near(path.x, 110., "the transform list follows the offset");
+    near(path.y, 20., "path coordinates start at the box");
 }

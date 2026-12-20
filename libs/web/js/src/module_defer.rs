@@ -4,9 +4,7 @@
 
 use crate::atom::Atom;
 use crate::error::{JsException, JsResult};
-use crate::module::{
-    evaluate_module, inner_module_evaluation, ModuleId, ModuleStatus, Traversal,
-};
+use crate::module::{evaluate_linked, evaluate_module, ModuleId, ModuleStatus};
 use crate::object::ObjectKind;
 use crate::value::{JsValue, ObjId};
 use crate::vm::{JsContext, Vm};
@@ -28,64 +26,42 @@ pub(crate) fn is_module_scc_evaluated(vm: &Vm, m: ModuleId) -> bool {
 
 /// `GatherAsynchronousTransitiveDependencies(module)` (TC39 import-defer).
 pub(crate) fn gather_async_transitive_deps(vm: &Vm, m: ModuleId) -> Vec<ModuleId> {
-    fn visit(vm: &Vm, m: ModuleId, seen: &mut HashSet<ModuleId>, out: &mut Vec<ModuleId>) {
-        if !seen.insert(m) {
-            return;
-        }
-        let rec = vm.module(m);
-        if rec.is_synthetic {
-            return;
-        }
-        if rec.status == Evaluating || is_module_scc_evaluated(vm, m) {
-            return;
-        }
-        if rec.has_tla {
-            if !out.contains(&m) {
-                out.push(m);
-            }
-            return;
-        }
-        for &dep in &rec.resolved_deps {
-            if let Some(d) = dep {
-                visit(vm, d, seen, out);
-            }
-        }
-    }
     let mut seen = HashSet::new();
     let mut out = Vec::new();
-    visit(vm, m, &mut seen, &mut out);
+    // Depth first in request order: the next module to visit is on top.
+    let mut todo = vec![m];
+    while let Some(m) = todo.pop() {
+        if !seen.insert(m) {
+            continue;
+        }
+        let rec = vm.module(m);
+        if rec.is_synthetic || rec.status == Evaluating || is_module_scc_evaluated(vm, m) {
+            continue;
+        }
+        if rec.has_tla {
+            out.push(m);
+            continue;
+        }
+        todo.extend(rec.resolved_deps.iter().rev().flatten());
+    }
     out
 }
 
 /// `ReadyForSyncExecution(module)` (TC39 import-defer).
 pub(crate) fn ready_for_sync_execution(vm: &Vm, m: ModuleId) -> bool {
-    fn visit(vm: &Vm, m: ModuleId, seen: &mut HashSet<ModuleId>) -> bool {
+    let mut seen = HashSet::new();
+    let mut todo = vec![m];
+    while let Some(m) = todo.pop() {
         let rec = vm.module(m);
-        if rec.is_synthetic {
-            return true;
+        if rec.is_synthetic || !seen.insert(m) || is_module_scc_evaluated(vm, m) {
+            continue;
         }
-        if !seen.insert(m) {
-            return true;
-        }
-        if is_module_scc_evaluated(vm, m) {
-            return true;
-        }
-        if matches!(rec.status, Evaluating | EvaluatingAsync) {
+        if rec.has_tla || matches!(rec.status, Evaluating | EvaluatingAsync) {
             return false;
         }
-        if rec.has_tla {
-            return false;
-        }
-        for &dep in &rec.resolved_deps {
-            if let Some(d) = dep {
-                if !visit(vm, d, seen) {
-                    return false;
-                }
-            }
-        }
-        true
+        todo.extend(rec.resolved_deps.iter().flatten());
     }
-    visit(vm, m, &mut HashSet::new())
+    true
 }
 
 /// `EnsureDeferredNamespaceEvaluation` / `EvaluateSync(module)` (TC39 import-defer).
@@ -96,40 +72,12 @@ pub(crate) fn evaluate_sync(cx: &mut JsContext<'_>, m: ModuleId) -> JsResult<()>
     if !is_module_scc_evaluated(cx.vm, m) && !ready_for_sync_execution(cx.vm, m) {
         return Err(cx.vm.type_error("Cannot synchronously evaluate deferred module"));
     }
-    let root = match cx.vm.module(m).status {
-        Evaluated => cx.vm.module(m).cycle_root.unwrap_or(m),
-        Linked => {
-            let mut dfs = Traversal::default();
-            if let Err(e) = inner_module_evaluation(cx, m, &mut dfs) {
-                for &member in &dfs.stack {
-                    let rec = cx.vm.module_mut(member);
-                    rec.async_eval = false;
-                    match e {
-                        JsException::Thrown(value) => {
-                            rec.cycle_root = Some(m);
-                            rec.eval_error = Some(value);
-                            rec.status = Evaluated;
-                        }
-                        JsException::BudgetExceeded => {
-                            rec.status = Linked;
-                            rec.pending_async_deps = 0;
-                            rec.async_parents.clear();
-                            rec.top_level_cap = None;
-                        }
-                    }
-                }
-                if e == JsException::BudgetExceeded {
-                    let aborted: HashSet<_> = dfs.stack.into_iter().collect();
-                    for rec in &mut cx.vm.modules {
-                        rec.async_parents.retain(|p| !aborted.contains(p));
-                    }
-                }
-                return Err(e);
-            }
-            cx.vm.module(m).cycle_root.unwrap_or(m)
-        }
+    match cx.vm.module(m).status {
+        Evaluated => {}
+        Linked => evaluate_linked(cx, m)?,
         _ => return Err(cx.vm.type_error("Cannot synchronously evaluate deferred module")),
-    };
+    }
+    let root = cx.vm.module(m).cycle_root.unwrap_or(m);
     if let Some(err) = cx.vm.module(root).eval_error {
         return Err(JsException::Thrown(err));
     }

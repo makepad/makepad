@@ -1,6 +1,6 @@
 //! The browser's transports on the wire: the TLS 1.3 ClientHello, TLS 1.3 + HTTP/2 to a loopback
 //! server, no fallback past a certificate error, Safari's HTTP/2 pseudo-header order and
-//! SETTINGS, iframe fetch metadata and cookies, `wss://` over TLS 1.3 with `http/1.1` ALPN, and
+//! SETTINGS, iframe fetch metadata and cookies, `wss://` over both HTTP/1.1 and HTTP/2, and
 //! HTTP/3 dialing past a dead IPv6 address.
 //! (The QUIC handshake with AES-256 and extra EncryptedExtensions is tested in `quic/tls.rs`.)
 #![forbid(unsafe_code)]
@@ -179,6 +179,60 @@ fn tls13_compressed_certificate_zlib_and_brotli_roundtrip() {
         cipher.seal(&nonce, &header, &inner, &mut wire);
         client.feed_wire(&wire).unwrap();
         assert!(client.handshake_done(), "algorithm {alg} verifies CertificateVerify and Finished over wire message 25");
+    }
+}
+
+/// The signer is `makepad-web-crypto`, whose keys match the published FIPS 204 vectors.
+#[test]
+fn ml_dsa_certificates_and_handshake_signatures() {
+    use makepad_os_net::crypto::der_tlv;
+    use makepad_os_net::tls13_verify::{certificate_verify_content, verify_certificate_verify};
+    use makepad_os_net::x509::{parse_cert, verify_cert_signature, SubjectPublicKey, X509Error};
+    use makepad_web_crypto::*;
+
+    let keys = [(PqKind::MlDsa44, 0x11, 0x0904), (PqKind::MlDsa65, 0x12, 0x0905), (PqKind::MlDsa87, 0x13, 0x0906)];
+    let mut leaves = Vec::new();
+    for (kind, oid, scheme) in keys {
+        let alg = KeyAlgorithm::Pq { kind };
+        let seed = ImportData::Bytes(vec![oid; 32]);
+        let private = import_key(KeyFormat::RawSeed, &seed, &alg, true, KeyUsages(alg.allowed(KeyType::Private))).unwrap();
+        let public = get_public_key(&private, KeyUsages(alg.allowed(KeyType::Public))).unwrap();
+        let ImportData::Bytes(public) = export_key(KeyFormat::RawPublic, &public).unwrap() else { panic!() };
+        let signature = |message: &[u8]| {
+            let params = SignParams::MlDsa { kind, context: vec![] };
+            sign(&private, &params, message, |bytes| { bytes.fill(9); Ok(()) }).unwrap()
+        };
+        let sequence = |parts: &[&[u8]]| der_tlv(0x30, &parts.concat());
+        let bits = |bytes: &[u8]| der_tlv(3, &[&[0], bytes].concat());
+        let algorithm = sequence(&[&[6, 9, 0x60, 0x86, 0x48, 1, 0x65, 3, 4, 3, oid]]);
+        let name = sequence(&[]);
+        let validity = sequence(&[&der_tlv(0x17, b"250101000000Z"), &der_tlv(0x17, b"350101000000Z")]);
+        let spki = |key: &[u8]| sequence(&[&algorithm, &bits(key)]);
+        let tbs = sequence(&[&[0xa0, 3, 2, 1, 2, 2, 1, 1], &algorithm, &name, &validity, &name, &spki(&public)]);
+        let cert = sequence(&[&tbs, &algorithm, &bits(&signature(&tbs))]);
+        let parsed = parse_cert(&cert).unwrap();
+        assert!(verify_cert_signature(&parsed, &parsed.pub_key), "{}", kind.name());
+        let short = spki(&public[1..]);
+        assert_eq!(makepad_os_net::x509::parse_spki(&short).unwrap_err(), X509Error::UnsupportedKey);
+
+        let content = certificate_verify_content(&[3; 32]);
+        leaves.push((cert, scheme, signature(&content)));
+    }
+    for (i, (cert, scheme, signature)) in leaves.iter().enumerate() {
+        let key = parse_cert(cert).unwrap().pub_key;
+        let check = |key: &SubjectPublicKey, scheme, hash: u8, signature: &[u8]| {
+            verify_certificate_verify(key, scheme, &[hash; 32], signature)
+        };
+        assert_eq!(check(&key, *scheme, 3, signature), Ok(()));
+        assert_eq!(check(&key, *scheme, 4, signature), Err(TlsError::DecryptError), "another transcript");
+        // The commitment hash, the response, the hint indices and the hint counts.
+        for at in [0, 100, signature.len() - 20, signature.len() - 1] {
+            let mut forged = signature.clone();
+            forged[at] ^= 1;
+            assert_eq!(check(&key, *scheme, 3, &forged), Err(TlsError::DecryptError), "byte {at}");
+        }
+        assert_eq!(check(&key, *scheme, 3, &signature[1..]), Err(TlsError::DecryptError));
+        assert_eq!(check(&key, leaves[(i + 1) % 3].1, 3, signature), Err(TlsError::IllegalParameter), "another scheme");
     }
 }
 
@@ -469,11 +523,15 @@ fn wss_loopback_uses_pure_rust_tls13_http11_alpn() {
         while matches!(tls.read(&mut sink), Ok(n) if n > 0) {}
         Ok((alpn, head, text, close))
     });
+    let url = Url::parse(&format!("wss://127.0.0.1:{port}/chat?room=1")).unwrap();
+    let page = Url::parse(&format!("https://127.0.0.1:{port}/")).unwrap();
+    let mut jar = CookieJar::default();
+    assert!(jar.set_cookie(&page, "__Host-sid=1; Path=/; Secure; SameSite=Strict; HttpOnly"));
     let req = WsHandshakeRequest {
-        url: Url::parse(&format!("wss://127.0.0.1:{port}/chat?room=1")).unwrap(),
-        origin: None,
+        cookie: Some(jar.cookie_header_for_request(&url, &page.origin())),
+        url,
+        origin: Some(page.origin()),
         protocols: vec![],
-        cookie: None,
         user_agent: "loopback".into(),
         random_bytes: |b| {
             b.fill(7);
@@ -500,6 +558,7 @@ fn wss_loopback_uses_pure_rust_tls13_http11_alpn() {
     let (alpn, head, text, close) = server.join().unwrap().unwrap();
     assert_eq!(alpn.as_deref(), Some(&b"http/1.1"[..]), "ALPN offers http/1.1 alone, never h2");
     assert!(head.starts_with("GET /chat?room=1 HTTP/1.1\r\n") && head.contains("Upgrade: websocket\r\n"), "{head}");
+    assert!(head.contains("\r\nCookie: __Host-sid=1\r\n"), "{head}");
     assert_eq!((text.as_slice(), close.as_slice()), (&b"hello over tls13"[..], &[3, 0xE8][..]), "frames the server saw");
 }
 
@@ -533,17 +592,31 @@ fn h3_server(body: &'static [u8]) -> io::Result<(u16, Arc<AtomicBool>, thread::J
 
 #[test]
 fn h3_dial_falls_back_from_unreachable_ipv6_to_ipv4() -> io::Result<()> {
+    dial_dual_stack(None)
+}
+
+#[test]
+fn h3_dial_staggers_ipv4_past_silent_ipv6() -> io::Result<()> {
+    let silent = UdpSocket::bind("[::1]:0")?;
+    let result = dial_dual_stack(Some(silent.local_addr()?));
+    silent.set_nonblocking(true)?;
+    assert!(silent.recv_from(&mut [0; 1500])?.0 >= 1200, "IPv6 was attempted");
+    result
+}
+
+fn dial_dual_stack(silent: Option<SocketAddr>) -> io::Result<()> {
     let (port, stop, server) = h3_server(b"over h3")?;
     let mut mock = MockTransport::default();
     let mut res = RawHttpResponse::new(200, b"over tcp".to_vec());
     res.headers = vec![("alt-svc".into(), format!("h3=\"dual.test:{port}\"; ma=60"))];
     mock.insert("GET", &Url::parse("https://dual.test/first").unwrap(), res);
     let (_, pin) = identity(17);
-    // dual.test has an IPv6 address in the discard prefix (RFC 6666) first, then IPv4 loopback.
+    // First a silent IPv6 peer or the discard prefix (RFC 6666), then IPv4 loopback.
     let mut t = h3::AltSvcTransport::with_tls(mock, move |_| TlsClientConfig::pinned(Some("localhost".into()), pin))
-        .with_resolver(|name, port| {
+        .with_resolver(move |name, port| {
             assert_eq!(name, "dual.test");
-            Ok(vec![SocketAddr::from(([0x100, 0, 0, 0, 0, 0, 0, 1], port)), SocketAddr::from(([127, 0, 0, 1], port))])
+            let first = silent.unwrap_or(SocketAddr::from(([0x100, 0, 0, 0, 0, 0, 0, 1], port)));
+            Ok(vec![first, SocketAddr::from(([127, 0, 0, 1], port))])
         });
     t.handshake_timeout = Duration::from_secs(2);
     let get = |path: &str| RawHttpRequest { method: "GET".into(), url: Url::parse(&format!("https://dual.test{path}")).unwrap(), headers: vec![], body: vec![] };
@@ -553,10 +626,213 @@ fn h3_dial_falls_back_from_unreachable_ipv6_to_ipv4() -> io::Result<()> {
     // The mock has no route for /second: only HTTP/3 over IPv4 can answer it.
     let res = t.round_trip(&get("/second"), &limits).map_err(io::Error::other)?;
     assert_eq!((res.status, res.body.as_slice()), (200, &b"over h3"[..]), "reached over IPv4");
-    assert!(start.elapsed() < Duration::from_secs(2), "within the one handshake budget");
+    let elapsed = start.elapsed();
+    if silent.is_some() {
+        eprintln!("QUIC IPv4 after silent IPv6 {elapsed:?}");
+    }
+    assert!(elapsed < Duration::from_millis(650), "did not wait half the budget: {elapsed:?}");
     assert_eq!(t.last_fallback(), None, "the alternative never fell back to TCP");
     assert!(t.alternative(&get("/").url.origin()).is_some(), "and is not marked broken");
     assert_eq!(t.inner.requests().len(), 1);
     stop.store(true, Ordering::Relaxed);
     server.join().unwrap()
+}
+
+fn with_h2_websocket(
+    enable: bool, serve: impl FnOnce(&mut TlsStream<std::net::TcpStream>) -> io::Result<()> + Send,
+    client: impl FnOnce(&WsConnection, &dyn Fn() -> WsEvent),
+) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let (cfg, pin) = identity(42);
+    thread::scope(|scope| {
+        let server = scope.spawn(move || -> io::Result<()> {
+            let (tcp, _) = listener.accept()?;
+            tcp.set_nodelay(true)?;
+            tcp.set_read_timeout(Some(Duration::from_secs(5)))?;
+            let mut tls = TlsStream::accept_alpn(tcp, cfg, &[7; 96], &[b"h2"])?;
+            assert_eq!(tls.conn().negotiated_alpn(), Some(&b"h2"[..]));
+            let mut preface = [0; 24];
+            tls.read_exact(&mut preface)?;
+            assert_eq!(&preface, b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n");
+            assert_eq!(frame_in(&mut tls)?.0, 4);
+            assert_eq!(frame_in(&mut tls)?.0, 8);
+            frame_out(&mut tls, 4, 0, 0, if enable { &[0, 8, 0, 0, 0, 1] } else { &[] })?;
+            assert_eq!(frame_in(&mut tls)?, (4, 1, 0, vec![]), "SETTINGS ACK precedes CONNECT");
+            if enable {
+                let (kind, flags, id, fields) = frame_in(&mut tls)?;
+                assert_eq!((kind, flags, id), (1, 4, 1), "HEADERS without END_STREAM");
+                assert!(!fields.is_empty());
+            }
+            serve(&mut tls)
+        });
+        let transport = SocketWsTransport::with_tls(move |_| {
+            let mut cfg = TlsClientConfig::pinned(None, pin);
+            cfg.alpn = vec![b"h2".to_vec()];
+            cfg
+        });
+        let page = Url::parse(&format!("https://127.0.0.1:{port}/")).unwrap();
+        let url = Url::parse(&format!("wss://127.0.0.1:{port}/chat?room=1")).unwrap();
+        let mut jar = CookieJar::default();
+        assert!(jar.set_cookie(&page, "sid=1; Secure; SameSite=Strict; HttpOnly"));
+        let cookie = jar.cookie_header_for_request(&url, &page.origin());
+        assert_eq!(cookie, "sid=1");
+        let req = WsHandshakeRequest {
+            url, origin: Some(page.origin()), protocols: vec!["echo".into()], cookie: Some(cookie),
+            user_agent: "loopback".into(),
+            random_bytes: |b| { b.copy_from_slice(&[1, 2, 3, 4]); Ok(()) },
+        };
+        let (wake, ready) = std::sync::mpsc::sync_channel(1);
+        let conn = WsConnection::spawn(transport, req, WsLimits::default(), Some(Arc::new(move || {
+            let _ = wake.try_send(());
+        }))).unwrap();
+        client(&conn, &|| loop {
+            if let Some(event) = conn.try_recv() { return event; }
+            ready.recv_timeout(Duration::from_secs(5)).expect("WebSocket event");
+        });
+        server.join().unwrap().unwrap();
+    });
+}
+
+const WS_OK: &[u8] = b"\x88\x00\x16sec-websocket-protocol\x04echo\x00\x0aset-cookie\x03a=1";
+
+#[test]
+fn h2_websocket_masks_and_resumes_after_both_windows_run_out() {
+    // One byte beyond the 64 KiB boundary, with a nontrivial mask phase at the window boundary.
+    const LENGTH: usize = 65_537;
+    let payload: Vec<u8> = (0..LENGTH).map(|i| i as u8).collect();
+    with_h2_websocket(true, |tls| {
+        frame_out(tls, 1, 0, 1, &WS_OK[..3])?;
+        frame_out(tls, 9, 4, 1, &WS_OK[3..])?;
+        frame_out(tls, 0, 0, 1, &[0x89, 1, b'?', 0x8a, 0])?;
+        let mut inbound = Vec::new();
+        while inbound.len() < 7 {
+            let (kind, flags, id, data) = frame_in(tls)?;
+            assert_eq!((kind, flags, id), (0, 0, 1));
+            inbound.extend(data);
+        }
+        assert_eq!(ws_frame_in(&mut inbound.as_slice())?, (10, b"?".to_vec()));
+        frame_out(tls, 0, 0, 1, &[0x81, 2, b'o'])?;
+        frame_out(tls, 0, 0, 1, b"k")?;
+        let pong_len = inbound.len();
+        while inbound.len() < pong_len + 14 + LENGTH {
+            let (kind, flags, id, data) = frame_in(tls)?;
+            assert_eq!((kind, flags, id), (0, 0, 1));
+            assert!((1..=16_384).contains(&data.len()));
+            let before = inbound.len();
+            inbound.extend(data);
+            if before < 65_535 {
+                assert!(inbound.len() <= 65_535);
+                if inbound.len() == 65_535 {
+                    frame_out(tls, 8, 0, 0, &65535u32.to_be_bytes())?;
+                    frame_out(tls, 8, 0, 1, &65535u32.to_be_bytes())?;
+                }
+            }
+        }
+        let masked = &inbound[pong_len..];
+        assert_eq!(&masked[..2], &[0x82, 0xff]);
+        assert_eq!(&masked[2..10], &(LENGTH as u64).to_be_bytes());
+        let decoded: Vec<_> = masked[14..].iter().enumerate().map(|(i, b)| b ^ masked[10 + i % 4]).collect();
+        assert_eq!(decoded, payload);
+        frame_out(tls, 0, 0, 1, &[&[0x82, 127][..], &(LENGTH as u64).to_be_bytes()].concat())?;
+        for chunk in decoded.chunks(16_384) {
+            frame_out(tls, 0, 0, 1, chunk)?;
+        }
+        for id in [0, 1] {
+            let (kind, flags, stream, delta) = frame_in(tls)?;
+            assert_eq!((kind, flags, stream), (8, 0, id));
+            assert!(u32::from_be_bytes(delta.try_into().unwrap()) >= 65_536);
+        }
+        let mut close = Vec::new();
+        while close.len() < 8 {
+            let (kind, flags, id, data) = frame_in(tls)?;
+            assert_eq!((kind, flags, id), (0, 0, 1));
+            close.extend(data);
+        }
+        assert_eq!(ws_frame_in(&mut close.as_slice())?, (8, vec![3, 232]));
+        frame_out(tls, 0, 1, 1, &[0x88, 2, 3, 232])?;
+        assert_eq!(frame_in(tls)?, (0, 1, 1, vec![]), "END_STREAM follows Close");
+        Ok(())
+    }, |conn, next| {
+        assert_eq!(next(), WsEvent::Open { protocol: "echo".into(), extensions: String::new(), set_cookies: vec!["a=1".into()] });
+        assert_eq!(next(), WsEvent::Message(WsMessage::Text("ok".into())));
+        conn.send(WsMessage::Binary(payload.clone())).unwrap();
+        assert_eq!(next(), WsEvent::Message(WsMessage::Binary(payload.clone())));
+        assert_eq!(conn.buffered_amount(), 0);
+        conn.close(Some(1000), String::new());
+        assert_eq!(next(), WsEvent::Closed { code: 1000, reason: String::new(), was_clean: true });
+    });
+}
+
+#[test]
+fn h2_websocket_can_reply_to_close_after_peer_end_stream() {
+    with_h2_websocket(true, |tls| {
+        frame_out(tls, 4, 0, 0, &[0, 4, 0, 0, 0, 0])?;
+        assert_eq!(frame_in(tls)?, (4, 1, 0, vec![]));
+        frame_out(tls, 1, 4, 1, WS_OK)?;
+        frame_out(tls, 0, 1, 1, &[0x88, 2, 3, 232])?;
+        // The stream is still open in the client-to-server direction.
+        frame_out(tls, 8, 0, 1, &8u32.to_be_bytes())?;
+        let mut reply = Vec::new();
+        loop {
+            let (kind, flags, id, data) = frame_in(tls)?;
+            assert_eq!((kind, id), (0, 1));
+            reply.extend(data);
+            if flags & 1 != 0 { break; }
+        }
+        assert_eq!(reply.len(), 8);
+        assert_eq!(ws_frame_in(&mut reply.as_slice())?, (8, vec![3, 232]));
+        Ok(())
+    }, |_, next| {
+        assert!(matches!(next(), WsEvent::Open { .. }));
+        assert_eq!(next(), WsEvent::Closed { code: 1000, reason: String::new(), was_clean: true });
+    });
+}
+
+#[test]
+fn h2_websocket_requires_opt_in_and_an_accepted_protocol() {
+    let rejected = |_: &WsConnection, next: &dyn Fn() -> WsEvent| {
+        assert!(matches!(next(), WsEvent::Error(_)));
+        assert!(matches!(next(), WsEvent::Closed { code: 1006, was_clean: false, .. }));
+    };
+    with_h2_websocket(false, |tls| {
+        assert_eq!(tls.read(&mut [0])?, 0, "no CONNECT without peer opt-in");
+        Ok(())
+    }, rejected);
+    for headers in [&b"\x8d"[..], b"\x88", b"\x88\x00\x16sec-websocket-protocol\x03bad"] {
+        with_h2_websocket(true, |tls| {
+            frame_out(tls, 1, 4, 1, headers)?;
+            assert_eq!(frame_in(tls)?, (3, 0, 1, 8u32.to_be_bytes().to_vec()), "cancel rejected stream");
+            Ok(())
+        }, rejected);
+    }
+}
+
+#[test]
+fn h2_websocket_reset_or_end_without_close_is_abnormal() {
+    for reset in [false, true] {
+        with_h2_websocket(true, |tls| {
+            frame_out(tls, 1, 4, 1, WS_OK)?;
+            // Wait for the client's message, guaranteeing that CONNECT succeeded.
+            let mut input = Vec::new();
+            while input.len() < 7 {
+                let (kind, _, _, data) = frame_in(tls)?;
+                assert_eq!(kind, 0);
+                input.extend(data);
+            }
+            if reset {
+                frame_out(tls, 3, 0, 1, &8u32.to_be_bytes())?;
+                assert_eq!(tls.read(&mut [0])?, 0, "do not reset a reset stream");
+            } else {
+                frame_out(tls, 0, 1, 1, &[])?;
+                assert_eq!(frame_in(tls)?.0, 3);
+            }
+            Ok(())
+        }, |conn, next| {
+            assert!(matches!(next(), WsEvent::Open { .. }));
+            conn.send(WsMessage::Binary(vec![9])).unwrap();
+            assert!(matches!(next(), WsEvent::Error(_)));
+            assert!(matches!(next(), WsEvent::Closed { code: 1006, was_clean: false, .. }));
+        });
+    }
 }

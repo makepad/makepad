@@ -12,14 +12,13 @@
 //! such a query happens. Keys compare `f32` inputs by their bits: `-0.0` and `+0.0` are
 //! distinct keys and a NaN finds the entry stored under its own bits.
 //!
-//! A result is a function of its key only when the layout reads no other state. A
-//! subgrid reads its parent's tracks through `grid_subgrid`'s inherited binding; query
-//! containers, vertical writing modes and table cells go through their own paths.
-//! [`cacheable`] leaves those boxes out, and a box whose margins and floats may interact
-//! with its parent's (`!independent`) is never cached.
+//! Boxes are rebuilt for each container-query pass. Within the pass the key
+//! includes the orthogonal fallback and the table percentage context. Subgrid
+//! track bindings scope the cache itself. A box whose margins and floats may
+//! interact with its parent's (`!independent`) is never cached.
 
 use crate::bfc::{Constraint, Ctx, Pass, WidthMode};
-use crate::box_tree::{BoxKind, BoxNode};
+use crate::box_tree::BoxNode;
 use crate::paintable::{Collapse, Frag};
 use makepad_web_types::{EdgeSizes, Size};
 use std::cell::Cell;
@@ -77,7 +76,8 @@ fn bits(v: Option<f32>) -> u32 {
 /// plain box.
 #[derive(Clone, Copy)]
 pub(crate) enum Entry {
-    /// `bfc::measure_intrinsic_height`: edges resolved on `cb_width`.
+    /// `bfc::measure_intrinsic_height` and flex items: edges resolved on the key's
+    /// `cb_inline` when it has one, else on `cb_width`.
     Bfc = 0,
     /// `grid_wm::layout_grid_item`: edges resolved on the grid's inline size.
     GridItem = 1,
@@ -85,7 +85,7 @@ pub(crate) enum Entry {
 
 /// Every input of a box's measurement, with each `f32` as its bits.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub(crate) struct MeasureKey([u32; 8]);
+pub(crate) struct MeasureKey([u32; 9]);
 
 impl MeasureKey {
     const STRETCH: u32 = 0;
@@ -104,9 +104,16 @@ impl MeasureKey {
     const BASELINES: u32 = 1 << 11;
     const DEFER_BALANCE: u32 = 1 << 12;
     const SPLIT_SPACES: u32 = 1 << 13;
-    const ENTRY_SHIFT: u32 = 14;
+    const HAS_ORTHOGONAL_LIMIT: u32 = 1 << 14;
+    const SCROLLPORT_LIMIT: u32 = 1 << 15;
+    const IN_CELL: u32 = 1 << 16;
+    const ENTRY_SHIFT: u32 = 17;
 
     pub(crate) fn new(ctx: &Ctx<'_>, c: &Constraint, entry: Entry, cb_inline: Option<f32>, pass: Pass) -> Self {
+        Self::at_viewport(ctx, c, entry, cb_inline, pass, ctx.viewport)
+    }
+
+    pub(crate) fn at_viewport(ctx: &Ctx<'_>, c: &Constraint, entry: Entry, cb_inline: Option<f32>, pass: Pass, viewport: Size) -> Self {
         let (tag, forced_w) = match c.width {
             WidthMode::Stretch => (Self::STRETCH, None),
             WidthMode::FitContent => (Self::FIT_CONTENT, None),
@@ -126,6 +133,9 @@ impl MeasureKey {
             | flag(!pass.measure_only || pass.needs_baselines, Self::BASELINES)
             | flag(ctx.clamp.defer_balance, Self::DEFER_BALANCE)
             | flag(ctx.clamp.split_spaces, Self::SPLIT_SPACES)
+            | flag(ctx.orthogonal_limit.is_some(), Self::HAS_ORTHOGONAL_LIMIT)
+            | flag(ctx.orthogonal_limit.is_some_and(|(_, port)| port), Self::SCROLLPORT_LIMIT)
+            | flag(crate::table::inside_cell(), Self::IN_CELL)
             | (entry as u32) << Self::ENTRY_SHIFT;
         Self([
             flags,
@@ -134,8 +144,9 @@ impl MeasureKey {
             bits(c.cb_height),
             bits(c.forced_height),
             bits(cb_inline),
-            ctx.viewport.width.to_bits(),
-            ctx.viewport.height.to_bits(),
+            viewport.width.to_bits(),
+            viewport.height.to_bits(),
+            bits(ctx.orthogonal_limit.map(|(limit, _)| limit)),
         ])
     }
 
@@ -252,28 +263,34 @@ pub(crate) enum IntrinsicKind {
     FlexCb = 2,
     /// `outer_intrinsic_widths_in`.
     OuterIn = 3,
+    Plain = 4,
+    Table = 5,
+    Cell = 6,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) struct IntrinsicKey {
     kind: u8,
-    /// Presence of each argument (bits 0-4), then the clamp context (bits 5-6).
-    flags: u8,
-    /// The arguments' bits, then the viewport's.
-    args: [u32; 7],
+    /// Argument presence, clamp state, orthogonal fallback and table nesting.
+    flags: u16,
+    args: [u32; 8],
 }
 
 impl IntrinsicKey {
     fn new(ctx: &Ctx<'_>, kind: IntrinsicKind, args: [Option<f32>; 5]) -> Self {
-        let mut flags = 0u8;
-        let mut out = [0u32; 7];
+        let mut flags = 0u16;
+        let mut out = [0u32; 8];
         for (i, a) in args.iter().enumerate() {
-            flags |= u8::from(a.is_some()) << i;
+            flags |= u16::from(a.is_some()) << i;
             out[i] = bits(*a);
         }
-        flags |= u8::from(ctx.clamp.defer_balance) << 5 | u8::from(ctx.clamp.split_spaces) << 6;
+        flags |= u16::from(ctx.clamp.defer_balance) << 5 | u16::from(ctx.clamp.split_spaces) << 6;
+        flags |= u16::from(ctx.orthogonal_limit.is_some()) << 7
+            | u16::from(ctx.orthogonal_limit.is_some_and(|(_, port)| port)) << 8
+            | u16::from(crate::table::inside_cell()) << 9;
         out[5] = ctx.viewport.width.to_bits();
         out[6] = ctx.viewport.height.to_bits();
+        out[7] = bits(ctx.orthogonal_limit.map(|(limit, _)| limit));
         Self { kind: kind as u8, flags, args: out }
     }
 }
@@ -318,10 +335,32 @@ pub(crate) fn enabled() -> bool {
 /// Whether a box's layout and intrinsic widths depend only on their arguments.
 pub(crate) fn cacheable(b: &BoxNode<'_>) -> bool {
     !b.has_stretch_adjoin_dep
-        && !matches!(b.kind, BoxKind::TableCell { .. })
-        && !b.style.box_style.is_query_container()
-        && !b.style.inherited.writing_mode().is_vertical()
-        && !crate::grid_subgrid::is_subgrid(b)
+}
+
+/// A new parent track binding can change every intrinsic contribution, even
+/// with identical item extents. Keep measurements local to that invocation.
+pub(crate) fn with_grid_axes<R>(b: &BoxNode<'_>, f: impl FnOnce() -> R) -> R {
+    struct Restore<'a> {
+        b: &'a BoxNode<'a>,
+        measured: MeasureCache,
+        keyed: IntrinsicCache,
+        plain: Option<(f32, f32)>,
+    }
+    impl Drop for Restore<'_> {
+        fn drop(&mut self) {
+            self.b.intrinsic.set(self.plain);
+            self.b.measured.fast.swap(&self.measured.fast);
+            self.b.measured.extra.swap(&self.measured.extra);
+            self.b.intrinsic_keyed.0.swap(&self.keyed.0);
+        }
+    }
+    let _restore = Restore {
+        b,
+        measured: MeasureCache { fast: Cell::new(b.measured.fast.take()), extra: Cell::new(b.measured.extra.take()) },
+        keyed: IntrinsicCache(Cell::new(b.intrinsic_keyed.0.take())),
+        plain: b.intrinsic.take(),
+    };
+    f()
 }
 
 /// Lays `b` out through `run`, or answers a measurement from `b`'s cache. With
@@ -340,7 +379,10 @@ pub(crate) fn layout_cached<'a>(
     if !enabled() {
         return run(ctx, Pass { measure_only: false, needs_baselines: false, ..pass });
     }
-    if !c.independent || pass.keep_edges || !cacheable(b) {
+    // Vertical baselines can be exported from a descendant or a grid track.
+    // A compact MeasureVal only carries the horizontal baseline pair.
+    if !c.independent || pass.keep_edges || !cacheable(b)
+        || (pass.needs_baselines && b.style.inherited.writing_space().inline_is_y()) {
         return run(ctx, pass);
     }
     let key = MeasureKey::new(ctx, c, entry, cb_inline, pass);
@@ -388,7 +430,7 @@ mod tests {
     use makepad_web_types::FixedTextMeasurer;
 
     fn ctx(measurer: &mut FixedTextMeasurer) -> Ctx<'_> {
-        Ctx { measurer, viewport: Size::new(1280.0, 800.0), clamp: Default::default(), fonts: Default::default() }
+        Ctx { measurer, viewport: Size::new(1280.0, 800.0), clamp: Default::default(), orthogonal_limit: None, frame: None, counter: Default::default(), fonts: Default::default(), named_scopes: Default::default() }
     }
 
     fn key(ctx: &Ctx<'_>, cb_width: f32) -> MeasureKey {
@@ -430,6 +472,12 @@ mod tests {
         assert_ne!(key(&cx, f32::INFINITY), key(&cx, f32::NEG_INFINITY), "the infinities are distinct keys");
         let full = key(&cx, 1.0).with_baselines();
         assert!(!key(&cx, 1.0).has_baselines() && full.has_baselines(), "a probe without baselines keys apart from a full layout");
+        let flex_c = Constraint { cb_width: 0.0, cb_height: None, width: WidthMode::FitContent, forced_height: None, independent: true };
+        assert_ne!(
+            MeasureKey::new(&cx, &flex_c, Entry::Bfc, Some(-0.0), Pass::default()),
+            MeasureKey::new(&cx, &flex_c, Entry::Bfc, None, Pass::default()),
+            "-0.0 cb_inline stays distinct from omitted +0.0 cb_width in flex items"
+        );
 
         // One inline slot, the heap only from the second distinct key on.
         let cache = MeasureCache::default();
@@ -500,8 +548,8 @@ mod tests {
                 style.box_style.display = Display::Flex;
                 style.box_style.flex_direction = FlexDirection::Column;
                 let mut grow = child.clone();
-                grow.box_style.flex_grow = 1.0;
-                grow.box_style.flex_basis = LengthOrAuto::px(0.0);
+                grow.box_style.limits_mut().flex_grow = 1.0;
+                grow.box_style.limits_mut().flex_basis = LengthOrAuto::px(0.0);
                 vec![text_block(id, child, words[1]), text_block(id, grow, words[0])]
             }
             2 => {
@@ -527,12 +575,12 @@ mod tests {
         let mut style = ComputedStyle::default();
         style.box_style.display = Display::Grid;
         style.box_style.align_items = AlignItems::Stretch;
-        style.box_style.justify_items = JustifyItems::Stretch;
-        style.box_style.grid_template_columns = tracks([
+        style.box_style.grid_mut().justify_items = JustifyItems::Stretch;
+        style.box_style.grid_mut().grid_template_columns = tracks([
             TrackSize::Single(TrackBreadth::Auto),
             TrackSize::MinMax(TrackBreadth::Length(LengthPercentage::Px(0.0)), TrackBreadth::Fr(1.0)),
         ]);
-        style.box_style.grid_template_rows = tracks([TrackSize::Single(TrackBreadth::Auto), TrackSize::Single(TrackBreadth::Auto)]);
+        style.box_style.grid_mut().grid_template_rows = tracks([TrackSize::Single(TrackBreadth::Auto), TrackSize::Single(TrackBreadth::Auto)]);
         let children = (0..fanout).map(|_| nested_grid(id, depth - 1, fanout)).collect();
         LayoutInputNode::element(this, "div", style, children)
     }
@@ -573,6 +621,89 @@ mod tests {
         assert!(again == cached, "a second pass over a fresh box tree gives the same layout");
     }
 
+    /// A container whose kind cycles with depth over the leaves of [`leaf`]: every other level
+    /// is a row flexbox aligning its items to the start, held by a column flexbox or a
+    /// two-column grid that probes the row's size before laying it out.
+    fn nested_mix(id: &mut u32, depth: u32, fanout: u32) -> LayoutInputNode {
+        if depth == 0 {
+            let kind = *id % 4;
+            return leaf(id, kind);
+        }
+        let this = *id;
+        *id += 1;
+        let mut style = ComputedStyle::default();
+        match depth % 4 {
+            0 | 2 => {
+                style.box_style.display = Display::Flex;
+                style.box_style.align_items = AlignItems::FlexStart;
+            }
+            1 => {
+                style.box_style.display = Display::Flex;
+                style.box_style.flex_direction = FlexDirection::Column;
+            }
+            _ => {
+                style.box_style.display = Display::Grid;
+                style.box_style.grid_mut().grid_template_columns = tracks([
+                    TrackSize::Single(TrackBreadth::Auto),
+                    TrackSize::MinMax(TrackBreadth::Length(LengthPercentage::Px(0.0)), TrackBreadth::Fr(1.0)),
+                ]);
+            }
+        }
+        let children = (0..fanout).map(|_| nested_mix(id, depth - 1, fanout)).collect();
+        LayoutInputNode::element(this, "div", style, children)
+    }
+
+    #[test]
+    fn nested_flex_inside_flex_and_grid_avoids_exponential_remeasurement() {
+        let (depth, fanout) = (8, 2);
+        let mut id = 1;
+        let mut body = ComputedStyle::default();
+        body.box_style.width = LengthOrAuto::px(960.0);
+        let root = LayoutInputNode::element(100_000, "body", body, vec![nested_mix(&mut id, depth, fanout)]);
+        let containers: u32 = (0..depth).map(|d| fanout.pow(d)).sum();
+        let leaves = fanout.pow(depth);
+
+        let (cached, fast) = layout(&root, false);
+        let (plain, slow) = layout(&root, true);
+        let (again, _) = layout(&root, false);
+        assert!(cached == plain, "cached layout differs from plain layout");
+        assert!(cached.nodes.len() as u32 > containers + leaves, "every box is laid out: {}", cached.nodes.len());
+        let boxes = |p: &LayoutProfile| p.bfc_boxes + p.flex_boxes + p.grid_boxes + p.ifc_boxes + p.table_boxes;
+        eprintln!("nested flex+grid layouts: cached flex={} grid={} all={}, plain flex={} grid={} all={}",
+            fast.flex_boxes, fast.grid_boxes, boxes(&fast), slow.flex_boxes, slow.grid_boxes, boxes(&slow));
+        // A probe of a row flexbox measures its items through the cache too, so each container
+        // is laid out a bounded number of times whatever its depth. Laying the items out in
+        // full under every probe of their row takes twice these counts at this depth.
+        assert!(fast.flex_boxes + fast.grid_boxes <= 4 * containers,
+            "container layouts stay linear: {} for {containers} containers", fast.flex_boxes + fast.grid_boxes);
+        assert!(boxes(&fast) <= 4 * (containers + leaves), "all layouts stay linear: {}", boxes(&fast));
+        assert!(boxes(&slow) > 4 * boxes(&fast), "the tree exercises nested re-measurement: {} vs {}",
+            boxes(&slow), boxes(&fast));
+        assert!(again == cached, "a second pass over a fresh box tree gives the same layout");
+    }
+
+    #[test]
+    fn stretching_nested_rows_places_the_measured_children_at_the_final_height() {
+        let mut child = ComputedStyle::default();
+        child.box_style.display = Display::Block;
+        child.box_style.height = LengthOrAuto::Length(LengthPercentage::Percent(50.0));
+        let leaf = LayoutInputNode::element(1, "div", child, vec![]);
+        let mut row = ComputedStyle::default();
+        row.box_style.display = Display::Flex;
+        row.box_style.width = LengthOrAuto::px(80.0);
+        let nested = (2..9).fold(leaf, |item, id| LayoutInputNode::element(id, "div", row.clone(), vec![item]));
+        let mut tall = ComputedStyle::default();
+        tall.box_style.display = Display::Block;
+        tall.box_style.height = LengthOrAuto::px(120.0);
+        row.box_style.width = LengthOrAuto::px(200.0);
+        let root = LayoutInputNode::element(9, "div", row, vec![nested, LayoutInputNode::element(10, "div", tall, vec![])]);
+        let (cached, fast) = layout(&root, false);
+        let (plain, slow) = layout(&root, true);
+        assert!(cached == plain, "a measurement escaped into final layout");
+        assert_eq!(cached.find(crate::LayoutNodeId(1)).unwrap().content_box.height, 60.0);
+        assert!(fast.flex_boxes < slow.flex_boxes, "{} vs {}", fast.flex_boxes, slow.flex_boxes);
+    }
+
     #[test]
     fn stretch_adjoin_mutation_does_not_return_stale_intrinsic_width() {
         // Horizontal grid (200px col x 100px row) -> grid item (height: 100%)
@@ -586,9 +717,9 @@ mod tests {
         img_style.box_style.height = LengthOrAuto::Stretch(None);
         img_style.box_style.margin.top = LengthOrAuto::px(20.0);
         let mut img = LayoutInputNode::element(4, "img", img_style, Vec::new());
-        if let LayoutInputNode::Element { intrinsic_size, natural, .. } = &mut img {
-            *intrinsic_size = Some(Size::new(50.0, 50.0));
-            *natural = Some(crate::NaturalDims { width: Some(50.0), height: Some(50.0), ratio: Some(1.0) });
+        if let LayoutInputNode::Element { replaced, .. } = &mut img {
+            replaced.intrinsic_size = Some(Size::new(50.0, 50.0));
+            replaced.natural = Some(crate::NaturalDims { width: Some(50.0), height: Some(50.0), ratio: Some(1.0) });
         }
 
         let mut inner_block = ComputedStyle::default();
@@ -604,8 +735,8 @@ mod tests {
 
         let mut grid_style = ComputedStyle::default();
         grid_style.box_style.display = Display::Grid;
-        grid_style.box_style.grid_template_columns = vec![TrackEntry::Size(TrackSize::Single(TrackBreadth::Length(LengthPercentage::Px(200.0))))];
-        grid_style.box_style.grid_template_rows = vec![TrackEntry::Size(TrackSize::Single(TrackBreadth::Length(LengthPercentage::Px(100.0))))];
+        grid_style.box_style.grid_mut().grid_template_columns = vec![TrackEntry::Size(TrackSize::Single(TrackBreadth::Length(LengthPercentage::Px(200.0))))];
+        grid_style.box_style.grid_mut().grid_template_rows = vec![TrackEntry::Size(TrackSize::Single(TrackBreadth::Length(LengthPercentage::Px(100.0))))];
         let root = LayoutInputNode::element(1, "div", grid_style, vec![item]);
 
         let (cached, _) = layout(&root, false);

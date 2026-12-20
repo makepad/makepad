@@ -7,6 +7,7 @@ use crate::scoping::Stage;
 use crate::cascade_revert::RevertKind;
 use crate::nth_cache::NthIndexCache;
 use crate::prepared_fast::{CssWideKeyword, FastValue};
+use crate::matched_props::{MatchedPropertiesStats, MatchedPropsCache};
 use crate::shorthand::{Block, Builder, Longhand, Prepared};
 use crate::{PropId, Token};
 use std::cell::RefCell;
@@ -43,11 +44,14 @@ impl<'a, E: crate::SelectorElement> Sources<'a, E> {
 /// substitution result, or `unset` (invalid at computed-value time).
 pub(crate) enum Value {
     Specified(usize),
+    Static(&'static [Token]),
     Color([makepad_web_types::Color; 2]),
     CssWide(CssWideKeyword),
     Fast(FastValue),
     Substituted(Vec<Token>),
     Unset,
+    /// Rollback without a lower declaration supplies no author value.
+    Reverted,
 }
 
 impl Stage {
@@ -67,7 +71,7 @@ impl Value {
                 if id == PropId::Color {
                     builder.set_foreground(rgba, None, false);
                 } else {
-                    builder.set_box_color(id, rgba, None, None);
+                    builder.set_box_color(id, Some(rgba), None, None);
                 }
                 true
             }
@@ -82,8 +86,9 @@ impl Value {
     pub(crate) fn tokens<'a>(&'a self, sources: &Sources<'a, impl crate::SelectorElement>, stage: Stage) -> &'a [Token] {
         match self {
             Self::Specified(index) => sources.declaration((*index, stage)).tokens(),
+            Self::Static(tokens) => tokens,
             Self::Substituted(tokens) => tokens,
-            Self::Unset => {
+            Self::Unset | Self::Reverted => {
                 static UNSET: LazyLock<[Token; 1]> = LazyLock::new(|| [Token::Ident("unset".into())]);
                 &UNSET[..]
             }
@@ -132,11 +137,15 @@ pub struct StyleScratch {
     /// The state the pseudo-classes after a pseudo-element test while a
     /// pseudo-element's style is computed; the default outside that.
     pub(crate) pseudo_state: crate::PseudoElemState,
+    pub(crate) highlight_name: String,
+    pub(crate) range_index: u32,
     /// `PseudoElement::mask` bits of the pseudo-elements whose rules cascade
     /// with the one being computed (`::scroll-button()` aliases); 0 outside that.
-    pub(crate) pseudo_alias_mask: u32,
+    pub(crate) pseudo_alias_mask: u64,
     /// Sibling positions for `:nth-*` and `:*-of-type`, per sibling list and DOM generation.
     pub(crate) nth_cache: NthIndexCache,
+    /// Styles of earlier cascades, by matched declarations and parent style.
+    pub(crate) matched_props: MatchedPropsCache,
 }
 
 // A worker's scratch moves between threads and may be shared read-only: no interior mutability.
@@ -154,6 +163,17 @@ impl StyleScratch {
     /// `SelectorElement::nth_cache_keys` do not report.
     pub fn reset(&mut self) {
         *self = Self::default();
+    }
+
+    /// Turns the matched-properties cache off (every style cascaded afresh, its entries dropped)
+    /// or back on. It is on in a new scratch.
+    pub fn set_matched_properties_cache(&mut self, on: bool) {
+        self.matched_props.set_enabled(on);
+    }
+
+    /// How the matched-properties cache answered since the scratch was made or reset.
+    pub fn matched_properties_stats(&self) -> MatchedPropertiesStats {
+        self.matched_props.stats
     }
 
     /// Clear cascade results after collecting this element's candidates.
@@ -198,10 +218,12 @@ pub(crate) fn with_scratch<T>(f: impl FnOnce(&mut StyleScratch) -> T) -> T {
     SCRATCH.with(|cell| match cell.try_borrow_mut() {
         Ok(mut scratch) => {
             // One call's sibling positions never reach a later call on another DOM state, even
-            // after a call that unwound before its own clear.
+            // after a call that unwound before its own clear; nor do its cached styles outlive it.
             scratch.nth_cache.clear();
+            scratch.matched_props.clear();
             let out = f(&mut scratch);
             scratch.nth_cache.clear();
+            scratch.matched_props.clear();
             out
         }
         // A caller-supplied SelectorElement can itself invoke the cascade.

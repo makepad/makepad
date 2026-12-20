@@ -171,6 +171,10 @@ impl ConvolverIr {
     pub fn length(&self) -> usize {
         self.length
     }
+
+    fn tail_frames(&self) -> u64 {
+        (self.length() + 2 * RENDER_QUANTUM_FRAMES) as u64
+    }
 }
 
 /// W3C §1.13.1 equal-power RMS normalization scale.
@@ -381,6 +385,14 @@ impl PartitionedChannelEngine {
 /// W3C `ConvolverNode` DSP state.
 #[derive(Clone, Debug)]
 pub struct ConvolverNodeState {
+    convolver: PartitionedConvolver,
+    /// Blocks shorter than the partition size (a render quantum that is not a multiple of 128)
+    /// collect here and convolve a partition at a time, one partition late.
+    fifo: Box<Fifo>,
+}
+
+#[derive(Clone, Debug)]
+struct PartitionedConvolver {
     ir: Option<Box<ConvolverIr>>,
     fft_head: FftPlan,
     fft_tail: FftPlan,
@@ -388,6 +400,14 @@ pub struct ConvolverNodeState {
     /// input. Until then mono input is upmixed into it rather than the stereo tail being cut,
     /// which keeps the node linear across channel-count changes.
     stereo_ring: u64,
+}
+
+/// One partition of input on its way in and of output on its way out.
+#[derive(Clone, Debug)]
+struct Fifo {
+    input: AudioBus,
+    output: AudioBus,
+    fill: usize,
 }
 
 impl Default for ConvolverNodeState {
@@ -399,49 +419,88 @@ impl Default for ConvolverNodeState {
 impl ConvolverNodeState {
     pub fn new() -> Self {
         Self {
-            ir: None,
-            fft_head: FftPlan::new(HEAD_FFT).expect("256 is power of two"),
-            fft_tail: FftPlan::new(TAIL_FFT).expect("2048 is power of two"),
-            stereo_ring: 0,
+            convolver: PartitionedConvolver {
+                ir: None,
+                fft_head: FftPlan::new(HEAD_FFT).expect("256 is power of two"),
+                fft_tail: FftPlan::new(TAIL_FFT).expect("2048 is power of two"),
+                stereo_ring: 0,
+            },
+            fifo: Box::new(Fifo { input: AudioBus::new(2, 1), output: AudioBus::new(2, 1), fill: 0 }),
         }
     }
 
     /// Replace the active pre-computed IR, returning the old IR so the caller can retire it
     /// off the audio thread without deallocating here.
     pub fn set_ir(&mut self, ir: Option<Box<ConvolverIr>>) -> Option<Box<ConvolverIr>> {
-        self.stereo_ring = 0;
-        std::mem::replace(&mut self.ir, ir)
+        self.convolver.stereo_ring = 0;
+        std::mem::replace(&mut self.convolver.ir, ir)
     }
 
     /// Frames the response keeps sounding after the input stops (its length plus block latency).
     pub fn tail_frames(&self) -> u64 {
-        self.ir.as_ref().map_or(0, |ir| (ir.length() + 2 * RENDER_QUANTUM_FRAMES) as u64)
+        self.convolver.ir.as_ref().map_or(0, |ir| ir.tail_frames())
     }
 
     pub fn process(&mut self, input: &AudioBus, interpretation: ChannelInterpretation, out: &mut AudioBus) {
+        let fifo = &mut self.fifo;
+        if fifo.fill == 0 && input.frames() == HEAD_BLOCK {
+            return self.convolver.convolve(input, interpretation, out);
+        }
+        if input.channels().min(2) > fifo.input.channels() {
+            fifo.input.set_active_channels(2);
+        }
+        out.silence(fifo.output.channels());
+        let mut offset = 0;
+        while offset < input.frames() {
+            let count = (HEAD_BLOCK - fifo.fill).min(input.frames() - offset);
+            let end = fifo.fill + count;
+            for c in 0..fifo.input.channels() {
+                let src = input.channel(c.min(input.channels() - 1));
+                fifo.input.channel_mut(c)[fifo.fill..end].copy_from_slice(&src[offset..offset + count]);
+            }
+            if fifo.output.channels() > out.channels() {
+                out.set_active_channels(fifo.output.channels());
+            }
+            for c in 0..fifo.output.channels() {
+                let src = &fifo.output.channel(c)[fifo.fill..end];
+                out.channel_mut(c)[offset..offset + count].copy_from_slice(src);
+            }
+            offset += count;
+            fifo.fill = end;
+            if end == HEAD_BLOCK {
+                fifo.fill = 0;
+                self.convolver.convolve(&fifo.input, interpretation, &mut fifo.output);
+            }
+        }
+    }
+}
+
+impl PartitionedConvolver {
+    fn convolve(&mut self, input: &AudioBus, interpretation: ChannelInterpretation, out: &mut AudioBus) {
         let Some(ir) = self.ir.as_mut() else {
             out.silence(1);
             return;
         };
 
         let in_ch = input.channels();
-        match ir.channels {
+        let channels = ir.channels;
+        let tail_frames = ir.tail_frames();
+        let mut process = |channel: usize, samples: &[f32; HEAD_BLOCK], output: &mut [f32; HEAD_BLOCK], add: bool| {
+            let response = if channels == 1 { 0 } else { channel };
+            ir.engines[channel].process_block(
+                samples, &ir.ir_channels[response], &self.fft_head, &self.fft_tail, output, add,
+            );
+        };
+        match channels {
             1 => {
                 let ringing = self.stereo_ring > 0;
                 if in_ch >= 2 {
-                    self.stereo_ring = (ir.length() + 2 * RENDER_QUANTUM_FRAMES) as u64;
+                    self.stereo_ring = tail_frames;
                 } else {
                     self.stereo_ring = self.stereo_ring.saturating_sub(RENDER_QUANTUM_FRAMES as u64);
                 }
                 out.silence(if in_ch == 1 && !ringing { 1 } else { 2 });
-                ir.engines[0].process_block(
-                    input.channel(0),
-                    &ir.ir_channels[0],
-                    &self.fft_head,
-                    &self.fft_tail,
-                    out.channel_mut(0),
-                    false,
-                );
+                process(0, block(input, 0), block_mut(out, 0), false);
                 if out.channels() == 2 {
                     // The right engine convolves only what the left one does not cover, so its
                     // state stays right across mono stretches: under a speakers upmix mono
@@ -456,87 +515,75 @@ impl ConvolverNodeState {
                         }
                     }
                     if speakers {
-                        let left = *out.channel(0);
-                        *out.channel_mut(1) = left;
+                        let left = *block_mut(out, 0);
+                        *block_mut(out, 1) = left;
                     }
-                    ir.engines[1].process_block(
-                        &side,
-                        &ir.ir_channels[0],
-                        &self.fft_head,
-                        &self.fft_tail,
-                        out.channel_mut(1),
-                        speakers,
-                    );
+                    process(1, &side, block_mut(out, 1), speakers);
                 }
             }
-            2 => {
+            2 | 4 => {
                 out.silence(2);
-                let in_l = input.channel(0);
-                let in_r = if in_ch >= 2 { input.channel(1) } else { in_l };
-                ir.engines[0].process_block(
-                    in_l,
-                    &ir.ir_channels[0],
-                    &self.fft_head,
-                    &self.fft_tail,
-                    out.channel_mut(0),
-                    false,
-                );
-                ir.engines[1].process_block(
-                    in_r,
-                    &ir.ir_channels[1],
-                    &self.fft_head,
-                    &self.fft_tail,
-                    out.channel_mut(1),
-                    false,
-                );
-            }
-            4 => {
-                // W3C §1.13.3 true-stereo matrix:
-                // outL = inL * ir0 + inR * ir2, outR = inL * ir1 + inR * ir3.
-                out.silence(2);
-                let in_l = input.channel(0);
-                let in_r = if in_ch >= 2 { input.channel(1) } else { in_l };
-                ir.engines[0].process_block(
-                    in_l,
-                    &ir.ir_channels[0],
-                    &self.fft_head,
-                    &self.fft_tail,
-                    out.channel_mut(0),
-                    false,
-                );
-                ir.engines[2].process_block(
-                    in_r,
-                    &ir.ir_channels[2],
-                    &self.fft_head,
-                    &self.fft_tail,
-                    out.channel_mut(0),
-                    true,
-                );
-                ir.engines[1].process_block(
-                    in_l,
-                    &ir.ir_channels[1],
-                    &self.fft_head,
-                    &self.fft_tail,
-                    out.channel_mut(1),
-                    false,
-                );
-                ir.engines[3].process_block(
-                    in_r,
-                    &ir.ir_channels[3],
-                    &self.fft_head,
-                    &self.fft_tail,
-                    out.channel_mut(1),
-                    true,
-                );
+                let left = block(input, 0);
+                let right = if in_ch >= 2 { block(input, 1) } else { left };
+                for channel in 0..2 {
+                    let output = block_mut(out, channel);
+                    if channels == 2 {
+                        let source = if channel == 0 { left } else { right };
+                        process(channel, source, output, false);
+                    } else {
+                        // W3C §1.13.3 true-stereo matrix:
+                        // outL = inL * ir0 + inR * ir2, outR = inL * ir1 + inR * ir3.
+                        process(channel, left, output, false);
+                        process(channel + 2, right, output, true);
+                    }
+                }
             }
             _ => out.silence(1),
         }
     }
 }
 
+/// A full partition of one channel; `convolve` is only given whole partitions.
+fn block(bus: &AudioBus, channel: usize) -> &[f32; HEAD_BLOCK] {
+    bus.channel(channel).try_into().expect("a whole partition")
+}
+
+fn block_mut(bus: &mut AudioBus, channel: usize) -> &mut [f32; HEAD_BLOCK] {
+    bus.channel_mut(channel).try_into().expect("a whole partition")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn short_blocks_cross_partitions_without_losing_true_stereo_samples() {
+        let taps = vec![vec![1.0], vec![2.0], vec![3.0], vec![5.0]];
+        let ir = AudioBufferData::from_planar(48_000.0, taps).unwrap();
+        let mut conv = ConvolverNodeState::new();
+        conv.set_ir(Some(Box::new(ConvolverIr::from_buffer(&ir, false, 1).unwrap())));
+        let mut input = AudioBus::new(2, 2);
+        let mut output = AudioBus::new(2, 2);
+        let mut frame = 0;
+        for n in [57, 88, 121, 118] {
+            input.set_frames(n);
+            output.set_frames(n);
+            for i in 0..n {
+                let sample = (frame + i + 1) as f32;
+                input.channel_mut(0)[i] = sample;
+                input.channel_mut(1)[i] = -sample;
+            }
+            conv.process(&input, ChannelInterpretation::Speakers, &mut output);
+            for i in 0..n {
+                let delayed = (frame + i + 1).saturating_sub(HEAD_BLOCK) as f32;
+                assert_eq!(output.channel(0)[i], -2.0 * delayed);
+                if frame + i >= HEAD_BLOCK {
+                    assert_eq!(output.channel(1)[i], -3.0 * delayed);
+                }
+            }
+            frame += n;
+        }
+    }
 
     #[test]
     fn mono_response_stays_linear_across_input_channel_changes() {

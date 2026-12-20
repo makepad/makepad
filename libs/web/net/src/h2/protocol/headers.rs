@@ -1,59 +1,41 @@
-use crate::http::{request_limits, token, values};
+use crate::http::{check_target, connection_field, latin1, request_limits, token, values};
 use crate::{H2Profile, Headers, NetError, NetLimits, RawHttpRequest};
 
 pub(super) type Fields = Vec<(Vec<u8>, Vec<u8>)>;
 
-fn connection_field(name: &str) -> bool {
-    matches!(
-        name,
-        "connection" | "proxy-connection" | "keep-alive" | "upgrade" | "transfer-encoding"
-    )
-}
-
-pub(crate) fn request(
+pub(crate) fn request_for_profile(
     req: &RawHttpRequest,
     limits: &NetLimits,
     peer_limit: usize,
+    profile: H2Profile,
 ) -> Result<Fields, NetError> {
-    request_for_profile(req, limits, peer_limit, H2Profile::Safari)
+    if req.method == "CONNECT" {
+        return Err(NetError::InvalidHttp("invalid browser request method"));
+    }
+    request(req, limits, peer_limit, profile)
 }
 
-pub(super) fn request_for_profile(
+pub(super) fn request(
     req: &RawHttpRequest,
     limits: &NetLimits,
     peer_limit: usize,
     profile: H2Profile,
 ) -> Result<Fields, NetError> {
     let limits = request_limits(limits);
-    if req.method == "CONNECT" {
-        return Err(NetError::InvalidHttp("invalid browser request method"));
-    }
-    if req
-        .url
-        .path()
-        .len()
-        .saturating_add(req.url.query().map_or(0, str::len))
-        > limits.max_head_bytes
-    {
-        return Err(NetError::HeadersTooLarge);
-    }
-    let mut authority = req
-        .url
-        .host()
-        .ok_or(NetError::InvalidHttp("missing authority"))?
-        .to_string();
-    if let Some(port) = req.url.port() {
-        authority.push_str(&format!(":{port}"));
-    }
+    check_target(&req.url, &limits)?;
+    let authority = crate::http::authority(&req.url).ok_or(NetError::InvalidHttp("missing authority"))?;
     // Pseudo-header fields in the order Safari sends them (RFC 9113 §8.3.1 allows any order).
     let mut fields = vec![
         (b":method".to_vec(), req.method.as_bytes().to_vec()),
         (b":scheme".to_vec(), req.url.scheme().as_bytes().to_vec()),
         (b":path".to_vec(), req.url.target().into_bytes()),
-        (b":authority".to_vec(), authority.into_bytes()),
+        (b":authority".to_vec(), authority.to_string().into_bytes()),
     ];
     if profile == H2Profile::Chromium {
         fields[1..].rotate_right(1);
+    }
+    if req.method == "CONNECT" {
+        fields.push((b":protocol".to_vec(), b"websocket".to_vec()));
     }
     if !req.body.is_empty() || matches!(req.method.as_str(), "POST" | "PUT" | "PATCH") {
         fields.push((
@@ -64,6 +46,7 @@ pub(super) fn request_for_profile(
     let nominated: Vec<_> = values(&req.headers, "connection")
         .flat_map(|v| v.split(',').map(str::trim))
         .collect();
+    let mut crumbs = 0;
     for (name, value) in &req.headers {
         let name = name.to_ascii_lowercase();
         let value = value.trim_matches([' ', '\t']);
@@ -76,13 +59,21 @@ pub(super) fn request_for_profile(
         {
             continue;
         }
-        fields.push((name.into_bytes(), value.chars().map(|c| c as u8).collect()));
+        let bytes = |value: &str| value.chars().map(|c| c as u8).collect();
+        if profile == H2Profile::Chromium && name == "cookie" {
+            // RFC 9113 §8.2.3: a field for each cookie, so that one change leaves the others indexed.
+            let before = fields.len();
+            fields.extend(value.split(';').map(|c| (name.as_bytes().to_vec(), bytes(c.strip_prefix(' ').unwrap_or(c)))));
+            crumbs += fields.len() - before - 1;
+            continue;
+        }
+        fields.push((name.into_bytes(), bytes(value)));
     }
     let bytes = fields.iter().fold(0usize, |n, (k, v)| {
         n.saturating_add(k.len()).saturating_add(v.len())
     });
     let list_size = bytes.saturating_add(fields.len().saturating_mul(32));
-    if fields.len() > limits.max_headers || bytes > limits.max_head_bytes || list_size > peer_limit
+    if fields.len() - crumbs > limits.max_headers || bytes > limits.max_head_bytes || list_size > peer_limit
     {
         return Err(NetError::HeadersTooLarge);
     }
@@ -128,12 +119,12 @@ pub(super) fn response(fields: Fields, trailers: bool) -> Result<Section, NetErr
         {
             return Err(NetError::InvalidHttp("malformed HTTP/2 field"));
         }
-        let value: String = value.into_iter().map(char::from).collect();
+        let value = latin1(value);
         if name == "content-length" {
             if trailers {
                 return Err(NetError::InvalidHttp("unexpected content-length"));
             }
-            for n in value.split(',').map(|s| s.trim_matches([' ', '\t'])) {
+            for n in crate::http::comma_parts(&value) {
                 if n.is_empty() || !n.bytes().all(|c| c.is_ascii_digit()) {
                     return Err(NetError::InvalidHttp("invalid content-length"));
                 }

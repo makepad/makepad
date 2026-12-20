@@ -2,12 +2,15 @@
 #![forbid(unsafe_code)]
 
 use crate::bookmarks::Bookmark;
-use crate::downloads::StagedFile;
-use makepad_widgets::makepad_platform::thread::Class;
+use crate::persist::ProfileFile;
 use makepad_strict_json::{obj, s, Value};
 use makepad_widgets::{Cx, WidgetActionCxExt, WidgetUid};
 use std::collections::{HashMap, HashSet};
-use std::path::{Path, PathBuf};
+use std::path::Path;
+use makepad_web_net::storage::{self, paged::{self, Direction, Durability, PagedDb}};
+use std::io;
+use std::ops::Bound::Unbounded;
+use std::sync::{Arc, Mutex, mpsc};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 pub const MAX_HISTORY_ENTRIES: usize = 5_000;
@@ -41,21 +44,191 @@ pub struct OmniboxSuggestion {
 #[derive(Default)]
 pub struct HistoryStore {
     entries: Vec<HistoryItem>,
-    path: Option<PathBuf>,
+    writer: Option<HistoryWriter>,
+}
+
+type Snapshot = (u64, Arc<[HistoryItem]>);
+
+struct HistoryWriter {
+    revision: u64,
+    changes: mpsc::SyncSender<Change>,
+    overflow: storage::Writer<Snapshot>,
+    file: Arc<ProfileFile>,
+}
+
+struct Change {
+    revision: u64,
+    visit: Option<HistoryItem>,
+    evicted: Option<String>,
+}
+
+struct HistoryDisk {
+    db: PagedDb,
+    revision: u64,
+    changes: mpsc::Receiver<Change>,
+    overflow: storage::Reader<Snapshot>,
+    pending: Vec<Change>,
+}
+
+impl HistoryItem {
+    fn decode(row: Value) -> Option<Self> {
+        let url = row.get("url")?.as_str()?;
+        let title = row.get("title")?.as_str()?;
+        let visited_at_ms = unsigned(row.get("visited_at_ms")?)?;
+        let visit_count = u32::try_from(unsigned(row.get("visit_count")?)?).ok()?;
+        if !browsable(url) || private_text(title) || visit_count == 0 { return None }
+        Some(Self { url: url.into(), title: title.into(), visited_at_ms, visit_count })
+    }
+
+    fn put(&self, tx: &mut paged::WriteTx<'_>, revision: u64) -> paged::Result<()> {
+        let row = obj(vec![
+            ("url", s(&self.url)), ("title", s(&self.title)), ("visited_at_ms", number(self.visited_at_ms)),
+            ("visit_count", number(self.visit_count.into())), ("revision", number(revision)),
+        ]);
+        tx.put(self.url.as_bytes(), row.to_json().as_bytes())
+    }
+}
+
+impl HistoryDisk {
+    fn open(path: &Path) -> paged::Result<(PagedDb, Vec<HistoryItem>, u64)> {
+        let profile = storage::profile(path.parent().unwrap_or(Path::new(".")))?;
+        let db = storage::database(&profile, b"history", b"visits")?;
+        if db.snapshot()?.app_header().app_version == 0 {
+            let mut seen = HashSet::new();
+            let legacy = path.try_exists()?;
+            let entries: Vec<_> = if legacy {
+                let root = makepad_strict_json::parse(&std::fs::read(path)?)
+                    .map_err(|_| paged::StoreError::Corrupt("history import"))?;
+                let Some(Value::Arr(rows)) = root.get("history") else { return Err(paged::StoreError::Corrupt("history rows")) };
+                rows.iter().cloned().filter_map(HistoryItem::decode)
+                    .filter(|item| seen.insert(item.url.clone())).take(MAX_HISTORY_ENTRIES).collect()
+            } else { Vec::new() };
+            let mut tx = db.write()?;
+            for (i, item) in entries.iter().rev().enumerate() { item.put(&mut tx, i as u64 + 1)?; }
+            tx.set_app_header(paged::AppMetaHeader { app_version: 1, ..Default::default() })?;
+            tx.commit(if legacy { Durability::Strict } else { Durability::Relaxed })?;
+        }
+        if path.try_exists()? { std::fs::remove_file(path)?; }
+        let view = db.snapshot()?;
+        let mut cursor = view.scan(Unbounded, Unbounded, Direction::Next)?;
+        let mut entries = Vec::new();
+        let mut invalid = Vec::new();
+        while let Some((key, bytes)) = cursor.next_row(&view)? {
+            let entry = makepad_strict_json::parse(&bytes).ok().and_then(|row| {
+                let revision = unsigned(row.get("revision")?)?;
+                let visit = HistoryItem::decode(row)?;
+                (key == visit.url.as_bytes()).then_some((revision, visit))
+            });
+            if let Some(item) = entry { entries.push(item); } else { invalid.push(key); }
+        }
+        entries.sort_by_key(|(revision, _)| std::cmp::Reverse(*revision));
+        invalid.extend(entries.iter().skip(MAX_HISTORY_ENTRIES).map(|(_, item)| item.url.as_bytes().to_vec()));
+        if !invalid.is_empty() {
+            let mut tx = db.write()?;
+            for key in invalid { tx.delete(&key)?; }
+            tx.commit(Durability::Relaxed)?;
+        }
+        let revision = entries.first().map_or(0, |row| row.0);
+        Ok((db, entries.into_iter().take(MAX_HISTORY_ENTRIES).map(|row| row.1).collect(), revision))
+    }
+
+    fn clear(tx: &mut paged::WriteTx<'_>) -> paged::Result<()> {
+        let mut rows = tx.scan(Unbounded, Unbounded, Direction::Next)?.keys_only();
+        while let Some((key, _)) = rows.next_row(tx)? { tx.delete(&key)?; }
+        Ok(())
+    }
+
+    fn flush(&mut self) -> paged::Result<()> {
+        // Keep a failed batch for retry. A newer overflow snapshot supersedes
+        // every earlier delta, even when it arrives during a retry.
+        let retry = !self.pending.is_empty();
+        if !retry { self.pending.extend(self.changes.try_iter().take(MAX_HISTORY_ENTRIES)); }
+        let (snapshot_rev, snapshot) = self.overflow.latest();
+        if self.pending.is_empty() && *snapshot_rev <= self.revision { return Ok(()); }
+        let mut tx = self.db.write()?;
+        let mut revision = self.revision;
+        if *snapshot_rev > revision {
+            Self::clear(&mut tx)?;
+            revision = *snapshot_rev;
+            for (i, item) in snapshot.iter().enumerate() { item.put(&mut tx, revision - i as u64)?; }
+        }
+        for change in &self.pending {
+            if change.revision <= revision { continue; }
+            if let Some(item) = &change.visit { item.put(&mut tx, change.revision)?; }
+            else { Self::clear(&mut tx)?; }
+            if let Some(url) = &change.evicted { tx.delete(url.as_bytes())?; }
+            revision = change.revision;
+        }
+        tx.commit(Durability::Relaxed)?;
+        self.revision = revision;
+        self.pending.clear();
+        storage::maintain(&self.db);
+        // A successful retry must also cover changes queued before this wake.
+        if retry { return self.flush(); }
+        Ok(())
+    }
 }
 
 pub(crate) fn now_ms() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_millis() as u64
 }
 
-pub(crate) fn browsable(url: &str) -> bool {
-    url.split_once(':').is_some_and(|(scheme, _)| {
-        ["http", "https", "file", "ftp"].iter().any(|s| scheme.eq_ignore_ascii_case(s))
+const PRIVATE_FRAGMENT: &str = "#private-sign-in";
+pub(crate) const PRIVATE_TAB: &str = "about:blank#private-sign-in";
+
+/// In the chrome refresh loop, do not decode entire inline pages as URL
+/// parameters. They have no HTTP request target and are never visit rows.
+pub(crate) fn private_url(url: &str) -> bool {
+    !url.starts_with("data:") && private_text(url)
+}
+
+/// The same detector guards visits, existing profile rows, search fallback,
+/// tab context and messages in which an address is embedded. Unwrap nested
+/// percent escapes in one pass so a redirect inside another URL is covered.
+pub(crate) fn private_text(text: &str) -> bool {
+    if text.ends_with(PRIVATE_FRAGMENT) || text.contains("/mail-sign-in/") || text.contains("/callback") {
+        return true;
+    }
+    if !text.contains(['=', '%']) { return false; }
+    let mut decoded = Vec::new();
+    let bytes = if text.contains('%') {
+        decoded.reserve(text.len());
+        for byte in text.bytes() {
+            decoded.push(byte);
+            while let [.., b'%', hi, lo] = decoded.as_slice() {
+                let (Some(a), Some(b)) = ((*hi as char).to_digit(16), (*lo as char).to_digit(16)) else { break };
+                decoded.truncate(decoded.len() - 3);
+                decoded.push((a * 16 + b) as u8);
+            }
+        }
+        decoded.as_slice()
+    } else { text.as_bytes() };
+    bytes.split(|&b| !(b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'='))).any(|word| {
+        if word == b"mail-sign-in" || word == b"callback" { return true; }
+        let Some(end) = word.iter().position(|&b| b == b'=') else { return false };
+        ["code", "state", "access_token", "id_token", "refresh_token", "code_challenge"]
+            .iter().any(|key| word[..end].eq_ignore_ascii_case(key.as_bytes()))
     })
 }
 
+/// Keep an origin for site ownership and permission checks, never a
+/// replayable path, query or fragment for session traversal.
+pub(crate) fn private_address(url: &str) -> String {
+    match makepad_web_net::Url::parse(url) {
+        Ok(url) if matches!(url.scheme(), "http" | "https") => format!("{}/{PRIVATE_FRAGMENT}", url.origin()),
+        _ => PRIVATE_TAB.into(),
+    }
+}
+
+pub(crate) fn browsable(url: &str) -> bool {
+    url.split_once(':').is_some_and(|(scheme, _)| {
+        ["http", "https", "file", "ftp"].iter().any(|s| scheme.eq_ignore_ascii_case(s))
+    }) && !private_text(url) && !(url.contains('@') && makepad_web_net::Url::parse(url)
+        .is_ok_and(|parsed| !parsed.username().is_empty() || !parsed.password().is_empty()))
+}
+
 pub(crate) fn emit_visit(cx: &mut Cx, uid: WidgetUid, url: &str, title: &str) {
-    if browsable(url) {
+    if browsable(url) && !private_text(title) {
         cx.widget_action(uid, crate::webview::WebViewAction::Visited { url: url.into(), title: title.into() });
     }
 }
@@ -69,9 +242,10 @@ pub(crate) fn read_rows(path: Option<&Path>, key: &str) -> Vec<Value> {
     }).unwrap_or_default()
 }
 
+/// Waits for the disk: for the thread that owns `path`, never the UI thread.
 pub(crate) fn write_rows(path: &Path, key: &str, rows: Vec<Value>) {
     let json = obj(vec![(key, Value::Arr(rows))]).to_json();
-    if let Err(error) = makepad_widgets::live_annotate::atomic_write(path, json.as_bytes()) {
+    if let Err(error) = crate::persist::write_private(path, json.as_bytes()) {
         makepad_widgets::log!("browser: could not save {key}: {error}");
     }
 }
@@ -105,27 +279,29 @@ pub(crate) fn profile_page(title: &str, background: &str, foreground: &str, rows
 }
 
 impl HistoryStore {
-    pub fn load(path: Option<PathBuf>) -> Self {
-        let mut seen = HashSet::new();
-        let entries = read_rows(path.as_deref(), "history").into_iter().filter_map(|row| {
-            let url = row.get("url")?.as_str()?;
-            let title = row.get("title")?.as_str()?;
-            let visited_at_ms = unsigned(row.get("visited_at_ms")?)?;
-            let visit_count = u32::try_from(unsigned(row.get("visit_count")?)?).ok()?;
-            if !browsable(url) || visit_count == 0 || !seen.insert(url.to_owned()) { return None }
-            Some(HistoryItem { url: url.into(), title: title.into(), visited_at_ms, visit_count })
-        }).take(MAX_HISTORY_ENTRIES).collect();
-        Self { entries, path }
-    }
-
-    pub fn profile() -> Self {
-        Self::load(crate::native_backend::default_profile_dir().map(|p| p.join("history.json")))
+    pub(crate) fn load(file: Option<Arc<ProfileFile>>) -> Self {
+        let Some(file) = file else { return Self::default() };
+        let (db, entries, revision) = match HistoryDisk::open(file.path()) {
+            Ok(loaded) => loaded,
+            Err(e) => {
+                makepad_widgets::log!("browser: history unavailable: {e}");
+                return Self::default();
+            }
+        };
+        let (changes, rx) = mpsc::sync_channel(MAX_HISTORY_ENTRIES);
+        let (overflow, reader) = storage::triple_buffer((0, Arc::<[HistoryItem]>::from([])));
+        let disk = Mutex::new(HistoryDisk { db, revision, changes: rx, overflow: reader, pending: Vec::new() });
+        file.attach(move || {
+            let mut disk = disk.lock().unwrap_or_else(|e| e.into_inner());
+            disk.flush().map_err(io::Error::other)
+        });
+        Self { entries, writer: Some(HistoryWriter { revision, changes, overflow, file }) }
     }
 
     pub fn entries(&self) -> &[HistoryItem] { &self.entries }
 
     pub fn record(&mut self, url: &str, title: &str, now_ms: u64) {
-        if !browsable(url) { return }
+        if !browsable(url) || private_text(title) { return }
         let mut item = self.entries.iter().position(|e| e.url == url)
             .map(|index| self.entries.remove(index))
             .unwrap_or_else(|| HistoryItem { url: url.into(), title: String::new(), visit_count: 0, visited_at_ms: 0 });
@@ -133,35 +309,38 @@ impl HistoryStore {
         item.visited_at_ms = now_ms;
         item.visit_count = item.visit_count.saturating_add(1);
         self.entries.insert(0, item);
-        self.entries.truncate(MAX_HISTORY_ENTRIES);
-        self.save();
+        let evicted = if self.entries.len() > MAX_HISTORY_ENTRIES { self.entries.pop().map(|e| e.url) } else { None };
+        self.save(evicted);
     }
 
     pub fn clear(&mut self) {
         self.entries.clear();
-        self.save();
+        self.save(None);
     }
 
-    fn rows(entries: &[HistoryItem]) -> Vec<Value> {
-        entries.iter().map(|e| obj(vec![
-            ("url", s(&e.url)), ("title", s(&e.title)), ("visited_at_ms", number(e.visited_at_ms)),
-            ("visit_count", number(e.visit_count.into())),
-        ])).collect()
-    }
-
-    fn save(&self) {
-        if let Some(path) = self.path.as_deref() { write_rows(path, "history", Self::rows(&self.entries)); }
+    fn save(&mut self, evicted: Option<String>) {
+        let Some(writer) = &mut self.writer else { return };
+        writer.revision += 1;
+        let change = Change { revision: writer.revision, visit: self.entries.first().cloned(), evicted };
+        match writer.changes.try_send(change) {
+            Ok(()) => {}
+            Err(mpsc::TrySendError::Full(_)) => writer.overflow.publish((writer.revision, self.entries.clone().into())),
+            Err(mpsc::TrySendError::Disconnected(_)) => makepad_widgets::log!("browser: history writer stopped"),
+        }
+        writer.file.wake();
     }
 
     pub fn suggest(&self, query: &str, bookmarks: &[Bookmark], now_ms: u64, limit: usize) -> Vec<OmniboxSuggestion> {
         let query = query.trim();
-        if query.is_empty() || limit == 0 { return Vec::new() }
+        if query.is_empty() || limit == 0 || private_text(query) { return Vec::new() }
         let needle = query.to_lowercase();
         let search = format!("https://www.google.com/search?q={}", crate::theme::percent_encode(query));
         let fallback = crate::tabs::resolve_omnibox(query) == search;
         let capacity = limit - usize::from(fallback);
         let mut top = Vec::new();
-        let mut marks: HashMap<_, _> = bookmarks.iter().map(|b| (b.url.as_str(), b)).collect();
+        let mut marks: HashMap<_, _> = bookmarks.iter()
+            .filter(|b| !private_text(&b.url) && !private_text(&b.title))
+            .map(|b| (b.url.as_str(), b)).collect();
         // Keep only the best visible rows; ties preserve history order, then bookmark order.
         let mut rank = |url: &str, title: &str, mark: Option<&Bookmark>, visits: u32, at: u64| {
             if capacity == 0 { return }
@@ -209,71 +388,51 @@ impl HistoryStore {
     }
 }
 
-/// The UI publishes completed snapshots in order. A busy writer coalesces later visits.
-/// On shutdown a final synchronous snapshot is safe: only the UI ever replaces history.json.
-#[derive(Default)]
-pub(crate) struct HistoryWriter {
-    path: Option<PathBuf>,
-    busy: bool,
-    dirty: bool,
-}
-
-#[derive(Debug)]
-pub(crate) struct HistoryStaged(std::io::Result<StagedFile>);
-
-impl HistoryWriter {
-    pub(crate) fn attach(history: &mut HistoryStore) -> Self {
-        Self { path: history.path.take(), ..Self::default() }
-    }
-
-    pub(crate) fn changed(&mut self, cx: &Cx, history: &HistoryStore) {
-        let Some(path) = &self.path else { return };
-        if self.busy { self.dirty = true; return }
-        let dir = path.parent().unwrap_or(Path::new(".")).to_path_buf();
-        let snapshot = history.entries.clone();
-        let job = cx.task_pool().submit(Class::Background, move || {
-            let rows = HistoryStore::rows(&snapshot);
-            let json = obj(vec![("history", Value::Arr(rows))]).to_json();
-            Cx::post_action(HistoryStaged(StagedFile::write(&dir, json.as_bytes())));
-        });
-        match job {
-            Ok(handle) => { self.busy = true; self.dirty = false; handle.detach(); }
-            Err(_) => write_rows(path, "history", HistoryStore::rows(history.entries())),
-        }
-    }
-
-    pub(crate) fn publish(&mut self, cx: &Cx, history: &HistoryStore, staged: &HistoryStaged) {
-        let Some(path) = &self.path else { return };
-        self.busy = false;
-        let newer = self.dirty;
-        let result = match &staged.0 {
-            Ok(part) => std::fs::rename(&part.0, path),
-            Err(err) => Err(std::io::Error::other(err.to_string())),
-        };
-        if let Err(err) = result {
-            self.dirty = true;
-            makepad_widgets::log!("browser: could not publish history: {err}");
-        }
-        if newer { self.changed(cx, history); }
-    }
-
-    pub(crate) fn finish(&mut self, history: &HistoryStore) {
-        if let Some(path) = self.path.take().filter(|_| self.busy || self.dirty) {
-            write_rows(&path, "history", HistoryStore::rows(history.entries()));
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::persist::TestProfile;
 
     #[test]
-    fn history_store_record_dedup_frecency_and_json_roundtrip() {
-        let dir = std::env::temp_dir().join(format!("browser-history-{}", std::process::id()));
-        let path = dir.join("history.json");
-        let mut history = HistoryStore::load(Some(path.clone()));
-        history.clear();
+    fn oauth_handoff_filters_visits_bookmarks_context_and_legacy_rows() {
+        let on_disk = TestProfile::new("private");
+        let path = on_disk.dir.join("history.json");
+        let mut history = HistoryStore::default();
+        for url in [
+            "https://provider.test/auth?state=s%2Bp", "https://example.test/a?x=1&code=c",
+            "https://provider.test/#access_token=x", "https://provider.test/#id_token=i",
+            "http://127.0.0.1:1234/callback", "http://127.0.0.1:1234/mail-sign-in/nonce",
+            "https://example.test/?%63Ode=x", "https://example.test/auth?next=%253Fstate%253Dx",
+            "https://example.test/?redirect_uri=http%3A%2F%2F127.0.0.1%3A1234%2Fcallback",
+        ] {
+            history.record(url, "Sign in", 1);
+            history.record("https://safe.test/", url, 2);
+            let marks = [Bookmark { url: url.into(), title: "Sign in".into() }];
+            assert!(history.suggest(url, &marks, 3, 5).is_empty());
+            assert!(history.suggest("sign", &marks, 3, 5).iter().all(|row| row.kind == SuggestionKind::Search));
+            let info = crate::webview::ActiveInfo {
+                id: Some(crate::tabs::TabId(1)), url: url.into(), title: format!("Open {url}"), ..Default::default()
+            };
+            assert_eq!(crate::tab_context(&info), "active tab: private sign-in");
+        }
+        assert!(browsable("https://example.test/?zipcode=123&statement=abc"));
+        assert!(history.entries().is_empty());
+        write_rows(&path, "history", vec![obj(vec![
+            ("url", s("https://provider.test/?code=x")), ("title", s("Sign in")),
+            ("visited_at_ms", number(1)), ("visit_count", number(1)),
+        ])]);
+        let profile = on_disk.start();
+        let restored = HistoryStore::load(profile.file("history.json"));
+        assert!(restored.entries().is_empty());
+        profile.finish();
+        assert!(!path.exists(), "discarded private legacy rows are removed after migration");
+    }
+
+    #[test]
+    fn history_store_record_dedup_frecency_and_paged_roundtrip() {
+        let on_disk = TestProfile::new("history");
+        let profile = on_disk.start();
+        let mut history = HistoryStore::load(profile.file("history.json"));
         history.record("https://a.test/", "A", 1);
         history.record("https://b.test/", "B", 2);
         history.record("https://a.test/", "A <updated>", 3);
@@ -283,11 +442,54 @@ mod tests {
         assert_eq!(history.entries().len(), 2);
         assert_eq!(history.entries()[0], HistoryItem { url: "https://a.test/".into(),
             title: "A <updated>".into(), visited_at_ms: 3, visit_count: 2 });
-        assert_eq!(HistoryStore::load(Some(path.clone())).entries(), history.entries());
+        profile.finish();
+        drop((history, profile));
+        let profile = on_disk.start();
+        let mut history = HistoryStore::load(profile.file("history.json"));
+        assert_eq!(history.entries().iter().map(|e| (e.url.as_str(), e.visit_count)).collect::<Vec<_>>(),
+            [("https://a.test/", 2), ("https://b.test/", 1)], "a restart brings the visits back");
         assert!(history.page_url("#fff", "#000").contains("%26lt%3Bupdated%26gt%3B"));
         history.clear();
-        assert!(HistoryStore::load(Some(path)).entries().is_empty());
-        std::fs::remove_dir_all(dir).unwrap();
+        profile.finish();
+        drop((history, profile));
+        assert!(HistoryStore::load(on_disk.start().file("history.json")).entries().is_empty());
+    }
+
+    #[test]
+    fn history_import_is_idempotent_and_damage_is_isolated_from_cookies() {
+        let on_disk = TestProfile::new("history-isolation");
+        let path = on_disk.dir.join("history.json");
+        let profile = on_disk.start();
+        write_rows(&path, "history", vec![obj(vec![
+            ("url", s("https://a.test/")), ("title", s("A")),
+            ("visited_at_ms", number(10)), ("visit_count", number(2)),
+        ])]);
+        let old = std::fs::read(&path).unwrap();
+        let mut history = HistoryStore::load(profile.file("history.json"));
+        assert_eq!(history.entries()[0].visit_count, 2);
+        history.clear();
+        profile.finish();
+        drop((history, profile));
+        std::fs::write(&path, old).unwrap();
+        let profile = on_disk.start();
+        let history = HistoryStore::load(profile.file("history.json"));
+        assert!(history.entries().is_empty());
+        assert!(!path.exists());
+        drop((history, profile));
+
+        let url = makepad_web_net::Url::parse("https://a.test/").unwrap();
+        let _profile = on_disk.start();
+        let cookies = on_disk.dir.join("cookies.json");
+        let jar = makepad_web_net::SharedCookieJar::load_or_create(cookies.clone());
+        assert!(jar.lock().unwrap().set_cookie(&url, "k=live; Max-Age=120; Secure"));
+        jar.flush_if_dirty().unwrap();
+        drop(jar);
+        let dir = on_disk.dir.join(paged::Profile::origin_path(b"history")).join("d");
+        let db = std::fs::read_dir(dir).unwrap().next().unwrap().unwrap().path();
+        std::fs::write(db.join("m"), b"broken").unwrap();
+        assert!(HistoryDisk::open(&path).is_err());
+        let jar = makepad_web_net::SharedCookieJar::load_or_create(cookies);
+        assert_eq!(jar.lock().unwrap().cookie_header(&url), "k=live");
     }
 
     #[test]

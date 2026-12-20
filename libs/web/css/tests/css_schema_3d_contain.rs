@@ -50,6 +50,14 @@ fn schema_round_trips_and_inherits_on_the_correct_axis() {
     let reset = engine.compute_style(Element("caption"), Some(&parent), &inline, ViewportCtx::default());
     assert!(reset.box_style.transform_style_preserve_3d());
     assert!(!reset.inherited.caption_side_bottom());
+    // The computed value takes the covering shorthand keyword; the specified one does not.
+    let engine = StyleEngine::new();
+    for (written, computed) in [("style layout paint", "content"), ("paint style size layout", "strict"),
+        ("size layout paint", "size layout paint")] {
+        let inline = parse_inline_style(&format!("contain: {written}"));
+        let style = engine.compute_style(Element("div"), None, &inline, ViewportCtx::default());
+        assert_eq!(serialize_computed_property(&style, None, None, Default::default(), "contain"), computed);
+    }
     assert_eq!(get_inline_property("contain: style size paint", "contain"), "size style paint");
     for invalid in ["size inline-size", "style style", "strict paint", "none layout", "content none"] {
         assert!(validate_declaration("contain", invalid).is_none(), "{invalid}");

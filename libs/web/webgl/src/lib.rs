@@ -5,7 +5,15 @@
 
 pub mod constants;
 
+mod astc;
+mod bc6h;
+mod blit_clear;
+mod blit_pass;
 mod buffers_draw;
+mod compressed_texture;
+mod copy_tex;
+mod etc2;
+mod fbo_query;
 mod fbo_rbo;
 mod gl_state_ops;
 mod image_source;
@@ -13,11 +21,20 @@ mod js_bindings;
 mod params_ext;
 mod pipeline_cache;
 mod pipeline_pass;
+mod pixel_unpack;
+mod pvrtc;
+mod read_pixels;
 mod resources;
+mod scalar;
 mod shaders_uniforms;
 mod state;
 mod texture_ops;
+mod texture_sampling;
+mod texture_images;
+mod tex_upload;
 mod textures_fbo;
+mod transform_feedback;
+mod feedback_capture;
 mod ubo_sync;
 mod uniform_upload;
 mod vao_attribs;
@@ -27,16 +44,16 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use makepad_js::error::JsResult;
-use makepad_js::object::TypedArrayKind;
+use makepad_js::object::SlotValue;
 use makepad_js::vm::Vm;
 use makepad_js::{
-    Atom, GcTracer, HostClassDef, HostClassId, JsContext, JsException, JsValue, NativeCallback,
-    ObjId, PropFlags,
+    Atom, GcTracer, HostClassId, JsContext, JsException, JsValue, NativeCallback,
+    ObjId, PropFlags, RealmId,
 };
-use makepad_web_types::{GpuBackend, GpuCanvasSurface, GpuError, ReadbackTarget, Web3dApi};
+use makepad_web_types::{GpuBackend, GpuCanvasSurface, GpuError, GpuLoadOp, ReadbackTarget, Web3dApi};
 
 use crate::state::WebGlContext;
-pub use image_source::ImageBitmapProvider;
+pub use image_source::{DecodedImage, ExternalPixels, HostSurfaceImage, ImageBitmapProvider};
 
 /// Opaque identifier of a live WebGL context managed by [`WebGlHostState`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -107,13 +124,24 @@ pub struct ExternalImageData {
     pub rgba8: Vec<u8>,
     /// `false` if the source is cross-origin without CORS approval (triggers `SecurityError` / taint).
     pub origin_clean: bool,
+    /// `Some(premultiplied)` for an `ImageBitmap`: its pixels upload as stored, ignoring
+    /// UNPACK_FLIP_Y_WEBGL and UNPACK_PREMULTIPLY_ALPHA_WEBGL. `None` for other sources.
+    pub bitmap: Option<bool>,
 }
 
 /// Embedder hook allowing `libs/web/runtime` (or tests) to plug DOM `HTMLImageElement`,
 /// `HTMLCanvasElement`, `HTMLVideoElement`, and `ImageBitmap` sources into `texImage2D`
 /// without circular crate dependencies.
 pub trait ExternalImageProvider {
-    fn resolve_image(&mut self, vm: &mut Vm, val: JsValue) -> Result<Option<ExternalImageData>, JsException>;
+    fn resolve_image(&mut self, _vm: &mut Vm, _val: JsValue) -> Result<Option<ExternalImageData>, JsException> { Ok(None) }
+    /// Return the decoder's original samples when the source has more than eight bits per component.
+    fn resolve_decoded_image(&mut self, vm: &mut Vm, val: JsValue) -> Result<Option<DecodedImage>, JsException> {
+        Ok(self.resolve_image(vm, val)?.map(Into::into))
+    }
+    /// Pin the current frame of a host surface (a video, a canvas) without reading its pixels,
+    /// so the device can copy it into the texture. `Ok(None)`: not a host surface, or the
+    /// frame cannot be pinned; the upload then resolves pixels through `resolve_decoded_image`.
+    fn resolve_surface(&mut self, _vm: &mut Vm, _val: JsValue) -> Result<Option<HostSurfaceImage>, JsException> { Ok(None) }
 }
 
 /// Event emitted by WebGL contexts so the runtime can dispatch DOM `WebGLContextEvent`s.
@@ -121,62 +149,61 @@ pub trait ExternalImageProvider {
 pub enum WebGlContextEventNotice {
     ContextLost { ctx_id: WebGlContextId, canvas_obj: JsValue, reason: String },
     ContextRestored { ctx_id: WebGlContextId, canvas_obj: JsValue },
+    /// Why the GPU refused a context's work (a pipeline that failed to build, a shader the
+    /// device rejected), once per distinct reason: the GL error alone does not say.
+    Diagnostic { ctx_id: WebGlContextId, message: String },
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum ResKind {
-    Buffer,
-    Framebuffer,
-    Program,
-    Renderbuffer,
-    Shader,
-    Texture,
-    UniformLocation,
-    Query,
-    Sampler,
-    Sync,
-    TransformFeedback,
-    Vao,
+// The same resource kind selects a host class and its prototype in each realm.
+macro_rules! resource_kinds {
+    ($($kind:ident => $name:literal,)*) => {
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        pub(crate) enum ResKind {
+            $($kind,)*
+        }
+
+        impl ResKind {
+            const NAMES: &'static [&'static str] = &[$($name,)*];
+            const COUNT: usize = Self::NAMES.len();
+        }
+    };
+}
+
+resource_kinds! {
+    Buffer => "WebGLBuffer",
+    Framebuffer => "WebGLFramebuffer",
+    Program => "WebGLProgram",
+    Renderbuffer => "WebGLRenderbuffer",
+    Shader => "WebGLShader",
+    Texture => "WebGLTexture",
+    UniformLocation => "WebGLUniformLocation",
+    Query => "WebGLQuery",
+    Sampler => "WebGLSampler",
+    Sync => "WebGLSync",
+    TransformFeedback => "WebGLTransformFeedback",
+    Vao => "WebGLVertexArrayObject",
 }
 
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct WebGlClasses {
     pub context1: HostClassId,
     pub context2: HostClassId,
-    pub buffer: HostClassId,
-    pub framebuffer: HostClassId,
-    pub program: HostClassId,
-    pub renderbuffer: HostClassId,
-    pub shader: HostClassId,
-    pub texture: HostClassId,
-    pub uniform_location: HostClassId,
-    pub query: HostClassId,
-    pub sampler: HostClassId,
-    pub sync: HostClassId,
-    pub transform_feedback: HostClassId,
-    pub vao: HostClassId,
+    resources: [HostClassId; ResKind::COUNT],
     pub extension: HostClassId,
+    pub active_info: HostClassId,
+    pub shader_precision_format: HostClassId,
 }
 
 impl Default for WebGlClasses {
     fn default() -> Self {
-        let z = HostClassId(u32::MAX);
+        let missing = HostClassId(u32::MAX);
         Self {
-            context1: z,
-            context2: z,
-            buffer: z,
-            framebuffer: z,
-            program: z,
-            renderbuffer: z,
-            shader: z,
-            texture: z,
-            uniform_location: z,
-            query: z,
-            sampler: z,
-            sync: z,
-            transform_feedback: z,
-            vao: z,
-            extension: z,
+            context1: missing,
+            context2: missing,
+            resources: [missing; ResKind::COUNT],
+            extension: missing,
+            active_info: missing,
+            shader_precision_format: missing,
         }
     }
 }
@@ -185,44 +212,31 @@ impl Default for WebGlClasses {
 pub(crate) struct WebGlProtos {
     pub context1: ObjId,
     pub context2: ObjId,
-    pub buffer: ObjId,
-    pub framebuffer: ObjId,
-    pub program: ObjId,
-    pub renderbuffer: ObjId,
-    pub shader: ObjId,
-    pub texture: ObjId,
-    pub uniform_location: ObjId,
+    resources: [ObjId; ResKind::COUNT],
     pub active_info: ObjId,
     pub shader_precision_format: ObjId,
     pub context_event: ObjId,
-    pub query: ObjId,
-    pub sampler: ObjId,
-    pub sync: ObjId,
-    pub transform_feedback: ObjId,
-    pub vao: ObjId,
+}
+
+impl WebGlProtos {
+    fn all_mut(&mut self) -> impl Iterator<Item = &mut ObjId> {
+        let (common, webgl2) = self.resources.split_at_mut(ResKind::Query as usize);
+        [&mut self.context1, &mut self.context2].into_iter()
+            .chain(common)
+            .chain([&mut self.active_info, &mut self.shader_precision_format, &mut self.context_event])
+            .chain(webgl2)
+    }
 }
 
 impl Default for WebGlProtos {
     fn default() -> Self {
-        let n = ObjId::NONE;
         Self {
-            context1: n,
-            context2: n,
-            buffer: n,
-            framebuffer: n,
-            program: n,
-            renderbuffer: n,
-            shader: n,
-            texture: n,
-            uniform_location: n,
-            active_info: n,
-            shader_precision_format: n,
-            context_event: n,
-            query: n,
-            sampler: n,
-            sync: n,
-            transform_feedback: n,
-            vao: n,
+            context1: ObjId::NONE,
+            context2: ObjId::NONE,
+            resources: [ObjId::NONE; ResKind::COUNT],
+            active_info: ObjId::NONE,
+            shader_precision_format: ObjId::NONE,
+            context_event: ObjId::NONE,
         }
     }
 }
@@ -236,21 +250,43 @@ pub struct WebGlStrings {
     pub glsl_1: &'static str, pub glsl_2: &'static str,
 }
 
+/// The Chromium profile: the strings must agree with the user agent, never name the real device.
 impl Default for WebGlStrings {
-    fn default() -> Self {
-        Self {
-            vendor: "Makepad", renderer: "Makepad WebGL", unmasked_vendor: "Makepad", unmasked_renderer: "Makepad WebGL",
-            version_1: "WebGL 1.0 (Makepad)", version_2: "WebGL 2.0 (Makepad)",
-            glsl_1: "WebGL GLSL ES 1.00 (Makepad)", glsl_2: "WebGL GLSL ES 3.00 (Makepad)",
-        }
-    }
+    fn default() -> Self { Self::CHROMIUM_MACOS }
 }
 
 impl WebGlStrings {
+    /// One device for every Mac: the base Apple silicon chip, as the profile's core count says.
+    pub const CHROMIUM_MACOS: Self = Self {
+        vendor: "WebKit", renderer: "WebKit WebGL", unmasked_vendor: "Google Inc. (Apple)",
+        unmasked_renderer: "ANGLE (Apple, ANGLE Metal Renderer: Apple M1, Unspecified Version)",
+        version_1: "WebGL 1.0 (OpenGL ES 2.0 Chromium)", version_2: "WebGL 2.0 (OpenGL ES 3.0 Chromium)",
+        glsl_1: "WebGL GLSL ES 1.0 (OpenGL ES GLSL ES 1.0 Chromium)",
+        glsl_2: "WebGL GLSL ES 3.00 (OpenGL ES GLSL ES 3.0 Chromium)",
+    };
     pub const SAFARI_MACOS: Self = Self {
         vendor: "WebKit", renderer: "WebKit WebGL", unmasked_vendor: "Apple Inc.", unmasked_renderer: "Apple GPU",
         version_1: "WebGL 1.0", version_2: "WebGL 2.0", glsl_1: "WebGL GLSL ES 1.00", glsl_2: "WebGL GLSL ES 3.00",
     };
+}
+
+/// Realm and class data are independent of the context being operated on.
+/// Callbacks can check handles and use the same context borrow throughout.
+#[derive(Default)]
+pub(crate) struct WebGlBindings {
+    classes: WebGlClasses,
+    protos: WebGlProtos,
+    /// The prototypes of each child window's realm; `protos` are the page's.
+    realm_protos: HashMap<RealmId, WebGlProtos>,
+    /// Each extension's prototype per realm, made at its first `getExtension`.
+    extension_protos: HashMap<(RealmId, &'static str), ObjId>,
+}
+
+impl WebGlBindings {
+    /// The prototypes of the current realm.
+    fn protos(&self, vm: &Vm) -> &WebGlProtos {
+        self.realm_protos.get(&vm.current_realm()).unwrap_or(&self.protos)
+    }
 }
 
 /// Per-document WebGL host subsystem stored on the embedder and accessed via
@@ -260,8 +296,7 @@ pub struct WebGlHostState {
     pub(crate) backend: Arc<dyn GpuBackend>,
     pub(crate) origin: String,
     pub(crate) installed: bool,
-    pub(crate) classes: WebGlClasses,
-    pub(crate) protos: WebGlProtos,
+    bindings: WebGlBindings,
     next_ctx_id: u64,
     pub(crate) contexts: HashMap<WebGlContextId, WebGlContext>,
     pub(crate) external_image_provider: Option<Box<dyn ExternalImageProvider>>,
@@ -273,24 +308,31 @@ impl WebGlHostState {
     pub fn set_strings(&mut self, strings: WebGlStrings) { self.strings = strings; }
 
     pub fn new(backend: Arc<dyn GpuBackend>, origin: String) -> Self {
-        let adapter = backend.adapter_info();
-        let strings = WebGlStrings {
-            vendor: adapter.gl_vendor, renderer: adapter.gl_renderer,
-            unmasked_vendor: adapter.gl_vendor, unmasked_renderer: adapter.gl_renderer, ..Default::default()
-        };
         Self {
-            strings,
+            strings: WebGlStrings::default(),
             backend,
             origin,
             installed: false,
-            classes: WebGlClasses::default(),
-            protos: WebGlProtos::default(),
+            bindings: WebGlBindings::default(),
             next_ctx_id: 1,
             contexts: HashMap::new(),
             external_image_provider: None,
             image_bitmap_provider: None,
             pending_events: Vec::new(),
         }
+    }
+
+    /// Registers a child window's realm, whose objects take its own prototypes:
+    /// `cloned` maps a page prototype to that realm's copy.
+    pub fn install_realm(&mut self, realm: RealmId, cloned: impl Fn(ObjId) -> Option<ObjId>) {
+        if !self.installed {
+            return;
+        }
+        let mut protos = self.bindings.protos;
+        for p in protos.all_mut() {
+            *p = cloned(*p).unwrap_or(*p);
+        }
+        self.bindings.realm_protos.insert(realm, protos);
     }
 
     pub fn backend(&self) -> &Arc<dyn GpuBackend> {
@@ -315,19 +357,15 @@ impl WebGlHostState {
         if !self.installed {
             return false;
         }
-        let c = self.classes;
-        [
-            c.context1, c.context2, c.buffer, c.framebuffer, c.program, c.renderbuffer,
-            c.shader, c.texture, c.uniform_location, c.query, c.sampler, c.sync,
-            c.transform_feedback, c.vao, c.extension,
-        ]
-        .contains(&class_id)
+        let c = &self.bindings.classes;
+        c.resources.contains(&class_id)
+            || [c.context1, c.context2, c.extension, c.active_info, c.shader_precision_format].contains(&class_id)
     }
 
     pub fn context_id_for_js_obj(&self, vm: &Vm, val: JsValue) -> Option<WebGlContextId> {
         let obj = val.as_obj()?;
         let (class_id, data_id) = vm.host_data(obj)?;
-        (class_id == self.classes.context1 || class_id == self.classes.context2)
+        (class_id == self.bindings.classes.context1 || class_id == self.bindings.classes.context2)
             .then_some(WebGlContextId(data_id))
     }
 
@@ -335,6 +373,24 @@ impl WebGlHostState {
         if let Some(ctx) = self.contexts.get_mut(&ctx_id) {
             ctx.resize(width, height);
         }
+    }
+
+    /// `OffscreenCanvas.transferToImageBitmap()` took the frame: the drawing buffer starts again
+    /// as a new one (colour 0, depth 1, stencil 0, origin-clean), whatever the page's clear
+    /// values, scissor and write masks.
+    pub fn clear_drawing_buffer(&mut self, ctx_id: WebGlContextId) {
+        let Some(ctx) = self.contexts.get_mut(&ctx_id) else { return };
+        if ctx.is_lost() { return; }
+        ctx.flush_pending_pass();
+        let mut pass = state::PendingRenderPass::for_target(None, &ctx.canvas_target());
+        for a in &mut pass.color_attachments { a.load_op = GpuLoadOp::Clear([0.0; 4]); }
+        if let Some(ds) = pass.depth_stencil_attachment.as_mut() {
+            ds.depth_load_op = ds.depth_load_op.map(|_| GpuLoadOp::Clear(1.0));
+            ds.stencil_load_op = ds.stencil_load_op.map(|_| GpuLoadOp::Clear(0));
+        }
+        ctx.pending_pass = Some(pass);
+        ctx.flush_pending_pass();
+        (ctx.origin_clean, ctx.dirty) = (true, true);
     }
 
     pub fn is_context_origin_clean(&self, ctx_id: WebGlContextId) -> bool {
@@ -361,22 +417,32 @@ impl WebGlHostState {
     }
 
     pub fn present_dirty_contexts(&mut self) -> Vec<(WebGlContextId, Result<GpuCanvasSurface, GpuError>)> {
+        self.present_dirty_contexts_if(|_| true)
+    }
+
+    pub fn present_dirty_contexts_if(
+        &mut self,
+        mut should_present: impl FnMut(WebGlContextId) -> bool,
+    ) -> Vec<(WebGlContextId, Result<GpuCanvasSurface, GpuError>)> {
         let ids: Vec<WebGlContextId> = self
             .contexts
             .iter()
-            .filter_map(|(&id, ctx)| if ctx.dirty && !ctx.context_lost { Some(id) } else { None })
+            .filter_map(|(&id, ctx)| {
+                if ctx.dirty && !ctx.context_lost && should_present(id) { Some(id) } else { None }
+            })
             .collect();
         let mut out = Vec::with_capacity(ids.len());
         for id in ids {
             match self.present_context(id) {
                 Ok(Some(surf)) => out.push((id, Ok(surf))),
-                Ok(None) => {}
+                Ok(None) | Err(GpuError::QuotaExceeded(_)) => {}
                 Err(e) => out.push((id, Err(e))),
             }
         }
         out
     }
 
+    /// Straight-alpha pixels for DOM image consumers and canvas serialization.
     pub fn readback_context_rgba8(&mut self, ctx_id: WebGlContextId) -> Result<(u32, u32, Vec<u8>), GpuError> {
         let Some(ctx) = self.contexts.get_mut(&ctx_id) else {
             return Err(GpuError::Validation("unknown WebGL context".to_string()));
@@ -387,22 +453,54 @@ impl WebGlHostState {
         ctx.flush_pending_pass();
         let w = ctx.drawing_buffer_width.max(1);
         let h = ctx.drawing_buffer_height.max(1);
-        let pixels = ctx.device.readback_texture(ReadbackTarget::Canvas(ctx.surface_id), [0, 0, w, h])?;
+        let mut pixels = ctx.device.readback_texture(ReadbackTarget::Canvas(ctx.surface_id), [0, 0, w, h])?;
+        if !ctx.options.alpha {
+            for px in pixels.chunks_exact_mut(4) { px[3] = 255; }
+        } else if ctx.options.premultiplied_alpha {
+            for px in pixels.chunks_exact_mut(4) {
+                let a = u32::from(px[3]);
+                if a == 255 { continue; }
+                for c in &mut px[..3] {
+                    *c = if a == 0 { 0 } else { ((u32::from(*c) * 255 + a / 2) / a).min(255) as u8 };
+                }
+            }
+        }
         Ok((w, h, pixels))
     }
 
     pub fn lose_all_contexts(&mut self, reason: &str) {
         for ctx in self.contexts.values_mut() {
-            if let Some(notice) = ctx.mark_lost(reason, false) {
-                self.pending_events.push(notice);
+            ctx.mark_lost(reason, false);
+        }
+    }
+
+    /// The host calls this after dispatching the cancelable webglcontextlost event.
+    pub fn finish_context_lost_event(&mut self, id: WebGlContextId, default_prevented: bool) {
+        if let Some(ctx) = self.contexts.get_mut(&id) {
+            if ctx.context_lost && ctx.restore_state == state::RestoreState::AwaitingEvent {
+                ctx.restore_state = if default_prevented { state::RestoreState::Allowed } else { state::RestoreState::Denied };
             }
         }
     }
 
     pub fn poll_events(&mut self) -> Vec<WebGlContextEventNotice> {
         for ctx in self.contexts.values_mut() {
-            if let Some(notice) = ctx.sync_device_lost() {
-                self.pending_events.push(notice);
+            ctx.turn_id = ctx.turn_id.wrapping_add(1);
+            if ctx.context_lost && ctx.restore_state == state::RestoreState::Requested {
+                match ctx.restore(self.backend.as_ref(), &self.origin) {
+                    Ok(notice) => self.pending_events.push(notice),
+                    Err(_) => {
+                        ctx.restore_state = state::RestoreState::Allowed;
+                        ctx.record_extension_error(constants::INVALID_OPERATION);
+                    }
+                }
+            }
+            if !ctx.context_lost { ubo_sync::poll_sync_completions(ctx); }
+            ctx.sync_device_lost();
+            let ctx_id = ctx.id;
+            self.pending_events.extend(ctx.gpu_diagnostics.drain(..).map(|message| WebGlContextEventNotice::Diagnostic { ctx_id, message }));
+            if let Some(reason) = ctx.lost_reason.take() {
+                self.pending_events.push(WebGlContextEventNotice::ContextLost { ctx_id: ctx.id, canvas_obj: ctx.canvas_obj, reason });
             }
         }
         std::mem::take(&mut self.pending_events)
@@ -415,38 +513,49 @@ impl WebGlHostState {
         }
     }
 
-    pub(crate) fn ctx_mut(&mut self, id: WebGlContextId) -> Option<&mut WebGlContext> {
-        self.contexts.get_mut(&id)
-    }
-
     pub fn mark_roots(&mut self, tracer: &mut GcTracer<'_>) {
         if !self.installed {
             return;
         }
-        let p = self.protos;
-        for obj in [
-            p.context1, p.context2, p.buffer, p.framebuffer, p.program, p.renderbuffer,
-            p.shader, p.texture, p.uniform_location, p.active_info, p.shader_precision_format,
-            p.context_event, p.query, p.sampler, p.sync, p.transform_feedback, p.vao,
-        ] {
-            if obj != ObjId::NONE {
-                tracer.mark_obj(obj);
+        for mut p in std::iter::once(self.bindings.protos).chain(self.bindings.realm_protos.values().copied()) {
+            for &mut obj in p.all_mut() {
+                if obj != ObjId::NONE {
+                    tracer.mark_obj(obj);
+                }
             }
         }
+        for &proto in self.bindings.extension_protos.values() { tracer.mark_obj(proto); }
         for ctx in self.contexts.values() {
             tracer.mark_value(ctx.canvas_obj);
             tracer.mark_obj(ctx.js_obj);
             for &ext in ctx.extension_objs.values() {
                 tracer.mark_obj(ext);
             }
-            for b in ctx.buffers.values() { if let Some(o) = b.js_obj { tracer.mark_obj(o); } }
+            // Bindings retain the JavaScript wrapper so queries return the same object.
+            let mut mark_buffer = |id: Option<u64>| {
+                if let Some(obj) = id.and_then(|id| ctx.buffers.get(&id)).and_then(|b| b.js_obj) {
+                    tracer.mark_obj(obj);
+                }
+            };
+            for id in [ctx.array_buffer, ctx.uniform_buffer, ctx.copy_read_buffer, ctx.copy_write_buffer,
+                ctx.pixel_pack_buffer, ctx.pixel_unpack_buffer, ctx.transform_feedback_buffer] { mark_buffer(id); }
+            for b in &ctx.indexed_uniform_buffers { mark_buffer(b.buffer); }
+            for vao in ctx.vaos.values() {
+                mark_buffer(vao.element_array_buffer);
+                for a in &vao.attribs { mark_buffer(a.buffer); }
+            }
+            for tf in std::iter::once(&ctx.default_tf).chain(ctx.transform_feedbacks.values()) {
+                for b in &tf.bindings { mark_buffer(b.buffer); }
+            }
             for v in ctx.vaos.values() { if let Some(o) = v.js_obj { tracer.mark_obj(o); } }
-            for t in ctx.textures.values() { if let Some(o) = t.js_obj { tracer.mark_obj(o); } }
-            for s in ctx.samplers.values() { if let Some(o) = s.js_obj { tracer.mark_obj(o); } }
-            for r in ctx.renderbuffers.values() { if let Some(o) = r.js_obj { tracer.mark_obj(o); } }
-            for f in ctx.framebuffers.values() { if let Some(o) = f.js_obj { tracer.mark_obj(o); } }
-            for s in ctx.shaders.values() { if let Some(o) = s.js_obj { tracer.mark_obj(o); } }
-            for pr in ctx.programs.values() { if let Some(o) = pr.js_obj { tracer.mark_obj(o); } }
+            for t in ctx.textures.values() { tracer.mark_obj(t.js_obj); }
+            for sampler in ctx.samplers.values() { tracer.mark_obj(sampler.js_obj); }
+            for r in ctx.renderbuffers.values() { tracer.mark_obj(r.js_obj); }
+            for f in ctx.framebuffers.values() { tracer.mark_obj(f.js_obj); }
+            for s in ctx.shaders.values() { tracer.mark_obj(s.js_obj); }
+            for pr in ctx.programs.values() { tracer.mark_obj(pr.js_obj); }
+            for q in ctx.queries.values() { if let Some(o) = q.js_obj { tracer.mark_obj(o); } }
+            for tf in ctx.transform_feedbacks.values() { if let Some(o) = tf.js_obj { tracer.mark_obj(o); } }
         }
         for ev in &self.pending_events {
             match ev {
@@ -454,13 +563,24 @@ impl WebGlHostState {
                 | WebGlContextEventNotice::ContextRestored { canvas_obj, .. } => {
                     tracer.mark_value(*canvas_obj);
                 }
+                WebGlContextEventNotice::Diagnostic { .. } => {}
             }
         }
     }
 
     pub fn trace_object(&mut self, _class_id: HostClassId, _data_id: u64, _tracer: &mut GcTracer<'_>) {}
 
-    pub fn finalize_object(&mut self, _class_id: HostClassId, _data_id: u64) {}
+    pub fn finalize_object(&mut self, class_id: HostClassId, data_id: u64) {
+        if class_id != self.bindings.classes.resources[ResKind::Buffer as usize] { return; }
+        let (context, resource) = unpack_handle(data_id);
+        let Some(ctx) = self.contexts.get_mut(&context) else { return };
+        if let Some(buffer) = ctx.buffers.remove(&resource) {
+            if let Some(id) = buffer.gpu_id {
+                ctx.flush_if_pass_uses_buffer(Some(id));
+                ctx.device.destroy_buffer(id);
+            }
+        }
+    }
 }
 
 /// Parse a JS `WebGLContextAttributes` object into [`WebGlContextOptions`].
@@ -473,19 +593,20 @@ pub fn parse_context_options(cx: &mut JsContext<'_>, val: JsValue) -> Result<Web
         let v = cx.get_named(val, key)?;
         Ok(if v.is_undefined() { default } else { cx.vm.truthy(v) })
     };
+    // Web IDL reads a dictionary's members in lexicographic order.
     opts.alpha = read_bool(cx, "alpha", opts.alpha)?;
-    opts.depth = read_bool(cx, "depth", opts.depth)?;
-    opts.stencil = read_bool(cx, "stencil", opts.stencil)?;
     opts.antialias = read_bool(cx, "antialias", opts.antialias)?;
-    opts.premultiplied_alpha = read_bool(cx, "premultipliedAlpha", opts.premultiplied_alpha)?;
-    opts.preserve_drawing_buffer = read_bool(cx, "preserveDrawingBuffer", opts.preserve_drawing_buffer)?;
+    opts.depth = read_bool(cx, "depth", opts.depth)?;
+    opts.desynchronized = read_bool(cx, "desynchronized", opts.desynchronized)?;
     opts.fail_if_major_performance_caveat =
         read_bool(cx, "failIfMajorPerformanceCaveat", opts.fail_if_major_performance_caveat)?;
-    opts.desynchronized = read_bool(cx, "desynchronized", opts.desynchronized)?;
     let pp = cx.get_named(val, "powerPreference")?;
     if !pp.is_undefined() {
         opts.power_preference = WebGlPowerPreference::parse(&cx.to_string(pp)?);
     }
+    opts.premultiplied_alpha = read_bool(cx, "premultipliedAlpha", opts.premultiplied_alpha)?;
+    opts.preserve_drawing_buffer = read_bool(cx, "preserveDrawingBuffer", opts.preserve_drawing_buffer)?;
+    opts.stencil = read_bool(cx, "stencil", opts.stencil)?;
     Ok(opts)
 }
 
@@ -500,35 +621,22 @@ pub fn install_webgl_in_vm(vm: &mut Vm, state: &mut WebGlHostState) -> Result<()
     if state.installed {
         return Ok(());
     }
-    let reg_class = |vm: &mut Vm, name: &str| -> HostClassId {
-        vm.host_classes.push(HostClassDef { name: name.to_string() });
-        HostClassId(vm.host_classes.len() as u32 - 1)
-    };
-    state.classes = WebGlClasses {
-        context1: reg_class(vm, "WebGLRenderingContext"),
-        context2: reg_class(vm, "WebGL2RenderingContext"),
-        buffer: reg_class(vm, "WebGLBuffer"),
-        framebuffer: reg_class(vm, "WebGLFramebuffer"),
-        program: reg_class(vm, "WebGLProgram"),
-        renderbuffer: reg_class(vm, "WebGLRenderbuffer"),
-        shader: reg_class(vm, "WebGLShader"),
-        texture: reg_class(vm, "WebGLTexture"),
-        uniform_location: reg_class(vm, "WebGLUniformLocation"),
-        query: reg_class(vm, "WebGLQuery"),
-        sampler: reg_class(vm, "WebGLSampler"),
-        sync: reg_class(vm, "WebGLSync"),
-        transform_feedback: reg_class(vm, "WebGLTransformFeedback"),
-        vao: reg_class(vm, "WebGLVertexArrayObject"),
-        extension: reg_class(vm, "WebGLExtension"),
+    state.bindings.classes = WebGlClasses {
+        context1: vm.register_host_class("WebGLRenderingContext"),
+        context2: vm.register_host_class("WebGL2RenderingContext"),
+        resources: std::array::from_fn(|i| vm.register_host_class(ResKind::NAMES[i])),
+        extension: vm.register_host_class("WebGLExtension"),
+        active_info: vm.register_host_class("WebGLActiveInfo"),
+        shader_precision_format: vm.register_host_class("WebGLShaderPrecisionFormat"),
     };
 
-    let def_iface = |vm: &mut Vm, name: &str, ctor_fn: NativeCallback| -> (ObjId, ObjId) {
+    let mut ifaces: Vec<(ObjId, ObjId)> = Vec::new();
+    let mut def_iface = |vm: &mut Vm, name: &str, ctor_fn: NativeCallback| -> (ObjId, ObjId) {
         let proto = vm.alloc_ordinary(Some(vm.realm.object_proto));
         let ctor = vm.new_native_fn(name, 0, ctor_fn, true);
         vm.define_value(ctor, Atom::PROTOTYPE, JsValue::from_obj(proto), PropFlags::NONE);
-        let tag = vm.new_string(name);
-        vm.define_value(proto, Atom::SYM_TO_STRING_TAG, tag, PropFlags(PropFlags::CONFIGURABLE));
-        vm.define_value(proto, Atom::CONSTRUCTOR, JsValue::from_obj(ctor), PropFlags::HIDDEN);
+        vm.define_tag(proto, name);
+        ifaces.push((proto, ctor));
         let key = vm.atoms.intern(name);
         vm.define_value(vm.global, key, JsValue::from_obj(ctor), PropFlags::HIDDEN);
         (proto, ctor)
@@ -536,30 +644,38 @@ pub fn install_webgl_in_vm(vm: &mut Vm, state: &mut WebGlHostState) -> Result<()
 
     let (p1, c1) = def_iface(vm, "WebGLRenderingContext", illegal_ctor);
     let (p2, c2) = def_iface(vm, "WebGL2RenderingContext", illegal_ctor);
+    js_bindings::install_context_attributes(vm, p1);
+    js_bindings::install_context_attributes(vm, p2);
     constants::install_constants(vm, p1, c1, false);
     constants::install_constants(vm, p2, c2, true);
     js_bindings::install_context_methods(vm, p1, false);
     js_bindings::install_context_methods(vm, p2, true);
+    constants::install_drawing_buffer_formats(vm, p1, c1);
 
-    state.protos = WebGlProtos {
-        context1: p1,
-        context2: p2,
-        buffer: def_iface(vm, "WebGLBuffer", illegal_ctor).0,
-        framebuffer: def_iface(vm, "WebGLFramebuffer", illegal_ctor).0,
-        program: def_iface(vm, "WebGLProgram", illegal_ctor).0,
-        renderbuffer: def_iface(vm, "WebGLRenderbuffer", illegal_ctor).0,
-        shader: def_iface(vm, "WebGLShader", illegal_ctor).0,
-        texture: def_iface(vm, "WebGLTexture", illegal_ctor).0,
-        uniform_location: def_iface(vm, "WebGLUniformLocation", illegal_ctor).0,
-        active_info: def_iface(vm, "WebGLActiveInfo", illegal_ctor).0,
-        shader_precision_format: def_iface(vm, "WebGLShaderPrecisionFormat", illegal_ctor).0,
-        context_event: def_iface(vm, "WebGLContextEvent", js_bindings::context_event_ctor).0,
-        query: def_iface(vm, "WebGLQuery", illegal_ctor).0,
-        sampler: def_iface(vm, "WebGLSampler", illegal_ctor).0,
-        sync: def_iface(vm, "WebGLSync", illegal_ctor).0,
-        transform_feedback: def_iface(vm, "WebGLTransformFeedback", illegal_ctor).0,
-        vao: def_iface(vm, "WebGLVertexArrayObject", illegal_ctor).0,
-    };
+    let mut protos = WebGlProtos { context1: p1, context2: p2, ..Default::default() };
+    for (i, &name) in ResKind::NAMES.iter().enumerate() {
+        // These globals follow the common resources and precede the WebGL 2 types.
+        if i == ResKind::Query as usize {
+            protos.active_info = def_iface(vm, "WebGLActiveInfo", illegal_ctor).0;
+            protos.shader_precision_format = def_iface(vm, "WebGLShaderPrecisionFormat", illegal_ctor).0;
+            protos.context_event = def_iface(vm, "WebGLContextEvent", js_bindings::context_event_ctor).0;
+        }
+        protos.resources[i] = def_iface(vm, name, illegal_ctor).0;
+    }
+    state.bindings.protos = protos;
+    js_bindings::install_reflection_attributes(vm, protos);
+    for (proto, ctor) in ifaces {
+        vm.define_value(proto, Atom::CONSTRUCTOR, JsValue::from_obj(ctor), PropFlags::HIDDEN);
+    }
+    // `WebGLContextEvent` is an `Event` where the realm has one.
+    if let Some(event) = data_object(vm, vm.global, "Event") {
+        if let Some(base) = data_object(vm, event, "prototype") {
+            vm.set_object_proto(protos.context_event, Some(base));
+            if let Some(ctor) = data_object(vm, protos.context_event, "constructor") {
+                vm.set_object_proto(ctor, Some(event));
+            }
+        }
+    }
     state.installed = true;
     Ok(())
 }
@@ -582,11 +698,15 @@ pub fn create_webgl_context(
         .backend
         .create_device(&state.origin, api)
         .map_err(|e| vm.type_error(&e.to_string()))?;
+    // Registration can evict an older device. Release its attachments before reserving
+    // this canvas's drawing buffer. poll_events delivers the saved loss notice.
+    for existing in state.contexts.values_mut() { existing.sync_device_lost(); }
     let ctx_id = WebGlContextId(state.next_ctx_id);
     state.next_ctx_id += 1;
 
-    let proto = if is_webgl2 { state.protos.context2 } else { state.protos.context1 };
-    let class_id = if is_webgl2 { state.classes.context2 } else { state.classes.context1 };
+    let protos = state.bindings.protos(vm);
+    let proto = if is_webgl2 { protos.context2 } else { protos.context1 };
+    let class_id = if is_webgl2 { state.bindings.classes.context2 } else { state.bindings.classes.context1 };
     let js_obj = vm.alloc_host_object(Some(proto), class_id, ctx_id.0, Vec::new());
 
     let ctx = WebGlContext::new(
@@ -599,6 +719,11 @@ pub fn create_webgl_context(
         height,
         device,
         state.strings,
+        || {
+            let Some(victim) = state.contexts.values_mut().filter(|c| !c.context_lost).min_by_key(|c| c.id.0) else { return false; };
+            victim.mark_lost("Origin GPU memory exhausted while creating a drawing buffer", false);
+            true
+        },
     )
     .map_err(|e| vm.type_error(&e.to_string()))?;
 
@@ -607,6 +732,15 @@ pub fn create_webgl_context(
 }
 
 // --- Internal JS & Handle Helpers ---
+
+/// The object in data property `name` of `obj`, read without running script.
+fn data_object(vm: &mut Vm, obj: ObjId, name: &str) -> Option<ObjId> {
+    let key = vm.atoms.intern(name);
+    match vm.get_own(obj, key)? {
+        (SlotValue::Data(v), _) => v.as_obj(),
+        _ => None,
+    }
+}
 
 fn illegal_ctor(cx: &mut JsContext<'_>, _: JsValue, _: &[JsValue]) -> JsResult<JsValue> {
     Err(cx.vm.type_error("Illegal constructor"))
@@ -619,7 +753,7 @@ pub(crate) fn arg(args: &[JsValue], i: usize) -> JsValue {
 pub(crate) fn define_method(vm: &mut Vm, proto: ObjId, name: &str, len: u16, cb: NativeCallback) {
     let f = vm.new_native_fn(name, len, cb, false);
     let key = vm.atoms.intern(name);
-    vm.define_value(proto, key, JsValue::from_obj(f), PropFlags::HIDDEN);
+    vm.define_value(proto, key, JsValue::from_obj(f), PropFlags::DEFAULT);
 }
 
 pub(crate) fn define_accessor(
@@ -632,11 +766,11 @@ pub(crate) fn define_accessor(
     let key = vm.atoms.intern(name);
     let flags = PropFlags(PropFlags::ENUMERABLE | PropFlags::CONFIGURABLE);
     if let Some(g) = get {
-        let f = vm.new_native_fn(name, 0, g, false);
+        let f = vm.new_native_fn(&format!("get {name}"), 0, g, false);
         vm.define_accessor(proto, key, f, true, flags);
     }
     if let Some(s) = set {
-        let f = vm.new_native_fn(name, 1, s, false);
+        let f = vm.new_native_fn(&format!("set {name}"), 1, s, false);
         vm.define_accessor(proto, key, f, false, flags);
     }
 }
@@ -654,60 +788,145 @@ fn unpack_handle(data_id: u64) -> (WebGlContextId, u64) {
     (WebGlContextId(data_id >> 32), data_id & 0xFFFF_FFFF)
 }
 
+/// WebGL constructors still return typed, inert handles during context loss.
+pub(crate) fn lost_resource(vm: &mut Vm, bindings: &WebGlBindings, kind: ResKind, ctx: &mut WebGlContext) -> JsValue {
+    let id = ctx.alloc_res_id();
+    JsValue::from_obj(make_res_obj(vm, bindings, kind, ctx.id, id))
+}
+
 pub(crate) fn make_res_obj(
     vm: &mut Vm,
-    state: &WebGlHostState,
+    bindings: &WebGlBindings,
     kind: ResKind,
     ctx_id: WebGlContextId,
     res_id: u64,
 ) -> ObjId {
-    let (class_id, proto) = match kind {
-        ResKind::Buffer => (state.classes.buffer, state.protos.buffer),
-        ResKind::Framebuffer => (state.classes.framebuffer, state.protos.framebuffer),
-        ResKind::Program => (state.classes.program, state.protos.program),
-        ResKind::Renderbuffer => (state.classes.renderbuffer, state.protos.renderbuffer),
-        ResKind::Shader => (state.classes.shader, state.protos.shader),
-        ResKind::Texture => (state.classes.texture, state.protos.texture),
-        ResKind::UniformLocation => (state.classes.uniform_location, state.protos.uniform_location),
-        ResKind::Query => (state.classes.query, state.protos.query),
-        ResKind::Sampler => (state.classes.sampler, state.protos.sampler),
-        ResKind::Sync => (state.classes.sync, state.protos.sync),
-        ResKind::TransformFeedback => (state.classes.transform_feedback, state.protos.transform_feedback),
-        ResKind::Vao => (state.classes.vao, state.protos.vao),
-    };
+    let class_id = bindings.classes.resources[kind as usize];
+    let proto = bindings.protos(vm).resources[kind as usize];
     vm.alloc_host_object(Some(proto), class_id, pack_handle(ctx_id, res_id), Vec::new())
 }
 
 pub(crate) fn extract_res_handle(
     vm: &Vm,
-    state: &WebGlHostState,
+    bindings: &WebGlBindings,
     kind: ResKind,
     val: JsValue,
 ) -> Option<(WebGlContextId, u64)> {
     let obj = val.as_obj()?;
-    let expected = match kind {
-        ResKind::Buffer => state.classes.buffer,
-        ResKind::Framebuffer => state.classes.framebuffer,
-        ResKind::Program => state.classes.program,
-        ResKind::Renderbuffer => state.classes.renderbuffer,
-        ResKind::Shader => state.classes.shader,
-        ResKind::Texture => state.classes.texture,
-        ResKind::UniformLocation => state.classes.uniform_location,
-        ResKind::Query => state.classes.query,
-        ResKind::Sampler => state.classes.sampler,
-        ResKind::Sync => state.classes.sync,
-        ResKind::TransformFeedback => state.classes.transform_feedback,
-        ResKind::Vao => state.classes.vao,
-    };
+    let expected = bindings.classes.resources[kind as usize];
     let (class_id, data_id) = vm.host_data(obj)?;
     (class_id == expected).then(|| unpack_handle(data_id))
 }
 
-pub(crate) fn with_ctx_and_state<R>(
-    cx: &mut JsContext<'_>,
-    this: JsValue,
-    f: impl FnOnce(&mut Vm, &mut WebGlHostState, WebGlContextId) -> JsResult<R>,
-) -> JsResult<R> {
+pub(crate) fn require_res_handle(
+    vm: &mut Vm,
+    bindings: &WebGlBindings,
+    kind: ResKind,
+    val: JsValue,
+) -> Result<(WebGlContextId, u64), JsException> {
+    extract_res_handle(vm, bindings, kind, val).ok_or_else(|| vm.type_error("Invalid WebGL object argument"))
+}
+
+pub(crate) fn opt_res_handle(
+    vm: &mut Vm,
+    bindings: &WebGlBindings,
+    kind: ResKind,
+    val: JsValue,
+) -> Result<Option<(WebGlContextId, u64)>, JsException> {
+    if val.is_nullish() {
+        return Ok(None);
+    }
+    require_res_handle(vm, bindings, kind, val).map(Some)
+}
+
+/// Required object arguments throw on the wrong brand. GL failures instead
+/// return the method's own sentinel and put the error on the context.
+pub(crate) fn with_resource(
+    cx: &mut JsContext<'_>, this: JsValue, kind: ResKind, value: JsValue, fallback: JsValue,
+    action: impl FnOnce(&mut Vm, &WebGlBindings, &mut WebGlContext, u64) -> Result<JsValue, u32>,
+) -> JsResult<JsValue> {
+    with_bindings(cx, this, |vm, bindings, ctx| {
+        let (owner, id) = require_res_handle(vm, bindings, kind, value)?;
+        if ctx.is_lost() { return Ok(fallback); }
+        let result = if owner == ctx.id {
+            action(vm, bindings, ctx, id)
+        } else {
+            Err(constants::INVALID_OPERATION)
+        };
+        Ok(gl_value(ctx, result, fallback))
+    })
+}
+
+/// Allocate a typed handle even on a lost context, but give only live handles backing state.
+pub(crate) fn create_resource(
+    cx: &mut JsContext<'_>, this: JsValue, kind: ResKind,
+    insert: impl FnOnce(&mut WebGlContext, u64, ObjId),
+) -> JsResult<JsValue> {
+    with_bindings(cx, this, |vm, bindings, ctx| {
+        let lost = ctx.is_lost();
+        let id = ctx.alloc_res_id();
+        let obj = make_res_obj(vm, bindings, kind, ctx.id, id);
+        if !lost {
+            insert(ctx, id, obj);
+        }
+        Ok(JsValue::from_obj(obj))
+    })
+}
+
+/// Check the WebIDL object type even during context loss. Foreign handles are
+/// treated differently by queries, deletion and binding.
+pub(crate) fn with_optional_resource(
+    cx: &mut JsContext<'_>, this: JsValue, kind: ResKind, value: JsValue,
+    action: impl FnOnce(&Vm, &mut WebGlContext, Option<(WebGlContextId, u64)>) -> Result<JsValue, u32>,
+) -> JsResult<JsValue> {
+    with_bindings(cx, this, |vm, bindings, ctx| {
+        let handle = opt_res_handle(vm, bindings, kind, value)?;
+        let result = action(vm, ctx, handle);
+        Ok(gl_value(ctx, result, JsValue::UNDEFINED))
+    })
+}
+
+pub(crate) fn is_resource(
+    cx: &mut JsContext<'_>, this: JsValue, args: &[JsValue], kind: ResKind,
+    is_live: impl FnOnce(&WebGlContext, u64) -> bool,
+) -> JsResult<JsValue> {
+    with_optional_resource(cx, this, kind, arg(args, 0), |_, ctx, handle| {
+        let live = !ctx.is_lost() && handle.is_some_and(|(owner, id)| owner == ctx.id && is_live(ctx, id));
+        Ok(JsValue::from_bool(live))
+    })
+}
+
+pub(crate) fn delete_resource(
+    cx: &mut JsContext<'_>, this: JsValue, args: &[JsValue], kind: ResKind,
+    delete: impl FnOnce(&mut WebGlContext, u64),
+) -> JsResult<JsValue> {
+    with_optional_resource(cx, this, kind, arg(args, 0), |_, ctx, handle| {
+        if ctx.is_lost() { return Ok(JsValue::UNDEFINED); }
+        if let Some((owner, id)) = handle {
+            if owner != ctx.id { return Err(constants::INVALID_OPERATION); }
+            delete(ctx, id);
+        }
+        Ok(JsValue::UNDEFINED)
+    })
+}
+
+/// A null binding clears the slot. Reject a foreign object before target validation.
+pub(crate) fn with_binding(
+    cx: &mut JsContext<'_>, this: JsValue, kind: ResKind, value: JsValue,
+    bind: impl FnOnce(&mut WebGlContext, Option<u64>) -> Result<(), u32>,
+) -> JsResult<JsValue> {
+    with_optional_resource(cx, this, kind, value, |_, ctx, handle| {
+        if handle.is_some_and(|(owner, _)| owner != ctx.id) {
+            return Err(constants::INVALID_OPERATION);
+        }
+        if !ctx.is_lost() {
+            bind(ctx, handle.map(|(_, id)| id))?;
+        }
+        Ok(JsValue::UNDEFINED)
+    })
+}
+
+fn webgl_host<'a>(cx: &'a mut JsContext<'_>) -> JsResult<(&'a mut Vm, &'a mut WebGlHostState)> {
     let Some(host) = cx.host.as_deref_mut() else {
         return Err(cx.vm.type_error("No active WebGL host"));
     };
@@ -717,13 +936,22 @@ pub(crate) fn with_ctx_and_state<R>(
     else {
         return Err(cx.vm.type_error("WebGL host state is not registered"));
     };
-    let Some(ctx_id) = state.context_id_for_js_obj(cx.vm, this) else {
-        return Err(cx.vm.type_error("Illegal invocation: expected WebGLRenderingContext"));
+    Ok((cx.vm, state))
+}
+
+pub(crate) fn with_bindings<R>(
+    cx: &mut JsContext<'_>,
+    this: JsValue,
+    f: impl FnOnce(&mut Vm, &mut WebGlBindings, &mut WebGlContext) -> JsResult<R>,
+) -> JsResult<R> {
+    let (vm, state) = webgl_host(cx)?;
+    let Some(ctx_id) = state.context_id_for_js_obj(vm, this) else {
+        return Err(vm.type_error("Illegal invocation: expected WebGLRenderingContext"));
     };
-    if !state.contexts.contains_key(&ctx_id) {
-        return Err(cx.vm.type_error("WebGL context has been destroyed"));
-    }
-    f(cx.vm, state, ctx_id)
+    let Some(ctx) = state.contexts.get_mut(&ctx_id) else {
+        return Err(vm.type_error("WebGL context has been destroyed"));
+    };
+    f(vm, &mut state.bindings, ctx)
 }
 
 pub(crate) fn with_ctx_mut<R>(
@@ -731,37 +959,74 @@ pub(crate) fn with_ctx_mut<R>(
     this: JsValue,
     f: impl FnOnce(&mut Vm, &mut WebGlContext) -> JsResult<R>,
 ) -> JsResult<R> {
-    with_ctx_and_state(cx, this, |vm, state, ctx_id| {
-        let ctx = state.ctx_mut(ctx_id).expect("checked live ctx");
-        f(vm, ctx)
+    with_bindings(cx, this, |vm, _, ctx| f(vm, ctx))
+}
+
+fn gl_value(ctx: &mut WebGlContext, result: Result<JsValue, u32>, fallback: JsValue) -> JsValue {
+    result.unwrap_or_else(|code| {
+        ctx.record_error(code);
+        fallback
     })
 }
 
-pub(crate) fn with_ext_ctx<R>(
+/// GL validation errors are queued, and a lost context returns the same
+/// method-specific fallback without running the operation.
+pub(crate) fn with_active_ctx(
+    cx: &mut JsContext<'_>, this: JsValue, fallback: JsValue,
+    action: impl FnOnce(&mut Vm, &mut WebGlContext) -> Result<JsValue, u32>,
+) -> JsResult<JsValue> {
+    with_ctx_mut(cx, this, |vm, ctx| {
+        if ctx.is_lost() { return Ok(fallback); }
+        let result = action(vm, ctx);
+        Ok(gl_value(ctx, result, fallback))
+    })
+}
+
+/// WebIDL conversion precedes this check. Lost contexts ignore state changes.
+pub(crate) fn update_ctx(
     cx: &mut JsContext<'_>,
     this: JsValue,
-    f: impl FnOnce(&mut Vm, &mut WebGlHostState, WebGlContextId) -> JsResult<R>,
-) -> JsResult<R> {
-    let Some(host) = cx.host.as_deref_mut() else {
-        return Err(cx.vm.type_error("No active WebGL host"));
-    };
-    let Some(state) = host
-        .host_extension_mut(TypeId::of::<WebGlHostState>())
-        .and_then(|a| a.downcast_mut::<WebGlHostState>())
-    else {
-        return Err(cx.vm.type_error("WebGL host state is not registered"));
-    };
+    update: impl FnOnce(&mut WebGlContext),
+) -> JsResult<JsValue> {
+    with_active_ctx(cx, this, JsValue::UNDEFINED, |_, ctx| {
+        update(ctx);
+        Ok(JsValue::UNDEFINED)
+    })
+}
+
+pub(crate) enum ExtensionReturn { Void, Boolean, Text, List, VertexArray }
+
+pub(crate) fn with_ext_ctx(
+    cx: &mut JsContext<'_>,
+    this: JsValue,
+    extension: &str,
+    returns: ExtensionReturn,
+    f: impl FnOnce(&mut Vm, &mut WebGlBindings, &mut WebGlContext) -> JsResult<JsValue>,
+) -> JsResult<JsValue> {
+    let (vm, state) = webgl_host(cx)?;
     let ctx_id = this.as_obj().and_then(|o| {
-        let (class_id, data_id) = cx.vm.host_data(o)?;
-        (class_id == state.classes.extension).then_some(WebGlContextId(data_id))
+        let (class_id, data_id) = vm.host_data(o)?;
+        (class_id == state.bindings.classes.extension).then_some(WebGlContextId(data_id))
     });
     let Some(ctx_id) = ctx_id else {
-        return Err(cx.vm.type_error("Illegal invocation: expected WebGL extension object"));
+        return Err(vm.type_error("Illegal invocation: expected WebGL extension object"));
     };
-    if !state.contexts.contains_key(&ctx_id) {
-        return Err(cx.vm.type_error("WebGL context has been destroyed"));
+    let Some(ctx) = state.contexts.get_mut(&ctx_id) else {
+        return Err(vm.type_error("WebGL context has been destroyed"));
+    };
+    if ctx.extension_objs.get(extension).copied() != this.as_obj() {
+        if ctx.extension_objs.values().any(|&active| Some(active) == this.as_obj()) {
+            return Err(vm.type_error("Illegal invocation: wrong WebGL extension"));
+        }
+        return Ok(match returns {
+            ExtensionReturn::Void => JsValue::UNDEFINED,
+            ExtensionReturn::Boolean => JsValue::FALSE,
+            ExtensionReturn::Text => vm.new_string(""),
+            ExtensionReturn::List => JsValue::from_obj(vm.new_array(Vec::new())),
+            ExtensionReturn::VertexArray => lost_resource(vm, &state.bindings, ResKind::Vao, ctx),
+        });
     }
-    f(cx.vm, state, ctx_id)
+    f(vm, &mut state.bindings, ctx)
 }
 
 pub(crate) fn throw_security_error(cx: &mut JsContext<'_>, message: &str) -> JsException {
@@ -780,31 +1045,4 @@ pub(crate) fn throw_security_error(cx: &mut JsContext<'_>, message: &str) -> JsE
     let k_code = cx.vm.atoms.intern("code");
     cx.vm.define_value(obj, k_code, JsValue::from_i32(18), PropFlags(PropFlags::ENUMERABLE));
     JsException::Thrown(JsValue::from_obj(obj))
-}
-
-pub(crate) fn make_float32_array(vm: &mut Vm, values: &[f32]) -> ObjId {
-    let mut bytes = Vec::with_capacity(values.len() * 4);
-    for &v in values {
-        bytes.extend_from_slice(&v.to_le_bytes());
-    }
-    let buffer = vm.new_array_buffer(bytes);
-    vm.alloc_typed_array(TypedArrayKind::Float32, buffer, 0, values.len())
-}
-
-pub(crate) fn make_int32_array(vm: &mut Vm, values: &[i32]) -> ObjId {
-    let mut bytes = Vec::with_capacity(values.len() * 4);
-    for &v in values {
-        bytes.extend_from_slice(&v.to_le_bytes());
-    }
-    let buffer = vm.new_array_buffer(bytes);
-    vm.alloc_typed_array(TypedArrayKind::Int32, buffer, 0, values.len())
-}
-
-pub(crate) fn make_uint32_array(vm: &mut Vm, values: &[u32]) -> ObjId {
-    let mut bytes = Vec::with_capacity(values.len() * 4);
-    for &v in values {
-        bytes.extend_from_slice(&v.to_le_bytes());
-    }
-    let buffer = vm.new_array_buffer(bytes);
-    vm.alloc_typed_array(TypedArrayKind::Uint32, buffer, 0, values.len())
 }

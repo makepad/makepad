@@ -16,7 +16,12 @@ pub(super) struct ReplacedFixups {
 /// the four resolved pixel insets are followed by the natural width and height in pixels.
 pub(super) fn apply_used_view_box(bs: &mut makepad_web_css::BoxStyle, replacement: &mut Replacement) {
     use makepad_web_css::PropId::ObjectViewBox;
-    let natural = replacement.view_natural();
+    // An SVG's default object size is not a natural size.
+    let natural = replacement.intrinsic_size.filter(|&size| match replacement.content {
+        Some(PaintContent::Image(_) | PaintContent::Canvas(_) | PaintContent::Video(_)) => true,
+        Some(PaintContent::Svg(_)) => size != Size::new(300.0, 150.0),
+        _ => false,
+    });
     let Some(view) = build_images::apply_view_box(bs, natural) else { return };
     let Some(natural) = natural.filter(|n| {
         n.width.is_finite() && n.height.is_finite() && view.width.is_finite() && view.height.is_finite()
@@ -41,35 +46,33 @@ pub(super) fn apply_used_view_box(bs: &mut makepad_web_css::BoxStyle, replacemen
 }
 
 /// What a `<textarea>` asks of its used style.
-struct TextareaFix {
+pub(super) struct TextareaFix {
     /// Its `cols` × `rows` content size, physical.
-    size: Size,
+    pub size: Size,
     /// Its value is being edited, so `text-overflow` clips (CSS Overflow 4 §5.1 lets the UA;
     /// engines do so for a `<textarea>`).
-    focused: bool,
+    pub focused: bool,
     /// In block flow an `auto` width fits the control rather than filling the line, as a form
     /// control's does; a flex or grid item, or a box with both insets, still stretches.
-    fit_width: bool,
+    pub fit_width: bool,
 }
 
 /// What a `<textarea>`'s placeholder looks like (the UA's `::placeholder` colour).
 const PLACEHOLDER: makepad_web_types::Color = makepad_web_types::Color::rgb(0x75, 0x75, 0x75);
 
 impl Builder<'_> {
-    /// An `inside` list item's `list-style-image` as the inline replaced box that starts its
+    /// An `inside` list item's marker picture as the inline replaced box that starts its
     /// contents (CSS Lists 3 §3.2), in place of its marker; `None` (the marker stays) when the
-    /// item has no such picture or it has not loaded. The caller asks only when `::marker` has
-    /// no `content` of its own (`none` included).
-    pub(super) fn inside_marker_image(&mut self, node: NodeId, style: &ComputedStyle) -> Option<LayoutInputNode> {
+    /// item has no such picture or it has not loaded. `own` is a `::marker` with `content`.
+    pub(super) fn inside_marker_image(&mut self, node: NodeId, style: &ComputedStyle, own: Option<&ComputedStyle>) -> Option<LayoutInputNode> {
         let position = style.inherited.ext.as_deref().and_then(|e| e.extra(makepad_web_css::PropId::ListStylePosition));
         if position != Some("inside") {
             return None;
         }
-        let css = carousel::list_style_image(style)?;
         let mut replacement = Replacement::default();
-        match build_images::materialize_list_style_image(self.cx.pictures, css, style)? {
-            build_images::CssImage::Raster(handle, size) => (replacement.image, replacement.intrinsic_size) = (Some(handle), Some(size)),
-            build_images::CssImage::Svg(handle, size) => (replacement.svg, replacement.intrinsic_size) = (Some(handle), Some(size)),
+        match self.cx.pictures.marker_image(style, own)? {
+            build_images::CssImage::Raster(handle, size) => (replacement.content, replacement.intrinsic_size) = (Some(PaintContent::Image(handle)), Some(size)),
+            build_images::CssImage::Svg(handle, size) => (replacement.content, replacement.intrinsic_size) = (Some(PaintContent::Svg(handle)), Some(size)),
             build_images::CssImage::Pending => return None,
         }
         let mut image = style.anonymous_block();
@@ -128,9 +131,9 @@ impl Builder<'_> {
         bs.display = Display::InlineBlock;
         (bs.width, bs.height) = (LengthOrAuto::px(width), LengthOrAuto::px(line));
         bs.margin.right = LengthOrAuto::px(-width);
-        bs.vertical_align = makepad_web_css::VerticalAlign::Top;
+        bs.misc_mut().vertical_align = makepad_web_css::VerticalAlign::Top;
         let tag = if let Some(color) = color {
-            bs.background_color = color;
+            bs.paint_mut().background_color = color;
             "::caret"
         } else {
             "::line-end"
@@ -140,7 +143,7 @@ impl Builder<'_> {
 
     /// Whether `node`'s box is a flex or grid item: its nearest ancestor that is not
     /// `display: contents` is a flex or grid container.
-    fn in_flex_or_grid(&self, node: NodeId) -> bool {
+    pub(super) fn in_flex_or_grid(&self, node: NodeId) -> bool {
         let mut at = self.cx.dom.parent(node);
         while let Some(parent) = at {
             match self.cx.styles.elements.get(&parent).map(|s| s.box_style.display) {
@@ -158,15 +161,13 @@ impl Builder<'_> {
         matches!(
             style.box_style.display,
             Display::Contents | Display::Grid | Display::InlineGrid | Display::Flex | Display::InlineFlex
-        ) || style.box_style.line_clamp.is_some()
-            || style.box_style.std_line_clamp.is_some()
+        ) || style.box_style.misc.line_clamp.is_some()
+            || style.box_style.misc.std_line_clamp.is_some()
             || styles.before.contains_key(&node)
             || styles.after.contains_key(&node)
-            || dom.children(node).any(|c| styles.elements.get(&c).is_some_and(|cs| {
-                !matches!(cs.box_style.display, Display::Inline | Display::None)
-                    || cs.box_style.position != makepad_web_css::Position::Static
-                    || !cs.box_style.transform.is_empty()
-            }))
+            || dom.children(node).any(|child| {
+                styles.elements.get(&child).is_some_and(|style| style.box_style.display != Display::None)
+            })
     }
 
     /// Fills `replacement` (and `children`, for an `<img>` showing its alternative text) for a
@@ -178,17 +179,22 @@ impl Builder<'_> {
         let mut replaced = *replaced_io;
         let mut svg_intr = None;
         let mut textarea = None;
+        // A document in an `<object>`/`<embed>` is laid out like an `<iframe>`.
+        // One whose document did not load shows its content (`frames::object_failed`).
+        let document = crate::frames::is_document_embed(data) && !self.cx.pictures.images.get(&node)
+            .is_some_and(|&i| matches!(self.cx.pictures.states[i], ImageState::Failed));
+        replaced |= document;
         if !replaced && data.is_html("object") {
             match self.cx.pictures.images.get(&node).map(|&i| self.cx.pictures.states[i]) {
                 Some(ImageState::Raster { handle, size }) => {
                     let idx = self.cx.pictures.images[&node];
                     let (handle, size) = self.cx.pictures.raster_for(idx, handle, size, style);
-                    replacement.image = Some(handle);
+                    replacement.content = Some(PaintContent::Image(handle));
                     replacement.intrinsic_size = Some(size);
                     replaced = true;
                 }
                 Some(ImageState::Svg { handle, size, intrinsic }) => {
-                    replacement.svg = Some(handle);
+                    replacement.content = Some(PaintContent::Svg(handle));
                     replacement.intrinsic_size = Some(size);
                     svg_intr = Some(intrinsic);
                     replaced = true;
@@ -201,11 +207,11 @@ impl Builder<'_> {
             }
         }
         let mut inline_svg_vb_only: Option<(f32, f32)> = None;
-        if replaced && tag != "br" && !data.is_html("object") {
+        if replaced && tag != "br" && (document || !data.is_html("object")) {
             match (data.ns, tag) {
                 (Namespace::Svg, _) => {
                     if let Some(&(handle, _)) = self.cx.pictures.svgs.get(&node) {
-                        replacement.svg = Some(handle);
+                        replacement.content = Some(PaintContent::Svg(handle));
                     }
                     let abs_w = data.attr("width").and_then(crate::svg_embed_props::parse_abs_svg_len);
                     let abs_h = data.attr("height").and_then(crate::svg_embed_props::parse_abs_svg_len);
@@ -218,7 +224,7 @@ impl Builder<'_> {
                     if abs_w.is_none() && abs_h.is_none() {
                         inline_svg_vb_only = vb;
                     }
-                    if abs_w.is_none() && abs_h.is_none() && vb.is_none() && style.box_style.aspect_ratio.ratio.is_some() {
+                    if abs_w.is_none() && abs_h.is_none() && vb.is_none() && style.box_style.limits.aspect_ratio.ratio.is_some() {
                         replacement.intrinsic_size = Some(Size::ZERO);
                     } else {
                         replacement.natural = Some(natural.into());
@@ -228,11 +234,11 @@ impl Builder<'_> {
                 (_, "img") => match self.cx.pictures.images.get(&node).map(|&i| (i, self.cx.pictures.states[i])) {
                     Some((idx, ImageState::Raster { handle, size })) => {
                         let (handle, size) = self.cx.pictures.raster_for(idx, handle, size, style);
-                        replacement.image = Some(handle);
+                        replacement.content = Some(PaintContent::Image(handle));
                         replacement.intrinsic_size = Some(self.cx.pictures.density_scaled(node, size));
                     }
                     Some((_, ImageState::Svg { handle, size, intrinsic })) => {
-                        replacement.svg = Some(handle);
+                        replacement.content = Some(PaintContent::Svg(handle));
                         replacement.intrinsic_size = Some(self.cx.pictures.density_scaled(node, size));
                         svg_intr = Some(intrinsic);
                     }
@@ -246,15 +252,15 @@ impl Builder<'_> {
                         None => replacement.intrinsic_size = Some(Size::ZERO),
                     },
                 },
-                (_, "embed") => match self.cx.pictures.images.get(&node).map(|&i| self.cx.pictures.states[i]) {
+                (_, "embed") if !document => match self.cx.pictures.images.get(&node).map(|&i| self.cx.pictures.states[i]) {
                     Some(ImageState::Raster { handle, size }) => {
                         let idx = self.cx.pictures.images[&node];
                         let (handle, size) = self.cx.pictures.raster_for(idx, handle, size, style);
-                        replacement.image = Some(handle);
+                        replacement.content = Some(PaintContent::Image(handle));
                         replacement.intrinsic_size = Some(size);
                     }
                     Some(ImageState::Svg { handle, size, intrinsic }) => {
-                        replacement.svg = Some(handle);
+                        replacement.content = Some(PaintContent::Svg(handle));
                         replacement.intrinsic_size = Some(size);
                         svg_intr = Some(intrinsic);
                     }
@@ -263,34 +269,60 @@ impl Builder<'_> {
                 },
                 (_, "video") => {
                     if let Some(&(handle, size)) = self.cx.pictures.videos.get(&node) {
-                        replacement.video = Some(handle);
+                        replacement.content = handle.map(PaintContent::Video);
                         replacement.intrinsic_size = Some(size);
-                    } else {
+                    }
+                    // A poster remains visible until the first frame, even when
+                    // the video's own dimensions already determine layout.
+                    if replacement.content.is_none() {
                         match self.cx.pictures.images.get(&node).map(|&i| self.cx.pictures.states[i]) {
                             Some(ImageState::Raster { handle, size }) => {
-                                replacement.image = Some(handle);
-                                replacement.intrinsic_size = Some(size);
+                                replacement.content = Some(PaintContent::Image(handle));
+                                replacement.intrinsic_size.get_or_insert(size);
                             }
                             Some(ImageState::Svg { handle, size, intrinsic }) => {
-                                replacement.svg = Some(handle);
-                                replacement.intrinsic_size = Some(size);
-                                svg_intr = Some(intrinsic);
+                                replacement.content = Some(PaintContent::Svg(handle));
+                                if replacement.intrinsic_size.is_none() {
+                                    replacement.intrinsic_size = Some(size);
+                                    svg_intr = Some(intrinsic);
+                                }
                             }
-                            _ => replacement.intrinsic_size = Some(Size::new(300.0, 150.0)),
+                            _ => {
+                                replacement.intrinsic_size.get_or_insert(Size::new(300.0, 150.0));
+                            }
                         }
                     }
                 }
                 (_, "canvas") => {
-                    let (w,h) = crate::canvas2d::canvas_dimensions(data);
+                    let (w,h) = self.cx.pictures.placeholder_sizes.get(&node).copied()
+                        .unwrap_or_else(||crate::canvas2d::canvas_attribute_dimensions(data));
                     replacement.intrinsic_size = Some(Size::new(w as f32,h as f32));
-                    replacement.canvas = self.cx.pictures.canvases.get(&node).copied();
+                    replacement.content = self.cx.pictures.canvases.get(&node).copied().map(PaintContent::Canvas);
                 }
-                (_, "input") => replacement.form = Some(self.input(node, data)?),
+                // An image button shows its picture once it has one.
+                (_, "input") if input_type(data) == "image" && matches!(self.cx.pictures.images.get(&node)
+                    .map(|&i| self.cx.pictures.states[i]), Some(ImageState::Raster { .. } | ImageState::Svg { .. })) => {
+                    let idx = self.cx.pictures.images[&node];
+                    match self.cx.pictures.states[idx] {
+                        ImageState::Raster { handle, size } => {
+                            let (handle, size) = self.cx.pictures.raster_for(idx, handle, size, style);
+                            replacement.content = Some(PaintContent::Image(handle));
+                            replacement.intrinsic_size = Some(self.cx.pictures.density_scaled(node, size));
+                        }
+                        ImageState::Svg { handle, size, intrinsic } => {
+                            replacement.content = Some(PaintContent::Svg(handle));
+                            replacement.intrinsic_size = Some(self.cx.pictures.density_scaled(node, size));
+                            svg_intr = Some(intrinsic);
+                        }
+                        _ => {}
+                    }
+                }
+                (_, "input") => replacement.content = Some(PaintContent::Form(self.input(node, data)?.into())),
                 (_, "button") => {
-                    replacement.form = Some(FormControlKind::Button {
+                    replacement.content = Some(PaintContent::Form(Arc::new(FormControlKind::Button {
                         label: collapsed(&rendered_text(dom, styles, node)),
                         pressed: data.pseudo.contains(PseudoState::ACTIVE),
-                    });
+                    })));
                 }
                 (_, "textarea") => {
                     let font = style.inherited.font();
@@ -313,7 +345,7 @@ impl Builder<'_> {
                 (_, "select") => {
                     let options = options(dom, node);
                     let label = selected_option(dom, node, &options).map(|i| options[i].label.clone());
-                    replacement.form = Some(FormControlKind::Select { selected_label: label.unwrap_or_default() });
+                    replacement.content = Some(PaintContent::Form(Arc::new(FormControlKind::Select { selected_label: label.unwrap_or_default() })));
                 }
                 (_, "audio") => return None,
                 // A responsive `<iframe>` takes its child document's size on its `frame-sizing` axis.
@@ -337,23 +369,33 @@ impl Builder<'_> {
 
     /// The used-style adjustments of a styled replaced box: `viewBox` pictures, remembered sizes,
     /// SVG fallback ratios and `object-fit` for SVGs without intrinsic dimensions.
-    pub(super) fn adjust_replaced(&self, node: NodeId, data: &ElementData, replaced: bool, used: &mut ComputedStyle,
+    pub(super) fn adjust_replaced(&self, node: NodeId, data: &ElementData, replaced: bool, used: &mut Cow<'_, ComputedStyle>,
         replacement: &mut Replacement, fix: ReplacedFixups) {
         let ReplacedFixups { svg_intr, inline_svg_vb_only, textarea } = fix;
         if let Some(fix) = textarea {
-            size_textarea(used, &fix);
+            size_textarea(used.to_mut(), &fix);
         }
         if self.cx.focus == Some(node) && crate::editable::is_editable(self.cx.dom, node) {
-            clip_text_overflow(&mut used.box_style);
+            clip_text_overflow(&mut used.to_mut().box_style);
         }
-        apply_used_view_box(&mut used.box_style, replacement);
-        if let Some(&size) = self.cx.pictures.remembered.get(&node) { crate::observers_js::apply_remembered(used, size); }
+        if used.box_style.ext.is_some() {
+            apply_used_view_box(&mut used.to_mut().box_style, replacement);
+            crate::observers_js::apply_remembered(used.to_mut(), self.cx.pictures.remembered.get(&node).copied().unwrap_or_default());
+        }
+        if let Some(&held) = self.cx.pictures.transition_scopes.get(&node) {
+            crate::view_transitions_paint::contain_scope(used.to_mut(), held);
+        }
         if !replaced && data.is_html("button") && used.box_style.display == Display::Flex && used.box_style.width == LengthOrAuto::Auto {
-            used.box_style.width = LengthOrAuto::MaxContent;
+            used.to_mut().box_style.width = LengthOrAuto::MaxContent;
+        }
+        // A control fits its contents even as a block (HTML §15.5.1).
+        if !replaced && data.is_html("input") && used.box_style.width == LengthOrAuto::Auto && !self.in_flex_or_grid(node) {
+            used.to_mut().box_style.width = LengthOrAuto::FitContent(None);
         }
         if let Some((vw, vh)) = inline_svg_vb_only {
-            if used.box_style.aspect_ratio.auto {
-                used.box_style.aspect_ratio = makepad_web_css::AspectRatio { auto: true, ratio: Some((vw, vh)) };
+            let used = used.to_mut();
+            if used.box_style.limits.aspect_ratio.auto {
+                used.box_style.limits_mut().aspect_ratio = makepad_web_css::AspectRatio { auto: true, ratio: Some((vw, vh)) };
             }
             let is_auto_or_intrinsic = |l: &LengthOrAuto| {
                 matches!(
@@ -362,8 +404,8 @@ impl Builder<'_> {
                 )
             };
             let has_height_constraint =
-                !matches!(used.box_style.min_height, LengthOrAuto::Auto)
-                    || !matches!(used.box_style.max_height, LengthOrAuto::Auto);
+                !matches!(used.box_style.limits.min_height, LengthOrAuto::Auto)
+                    || !matches!(used.box_style.limits.max_height, LengthOrAuto::Auto);
             if is_auto_or_intrinsic(&used.box_style.width) && is_auto_or_intrinsic(&used.box_style.height) {
                 if has_height_constraint {
                     replacement.intrinsic_size = Some(Size::new(vw, vh));
@@ -380,6 +422,7 @@ impl Builder<'_> {
         // intrinsic ratio; omitted/percentage width resolves to 100% of the containing block
         // and omitted/percentage height defaults to 150px without scaling via a 2:1 fallback.
         if let Some(intr) = svg_intr {
+            let used = used.to_mut();
             if data.is_html("object") && !intr.has_viewbox && (intr.abs_w.is_none() || intr.abs_h.is_none()) {
                 if used.box_style.width == LengthOrAuto::Auto {
                     used.box_style.width = LengthOrAuto::Length(match intr.abs_w {
@@ -394,17 +437,17 @@ impl Builder<'_> {
             // CSS Images 3 §4.5 & §5.3.1: `object-fit` sizing for SVGs missing intrinsic dimensions.
             if intr.abs_w.is_none() && intr.abs_h.is_none() {
                 if intr.has_viewbox {
-                    if matches!(used.box_style.object_fit, ObjectFit::None | ObjectFit::ScaleDown) {
-                        used.box_style.object_fit = ObjectFit::Contain;
+                    if matches!(used.box_style.misc.object_fit, ObjectFit::None | ObjectFit::ScaleDown) {
+                        used.box_style.misc_mut().object_fit = ObjectFit::Contain;
                     }
                 } else {
-                    used.box_style.object_fit = ObjectFit::Fill;
+                    used.box_style.misc_mut().object_fit = ObjectFit::Fill;
                 }
             } else if !intr.has_viewbox
                 && (intr.abs_w.is_none() || intr.abs_h.is_none())
-                && matches!(used.box_style.object_fit, ObjectFit::Contain | ObjectFit::Cover)
+                && matches!(used.box_style.misc.object_fit, ObjectFit::Contain | ObjectFit::Cover)
             {
-                used.box_style.object_fit = ObjectFit::Fill;
+                used.box_style.misc_mut().object_fit = ObjectFit::Fill;
             }
         }
     }
@@ -446,7 +489,7 @@ impl Builder<'_> {
 }
 
 fn clip_text_overflow(bs: &mut makepad_web_css::BoxStyle) {
-    bs.text_overflow = makepad_web_css::TextOverflow::Clip;
+    bs.misc_mut().text_overflow = makepad_web_css::TextOverflow::Clip;
     if let Some(ext) = &mut bs.ext {
         ext.set_extra(makepad_web_css::PropId::TextOverflow, None);
         ext.text_overflow_str = None;
@@ -458,19 +501,21 @@ fn clip_text_overflow(bs: &mut makepad_web_css::BoxStyle) {
 /// stretches where its container or both insets ask, else (an intrinsic-keyword inline size,
 /// which follows the value) as the block size itself. Its text scrolls where `overflow` would let
 /// it spill, and `line-clamp` does not apply to it.
-fn size_textarea(used: &mut ComputedStyle, fix: &TextareaFix) {
-    use makepad_web_css::{BoxSizing, Overflow, PropId};
+pub(super) fn size_textarea(used: &mut ComputedStyle, fix: &TextareaFix) {
+    use makepad_web_css::{BoxSizing, ContainerType, Overflow, PropId};
     let vertical = used.inherited.writing_mode().is_vertical();
     let bs = &mut used.box_style;
     let keyword = |l: &LengthOrAuto| matches!(l, LengthOrAuto::MinContent | LengthOrAuto::MaxContent | LengthOrAuto::FitContent(_));
     let (inline, block) = if vertical { (&bs.height, &bs.width) } else { (&bs.width, &bs.height) };
     let (inline_auto, block_auto, inline_keyword) = (*inline == LengthOrAuto::Auto, *block == LengthOrAuto::Auto, keyword(inline));
+    let (skips, container) = (bs.skips_contents(), bs.fx.container_type);
     let ext = bs.ext.get_or_insert_with(Default::default);
     let contain = ext.extra(PropId::Contain).filter(|c| *c != "none").map(str::to_owned);
     let has = |w: &str| contain.as_deref().is_some_and(|c| c.split_ascii_whitespace().any(|c| c == w || c == "strict"));
-    // The axes the author's own containment sizes: both under `size` (or `strict`), only the
-    // inline one under `inline-size`.
-    let (author_inline, author_block) = (has("size") || has("inline-size"), has("size"));
+    // The axes the author's own containment sizes: both under `size` (or `strict`) and where the
+    // contents are skipped, only the inline one under `inline-size`.
+    let author_block = skips || container == ContainerType::Size || has("size");
+    let author_inline = author_block || container == ContainerType::InlineSize || has("inline-size");
     let (author_width, author_height) = if vertical { (author_block, author_inline) } else { (author_inline, author_block) };
     let wanted = match (inline_auto, block_auto && !inline_keyword) {
         (_, true) => Some("size"),
@@ -494,7 +539,7 @@ fn size_textarea(used: &mut ComputedStyle, fix: &TextareaFix) {
     if block_auto && inline_keyword && !author_block {
         let px = |l: &LengthPercentage| if let LengthPercentage::Px(v) = l { *v } else { 0.0 };
         let (p, b) = (&bs.padding, &bs.border_width);
-        let edges = match (bs.box_sizing, vertical) {
+        let edges = match (bs.limits.box_sizing, vertical) {
             (BoxSizing::BorderBox, false) => px(&p.top) + px(&p.bottom) + b.top + b.bottom,
             (BoxSizing::BorderBox, true) => px(&p.left) + px(&p.right) + b.left + b.right,
             _ => 0.0,
@@ -508,7 +553,7 @@ fn size_textarea(used: &mut ComputedStyle, fix: &TextareaFix) {
     if bs.overflow_x == Overflow::Visible && bs.overflow_y == Overflow::Visible {
         (bs.overflow_x, bs.overflow_y) = (Overflow::Auto, Overflow::Auto);
     }
-    (bs.line_clamp, bs.std_line_clamp) = (None, None);
+    (bs.misc_mut().line_clamp, bs.misc_mut().std_line_clamp) = (None, None);
     textarea_text(std::sync::Arc::make_mut(&mut used.inherited));
 }
 
@@ -557,7 +602,7 @@ mod tests {
         for (label, node) in [("img", img_box), ("content", tree.find(layout_id(content)).expect("content box")), ("::before", before)] {
             let bs = &node.style.box_style;
             assert!(matches!(node.content, PaintContent::Image(_)), "{label} shows the raster picture");
-            assert_eq!(node.intrinsic_size, Some(Size::new(50.0, 50.0)), "{label} uses the view size for layout");
+            assert_eq!(node.intrinsic_size(), Some(Size::new(50.0, 50.0)), "{label} uses the view size for layout");
             assert_eq!(bs.ext.as_ref().and_then(|e| e.extra(PropId::ObjectViewBox)), Some("inset(0px 0px 0px 50px 100px 50px)"),
                 "{label} records the natural size for paint");
             assert_eq!(bs.object_view_box(), ObjectViewBox::Inset { edges: [Px(0.0), Px(0.0), Px(0.0), Px(50.0)] },
@@ -566,7 +611,7 @@ mod tests {
         let cascaded = &p.host.styles.elements[&img].box_style;
         assert_eq!(cascaded.ext.as_ref().and_then(|e| e.extra(PropId::ObjectViewBox)), Some(raw), "CSSOM retains the percentage");
         let empty = tree.find(layout_id(empty)).expect("empty-view img box");
-        assert_eq!(empty.intrinsic_size, Some(Size::new(100.0, 50.0)), "an empty crop keeps the original size");
+        assert_eq!(empty.intrinsic_size(), Some(Size::new(100.0, 50.0)), "an empty crop keeps the original size");
         assert_eq!(empty.style.box_style.ext.as_ref().and_then(|e| e.extra(PropId::ObjectViewBox)), None,
             "an empty crop clears the used property");
     }

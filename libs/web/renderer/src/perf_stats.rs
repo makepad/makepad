@@ -86,6 +86,7 @@ mod tests {
                 content_size: wt::Size::new(800.0, 6000.0),
                 background: wt::Color::WHITE,
                 items,
+                ..Default::default()
             };
             let measured = {
                 let mut measurer = surface.text_measurer(&mut cx);

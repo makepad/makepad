@@ -232,6 +232,19 @@ fn clipboard_event_copy_cut_paste_and_data_transfer_modes() {
         [e.clipboardData === d, d.getData('text/plain'), d.types.join(), e instanceof Event].join()"), "true,v,text/plain,true");
 }
 
+/// A page with no clipboard (an embedding that gives it none) keeps what a cut could not copy.
+#[test]
+fn cut_without_a_clipboard_removes_nothing() {
+    let mut page = PageSession::with_transport(Size::new(800.0, 600.0), RuntimeConfig::default(), MockTransport::default());
+    page.handle_command(PageCommand::LoadHtml { base_url: SECURE.into(), html: format!("{STYLE}<input id=i value=keep><div id=ed contenteditable style='top:40px'>also kept</div>") }, &mut FixedTextMeasurer);
+    let mut t = Tab { page, clip: Arc::default() };
+    t.eval("i.focus(); i.select()");
+    t.send(WebInputEvent::Cut);
+    t.eval("ed.focus(); getSelection().selectAllChildren(ed)");
+    t.send(WebInputEvent::Cut);
+    assert_eq!(t.eval("[i.value, ed.textContent].join()"), "keep,also kept");
+}
+
 #[test]
 fn navigator_clipboard_gesture_and_permission_gating() {
     let button = "<button id=b style='position:absolute;left:0;top:0;width:100px;height:40px'>go</button><script>window.log = [];
@@ -264,4 +277,138 @@ fn navigator_clipboard_gesture_and_permission_gating() {
     t.settle();
     assert_eq!((t.log(), t.clip.current()), ("ok:undefined".to_string(),
         ClipboardPayload { text: Some("item".into()), html: Some("<b>i</b>".into()), png: None }), "write takes a ClipboardItem's flavours");
+}
+
+#[test]
+fn edit_history_keeps_original_nodes_and_listener_identity() {
+    let mut t = tab(SECURE, "<div id=ed contenteditable><span>one</span><em>two</em></div>", ClipboardReadPolicy::DenyAll);
+    t.eval("ed.focus(); window.a = ed.firstChild; window.b = ed.lastChild; window.txt = a.firstChild; window.clicked = 0;
+        a.addEventListener('click', () => clicked++); getSelection().collapse(txt, 3)");
+    t.typed("!");
+    t.typed("?");
+    assert_eq!(t.eval("ed.textContent"), "one!?two");
+    t.eval("document.execCommand('undo')");
+    assert_eq!(t.eval("ed.textContent"), "onetwo");
+    t.eval("document.execCommand('redo'); document.execCommand('selectAll'); document.execCommand('delete')");
+    assert_eq!(t.eval("ed.childNodes.length"), "0");
+    t.eval("document.execCommand('undo'); document.execCommand('redo'); document.execCommand('undo')");
+    let node_reparsed = t.eval("[ed.firstChild !== a, ed.lastChild !== b, a.firstChild !== txt].filter(Boolean).length");
+    assert_eq!(node_reparsed, "0");
+    assert_eq!(t.eval("ed.firstChild.click(); [ed.textContent, clicked].join()"), "one!?two,1");
+    t.eval("getSelection().setBaseAndExtent(txt, 1, txt, 3); document.execCommand('bold'); window.wrap = ed.querySelector('strong')");
+    assert_eq!(t.eval("wrap.textContent"), "ne");
+    t.eval("document.execCommand('undo'); document.execCommand('redo')");
+    assert_eq!(t.eval("ed.querySelector('strong') === wrap && a.firstChild === txt"), "true");
+}
+
+#[test]
+fn ime_preedit_owns_enter_until_commit_and_undoes_as_one_edit() {
+    let mut t = tab(SECURE, "<form id=f><input id=i><button>Go</button></form>
+        <script>window.log = []; window.submitted = 0; f.onsubmit = e => { e.preventDefault(); submitted++ };
+        for (const k of ['compositionstart','compositionupdate','compositionend']) i.addEventListener(k, e => log.push(k + ':' + e.data));
+        i.addEventListener('keydown', e => log.push(e.isComposing + ':' + e.keyCode));
+        i.addEventListener('input', e => log.push(e.inputType + ':' + e.isComposing)); i.focus();</script>", ClipboardReadPolicy::DenyAll);
+    t.send(WebInputEvent::CompositionStart);
+    t.send(WebInputEvent::CompositionUpdate { text: "にほん".into() });
+    assert_eq!(t.page.composition_preedit().unwrap().1, 0..3);
+    assert_eq!(t.eval("i.value"), "にほん");
+    t.key("Enter", false, false, false);
+    let form_submitted_during_ime = t.eval("submitted");
+    assert_eq!(form_submitted_during_ime, "0");
+    assert_eq!(t.log(), "compositionstart:|compositionupdate:にほん|insertCompositionText:true|true:229");
+    t.send(WebInputEvent::CompositionEnd { text: "日本".into() });
+    assert!(t.page.composition_preedit().is_none());
+    assert_eq!(t.eval("i.value"), "日本");
+    t.key("Enter", false, false, false);
+    let submitted_after_commit = t.eval("submitted");
+    assert_eq!(submitted_after_commit, "1");
+    assert_eq!(t.log(), "insertFromComposition:false|compositionend:日本|false:13");
+    t.key("z", false, true, false);
+    assert_eq!(t.eval("i.value"), "");
+    t.key("z", true, true, false);
+    assert_eq!(t.eval("i.value"), "日本");
+}
+
+#[test]
+fn caret_tracks_graphemes_rtl_and_textarea_columns() {
+    let mut t = tab(SECURE, "<div id=ed contenteditable>e\u{301}👩‍🚀א</div><textarea id=ta></textarea><input dir=rtl id=i value='אבג'>",
+        ClipboardReadPolicy::DenyAll);
+    t.eval("ed.focus(); getSelection().collapse(ed.firstChild, 0)");
+    t.key("ArrowRight", false, false, false);
+    assert_eq!(t.eval("getSelection().focusOffset"), "2");
+    t.key("ArrowRight", false, false, false);
+    assert_eq!(t.eval("getSelection().focusOffset"), "8");
+    t.eval("getSelection().collapse(ed.firstChild, 7)");
+    t.key("Backspace", false, false, false);
+    assert_eq!(t.eval("ed.textContent"), "e\u{301}א");
+    t.eval("i.focus(); i.setSelectionRange(1,1)");
+    t.key("ArrowLeft", false, false, false);
+    assert_eq!(t.eval("i.selectionStart"), "2");
+    t.key("ArrowRight", false, false, false);
+    assert_eq!(t.eval("i.selectionStart"), "1");
+    t.eval("ta.value = 'e\\u0301👩‍🚀a\\nx\\nabc'; ta.focus(); ta.setSelectionRange(7,7)");
+    t.key("ArrowDown", false, false, false);
+    assert_eq!(t.eval("ta.selectionStart"), "10");
+    t.key("ArrowDown", false, false, false);
+    assert_eq!(t.eval("ta.selectionStart"), "13");
+    t.key("ArrowUp", false, false, false);
+    t.key("ArrowUp", false, false, false);
+    assert_eq!(t.eval("ta.selectionStart"), "7");
+    t.eval("ta.addEventListener('beforeinput', e => e.preventDefault(), {once:true})");
+    t.key("Backspace", false, false, false);
+    assert_eq!(t.eval("[ta.selectionStart, ta.selectionEnd].join()"), "7,7");
+    t.key("Backspace", false, false, false);
+    assert_eq!(t.eval("ta.selectionStart"), "2");
+    assert_eq!(t.eval("document.execCommand('undo'); ta.value.slice(0,7)"), "e\u{301}👩‍🚀");
+    assert_eq!(t.eval("[ta.selectionStart, ta.selectionEnd].join()"), "7,7");
+}
+
+#[test]
+fn promised_clipboard_html_png_and_paste_preserve_bytes() {
+    let mut t = tab(SECURE, "<div id=ed contenteditable>paste</div><script>window.log = []; ed.focus();
+        ed.addEventListener('paste', async e => {
+            e.preventDefault(); const d = e.clipboardData; const item = d.items[1]; const f = item.getAsFile();
+            log.push(d.getData('text/html'), d.types.join(), item.type, d.files.length);
+            window.pastedItem = item;
+            log.push(new Uint8Array(await f.arrayBuffer()).join());
+        });</script>", ClipboardReadPolicy::AllowAllForTests);
+    t.key("Shift", true, false, false);
+    t.eval("window.item = new ClipboardItem({'text/html':Promise.resolve('<b>日本</b>'),
+        'image/png':Promise.resolve(new Blob([new Uint8Array([137,80,78,71,0,255,1])],{type:'image/png'}))});
+        navigator.clipboard.write([item]).then(() => log.push('ok'), e => log.push(e.name))");
+    t.settle();
+    assert_eq!(t.log(), "ok");
+    let payload = t.clip.current();
+    assert_eq!(payload.html.as_deref(), Some("<b>日本</b>"));
+    assert_eq!(payload.png.as_deref(), Some(&[137, 80, 78, 71, 0, 255, 1][..]));
+    t.eval("navigator.clipboard.read().then(async ([it]) => {
+        log.push(await (await it.getType('text/html')).text(), new Uint8Array(await (await it.getType('image/png')).arrayBuffer()).join());
+    })");
+    t.settle();
+    assert_eq!(t.log(), "<b>日本</b>|137,80,78,71,0,255,1");
+    t.send(WebInputEvent::KeyDown { key: "v".into(), code: "KeyV".into(), shift: false, ctrl: false, alt: false, meta: true });
+    t.send(WebInputEvent::Paste { text: Some(String::new()), html: None, png: None });
+    t.settle();
+    assert_eq!(t.log(), "<b>日本</b>|text/html,Files|image/png|1|137,80,78,71,0,255,1");
+    assert_eq!(t.eval("pastedItem.getAsFile() === null"), "true", "the retained item is protected after dispatch");
+    assert_eq!(t.eval("ed.textContent"), "paste");
+    t.eval("navigator.clipboard.write([new ClipboardItem({'image/png':Promise.reject('failed')})]).catch(e => log.push(e))");
+    t.settle();
+    assert_eq!(t.log(), "failed");
+    assert_eq!(t.clip.write_count(), 1);
+}
+
+#[test]
+fn drag_transfer_is_protected_until_accepted_drop() {
+    let mut t = tab(SECURE, "<div id=source draggable=true style='height:50px'>one</div><div id=dest style='height:50px'>two</div>
+        <script>window.log = [];
+        source.addEventListener('dragstart', e => { log.push(e.type); e.dataTransfer.setData('text/plain','payload'); });
+        dest.addEventListener('dragover', e => { log.push(e.type, e.dataTransfer.types.join(), e.dataTransfer.getData('text')); e.preventDefault(); });
+        dest.addEventListener('drop', e => { log.push(e.type, e.dataTransfer.getData('text')); window.saved = e.dataTransfer; e.preventDefault(); });
+        source.addEventListener('dragend', e => log.push(e.type));</script>", ClipboardReadPolicy::DenyAll);
+    t.send(WebInputEvent::MouseDown { x: 8., y: 10., button: 0, clicks: 1 });
+    t.send(WebInputEvent::MouseMove { x: 8., y: 60. });
+    t.send(WebInputEvent::MouseUp { x: 8., y: 60., button: 0 });
+    assert_eq!(t.log(), "dragstart|dragover|text/plain||drop|payload|dragend");
+    assert_eq!(t.eval("saved.getData('text')"), "");
 }

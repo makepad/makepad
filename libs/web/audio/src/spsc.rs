@@ -1,113 +1,13 @@
-//! `#![forbid(unsafe_code)]` lock-free / wait-free SPSC primitives for real-time audio.
+//! Lock-free plumbing of the audio thread.
 //!
-//! - [`spsc_channel`]: bounded single-producer/single-consumer ring (`SpscProducer<T>` /
-//!   `SpscConsumer<T>`) for `GraphCommand`, `GraphEvent`, and `RetiredResource`.
+//! - [`spsc_channel`]: the `makepad-lock-free` ring, whose two ends are owned values, for graph
+//!   commands, graph events, retired owners and script blocks. Its capacity is exact.
 //! - [`AudioSampleRing`]: wait-free atomic `f32` ring (`Box<[AtomicU32]>`) for
 //!   `MediaElementAudioSourceNode`, `MediaStreamAudioSourceNode`,
 //!   `MediaStreamAudioDestinationNode`, and `AnalyserNode`.
 
-use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
-
-struct SafeSpscInner<T> {
-    slots: Box<[Mutex<Option<T>>]>,
-    cap: usize,
-    mask: usize,
-    head: AtomicUsize,
-    tail: AtomicUsize,
-}
-
-/// Producer half of a bounded, `#![forbid(unsafe_code)]` SPSC ring.
-pub struct SpscProducer<T>(Arc<SafeSpscInner<T>>);
-
-/// Consumer half of a bounded, `#![forbid(unsafe_code)]` SPSC ring.
-pub struct SpscConsumer<T>(Arc<SafeSpscInner<T>>);
-
-/// Create a bounded SPSC ring channel with capacity rounded up to a power of two (minimum 2).
-pub fn spsc_channel<T: Send>(capacity: usize) -> (SpscProducer<T>, SpscConsumer<T>) {
-    let cap = capacity.max(2).next_power_of_two();
-    let mut slots = Vec::with_capacity(cap);
-    for _ in 0..cap {
-        slots.push(Mutex::new(None));
-    }
-    let inner = Arc::new(SafeSpscInner {
-        slots: slots.into_boxed_slice(),
-        cap,
-        mask: cap - 1,
-        head: AtomicUsize::new(0),
-        tail: AtomicUsize::new(0),
-    });
-    (SpscProducer(Arc::clone(&inner)), SpscConsumer(inner))
-}
-
-impl<T> SpscProducer<T> {
-    /// Push a value without blocking or allocating. Returns `Err(val)` when full.
-    pub fn push(&self, val: T) -> Result<(), T> {
-        let h = self.0.head.load(Ordering::Relaxed);
-        let t = self.0.tail.load(Ordering::Acquire);
-        if h.wrapping_sub(t) >= self.0.cap {
-            return Err(val);
-        }
-        let idx = h & self.0.mask;
-        match self.0.slots[idx].try_lock() {
-            Ok(mut slot) => {
-                *slot = Some(val);
-                drop(slot);
-                self.0.head.store(h.wrapping_add(1), Ordering::Release);
-                Ok(())
-            }
-            Err(_) => Err(val),
-        }
-    }
-
-    pub fn capacity(&self) -> usize {
-        self.0.cap
-    }
-
-    pub fn len(&self) -> usize {
-        let h = self.0.head.load(Ordering::Acquire);
-        let t = self.0.tail.load(Ordering::Acquire);
-        h.wrapping_sub(t)
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.len() == 0
-    }
-}
-
-impl<T> SpscConsumer<T> {
-    /// Pop the oldest value without blocking or allocating. Returns `None` when empty.
-    pub fn pop(&self) -> Option<T> {
-        let t = self.0.tail.load(Ordering::Relaxed);
-        let h = self.0.head.load(Ordering::Acquire);
-        if h == t {
-            return None;
-        }
-        let idx = t & self.0.mask;
-        let val = match self.0.slots[idx].try_lock() {
-            Ok(mut slot) => slot.take(),
-            Err(_) => return None,
-        };
-        if val.is_some() {
-            self.0.tail.store(t.wrapping_add(1), Ordering::Release);
-        }
-        val
-    }
-
-    pub fn capacity(&self) -> usize {
-        self.0.cap
-    }
-
-    pub fn len(&self) -> usize {
-        let h = self.0.head.load(Ordering::Acquire);
-        let t = self.0.tail.load(Ordering::Acquire);
-        h.wrapping_sub(t)
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.len() == 0
-    }
-}
+pub use makepad_lock_free::spsc::{ring as spsc_channel, Consumer as SpscConsumer, Producer as SpscProducer};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
 /// Wait-free atomic sample ring (`Box<[AtomicU32]>`) supporting both bounded stereo
 /// streaming (media elements / media streams) and overwrite-latest mono taps (`AnalyserNode`).
@@ -127,10 +27,7 @@ impl AudioSampleRing {
         let channels = channels.max(1);
         let capacity_frames = capacity_frames.max(256).next_power_of_two();
         let total = capacity_frames * channels;
-        let mut data = Vec::with_capacity(total);
-        for _ in 0..total {
-            data.push(AtomicU32::new(0));
-        }
+        let data = (0..total).map(|_| AtomicU32::new(0)).collect();
         Self {
             channels,
             capacity_frames,
@@ -138,7 +35,7 @@ impl AudioSampleRing {
             sample_rate: AtomicU32::new(sample_rate.max(1)),
             write_pos: AtomicU64::new(0),
             read_pos: AtomicU64::new(0),
-            data: data.into_boxed_slice(),
+            data,
         }
     }
 
@@ -182,67 +79,75 @@ impl AudioSampleRing {
     /// Push interleaved stereo (`[L0, R0, L1, R1, ...]`) frames without blocking.
     /// Returns the number of stereo frames accepted.
     pub fn push_interleaved_stereo(&self, interleaved: &[f32]) -> usize {
-        let input_frames = interleaved.len() / 2;
-        if input_frames == 0 {
-            return 0;
-        }
-        let w = self.write_pos.load(Ordering::Relaxed);
-        let r = self.read_pos.load(Ordering::Acquire);
-        let used = w.saturating_sub(r) as usize;
-        let free = self.capacity_frames.saturating_sub(used);
-        let to_write = input_frames.min(free);
-        if to_write == 0 {
-            return 0;
-        }
-        if self.channels == 1 {
-            for i in 0..to_write {
-                let idx = ((w + i as u64) as usize) & self.mask;
-                let mono = 0.5 * (interleaved[2 * i] + interleaved[2 * i + 1]);
-                self.data[idx].store(mono.to_bits(), Ordering::Relaxed);
-            }
-        } else {
-            for i in 0..to_write {
-                let frame_idx = ((w + i as u64) as usize) & self.mask;
-                let base = frame_idx * self.channels;
-                self.data[base].store(interleaved[2 * i].to_bits(), Ordering::Relaxed);
-                self.data[base + 1].store(interleaved[2 * i + 1].to_bits(), Ordering::Relaxed);
-            }
-        }
-        self.write_pos.store(w + to_write as u64, Ordering::Release);
-        to_write
+        self.push_stereo(interleaved.len() / 2, false, |i| (interleaved[2 * i], interleaved[2 * i + 1]))
     }
 
     /// Push planar stereo frames (`left`, `right`) without blocking.
     /// Returns the number of frames accepted.
     pub fn push_planar_stereo(&self, left: &[f32], right: &[f32]) -> usize {
-        let input_frames = left.len().min(right.len());
-        if input_frames == 0 {
-            return 0;
-        }
+        self.push_stereo(left.len().min(right.len()), false, |i| (left[i], right[i]))
+    }
+
+    /// Push planar stereo frames of a live stream: readers keep their own cursors
+    /// ([`Self::read_planar_at`]), so the writer never waits for one and overwrites the oldest.
+    pub fn push_planar_stereo_overwrite(&self, left: &[f32], right: &[f32]) {
+        self.push_stereo(left.len().min(right.len()), true, |i| (left[i], right[i]));
+    }
+
+    #[inline]
+    fn push_stereo(&self, frames: usize, overwrite: bool, sample: impl Fn(usize) -> (f32, f32)) -> usize {
+        if !overwrite && frames == 0 { return 0; }
         let w = self.write_pos.load(Ordering::Relaxed);
-        let r = self.read_pos.load(Ordering::Acquire);
-        let used = w.saturating_sub(r) as usize;
-        let free = self.capacity_frames.saturating_sub(used);
-        let to_write = input_frames.min(free);
-        if to_write == 0 {
-            return 0;
-        }
+        let count = if overwrite {
+            frames
+        } else {
+            let r = self.read_pos.load(Ordering::Acquire);
+            let free = self.capacity_frames.saturating_sub(w.saturating_sub(r) as usize);
+            if free == 0 { return 0; }
+            frames.min(free)
+        };
         if self.channels == 1 {
-            for i in 0..to_write {
+            for i in 0..count {
                 let idx = ((w + i as u64) as usize) & self.mask;
-                let mono = 0.5 * (left[i] + right[i]);
-                self.data[idx].store(mono.to_bits(), Ordering::Relaxed);
+                let (left, right) = sample(i);
+                self.data[idx].store((0.5 * (left + right)).to_bits(), Ordering::Relaxed);
             }
         } else {
-            for i in 0..to_write {
-                let frame_idx = ((w + i as u64) as usize) & self.mask;
-                let base = frame_idx * self.channels;
-                self.data[base].store(left[i].to_bits(), Ordering::Relaxed);
-                self.data[base + 1].store(right[i].to_bits(), Ordering::Relaxed);
+            for i in 0..count {
+                let base = (((w + i as u64) as usize) & self.mask) * self.channels;
+                let (left, right) = sample(i);
+                self.data[base].store(left.to_bits(), Ordering::Relaxed);
+                self.data[base + 1].store(right.to_bits(), Ordering::Relaxed);
             }
         }
-        self.write_pos.store(w + to_write as u64, Ordering::Release);
-        to_write
+        self.write_pos.store(w + count as u64, Ordering::Release);
+        count
+    }
+
+    fn live_window(&self, cursor: Option<u64>, backlog: usize) -> (u64, u64) {
+        let w = self.write_pos.load(Ordering::Acquire);
+        let r = match cursor {
+            Some(r) if w.saturating_sub(r) <= (self.capacity_frames / 2) as u64 => r,
+            _ => w.saturating_sub(backlog as u64),
+        };
+        (r, w)
+    }
+
+    /// Read a live stream from `cursor`, one of any number of independent readers. A new
+    /// reader (`None`), or one the writer has lapped by half the ring, takes up the newest
+    /// `backlog` frames. Zero-fills an underrun tail and returns the frames read.
+    pub fn read_planar_at(&self, cursor: &mut Option<u64>, backlog: usize, out_l: &mut [f32], out_r: &mut [f32]) -> usize {
+        let (r, w) = self.live_window(*cursor, backlog);
+        let n = self.read_planar(r, w, out_l, out_r);
+        // A reader that has seen nothing yet stays new, so it starts at the stream's first frames.
+        if w > 0 { *cursor = Some(r + n as u64); }
+        n
+    }
+
+    /// The frames [`Self::read_planar_at`] could read now without running short.
+    pub fn available_at(&self, cursor: Option<u64>, backlog: usize) -> usize {
+        let (r, w) = self.live_window(cursor, backlog);
+        w.saturating_sub(r) as usize
     }
 
     /// Wait-free overwrite push for `AnalyserNode` mono taps. Always advances `write_pos`.
@@ -263,12 +168,19 @@ impl AudioSampleRing {
     /// Pop up to `min(out_l.len(), out_r.len())` frames into planar stereo buffers.
     /// Zero-fills any underrun tail and returns the number of frames actually popped.
     pub fn pop_planar(&self, out_l: &mut [f32], out_r: &mut [f32]) -> usize {
-        let req = out_l.len().min(out_r.len());
-        if req == 0 {
-            return 0;
-        }
+        if out_l.is_empty() || out_r.is_empty() { return 0; }
         let r = self.read_pos.load(Ordering::Relaxed);
         let w = self.write_pos.load(Ordering::Acquire);
+        let count = self.read_planar(r, w, out_l, out_r);
+        if count > 0 {
+            self.read_pos.store(r + count as u64, Ordering::Release);
+        }
+        count
+    }
+
+    #[inline]
+    fn read_planar(&self, r: u64, w: u64, out_l: &mut [f32], out_r: &mut [f32]) -> usize {
+        let req = out_l.len().min(out_r.len());
         let avail = w.saturating_sub(r) as usize;
         let to_read = req.min(avail);
         if self.channels == 1 {
@@ -289,9 +201,6 @@ impl AudioSampleRing {
         if to_read < req {
             out_l[to_read..req].fill(0.0);
             out_r[to_read..req].fill(0.0);
-        }
-        if to_read > 0 {
-            self.read_pos.store(r + to_read as u64, Ordering::Release);
         }
         to_read
     }

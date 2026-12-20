@@ -21,15 +21,15 @@ fn assert_near(actual: f32, expected: f32, tol: f32, label: &str) {
 
 #[test]
 fn spsc_ring_fifo_bounded_and_no_drop_loss() {
-    let (tx, rx) = spsc_channel::<u32>(8);
+    let (mut tx, mut rx) = spsc_channel::<u32>(8);
     assert_eq!(tx.capacity(), 8);
-    assert!(tx.is_empty());
+    assert!(rx.is_empty());
 
     for i in 0..8 {
         assert_eq!(tx.push(i), Ok(()));
     }
     assert_eq!(tx.push(99), Err(99));
-    assert_eq!(tx.len(), 8);
+    assert_eq!((tx.free(), rx.len()), (0, 8));
 
     for i in 0..8 {
         assert_eq!(rx.pop(), Some(i));
@@ -37,7 +37,7 @@ fn spsc_ring_fifo_bounded_and_no_drop_loss() {
     assert_eq!(rx.pop(), None);
 
     // Cross-thread stress: 20,000 items in exact FIFO order without loss.
-    let (tx2, rx2) = spsc_channel::<u64>(64);
+    let (mut tx2, mut rx2) = spsc_channel::<u64>(64);
     let count = 20_000u64;
     let prod = thread::spawn(move || {
         for v in 0..count {
@@ -101,6 +101,27 @@ fn spsc_ring_fifo_bounded_and_no_drop_loss() {
     for i in 0..128 {
         assert_eq!(snap[i], (600 - 128 + i) as f32);
     }
+}
+
+#[test]
+fn mono_ring_preserves_bounded_and_independent_overwrite_cursors() {
+    let ring = AudioSampleRing::new(1, 256, 48_000);
+    let mut cursor = None;
+    let mut left = [1.0; 4];
+    let mut right = [1.0; 3];
+    assert_eq!(ring.read_planar_at(&mut cursor, 2, &mut left, &mut right), 0);
+    assert_eq!(cursor, None);
+    assert_eq!(left, [0.0, 0.0, 0.0, 1.0]);
+    assert_eq!(ring.push_planar_stereo(&[1.0; 257], &[3.0; 257]), 256);
+    assert_eq!(ring.push_interleaved_stereo(&[1.0, 3.0]), 0);
+    assert_eq!(ring.pop_planar(&mut left, &mut right), 3);
+    assert_eq!(right, [2.0; 3]);
+    ring.push_planar_stereo_overwrite(&[6.0; 256], &[2.0; 256]);
+    assert_eq!(ring.available_at(Some(1), 2), 2);
+    assert_eq!(ring.read_planar_at(&mut cursor, 2, &mut left, &mut right), 2);
+    assert_eq!(right, [4.0, 4.0, 0.0]);
+    assert_eq!(ring.available_at(cursor, 2), 0);
+    assert_eq!(ring.read_pos(), 3);
 }
 
 #[test]
@@ -409,6 +430,133 @@ fn graph_topological_pull_and_cycle_rules() {
             }
         }
     }
+}
+
+#[test]
+fn node_layouts_keep_channel_limits_and_parameter_indices_distinct() {
+    let mut graph = AudioGraph::new(48_000.0, 3, AudioLimits::default(), None, None);
+    let dest = graph.node(NodeId::DESTINATION).unwrap();
+    assert_eq!((dest.inputs[0].channels(), dest.outputs.len()), (3, 0));
+    let id = graph.add_node(NodeSpec::ConstantSource).unwrap();
+    let mono = graph.node(id).unwrap();
+    assert_eq!((mono.channel_count, mono.outputs[0].max_channels()), (2, 1));
+    let id = graph.add_node(NodeSpec::ChannelSplitter { num_outputs: 4 }).unwrap();
+    let split = graph.node_mut(id).unwrap();
+    assert_eq!(split.channel_interpretation, ChannelInterpretation::Discrete);
+    assert!(split.set_channel_config(Some(4), Some(ChannelCountMode::Explicit), None).is_ok());
+    assert!(split.set_channel_config(Some(2), None, None).is_err());
+    let id = graph.add_node(NodeSpec::Panner).unwrap();
+    let panner = graph.node_mut(id).unwrap();
+    assert_eq!(panner.kind.num_params(), 6);
+    assert!(panner.kind.param_mut(ParamIndex(6)).is_none());
+    for i in 0..6 {
+        panner.kind.param_mut(ParamIndex(i)).unwrap().set_value(i as f32);
+    }
+    let NodeKind::Panner(state) = &panner.kind else { panic!("expected panner") };
+    assert_eq!([state.position_x.value(), state.position_y.value(), state.position_z.value()], [0.0, 1.0, 2.0]);
+    assert_eq!([state.orientation_x.value(), state.orientation_y.value(), state.orientation_z.value()], [3.0, 4.0, 5.0]);
+}
+
+#[test]
+fn cycle_breaking_requires_an_audio_edge_and_preserves_independent_inputs() {
+    let mut offline = OfflineRenderEngine::new(1, 256, 48_000.0, AudioLimits::default()).unwrap();
+    let graph = offline.graph_mut();
+    let src = graph.add_node(NodeSpec::ConstantSource).unwrap();
+    let sum = graph.add_node(NodeSpec::Gain).unwrap();
+    let feedback = graph.add_node(NodeSpec::Gain).unwrap();
+    let delay = graph.add_node(NodeSpec::Delay { max_delay_time: 0.1 }).unwrap();
+    let param_only = graph.add_node(NodeSpec::Delay { max_delay_time: 0.1 }).unwrap();
+    if let NodeKind::ConstantSource(source) = &mut graph.node_mut(src).unwrap().kind {
+        source.start(0.0).unwrap();
+    }
+    // Cutting the delay leaves a zero-delay self-loop. Only feedback is muted.
+    // The other delay has audio input from outside its component and a delayTime loop.
+    for (src_node, node) in [
+        (src, sum), (sum, delay), (delay, feedback), (feedback, feedback),
+        (feedback, sum), (sum, NodeId::DESTINATION),
+        (src, param_only), (param_only, NodeId::DESTINATION),
+    ] {
+        graph.connect(GraphEdge { src_node, src_output: 0, target: EdgeTarget::NodeInput { node, input: 0 } }).unwrap();
+    }
+    graph.connect(GraphEdge {
+        src_node: param_only, src_output: 0,
+        target: EdgeTarget::Param { node: param_only, param: ParamIndex(0) },
+    }).unwrap();
+    let render = offline.render_to_completion().unwrap();
+    assert!(render.channel_data(0).unwrap().iter().all(|&sample| sample == 1.0));
+}
+
+#[test]
+fn input_and_listener_fan_in_keep_connection_order_across_rebuilds() {
+    let mut graph = AudioGraph::new(48_000.0, 1, AudioLimits::default(), None, None);
+    let gain = graph.add_node(NodeSpec::Gain).unwrap();
+    let mut edges = Vec::new();
+    // Reversing this addition loses the half-unit contribution.
+    for value in [1.0e10, -1.0e10, 0.5] {
+        let src_node = graph.add_node(NodeSpec::ConstantSource).unwrap();
+        if let NodeKind::ConstantSource(source) = &mut graph.node_mut(src_node).unwrap().kind {
+            source.offset.set_value(value);
+            source.start(0.0).unwrap();
+        }
+        for target in [
+            EdgeTarget::NodeInput { node: gain, input: 0 },
+            EdgeTarget::Param { node: gain, param: ParamIndex(0) },
+            EdgeTarget::Listener { param: ParamIndex(0) },
+        ] {
+            let edge = GraphEdge { src_node, src_output: 0, target };
+            graph.connect(edge).unwrap();
+            edges.push(edge);
+        }
+    }
+    graph.connect(GraphEdge {
+        src_node: gain, src_output: 0, target: EdgeTarget::NodeInput { node: NodeId::DESTINATION, input: 0 },
+    }).unwrap();
+    let mut output = [0.0; RENDER_QUANTUM_FRAMES];
+    graph.render_quantum(&mut [&mut output]);
+    assert_eq!(output[0], 0.75);
+    assert_eq!(graph.listener.q_pos_x[0], 0.5);
+    for &edge in &edges[..3] {
+        assert!(graph.disconnect_edge(edge));
+        graph.connect(edge).unwrap();
+    }
+    graph.render_quantum(&mut [&mut output]);
+    assert_eq!(output[0], 0.0);
+    assert_eq!(graph.listener.q_pos_x[0], 0.0);
+}
+
+#[test]
+fn offline_commands_apply_immediately_without_changing_renderer_state() {
+    use makepad_web_audio::{AudioContextState, ParamEvent};
+
+    let mut offline = OfflineRenderEngine::new(1, 128, 32_768.0, AudioLimits::default()).unwrap();
+    offline.apply_command(GraphCommand::SetRunning(true));
+    offline.apply_command(GraphCommand::Close);
+    assert_eq!(offline.state(), AudioContextState::Suspended);
+
+    let curve: Arc<[f32]> = Arc::from([0.0, 1.0]);
+    offline.apply_command(GraphCommand::ListenerParamSchedule {
+        param: 0,
+        event: ParamEvent::SetValueCurve { values: curve.clone(), start_time: 1.0, duration: 0.5 },
+    });
+    assert_eq!(Arc::strong_count(&curve), 2);
+    offline.apply_command(GraphCommand::ListenerParamCancel { param: 0, cancel_time: 0.0 });
+    assert_eq!(Arc::strong_count(&curve), 1);
+
+    let node = offline.graph_mut().add_node(NodeSpec::ConstantSource).unwrap();
+    offline.apply_command(GraphCommand::ParamSetValue { node, param: ParamIndex(0), value: 0.25 });
+    offline.apply_command(GraphCommand::ParamSchedule {
+        node, param: ParamIndex(0), event: ParamEvent::SetValue { value: 0.5, time: 64.0 / 32_768.0 },
+    });
+    offline.apply_command(GraphCommand::Connect(GraphEdge {
+        src_node: node, src_output: 0, target: EdgeTarget::NodeInput { node: NodeId::DESTINATION, input: 0 },
+    }));
+    offline.apply_command(GraphCommand::SourceStart { node, when: 0.0, offset: None, duration: None });
+    offline.apply_command(GraphCommand::SourceStop { node, when: 96.0 / 32_768.0 });
+    let buffer = offline.render_to_completion().unwrap();
+    let samples = buffer.channel_data(0).unwrap();
+    assert_eq!(&samples[..64], &[0.25; 64]);
+    assert_eq!(&samples[64..96], &[0.5; 32]);
+    assert_eq!(&samples[96..], &[0.0; 32]);
 }
 
 #[test]

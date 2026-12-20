@@ -28,7 +28,7 @@ fn clipped(mut s: ComputedStyle, width: f32) -> ComputedStyle {
     s.box_style.width = LengthOrAuto::px(width);
     Arc::make_mut(&mut s.inherited).white_space = WhiteSpace::NoWrap;
     (s.box_style.overflow_x, s.box_style.overflow_y) = (Overflow::Hidden, Overflow::Hidden);
-    s.box_style.text_overflow = TextOverflow::Ellipsis;
+    s.box_style.misc_mut().text_overflow = TextOverflow::Ellipsis;
     s
 }
 

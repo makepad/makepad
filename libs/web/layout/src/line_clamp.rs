@@ -19,15 +19,17 @@ struct AutoFinder {
     limit: f32,
     next_tok: usize,
     last_fit: Option<usize>,
-    ellipsis_tok: Option<usize>,
+    ellipsis_tok: Option<(usize, f32)>,
     overflowed: bool,
 }
 
 impl AutoFinder {
     fn walk(
         &mut self,
+        ctx: &mut Ctx,
         lines: &[FragLine],
         children: &[Frag<'_>],
+        trim_end: Option<&ComputedStyle>,
         top: f32,
         tail_bp: f32,
         tail_mb: Collapse,
@@ -36,12 +38,16 @@ impl AutoFinder {
             return;
         }
         if !lines.is_empty() {
+            // Each candidate is the *last* line if chosen. Its end trim
+            // affects only that candidate, never the positions of later lines.
+            let under = trim_end.map(|style| crate::text_box_trim::edges(ctx, style).1);
             for l in lines {
                 let tok = self.next_tok;
                 self.next_tok += 1;
-                if top + l.rect.bottom() + tail_bp + tail_mb.value() <= self.limit + 0.01 {
+                let bottom = under.map_or(l.rect.bottom(), |u| l.baseline + u);
+                if top + bottom + tail_bp + tail_mb.value() <= self.limit + 0.01 {
                     self.last_fit = Some(tok);
-                    self.ellipsis_tok = Some(tok);
+                    self.ellipsis_tok = Some((tok, l.rect.bottom() - bottom));
                 } else {
                     self.overflowed = true;
                     return;
@@ -93,14 +99,16 @@ impl AutoFinder {
                 prev_end_y = c_top + c.size.height;
                 prev_mb = Collapse::of(c.margin.bottom);
                 self.last_fit = Some(sub_max.unwrap_or(tok));
-                self.ellipsis_tok = sub_line;
+                self.ellipsis_tok = sub_line.map(|tok| (tok, 0.0));
                 continue;
             }
             if c_top + min_box_height(c) + tail_bp + outer_mb.value() > self.limit + 0.01 {
                 self.overflowed = true;
                 return;
             }
-            self.walk(&c.lines, &c.children, c_top, c_tail_bp, c_tail_mb);
+            let trim = crate::text_box_trim::sides(&c.style).1
+                || (trim_end.is_some() && c.padding.bottom == 0.0 && c.border.bottom == 0.0);
+            self.walk(ctx, &c.lines, &c.children, trim.then_some(&c.style), c_top, c_tail_bp, c_tail_mb);
             if self.overflowed {
                 return;
             }
@@ -117,7 +125,7 @@ struct AutoCut<'e> {
     /// The last tab-ending run of each of the walk's top lines (see [`apply_line_clamp_tabbed`]).
     last_tabs: Option<&'e [Option<usize>]>,
     last_fit: Option<usize>,
-    ellipsis_tok: Option<usize>,
+    ellipsis_tok: Option<(usize, f32)>,
     next_tok: usize,
     past_clamp: bool,
     bottom: f32,
@@ -140,14 +148,14 @@ impl AutoCut<'_> {
         let last_tabs = self.last_tabs.take();
         if !lines.is_empty() {
             let mut keep_count = 0usize;
-            let mut ellipsize_last = false;
+            let mut end_trim = None;
             for _ in lines.iter() {
                 let tok = self.next_tok;
                 self.next_tok += 1;
                 if keep_tok(self.last_fit, tok) {
                     keep_count += 1;
-                    if self.ellipsis_tok == Some(tok) {
-                        ellipsize_last = true;
+                    if let Some((_, trim)) = self.ellipsis_tok.filter(|(t, _)| *t == tok) {
+                        end_trim = Some(trim);
                     }
                 }
             }
@@ -162,7 +170,8 @@ impl AutoCut<'_> {
                 self.past_clamp = true;
             }
             let dropped = lines.split_off(keep_count);
-            if ellipsize_last {
+            if let Some(trim) = end_trim {
+                lines[keep_count - 1].rect.height -= trim;
                 if let Some(ellipsis) = self.ellipsis.filter(|e| !e.is_empty()) {
                     let (line, preceding) = lines.split_last_mut().unwrap();
                     let last_tab = last_tabs.and_then(|t| t.get(preceding.len()).copied().flatten());
@@ -170,11 +179,11 @@ impl AutoCut<'_> {
                 }
             }
             let line_bottom = lines[keep_count - 1].rect.bottom();
-            if partial || ellipsize_last {
+            if partial || end_trim.is_some() {
                 hide_ifc_overflow(lines, children, abs, Some(line_bottom));
             }
             self.bottom = self.bottom.max(top + line_bottom + tail_bp + tail_mb.value());
-            return partial;
+            return partial || end_trim.is_some_and(|trim| trim != 0.0);
         }
         let mut any_hidden = false;
         let mut last_end_y = top;
@@ -405,7 +414,7 @@ fn rel_dy(style: &ComputedStyle, cb_h: Option<f32>) -> f32 {
     if bs.position != Position::Relative {
         return 0.0;
     }
-    match (bs.inset.top.resolve_opt(cb_h), bs.inset.bottom.resolve_opt(cb_h)) {
+    match (bs.pos.inset.top.resolve_opt(cb_h), bs.pos.inset.bottom.resolve_opt(cb_h)) {
         (Some(t), _) => t,
         (None, Some(b)) => -b,
         (None, None) => 0.0,
@@ -504,9 +513,10 @@ pub(crate) fn apply_line_clamp_tabbed(
             cut.bottom
         } else { None };
         // With an explicit auto and a count, the earlier of the two wins. The legacy box uses only its line count.
-        let fills_block = style.box_style.ext.as_deref().and_then(|ext| ext.extra(makepad_web_css::PropId::MaxLines))
-            .is_some_and(|s| s.split_ascii_whitespace().any(|kw| kw == "auto"));
-        if !fills_block || style.box_style.legacy_box || !limit.is_finite() || count_height.unwrap_or(inner.height) <= limit + crate::bfc::EPS {
+        let fills_block = style.box_style.line_clamp_auto()
+            || style.box_style.ext.as_deref().and_then(|ext| ext.extra(makepad_web_css::PropId::MaxLines))
+                .is_some_and(|s| s.split_ascii_whitespace().any(|kw| kw == "auto"));
+        if !fills_block || style.box_style.misc.legacy_box || !limit.is_finite() || count_height.unwrap_or(inner.height) <= limit + crate::bfc::EPS {
             return count_height;
         }
     }
@@ -518,7 +528,8 @@ pub(crate) fn apply_line_clamp_tabbed(
         ellipsis_tok: None,
         overflowed: false,
     };
-    finder.walk(&inner.lines, &inner.children, 0.0, 0.0, Collapse::default());
+    let trim_end = crate::text_box_trim::sides(style).1 && !style.inherited.writing_mode().is_vertical();
+    finder.walk(ctx, &inner.lines, &inner.children, trim_end.then_some(style), 0.0, 0.0, Collapse::default());
     if !finder.overflowed {
         return count_height;
     }
@@ -556,7 +567,7 @@ mod tests {
     fn clamped(n: Option<u32>, children: Vec<LayoutInputNode>) -> PaintableTree {
         let mut style = ComputedStyle::default();
         let bs = &mut style.box_style;
-        (bs.display, bs.width, bs.legacy_box, bs.box_orient_vertical, bs.line_clamp) = (Display::FlowRoot, LengthOrAuto::px(30.0), true, true, n);
+        (bs.display, bs.width, bs.misc_mut().legacy_box, bs.misc_mut().box_orient_vertical, bs.misc_mut().line_clamp) = (Display::FlowRoot, LengthOrAuto::px(30.0), true, true, n);
         Arc::make_mut(&mut style.inherited).font_size = 10.0;
         compute_layout(&LayoutInputNode::element(1, "div", style, children), Size::new(200.0, 200.0), &mut FixedTextMeasurer)
     }
@@ -606,9 +617,9 @@ mod tests {
             let mut style = ComputedStyle::default();
             let bs = &mut style.box_style;
             (bs.display, bs.width) = (Display::FlowRoot, LengthOrAuto::px(30.0));
-            bs.std_line_clamp = Some(LineClamp { lines, ellipsis: ellipsis.map(Arc::from) });
+            bs.misc_mut().std_line_clamp = Some(LineClamp { lines, ellipsis: ellipsis.map(Arc::from) });
             if let Some(h) = max_height {
-                bs.max_height = LengthOrAuto::px(h);
+                bs.limits_mut().max_height = LengthOrAuto::px(h);
             }
             Arc::make_mut(&mut style.inherited).font_size = 10.0;
             let text = vec![LayoutInputNode::text(2, "aaaa bbbb cccc dddd")];
@@ -621,6 +632,18 @@ mod tests {
         let auto = run(None, Some("\u{2026}"), Some(40.0));
         assert_eq!((lines(&auto, 1).len(), auto.nodes[0].border_box.height), (3, 36.0), "auto keeps the three lines that fit in 40px");
         assert_eq!(lines(&run(None, Some("\u{2026}"), None), 1).len(), 4, "auto without a height limit keeps every line");
+        // `N auto`: whichever comes first, line N or the last line that fits.
+        for (count, kept) in [(4, 3), (2, 2)] {
+            let mut style = ComputedStyle::default();
+            let bs = &mut style.box_style;
+            (bs.display, bs.width) = (Display::FlowRoot, LengthOrAuto::px(30.0));
+            (bs.misc_mut().std_line_clamp, bs.misc_mut().std_line_clamp_auto) = (Some(LineClamp { lines: Some(count), ellipsis: None }), true);
+            bs.limits_mut().max_height = LengthOrAuto::px(40.0);
+            Arc::make_mut(&mut style.inherited).font_size = 10.0;
+            let text = vec![LayoutInputNode::text(2, "aaaa bbbb cccc dddd")];
+            let tree = compute_layout(&LayoutInputNode::element(1, "div", style, text), Size::new(200.0, 200.0), &mut FixedTextMeasurer);
+            assert_eq!(lines(&tree, 1).len(), kept, "line-clamp: {count} auto in 40px");
+        }
     }
 
     #[test]
@@ -630,7 +653,7 @@ mod tests {
             let mut style = ComputedStyle::default();
             let bs = &mut style.box_style;
             (bs.display, bs.width) = (Display::FlowRoot, LengthOrAuto::px(30.0));
-            bs.std_line_clamp = Some(LineClamp { lines: Some(2), ellipsis: Some(Arc::from(ellipsis)) });
+            bs.misc_mut().std_line_clamp = Some(LineClamp { lines: Some(2), ellipsis: Some(Arc::from(ellipsis)) });
             // A vertical box breaks its lines along its height, so it gets the same 30px line length.
             if vertical { bs.height = LengthOrAuto::px(30.0); }
             let inh = Arc::make_mut(&mut style.inherited);
@@ -660,7 +683,7 @@ mod tests {
         for (legacy_box, vertical) in [(false, true), (true, false), (false, false)] {
             let mut style = ComputedStyle::default();
             let bs = &mut style.box_style;
-            (bs.display, bs.width, bs.legacy_box, bs.box_orient_vertical, bs.line_clamp) = (Display::FlowRoot, LengthOrAuto::px(30.0), legacy_box, vertical, Some(2));
+            (bs.display, bs.width, bs.misc_mut().legacy_box, bs.misc_mut().box_orient_vertical, bs.misc_mut().line_clamp) = (Display::FlowRoot, LengthOrAuto::px(30.0), legacy_box, vertical, Some(2));
             Arc::make_mut(&mut style.inherited).font_size = 10.0;
             let tree = compute_layout(&LayoutInputNode::element(1, "div", style, text()), Size::new(200.0, 200.0), &mut FixedTextMeasurer);
             assert_eq!(lines(&tree, 1).len(), 4, "legacy box {legacy_box}, vertical {vertical}: no clamp");
@@ -675,7 +698,7 @@ mod tests {
             let mut style = ComputedStyle::default();
             style.box_style.display = Display::Block;
             style.box_style.overflow_x = overflow;
-            style.box_style.text_overflow = text_overflow;
+            style.box_style.misc_mut().text_overflow = text_overflow;
             let inh = Arc::make_mut(&mut style.inherited);
             inh.white_space = WhiteSpace::NoWrap;
             inh.font_size = 10.0;
@@ -721,7 +744,7 @@ mod tests {
         use makepad_web_css::{Overflow, TextOverflow, WhiteSpace};
         let mut style = ComputedStyle::default();
         style.box_style.overflow_x = Overflow::Hidden;
-        style.box_style.text_overflow = TextOverflow::Ellipsis;
+        style.box_style.misc_mut().text_overflow = TextOverflow::Ellipsis;
         Arc::make_mut(&mut style.inherited).white_space = WhiteSpace::NoWrap;
         let mut atomic = ComputedStyle::default();
         atomic.box_style.display = Display::InlineBlock;

@@ -82,6 +82,195 @@ fn js_string_is_24_bytes_and_ropes_promote_on_sweep() {
 }
 
 #[test]
+fn rope_edges_survive_minor_gc_until_flat_text_is_promoted() {
+    let mut rt = JsRuntime::new();
+    let heap = &mut rt.vm.heap;
+    let left = heap.alloc_str("0123456789abcdef");
+    let right = heap.alloc_str("fedcba9876543210");
+    let rope = heap.alloc_rope(left, right, 32, 32, true, 0);
+    #[cfg(target_pointer_width = "64")]
+    assert!(matches!(*heap.str_entry(rope), JsString::Rope { children, .. } if children == [left, right]));
+    rt.set_global("rope", JsValue::from_str_id(rope));
+    rt.vm.heap.stress_minor_gc(true);
+    rt.collect_garbage(None);
+    assert!(!rt.vm.heap.any_rope_flattened.get());
+    assert!(rt.capture_template().is_some());
+    assert!(rt.vm.heap.any_rope_flattened.get());
+    assert_eq!(rt.vm.heap.str(rope), "0123456789abcdeffedcba9876543210");
+    let before = rt.vm.heap.minor_gc_runs();
+    rt.collect_garbage(None);
+    assert_eq!(rt.vm.heap.minor_gc_runs(), before + 1);
+    assert!(rt.vm.heap.any_rope_flattened.get());
+    rt.vm.heap.stress_minor_gc(false);
+    rt.collect_garbage(None);
+    let heap = &rt.vm.heap;
+    assert!(!heap.any_rope_flattened.get());
+    assert!(matches!(heap.str_entry(rope), JsString::Flat { .. }));
+    assert!(!heap.strings.is_live(left.0) && !heap.strings.is_live(right.0));
+    check_heap(heap);
+}
+
+#[test]
+fn numeric_array_tracing_follows_writes_and_mutable_views() {
+    let mut rt = JsRuntime::new();
+    let row = rt.vm.new_array(vec![JsValue::ZERO; 10]);
+    rt.set_global("row", JsValue::from_obj(row));
+    assert!(rt.vm.array_push_dense(row, JsValue::TRUE));
+    eval(&mut rt, "for (var i = 0; i < 10; ++i) row[i] = i");
+    assert!(!rt.vm.heap.array(row).unwrap().has_gc_refs);
+    let template = rt.capture_template().unwrap();
+    let mut clone = JsRuntime::from_template(&template, rt.budget());
+    assert!(!clone.vm.heap.array(row).unwrap().has_gc_refs);
+    assert!(clone.vm.jit_dense_storage_mut(JsValue::from_obj(row)).is_some());
+    assert!(clone.vm.heap.array(row).unwrap().has_gc_refs);
+    assert!(!rt.vm.heap.array(row).unwrap().has_gc_refs);
+    eval(&mut rt, "row[3] = { n: 9 }");
+    assert!(rt.vm.heap.array(row).unwrap().has_gc_refs);
+    rt.collect_garbage(None);
+    assert_eq!(eval(&mut rt, "row[3].n").as_int(), Some(9));
+    let child = clone.vm.new_object();
+    let data = clone.vm.new_array(vec![JsValue::from_obj(child)]);
+    assert!(clone.vm.heap.array(data).unwrap().has_gc_refs);
+    clone.vm.dense_elements_mut(row).unwrap()[4] = JsValue::from_obj(data);
+    clone.collect_garbage(None);
+    assert!(clone.vm.heap.is_live_obj(child));
+}
+
+#[test]
+fn reserved_headers_charge_only_published_objects_and_return_the_tail() {
+    use crate::gc::OBJECT_BYTES;
+    use crate::object_data::ARRAY_DATA_BYTES;
+
+    let mut rt = JsRuntime::new();
+    let vm = &mut rt.vm;
+    vm.new_array(Vec::new());
+    while vm.heap.objects.resident_slots() - vm.heap.objects.live_count() < 2 { vm.new_object(); }
+    let (live, bytes) = (vm.heap.objects.live_count(), vm.heap.allocated_bytes);
+    let threshold = vm.heap.next_gc_threshold;
+    let mut free = crate::jit::JitFreeList::default();
+    vm.heap.next_gc_threshold = bytes + OBJECT_BYTES;
+    free.refill(vm);
+    assert_eq!(vm.heap.objects.live_count(), live, "a reservation cannot reach the GC threshold");
+    vm.heap.next_gc_threshold += 1;
+    free.refill(vm);
+    assert_eq!(vm.heap.objects.live_count(), live + 1);
+    assert_eq!(vm.heap.allocated_bytes, bytes);
+    vm.heap.next_gc_threshold = threshold;
+    free.check_budget(vm);
+    let id = free.array(vm, std::iter::once(JsValue::ZERO).collect());
+    free.refill(vm);
+    assert!(vm.heap.objects.live_count() > live + 1);
+    free.check_budget(vm);
+    free.release(vm);
+    assert_eq!(vm.heap.objects.live_count(), live + 1);
+    assert_eq!(vm.heap.allocated_bytes, bytes + OBJECT_BYTES + ARRAY_DATA_BYTES + size_of::<JsValue>());
+    rt.set_global("kept", JsValue::from_obj(id));
+    rt.collect_garbage(None);
+    check_heap(&rt.vm.heap);
+    assert_eq!(rt.vm.dense_elements(id).unwrap().as_slice(), &[JsValue::ZERO]);
+}
+
+#[test]
+fn resident_batches_use_the_same_slots_as_single_inserts() {
+    let mut arena = PagedArena::new();
+    for i in 0..PAGE_SIZE as u32 + 3 {
+        arena.insert(i);
+    }
+    // A whole word, a split run, isolated holes and a partial last
+    // page exercise the free bitmap and the bump pointer in one batch.
+    for i in (0..64).chain(126..130).chain([192, 4031, 4095, 4097]) {
+        assert_eq!(arena.remove(i), Some(i));
+    }
+    let mut single = arena.clone_with(|&item| item);
+    let mut ids = [0; 97];
+    arena.insert_resident(&mut ids, || 23);
+    for id in ids {
+        assert_eq!(id, single.insert(23));
+    }
+    arena.check("reserved", true, |i| single.is_live(i as u32));
+    assert!(arena.iter().eq(single.iter()));
+    assert_eq!(arena.insert(42), single.insert(42));
+}
+
+#[test]
+fn shared_literal_arrays_detach_before_writes_and_native_views() {
+    let mut rt = JsRuntime::new();
+    eval(&mut rt, r#"
+        function make(x) { return [1, x, 3, 4]; }
+        var warm = make(-0), a = make(-0), b = make(-0), c = make(-0);
+        var alt = make(0);
+        var target = {}, first = [7, target], p = [7, target], q = [7, target];
+    "#);
+    let [a, b, c, p, q] = ["a", "b", "c", "p", "q"].map(|name| obj(&mut rt, name));
+    let shares = |rt: &JsRuntime, x, y| {
+        std::ptr::eq(rt.vm.heap.array(x).unwrap(), rt.vm.heap.array(y).unwrap())
+    };
+    assert!(a != b && b != c && shares(&rt, a, b) && shares(&rt, b, c));
+    assert_eq!(eval(&mut rt, r#"
+        function inspect(a,b) {
+            let sum=0, x;
+            for (let i=0; i<4; i++) sum+=a[i];
+            for (let i=0; i<4; i++) {
+                x=a[i];
+                if (x<0) b[i]=x;
+            }
+            return sum;
+        }
+        inspect(a,b)
+    "#), JsValue::from_i32(8));
+    assert!(shares(&rt, a, b) && shares(&rt, b, c), "a read or skipped store copied shared elements");
+    assert!(!shares(&rt, p, q), "equal literals with GC edges must stay private");
+    assert_eq!(eval(&mut rt, "Object.is(alt[1], 0) && Object.is(b[1], -0)"), JsValue::TRUE);
+    let template = rt.capture_template().unwrap();
+    let mut clone = JsRuntime::from_template(&template, rt.budget());
+    assert!(shares(&clone, a, b));
+    let native = JsValue::from_obj(a);
+    assert_eq!(clone.vm.jit_dense_slot(native, true).unwrap().dense, 4);
+    assert!(!shares(&clone, a, b) && shares(&rt, a, b));
+
+    // No raw pointer can alias the shared value. A slow read may
+    // request stable private storage for a later native read.
+    let charged = rt.vm.heap.allocated_bytes;
+    assert!(rt.vm.jit_read_dense_slot(native, false).is_none());
+    assert!(rt.vm.jit_write_dense_slot(native, false).is_none());
+    assert!(rt.vm.jit_dense_slot(native, false).is_some());
+    assert!(!shares(&rt, a, b) && shares(&rt, b, c));
+    assert!(rt.vm.jit_write_dense_slot(native, true).is_some());
+    assert_eq!(rt.vm.heap.allocated_bytes, charged, "private backing was already charged");
+
+    rt.vm.heap.stress_minor_gc(true);
+    rt.collect_garbage(None);
+    let child = rt.vm.new_object();
+    rt.vm.dense_elements_mut(b).unwrap()[2] = JsValue::from_obj(child);
+    rt.collect_garbage(None);
+    assert!(rt.vm.heap.is_live_obj(child));
+    assert_eq!(rt.vm.dense_elements(c).unwrap()[2], JsValue::from_i32(3));
+    assert!(!shares(&rt, b, c));
+    check_heap(&rt.vm.heap);
+    assert_eq!(eval_string(&mut clone, "delete a[0]; b.push(5); [a.join(), b.join(), c.join()].join('|')"),
+        ",0,3,4|1,0,3,4,5|1,0,3,4");
+    clone.collect_garbage(None);
+    check_heap(&clone.vm.heap);
+}
+
+#[test]
+fn side_sweep_handles_page_holes_and_partially_used_words() {
+    let mut arena = PagedArena::new();
+    let end = 2 * PAGE_SIZE as u32 + 77;
+    for i in 0..end { assert_eq!(arena.insert(i), i); }
+    for i in (0..end).step_by(7) { assert_eq!(arena.remove(i), Some(i)); }
+    let keep = |i: usize| i < end as usize && i % 7 != 0 && i % 13 == 0 && i >> PAGE_SHIFT != 1;
+    let mut marks = vec![0; arena.slot_bound() / 64];
+    for i in (0..end as usize).filter(|&i| keep(i)) { marks[i / 64] |= 1u64 << (i % 64); }
+    arena.sweep_side(&marks);
+    arena.reclaim_empty_pages();
+    arena.check("side arena", true, keep);
+    assert!(!arena.has_page(1));
+    assert_eq!(arena.insert(91), 0);
+    assert_eq!(arena.get(0), Some(&91));
+}
+
+#[test]
 fn paged_arena_reclaims_empty_middle_pages_even_with_high_index_survivor() {
     // The arena alone: one survivor on page 4 keeps only page 4.
     let mut a = PagedArena::<u32>::new();
@@ -473,6 +662,147 @@ fn js_string_inline_small_strings_avoid_rc_heap_alloc_and_match_utf16_semantics(
 }
 
 #[test]
+fn dormant_arrows_keep_final_locals_and_shared_ancestors_across_gc() {
+    let mut rt = JsRuntime::new();
+    eval(&mut rt, r#"
+        function outer(shared) {
+            return function factory(a, b, c, d, obj) {
+                return () => {
+                    obj.reads++;
+                    return [++shared, ++a, b, c, d, obj.reads, obj.self === obj].join();
+                };
+            };
+        }
+        var factory = outer(10), first = factory(1,2,3,4,{reads:0});
+        var obj = {reads:10}; obj.self = obj;
+        var second = factory(5,6,7,8,obj); obj = null;
+    "#);
+    let closures = [obj(&mut rt, "first"), obj(&mut rt, "second")];
+    for id in closures {
+        assert!(matches!(rt.vm.heap.closure_data(id), Some(crate::object::ClosureData::Deferred { locals: 5, .. })));
+    }
+    rt.collect_garbage(None);
+    let template = rt.capture_template().unwrap();
+    rt.vm.heap.stress_minor_gc(true);
+    assert_eq!(eval_string(&mut rt, "first()"), "11,2,2,3,4,1,false");
+    assert!(!rt.vm.jit_closure_ready(closures[1]));
+    assert_eq!(eval_string(&mut rt, "second()"), "12,6,6,7,8,11,true");
+    assert!(closures.iter().all(|&id| rt.vm.jit_closure_ready(id)));
+    rt.collect_garbage(None);
+    assert_eq!(eval_string(&mut rt, "first()"), "13,3,2,3,4,2,false");
+    assert!(rt.vm.heap.minor_gc_runs() > 0);
+    let mut clone = JsRuntime::from_template(&template, rt.budget());
+    assert_eq!(eval_string(&mut clone, "second()"), "11,6,6,7,8,11,true");
+    eval(&mut rt, "first = null; second = null; factory = null");
+    rt.vm.heap.stress_minor_gc(false);
+    rt.collect_garbage(None);
+    check_heap(&rt.vm.heap);
+}
+
+#[test]
+fn private_cells_close_at_creation_but_live_parent_reads_keep_the_stack_alias() {
+    let mut rt = JsRuntime::new();
+    let check = rt.register_native_fn("closed", 1, |cx, _, args| {
+        let id = args[0].as_obj().unwrap();
+        let cell = cx.vm.heap.capture_cells(id)[0];
+        let closed = matches!(cx.vm.heap.upvalue(cell), crate::gc::Upvalue::Closed(_));
+        cx.collect_garbage();
+        Ok(JsValue::from_bool(closed))
+    });
+    rt.set_global("closed", JsValue::from_obj(check));
+    assert_eq!(eval_string(&mut rt, r#"
+        function sole(a) {
+            let f = () => ++a;
+            return [closed(f), f(), f()];
+        }
+        function alias(a) {
+            let f = () => ++a;
+            return [closed(f), f(), a];
+        }
+        sole(10).concat(alias(20)).join()
+    "#), "true,11,12,false,21,21");
+}
+
+#[test]
+fn escaping_captures_keep_aliases_through_eval_with_and_sibling_writes() {
+    let mut rt = JsRuntime::new();
+    rt.vm.heap.stress_minor_gc(true);
+    assert_eq!(eval_string(&mut rt, r#"
+        function siblings(a,b,c,d,e) {
+            let read = () => a + b + c + d + e;
+            let write = v => { a = v; };
+            b = 10;
+            return [read, write];
+        }
+        function dynamic(a,b,c,d,e) {
+            let reader;
+            with ({b:20}) reader = () => a + b + c + d + e;
+            eval('a = 8');
+            return reader;
+        }
+        function mapped(a,b,c,d,e) {
+            let read = () => a + b + c + d + e;
+            arguments[0] = 9;
+            return read;
+        }
+        function loop(a,b,c,d,e) {
+            let reads = [];
+            for (let i=0; i<2; ++i) {
+                reads.push(() => a + b + c + d + e + i);
+                ++a;
+            }
+            (0,eval)('var a = 99');
+            return reads.map(f => f());
+        }
+        let pair = siblings(1,2,3,4,5);
+        pair[1](7);
+        [pair[0](), dynamic(1,2,3,4,5)(), mapped(1,2,3,4,5)(), loop(1,2,3,4,5)].join()
+    "#), "29,40,23,17,18");
+}
+
+#[test]
+fn inline_and_boxed_captures_share_cells_across_gc_and_snapshot() {
+    use crate::object_data::CLOSURE_DATA_BYTES;
+    use crate::value::UpvalueId;
+    let mut rt = JsRuntime::new();
+    eval(&mut rt, r#"
+        var saved = (function(a, b, c, d, e) {
+            return [x => a = x, () => a.n + b + c + d, () => a.n + b + c + d + e, () => a.n + b];
+        })({n:1}, 2, 3, 4, 5);
+        var method = ({__proto__: {x: 17}, read() { return () => super.x; }}).read;
+        var home = method();
+    "#);
+    for (i, len) in [(0, 1), (1, 4), (2, 5), (3, 2)] {
+        let id = obj(&mut rt, &format!("saved[{i}]"));
+        assert_eq!(rt.vm.heap.capture_cells(id).len(), len);
+        if len <= 2 {
+            assert!(rt.vm.heap.closure_data(id).is_none(), "cells must fit in the object");
+            continue;
+        }
+        let data = rt.vm.heap.closure_data(id).unwrap();
+        let spill = if len > 4 { len * size_of::<UpvalueId>() } else { 0 };
+        assert_eq!(data.bytes(), CLOSURE_DATA_BYTES + spill);
+    }
+    let method = obj(&mut rt, "method");
+    let arrow = obj(&mut rt, "home");
+    assert!(rt.vm.heap.closure_data(method).is_none());
+    let owner = rt.vm.heap.closure_home(method).unwrap();
+    assert_eq!(rt.vm.heap.closure_home(arrow), Some(owner));
+    eval(&mut rt, "method = null");
+    rt.collect_garbage(None);
+    let template = rt.capture_template().unwrap();
+    let mut clone = JsRuntime::from_template(&template, rt.budget());
+    clone.vm.heap.stress_minor_gc(true);
+    clone.collect_garbage(None);
+    eval(&mut clone, "saved[0]({n:30}); 0");
+    clone.collect_garbage(None);
+    assert!(clone.vm.heap.minor_gc_runs() > 0);
+    let read = "[saved[1](), saved[2](), home(), saved[3]()].join()";
+    assert_eq!(eval_string(&mut clone, read), "39,44,17,32");
+    assert_eq!(eval_string(&mut rt, read), "10,15,17,3");
+}
+
+#[test]
 fn side_arenas_reclaim_array_and_closure_pages_and_inline_host_promotes_lazily() {
     use crate::gc::{GcTracer, HostTraceHook, OBJECT_BYTES};
     use crate::object::ObjectKind;
@@ -482,7 +812,7 @@ fn side_arenas_reclaim_array_and_closure_pages_and_inline_host_promotes_lazily()
     let base = (heap.arrays.resident_pages(), heap.closures.resident_pages(), heap.arrays.live_count(), heap.closures.live_count());
     // Three pages each of arrays and capturing closures, the last pair kept.
     let n = 3 * PAGE_SIZE;
-    eval(&mut rt, &format!("var junk = []; for (let i = 0; i < {n}; i++) {{ let k = i; junk.push([k], () => k); }} var keep = junk.slice(-2); 0"));
+    eval(&mut rt, &format!("var junk = []; for (let i = 0; i < {n}; i++) {{ let k = i, l = 1, m = -1; junk.push([k], () => k + l + m); }} var keep = junk.slice(-2); 0"));
     let heap = &rt.vm.heap;
     let peak = (heap.arrays.resident_pages(), heap.closures.resident_pages());
     assert!(peak.0 >= base.0 + 3 && peak.1 >= base.1 + 3, "the spike filled pages: {base:?} -> {peak:?}");
@@ -549,7 +879,7 @@ fn side_arenas_reclaim_array_and_closure_pages_and_inline_host_promotes_lazily()
     // Overwriting an array or a capturing closure with `set_object_kind`
     // frees its side-arena entry immediately without waiting for a sweep.
     let dead_arr = obj(&mut rt, "[10, 20]");
-    let dead_closure = obj(&mut rt, "(() => { let z = 9; return () => z; })()");
+    let dead_closure = obj(&mut rt, "(() => { let x = 2, y = 3, z = 4; return () => x + y + z; })()");
     let before_overwrite = (rt.vm.heap.arrays.live_count(), rt.vm.heap.closures.live_count());
     rt.vm.set_object_kind(dead_arr, ObjectKind::Ordinary);
     rt.vm.set_object_kind(dead_closure, ObjectKind::Ordinary);

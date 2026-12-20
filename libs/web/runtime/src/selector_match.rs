@@ -1,101 +1,55 @@
 #![forbid(unsafe_code)]
 //! Matcher for DOM selector queries parsed by [`crate::selector_query`].
-use crate::dom_adapter::{is_checked, is_disabled, is_link};
-use crate::form_build::input_type;
-use crate::html_controls::value_missing;
+use crate::dom_adapter::{directionality, is_checked, is_disabled, is_link, DomElement};
+use crate::html_controls::{validity_bits, will_validate};
 use crate::js_host::WebHost;
-use crate::selector_query::{
-    AttrCase, AttrOp, Comb, Complex, Compound, NsFilter, Pseudo, QueryList, Relative, Simple,
+use crate::selector_query::QueryList;
+use makepad_web_css::selector::{
+    attr_matches, heading_level, lang_range_matches, matches_element_state, nth_matches, AttrCase,
+    ComplexSelector, Compound, NsPrefix, PseudoClass, SelectorElement, SimpleSelector, HTML_CI_ATTRS,
 };
-use makepad_web_dom::{Dom, ElementData, Namespace, NodeData, NodeId, PseudoState as DomState};
+use makepad_web_dom::{Dom, ElementData, Namespace, NodeId, PseudoState as DomState};
 
-const HTML_NS: &str = "http://www.w3.org/1999/xhtml";
-const HTML_CI_ATTRS: &[&str] = &[
-    "type", "dir", "rel", "method", "target", "align", "shape", "scope", "valign", "clear", "charset",
-    "hreflang", "http-equiv", "media", "defer", "disabled", "multiple", "readonly", "selected", "checked",
-];
+use makepad_web_dom::HTML_NAMESPACE as HTML_NS;
 
 struct MatchCtx<'a> {
     h: &'a WebHost,
     dom: &'a Dom,
     scope: Option<NodeId>,
     xml_doc: bool,
-    target_id: Option<String>,
+    doc: NodeId,
     shadow_host: Option<NodeId>,
 }
 
 impl QueryList {
-    pub(crate) fn matches_node(
-        &self,
-        h: &WebHost,
-        scope: Option<NodeId>,
-        doc: NodeId,
-        shadow_root: Option<NodeId>,
-        el: NodeId,
-    ) -> bool {
+    pub(crate) fn matches_node(&self, h: &WebHost, scope: Option<NodeId>, doc: NodeId, shadow_root: Option<NodeId>, el: NodeId) -> bool {
+        self.matcher(h, scope, doc, shadow_root)(el)
+    }
+
+    /// Resolve scope and shadow ancestry once per query, independently of the
+    /// number of candidate elements.
+    pub(crate) fn matcher<'a>(
+        &'a self, h: &'a WebHost, scope: Option<NodeId>, doc: NodeId, shadow_root: Option<NodeId>,
+    ) -> impl Fn(NodeId) -> bool + 'a {
         let dom = &h.page.dom;
         let xml_doc = h.documents.xml.contains(&doc);
-        let target_id = h.document_url(doc).fragment().filter(|f| !f.is_empty()).map(str::to_owned);
-        let shadow_host = shadow_root.and_then(|sr| dom.shadow_host(sr));
-        let ctx = MatchCtx { h, dom, scope, xml_doc, target_id, shadow_host };
-        self.selectors.iter().any(|s| !s.has_pseudo_element && ctx.match_complex(s, el))
+        let shadow_host = shadow_root.or_else(|| scope.map(|n| dom.subtree_root(n))).and_then(|sr| dom.shadow_host(sr));
+        let ctx = MatchCtx { h, dom, scope, xml_doc, doc, shadow_host };
+        move |el| !dom.tag_atom(el).is_none() && self.selectors.iter().any(|s| ctx.match_complex(s, el))
     }
 }
 
 impl MatchCtx<'_> {
-    fn match_complex(&self, sel: &Complex, el: NodeId) -> bool {
-        self.match_from(sel, 0, el, false)
-    }
-
-    fn match_from(&self, sel: &Complex, i: usize, el: NodeId, as_host: bool) -> bool {
-        let compound = &sel.compounds[i];
-        if !self.match_compound(compound, el, as_host) {
-            return false;
-        }
-        if i + 1 == sel.compounds.len() {
-            return true;
-        }
-        if as_host {
-            return false;
-        }
-        match compound.comb {
-            Comb::Child => {
-                if let Some(p) = self.parent_el(el) {
-                    self.match_from(sel, i + 1, p, false)
-                } else if let Some(host) = self.shadow_host.filter(|&host| self.dom.parent(el) == self.dom.shadow_root(host)) {
-                    self.match_from(sel, i + 1, host, true)
-                } else {
-                    false
-                }
-            }
-            Comb::Descendant => {
-                let mut cur = self.parent_el(el);
-                while let Some(p) = cur {
-                    if self.match_from(sel, i + 1, p, false) { return true; }
-                    cur = self.parent_el(p);
-                }
-                if let Some(host) = self.shadow_host {
-                    let sr = self.dom.shadow_root(host);
-                    if sr.is_some() && self.dom.subtree_root(el) == sr.unwrap() {
-                        return self.match_from(sel, i + 1, host, true);
-                    }
-                }
-                false
-            }
-            Comb::NextSibling => self.prev_el(el).is_some_and(|s| self.match_from(sel, i + 1, s, false)),
-            Comb::SubsequentSibling => {
-                let mut cur = self.prev_el(el);
-                while let Some(s) = cur {
-                    if self.match_from(sel, i + 1, s, false) { return true; }
-                    cur = self.prev_el(s);
-                }
-                false
-            }
-        }
+    fn match_complex(&self, sel: &ComplexSelector, el: NodeId) -> bool {
+        let subject = if self.shadow_host.is_some() { DomElement::scoped(self.dom, el) } else { DomElement::new(self.dom, el) };
+        sel.matches_with(subject, |c, e| {
+            let as_host = e.matches_shadow_host();
+            (!as_host || self.shadow_host == Some(e.node)) && self.match_compound(c, e.node, as_host)
+        })
     }
 
     fn match_compound(&self, c: &Compound, el: NodeId, as_host: bool) -> bool {
-        if as_host && !c.simples.iter().any(|s| matches!(s, Simple::Pseudo(Pseudo::Host(_)))) {
+        if as_host && !c.simples.iter().any(|s| matches!(s, SimpleSelector::Pseudo(PseudoClass::Host(_)))) {
             return false;
         }
         c.simples.iter().all(|s| self.match_simple(s, el, as_host))
@@ -105,70 +59,61 @@ impl MatchCtx<'_> {
         let p = self.dom.parent(n)?;
         self.dom.element_data(p).map(|_| p)
     }
-    fn prev_el(&self, mut n: NodeId) -> Option<NodeId> {
-        while let Some(p) = self.dom.prev_sibling(n) {
-            if self.dom.element_data(p).is_some() { return Some(p); }
-            n = p;
-        }
-        None
-    }
-    fn next_el(&self, mut n: NodeId) -> Option<NodeId> {
-        while let Some(p) = self.dom.next_sibling(n) {
-            if self.dom.element_data(p).is_some() { return Some(p); }
-            n = p;
-        }
-        None
-    }
-    fn first_child_el(&self, n: NodeId) -> Option<NodeId> {
-        self.dom.children(n).find(|&c| self.dom.element_data(c).is_some())
-    }
-
     fn el_ns<'a>(&'a self, n: NodeId, data: &ElementData) -> &'a str {
         self.h.element_namespace(n, data.ns).0
     }
 
-    fn match_simple(&self, s: &Simple, el: NodeId, as_host: bool) -> bool {
+    fn match_simple(&self, s: &SimpleSelector, el: NodeId, as_host: bool) -> bool {
         let Some(data) = self.dom.element_data(el) else { return false };
         match s {
-            Simple::Universal(ns) => match ns {
-                NsFilter::Any => true,
-                NsFilter::None => self.el_ns(el, data).is_empty(),
+            SimpleSelector::Universal(ns) => match ns {
+                NsPrefix::Any => true,
+                NsPrefix::None => self.el_ns(el, data).is_empty(),
+                NsPrefix::Named(uri) => self.el_ns(el, data) == uri.as_ref(),
             },
-            Simple::Type(ns, name) => {
+            SimpleSelector::Type(ns, name) => {
+                if !data.tag.eq_ignore_ascii_case(name) { return false; }
                 let el_ns = self.el_ns(el, data);
-                if *ns == NsFilter::None && !el_ns.is_empty() { return false; }
-                if !self.xml_doc && el_ns == HTML_NS {
-                    data.tag.eq_ignore_ascii_case(name)
+                if *ns == NsPrefix::None && !el_ns.is_empty() { return false; }
+                if matches!(ns, NsPrefix::Named(uri) if el_ns != uri.as_ref()) { return false; }
+                (!self.xml_doc && el_ns == HTML_NS) || data.tag == *name
+            }
+            SimpleSelector::Id(id) => data.id() == Some(id.as_str()),
+            SimpleSelector::Class(cls) => data.has_class(cls),
+            SimpleSelector::Attr { ns, name, op, value, case, .. } => {
+                // Most attributes fail on their name: the element's namespace and HTML's list of
+                // attributes compared without case are read only past that.
+                let matches = |namespaced: bool, local: &str, val: &str| {
+                    if (*ns == NsPrefix::None && namespaced) || !local.eq_ignore_ascii_case(name) { return false; }
+                    let html = !self.xml_doc && self.el_ns(el, data) == HTML_NS;
+                    // On an HTML element the selector's name is lowercased, not the attribute's.
+                    if html && local.bytes().any(|b| b.is_ascii_uppercase()) || !html && local != name { return false; }
+                    let fold = match case {
+                        AttrCase::Insensitive => true,
+                        AttrCase::Sensitive => false,
+                        // HTML compares some no-namespace attributes' values without case.
+                        AttrCase::Default => html && !namespaced && HTML_CI_ATTRS.iter().any(|a| a.eq_ignore_ascii_case(local)),
+                    };
+                    attr_matches(val, *op, value, fold)
+                };
+                if let Some(attrs) = self.h.attrs.ns_attrs.get(&el) {
+                    attrs.iter().any(|a| matches(a.ns.is_some(), &a.local_name, &a.value))
                 } else {
-                    data.tag == *name
+                    let ends_alike = |a: &str| a.len() >= name.len() && a.as_bytes()[a.len() - name.len()..].eq_ignore_ascii_case(name.as_bytes());
+                    data.attrs.iter().filter(|a| ends_alike(&a.name)).any(|a| {
+                        let (ns, _, local) = crate::attributes::dom_attr_parts(a);
+                        matches(ns.is_some(), local, &a.value)
+                    })
                 }
             }
-            Simple::Id(id) => data.id() == Some(id.as_str()),
-            Simple::Class(cls) => data.has_class(cls),
-            Simple::Attr { ns, name, op, value, case } => {
-                let html_ci_name = !self.xml_doc && self.el_ns(el, data) == HTML_NS;
-                let ci_val = match case {
-                    AttrCase::Default => html_ci_name && HTML_CI_ATTRS.contains(&name.to_ascii_lowercase().as_str()),
-                    AttrCase::Insensitive => true,
-                    AttrCase::Sensitive => false,
-                };
-                let snap = self.h.attrs.snapshot(self.dom, el);
-                snap.iter().any(|(a_ns, _, local, _, val)| {
-                    if *ns == NsFilter::None && a_ns.is_some() { return false; }
-                    let name_ok = if html_ci_name { local.eq_ignore_ascii_case(name) } else { local == name };
-                    name_ok && attr_matches(val, *op, value, ci_val)
-                })
-            }
-            Simple::Pseudo(p) => self.match_pseudo(p, el, data, as_host),
+            SimpleSelector::Pseudo(p) => self.match_pseudo(p, el, data, as_host),
+            SimpleSelector::PostPseudo(_) => false,
         }
     }
 
-    fn match_pseudo(&self, p: &Pseudo, el: NodeId, data: &ElementData, as_host: bool) -> bool {
-        use Pseudo as P;
+    fn match_pseudo(&self, p: &PseudoClass, el: NodeId, data: &ElementData, as_host: bool) -> bool {
+        use PseudoClass as P;
         match p {
-            P::FirstChild => self.prev_el(el).is_none(),
-            P::LastChild => self.next_el(el).is_none(),
-            P::OnlyChild => self.prev_el(el).is_none() && self.next_el(el).is_none(),
             P::FirstOfType => self.sibling_index(el, true, |s| self.same_type(s, el)) == 1,
             P::LastOfType => self.sibling_index(el, false, |s| self.same_type(s, el)) == 1,
             P::OnlyOfType => self.sibling_index(el, true, |s| self.same_type(s, el)) == 1
@@ -177,71 +122,60 @@ impl MatchCtx<'_> {
                 let fwd = matches!(p, P::NthChild { .. });
                 match of {
                     None => nth_matches(*a, *b, self.sibling_index(el, fwd, |_| true)),
-                    Some(list) => list.iter().any(|s| self.match_complex(s, el))
-                        && nth_matches(*a, *b, self.sibling_index(el, fwd, |s| list.iter().any(|c| self.match_complex(c, s)))),
+                    Some(list) => list.selectors.iter().any(|s| self.match_complex(s, el))
+                        && nth_matches(*a, *b, self.sibling_index(el, fwd, |s| list.selectors.iter().any(|c| self.match_complex(c, s)))),
                 }
             }
             P::NthOfType { a, b } => nth_matches(*a, *b, self.sibling_index(el, true, |s| self.same_type(s, el))),
             P::NthLastOfType { a, b } => nth_matches(*a, *b, self.sibling_index(el, false, |s| self.same_type(s, el))),
-            P::Not(list) => !list.iter().any(|s| self.match_complex(s, el)),
-            P::Is(list) | P::Where(list) => list.iter().any(|s| self.match_complex(s, el)),
-            P::Has(rels) => rels.iter().any(|r| self.match_has(r, el)),
+            P::Not(list) => !list.selectors.iter().any(|s| self.match_complex(s, el)),
+            P::Is(list) | P::Where(list) => list.selectors.iter().any(|s| self.match_complex(s, el)),
+            P::Has(rels) => rels.iter().any(|r| r.matches_with(DomElement::new(self.dom, el), |c, e| {
+                self.match_compound(c, e.node, false)
+            })),
             P::TargetCurrent => data.pseudo.contains(DomState::TARGET_CURRENT),
             P::TargetBefore => data.pseudo.contains(DomState::TARGET_BEFORE),
             P::TargetAfter => data.pseudo.contains(DomState::TARGET_AFTER),
             P::Hover => data.pseudo.contains(DomState::HOVER),
             P::Active => data.pseudo.contains(DomState::ACTIVE),
             P::Focus => data.pseudo.contains(DomState::FOCUS),
+            P::FocusVisible => crate::dom_adapter::is_focus_visible(data),
             P::FocusWithin => self.is_focus_within(el),
             P::Checked => is_checked(data),
             P::Disabled => is_disabled(self.dom, el),
             P::Enabled => !is_disabled(self.dom, el)
                 && data.ns == Namespace::Html
-                && matches!(data.tag.as_str(), "button" | "input" | "select" | "textarea" | "option" | "optgroup" | "fieldset"),
-            P::Required | P::Optional => {
-                data.ns == Namespace::Html
-                    && matches!(data.tag.as_str(), "input" | "select" | "textarea")
-                    && (data.attr("required").is_some() == matches!(p, P::Required))
-            }
-            P::ReadOnly | P::ReadWrite => {
-                let ed = data.attr("contenteditable").is_some()
-                    || (data.ns == Namespace::Html
-                        && matches!(data.tag.as_str(), "input" | "textarea")
-                        && data.attr("readonly").is_none()
-                        && data.attr("disabled").is_none());
-                ed == matches!(p, P::ReadWrite)
-            }
-            P::Link => is_link(data) && !data.pseudo.contains(DomState::VISITED),
-            P::Visited => is_link(data) && data.pseudo.contains(DomState::VISITED),
+                && (data.form_associated || matches!(data.tag.as_str(), "button" | "input" | "select" | "textarea" | "option" | "optgroup" | "fieldset")),
+            P::Link | P::RelativeLink => is_link(data) && !data.pseudo.contains(DomState::VISITED),
+            P::Visited | P::RelativeVisited => is_link(data) && data.pseudo.contains(DomState::VISITED),
             P::AnyLink => is_link(data),
-            P::Root => self.dom.parent(el).and_then(|p| self.dom.node(p)).is_some_and(|n| n.is_document()),
-            P::Scope => match self.scope {
-                Some(s) => el == s,
-                None => self.dom.parent(el).and_then(|p| self.dom.node(p)).is_some_and(|n| n.is_document()),
-            },
-            P::Empty => self.dom.children(el).all(|c| match self.dom.node(c).map(|n| &n.data) {
-                Some(NodeData::Element(_)) => false,
-                Some(NodeData::Text(t)) => t.is_empty(),
-                _ => true,
-            }),
+            P::Scope => self.scope.map_or_else(|| DomElement::new(self.dom, el).is_root(), |s| el == s),
             P::Defined => !(data.ns == Namespace::Html
                 && !data.custom_defined
                 && crate::custom_elements_js::is_valid_custom_element_name(&data.tag)),
             P::Target => {
-                let Some(frag) = self.target_id.as_deref() else { return false };
+                let Some(frag) = self.h.document_url_ref(self.doc).and_then(|u| u.fragment()).filter(|f| !f.is_empty()) else { return false };
                 let doc = self.h.owner_document(el);
                 self.dom.is_connected(doc, el)
                     && data.id().is_some_and(|id| id == frag || crate::events_extra::percent_decode(frag) == id)
             }
-            P::Modal => self.h.media.modal_dialogs.contains(&el),
+            P::Modal => (self.h.media.modal_dialogs.contains(&el) || self.h.media.fullscreen_element == Some(el))
+                && self.dom.is_connected(self.h.owner_document(el), el),
+            P::Fullscreen => self.h.media.fullscreen_element == Some(el),
+            P::Open => data.ns == Namespace::Html && matches!(data.tag.as_str(), "details" | "dialog") && data.attr("open").is_some(),
+            P::Heading(levels) => data.ns == Namespace::Html
+                && heading_level(&data.tag, el, |n, name| self.dom.get_attr(n, name).map(str::to_string), |n| self.flat_parent(n))
+                    .is_some_and(|level| levels.is_empty() || levels.contains(&level)),
             P::PopoverOpen => self.h.media.open_popovers.contains(&el),
             P::Valid | P::Invalid => {
                 self.constraint_validity(el).is_some_and(|valid| valid == matches!(p, P::Valid))
             }
-            P::Dir(wanted) => (wanted == "ltr" || wanted == "rtl") && self.resolved_dir(el) == wanted,
+            P::Dir(wanted) => directionality(self.dom, el) == *wanted,
             P::Host(sub) => as_host && sub.as_ref().is_none_or(|c| self.match_compound(c, el, false)),
             P::Lang(ranges) => self.matches_lang(el, ranges),
-            P::Never => false,
+            P::HostContext(_) | P::Never => false,
+            // Structural and form states that have the same meaning in style and query matching.
+            _ => matches_element_state(p, DomElement::new(self.dom, el)),
         }
     }
 
@@ -252,6 +186,8 @@ impl MatchCtx<'_> {
         let Some(mut cur) = self.h.input.focus else { return false };
         loop {
             if cur == el { return true; }
+            // A modal dialog or open popover ends the walk: its ancestors are outside the top layer.
+            if self.h.media.modal_dialogs.contains(&cur) || self.h.media.open_popovers.contains(&cur) { return false; }
             if let Some(slot) = self.dom.assigned_slot(cur) {
                 cur = slot;
                 continue;
@@ -276,60 +212,25 @@ impl MatchCtx<'_> {
     }
 
     fn constraint_validity(&self, el: NodeId) -> Option<bool> {
+        let valid = |n| will_validate(self.dom, n).then(|| validity_bits(self.h, n) == 0);
         let data = self.dom.element_data(el)?;
-        if data.ns != Namespace::Html { return None; }
-        match data.tag.as_str() {
-            "input" => {
-                let kind = input_type(data);
-                if matches!(kind.as_str(), "hidden" | "button" | "reset") || is_disabled(self.dom, el) {
-                    return None;
-                }
-                Some(!value_missing(self.dom, self.h, el))
-            }
-            "select" | "textarea" => {
-                if is_disabled(self.dom, el) { return None; }
-                Some(!value_missing(self.dom, self.h, el))
-            }
-            "button" => {
-                let kind = data.attr("type").map(|t| t.trim().to_ascii_lowercase());
-                if matches!(kind.as_deref(), Some("button" | "reset")) || is_disabled(self.dom, el) {
-                    return None;
-                }
-                Some(true)
-            }
-            "fieldset" | "form" => {
-                let invalid = self.dom.descendants(el).any(|c| {
-                    c != el && self.dom.element_data(c).is_some_and(|e| {
-                        e.ns == Namespace::Html && matches!(e.tag.as_str(), "input" | "select" | "textarea")
-                    }) && value_missing(self.dom, self.h, c)
-                });
-                Some(!invalid)
-            }
-            _ => None,
+        if data.is_html("form") || data.is_html("fieldset") {
+            return Some(!self.dom.descendants(el).any(|n| valid(n) == Some(false)));
         }
+        valid(el)
     }
 
-    fn resolved_dir(&self, el: NodeId) -> &'static str {
-        let mut cur = Some(el);
-        while let Some(n) = cur {
-            if let Some(raw) = self.dom.get_attr(n, "dir") {
-                if raw.eq_ignore_ascii_case("ltr") { return "ltr"; }
-                if raw.eq_ignore_ascii_case("rtl") { return "rtl"; }
-                if raw.eq_ignore_ascii_case("auto") {
-                    for ch in self.dom.text_content(n).chars() {
-                        if matches!(ch as u32, 0x0590..=0x08FF | 0xFB1D..=0xFDFF | 0xFE70..=0xFEFF) {
-                            return "rtl";
-                        }
-                        if ch.is_alphabetic() {
-                            return "ltr";
-                        }
-                    }
-                    return "ltr";
-                }
-            }
-            cur = self.dom.parent(n).or_else(|| self.dom.shadow_host(n));
+    /// The assigned slot, parent element or shadow host above `n`.
+    fn flat_parent(&self, n: NodeId) -> Option<NodeId> {
+        if let Some(slot) = self.dom.assigned_slot(n) {
+            return Some(slot);
         }
-        "ltr"
+        let parent = self.dom.parent(n)?;
+        if self.dom.element_data(parent).is_some() {
+            Some(parent)
+        } else {
+            self.dom.shadow_host(parent)
+        }
     }
 
     fn same_type(&self, a: NodeId, b: NodeId) -> bool {
@@ -340,13 +241,7 @@ impl MatchCtx<'_> {
     }
 
     fn sibling_index(&self, el: NodeId, forward: bool, keep: impl Fn(NodeId) -> bool) -> i32 {
-        let mut idx = 1;
-        let mut cur = if forward { self.prev_el(el) } else { self.next_el(el) };
-        while let Some(s) = cur {
-            if keep(s) { idx += 1; }
-            cur = if forward { self.prev_el(s) } else { self.next_el(s) };
-        }
-        idx
+        makepad_web_css::selector::sibling_index(DomElement::new(self.dom, el), forward, |e| keep(e.node))
     }
 
     fn matches_lang(&self, el: NodeId, ranges: &[String]) -> bool {
@@ -360,82 +255,6 @@ impl MatchCtx<'_> {
             cur = self.parent_el(n);
         }
         let Some(doc_lower) = found.filter(|s| !s.is_empty()) else { return false };
-        let tags: Vec<&str> = doc_lower.split('-').collect();
-        ranges.iter().any(|r| {
-            r == "*"
-                || r.strip_prefix("*-").is_some_and(|sub| tags.contains(&sub))
-                || doc_lower == *r
-                || (doc_lower.starts_with(r.as_str()) && doc_lower.as_bytes().get(r.len()) == Some(&b'-'))
-        })
-    }
-
-    fn match_has(&self, rel: &Relative, base: NodeId) -> bool {
-        let first = match rel.leading {
-            Comb::Child | Comb::Descendant => self.first_child_el(base),
-            Comb::NextSibling | Comb::SubsequentSibling => self.next_el(base),
-        };
-        let Some(first) = first else { return false };
-        let sel = &rel.selector;
-        let len = sel.compounds.len();
-        let mut initial = vec![false; len];
-        initial[len - 1] = true;
-        let mut stack = vec![(first, initial)];
-        let mut children = vec![false; len];
-        while let Some((e, mut siblings)) = stack.pop() {
-            let mut visit_children = false;
-            for idx in 0..len {
-                if !siblings[idx] { continue; }
-                let compound = &sel.compounds[idx];
-                let comb = if idx + 1 == len { rel.leading } else { compound.comb };
-                siblings[idx] = comb != Comb::NextSibling;
-                if comb == Comb::Descendant {
-                    children[idx] = true;
-                    visit_children = true;
-                }
-                if self.match_compound(compound, e, false) {
-                    if idx == 0 { return true; }
-                    match sel.compounds[idx - 1].comb {
-                        Comb::NextSibling | Comb::SubsequentSibling => siblings[idx - 1] = true,
-                        Comb::Child | Comb::Descendant => {
-                            children[idx - 1] = true;
-                            visit_children = true;
-                        }
-                    }
-                }
-            }
-            if siblings.iter().any(|a| *a) {
-                if let Some(next) = self.next_el(e) { stack.push((next, siblings)); }
-            }
-            if visit_children {
-                if let Some(child) = self.first_child_el(e) { stack.push((child, children.clone())); }
-                children.fill(false);
-            }
-        }
-        false
-    }
-}
-
-fn nth_matches(a: i32, b: i32, index: i32) -> bool {
-    if a == 0 { index == b } else { let diff = index - b; diff % a == 0 && diff / a >= 0 }
-}
-
-fn attr_matches(actual: &str, op: AttrOp, wanted: &str, ci: bool) -> bool {
-    let eq = |a: &str, b: &str| if ci { a.eq_ignore_ascii_case(b) } else { a == b };
-    let (la, lw);
-    let (a, w) = if ci {
-        la = actual.to_ascii_lowercase();
-        lw = wanted.to_ascii_lowercase();
-        (la.as_str(), lw.as_str())
-    } else {
-        (actual, wanted)
-    };
-    match op {
-        AttrOp::Exists => true,
-        AttrOp::Equals => eq(actual, wanted),
-        AttrOp::Includes => !wanted.is_empty() && actual.split_ascii_whitespace().any(|p| eq(p, wanted)),
-        AttrOp::DashMatch => a == w || (a.starts_with(w) && a[w.len()..].starts_with('-')),
-        AttrOp::Prefix => !w.is_empty() && a.starts_with(w),
-        AttrOp::Suffix => !w.is_empty() && a.ends_with(w),
-        AttrOp::Substring => !w.is_empty() && a.contains(w),
+        ranges.iter().any(|r| lang_range_matches(r, &doc_lower))
     }
 }

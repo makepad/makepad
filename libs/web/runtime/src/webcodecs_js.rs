@@ -2,20 +2,22 @@
 //! wakes the ordinary event loop only when work completes. JS never waits on the worker.
 #![forbid(unsafe_code)]
 
+use crate::canvas2d::{half_to_f32, png_color, ColorSpace, WideImage};
+use crate::tree_build::ImageState;
 use crate::fetch_js::Capability;
-use crate::js_host::{accessor, arg, field, internal, method, own, with_host, HostClass, WebHost};
-use crate::messaging_js::{adopt_port, define_interface, dyn_id, new_proto, take_ports};
+use crate::frames::FrameTask;
+use crate::js_host::{accessor, arg, field, method, own, host_parts, with_host, HostClass, WebHost};
+use crate::messaging_js::{adopt_host_port, define_interface, dyn_id, take_ports};
 use crate::structured_wire::{PortId, WirePayload, WireValue};
-use crate::transform_stream_js::promise;
 use crate::webcodecs_codecs::{self as codecs, Codec, Kind};
 use crate::webcodecs_image::{self as image, Image, Picture};
-use crate::webcodecs_media::{self as media, Frame, Media};
+use crate::webcodecs_media::{self as media, BitmapOptions, Frame, Media};
 use crate::{PortEnvelope, PortHub};
 use makepad_js::error::JsResult;
-use makepad_js::object::SlotValue;
+use makepad_js::object::{SlotValue, TypedArrayKind};
 use makepad_js::vm::Vm;
 use makepad_js::{GcTracer, HostClassId, JsContext, JsException, JsValue, ObjId};
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::{mpsc, Arc};
 
 pub(super) enum Entry {
@@ -23,32 +25,58 @@ pub(super) enum Entry {
     Codec(Codec),
     Image(Image),
     ImageLink,
-    Offscreen,
+    /// An `OffscreenCanvas`'s token; `true` once it was transferred away.
+    Offscreen(bool),
     Bitmap(Option<media::Frame>),
 }
 pub(super) enum Output {
     Media(Vec<Media>, Option<Config>),
     Picture(Picture),
-    /// The first frame of an encoded image, for `createImageBitmap(blob)`.
-    Bitmap(Frame),
+    Readback(media::FrameCopy),
+    /// The transformed first frame of an encoded image and whether its RGB is premultiplied.
+    Bitmap((Frame, bool)),
+    /// A paged blob read whole.
+    Bytes(Vec<u8>),
 }
 pub(super) type ResultData = Result<Output, String>;
-type Job = Box<dyn FnOnce() -> ResultData + Send>;
+// Only this thread ever owns a platform codec, including during close and GC.
+type Job = Box<dyn FnOnce(&mut HashMap<u64, codecs::Engine>) -> ResultData + Send>;
 #[derive(Clone, Copy)]
 pub(super) enum Notice {
     Process,
     Configure,
+    Release,
+    #[cfg(feature = "rtc")]
+    Probe(Capability),
+    Readback(Capability),
     Drain,
     Flush(Capability),
     Unsupported,
     Image,
     /// A `createImageBitmap(blob)` decode; its promise settles when the worker is done.
     Bitmap(Capability),
+    /// `blob.text()`, `arrayBuffer()` or `bytes()` of a paged blob.
+    BlobRead(Capability, crate::blob_js::BlobRead),
+    /// A `FileReader` read of a paged blob: the reader's id and read generation.
+    ReaderRead(u64, u64),
+}
+
+impl Notice {
+    fn capability(self) -> Option<Capability> {
+        match self {
+            Notice::Flush(cap) | Notice::Bitmap(cap) | Notice::Readback(cap) | Notice::BlobRead(cap, _) => Some(cap),
+            #[cfg(feature = "rtc")]
+            Notice::Probe(cap) => Some(cap),
+            _ => None,
+        }
+    }
 }
 
 struct Pending {
     owner: JsValue,
     notice: Notice,
+    /// The frame whose realm the completion runs in (`None`: the worker's own).
+    frame: Option<FrameTask>,
     job: Job,
 }
 
@@ -59,7 +87,7 @@ struct Worker {
     port: PortId,
     busy: bool,
     failed: bool,
-    active: Option<(JsValue, Notice)>,
+    active: Option<(JsValue, Notice, Option<FrameTask>)>,
     waiting: VecDeque<Pending>,
 }
 
@@ -69,22 +97,32 @@ impl Worker {
             return None;
         }
         let task = self.waiting.pop_front()?;
-        let owner = task.owner;
-        let notice = task.notice;
-        match self.tx.try_send(task.job) {
+        let Pending { owner, notice, frame, job } = task;
+        match self.tx.try_send(job) {
             Ok(()) => {}
             Err(mpsc::TrySendError::Disconnected(_)) => {
                 self.failed = true;
                 signal(&self.hub, self.port, false);
             }
             Err(mpsc::TrySendError::Full(job)) => {
-                self.waiting.push_front(Pending { owner, notice, job });
+                self.waiting.push_front(Pending { owner, notice, frame, job });
                 return None;
             }
         }
-        self.active = Some((owner, notice));
+        self.active = Some((owner, notice, frame));
         self.busy = true;
         matches!(notice, Notice::Process).then_some(owner)
+    }
+
+    fn release(&mut self, id: u64) {
+        self.waiting.push_front(Pending {
+            owner: JsValue::UNDEFINED, notice: Notice::Release, frame: None,
+            job: Box::new(move |engines| {
+                engines.remove(&id);
+                Ok(Output::Media(Vec::new(), None))
+            }),
+        });
+        self.dispatch();
     }
 
     fn cancel(&mut self, owner: JsValue) -> Vec<Capability> {
@@ -98,7 +136,7 @@ impl Worker {
             }
             true
         };
-        if self.active.is_some_and(|(o, n)| remove(o, n)) {
+        if self.active.is_some_and(|(o, n, _)| remove(o, n)) {
             self.active = None;
         }
         self.waiting.retain(|p| !remove(p.owner, p.notice));
@@ -111,8 +149,18 @@ impl Drop for Worker {
     }
 }
 
+/// The `ImageBitmap`s the WebGL and WebGPU uploads resolve by object (a page may call an
+/// upload method it saved, past any wrapper): `(frame, origin-clean, premultiplied)`, the
+/// frame `None` once closed.
+#[derive(Default)]
+pub(crate) struct BitmapStore {
+    pub class: Option<HostClassId>,
+    pub bitmaps: HashMap<u64, (Option<Frame>, bool, bool)>,
+}
+
 #[derive(Default)]
 pub(crate) struct CodecsHost {
+    pub(crate) bitmap_store: std::rc::Rc<std::cell::RefCell<BitmapStore>>,
     class: Option<HostClassId>,
     port_setter: Option<ObjId>,
     pub(super) canvas_context: Option<ObjId>,
@@ -120,28 +168,57 @@ pub(crate) struct CodecsHost {
     pub(super) reader_methods: Option<[ObjId; 4]>,
     pub(super) entries: HashMap<u64, Entry>,
     /// The `ImageBitmap`s the page may not read (taken from a cross-origin picture).
-    tainted: std::collections::HashSet<u64>,
+    tainted: HashSet<u64>,
+    premultiplied: HashSet<u64>,
     worker: Option<Worker>,
-    dequeues: Vec<JsValue>,
+    dequeues: Vec<(JsValue, FrameTask)>,
+    /// `createImageBitmap` promises and the bitmaps their task resolves them with.
+    bitmaps_ready: Vec<(Capability, JsValue)>,
+    /// The `OffscreenCanvas` whose `getContext` is running: the context's `canvas`.
+    pub(crate) offscreen_call: Option<JsValue>,
 }
 impl CodecsHost {
     pub(crate) fn owns_class(&self, class: HostClassId) -> bool {
         self.class == Some(class)
     }
-    pub(crate) fn trace(&self, id: u64, tr: &mut GcTracer) {
+    pub(crate) fn trace_object(&self, _: HostClassId, id: u64, tr: &mut GcTracer) {
         if let Some(Entry::Image(i)) = self.entries.get(&id) {
             i.trace(tr);
         }
     }
-    pub(crate) fn finalize(&mut self, id: u64) {
-        self.entries.remove(&id);
+    pub(crate) fn finalize_object(&mut self, _: HostClassId, id: u64) {
+        self.bitmap_store.borrow_mut().bitmaps.remove(&id);
+        if let Some(Entry::Codec(codec)) = self.entries.remove(&id) {
+            self.release(codec.id);
+        }
         self.tainted.remove(&id);
+        self.premultiplied.remove(&id);
+    }
+    /// Whether the realm has the pixel interfaces (a secure context).
+    pub(crate) fn entries_ready(&self) -> bool { self.class.is_some() }
+    /// Drops `ImageBitmap` `id`'s pixels (`close()`, a transfer); `false` when `id` is none.
+    pub(crate) fn close_bitmap(&mut self, id: u64) -> bool {
+        let Some(Entry::Bitmap(f)) = self.entries.get_mut(&id) else { return false };
+        *f = None;
+        if let Some(b) = self.bitmap_store.borrow_mut().bitmaps.get_mut(&id) { b.0 = None; }
+        true
+    }
+    pub(super) fn release(&mut self, id: u64) {
+        if let Some(w) = &mut self.worker { w.release(id); }
     }
     pub(crate) fn shutdown(&mut self) {
+        self.bitmap_store.borrow_mut().bitmaps.clear();
         self.worker.take();
         self.entries.clear();
         self.tainted.clear();
+        self.premultiplied.clear();
         self.dequeues.clear();
+        self.bitmaps_ready.clear();
+    }
+    /// Forgets the tasks queued for the documents for which `live` fails: they never run.
+    pub(crate) fn retain_tasks(&mut self, mut live: impl FnMut(FrameTask) -> bool) {
+        self.dequeues.retain(|&(_, task)| live(task));
+        self.bitmaps_ready.retain(|(cap, _)| live(cap.owner()));
     }
     pub(crate) fn mark_roots(&self, tr: &mut GcTracer) {
         if let Some(f) = self.canvas_context {
@@ -158,13 +235,17 @@ impl CodecsHost {
         if let Some(f) = self.immutable_getter {
             tr.mark_obj(f);
         }
-        for &v in &self.dequeues {
+        for &(v, _) in &self.dequeues {
             tr.mark_value(v);
         }
+        for (cap, bitmap) in &self.bitmaps_ready {
+            cap.trace(tr);
+            tr.mark_value(*bitmap);
+        }
         if let Some(w) = &self.worker {
-            for (owner, notice) in w.active.iter().copied().chain(w.waiting.iter().map(|p| (p.owner, p.notice))) {
+            for (owner, notice) in w.active.iter().map(|a| (a.0, a.1)).chain(w.waiting.iter().map(|p| (p.owner, p.notice))) {
                 tr.mark_value(owner);
-                if let Notice::Flush(cap) | Notice::Bitmap(cap) = notice {
+                if let Some(cap) = notice.capability() {
                     cap.trace(tr);
                 }
             }
@@ -173,34 +254,34 @@ impl CodecsHost {
 }
 
 pub(crate) fn install(cx: &mut JsContext) -> JsResult<()> {
-    with_host(cx, |vm, h| {
-        if !crate::locks_js::secure_context(h) {
-            return Ok(());
-        }
-        h.sub.codecs.class = Some(WebHost::register_dynamic_class(vm, "WebCodecsResource"));
-        let key = vm.atoms.intern("onmessage");
-        if let Some((SlotValue::Accessor { set, .. }, _)) = vm.get_own(h.protos["MessagePort"], key) {
-            h.sub.codecs.port_setter = set;
-        }
-        let key = vm.atoms.intern("immutable");
-        if let Some((SlotValue::Accessor { get, .. }, _)) = vm.get_own(vm.realm.buffer_proto, key) {
-            h.sub.codecs.immutable_getter = get;
-        }
-        h.sub.codecs.canvas_context = crate::js_host::own(vm, h.protos["HTMLCanvasElement"], "getContext").as_obj();
-        h.sub.codecs.reader_methods = Some(
-            [
-                ("ReadableStream", "getReader"),
-                ("ReadableStreamDefaultReader", "read"),
-                ("ReadableStreamDefaultReader", "cancel"),
-                ("ReadableStreamDefaultReader", "releaseLock"),
-            ]
-            .map(|(class, key)| own(vm, h.protos[class], key).as_obj().unwrap()),
-        );
-        media::install(vm, h);
+    let (vm, h) = host_parts(cx)?;
+    h.sub.codecs.class = Some(vm.register_host_class("WebCodecsResource"));
+    h.sub.codecs.bitmap_store.borrow_mut().class = h.sub.codecs.class;
+    let key = vm.atoms.intern("onmessage");
+    if let Some((SlotValue::Accessor { set, .. }, _)) = vm.get_own(h.proto(vm, "MessagePort"), key) {
+        h.sub.codecs.port_setter = set;
+    }
+    let key = vm.atoms.intern("immutable");
+    if let Some((SlotValue::Accessor { get, .. }, _)) = vm.get_own(vm.realm.buffer_proto, key) {
+        h.sub.codecs.immutable_getter = get;
+    }
+    h.sub.codecs.canvas_context = crate::js_host::own(vm, h.proto(vm, "HTMLCanvasElement"), "getContext").as_obj();
+    h.sub.codecs.reader_methods = Some(
+        [
+            ("ReadableStream", "getReader"),
+            ("ReadableStreamDefaultReader", "read"),
+            ("ReadableStreamDefaultReader", "cancel"),
+            ("ReadableStreamDefaultReader", "releaseLock"),
+        ]
+        .map(|(class, key)| own(vm, h.proto(vm, class), key).as_obj().unwrap()),
+    );
+    media::install(vm, h);
+    // Frames, audio data and chunks are plain values; coding them needs a secure context.
+    if h.config.worker_scope.as_ref().map_or_else(|| crate::locks_js::secure_context(h), |w| w.secure_context) {
         codecs::install(vm, h);
         image::install(vm, h);
-        Ok(())
-    })
+    }
+    Ok(())
 }
 
 pub(super) fn wrap(vm: &mut Vm, h: &mut WebHost, proto: ObjId, value: Entry, slots: Vec<JsValue>) -> JsValue {
@@ -323,10 +404,11 @@ fn start_worker(cx: &mut JsContext) -> JsResult<()> {
     let worker_hub = hub.clone();
     let (tx, jobs) = mpsc::sync_channel::<Job>(1);
     let (done, rx) = mpsc::channel();
-    let started = std::thread::Builder::new().name("web-codecs".into()).spawn(move || {
+    let started = std::thread::Builder::new().name("web-codecs".into()).stack_size(crate::worker_thread::WORKER_STACK_BYTES).spawn(move || {
+        let mut engines = HashMap::new();
         while let Ok(job) = jobs.recv() {
             let result =
-                std::panic::catch_unwind(std::panic::AssertUnwindSafe(job)).unwrap_or_else(|_| Err("Codec worker failed".into()));
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| job(&mut engines))).unwrap_or_else(|_| Err("Codec worker failed".into()));
             if done.send(result).is_err() {
                 break;
             }
@@ -340,17 +422,20 @@ fn start_worker(cx: &mut JsContext) -> JsResult<()> {
         hub.close(sender);
         return error(cx, "OperationError", "Unable to start the codec worker");
     }
-    let port = with_host(cx, |vm, h| {
-        let port = adopt_port(vm, h, receiver);
-        take_ports(h, &[receiver]);
-        h.sub.codecs.worker =
-            Some(Worker { tx, rx, hub, port: sender, busy: false, failed: false, active: None, waiting: VecDeque::new() });
-        Ok(port)
-    })?;
-    cx.root(port);
-    let cb = cx.vm.new_native_fn("codecCompletion", 1, complete, false);
-    cx.call(JsValue::from_obj(setter), port, &[JsValue::from_obj(cb)])?;
-    Ok(())
+    // The worker serves every frame of the page; its port lives in the top-level realm.
+    crate::frames::with_frame(cx, Some(None), |cx| {
+        let port = with_host(cx, |vm, h| {
+            let port = adopt_host_port(vm, h, receiver);
+            take_ports(h, &[receiver]);
+            h.sub.codecs.worker =
+                Some(Worker { tx, rx, hub, port: sender, busy: false, failed: false, active: None, waiting: VecDeque::new() });
+            Ok(port)
+        })?;
+        cx.root(port);
+        let cb = cx.vm.new_native_fn("codecCompletion", 1, complete, false);
+        cx.call(JsValue::from_obj(setter), port, &[JsValue::from_obj(cb)])?;
+        Ok(())
+    })
 }
 
 pub(super) fn submit(
@@ -359,30 +444,57 @@ pub(super) fn submit(
     notice: Notice,
     job: impl FnOnce() -> ResultData + Send + 'static,
 ) -> JsResult<()> {
+    submit_codec(cx, owner, notice, move |_| job())
+}
+
+/// Reads a paged blob whole on the worker, off the page's thread; `notice` says who settles.
+pub(crate) fn submit_blob_read(cx: &mut JsContext, owner: JsValue, notice: Notice, blob: crate::blob_js::BlobData) -> JsResult<()> {
+    submit(cx, owner, notice, move || blob.read_all_bytes().map(Output::Bytes).map_err(|e| format!("The blob could not be read: {e}")))
+}
+
+pub(super) fn submit_codec(
+    cx: &mut JsContext, owner: JsValue, notice: Notice,
+    job: impl FnOnce(&mut HashMap<u64, codecs::Engine>) -> ResultData + Send + 'static,
+) -> JsResult<()> {
     start_worker(cx)?;
-    with_host(cx, |_, h| {
+    with_host(cx, |vm, h| {
+        let frame = Some(FrameTask::of_receiver(vm, h, JsValue::UNDEFINED));
         let w = h.sub.codecs.worker.as_mut().unwrap();
-        w.waiting.push_back(Pending { owner, notice, job: Box::new(job) });
+        w.waiting.push_back(Pending { owner, notice, frame, job: Box::new(job) });
         Ok(())
     })?;
     dispatch_work(cx)
 }
 
 fn signal(hub: &PortHub, port: PortId, dequeue: bool) -> bool {
-    let payload = WirePayload { root: WireValue::Bool(dequeue), nodes: vec![], ports: vec![] };
+    let payload = WirePayload { root: WireValue::Bool(dequeue), nodes: vec![], ports: vec![], stream_ports: 0 };
     hub.post(port, PortEnvelope::new(payload, String::new()))
 }
 pub(super) fn schedule_dequeue(cx: &mut JsContext, owner: JsValue) -> JsResult<()> {
-    with_host(cx, |_, h| {
-        let c = &mut h.sub.codecs;
-        if c.dequeues.is_empty() {
-            if let Some(w) = &c.worker {
-                signal(&w.hub, w.port, true);
-            }
+    let (vm, h) = host_parts(cx)?;
+    let task = FrameTask::of_receiver(vm, h, JsValue::UNDEFINED);
+    let c = &mut h.sub.codecs;
+    if c.dequeues.is_empty() && c.bitmaps_ready.is_empty() {
+        if let Some(w) = &c.worker {
+            signal(&w.hub, w.port, true);
         }
-        c.dequeues.push(owner);
-        Ok(())
-    })
+    }
+    c.dequeues.push((owner, task));
+    Ok(())
+}
+/// Resolves `cap` with `bitmap` in a task of its own, never within `createImageBitmap`.
+fn schedule_bitmap(cx: &mut JsContext, cap: Capability, bitmap: JsValue) -> JsResult<()> {
+    cx.root(bitmap);
+    start_worker(cx)?;
+    let (_, h) = host_parts(cx)?;
+    let c = &mut h.sub.codecs;
+    if c.dequeues.is_empty() && c.bitmaps_ready.is_empty() {
+        if let Some(w) = &c.worker {
+            signal(&w.hub, w.port, true);
+        }
+    }
+    c.bitmaps_ready.push((cap, bitmap));
+    Ok(())
 }
 fn dispatch_work(cx: &mut JsContext) -> JsResult<()> {
     let start = with_host(cx, |_, h| Ok(h.sub.codecs.worker.as_mut().and_then(Worker::dispatch)))?;
@@ -394,12 +506,26 @@ fn dispatch_work(cx: &mut JsContext) -> JsResult<()> {
 fn complete(cx: &mut JsContext, _: JsValue, a: &[JsValue]) -> JsResult<JsValue> {
     let event = arg(a, 0).as_obj().unwrap();
     if own(cx.vm, event, "data").as_bool() == Some(true) {
-        let targets = with_host(cx, |_, h| Ok(std::mem::take(&mut h.sub.codecs.dequeues)))?;
-        for &owner in &targets {
+        let (targets, bitmaps) = with_host(cx, |_, h| {
+            Ok((std::mem::take(&mut h.sub.codecs.dequeues), std::mem::take(&mut h.sub.codecs.bitmaps_ready)))
+        })?;
+        for &(owner, _) in &targets {
             cx.root(owner);
         }
-        for owner in targets {
-            codecs::fire_dequeue(cx, owner)?;
+        for (cap, bitmap) in &bitmaps {
+            cap.root(cx);
+            cx.root(*bitmap);
+        }
+        for (cap, bitmap) in bitmaps {
+            let owner_task = cap.owner();
+            if with_host(cx, |_, h| Ok(h.frame_task_live(owner_task)))? {
+                crate::frames::with_frame(cx, Some(owner_task.frame), |cx| cap.settle(cx, Ok(bitmap)).map(|_| ()))?;
+            }
+        }
+        for (owner, task) in targets {
+            if with_host(cx, |_, h| Ok(h.frame_task_live(task)))? {
+                crate::frames::with_frame(cx, Some(task.frame), |cx| codecs::fire_dequeue(cx, owner))?;
+            }
         }
         return Ok(JsValue::UNDEFINED);
     }
@@ -414,19 +540,48 @@ fn complete(cx: &mut JsContext, _: JsValue, a: &[JsValue]) -> JsResult<JsValue> 
         } else {
             return Ok(None);
         };
-        let task = w.active.take().map(|(owner, notice)| (owner, notice, result));
+        let task = w.active.take().map(|(owner, notice, frame)| (owner, notice, frame, result));
         w.busy = false;
-        Ok(task)
+        Ok(task.map(|(owner, notice, frame, result)| {
+            let live = frame.map_or(true, |f| h.frame_task_live(f));
+            (owner, notice, frame.map(|f| f.frame), live, result)
+        }))
     })?;
-    let delivered = if let Some((owner, notice, result)) = task {
+    let delivered = if let Some((owner, notice, frame, live, result)) = task {
         cx.root(owner);
-        if let Notice::Flush(cap) | Notice::Bitmap(cap) = notice {
+        if let Some(cap) = notice.capability() {
             cap.root(cx);
         }
-        match notice {
-            Notice::Image => image::completed(cx, owner, result),
-            Notice::Bitmap(cap) => bitmap_decoded(cx, cap, result),
-            _ => codecs::completed(cx, owner, notice, result),
+        if !live {
+            // Never execute a navigated/detached frame's codec or bitmap completion in realm 0;
+            // only let FileReader settle its internal Done state without firing JS events.
+            match notice {
+                Notice::ReaderRead(id, generation) => crate::blob_js::reader_read_done(cx, id, generation, blob_bytes(result)),
+                _ => Ok(()),
+            }
+        } else {
+            crate::frames::with_frame(cx, frame, |cx| match notice {
+                Notice::Release => Ok(()),
+                Notice::Readback(cap) => {
+                    let result = match result {
+                        Ok(Output::Readback(copy)) => copy.finish(cx, owner),
+                        _ => error(cx, "OperationError", "VideoFrame readback failed"),
+                    };
+                    cap.settle(cx, result).map(|_| ())
+                }
+                #[cfg(feature = "rtc")]
+                Notice::Probe(cap) => {
+                    let o = cx.vm.new_object();
+                    field(cx.vm, o, "supported", JsValue::from_bool(result.is_ok()));
+                    field(cx.vm, o, "config", owner);
+                    cap.settle(cx, Ok(JsValue::from_obj(o))).map(|_| ())
+                }
+                Notice::Image => image::completed(cx, owner, result),
+                Notice::Bitmap(cap) => bitmap_decoded(cx, cap, result),
+                Notice::BlobRead(cap, kind) => crate::blob_js::blob_read_done(cx, cap, kind, blob_bytes(result)),
+                Notice::ReaderRead(id, generation) => crate::blob_js::reader_read_done(cx, id, generation, blob_bytes(result)),
+                _ => codecs::completed(cx, owner, notice, result),
+            })
         }
         .or_else(|e| match e {
             JsException::Thrown(v) => crate::js_host::report_throw(cx, v),
@@ -459,166 +614,328 @@ pub(super) fn init_dict(cx: &mut JsContext, a: &[JsValue]) -> JsResult<JsValue> 
     Ok(init)
 }
 
-// The offscreen surface uses the same Canvas2D backing and drawing implementation as a
-// document canvas. Its internal node stays detached and is traced by the wrapper.
 pub(super) fn install_pixel_sources(vm: &mut Vm, h: &mut WebHost) {
-    let p = define_interface(vm, h, "OffscreenCanvas", "", |cx, _, a| {
-        let proto = new_proto(cx, "OffscreenCanvas")?;
-        let w = canvas_dimension(cx, arg(a, 0))?;
-        let height = canvas_dimension(cx, arg(a, 1))?;
-        with_host(cx, |vm, h| {
-            crate::dom_bindings::reserve(vm, h, 1)?;
-            let n = h.page.dom.create_element(makepad_web_dom::Namespace::Html, "canvas");
-            h.page.dom.set_attr(n, "width", &w.to_string());
-            h.page.dom.set_attr(n, "height", &height.to_string());
-            // The calling script's document (a frame's own) owns it: its origin decides.
-            let doc = crate::frames_nav::caller_doc(vm, h).unwrap_or(h.page.doc);
-            h.set_owner(n, doc);
-            h.detached_roots.insert(n);
-            let surface = h.wrap_node(vm, n);
-            Ok(wrap(vm, h, proto, Entry::Offscreen, vec![surface]))
-        })
-    });
-    accessor(
-        vm,
-        p,
-        "width",
-        Some(|cx, t, _| offscreen_side(cx, t, "width", None)),
-        Some(|cx, t, a| offscreen_side(cx, t, "width", Some(arg(a, 0)))),
-    );
-    accessor(
-        vm,
-        p,
-        "height",
-        Some(|cx, t, _| offscreen_side(cx, t, "height", None)),
-        Some(|cx, t, a| offscreen_side(cx, t, "height", Some(arg(a, 0)))),
-    );
-    method(vm, p, "getContext", 1, |cx, t, a| {
-        let canvas = offscreen(cx, t)?;
-        let get = with_host(cx, |_, h| Ok(h.sub.codecs.canvas_context.unwrap()))?;
-        cx.call(JsValue::from_obj(get), canvas, a)
-    });
-    method(vm, p, "transferToImageBitmap", 0, |cx, t, _| {
-        let canvas = offscreen(cx, t)?;
-        let (frame, clean) = canvas_frame(cx, canvas)?;
-        with_host(cx, |vm, h| {
-            let n = h.node(vm, canvas, HostClass::Node)?;
-            let Some(surface) = h.canvases.get_mut(&n) else {
-                return Err(h.dom_exception(vm, "InvalidStateError", "Transferring requires a 2D context"));
-            };
-            // The bitmap takes the pixels and their taint; the cleared canvas starts clean.
-            surface.rgba.fill(0);
-            (surface.dirty, surface.origin_clean) = (true, true);
-            Ok(new_bitmap(vm, h, frame, clean))
-        })
-    });
+    crate::offscreen_js::install(vm, h);
     let b = define_interface(vm, h, "ImageBitmap", "", crate::messaging_js::illegal);
     accessor(vm, b, "width", Some(|cx, t, _| bitmap_side(cx, t, true)), None);
     accessor(vm, b, "height", Some(|cx, t, _| bitmap_side(cx, t, false)), None);
     method(vm, b, "close", 0, |cx, t, _| {
-        with_host(cx, |vm, h| {
-            let id = resource_id(vm, h, t);
-            match id.and_then(|id| h.sub.codecs.entries.get_mut(&id)) {
-                Some(Entry::Bitmap(f)) => {
-                    *f = None;
-                    Ok(JsValue::UNDEFINED)
-                }
-                _ => Err(vm.type_error("Expected ImageBitmap")),
-            }
-        })
+        let (vm, h) = host_parts(cx)?;
+        match resource_id(vm, h, t) {
+            Some(id) if h.sub.codecs.close_bitmap(id) => Ok(JsValue::UNDEFINED),
+            _ => Err(vm.type_error("Expected ImageBitmap")),
+        }
     });
     method(vm, vm.global, "createImageBitmap", 1, |cx, _, a| {
-        let src = arg(a, 0);
-        // An encoded Blob decodes on the codec worker; the promise settles when it is done.
-        let blob = with_host(cx, |vm, h| Ok(h.try_id(vm, src, HostClass::Blob).and_then(|id| h.host_blobs.get(&id).cloned())))?;
-        if let Some(blob) = blob {
-            return decode_blob(cx, blob);
+        let cap = Capability::new(cx)?;
+        match create_bitmap(cx, a, cap) {
+            Ok(()) => Ok(cap.value()),
+            Err(e) => cap.settle(cx, Err(e)),
         }
-        let result = with_host(cx, |vm, h| {
-            let Some(o) = src.as_obj().filter(|&o| vm.object_proto(o) == Some(h.protos["ImageData"])) else {
-                return Ok(None);
-            };
-            let w = own(vm, o, "width").as_number().unwrap_or(0.) as usize;
-            let height = own(vm, o, "height").as_number().unwrap_or(0.) as usize;
-            let data = own(vm, o, "data");
-            let Some(bytes) = vm
-                .as_bytes_view(data)
-                .filter(|b| w > 0 && height > 0 && w.checked_mul(height).and_then(|n| n.checked_mul(4)) == Some(b.len()))
-            else {
-                return Err(vm.type_error("Invalid ImageData storage"));
-            };
-            Ok(Some((Frame::rgba(w, height, Arc::new(bytes.to_vec()), 0., None), true)))
-        })
-        .and_then(|frame| match frame {
-            Some(f) => Ok(f),
-            None => match image_element(cx, src)? {
-                Some(f) => Ok(f),
-                None => bitmap_source(cx, src),
-            },
-        })
-        .and_then(|(frame, clean)| with_host(cx, |vm, h| Ok(new_bitmap(vm, h, frame, clean))));
-        promise(cx, result)
     });
 }
 
+/// The options, and whether `imageOrientation: "none"` asks for a picture's stored pixels.
+fn bitmap_options(cx: &mut JsContext, a: &[JsValue]) -> JsResult<(BitmapOptions, bool)> {
+    let (crop, dict) = match a.len() {
+        1 | 2 => (None, arg(a, 1)),
+        5.. => {
+            let mut long = |i| cx.to_int32(a[i]).map(i64::from);
+            let (x, y, w, h) = (long(1)?, long(2)?, long(3)?, long(4)?);
+            (Some((x + w.min(0), y + h.min(0), w.unsigned_abs() as u32, h.unsigned_abs() as u32)), arg(a, 5))
+        }
+        _ => return Err(cx.vm.type_error("Expected a source and an optional complete crop rectangle")),
+    };
+    if !dict.is_nullish() && !dict.is_object() {
+        return Err(cx.vm.type_error("Expected ImageBitmapOptions dictionary"));
+    }
+    fn member(cx: &mut JsContext, dict: JsValue, name: &str, values: &[&'static str]) -> JsResult<&'static str> {
+        let v = option(cx, dict, name)?;
+        if v.is_undefined() {
+            return Ok(values[0]);
+        }
+        let value = cx.to_string(v)?;
+        values.iter().copied().find(|&s| s == value.as_ref()).ok_or_else(|| cx.vm.type_error(&format!("Invalid {name}")))
+    }
+    fn size(cx: &mut JsContext, dict: JsValue, name: &str) -> JsResult<Option<u32>> {
+        let v = option(cx, dict, name)?;
+        if v.is_undefined() {
+            return Ok(None);
+        }
+        let n = cx.to_number(v)?.trunc();
+        if !(0. ..=u32::MAX as f64).contains(&n) {
+            return Err(cx.vm.type_error(&format!("Invalid {name}")));
+        }
+        Ok(Some(n as u32))
+    }
+    // Web IDL reads dictionary members in lexicographic order, including inherited getters.
+    member(cx, dict, "colorSpaceConversion", &["default", "none"])?;
+    let orientation = member(cx, dict, "imageOrientation", &["from-image", "none", "flipY"])?;
+    let flip_y = orientation == "flipY";
+    let premultiply = match member(cx, dict, "premultiplyAlpha", &["default", "none", "premultiply"])? {
+        "default" => None,
+        s => Some(s == "premultiply"),
+    };
+    let resize_height = size(cx, dict, "resizeHeight")?;
+    let pixelated = member(cx, dict, "resizeQuality", &["low", "medium", "high", "pixelated"])? == "pixelated";
+    let resize_width = size(cx, dict, "resizeWidth")?;
+    if crop.is_some_and(|(_, _, w, h)| w == 0 || h == 0) {
+        return Err(cx.vm.range_error("Empty bitmap crop"));
+    }
+    if resize_width == Some(0) || resize_height == Some(0) {
+        return error(cx, "InvalidStateError", "Empty bitmap resize");
+    }
+    Ok((BitmapOptions { crop, flip_y, premultiply, resize_width, resize_height, pixelated }, orientation == "none"))
+}
+
+/// Settles `cap` later: in a task of its own, or when a Blob's worker completes.
+fn create_bitmap(cx: &mut JsContext, a: &[JsValue], cap: Capability) -> JsResult<()> {
+    let (options, stored) = bitmap_options(cx, a)?;
+    let src = a[0];
+    let blob = with_host(cx, |vm, h| Ok(h.try_id(vm, src, HostClass::Blob).and_then(|id| h.host_blobs.get(&id).cloned())))?;
+    if let Some(blob) = blob {
+        return queue_blob_decode(cx, cap, blob, options);
+    }
+    let image_data = image_data_frame(cx, src)?;
+    let ((frame, clean), source_premultiplied) = if let Some(f) = image_data {
+        (f, false)
+    } else if let Some(f) = element_frame(cx, src, stored, options.resize_width.zip(options.resize_height))? {
+        (f, false)
+    } else {
+        let source = bitmap_source(cx, src)?;
+        let premultiplied = with_host(cx, |vm, h| Ok(resource_id(vm, h, src).is_some_and(|id| h.sub.codecs.premultiplied.contains(&id))))?;
+        (source, premultiplied)
+    };
+    let bitmap = with_host(cx, |vm, h| {
+        let (frame, premultiplied) = transform_bitmap(frame, options, source_premultiplied, vm.budget.max_heap_bytes)
+            .map_err(|e| h.dom_exception(vm, "InvalidStateError", &e))?;
+        Ok(new_bitmap(vm, h, frame, clean, premultiplied))
+    })?;
+    schedule_bitmap(cx, cap, bitmap)
+}
+
+/// An `ImageData`'s pixels as the 8-bit sRGB of a bitmap; `None` when `source` is none.
+fn image_data_frame(cx: &mut JsContext, source: JsValue) -> JsResult<Option<(Frame, bool)>> {
+    let (vm, _) = host_parts(cx)?;
+    let Some((data, w, height, space)) = crate::structured_wire::image_parts(vm, source) else {
+        return Ok(None);
+    };
+    let (w, height) = (w as usize, height as usize);
+    let float = data.as_obj().and_then(|d| vm.typed_array_info(d)).is_some_and(|i| i.kind == TypedArrayKind::Float16);
+    let len = w.checked_mul(height).and_then(|n| n.checked_mul(if float { 8 } else { 4 }));
+    let Some(bytes) = vm.as_bytes_view(data).filter(|b| w > 0 && height > 0 && len == Some(b.len())) else {
+        return Err(vm.type_error("Invalid ImageData storage"));
+    };
+    if !float && space == ColorSpace::Srgb {
+        return Ok(Some((Frame::rgba(w, height, Arc::new(bytes.to_vec()), 0., None), true)));
+    }
+    let floats = if float {
+        bytes.chunks_exact(2).map(|b| half_to_f32(u16::from_le_bytes([b[0], b[1]]))).collect()
+    } else {
+        bytes.iter().map(|&v| f32::from(v) / 255.).collect()
+    };
+    Ok(Some((wide_frame(WideImage { width: w as u32, height: height as u32, space, float, rgba: floats }), true)))
+}
+
+/// A frame of `image`: its 8-bit sRGB picture, with the image beside it.
+fn wide_frame(image: WideImage) -> Frame {
+    let mut frame = Frame::rgba(image.width as usize, image.height as usize, Arc::new(image.srgb8()), 0., None);
+    frame.wide = Some(Arc::new(image));
+    frame
+}
+
+/// The wide pixels of `ImageBitmap` `v`, when it has some.
+pub(crate) fn bitmap_wide(vm: &Vm, h: &WebHost, v: JsValue) -> Option<Arc<WideImage>> {
+    match h.sub.codecs.entries.get(&resource_id(vm, h, v)?)? {
+        Entry::Bitmap(Some(f)) => f.wide.clone(),
+        _ => None,
+    }
+}
+
+/// Gives the new `ImageBitmap` `v` its wide pixels.
+pub(crate) fn set_bitmap_wide(vm: &Vm, h: &mut WebHost, v: JsValue, wide: Arc<WideImage>) {
+    let Some(id) = resource_id(vm, h, v) else { return };
+    if let Some(Entry::Bitmap(Some(f))) = h.sub.codecs.entries.get_mut(&id) {
+        f.wide = Some(wide);
+    }
+}
+
 /// A new `ImageBitmap` of `frame`; one taken from a cross-origin picture is not origin-clean.
-fn new_bitmap(vm: &mut Vm, h: &mut WebHost, frame: Frame, clean: bool) -> JsValue {
-    let bitmap = wrap(vm, h, h.protos["ImageBitmap"], Entry::Bitmap(Some(frame)), vec![]);
-    if let (false, Some(id)) = (clean, resource_id(vm, h, bitmap)) {
-        h.sub.codecs.tainted.insert(id);
+pub(super) fn new_bitmap(vm: &mut Vm, h: &mut WebHost, frame: Frame, clean: bool, premultiplied: bool) -> JsValue {
+    let bitmap = wrap(vm, h, h.proto(vm, "ImageBitmap"), Entry::Bitmap(Some(frame.clone())), vec![]);
+    if let Some(id) = resource_id(vm, h, bitmap) {
+        h.sub.codecs.bitmap_store.borrow_mut().bitmaps.insert(id, (Some(frame), clean, premultiplied));
+        if !clean { h.sub.codecs.tainted.insert(id); }
+        if premultiplied { h.sub.codecs.premultiplied.insert(id); }
     }
     bitmap
 }
 
-/// The decoded picture of an `<img>` as a frame, and whether its page may read it; `None` when
-/// `source` is no `<img>`. A picture not decoded (yet, or broken) is an `InvalidStateError`.
-fn image_element(cx: &mut JsContext, source: JsValue) -> JsResult<Option<(Frame, bool)>> {
-    with_host(cx, |vm, h| {
-        let node = h.try_id(vm, source, HostClass::Node).and_then(|id| std::num::NonZeroU32::new(id as u32)).map(makepad_web_dom::NodeId);
-        let Some(n) = node.filter(|&n| h.page.dom.element_data(n).is_some_and(|e| e.is_html("img"))) else { return Ok(None) };
-        let idx = h.page.pictures.images.get(&n).copied().or_else(|| h.media.node_image.get(&n).copied());
-        let pixels = idx.and_then(|i| h.page.pictures.raster_rgba.get(&i)).filter(|(w, ht, _)| *w > 0 && *ht > 0);
-        let (Some(idx), Some((w, ht, px))) = (idx, pixels.cloned()) else {
-            return Err(h.dom_exception(vm, "InvalidStateError", "The image is not decoded"));
-        };
-        let clean = crate::gpu_bridge::picture_clean(h, h.owner_document(n), n, idx);
-        Ok(Some((Frame::rgba(w as usize, ht as usize, Arc::new(px), 0., None), clean)))
-    })
+/// The picture of an `<img>` or the current frame of a `<video>`, and whether its page may
+/// read it; `None` for a source that is neither. One without pixels is an `InvalidStateError`.
+fn element_frame(cx: &mut JsContext, source: JsValue, stored: bool, size: Option<(u32, u32)>) -> JsResult<Option<(Frame, bool)>> {
+    let (vm, h) = host_parts(cx)?;
+    let node = h.try_id(vm, source, HostClass::Node).and_then(|id| std::num::NonZeroU32::new(id as u32)).map(makepad_web_dom::NodeId);
+    let Some((n, data)) = node.and_then(|n| Some((n, h.page.dom.element_data(n)?))) else { return Ok(None) };
+    let data_is_video = data.is_html("video");
+    // An `<img>`, or SVG's `<image>`.
+    let picture = if data.is_html("img") || (data.tag == "image" && !data.is_html("image")) {
+        picture_pixels(vm, h, n, stored, size)?
+    } else if data.is_html("video") {
+        let clean = crate::gpu_bridge::video_clean(h, n);
+        h.media_playback.video_frame_rgba(n).map(|(w, ht, rgba)| (w, ht, rgba, clean))
+    } else {
+        return Ok(None);
+    };
+    let Some((w, ht, px, clean)) = picture.filter(|p| p.0 > 0 && p.1 > 0) else {
+        return Err(h.dom_exception(vm, "InvalidStateError", "The source has no decoded picture"));
+    };
+    let wide = if data_is_video { None } else { wide_picture(h, n, w, ht, &px, stored) };
+    let mut frame = Frame::rgba(w as usize, ht as usize, Arc::new(px), 0., None);
+    frame.wide = wide.map(Arc::new);
+    Ok(Some((frame, clean)))
 }
 
+/// Source samples for a wide destination, in the same orientation as `picture_pixels`.
+pub(crate) fn wide_picture(h: &WebHost, n: makepad_web_dom::NodeId, width: u32, height: u32, rgba: &[u8], stored: bool) -> Option<WideImage> {
+    let idx = picture_index(h, n)?;
+    let samples = h.page.pictures.raster_samples.get(&idx)?;
+    let float = samples.deep;
+    let floats = match &samples.rgba16 {
+        Some(values) if values.len() == rgba.len() => values.iter().map(|&v| f32::from(v) / 65535.).collect(),
+        Some(_) => return None,
+        None => rgba.iter().map(|&v| f32::from(v) / 255.).collect(),
+    };
+    let mut image = match &samples.color {
+        Some(color) => color.wide(width, height, float, floats),
+        None => WideImage { width, height, space: ColorSpace::Srgb, float, rgba: floats },
+    };
+    if let Some(&orientation) = h.page.pictures.exif.get(&idx).filter(|_| stored) {
+        let turn = makepad_image_decode::inverse_exif_orientation(u16::from(orientation));
+        let (w, ht, _) = h.page.pictures.raster_rgba.get(&idx)?;
+        image.rgba = makepad_image_decode::orient_rgba(&image.rgba, *w as usize, *ht as usize, turn)?.0;
+    }
+    Some(image)
+}
+
+/// `media::transform_rgba`, keeping the wide pixels through a crop, resize or flip.
+fn transform_bitmap(frame: Frame, options: BitmapOptions, source_premultiplied: bool, limit: usize) -> Result<(Frame, bool), String> {
+    let wide = frame.wide.clone();
+    let (mut out, premultiplied) = media::transform_rgba(frame, options, source_premultiplied, limit)?;
+    if out.wide.is_none() {
+        out.wide = wide.map(|image| Arc::new(transform_wide(&image, options, out.visible.w, out.visible.h)));
+    }
+    Ok((out, premultiplied))
+}
+
+/// The `w` by `h` result of `options` over `image`, sampled as `transform_rgba` samples bytes.
+fn transform_wide(image: &WideImage, options: BitmapOptions, w: usize, h: usize) -> WideImage {
+    let (x, y, cw, ch) = options.crop.unwrap_or((0, 0, image.width, image.height));
+    let pixel = |cx: i64, cy: i64| -> [f32; 4] {
+        let (sx, sy) = (x + cx, y + cy);
+        if !(0..i64::from(image.width)).contains(&sx) || !(0..i64::from(image.height)).contains(&sy) {
+            return [0.; 4];
+        }
+        let at = (sy as usize * image.width as usize + sx as usize) * 4;
+        [image.rgba[at], image.rgba[at + 1], image.rgba[at + 2], image.rgba[at + 3]]
+    };
+    let (scale_x, scale_y) = (f64::from(cw) / w as f64, f64::from(ch) / h as f64);
+    let mut rgba = Vec::with_capacity(w * h * 4);
+    for dy in 0..h {
+        let row = if options.flip_y { h - 1 - dy } else { dy };
+        let sy = ((row as f64 + 0.5) * scale_y - 0.5).clamp(0., f64::from(ch - 1));
+        for dx in 0..w {
+            let sx = ((dx as f64 + 0.5) * scale_x - 0.5).clamp(0., f64::from(cw - 1));
+            if options.pixelated {
+                rgba.extend_from_slice(&pixel(sx.round() as i64, sy.round() as i64));
+                continue;
+            }
+            let (x0, y0) = (sx as i64, sy as i64);
+            let (x1, y1) = ((x0 + 1).min(i64::from(cw - 1)), (y0 + 1).min(i64::from(ch - 1)));
+            let (a, b, c, d) = (pixel(x0, y0), pixel(x1, y0), pixel(x0, y1), pixel(x1, y1));
+            let (fx, fy) = (sx.fract() as f32, sy.fract() as f32);
+            for i in 0..4 {
+                let top = a[i] * (1. - fx) + b[i] * fx;
+                let bottom = c[i] * (1. - fx) + d[i] * fx;
+                rgba.push(top * (1. - fy) + bottom * fy);
+            }
+        }
+    }
+    WideImage { width: w as u32, height: h as u32, space: image.space, float: image.float, rgba }
+}
+
+pub(crate) fn picture_index(h:&WebHost,n:makepad_web_dom::NodeId)->Option<usize> {
+    h.page.pictures.images.get(&n).copied().or_else(||h.media.node_image.get(&n).copied())
+}
+/// The pixels of `<img>` `n`, `stored` as they are in the file rather than as its EXIF
+/// orientation turns them. A vector picture without a size of its own is drawn at `size`.
+pub(crate) fn picture_pixels(vm:&mut Vm,h:&mut WebHost,n:makepad_web_dom::NodeId,stored:bool,size:Option<(u32,u32)>)->JsResult<Option<(u32,u32,Vec<u8>,bool)>> {
+    let Some(idx)=picture_index(h,n) else {return Ok(None)};
+    let clean=crate::gpu_bridge::picture_clean(h,h.owner_document(n),n,idx);
+    match h.page.pictures.states.get(idx).copied() {
+        Some(ImageState::Failed)=>Err(h.dom_exception(vm,"InvalidStateError","The image is broken")),
+        Some(ImageState::Svg{intrinsic,..})=>{
+            let Some(data)=h.page.dom.element_data(n) else {return Ok(None)};
+            let side=|key:&str,own:Option<f32>|data.attr(key).and_then(|s|s.trim().parse::<u32>().ok())
+                .unwrap_or_else(||own.map_or(0,|v|v.round().max(0.) as u32));
+            let (mut w,mut ht)=(side("width",intrinsic.abs_w),side("height",intrinsic.abs_h));
+            if w==0 || ht==0 {(w,ht)=size.unwrap_or((w,ht));}
+            if w==0 || ht==0 || (w as usize).saturating_mul(ht as usize)>crate::canvas2d::MAX_CANVAS_PIXELS {return Ok(None)}
+            let Some(pic)=h.page.pictures.svg_text.get(&idx).and_then(|text|makepad_web_paint::SvgPicture::parse(text)) else {return Ok(None)};
+            let fb=makepad_web_paint::rasterize_svg_document(&pic.doc,w,ht,false);
+            Ok(Some((fb.width,fb.height,fb.rgba,clean)))
+        }
+        _=>{
+            // Only a file that carries an orientation differs from the turned pixels.
+            if stored && h.page.pictures.exif.contains_key(&idx) {
+                return Ok(crate::media_js::stored_rgba(&h.page.pictures,idx).map(|(w,ht,rgba)|(w,ht,rgba,clean)))
+            }
+            Ok(h.page.pictures.raster_rgba.get(&idx).filter(|(w,ht,_)|*w>0 && *ht>0)
+                .map(|(w,ht,rgba)|(*w,*ht,(**rgba).clone(),clean)))
+        }
+    }
+}
 /// `createImageBitmap(blob)`: the image (PNG, JPEG, WebP, GIF, ...) decodes off the page's thread
 /// within the page's image limits and the realm's heap budget; a corrupt, unknown or oversized
 /// one rejects with `InvalidStateError`.
-fn decode_blob(cx: &mut JsContext, blob: crate::blob_js::BlobData) -> JsResult<JsValue> {
-    if blob.slice_bytes().len() > crate::fetch_worker::IMAGE_LIMITS.max_decoded_bytes {
-        let too_big = error(cx, "InvalidStateError", "The source image is too large");
-        return promise(cx, too_big);
+fn queue_blob_decode(cx: &mut JsContext, cap: Capability, blob: crate::blob_js::BlobData, options: BitmapOptions) -> JsResult<()> {
+    if blob.len() > crate::fetch_worker::IMAGE_LIMITS.max_decoded_bytes {
+        return error(cx, "InvalidStateError", "The source image is too large");
     }
-    // The capability stays rooted until the worker queue (traced) holds it.
-    let mark = cx.root_mark();
-    let queued = Capability::new(cx).and_then(|cap| queue_blob_decode(cx, cap, blob).map(|()| cap.promise()));
-    cx.root_reset(mark);
-    Ok(JsValue::from_obj(queued?))
-}
-
-fn queue_blob_decode(cx: &mut JsContext, cap: Capability, blob: crate::blob_js::BlobData) -> JsResult<()> {
     // The browser's own picture limits, and never more than the realm's heap budget.
     let page = crate::fetch_worker::IMAGE_LIMITS;
     let limits = makepad_image_decode::Limits { max_decoded_bytes: cx.vm.budget.max_heap_bytes.min(page.max_decoded_bytes), ..page };
-    submit(cx, JsValue::from_obj(cap.promise()), Notice::Bitmap(cap), move || {
-        let data = blob.slice_bytes();
+    submit(cx, cap.value(), Notice::Bitmap(cap), move || {
+        // A paged blob is read here, on the worker.
+        let data = blob.bytes().map_err(|e| format!("The source image could not be read: {e}"))?;
+        let data = &data[..];
         makepad_image_decode::detect_image_format(data).ok_or("The source image could not be decoded")?;
         let pic = makepad_image_decode::decode_with(std::path::Path::new(""), data, &limits).map_err(|e| e.to_string())?;
         let (w, h) = (pic.width, pic.height);
         let rgba_len = w.checked_mul(h).and_then(|n| n.checked_mul(4));
         let first = pic.frames.into_iter().next().filter(|f| w > 0 && h > 0 && rgba_len == Some(f.len())).ok_or("The image has no frame")?;
-        Ok(Output::Bitmap(Frame::rgba(w, h, Arc::new(first), 0., None)))
+        let frame = match png_color(data) {
+            Some(color) => {
+                let floats = first.iter().map(|&v| f32::from(v) / 255.).collect();
+                wide_frame(color.wide(w as u32, h as u32, false, floats))
+            }
+            None => Frame::rgba(w, h, Arc::new(first), 0., None),
+        };
+        transform_bitmap(frame, options, false, limits.max_decoded_bytes).map(Output::Bitmap)
     })
+}
+
+fn blob_bytes(result: ResultData) -> Result<Vec<u8>, String> {
+    match result {
+        Ok(Output::Bytes(bytes)) => Ok(bytes),
+        Ok(_) => Err("The blob could not be read".into()),
+        Err(msg) => Err(msg),
+    }
 }
 
 fn bitmap_decoded(cx: &mut JsContext, cap: Capability, result: ResultData) -> JsResult<()> {
     let settled = match result {
-        Ok(Output::Bitmap(frame)) => with_host(cx, |vm, h| Ok(new_bitmap(vm, h, frame, true))),
+        Ok(Output::Bitmap((frame, pm))) => with_host(cx, |vm, h| Ok(new_bitmap(vm, h, frame, true, pm))),
         Ok(_) => error(cx, "InvalidStateError", "The source image could not be decoded"),
         Err(msg) => error(cx, "InvalidStateError", &msg),
     };
@@ -634,31 +951,22 @@ pub(crate) fn bitmap_rgba(vm: &Vm, h: &WebHost, v: JsValue) -> Option<(u32, u32,
     let px = f.visible_rgba(vm.budget.max_heap_bytes).ok()?;
     Some((f.visible.w as u32, f.visible.h as u32, px, !h.sub.codecs.tainted.contains(&id)))
 }
-fn canvas_dimension(cx: &mut JsContext, v: JsValue) -> JsResult<u32> {
+/// Whether `v` is a `VideoFrame` that was closed.
+pub(crate) fn is_closed_frame(vm: &Vm, h: &WebHost, v: JsValue) -> bool {
+    resource_id(vm, h, v).is_some_and(|id| matches!(h.sub.codecs.entries.get(&id), Some(Entry::Media(Media::Closed("VideoFrame", ..)))))
+}
+pub(crate) fn bitmap_clean(h: &WebHost, id: u64) -> bool { !h.sub.codecs.tainted.contains(&id) }
+/// `Some(premultiplied)` when `v` is an open `ImageBitmap`; `None` for any other source.
+pub(crate) fn bitmap_premultiplied(vm: &Vm, h: &WebHost, v: JsValue) -> Option<bool> {
+    let id = resource_id(vm, h, v)?;
+    matches!(h.sub.codecs.entries.get(&id)?, Entry::Bitmap(Some(_))).then(|| h.sub.codecs.premultiplied.contains(&id))
+}
+pub(super) fn canvas_dimension(cx: &mut JsContext, v: JsValue) -> JsResult<u32> {
     let n = cx.to_number(v)?;
     if !n.is_finite() || !(0. ..=u32::MAX as f64).contains(&n) {
         return Err(cx.vm.type_error("Invalid canvas size"));
     }
     Ok(n as u32)
-}
-fn offscreen(cx: &mut JsContext, t: JsValue) -> JsResult<JsValue> {
-    with_host(cx, |vm, h| match resource_id(vm, h, t).and_then(|id| h.sub.codecs.entries.get(&id)) {
-        Some(Entry::Offscreen) => Ok(internal(vm, t, 0)),
-        _ => Err(vm.type_error("Expected OffscreenCanvas")),
-    })
-}
-fn offscreen_side(cx: &mut JsContext, t: JsValue, key: &str, set: Option<JsValue>) -> JsResult<JsValue> {
-    let canvas = offscreen(cx, t)?;
-    let value = set.map(|v| canvas_dimension(cx, v)).transpose()?;
-    with_host(cx, |vm, h| {
-        let n = h.node(vm, canvas, HostClass::Node)?;
-        if let Some(v) = value {
-            h.page.dom.set_attr(n, key, &v.to_string());
-            crate::elem_bindings::changed(h, n, key);
-        }
-        let (w, height) = crate::canvas2d::canvas_dimensions(h.page.dom.element_data(n).unwrap());
-        Ok(JsValue::number(if key == "width" { w } else { height } as f64))
-    })
 }
 fn bitmap_side(cx: &mut JsContext, t: JsValue, width: bool) -> JsResult<JsValue> {
     with_host(cx, |vm, h| match resource_id(vm, h, t).and_then(|id| h.sub.codecs.entries.get(&id)) {
@@ -676,8 +984,7 @@ pub(super) fn bitmap_source(cx: &mut JsContext, source: JsValue) -> JsResult<(Fr
         Some((_, Entry::Media(Media::Closed(..)) | Entry::Bitmap(None))) => {
             Err(h.dom_exception(vm, "InvalidStateError", "Image source is closed"))
         }
-        Some((_, Entry::Offscreen)) => Ok((None, internal(vm, source, 0))),
-        _ => Ok((None, source)),
+        _ => Ok((None, crate::offscreen_js::surface(vm, h, source).unwrap_or(source))),
     })?;
     match frame {
         Some(f) => Ok(f),
@@ -686,14 +993,20 @@ pub(super) fn bitmap_source(cx: &mut JsContext, source: JsValue) -> JsResult<(Fr
 }
 
 /// A canvas's pixels and whether they are origin-clean (a tainted WebGL canvas refuses).
-fn canvas_frame(cx: &mut JsContext, source: JsValue) -> JsResult<(Frame, bool)> {
+pub(super) fn canvas_frame(cx: &mut JsContext, source: JsValue) -> JsResult<(Frame, bool)> {
     let (node, w, height, gpu) = with_host(cx, |vm, h| {
         let n = h.node(vm, source, HostClass::Node)?;
         let data =
             h.page.dom.element_data(n).filter(|e| e.is_html("canvas")).ok_or_else(|| vm.type_error("Expected a pixel source"))?;
-        let (w, height) = crate::canvas2d::canvas_dimensions(data);
+        let (w, height) = crate::offscreen_js::backing_dimensions(&h.page.pictures, n, data);
         if w == 0 || height == 0 {
             return Err(h.dom_exception(vm, "InvalidStateError", "Empty canvas"));
+        }
+        if (w as usize).saturating_mul(height as usize) > crate::canvas2d::MAX_CANVAS_PIXELS {
+            return Err(h.dom_exception(vm, "InvalidStateError", "The canvas is too large"));
+        }
+        if h.canvases.get(&n).is_some_and(|s| s.has_open_layers()) {
+            return Err(h.dom_exception(vm, "InvalidStateError", "The canvas has open layers"));
         }
         Ok((n, w, height, h.gpu3d.has_context(n)))
     })?;
@@ -721,17 +1034,21 @@ fn canvas_frame(cx: &mut JsContext, source: JsValue) -> JsResult<(Frame, bool)> 
             break;
         }
     }
-    with_host(cx, |vm, h| {
-        let (w, height, pixels) = if gpu {
-            crate::gpu_bridge::readback(h, node)
-                .ok_or_else(|| h.dom_exception(vm, "InvalidStateError", "Canvas readback failed"))?
-        } else if let Some(c) = h.canvases.get(&node) {
-            (c.width, c.height, c.rgba.clone())
-        } else {
-            (w, height, vec![0; w as usize * height as usize * 4])
-        };
-        Ok((Frame::rgba(w as usize, height as usize, Arc::new(pixels), 0., None), crate::gpu_bridge::canvas_origin_clean(h, node)))
-    })
+    let (vm, h) = host_parts(cx)?;
+    let mut wide = None;
+    let (w, height, pixels) = if gpu {
+        crate::gpu_bridge::readback(h, node)
+            .ok_or_else(|| h.dom_exception(vm, "InvalidStateError", "Canvas readback failed"))?
+    } else if let Some(c) = h.canvases.get(&node) {
+        if let crate::canvas2d::Pixels::Wide(image) = c.source_pixels() { wide = Some(image); }
+        (c.width, c.height, c.srgb8().into_owned())
+    } else {
+        (w, height, vec![0; w as usize * height as usize * 4])
+    };
+    if w == 0 || height == 0 { return Err(h.dom_exception(vm, "InvalidStateError", "Empty canvas")); }
+    let mut frame = Frame::rgba(w as usize, height as usize, Arc::new(pixels), 0., None);
+    frame.wide = wide;
+    Ok((frame, crate::gpu_bridge::canvas_origin_clean(h, node)))
 }
 
 #[derive(Clone)]
@@ -744,6 +1061,10 @@ pub(super) struct Config {
     pub width: usize,
     pub height: usize,
     pub description: Arc<Vec<u8>>,
+    #[cfg(feature = "rtc")]
+    pub video: Option<codecs::VideoConfig>,
+    #[cfg(feature = "rtc")]
+    pub aac: bool,
     pub limit: usize,
 }
 
@@ -764,7 +1085,7 @@ pub(super) fn config(cx: &mut JsContext, init: JsValue, kind: Kind) -> JsResult<
     let name = cx.vm.new_string(&codec);
     field(cx.vm, obj, "codec", name);
     let known_audio =
-        matches!(codec.as_str(), "opus" | "pcm" | "pcm-f32" | "pcm-s16" | "alaw" | "ulaw" | "mp3" | "vorbis" | "flac");
+        matches!(codec.as_str(), "opus" | "pcm" | "pcm-f32" | "pcm-s16" | "alaw" | "ulaw" | "mp3" | "vorbis" | "flac" | "mp4a.40.2");
     let mut read = |name: &str, required: bool| -> JsResult<usize> {
         let v = option(cx, init, name)?;
         if v.is_undefined() && !required {
@@ -781,7 +1102,7 @@ pub(super) fn config(cx: &mut JsContext, init: JsValue, kind: Kind) -> JsResult<
         if kind.video() { (0, 0) } else { (read("sampleRate", known_audio)?, read("numberOfChannels", known_audio)?) };
     let (width, height) = match kind {
         Kind::VideoEnc => {
-            let known = matches!(codec.as_str(), "png" | "mjpeg");
+            let known = matches!(codec.as_str(), "png" | "mjpeg") || matches!(codec.split_once('.').map(|s| s.0), Some("avc1" | "avc3" | "hvc1" | "hev1" | "av01" | "vp09"));
             (read("width", known)?, read("height", known)?)
         }
         Kind::VideoDec => (read("codedWidth", false)?, read("codedHeight", false)?),
@@ -800,9 +1121,17 @@ pub(super) fn config(cx: &mut JsContext, init: JsValue, kind: Kind) -> JsResult<
         field(cx.vm, obj, "description", JsValue::from_obj(b));
         d
     };
+    #[cfg(feature = "rtc")]
+    let video = if kind.video() && !matches!(codec.as_str(), "png" | "mjpeg") {
+        codecs::VideoConfig::parse(cx, init, obj, kind, &codec, width as u32, height as u32, &description)?
+    } else { None };
     let limit = cx.vm.budget.max_heap_bytes;
     Ok((
         Config {
+            #[cfg(feature = "rtc")]
+            video,
+            #[cfg(feature = "rtc")]
+            aac: with_host(cx, |_, h| Ok(h.config.media_backend.is_none() || h.media_playback.codec_support.aac))?,
             kind,
             codec,
             rate: rate as u32,
@@ -831,17 +1160,34 @@ pub(super) fn encoder_metadata(vm: &mut Vm, config: Option<&Config>) -> JsValue 
         for (k, v) in dims {
             field(vm, o, k, JsValue::number(v as f64));
         }
+        if !cfg.description.is_empty() && (cfg.kind.video() || cfg.codec == "mp4a.40.2") {
+            let buffer = vm.new_array_buffer(cfg.description.as_ref().clone());
+            field(vm, o, "description", JsValue::from_obj(buffer));
+        }
         field(vm, metadata, "decoderConfig", JsValue::from_obj(o));
     }
     JsValue::from_obj(metadata)
 }
 
 pub(super) fn supported_config(cx: &mut JsContext, init: JsValue, kind: Kind) -> JsResult<JsValue> {
-    let r = config(cx, init, kind).map(|(c, config)| {
+    let parsed = config(cx, init, kind);
+    #[cfg(feature = "rtc")]
+    if let Ok((cfg, object)) = &parsed {
+        if (cfg.video.is_some() || cfg.codec == "mp4a.40.2") && kind.encode() {
+            let cap = Capability::new(cx)?;
+            let probe = cfg.clone();
+            submit(cx, *object, Notice::Probe(cap), move || {
+                probe.probe()?;
+                Ok(Output::Media(Vec::new(), None))
+            })?;
+            return Ok(cap.value());
+        }
+    }
+    let r = parsed.map(|(c, config)| {
         let o = cx.vm.new_object();
         field(cx.vm, o, "supported", JsValue::from_bool(c.supported()));
         field(cx.vm, o, "config", config);
         JsValue::from_obj(o)
     });
-    promise(cx, r)
+    Capability::from_result(cx, r)
 }

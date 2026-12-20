@@ -15,21 +15,21 @@ use makepad_web_gpu_core::buffer::{
     widen_u8_indices_to_u16, BoundVertexBuffer, BufferEntry, IndexChunkCache, CHUNK_INDICES,
 };
 use makepad_web_gpu_core::ipc_stub::{
-    decode_request, decode_response, encode_request, encode_response, GpuWireRequest,
-    GpuWireResponse,
+    decode_batch, decode_request, decode_response, encode_batch, encode_request, encode_response,
+    GpuPresentedFrame, GpuWireRequest, GpuWireResponse,
 };
 use makepad_web_gpu_core::{
     HalBackendMode, HalGpuBackend, PrecompiledRenderShader, VaoRepackCache,
 };
 use makepad_web_types::{
-    CanvasSurfaceDesc, GpuBackend, GpuBufferDesc, GpuBufferId, GpuBufferUsage, GpuCanvasBacking,
+    CanvasHandle, CanvasSurfaceDesc, ExternalSurfaceId, GpuBackend, GpuBufferDesc, GpuBufferId, GpuBufferUsage, GpuCanvasBacking,
     GpuCanvasSurface, GpuColorAttachment, GpuColorTargetState, GpuColorWrite, GpuCommand,
     GpuCullMode, GpuDevice, GpuDeviceEvent, GpuError, GpuFrontFace, GpuIndexFormat, GpuLimits,
     GpuLoadOp, GpuPrimitiveTopology, GpuRenderPassCmd, GpuRenderPipelineDesc, GpuRenderTarget,
-    GpuStoreOp, GpuSurfaceId, GpuTexDataLayout, GpuTextureAspect, GpuTextureDesc,
+    GpuStoreOp, GpuSurfaceId, GpuSurfaceLease, GpuTexDataLayout, GpuTextureAspect, GpuTextureDesc,
     GpuTextureDimension, GpuTextureFormat, GpuTextureUsage, GpuTextureWriteDst,
     GpuVertexAttribute, GpuVertexBufferLayout, GpuVertexFormat, GpuVertexStepMode, ReadbackTarget,
-    Web3dApi,
+    SurfaceLeaseToken, SurfaceSlotId, Web3dApi,
 };
 
 fn dummy_headless_shader() -> PrecompiledRenderShader {
@@ -130,15 +130,16 @@ fn gpu_core_index_validator_oob_blocked() {
             cull_mode: GpuCullMode::None,
             unclipped_depth: false,
             depth_stencil: None,
-            color_targets: vec![GpuColorTargetState {
+            color_targets: vec![Some(GpuColorTargetState {
                 format: GpuTextureFormat::Rgba8Unorm,
                 blend: None,
                 write_mask: GpuColorWrite::ALL,
-            }],
+            })],
             sample_count: 1,
             sample_mask: u32::MAX,
             alpha_to_coverage: false,
             is_webgl: true,
+            depth_slots: 0,
             label: None,
         })
         .expect("create render pipeline");
@@ -168,6 +169,7 @@ fn gpu_core_index_validator_oob_blocked() {
         dev.submit(&[GpuCommand::RenderPass {
             label: None,
             color_attachments: vec![GpuColorAttachment {
+                view_format: None,
                 target: GpuRenderTarget::Canvas(surf),
                 resolve_target: None,
                 load_op: GpuLoadOp::Clear([0.0, 0.0, 0.0, 1.0]),
@@ -287,6 +289,7 @@ fn gpu_core_zero_init_buffers_and_textures() {
                 format: GpuTextureFormat::Rgba8Unorm,
                 usage: tex_usage,
                 is_cubemap: false,
+                is_array: false,
                 label: None,
             })
             .expect("create texture");
@@ -448,7 +451,7 @@ fn gpu_core_vao_repack_cache_and_instancing() {
 
     let mut cache = VaoRepackCache::new();
     let (entry, evicted) = cache
-        .get_or_repack(0xCAFE, &layouts, &bound_vbs, &buffers, &const_attrs, 0, 3, 0, 4)
+        .get_or_repack(0xCAFE, 0, &layouts, &bound_vbs, &buffers, &const_attrs, 0, 3, 0, 4)
         .expect("initial repack");
     assert!(evicted.is_empty());
     assert_eq!(entry.output.vertex_stride_words, 13);
@@ -470,7 +473,7 @@ fn gpu_core_vao_repack_cache_and_instancing() {
 
     // O(1) cache hit with unchanged buffer generations
     let (_, _) = cache
-        .get_or_repack(0xCAFE, &layouts, &bound_vbs, &buffers, &const_attrs, 0, 3, 0, 4)
+        .get_or_repack(0xCAFE, 0, &layouts, &bound_vbs, &buffers, &const_attrs, 0, 3, 0, 4)
         .expect("cache hit");
     assert_eq!((cache.hits, cache.misses), (1, 1));
 
@@ -480,10 +483,93 @@ fn gpu_core_vao_repack_cache_and_instancing() {
         .unwrap()
         .write_shadow(0, &f32_bytes(&[99.0, 98.0, 97.0]));
     let (entry2, _) = cache
-        .get_or_repack(0xCAFE, &layouts, &bound_vbs, &buffers, &const_attrs, 0, 3, 0, 4)
+        .get_or_repack(0xCAFE, 0, &layouts, &bound_vbs, &buffers, &const_attrs, 0, 3, 0, 4)
         .expect("repack after write");
     assert_eq!(&words_as_f32s(&entry2.output.vertex_words[0..3]), &[99.0, 98.0, 97.0]);
     assert_eq!((cache.hits, cache.misses), (1, 2));
+
+    let mut raw = layouts.clone();
+    raw[1].attributes[0].format = GpuVertexFormat::Sint8x4;
+    let (entry, _) = cache.get_or_repack(0xCAFF, 0, &raw, &bound_vbs, &buffers, &const_attrs, 0, 3, 0, 4).unwrap();
+    assert_eq!(entry.output.vertex_words[29] as i32, -127);
+    let (entry, _) = cache.get_or_repack(0xCAFF, 1 << 1, &raw, &bound_vbs, &buffers, &const_attrs, 0, 3, 0, 4).unwrap();
+    assert_eq!(f32::from_bits(entry.output.vertex_words[29]), -127.0);
+    assert_eq!((cache.hits, cache.misses), (1, 4));
+
+    let start = std::time::Instant::now();
+    for _ in 0..16384 {
+        let (entry, evicted) = cache.get_or_repack(
+            0xCAFE, 0, &layouts, &bound_vbs, &buffers, &const_attrs, 0, 3, 0, 4,
+        ).unwrap();
+        assert!(evicted.is_empty());
+        assert_eq!(f32::from_bits(entry.output.vertex_words[0]), 99.0);
+    }
+    println!("16384 cached repacks: {:?}", start.elapsed());
+    assert_eq!((cache.hits, cache.misses), (16385, 4));
+
+    // Location 0 is supplied by a buffer and location 7 by a constant.
+    const_attrs.insert(0, [42.0; 4]);
+    cache.get_or_repack(0xCAFE, 0, &layouts, &bound_vbs, &buffers, &const_attrs, 0, 3, 0, 4).unwrap();
+    assert_eq!((cache.hits, cache.misses), (16386, 4));
+    const_attrs.insert(7, [-0.0, 0.0, 0.0, 1.0]);
+    let (fresh, _) = cache.get_or_repack(0xCAFE, 0, &layouts, &bound_vbs, &buffers, &const_attrs, 0, 3, 0, 4).unwrap();
+    assert_eq!(fresh.output.vertex_words[9], (-0.0f32).to_bits());
+    assert_eq!(cache.misses, 5);
+    const_attrs.clear();
+    let (defaults, _) = cache.get_or_repack(0xCAFE, 0, &layouts, &bound_vbs, &buffers, &const_attrs, 0, 3, 0, 4).unwrap();
+    assert_eq!(&defaults.output.vertex_words[9..13], &[0, 0, 0, 1.0f32.to_bits()]);
+    assert_eq!(cache.misses, 6);
+
+    // A failed lookup may have filled only a prefix of the reusable key.
+    bound_vbs.get_mut(&3).unwrap().buffer = GpuBufferId(99);
+    assert!(matches!(
+        cache.get_or_repack(0xCAFE, 0, &layouts, &bound_vbs, &buffers, &const_attrs, 0, 3, 0, 4),
+        Err(GpuError::Validation(_))
+    ));
+    bound_vbs.get_mut(&3).unwrap().buffer = GpuBufferId(4);
+    cache.get_or_repack(0xCAFE, 0, &layouts, &bound_vbs, &buffers, &const_attrs, 0, 3, 0, 4).unwrap();
+    assert_eq!((cache.hits, cache.misses), (16387, 6));
+}
+
+/// A pass's draws keep the repacked buffers they recorded: the cache evicts only entries no
+/// draw of the pass being prepared uses, and grows past its capacity for a pass that needs more.
+#[test]
+fn vao_repack_cache_keeps_the_buffers_of_the_pass_being_prepared() {
+    let mut buffers = HashMap::new();
+    let mut pos = BufferEntry::new(HalId::new(1, 1), 12, GpuBufferUsage::VERTEX).unwrap();
+    pos.write_shadow(0, &f32_bytes(&[1.0, 2.0, 3.0]));
+    buffers.insert(GpuBufferId(1), pos);
+    let layouts = vec![GpuVertexBufferLayout {
+        array_stride: 12,
+        step_mode: GpuVertexStepMode::Vertex,
+        attributes: vec![GpuVertexAttribute { shader_location: 0, offset: 0, format: GpuVertexFormat::Float32x3 }],
+    }];
+    let mut bound_vbs = HashMap::new();
+    bound_vbs.insert(0, BoundVertexBuffer { buffer: GpuBufferId(1), offset: 0, size: 12 });
+    let consts = HashMap::new();
+    let draw = |cache: &mut VaoRepackCache, sig: u32| {
+        let (entry, evicted) = cache
+            .get_or_repack(u64::from(sig), 0, &layouts, &bound_vbs, &buffers, &consts, 0, 1, 0, 1)
+            .expect("repack");
+        entry.vb_hal_id.get_or_insert(HalId::new(sig + 100, 1));
+        evicted
+    };
+
+    let mut cache = VaoRepackCache::new();
+    let n = VaoRepackCache::CAPACITY as u32 + 8;
+    cache.begin_pass();
+    for sig in 0..n {
+        assert_eq!(draw(&mut cache, sig), Vec::new(), "draw {sig} evicted a buffer its own pass draws from");
+    }
+    assert_eq!(cache.len(), n as usize);
+
+    // The next pass reuses draw 0, then trims the cache back with the oldest entries it does not use.
+    cache.begin_pass();
+    assert_eq!(draw(&mut cache, 0), Vec::new());
+    let evicted = draw(&mut cache, n);
+    assert_eq!(evicted, (1..=9).map(|sig| HalId::new(sig + 100, 1)).collect::<Vec<_>>());
+    assert_eq!(cache.len(), VaoRepackCache::CAPACITY);
+    assert_eq!((cache.hits, cache.misses), (1, u64::from(n) + 1));
 }
 
 #[test]
@@ -568,10 +654,22 @@ fn gpu_core_origin_quota_and_context_eviction() {
     assert!(matches!(q, GpuError::QuotaExceeded(_)));
     let snap2 = backend.stats_snapshot();
     assert_eq!(snap2.total_contexts, 1);
+    other.lose_context("test loss");
+    let mut restored = backend.create_hal_device("https://origin-b.example", Web3dApi::WebGl2).expect("replacement");
+    restored.create_buffer(GpuBufferDesc { size: 4096, usage: GpuBufferUsage::STORAGE, label: None })
+        .expect("lost context releases its full quota while its handle is alive");
+    let surface = CanvasSurfaceDesc { width: 2, height: 2, antialias: false, ..Default::default() };
+    assert!(matches!(restored.create_canvas_surface(surface), Err(GpuError::QuotaExceeded(_))));
+    assert!(matches!(restored.create_canvas_surface(CanvasSurfaceDesc { width: 256, height: 256, ..surface }),
+        Err(GpuError::OutOfMemory(_))), "evicting another context cannot fit an oversized surface");
+    drop(other);
+    assert!(matches!(restored.create_buffer(GpuBufferDesc { size: 16, usage: GpuBufferUsage::COPY_DST, label: None }),
+        Err(GpuError::QuotaExceeded(_))), "dropping the lost handle must not release the replacement's storage");
 }
 
 #[test]
 fn gpu_core_ipc_wire_roundtrip() {
+    let canvas = ExternalSurfaceId::Canvas(CanvasHandle(9));
     let reqs = vec![
         GpuWireRequest::CreateDevice { origin: "https://threejs.org".into(), api: Web3dApi::WebGpu },
         GpuWireRequest::CreateBuffer {
@@ -596,42 +694,67 @@ fn gpu_core_ipc_wire_roundtrip() {
         },
         GpuWireRequest::ClearBuffer { id: GpuBufferId(4), offset: 0, len: 32 },
         GpuWireRequest::CreateCanvasSurface { desc: CanvasSurfaceDesc::default() },
-        GpuWireRequest::PresentCanvas { id: GpuSurfaceId(9) },
+        GpuWireRequest::PresentCanvas { id: GpuSurfaceId(9), surface: canvas },
         GpuWireRequest::SignalFence { fence_id: 77 },
         GpuWireRequest::DestroyOrigin { origin: "https://threejs.org".into() },
     ];
     for r in &reqs {
-        let encoded = encode_request(r);
+        let encoded = encode_request(r).expect("encode request");
         let decoded = decode_request(&encoded).expect("decode request");
         assert_eq!(&decoded, r);
     }
+    assert_eq!(decode_batch(&encode_batch(&reqs).expect("encode batch")).expect("decode batch"), reqs);
+
+    // A shared frame crosses as its host surface, revision and lease; its native handle never does.
+    let native = 0x1234_5678_9abc_def0_u64;
+    let lease = SurfaceLeaseToken {
+        context_id: 1,
+        process_incarnation: 2,
+        slot: SurfaceSlotId { surface_id: GpuSurfaceId(3), surface_incarnation: 1, slot_index: 0 },
+        frame_seq: 4,
+        backing_alloc: 5,
+    };
+    let shared = |lease: Option<SurfaceLeaseToken>| GpuCanvasSurface {
+        frame_id: 11,
+        width: 800,
+        height: 600,
+        backing: GpuCanvasBacking::SharedNative { handle: native, flip_y: false },
+        lease: lease.map(GpuSurfaceLease::from_token),
+    };
+    assert!(GpuPresentedFrame::new(canvas, 1, &shared(None)).is_err(), "a native frame without its lease cannot cross");
+    let leased = GpuPresentedFrame::new(canvas, 1, &shared(Some(lease))).expect("a leased frame crosses");
+    let cpu = GpuCanvasSurface {
+        frame_id: 12,
+        width: 2,
+        height: 1,
+        backing: GpuCanvasBacking::CpuRgba8 {
+            pixels: Arc::new(vec![255, 0, 0, 255, 0, 255, 0, 255]),
+            flip_y: true,
+        },
+        lease: None,
+    };
+    let cpu = GpuPresentedFrame::new(canvas, 2, &cpu).expect("CPU pixels cross");
+    let short = GpuCanvasSurface {
+        frame_id: 13,
+        width: 2,
+        height: 2,
+        backing: GpuCanvasBacking::CpuRgba8 { pixels: Arc::new(vec![0; 15]), flip_y: false },
+        lease: None,
+    };
+    assert!(GpuPresentedFrame::new(canvas, 3, &short).is_err(), "CPU pixels must fit their size");
 
     let resps = vec![
         GpuWireResponse::Ok,
         GpuWireResponse::BufferId(GpuBufferId(42)),
         GpuWireResponse::SurfaceId(GpuSurfaceId(7)),
         GpuWireResponse::Bytes(vec![9, 8, 7]),
-        GpuWireResponse::Presented(GpuCanvasSurface {
-            frame_id: 11,
-            width: 800,
-            height: 600,
-            backing: GpuCanvasBacking::SharedNative { handle: 0x1234_5678, flip_y: false },
-            lease: None,
-        }),
-        GpuWireResponse::Presented(GpuCanvasSurface {
-            frame_id: 12,
-            width: 2,
-            height: 1,
-            backing: GpuCanvasBacking::CpuRgba8 {
-                pixels: Arc::new(vec![255, 0, 0, 255, 0, 255, 0, 255]),
-                flip_y: true,
-            },
-            lease: None,
-        }),
+        GpuWireResponse::Presented(leased),
+        GpuWireResponse::Presented(cpu),
         GpuWireResponse::Error(GpuError::QuotaExceeded("quota exceeded".into())),
     ];
     for r in &resps {
-        let encoded = encode_response(r);
+        let encoded = encode_response(r).expect("encode response");
+        assert!(!encoded.windows(8).any(|w| w == native.to_le_bytes()), "no native handle on the wire");
         let decoded = decode_response(&encoded).expect("decode response");
         assert_eq!(&decoded, r);
     }

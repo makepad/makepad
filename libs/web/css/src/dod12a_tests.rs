@@ -191,7 +191,7 @@ const FAST: &[&str] = &[
     "pointer-events: stroke", "pointer-events: all", "pointer-events: bounding-box", "font-style: normal", "font-style: italic",
     "font-weight: normal", "font-weight: bold", "font-weight: 1", "font-weight: 450.5", "font-weight: 1000", "opacity: 0",
     "opacity: 0.5", "opacity: 1.5", "opacity: -2", "opacity: 40%", "opacity: 250%", "z-index: auto", "z-index: 0",
-    "z-index: -3", "z-index: 2147483647", "z-index: 99999999999", "order: 0", "order: -1", "order: 7",
+    "z-index: -3", "z-index: 2147483646", "z-index: 2147483647", "z-index: 99999999999", "order: 0", "order: -1", "order: 7",
     "border-top-style: none", "border-right-style: hidden", "border-bottom-style: solid", "border-left-style: dashed",
     "border-top-style: dotted", "border-right-style: double", "border-bottom-style: groove", "border-left-style: ridge",
     "border-top-style: inset", "border-right-style: outset", "border-style: solid none", "width: auto", "width: 0", "width: 10px",

@@ -6,7 +6,7 @@
 //! never detached and cannot shrink.
 
 use super::typed_array::{index, proto, require_new, TypedArrayKind};
-use super::{arg, constructor, getter, methods, relative_index, resizable};
+use super::{arg, constructor, getter, methods, resizable};
 use crate::atom::Atom;
 use crate::error::JsResult;
 use crate::gc::GcHeap;
@@ -14,7 +14,7 @@ use crate::object::{ObjectKind, PropFlags};
 use crate::value::{JsValue, ObjId};
 use crate::vm::{JsContext, Vm};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, AtomicUsize, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 static NEXT_WAITER_ID: AtomicU64 = AtomicU64::new(1);
@@ -76,7 +76,6 @@ struct WaiterEntry {
 }
 
 struct SharedState {
-    bytes: Vec<u8>,
     waiters: Vec<WaiterEntry>,
 }
 
@@ -93,13 +92,66 @@ pub(crate) enum WaitAsyncInit {
     Pending { id: u64, handle: Arc<AsyncWaitHandle>, deadline: Option<Instant> },
 }
 
-/// Pure-Rust, zero-`unsafe`, thread-safe backing store and WaiterList for a
-/// `SharedArrayBuffer`.
+/// Fixed Wasm views keep the length at publication and share the words
+/// and waiter list with all future views.
 pub struct SharedBlock {
+    storage: Arc<Storage>,
+    fixed: Option<usize>,
+    max_len: Option<usize>,
+}
+
+// Published words never move. An aligned typed load, including Atomics.load,
+// takes one SeqCst snapshot without entering the waiter/writer lock.
+// Growth publishes the length last. Extensions group pages geometrically so
+// the directory is sparse even for an enormous Memory64 maximum.
+const PAGE_WORDS: usize = 65536 / 8;
+type Page = OnceLock<Vec<AtomicU64>>;
+struct Storage {
     state: Mutex<SharedState>,
     condvar: Condvar,
     byte_len: AtomicUsize,
-    max_len: Option<usize>,
+    initial: Vec<AtomicU64>,
+    extensions: OnceLock<Vec<OnceLock<Vec<Page>>>>,
+}
+
+fn words(n: usize) -> Option<Vec<AtomicU64>> {
+    let mut v = Vec::new();
+    v.try_reserve_exact(n).ok()?;
+    v.resize_with(n, || AtomicU64::new(0));
+    Some(v)
+}
+
+fn page_location(page: usize) -> (usize, usize) {
+    let group = (page + 1).ilog2() as usize;
+    (group, page + 1 - (1 << group))
+}
+
+impl Storage {
+    fn extend(&self, len: usize) -> Option<()> {
+        let pages = |len: usize| len.div_ceil(8).saturating_sub(self.initial.len()).div_ceil(PAGE_WORDS);
+        for page in pages(self.byte_len.load(Ordering::SeqCst))..pages(len) {
+            let (group, index) = page_location(page);
+            let dir = self.extensions.get_or_init(|| (0..usize::BITS).map(|_| OnceLock::new()).collect());
+            let chunk = &dir[group];
+            if chunk.get().is_none() {
+                let mut slots = Vec::new();
+                slots.try_reserve_exact(1 << group).ok()?;
+                slots.resize_with(1 << group, Page::new);
+                chunk.set(slots).ok()?;
+            }
+            let slot = &chunk.get()?[index];
+            if slot.get().is_none() { slot.set(words(PAGE_WORDS)?).ok()?; }
+        }
+        Some(())
+    }
+
+    fn word(&self, pos: usize) -> &AtomicU64 {
+        let i = pos / 8;
+        if let Some(word) = self.initial.get(i) { return word; }
+        let offset = i - self.initial.len();
+        let (group, index) = page_location(offset / PAGE_WORDS);
+        &self.extensions.get().unwrap()[group].get().unwrap()[index].get().unwrap()[offset % PAGE_WORDS]
+    }
 }
 
 fn compute_deadline(timeout_ms: f64) -> Option<Instant> {
@@ -111,108 +163,156 @@ fn compute_deadline(timeout_ms: f64) -> Option<Instant> {
 }
 
 impl SharedBlock {
-    pub(crate) fn new(len: usize, max_len: Option<usize>) -> Arc<Self> {
-        Arc::new(Self {
-            state: Mutex::new(SharedState { bytes: vec![0; len], waiters: Vec::new() }),
+    pub fn try_new(len: usize, max_len: Option<usize>) -> Option<Arc<Self>> {
+        if max_len.is_some_and(|max| len > max) { return None; }
+        let storage = Storage {
+            state: Mutex::new(SharedState { waiters: Vec::new() }),
             condvar: Condvar::new(),
             byte_len: AtomicUsize::new(len),
-            max_len,
-        })
+            initial: words(len.div_ceil(8))?,
+            extensions: OnceLock::new(),
+        };
+        Some(Arc::new(Self { storage: Arc::new(storage), fixed: None, max_len }))
+    }
+
+    pub fn fixed_view(&self) -> Arc<Self> {
+        Arc::new(Self { storage: self.storage.clone(), fixed: Some(self.byte_len()), max_len: None })
     }
 
     #[inline]
     pub fn byte_len(&self) -> usize {
-        self.byte_len.load(Ordering::SeqCst)
+        self.fixed.unwrap_or_else(|| self.storage.byte_len.load(Ordering::SeqCst))
     }
 
     #[inline]
-    pub fn max_byte_length(&self) -> Option<usize> {
-        self.max_len
+    pub fn max_byte_length(&self) -> Option<usize> { self.max_len }
+
+    fn grow(&self, expected: Option<usize>, new_len: usize) -> Result<usize, ()> {
+        let max = self.max_len.ok_or(())?;
+        let _guard = self.storage.state.lock().unwrap_or_else(|e| e.into_inner());
+        let old = self.byte_len();
+        if expected.is_some_and(|e| old != e) || new_len < old || new_len > max { return Err(()); }
+        self.storage.extend(new_len).ok_or(())?;
+        self.storage.byte_len.store(new_len, Ordering::SeqCst);
+        Ok(new_len - old)
     }
 
-    pub(crate) fn grow(&self, new_len: usize) -> Result<usize, ()> {
-        let Some(max) = self.max_len else { return Err(()) };
-        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        let old = st.bytes.len();
-        if new_len < old || new_len > max {
-            return Err(());
+    pub fn grow_if_length(&self, old: usize, new_len: usize) -> bool {
+        self.grow(Some(old), new_len).is_ok()
+    }
+
+    fn read(&self, mut pos: usize, mut dst: &mut [u8]) {
+        while !dst.is_empty() {
+            let word = self.storage.word(pos).load(Ordering::SeqCst).to_le_bytes();
+            let at = pos % 8;
+            let n = dst.len().min(8 - at);
+            dst[..n].copy_from_slice(&word[at..at + n]);
+            pos += n;
+            dst = &mut dst[n..];
         }
-        let growth = new_len - old;
-        if growth > 0 {
-            st.bytes.resize(new_len, 0);
-            self.byte_len.store(new_len, Ordering::SeqCst);
+    }
+
+    // All writers serialize with compare/exchange, wait enrollment and growth.
+    fn write_locked(&self, mut pos: usize, mut src: &[u8]) {
+        while !src.is_empty() {
+            let word = self.storage.word(pos);
+            let mut bytes = word.load(Ordering::SeqCst).to_le_bytes();
+            let at = pos % 8;
+            let n = src.len().min(8 - at);
+            if bytes[at..at + n] != src[..n] {
+                bytes[at..at + n].copy_from_slice(&src[..n]);
+                word.store(u64::from_le_bytes(bytes), Ordering::SeqCst);
+            }
+            pos += n;
+            src = &src[n..];
         }
-        Ok(growth)
+    }
+
+    /// Access one checked range. Scalar Wasm operations use stack storage.
+    /// The visitor must not re-enter this block.
+    pub fn access(&self, range: std::ops::Range<usize>, f: &mut dyn FnMut(&mut [u8])) -> bool {
+        if range.end > self.byte_len() || range.start > range.end { return false; }
+        let mut scalar = [0; 16];
+        let mut bulk = Vec::new();
+        let bytes = if range.len() <= scalar.len() { &mut scalar[..range.len()] } else {
+            if bulk.try_reserve_exact(range.len()).is_err() { return false; }
+            bulk.resize(range.len(), 0);
+            &mut bulk[..]
+        };
+        let _guard = self.storage.state.lock().unwrap_or_else(|e| e.into_inner());
+        self.read(range.start, bytes);
+        f(bytes);
+        self.write_locked(range.start, bytes);
+        true
     }
 
     pub(crate) fn snapshot_range(&self, start: usize, len: usize) -> Vec<u8> {
-        let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        let end = start.saturating_add(len).min(st.bytes.len());
-        if start >= end {
-            Vec::new()
-        } else {
-            st.bytes[start..end].to_vec()
-        }
+        let mut bytes = vec![0; len.min(self.byte_len().saturating_sub(start))];
+        self.read(start, &mut bytes);
+        bytes
     }
 
     pub(crate) fn write_range(&self, start: usize, src: &[u8]) {
-        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        let end = start.saturating_add(src.len());
-        if end <= st.bytes.len() {
-            st.bytes[start..end].copy_from_slice(src);
+        let _guard = self.storage.state.lock().unwrap_or_else(|e| e.into_inner());
+        if start.checked_add(src.len()).is_some_and(|end| end <= self.byte_len()) {
+            self.write_locked(start, src);
         }
     }
 
     pub(crate) fn copy_within(&self, src: usize, len: usize, dst: usize) {
-        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        let n = st.bytes.len();
-        if src.saturating_add(len) <= n && dst.saturating_add(len) <= n {
-            st.bytes.copy_within(src..src + len, dst);
+        let _guard = self.storage.state.lock().unwrap_or_else(|e| e.into_inner());
+        if len <= self.byte_len().saturating_sub(src.max(dst)) {
+            let mut buf = [0; 1024];
+            let mut remaining = len;
+            while remaining != 0 {
+                let n = remaining.min(buf.len());
+                let off = if dst > src { remaining - n } else { len - remaining };
+                self.read(src + off, &mut buf[..n]);
+                self.write_locked(dst + off, &buf[..n]);
+                remaining -= n;
+            }
         }
     }
 
-    pub(crate) fn load_elem(&self, byte_pos: usize, kind: TypedArrayKind, little: bool) -> Option<u64> {
-        let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        let slice = st.bytes.get(byte_pos..byte_pos.checked_add(kind.elem_size())?)?;
-        Some(kind.load(slice, little))
+    pub(crate) fn load_elem(&self, pos: usize, kind: TypedArrayKind, little: bool) -> Option<u64> {
+        let size = kind.elem_size();
+        if pos.checked_add(size)? > self.byte_len() { return None; }
+        let mut bytes = [0; 8];
+        self.read(pos, &mut bytes[..size]);
+        Some(kind.load(&bytes[..size], little))
     }
 
-    pub(crate) fn store_elem(&self, byte_pos: usize, kind: TypedArrayKind, bits: u64, little: bool) -> bool {
-        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        let Some(end) = byte_pos.checked_add(kind.elem_size()) else { return false };
-        let Some(slice) = st.bytes.get_mut(byte_pos..end) else { return false };
-        kind.store(bits, slice, little);
-        true
+    pub(crate) fn store_elem(&self, pos: usize, kind: TypedArrayKind, bits: u64, little: bool) -> bool {
+        let Some(end) = pos.checked_add(kind.elem_size()) else { return false };
+        self.access(pos..end, &mut |bytes| kind.store(bits, bytes, little))
     }
 
-    pub(crate) fn atomic_rmw(&self, byte_pos: usize, kind: TypedArrayKind, f: impl FnOnce(u64) -> u64) -> Option<u64> {
-        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        let end = byte_pos.checked_add(kind.elem_size())?;
-        let slice = st.bytes.get_mut(byte_pos..end)?;
+    pub(crate) fn atomic_rmw(&self, pos: usize, kind: TypedArrayKind, f: impl FnOnce(u64) -> u64) -> Option<u64> {
+        let _guard = self.storage.state.lock().unwrap_or_else(|e| e.into_inner());
         let little = cfg!(target_endian = "little");
-        let old = kind.load(slice, little);
-        let new = f(old);
-        kind.store(new, slice, little);
+        let old = self.load_elem(pos, kind, little)?;
+        let mut bytes = [0; 8];
+        let data = &mut bytes[..kind.elem_size()];
+        kind.store(f(old), data, little);
+        self.write_locked(pos, data);
         Some(old)
     }
 
     pub(crate) fn atomic_compare_exchange(
-        &self,
-        byte_pos: usize,
-        kind: TypedArrayKind,
-        expected: u64,
-        replacement: u64,
-        mask: u64,
+        &self, pos: usize, kind: TypedArrayKind, expected: u64, replacement: u64, mask: u64,
     ) -> Option<u64> {
-        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        let end = byte_pos.checked_add(kind.elem_size())?;
-        let slice = st.bytes.get_mut(byte_pos..end)?;
-        let little = cfg!(target_endian = "little");
-        let old = kind.load(slice, little);
-        if (old & mask) == (expected & mask) {
-            kind.store(replacement, slice, little);
+        self.atomic_rmw(pos, kind, |old| if old & mask == expected & mask { replacement } else { old })
+    }
+
+    pub fn wait_word(&self, pos: usize, width: usize, expected: u64, ns: i64, cancel: Option<&Arc<AtomicBool>>) -> u32 {
+        let (kind, mask) = if width == 4 { (TypedArrayKind::Int32, u32::MAX as u64) }
+            else { (TypedArrayKind::BigInt64, u64::MAX) };
+        let timeout = if ns < 0 { f64::INFINITY } else { ns as f64 / 1e6 };
+        match self.wait_sync(pos, kind, expected, mask, timeout, cancel) {
+            WaitSyncOutcome::Ok => 0,
+            WaitSyncOutcome::NotEqual => 1,
+            WaitSyncOutcome::TimedOut => 2,
         }
-        Some(old)
     }
 
     pub(crate) fn wait_sync(
@@ -224,10 +324,10 @@ impl SharedBlock {
         timeout_ms: f64,
         cancel: Option<&Arc<AtomicBool>>,
     ) -> WaitSyncOutcome {
-        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        let Some(end) = byte_pos.checked_add(kind.elem_size()) else { return WaitSyncOutcome::NotEqual };
-        let Some(slice) = st.bytes.get(byte_pos..end) else { return WaitSyncOutcome::NotEqual };
-        let cur = kind.load(slice, cfg!(target_endian = "little"));
+        let mut st = self.storage.state.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(cur) = self.load_elem(byte_pos, kind, cfg!(target_endian = "little")) else {
+            return WaitSyncOutcome::NotEqual;
+        };
         if (cur & mask) != (expected & mask) {
             return WaitSyncOutcome::NotEqual;
         }
@@ -257,7 +357,7 @@ impl SharedBlock {
                 }
                 None => Duration::from_millis(25),
             };
-            let (guard, _) = self.condvar.wait_timeout(st, slice_wait).unwrap_or_else(|e| e.into_inner());
+            let (guard, _) = self.storage.condvar.wait_timeout(st, slice_wait).unwrap_or_else(|e| e.into_inner());
             st = guard;
         }
     }
@@ -270,10 +370,10 @@ impl SharedBlock {
         mask: u64,
         timeout_ms: f64,
     ) -> WaitAsyncInit {
-        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        let Some(end) = byte_pos.checked_add(kind.elem_size()) else { return WaitAsyncInit::NotEqual };
-        let Some(slice) = st.bytes.get(byte_pos..end) else { return WaitAsyncInit::NotEqual };
-        let cur = kind.load(slice, cfg!(target_endian = "little"));
+        let mut st = self.storage.state.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(cur) = self.load_elem(byte_pos, kind, cfg!(target_endian = "little")) else {
+            return WaitAsyncInit::NotEqual;
+        };
         if (cur & mask) != (expected & mask) {
             return WaitAsyncInit::NotEqual;
         }
@@ -287,11 +387,11 @@ impl SharedBlock {
         WaitAsyncInit::Pending { id, handle, deadline }
     }
 
-    pub(crate) fn notify(&self, byte_pos: usize, count: usize) -> usize {
+    pub fn notify(&self, byte_pos: usize, count: usize) -> usize {
         if count == 0 {
             return 0;
         }
-        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let mut st = self.storage.state.lock().unwrap_or_else(|e| e.into_inner());
         let mut woken = 0usize;
         let mut woke_sync = false;
         let mut remaining = Vec::with_capacity(st.waiters.len());
@@ -321,13 +421,13 @@ impl SharedBlock {
         }
         st.waiters = remaining;
         if woke_sync {
-            self.condvar.notify_all();
+            self.storage.condvar.notify_all();
         }
         woken
     }
 
     pub(crate) fn try_timeout_async(&self, id: u64, handle: &Arc<AsyncWaitHandle>) -> u8 {
-        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let mut st = self.storage.state.lock().unwrap_or_else(|e| e.into_inner());
         if handle.try_transition(ASYNC_TIMED_OUT) {
             st.waiters.retain(|w| w.id != id);
             ASYNC_TIMED_OUT
@@ -340,7 +440,7 @@ impl SharedBlock {
 impl GcHeap {
     pub(crate) fn set_shared_block(&mut self, buffer: ObjId, block: Arc<SharedBlock>) {
         self.shared.insert(buffer.0, block);
-        self.buffer_flags |= crate::gc::HAS_SHARED;
+        self.note_buffer_kind(buffer, crate::gc::HAS_SHARED);
     }
 
     #[inline]
@@ -429,6 +529,9 @@ fn require_shared(cx: &mut JsContext, v: JsValue) -> JsResult<(ObjId, Arc<Shared
 }
 
 fn shared_buffer_ctor(cx: &mut JsContext, _: JsValue, a: &[JsValue]) -> JsResult<JsValue> {
+    if !cx.vm.budget.enable_shared_array_buffer {
+        return Err(cx.vm.type_error("SharedArrayBuffer requires cross-origin isolation"));
+    }
     require_new(cx)?;
     let n = index(cx, arg(a, 0))?;
     let max = resizable::max_length_option(cx, arg(a, 1))?;
@@ -437,8 +540,8 @@ fn shared_buffer_ctor(cx: &mut JsContext, _: JsValue, a: &[JsValue]) -> JsResult
     }
     let p = proto(cx, cx.vm.realm.shared_buffer_proto)?;
     cx.vm.check_block_len(max.unwrap_or(n))?;
-    cx.vm.check_alloc(n.saturating_add(crate::gc::OBJECT_BYTES))?;
-    let block = SharedBlock::new(n, max);
+    cx.reserve_block(n)?;
+    let block = SharedBlock::try_new(n, max).ok_or_else(|| cx.vm.range_error("Cannot allocate shared memory"))?;
     cx.vm.heap.note_alloc(n);
     let b = cx.vm.alloc_object(Some(p), ObjectKind::new_array_buffer(Vec::new()));
     cx.vm.heap.set_shared_block(b, block);
@@ -478,10 +581,10 @@ fn grow(cx: &mut JsContext, t: JsValue, a: &[JsValue]) -> JsResult<JsValue> {
     }
     let growth = n - old;
     if growth > 0 {
-        cx.vm.check_alloc(growth)?;
+        cx.reserve_alloc(growth, crate::error::BLOCK_FAILED)?;
         cx.vm.charge_fuel(growth as u64 / 64 + 1)?;
     }
-    match block.grow(n) {
+    match block.grow(None, n) {
         Ok(actual_growth) => {
             if actual_growth > 0 {
                 cx.vm.heap.note_alloc(actual_growth);
@@ -495,32 +598,10 @@ fn grow(cx: &mut JsContext, t: JsValue, a: &[JsValue]) -> JsResult<JsValue> {
 
 fn slice(cx: &mut JsContext, t: JsValue, a: &[JsValue]) -> JsResult<JsValue> {
     let (b, src_block, n) = require_shared(cx, t)?;
-    let first = relative_index(cx, arg(a, 0), n, 0)?;
-    let last = relative_index(cx, arg(a, 1), n, n)?;
-    let len = last.saturating_sub(first);
+    let range = super::slice_range(cx, a, n)?;
+    let len = range.len();
     let intrinsic = cx.vm.realm.shared_buffer_ctor;
-    let ctor = cx.get_v(t, Atom::CONSTRUCTOR)?;
-    let mut species = JsValue::from_obj(intrinsic);
-    if ctor.is_object() {
-        let s = cx.get_v(ctor, Atom::SYM_SPECIES)?;
-        if !s.is_nullish() {
-            if !cx.is_constructor(s) {
-                return Err(cx.vm.type_error("object.constructor[Symbol.species] is not a constructor"));
-            }
-            species = cx.root(s);
-        }
-    } else if !ctor.is_undefined() {
-        return Err(cx.vm.type_error("object.constructor is not an object"));
-    }
-    let (out, dst_block) = if species.as_obj() == Some(intrinsic) {
-        cx.vm.check_block_len(len)?;
-        cx.vm.check_alloc(len.saturating_add(crate::gc::OBJECT_BYTES))?;
-        let block = SharedBlock::new(len, None);
-        let out = cx.vm.wrap_shared_buffer(Arc::clone(&block));
-        (out, block)
-    } else {
-        let made = cx.construct(species, &[JsValue::number(len as f64)], species)?;
-        cx.root(made);
+    let (out, dst_block) = if let Some(made) = super::array_buffer::custom_slice(cx, t, intrinsic, len)? {
         let (out, dst_block, made_len) = require_shared(cx, made)?;
         if out == b {
             return Err(cx.vm.type_error("The species constructor returned the same SharedArrayBuffer"));
@@ -529,12 +610,17 @@ fn slice(cx: &mut JsContext, t: JsValue, a: &[JsValue]) -> JsResult<JsValue> {
             return Err(cx.vm.type_error("The constructed SharedArrayBuffer is too short"));
         }
         (out, dst_block)
+    } else {
+        cx.reserve_block(len)?;
+        let block = SharedBlock::try_new(len, None).ok_or_else(|| cx.vm.range_error("Cannot allocate shared memory"))?;
+        let out = cx.vm.wrap_shared_buffer(Arc::clone(&block));
+        (out, block)
     };
     if len == 0 {
         return Ok(JsValue::from_obj(out));
     }
     cx.vm.charge_fuel(len as u64 / 64 + 1)?;
-    let snap = src_block.snapshot_range(first, len);
+    let snap = src_block.snapshot_range(range.start, len);
     dst_block.write_range(0, &snap);
     Ok(JsValue::from_obj(out))
 }
@@ -542,7 +628,14 @@ fn slice(cx: &mut JsContext, t: JsValue, a: &[JsValue]) -> JsResult<JsValue> {
 pub(super) fn install(vm: &mut Vm) {
     let sp = vm.new_object();
     vm.realm.shared_buffer_proto = sp;
-    let sc = constructor(vm, "SharedArrayBuffer", 1, shared_buffer_ctor, sp);
+    let sc = if vm.budget.enable_shared_array_buffer {
+        constructor(vm, "SharedArrayBuffer", 1, shared_buffer_ctor, sp)
+    } else {
+        let ctor = vm.new_native_fn("SharedArrayBuffer", 1, shared_buffer_ctor, true);
+        vm.define_value(ctor, Atom::PROTOTYPE, JsValue::from_obj(sp), PropFlags::NONE);
+        vm.define_value(sp, Atom::CONSTRUCTOR, JsValue::from_obj(ctor), PropFlags::HIDDEN);
+        ctor
+    };
     vm.realm.shared_buffer_ctor = sc;
     super::species(vm, sc);
     methods(vm, sp, &[("grow", 1, grow), ("slice", 2, slice)]);
@@ -552,6 +645,5 @@ pub(super) fn install(vm: &mut Vm) {
     getter(vm, sp, key, "get growable", growable);
     let key = vm.atoms.intern("maxByteLength");
     getter(vm, sp, key, "get maxByteLength", max_byte_length);
-    let tag = vm.new_string("SharedArrayBuffer");
-    vm.define_value(sp, Atom::SYM_TO_STRING_TAG, tag, PropFlags(PropFlags::CONFIGURABLE));
+    vm.define_tag(sp, "SharedArrayBuffer");
 }

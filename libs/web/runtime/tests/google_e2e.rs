@@ -54,7 +54,12 @@ fn tab(routes: &[Route<'_>], jar: &Arc<SharedCookieJar>) -> Tab {
 
 fn mock_tab(mock: MockTransport, config: RuntimeConfig, timing: Option<NetTiming>) -> Tab {
     let mock = Arc::new(mock);
-    let page = PageSession::with_transport(Size::new(800., 600.), config, Site(mock.clone(), timing));
+    let site = Site(mock.clone(), timing);
+    let page = if timing.is_some() {
+        PageSession::with_buffered_transport(Size::new(800., 600.), config, site)
+    } else {
+        PageSession::with_transport(Size::new(800., 600.), config, site)
+    };
     Tab { mock, page, events: Vec::new() }
 }
 
@@ -163,7 +168,7 @@ fn iframe_fetch_sends_iframe_destination_and_samesite_cookies() {
     ] {
         assert_eq!(header(&sent, name), Some(value), "cross-site iframe request {name}");
     }
-    assert_eq!(header(&sent, "upgrade-insecure-requests"), None);
+    assert_eq!(header(&sent, "upgrade-insecure-requests"), Some("1"), "Chrome asks every document load to upgrade, a frame's too");
     assert_eq!(header(&sent, "sec-fetch-user"), None, "a frame load is never the user's own navigation");
     let sub = tab.request("https://www.google.com/sub/frame");
     assert_eq!((header(&sub, "sec-fetch-dest"), header(&sub, "sec-fetch-site")), (Some("iframe"), Some("same-origin")));

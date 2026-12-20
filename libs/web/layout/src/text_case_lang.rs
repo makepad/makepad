@@ -14,8 +14,8 @@ pub(crate) enum Locale {
 }
 
 impl Locale {
-    pub(crate) fn for_style(style: &ComputedStyle) -> Self {
-        if style.inherited.text_transform == TextTransform::None {
+    pub(crate) fn for_style(style: &ComputedStyle, small_caps: bool) -> Self {
+        if !small_caps && style.inherited.text_transform == TextTransform::None {
             return Self::Default;
         }
         let mut tags = style.inherited.lang().unwrap_or("").split('-');
@@ -106,7 +106,7 @@ fn accent(ch: char) -> bool {
 
 pub(crate) fn transform(
     locale: Locale,
-    style: &ComputedStyle,
+    run: super::RunTransform,
     text: &str,
     start: usize,
     end: usize,
@@ -123,9 +123,9 @@ pub(crate) fn transform(
     let mut mapped = String::new();
     let mut omit_dot = false;
     let mut omit_accents = false;
-    match (locale, style.inherited.text_transform, base) {
+    match (locale, run.case, base) {
         (Turkic, Uppercase, 'i') | (Turkic, Capitalize, 'i')
-            if *capitalize || style.inherited.text_transform == Uppercase =>
+            if *capitalize || run.case == Uppercase =>
         {
             mapped.push('İ')
         }
@@ -197,7 +197,7 @@ pub(crate) fn transform(
         mapped.push(ch);
     }
     for ch in mapped.chars() {
-        super::apply_text_transform(output, ch, style, capitalize);
+        super::apply_text_transform(output, ch, run, capitalize);
     }
     true
 }

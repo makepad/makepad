@@ -78,7 +78,7 @@ fn rect(tree: &PaintableTree, id: u32) -> Rect {
 }
 
 fn tracks(tree: &PaintableTree, id: u32) -> &(Vec<f32>, Vec<f32>) {
-    tree.find(LayoutNodeId(id)).unwrap().grid_tracks.as_ref().unwrap()
+    tree.find(LayoutNodeId(id)).unwrap().grid_tracks().unwrap()
 }
 
 #[test]

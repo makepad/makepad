@@ -8,7 +8,8 @@
 
 use std::collections::HashMap;
 
-use crate::node::{AttrNamespace, NodeId, ShadowMode};
+use crate::node::{AttrNamespace, NodeHandle, NodeId, ShadowMode};
+use crate::soa::NodeIdHashBuilder;
 use crate::tree::Dom;
 
 /// Opaque handle of a listener callback, owned by the script runtime.
@@ -162,56 +163,39 @@ pub fn compute_composed_event_path_with_related(
             return Vec::new();
         }
     }
-    let closed_root = |n: NodeId| dom.shadow_mode(n) == Some(ShadowMode::Closed);
-    let first_root = dom.subtree_root(target);
-    // The DOM standard's "get the parent".
-    let parent_of = |n: NodeId| {
-        if let Some(slot) = dom.assigned_slot(n) {
-            return Some(slot);
-        }
-        match dom.shadow_host(n) {
-            Some(_) if !composed && n == first_root => None,
-            Some(host) => Some(host),
-            None => dom.parent(n),
-        }
-    };
-    let mut path = vec![EventPathStep {
-        node: target,
-        target,
-        related_target: init_related,
-        root_of_closed_tree: closed_root(target),
-        slot_in_closed_tree: false,
-    }];
-    let mut current = target;
-    let mut slottable = dom.assigned_slot(target).map(|_| target);
+    let closed = |n| dom.shadow_mode(n) == Some(ShadowMode::Closed);
+    let mut path = Vec::new();
+    let mut node = target;
+    let mut adjusted = target;
+    let mut related = init_related;
     let mut slot_in_closed_tree = false;
-    let mut parent = parent_of(target);
-    while let Some(p) = parent {
-        if slottable.take().is_some() && closed_root(dom.subtree_root(p)) {
-            slot_in_closed_tree = true;
-        }
-        if dom.assigned_slot(p).is_some() {
-            slottable = Some(p);
-        }
-        let step_related = related_target.map(|rt| dom.retarget(rt, p));
-        // WHATWG DOM §2.9 step 5.9: when leaving a shadow tree onto a host
-        // outside `current`'s shadow-including tree, stop climbing if the
-        // retargeted `relatedTarget` equals that host (even if `target == raw_rt`).
-        if !dom.is_shadow_including_ancestor(dom.subtree_root(current), p) {
-            if step_related == Some(p) {
-                break;
-            }
-            current = p;
-        }
+    loop {
         path.push(EventPathStep {
-            node: p,
-            target: current,
-            related_target: step_related,
-            root_of_closed_tree: closed_root(p),
+            node,
+            target: adjusted,
+            related_target: related,
+            root_of_closed_tree: closed(node),
             slot_in_closed_tree,
         });
-        parent = parent_of(p);
         slot_in_closed_tree = false;
+        // Retargeting can change only when crossing between trees. A slot enters
+        // a shadow tree but leaves the slotted target in its original tree.
+        if let Some(slot) = dom.assigned_slot(node) {
+            slot_in_closed_tree = closed(dom.subtree_root(slot));
+            related = related_target.map(|rt| dom.retarget(rt, slot));
+            node = slot;
+        } else if let Some(host) = dom.shadow_host(node) {
+            related = related_target.map(|rt| dom.retarget(rt, host));
+            if node == dom.subtree_root(adjusted) {
+                if !composed || related == Some(host) { break; }
+                adjusted = host;
+            }
+            node = host;
+        } else if let Some(parent) = dom.parent(node) {
+            node = parent;
+        } else {
+            break;
+        }
     }
     path
 }
@@ -223,9 +207,6 @@ pub fn composed_path_for(path: &[EventPathStep], current_target: Option<NodeId>)
     let Some(current) = current_target else {
         return Vec::new();
     };
-    if path.is_empty() {
-        return Vec::new();
-    }
     let mut current_index = None;
     let mut current_level = 0i64;
     for (i, step) in path.iter().enumerate().rev() {
@@ -243,14 +224,14 @@ pub fn composed_path_for(path: &[EventPathStep], current_target: Option<NodeId>)
     let Some(current_index) = current_index else {
         return Vec::new();
     };
-    let mut before = Vec::new();
+    let mut out = Vec::with_capacity(path.len());
     let (mut level, mut max_level) = (current_level, current_level);
     for step in path[..current_index].iter().rev() {
         if step.root_of_closed_tree {
             level += 1;
         }
         if level <= max_level {
-            before.push(step.node);
+            out.push(step.node);
         }
         if step.slot_in_closed_tree {
             level -= 1;
@@ -258,7 +239,7 @@ pub fn composed_path_for(path: &[EventPathStep], current_target: Option<NodeId>)
         }
     }
     let (mut level, mut max_level) = (current_level, current_level);
-    let mut out: Vec<NodeId> = before.into_iter().rev().collect();
+    out.reverse();
     out.push(current);
     for step in &path[current_index + 1..] {
         if step.slot_in_closed_tree {
@@ -290,95 +271,55 @@ pub struct Invocation {
 /// to the root when the event bubbles.
 #[derive(Debug)]
 pub struct EventDispatch {
-    /// The nodes to visit, in order: node, phase, capture listeners,
-    /// retargeted target, and retargeted relatedTarget.
-    steps: Vec<(NodeId, EventPhase, bool, NodeId, Option<NodeId>)>,
+    path: Vec<EventPathStep>,
+    /// Capture walks the path backwards, then target and bubble walk it forwards.
     step: usize,
-    /// The listeners of the node being visited, as they were on arrival.
-    snapshot: Vec<Listener>,
-    snapshot_pos: usize,
-    /// WHATWG DOM §2.9 `clearTargets` flag computed pre-dispatch.
-    clear_targets: bool,
-    /// Post-dispatch `target` when `clear_targets` is false.
-    final_target: Option<NodeId>,
-    /// Post-dispatch `relatedTarget` when `clear_targets` is false.
-    final_related_target: Option<NodeId>,
+    bubbles: bool,
+    /// Position and registration serial on entry to the current node and phase.
+    snapshot: Vec<(usize, u64)>,
+    final_targets: (Option<NodeId>, Option<NodeId>),
 }
 
 impl EventDispatch {
     pub fn new(dom: &Dom, target: NodeId, event: &mut Event) -> EventDispatch {
-        let path = compute_event_path(dom, target);
-        let mut steps = Vec::with_capacity(path.len() * 2 + 1);
-        let rt = event.related_target;
-        let final_target = path.last().copied();
-        if let Some((&last, above)) = path.split_last() {
-            for &n in above {
-                steps.push((n, EventPhase::Capturing, true, last, rt));
-            }
-            steps.push((last, EventPhase::AtTarget, true, last, rt));
-            steps.push((last, EventPhase::AtTarget, false, last, rt));
-            if event.bubbles {
-                for &n in above.iter().rev() {
-                    steps.push((n, EventPhase::Bubbling, false, last, rt));
-                }
-            }
-            event.target = Some(last);
+        let related_target = event.related_target;
+        let mut path = Vec::new();
+        if dom.node(target).is_some() {
+            event.target = Some(target);
+            path.extend(std::iter::once(target).chain(dom.ancestors(target)).map(|node| EventPathStep {
+                node, target, related_target, root_of_closed_tree: false, slot_in_closed_tree: false,
+            }));
         }
-        EventDispatch {
-            steps,
-            step: 0,
-            snapshot: Vec::new(),
-            snapshot_pos: 0,
-            clear_targets: false,
-            final_target,
-            final_related_target: rt,
-        }
+        let final_targets = (path.first().map(|s| s.node), related_target);
+        Self { path, step: 0, bubbles: event.bubbles, snapshot: Vec::new(), final_targets }
     }
 
-    /// A dispatch over the shadow-aware path of `target`, which it returns
-    /// too, for `composedPath()`. Each node whose path step is retargeted
-    /// to itself (the target, a shadow host on the way out) is visited at
-    /// target; the rest capture and, when the event bubbles, bubble.
+    /// The shadow-aware dispatch and an independent path for callers that retain it.
     pub fn new_composed(dom: &Dom, target: NodeId, event: &mut Event) -> (EventDispatch, Vec<EventPathStep>) {
-        let raw_related = event.related_target;
-        let path = compute_composed_event_path_with_related(dom, target, raw_related, event.composed);
-        let mut steps = Vec::with_capacity(path.len() * 2);
-        for s in path.iter().rev() {
-            let phase = if s.node == s.target { EventPhase::AtTarget } else { EventPhase::Capturing };
-            steps.push((s.node, phase, true, s.target, s.related_target));
-        }
-        for s in &path {
-            if s.node == s.target {
-                steps.push((s.node, EventPhase::AtTarget, false, s.target, s.related_target));
-            } else if event.bubbles {
-                steps.push((s.node, EventPhase::Bubbling, false, s.target, s.related_target));
-            }
-        }
-        // WHATWG DOM §2.9 step 9: clear targets if the final shadow-adjusted
-        // target (or early-return collision) lives inside a shadow tree.
-        let (clear_targets, final_target, final_related_target) = if let Some(last) = path.last() {
-            let target_in_shadow = dom.shadow_host(dom.subtree_root(last.target)).is_some();
-            let related_in_shadow =
-                last.related_target.is_some_and(|rt| dom.shadow_host(dom.subtree_root(rt)).is_some());
-            event.target = Some(last.target);
-            event.related_target = last.related_target;
-            (target_in_shadow || related_in_shadow, Some(last.target), last.related_target)
-        } else {
-            // Early return (e.g. shadow target/relatedTarget collision): reset targets.
-            event.target = None;
-            event.related_target = None;
-            (true, None, None)
-        };
-        let dispatch = EventDispatch {
-            steps,
-            step: 0,
-            snapshot: Vec::new(),
-            snapshot_pos: 0,
-            clear_targets,
-            final_target,
-            final_related_target,
-        };
+        let dispatch = Self::composed(dom, target, event);
+        let path = dispatch.path.clone();
         (dispatch, path)
+    }
+
+    /// A target or shadow host retargeted to itself gets both at-target phases,
+    /// even when the event does not bubble.
+    pub fn composed(dom: &Dom, target: NodeId, event: &mut Event) -> Self {
+        let path = compute_composed_event_path_with_related(dom, target, event.related_target, event.composed);
+        event.target = path.last().map(|s| s.target);
+        event.related_target = path.last().and_then(|s| s.related_target);
+        // WHATWG DOM §2.9 clearTargets is decided before any listener runs.
+        let in_shadow = |n| dom.shadow_host(dom.subtree_root(n)).is_some();
+        let final_targets = if event.target.is_some_and(in_shadow) || event.related_target.is_some_and(in_shadow) {
+            (None, None)
+        } else {
+            (event.target, event.related_target)
+        };
+        Self { path, step: 0, bubbles: event.bubbles, snapshot: Vec::new(), final_targets }
+    }
+
+    /// The frozen path for `composedPath()`, in target-to-root order.
+    pub fn path(&self) -> &[EventPathStep] {
+        &self.path
     }
 
     /// The next listener to call, or `None` once the dispatch is over. The
@@ -386,52 +327,39 @@ impl EventDispatch {
     /// the event's flags, and then calls `next` again.
     pub fn next(&mut self, dom: &mut Dom, event: &mut Event) -> Option<Invocation> {
         event.in_passive_listener = false;
-        loop {
-            if !event.immediate_propagation_stopped {
-                while self.snapshot_pos < self.snapshot.len() {
-                    let listener = self.snapshot[self.snapshot_pos].clone();
-                    self.snapshot_pos += 1;
-                    let (node, phase, _, target, related) = self.steps[self.step - 1];
-                    // A listener removed since the snapshot does not run.
-                    if !dom.events.has_listener(node, &listener) {
-                        continue;
+        let len = self.path.len();
+        while self.step < 2 * len && !event.immediate_propagation_stopped {
+            let capture = self.step < len;
+            let index = if capture { len - 1 - self.step } else { self.step - len };
+            let step = self.path[index];
+            let at_target = step.node == step.target;
+            if self.snapshot.is_empty() {
+                if event.propagation_stopped { break; }
+                if capture || at_target || self.bubbles {
+                    if let Some(list) = dom.events.listeners.get(&step.node) {
+                        self.snapshot.extend(list.iter().enumerate().rev()
+                            .filter(|(_, l)| l.options.capture == capture && l.event_type == event.event_type)
+                            .map(|(i, l)| (i, l.serial)));
                     }
-                    if listener.options.once {
-                        dom.events.remove_listener(node, &listener.event_type, listener.id, listener.options.capture);
-                    }
-                    event.current_target = Some(node);
-                    event.phase = phase;
-                    event.in_passive_listener = listener.options.passive;
-                    event.target = Some(target);
-                    event.related_target = related;
-                    return Some(Invocation { listener: listener.id, current_target: node, phase, target });
                 }
             }
-            if self.step >= self.steps.len()
-                || event.immediate_propagation_stopped
-                || event.propagation_stopped
-            {
-                self.step = self.steps.len();
-                self.snapshot.clear();
-                self.snapshot_pos = 0;
-                event.current_target = None;
-                event.phase = EventPhase::None;
-                if self.clear_targets {
-                    event.target = None;
-                    event.related_target = None;
-                } else {
-                    event.target = self.final_target;
-                    event.related_target = self.final_related_target;
-                }
-                return None;
-            }
-            let (node, _, capture, target, related) = self.steps[self.step];
-            self.step += 1;
-            event.target = Some(target);
-            event.related_target = related;
-            self.snapshot = dom.events.listeners_for(node, &event.event_type, capture);
-            self.snapshot_pos = 0;
+            let pending = self.snapshot.pop();
+            if self.snapshot.is_empty() { self.step += 1; }
+            let Some((index, serial)) = pending else { continue };
+            let Some((listener, options)) = dom.events.listener_for_call(step.node, index, serial) else { continue };
+            let phase = if at_target { EventPhase::AtTarget } else if capture { EventPhase::Capturing } else { EventPhase::Bubbling };
+            event.current_target = Some(step.node);
+            event.phase = phase;
+            event.in_passive_listener = options.passive;
+            event.target = Some(step.target);
+            event.related_target = step.related_target;
+            return Some(Invocation { listener, current_target: step.node, phase, target: step.target });
         }
+        self.step = 2 * len;
+        event.current_target = None;
+        event.phase = EventPhase::None;
+        (event.target, event.related_target) = self.final_targets;
+        None
     }
 }
 
@@ -472,13 +400,13 @@ pub enum MutationKind {
 
 /// One recorded mutation, after the DOM standard's `MutationRecord`.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct MutationRecord {
+pub struct MutationRecord<N = NodeId> {
     pub kind: MutationKind,
-    pub target: NodeId,
-    pub added_nodes: Vec<NodeId>,
-    pub removed_nodes: Vec<NodeId>,
-    pub previous_sibling: Option<NodeId>,
-    pub next_sibling: Option<NodeId>,
+    pub target: N,
+    pub added_nodes: Vec<N>,
+    pub removed_nodes: Vec<N>,
+    pub previous_sibling: Option<N>,
+    pub next_sibling: Option<N>,
     pub attribute_name: Option<String>,
     /// Namespace of the changed attribute when it belongs to a foreign namespace.
     pub attribute_namespace: Option<AttrNamespace>,
@@ -503,73 +431,108 @@ impl MutationRecord {
     }
 }
 
+impl<N: Copy> MutationRecord<N> {
+    /// A queued record must never name the next occupant of a freed slot.
+    fn map_nodes<T>(&self, mut map: impl FnMut(N) -> Option<T>, wants_old: bool) -> Option<MutationRecord<T>> {
+        Some(MutationRecord {
+            kind: self.kind,
+            target: map(self.target)?,
+            added_nodes: self.added_nodes.iter().copied().filter_map(&mut map).collect(),
+            removed_nodes: self.removed_nodes.iter().copied().filter_map(&mut map).collect(),
+            previous_sibling: self.previous_sibling.and_then(&mut map),
+            next_sibling: self.next_sibling.and_then(map),
+            attribute_name: self.attribute_name.clone(),
+            attribute_namespace: self.attribute_namespace,
+            old_value: if wants_old { self.old_value.clone() } else { None },
+        })
+    }
+}
+
 #[derive(Debug)]
 struct Observer {
     id: ObserverId,
-    registrations: Vec<(NodeId, MutationObserverInit)>,
-    /// Transient registered observers attached on node removal (WHATWG DOM §4.3.2):
-    /// `(transient_target, source_registration_target, init)`.
-    transient_registrations: Vec<(NodeId, NodeId, MutationObserverInit)>,
-    records: Vec<MutationRecord>,
+    serial: u64,
+    registrations: HashMap<NodeId, MutationObserverInit, NodeIdHashBuilder>,
+    /// Removed subtree root -> source registrations. Removing a sibling
+    /// only looks up the old parent's ancestors, never the earlier siblings.
+    transient: HashMap<NodeId, Vec<NodeId>, NodeIdHashBuilder>,
+    records: Vec<MutationRecord<NodeHandle>>,
+}
+
+impl Observer {
+    fn pending(&self) -> bool {
+        !self.records.is_empty() || !self.transient.is_empty()
+    }
+
+    fn remove_source(&mut self, source: NodeId) {
+        self.transient.retain(|_, sources| {
+            sources.retain(|&s| s != source);
+            !sources.is_empty()
+        });
+    }
+
+    fn sources(&self, node: NodeId) -> impl Iterator<Item = (NodeId, &MutationObserverInit)> {
+        std::iter::once(node).chain(self.transient.get(&node).into_iter().flatten().copied())
+            .filter_map(|src| Some((src, self.registrations.get(&src)?)))
+    }
 }
 
 /// Listener and observer storage of a [`Dom`].
 #[derive(Debug, Default)]
 pub(crate) struct EventState {
-    listeners: HashMap<NodeId, Vec<Listener>>,
+    listeners: HashMap<NodeId, Vec<Listener>, NodeIdHashBuilder>,
     next_listener_serial: u64,
-    /// In the order the observers first registered.
+    /// Sorted by id for lookups during delivery. Registration order is kept by serial.
     observers: Vec<Observer>,
+    next_observer_serial: u64,
 }
 
 impl EventState {
+    fn observer_index(&self, id: ObserverId) -> Result<usize, usize> {
+        self.observers.binary_search_by_key(&id, |o| o.id)
+    }
+
     /// True when a mutation has to build a record at all.
     pub(crate) fn has_observers(&self) -> bool {
         self.observers
             .iter()
-            .any(|o| !o.registrations.is_empty() || !o.transient_registrations.is_empty())
+            .any(|o| !o.registrations.is_empty())
     }
 
-    fn has_listener(&self, node: NodeId, listener: &Listener) -> bool {
-        self.listeners
-            .get(&node)
-            .is_some_and(|list| list.iter().any(|l| l.serial == listener.serial))
+    fn listener_for_call(&mut self, node: NodeId, index: usize, serial: u64) -> Option<(ListenerId, ListenerOptions)> {
+        let list = self.listeners.get(&node)?;
+        // Usually the position is unchanged. Earlier removals can shift a live
+        // listener left. A remove and re-add never keeps the original serial.
+        let pos = if list.get(index).is_some_and(|l| l.serial == serial) {
+            index
+        } else {
+            list.iter().position(|l| l.serial == serial)?
+        };
+        let (id, options) = (list[pos].id, list[pos].options);
+        if options.once { self.remove_at(node, pos); }
+        Some((id, options))
     }
 
     fn remove_listener(&mut self, node: NodeId, event_type: &str, id: ListenerId, capture: bool) -> bool {
-        let Some(list) = self.listeners.get_mut(&node) else {
-            return false;
-        };
-        let Some(pos) = list
-            .iter()
-            .position(|l| l.id == id && l.options.capture == capture && l.event_type == event_type)
-        else {
-            return false;
-        };
-        list.remove(pos);
-        if list.is_empty() {
-            self.listeners.remove(&node);
-        }
+        let Some(list) = self.listeners.get(&node) else { return false };
+        let Some(pos) = list.iter().position(|l| l.id == id && l.options.capture == capture && l.event_type == event_type)
+        else { return false };
+        self.remove_at(node, pos);
         true
     }
 
-    fn listeners_for(&self, node: NodeId, event_type: &str, capture: bool) -> Vec<Listener> {
-        match self.listeners.get(&node) {
-            Some(list) => list
-                .iter()
-                .filter(|l| l.options.capture == capture && l.event_type == event_type)
-                .cloned()
-                .collect(),
-            None => Vec::new(),
-        }
+    fn remove_at(&mut self, node: NodeId, pos: usize) {
+        let list = self.listeners.get_mut(&node).unwrap();
+        list.remove(pos);
+        if list.is_empty() { self.listeners.remove(&node); }
     }
 
     /// Drops everything stored for a node that is being freed.
     pub(crate) fn forget_node(&mut self, node: NodeId) {
         self.listeners.remove(&node);
         for observer in &mut self.observers {
-            observer.registrations.retain(|(n, _)| *n != node);
-            observer.transient_registrations.retain(|(t, src, _)| *t != node && *src != node);
+            observer.transient.remove(&node);
+            if observer.registrations.remove(&node).is_some() { observer.remove_source(node); }
         }
     }
 }
@@ -611,9 +574,19 @@ impl Dom {
         self.events.remove_listener(node, event_type, listener, capture)
     }
 
+    /// Whether a node has a listener for this type in either phase.
+    pub fn has_event_listener(&self, node: NodeId, event_type: &str) -> bool {
+        self.events.listeners.get(&node).is_some_and(|list| list.iter().any(|l| l.event_type == event_type))
+    }
+
     /// Every listener id stored on a node, for the runtime's GC tracing.
     pub fn listener_ids(&self, node: NodeId) -> Vec<ListenerId> {
-        self.events.listeners.get(&node).map(|l| l.iter().map(|l| l.id).collect()).unwrap_or_default()
+        self.iter_listener_ids(node).collect()
+    }
+
+    /// The registered listeners in order, while the caller cannot run script.
+    pub fn iter_listener_ids(&self, node: NodeId) -> impl Iterator<Item = ListenerId> + Clone + '_ {
+        self.events.listeners.get(&node).into_iter().flatten().map(|l| l.id)
     }
 
     /// The nodes that hold at least one listener, for the runtime's GC roots.
@@ -621,31 +594,36 @@ impl Dom {
         self.events.listeners.keys().copied().collect()
     }
 
+    /// The listener roots of a document, including its shadow trees and
+    /// template contents. Check each node once, without copying its list.
+    pub fn listeners_in_document(&self, doc: NodeId) -> impl Iterator<Item = ListenerId> + '_ {
+        self.events.listeners.iter().filter(move |&(&n, _)| self.is_in_document(doc, n))
+            .flat_map(|(_, list)| list.iter().map(|l| l.id))
+    }
+
     /// Starts or replaces an observer's registration on a node.
     pub fn observe(&mut self, observer: ObserverId, target: NodeId, init: MutationObserverInit) {
         if self.node(target).is_none() {
             return;
         }
-        let pos = match self.events.observers.iter().position(|o| o.id == observer) {
-            Some(pos) => pos,
-            None => {
-                self.events.observers.push(Observer {
+        let pos = match self.events.observer_index(observer) {
+            Ok(pos) => pos,
+            Err(pos) => {
+                self.events.observers.insert(pos, Observer {
                     id: observer,
-                    registrations: Vec::new(),
-                    transient_registrations: Vec::new(),
+                    serial: self.events.next_observer_serial,
+                    registrations: HashMap::default(),
+                    transient: HashMap::default(),
                     records: Vec::new(),
                 });
-                self.events.observers.len() - 1
+                self.events.next_observer_serial = self.events.next_observer_serial.wrapping_add(1);
+                pos
             }
         };
         let obs = &mut self.events.observers[pos];
         // WHATWG DOM §4.3.2 observe step 7.1: re-observing removes transient
         // registrations sourced from this target's prior registration.
-        obs.transient_registrations.retain(|(_, src, _)| *src != target);
-        match obs.registrations.iter_mut().find(|(n, _)| *n == target) {
-            Some(existing) => existing.1 = init,
-            None => obs.registrations.push((target, init)),
-        }
+        if obs.registrations.insert(target, init).is_some() { obs.remove_source(target); }
     }
 
     /// Attaches transient registered observers to `removed` for every observer
@@ -659,81 +637,78 @@ impl Dom {
         let ancestors: Vec<NodeId> =
             std::iter::once(old_parent).chain(self.ancestors(old_parent)).collect();
         for observer in &mut self.events.observers {
-            let mut added: Vec<(NodeId, NodeId, MutationObserverInit)> = Vec::new();
-            let push_unique = |added: &mut Vec<(NodeId, NodeId, MutationObserverInit)>,
-                               existing: &[(NodeId, NodeId, MutationObserverInit)],
-                               src: NodeId,
-                               init: &MutationObserverInit| {
-                if !existing.iter().any(|(t, s, _)| *t == removed && *s == src)
-                    && !added.iter().any(|(t, s, _)| *t == removed && *s == src)
-                {
-                    added.push((removed, src, init.clone()));
-                }
-            };
-            for (node, init) in &observer.registrations {
-                if init.subtree && ancestors.contains(node) {
-                    push_unique(&mut added, &observer.transient_registrations, *node, init);
+            let mut sources = Vec::new();
+            for &ancestor in &ancestors {
+                for (src, init) in observer.sources(ancestor) {
+                    if init.subtree && !sources.contains(&src) { sources.push(src); }
                 }
             }
-            for (t, src, init) in &observer.transient_registrations {
-                if init.subtree && ancestors.contains(t) {
-                    push_unique(&mut added, &observer.transient_registrations, *src, init);
-                }
+            if sources.is_empty() { continue; }
+            let existing = observer.transient.entry(removed).or_default();
+            for src in sources {
+                if !existing.contains(&src) { existing.push(src); }
             }
-            observer.transient_registrations.extend(added);
         }
     }
 
     /// Removes all transient registered observers belonging to `observer`
     /// (WHATWG DOM §4.3.3 "notify mutation observers").
     pub fn clear_transient_observers(&mut self, observer: ObserverId) {
-        if let Some(obs) = self.events.observers.iter_mut().find(|o| o.id == observer) {
-            obs.transient_registrations.clear();
+        if let Ok(index) = self.events.observer_index(observer) {
+            self.events.observers[index].transient.clear();
         }
     }
 
     /// Removes all transient registered observers across every observer.
     pub fn clear_all_transient_observers(&mut self) {
         for obs in &mut self.events.observers {
-            obs.transient_registrations.clear();
+            obs.transient.clear();
         }
     }
 
     /// Ends all of an observer's registrations and drops its pending records.
     pub fn disconnect_observer(&mut self, observer: ObserverId) {
-        self.events.observers.retain(|o| o.id != observer);
+        if let Ok(index) = self.events.observer_index(observer) {
+            self.events.observers.remove(index);
+        }
     }
 
     /// Hands out and clears an observer's pending records.
     pub fn take_mutation_records(&mut self, observer: ObserverId) -> Vec<MutationRecord> {
-        match self.events.observers.iter_mut().find(|o| o.id == observer) {
-            Some(o) => std::mem::take(&mut o.records),
-            None => Vec::new(),
-        }
+        let Ok(index) = self.events.observer_index(observer) else { return Vec::new() };
+        std::mem::take(&mut self.events.observers[index].records).into_iter()
+            .filter_map(|record| record.map_nodes(|handle| self.resolve(handle), true)).collect()
+    }
+
+    /// A removed subtree can have transient registrations even without a childList record.
+    pub fn has_pending_mutations(&self) -> bool {
+        self.events.observers.iter().any(Observer::pending)
+    }
+
+    /// Does this observer have records or transient registrations awaiting delivery?
+    pub fn observer_pending(&self, id: ObserverId) -> bool {
+        self.events.observer_index(id).is_ok_and(|i| self.events.observers[i].pending())
     }
 
     /// The observers that have records waiting, in registration order.
     pub fn observers_with_records(&self) -> Vec<ObserverId> {
-        self.events.observers.iter().filter(|o| !o.records.is_empty()).map(|o| o.id).collect()
+        let mut pending: Vec<_> = self.events.observers.iter().filter(|o| !o.records.is_empty()).collect();
+        pending.sort_unstable_by_key(|o| o.serial);
+        pending.into_iter().map(|o| o.id).collect()
     }
 
     /// Queues a record to every observer watching its target. Costs one walk
     /// up from the target per call, and only runs while observers exist.
+    /// Character data is queued before editing, with the old text still in the node.
     pub(crate) fn queue_mutation(&mut self, record: MutationRecord) {
         let ancestors: Vec<NodeId> =
             std::iter::once(record.target).chain(self.ancestors(record.target)).collect();
-        for observer in &mut self.events.observers {
+        for i in 0..self.events.observers.len() {
+            let observer = &self.events.observers[i];
             let mut interested = false;
             let mut wants_old = false;
-            let regs = observer
-                .registrations
-                .iter()
-                .map(|(n, init)| (*n, init))
-                .chain(observer.transient_registrations.iter().map(|(n, _, init)| (*n, init)));
-            for (node, init) in regs {
-                if node != record.target && !(init.subtree && ancestors.contains(&node)) {
-                    continue;
-                }
+            for (node, init) in ancestors.iter().flat_map(|&node| observer.sources(node).map(move |(_, init)| (node, init))) {
+                if node != record.target && !init.subtree { continue; }
                 let matches = match record.kind {
                     MutationKind::ChildList => init.child_list,
                     MutationKind::CharacterData => init.character_data,
@@ -759,12 +734,38 @@ impl Dom {
                 };
             }
             if interested {
-                let mut record = record.clone();
-                if !wants_old {
-                    record.old_value = None;
+                if let Some(mut pending) = record.map_nodes(|id| self.handle(id), wants_old) {
+                    if wants_old && record.kind == MutationKind::CharacterData {
+                        pending.old_value = self.character_data(record.target).map(str::to_owned);
+                    }
+                    self.events.observers[i].records.push(pending);
                 }
-                observer.records.push(record);
             }
         }
     }
+}
+
+#[test]
+fn pending_observers_keep_registration_order_and_transient_state() {
+    let (mut dom, doc) = crate::HtmlParser::parse_document("<div id=a><span id=b></span></div>");
+    let a = dom.get_element_by_id(doc, "a").unwrap();
+    let b = dom.get_element_by_id(doc, "b").unwrap();
+    let [first, second] = [ObserverId(8), ObserverId(3)];
+    let opts = MutationObserverInit { attributes: true, subtree: true, ..Default::default() };
+    dom.observe(first, a, opts.clone());
+    dom.observe(second, a, opts.clone());
+    dom.detach_with_transient(b);
+    assert!(dom.observers_with_records().is_empty());
+    assert!(dom.observer_pending(first) && dom.observer_pending(second));
+    dom.set_attr(b, "class", "x");
+    assert_eq!(dom.observers_with_records(), [first, second]);
+    assert_eq!(dom.take_mutation_records(first).len(), 1);
+    assert!(dom.observer_pending(first));
+    dom.observe(first, a, opts.clone());
+    assert!(!dom.observer_pending(first));
+    dom.disconnect_observer(second);
+    assert!(!dom.has_pending_mutations());
+    dom.observe(second, a, opts);
+    dom.set_attr(a, "class", "y");
+    assert_eq!(dom.observers_with_records(), [first, second]);
 }

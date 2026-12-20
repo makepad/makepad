@@ -17,7 +17,7 @@
 
 use makepad_svg::filter::{parse_filter_list, CssFilterOp, SvgFilterStep};
 use makepad_web_css::Filter;
-use makepad_web_types::{BorderRadii, Color, DisplayItem, Rect, Size, SvgHandle};
+use makepad_web_types::{BorderRadii, Color, DisplayItem, PushFilterData, Rect, Size, SvgFilterData, SvgHandle};
 
 /// Tiles filtered one by one before a spreading chain filters the whole layer instead.
 const MAX_SEPARATE_TILES: usize = 256;
@@ -93,9 +93,8 @@ fn css_filter(op: CssFilterOp) -> Filter {
 /// The geometry of a background fill: its painted rectangle and corners, one tile, its pitch.
 fn fill_geometry(item: &DisplayItem) -> Option<(Rect, BorderRadii, Rect, Size)> {
     match item {
-        DisplayItem::FillGradient { rect, radii, tile, pitch, .. } | DisplayItem::FillImage { rect, radii, tile, pitch, .. } => {
-            Some((*rect, *radii, *tile, *pitch))
-        }
+        DisplayItem::FillGradient(g) => Some((g.rect, g.radii, g.tile, g.pitch)),
+        DisplayItem::FillImage(f) => Some((f.rect, f.radii, f.tile, f.pitch)),
         _ => None,
     }
 }
@@ -103,8 +102,10 @@ fn fill_geometry(item: &DisplayItem) -> Option<(Rect, BorderRadii, Rect, Size)> 
 /// `item` painting only the one tile `t`.
 fn single_tile(item: &DisplayItem, t: Rect) -> DisplayItem {
     let mut one = item.clone();
-    if let DisplayItem::FillGradient { rect, radii, tile, pitch, .. } | DisplayItem::FillImage { rect, radii, tile, pitch, .. } = &mut one {
-        (*rect, *radii, *tile, *pitch) = (t, BorderRadii::ZERO, t, Size::ZERO);
+    match &mut one {
+        DisplayItem::FillGradient(g) => (g.rect, g.radii, g.tile, g.pitch) = (t, BorderRadii::ZERO, t, Size::ZERO),
+        DisplayItem::FillImage(f) => (f.rect, f.radii, f.tile, f.pitch) = (t, BorderRadii::ZERO, t, Size::ZERO),
+        _ => {}
     }
     one
 }
@@ -140,9 +141,9 @@ pub(crate) fn push_filtered(item: DisplayItem, filters: &str, current: Color, ou
     let spreads = references || css.iter().any(|f| matches!(f, Filter::Blur(_) | Filter::DropShadow { .. }));
     let ops = crate::effects::filter_ops(&css);
     let push = |bounds: Rect| if references {
-        DisplayItem::PushSvgFilter { bounds, bbox: bounds, svg: SvgHandle::DOC_DEFS, filter: filters.to_owned(), current_color: current }
+        DisplayItem::from(SvgFilterData { bounds, bbox: bounds, svg: SvgHandle::DOC_DEFS, filter: filters.to_owned(), current_color: current })
     } else {
-        DisplayItem::PushFilter { bounds, ops: ops.clone() }
+        DisplayItem::from(PushFilterData { bounds, ops: ops.clone() })
     };
     let xs = tile_starts(tile.x, tile.width, pitch.width, rect.x, rect.right());
     let ys = tile_starts(tile.y, tile.height, pitch.height, rect.y, rect.bottom());
@@ -200,22 +201,22 @@ mod tests {
         let paint = |css: &str, size: Option<f32>| {
             let mut style = ComputedStyle::default();
             let bs = &mut style.box_style;
-            bs.background_images = vec![BackgroundImage::Gradient(Gradient {
+            bs.paint_mut().background_images = vec![BackgroundImage::Gradient(Gradient {
                 shape: GradientShape::Linear { angle_deg: 180.0 }, repeating: false, stops: vec![red.clone(), red.clone()],
             })];
             if let Some(w) = size {
-                bs.background_sizes[0] = BackgroundSize::Explicit(LengthOrAuto::px(w), LengthOrAuto::px(8.0));
-                bs.background_repeats[0] = BackgroundRepeat { x: RepeatAxis::NoRepeat, y: RepeatAxis::NoRepeat };
+                bs.paint_mut().background_sizes[0] = BackgroundSize::Explicit(LengthOrAuto::px(w), LengthOrAuto::px(8.0));
+                bs.paint_mut().background_repeats[0] = BackgroundRepeat { x: RepeatAxis::NoRepeat, y: RepeatAxis::NoRepeat };
             }
             bs.ext.get_or_insert_with(Default::default).set_extra(PropId::BackgroundImage, Some(css.into()));
             let rect = Rect::new(0.0, 0.0, 8.0, 8.0);
             let mut items = Vec::new();
-            paint_background(&style, rect, rect, BgContext { fixed_origin: None, local: None, text_clip: None }, &mut items);
-            let list = DisplayList { viewport: Size::new(8.0, 8.0), background: Color::WHITE, content_size: Size::ZERO, items: items.clone() };
+            paint_background(&style, rect, rect, BgContext { fixed_origin: None, local: None, text_mask: None }, &mut items);
+            let list = DisplayList { viewport: Size::new(8.0, 8.0), background: Color::WHITE, content_size: Size::ZERO, items: items.clone(), ..Default::default() };
             (items, rasterize_display_list(&list, &SoftwareResources::default()))
         };
         let (items, fb) = paint("filter(linear-gradient(rgb(255, 0, 0), rgb(255, 0, 0)), invert(1))", None);
-        assert!(matches!(items.as_slice(), [DisplayItem::PushFilter { .. }, DisplayItem::FillGradient { .. }, DisplayItem::PopFilter]),
+        assert!(matches!(items.as_slice(), [DisplayItem::PushFilter(_), DisplayItem::FillGradient(_), DisplayItem::PopFilter]),
             "a pointwise chain wraps the whole layer once: {items:?}");
         assert_eq!(fb.pixel(4, 4), Color::rgb(0, 255, 255), "invert(1) turns the red gradient cyan");
         let (items, fb) = paint("filter(linear-gradient(red, red), drop-shadow(4px 0px 0px blue))", Some(4.0));
@@ -224,6 +225,6 @@ mod tests {
         assert_eq!(fb.pixel(1, 4), Color::rgb(255, 0, 0), "the tile keeps its own colour");
         assert_eq!(fb.pixel(6, 4), Color::WHITE, "the shadow stays inside the filtered image's 4px tile");
         let (items, _) = paint("linear-gradient(red, red)", None);
-        assert!(matches!(items.as_slice(), [DisplayItem::FillGradient { .. }]), "a plain gradient is not wrapped: {items:?}");
+        assert!(matches!(items.as_slice(), [DisplayItem::FillGradient(_)]), "a plain gradient is not wrapped: {items:?}");
     }
 }

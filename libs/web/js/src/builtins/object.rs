@@ -21,8 +21,8 @@ pub(super) fn install(vm: &mut Vm) {
             ("getOwnPropertyDescriptors", 1, get_own_property_descriptors),
             ("defineProperties", 2, define_properties),
             ("keys", 1, keys),
-            ("values", 1, values),
-            ("entries", 1, entries),
+            ("values", 1, |cx, _, args| values_or_entries(cx, arg(args, 0), false)),
+            ("entries", 1, |cx, _, args| values_or_entries(cx, arg(args, 0), true)),
             ("assign", 2, assign),
             ("create", 2, create),
             ("getPrototypeOf", 1, get_prototype_of),
@@ -30,10 +30,10 @@ pub(super) fn install(vm: &mut Vm) {
             ("defineProperty", 3, define_property),
             ("getOwnPropertyDescriptor", 2, get_own_property_descriptor),
             ("getOwnPropertyNames", 1, get_own_property_names),
-            ("freeze", 1, freeze),
-            ("isFrozen", 1, is_frozen),
-            ("seal", 1, seal),
-            ("isSealed", 1, is_sealed),
+            ("freeze", 1, |cx, _, args| set_integrity(cx, arg(args, 0), true)),
+            ("isFrozen", 1, |cx, _, args| test_integrity(cx, arg(args, 0), true)),
+            ("seal", 1, |cx, _, args| set_integrity(cx, arg(args, 0), false)),
+            ("isSealed", 1, |cx, _, args| test_integrity(cx, arg(args, 0), false)),
             ("preventExtensions", 1, prevent_extensions),
             ("isExtensible", 1, is_extensible),
             ("is", 2, is),
@@ -50,10 +50,10 @@ pub(super) fn install(vm: &mut Vm) {
             ("toString", 0, to_string),
             ("toLocaleString", 0, to_locale_string),
             ("valueOf", 0, value_of),
-            ("__defineGetter__", 2, define_getter),
-            ("__defineSetter__", 2, define_setter),
-            ("__lookupGetter__", 1, lookup_getter),
-            ("__lookupSetter__", 1, lookup_setter),
+            ("__defineGetter__", 2, |cx, this, args| define_legacy_accessor(cx, this, args, true)),
+            ("__defineSetter__", 2, |cx, this, args| define_legacy_accessor(cx, this, args, false)),
+            ("__lookupGetter__", 1, |cx, this, args| lookup_legacy_accessor(cx, this, args, true)),
+            ("__lookupSetter__", 1, |cx, this, args| lookup_legacy_accessor(cx, this, args, false)),
         ],
     );
     let get = vm.new_native_fn("get __proto__", 0, proto_getter, false);
@@ -128,14 +128,6 @@ fn values_or_entries(cx: &mut JsContext<'_>, arg: JsValue, entries: bool) -> JsR
     Ok(JsValue::from_obj(cx.vm.new_array(out)))
 }
 
-fn values(cx: &mut JsContext<'_>, _: JsValue, args: &[JsValue]) -> JsResult<JsValue> {
-    values_or_entries(cx, arg(args, 0), false)
-}
-
-fn entries(cx: &mut JsContext<'_>, _: JsValue, args: &[JsValue]) -> JsResult<JsValue> {
-    values_or_entries(cx, arg(args, 0), true)
-}
-
 fn assign(cx: &mut JsContext<'_>, _this: JsValue, args: &[JsValue]) -> JsResult<JsValue> {
     let target = cx.to_object(arg(args, 0))?;
     let target_val = cx.root(JsValue::from_obj(target));
@@ -162,7 +154,13 @@ fn assign(cx: &mut JsContext<'_>, _this: JsValue, args: &[JsValue]) -> JsResult<
     Ok(target_val)
 }
 
-fn create(cx: &mut JsContext<'_>, _this: JsValue, args: &[JsValue]) -> JsResult<JsValue> {
+pub(super) fn plain_create(vm: &mut Vm, _: JsValue, args: &[JsValue]) -> Option<JsValue> {
+    let proto = arg(args, 0);
+    if !arg(args, 1).is_undefined() || !(proto.is_null() || proto.is_object()) { return None; }
+    Some(JsValue::from_obj(vm.alloc_object(proto.as_obj(), ObjectKind::Ordinary)))
+}
+
+pub(super) fn create(cx: &mut JsContext<'_>, _this: JsValue, args: &[JsValue]) -> JsResult<JsValue> {
     let proto = arg(args, 0);
     if !proto.is_object() && !proto.is_null() {
         return Err(cx.vm.type_error("Object prototype may only be an Object or null"));
@@ -184,10 +182,11 @@ fn get_prototype_of(cx: &mut JsContext<'_>, _this: JsValue, args: &[JsValue]) ->
     Ok(proto.map_or(JsValue::NULL, JsValue::from_obj))
 }
 
-/// Sets `obj`'s prototype unless that would make the chain circular.
+/// Sets `obj`'s prototype unless it is immutable or the chain would become
+/// circular.
 pub(crate) fn ordinary_set_proto(vm: &mut Vm, obj: ObjId, proto: Option<ObjId>) -> bool {
     if vm.heap.obj(obj).proto() == proto { return true; }
-    if obj == vm.realm.object_proto || !vm.heap.obj(obj).extensible() { return false; }
+    if !vm.heap.obj(obj).extensible() || vm.has_immutable_prototype(obj) { return false; }
     let mut cur = proto;
     while let Some(p) = cur {
         if p == obj { return false; }
@@ -200,7 +199,7 @@ pub(crate) fn ordinary_set_proto(vm: &mut Vm, obj: ObjId, proto: Option<ObjId>) 
 
 fn set_proto(cx: &mut JsContext<'_>, obj: ObjId, proto: JsValue) -> JsResult<()> {
     if cx.mop_set_proto(obj, proto.as_obj())? { return Ok(()); }
-    let msg = if !cx.vm.is_proxy(obj) && cx.vm.heap.obj(obj).extensible() {
+    let msg = if !cx.vm.is_proxy(obj) && cx.vm.heap.obj(obj).extensible() && !cx.vm.has_immutable_prototype(obj) {
         "Cyclic __proto__ value"
     } else { "Cannot set prototype" };
     Err(cx.vm.type_error(msg))
@@ -364,6 +363,14 @@ pub(crate) fn ordinary_define_own_prop(cx: &mut JsContext<'_>, obj: ObjId, key: 
     Ok(cx.vm.define_own(obj, key, slot, PropFlags(flags)))
 }
 
+impl JsContext<'_> {
+    /// `CreateDataPropertyOrThrow(obj, key, value)`.
+    pub fn create_data_property_or_throw(&mut self, obj: ObjId, key: Atom, value: JsValue) -> JsResult<()> {
+        let d = PropDesc { value: Some(value), writable: Some(true), enumerable: Some(true), configurable: Some(true), get: None, set: None };
+        define_or_throw(self, obj, key, d)
+    }
+}
+
 fn define_or_throw(cx: &mut JsContext<'_>, obj: ObjId, key: Atom, d: PropDesc) -> JsResult<()> {
     if cx.mop_define_own_prop(obj, key, d)? { return Ok(()); }
     let name = cx.vm.atoms.to_rc(key);
@@ -410,7 +417,6 @@ pub(crate) fn lock(vm: &mut Vm, obj: ObjId, freeze: bool) {
             }
         }
     }
-    let is_proto = vm.heap.obj(obj).is_proto();
     let dict = vm.to_dictionary(obj);
     let count = vm.heap.shapes.get(dict).props.len();
     for i in 0..count {
@@ -429,9 +435,7 @@ pub(crate) fn lock(vm: &mut Vm, obj: ObjId, freeze: bool) {
             array.length_writable = false;
         }
     }
-    if is_proto {
-        vm.bump_proto_epoch();
-    }
+    vm.slots_changed(obj);
 }
 
 /// Freezing a mapped `arguments` object fixes each index at its
@@ -468,9 +472,19 @@ fn is_locked(vm: &Vm, obj: ObjId, frozen: bool) -> bool {
     vm.heap.shapes.get(o.shape()).props.iter().all(|p| vm.atoms.is_private(p.atom) || (!p.flags.configurable() && !(frozen && p.flags.writable())))
 }
 
-fn set_integrity(cx: &mut JsContext<'_>, o: ObjId, frozen: bool) -> JsResult<()> {
-    if !cx.mop_prevent_extensions(o)? { return Err(cx.vm.type_error("Cannot prevent extensions")); }
-    if !cx.vm.is_proxy(o) && !cx.vm.is_module_ns(o) { lock(cx.vm, o, frozen); return Ok(()); }
+fn set_integrity(cx: &mut JsContext<'_>, v: JsValue, frozen: bool) -> JsResult<JsValue> {
+    let Some(o) = v.as_obj() else { return Ok(v) };
+    let nonempty_view = has_typed_elements(cx.vm, o);
+    let prevented = cx.mop_prevent_extensions(o)?;
+    if nonempty_view {
+        let message = if frozen { "Cannot freeze a nonempty typed array" } else { "Cannot seal a nonempty typed array" };
+        return Err(cx.vm.type_error(message));
+    }
+    if !prevented { return Err(cx.vm.type_error("Cannot prevent extensions")); }
+    if !cx.vm.is_proxy(o) && !cx.vm.is_module_ns(o) {
+        lock(cx.vm, o, frozen);
+        return Ok(v);
+    }
     let keys = cx.mop_own_keys(o)?;
     cx.root_atoms(&keys);
     for k in keys {
@@ -482,7 +496,7 @@ fn set_integrity(cx: &mut JsContext<'_>, o: ObjId, frozen: bool) -> JsResult<()>
         }
         define_or_throw(cx, o, k, d)?;
     }
-    Ok(())
+    Ok(v)
 }
 
 fn test_integrity(cx: &mut JsContext<'_>, v: JsValue, frozen: bool) -> JsResult<JsValue> {
@@ -500,36 +514,6 @@ fn test_integrity(cx: &mut JsContext<'_>, v: JsValue, frozen: bool) -> JsResult<
     Ok(JsValue::TRUE)
 }
 
-fn freeze(cx: &mut JsContext<'_>, _this: JsValue, args: &[JsValue]) -> JsResult<JsValue> {
-    if let Some(o) = arg(args, 0).as_obj() {
-        if has_typed_elements(cx.vm, o) {
-            cx.mop_prevent_extensions(o)?;
-            return Err(cx.vm.type_error("Cannot freeze a nonempty typed array"));
-        }
-        set_integrity(cx, o, true)?;
-    }
-    Ok(arg(args, 0))
-}
-
-fn is_frozen(cx: &mut JsContext<'_>, _this: JsValue, args: &[JsValue]) -> JsResult<JsValue> {
-    test_integrity(cx, arg(args, 0), true)
-}
-
-fn seal(cx: &mut JsContext<'_>, _this: JsValue, args: &[JsValue]) -> JsResult<JsValue> {
-    if let Some(o) = arg(args, 0).as_obj() {
-        if has_typed_elements(cx.vm, o) {
-            cx.mop_prevent_extensions(o)?;
-            return Err(cx.vm.type_error("Cannot seal a nonempty typed array"));
-        }
-        set_integrity(cx, o, false)?;
-    }
-    Ok(arg(args, 0))
-}
-
-fn is_sealed(cx: &mut JsContext<'_>, _this: JsValue, args: &[JsValue]) -> JsResult<JsValue> {
-    test_integrity(cx, arg(args, 0), false)
-}
-
 fn prevent_extensions(cx: &mut JsContext<'_>, _this: JsValue, args: &[JsValue]) -> JsResult<JsValue> {
     if let Some(o) = arg(args, 0).as_obj() {
         if !cx.mop_prevent_extensions(o)? { return Err(cx.vm.type_error("Cannot prevent extensions")); }
@@ -542,7 +526,7 @@ fn is_extensible(cx: &mut JsContext<'_>, _this: JsValue, args: &[JsValue]) -> Js
     Ok(JsValue::from_bool(cx.mop_is_extensible(o)?))
 }
 
-fn is(cx: &mut JsContext<'_>, _this: JsValue, args: &[JsValue]) -> JsResult<JsValue> {
+pub(super) fn is(cx: &mut JsContext<'_>, _this: JsValue, args: &[JsValue]) -> JsResult<JsValue> {
     Ok(JsValue::from_bool(cx.vm.same_value(arg(args, 0), arg(args, 1))))
 }
 
@@ -553,7 +537,16 @@ fn has_own(cx: &mut JsContext<'_>, _this: JsValue, args: &[JsValue]) -> JsResult
     Ok(JsValue::from_bool(cx.mop_get_own_prop(obj, key)?.is_some()))
 }
 
-fn has_own_property(cx: &mut JsContext<'_>, this: JsValue, args: &[JsValue]) -> JsResult<JsValue> {
+pub(super) fn plain_has_own_property(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> Option<JsValue> {
+    let obj = this.as_obj()?;
+    // Exotic descriptors can trap or read mapped arguments on the VM stack.
+    let o = vm.heap.obj(obj);
+    if o.is_exotic() && !matches!(o.kind, ObjectKind::Array(_)) { return None; }
+    let key = arg(args, 0).lookup_key(&vm.heap, &vm.atoms)?;
+    Some(JsValue::from_bool(key.is_some_and(|k| vm.own_flags(obj, k).is_some())))
+}
+
+pub(super) fn has_own_property(cx: &mut JsContext<'_>, this: JsValue, args: &[JsValue]) -> JsResult<JsValue> {
     let k = cx.to_primitive(arg(args, 0), crate::value::Hint::String)?;
     let obj = cx.to_object(this)?;
     cx.root(JsValue::from_obj(obj));
@@ -634,14 +627,6 @@ fn define_legacy_accessor(cx: &mut JsContext<'_>, this: JsValue, args: &[JsValue
     Ok(JsValue::UNDEFINED)
 }
 
-fn define_getter(cx: &mut JsContext<'_>, this: JsValue, args: &[JsValue]) -> JsResult<JsValue> {
-    define_legacy_accessor(cx, this, args, true)
-}
-
-fn define_setter(cx: &mut JsContext<'_>, this: JsValue, args: &[JsValue]) -> JsResult<JsValue> {
-    define_legacy_accessor(cx, this, args, false)
-}
-
 /// Annex B `__lookupGetter__` / `__lookupSetter__` (§B.2.2.4-5): the first
 /// own property along the prototype chain decides.
 fn lookup_legacy_accessor(cx: &mut JsContext<'_>, this: JsValue, args: &[JsValue], is_getter: bool) -> JsResult<JsValue> {
@@ -660,14 +645,6 @@ fn lookup_legacy_accessor(cx: &mut JsContext<'_>, this: JsValue, args: &[JsValue
         if let Some(p) = cur { cx.root(JsValue::from_obj(p)); }
     }
     Ok(JsValue::UNDEFINED)
-}
-
-fn lookup_getter(cx: &mut JsContext<'_>, this: JsValue, args: &[JsValue]) -> JsResult<JsValue> {
-    lookup_legacy_accessor(cx, this, args, true)
-}
-
-fn lookup_setter(cx: &mut JsContext<'_>, this: JsValue, args: &[JsValue]) -> JsResult<JsValue> {
-    lookup_legacy_accessor(cx, this, args, false)
 }
 
 fn value_of(cx: &mut JsContext<'_>, this: JsValue, _args: &[JsValue]) -> JsResult<JsValue> {

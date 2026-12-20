@@ -9,7 +9,7 @@ pub(crate) use interp_fx::*;
 
 use makepad_web_css::layout_props::{AspectRatio, TrackBreadth, TrackEntry, TrackRepeat, TrackSize};
 use makepad_web_css::{
-    BoxShadow, CalcNode, ClipPath, LengthOrAuto, LengthPercentage, ShapeRadius, TransformOp,
+    BoxShadow, BoxStyle, CalcNode, ClipPath, LengthPercentage, ShapeRadius,
 };
 use makepad_web_types::Color;
 use std::sync::Arc;
@@ -20,42 +20,6 @@ pub(crate) fn lerp(a: f32, b: f32, p: f32) -> f32 {
         else if p == 1.0 { f64::from(b) }
         else { f64::from(a) * (1.0 - p) + f64::from(b) * p };
     if v.is_nan() { 0.0 } else { v.clamp(f64::from(f32::MIN), f64::from(f32::MAX)) as f32 }
-}
-
-// The transition sampler calls this entry point by its original name.
-pub(crate) use sample_special_length as nonfinite_length;
-
-/// Samples intrinsic sizing expressions and nonfinite numeric lengths.
-/// Transitions operate on computed endpoints (already range checked); an
-/// animation keyframe can retain infinity inside its interpolated calculation.
-pub(crate) fn sample_special_length(
-    prop: makepad_web_css::PropId, a: &makepad_web_css::ComputedStyle, b: &makepad_web_css::ComputedStyle,
-    p: f32, transition: bool, out: &mut makepad_web_css::ComputedStyle,
-) -> bool {
-    use makepad_web_css::PropId as P;
-    if crate::anim_extra::sample_size_basis(prop, a, b, p, transition, out) { return true; }
-    let (a, b, out) = (&a.box_style, &b.box_style, &mut out.box_style);
-    let (a, b, target, nonnegative) = match prop {
-        P::Left => (&a.inset.left, &b.inset.left, &mut out.inset.left, false),
-        P::Right => (&a.inset.right, &b.inset.right, &mut out.inset.right, false),
-        P::Top => (&a.inset.top, &b.inset.top, &mut out.inset.top, false),
-        P::Bottom => (&a.inset.bottom, &b.inset.bottom, &mut out.inset.bottom, false),
-        P::Width => (&a.width, &b.width, &mut out.width, true),
-        P::Height => (&a.height, &b.height, &mut out.height, true),
-        P::MinWidth => (&a.min_width, &b.min_width, &mut out.min_width, true),
-        P::MinHeight => (&a.min_height, &b.min_height, &mut out.min_height, true),
-        P::MaxWidth => (&a.max_width, &b.max_width, &mut out.max_width, true),
-        P::MaxHeight => (&a.max_height, &b.max_height, &mut out.max_height, true),
-        P::FlexBasis => (&a.flex_basis, &b.flex_basis, &mut out.flex_basis, true),
-        _ => return false,
-    };
-    let (LengthOrAuto::Length(LengthPercentage::Px(x)), LengthOrAuto::Length(LengthPercentage::Px(y))) = (a, b)
-        else { return false };
-    if x.is_finite() && y.is_finite() { return false; }
-    let endpoint = |v: f32| if !transition { v } else if v.is_nan() { 0. } else { v.clamp(f32::MIN, f32::MAX) };
-    let value = lerp(endpoint(*x), endpoint(*y), p);
-    *target = LengthOrAuto::px(if nonnegative { value.max(0.) } else { value });
-    true
 }
 
 pub(crate) fn positive(a: f32, b: f32, p: f32) -> f32 {
@@ -75,7 +39,20 @@ pub(crate) fn mix_color(a: Color, b: Color, p: f32) -> Color {
     Color::rgba(ch(a.r, b.r), ch(a.g, b.g), ch(a.b, b.b), alpha.round() as u8)
 }
 
-pub(crate) fn to_calc(v: &LengthPercentage) -> CalcNode {
+pub(crate) fn add_color(a: Color, b: Color) -> Color {
+    let a1 = f32::from(a.a) / 255.0;
+    let a2 = f32::from(b.a) / 255.0;
+    let alpha = (a1 + a2).clamp(0.0, 1.0);
+    if alpha <= 0.0 {
+        return Color::TRANSPARENT;
+    }
+    let ch = |x: u8, y: u8| {
+        ((f32::from(x) * a1 + f32::from(y) * a2) / alpha).clamp(0.0, 255.0).round() as u8
+    };
+    Color::rgba(ch(a.r, b.r), ch(a.g, b.g), ch(a.b, b.b), (alpha * 255.0).round() as u8)
+}
+
+fn to_calc(v: &LengthPercentage) -> CalcNode {
     match v {
         LengthPercentage::Px(px) => CalcNode::Value { px: *px, percent: 0.0 },
         LengthPercentage::Percent(percent) => CalcNode::Value { px: 0.0, percent: *percent },
@@ -83,34 +60,87 @@ pub(crate) fn to_calc(v: &LengthPercentage) -> CalcNode {
     }
 }
 
-pub(crate) fn mix_lp(a: &LengthPercentage, b: &LengthPercentage, p: f32, nonnegative: bool) -> LengthPercentage {
-    use LengthPercentage::*;
-    let clamp = |v: f32| if nonnegative { v.max(0.0) } else { v };
-    match (a, b) {
-        (Px(x), Px(y)) => Px(clamp(lerp(*x, *y, p))),
-        (Percent(x), Percent(y)) => Percent(clamp(lerp(*x, *y, p))),
-        _ => {
-            let sum = match (to_calc(a), to_calc(b)) {
-                (CalcNode::Value { px: x, percent: u }, CalcNode::Value { px: y, percent: v }) => {
-                    let (px, percent) = (lerp(x, y, p), lerp(u, v, p));
-                    if px == 0.0 {
-                        return Percent(clamp(percent));
-                    }
-                    let value = CalcNode::Value { px, percent };
-                    if !nonnegative || (px >= 0.0 && percent >= 0.0) {
-                        return Calc(Arc::new(value));
-                    }
-                    value
-                }
-                (ca, cb) => CalcNode::Sum(vec![CalcNode::Scale(Box::new(ca), 1.0 - p), CalcNode::Scale(Box::new(cb), p)]),
-            };
-            Calc(Arc::new(if nonnegative {
-                CalcNode::Max(vec![sum, CalcNode::Value { px: 0.0, percent: 0.0 }])
-            } else {
-                sum
-            }))
+/// CSS interpolation and addition pair up the same components. Discrete
+/// components switch at the midpoint, or take the keyframe for addition.
+#[derive(Clone, Copy)]
+pub(crate) enum Blend {
+    Mix(f32),
+    Add,
+}
+
+impl Blend {
+    fn number(self, a: f32, b: f32) -> f32 {
+        match self {
+            Self::Mix(p) => lerp(a, b, p),
+            Self::Add => a + b,
         }
     }
+
+    pub(crate) fn pick<T>(self, a: T, b: T) -> T {
+        if matches!(self, Self::Mix(p) if p < 0.5) { a } else { b }
+    }
+
+    fn length(self, a: &LengthPercentage, b: &LengthPercentage, nonnegative: bool) -> LengthPercentage {
+        use LengthPercentage::*;
+        let clamp = |v: f32| if nonnegative { v.max(0.0) } else { v };
+        match (a, b) {
+            (Px(x), Px(y)) => return Px(clamp(self.number(*x, *y))),
+            (Percent(x), Percent(y)) => return Percent(clamp(self.number(*x, *y))),
+            _ => {}
+        }
+        let sum = match (to_calc(a), to_calc(b)) {
+            (CalcNode::Value { px: x, percent: u }, CalcNode::Value { px: y, percent: v }) => {
+                let (px, percent) = (self.number(x, y), self.number(u, v));
+                if matches!(self, Self::Add) && percent == 0.0 { return Px(clamp(px)); }
+                if px == 0.0 { return Percent(clamp(percent)); }
+                let value = CalcNode::Value { px, percent };
+                if !nonnegative || (px >= 0.0 && percent >= 0.0) {
+                    return Calc(Arc::new(value));
+                }
+                value
+            }
+            (ca, cb) => CalcNode::Sum(match self {
+                Self::Add => vec![ca, cb],
+                Self::Mix(p) => vec![CalcNode::Scale(Box::new(ca), 1.0 - p), CalcNode::Scale(Box::new(cb), p)],
+            }),
+        };
+        Calc(Arc::new(if nonnegative {
+            CalcNode::Max(vec![sum, CalcNode::Value { px: 0.0, percent: 0.0 }])
+        } else {
+            sum
+        }))
+    }
+}
+
+pub(crate) fn mix_lp(a: &LengthPercentage, b: &LengthPercentage, p: f32, nonnegative: bool) -> LengthPercentage {
+    Blend::Mix(p).length(a, b, nonnegative)
+}
+
+pub(crate) fn add_lp(a: &LengthPercentage, b: &LengthPercentage, nonnegative: bool) -> LengthPercentage {
+    Blend::Add.length(a, b, nonnegative)
+}
+
+/// Combines corner `i` of `a` and `b` into `out` with `f`, one radius axis at a time: each
+/// corner is a horizontal and a vertical radius (CSS Backgrounds 3 §5.1).
+pub(crate) fn combine_corner(
+    i: usize, a: &BoxStyle, b: &BoxStyle, out: &mut BoxStyle, f: impl Fn(&LengthPercentage, &LengthPercentage) -> LengthPercentage,
+) {
+    fn radii(s: &BoxStyle, i: usize) -> [&LengthPercentage; 2] {
+        let h = &s.paint.border_radius[i];
+        [h, s.ext.as_deref().and_then(|e| e.border_radius_v.as_ref()).map_or(h, |v| &v[i])]
+    }
+    let ([ah, av], [bh, bv]) = (radii(a, i), radii(b, i));
+    let (h, v) = (f(ah, bh), f(av, bv));
+    match out.ext.as_deref_mut().and_then(|e| e.border_radius_v.as_mut()) {
+        Some(vertical) => vertical[i] = v,
+        None if v != h => {
+            let mut vertical = out.paint.border_radius.clone();
+            vertical[i] = v;
+            out.ext.get_or_insert_with(Default::default).border_radius_v = Some(vertical);
+        }
+        None => {}
+    }
+    out.paint_mut().border_radius[i] = h;
 }
 
 pub(crate) fn clip_path_interpolable(a: &ClipPath, b: &ClipPath) -> bool {
@@ -128,38 +158,40 @@ pub(crate) fn clip_path_interpolable(a: &ClipPath, b: &ClipPath) -> bool {
     }
 }
 
-pub(crate) fn mix_clip_path(a: &ClipPath, b: &ClipPath, p: f32) -> ClipPath {
-    match (a, b) {
-        (ClipPath::Inset { edges: e1, radii: r1 }, ClipPath::Inset { edges: e2, radii: r2 }) => ClipPath::Inset {
-            edges: makepad_web_css::Edges {
-                top: mix_lp(&e1.top, &e2.top, p, false),
-                right: mix_lp(&e1.right, &e2.right, p, false),
-                bottom: mix_lp(&e1.bottom, &e2.bottom, p, false),
-                left: mix_lp(&e1.left, &e2.left, p, false),
+impl Blend {
+    pub(crate) fn basic_shape(self, a: &ClipPath, b: &ClipPath) -> ClipPath {
+        match (a, b) {
+            (ClipPath::Inset { edges: e1, radii: r1 }, ClipPath::Inset { edges: e2, radii: r2 }) => ClipPath::Inset {
+                edges: makepad_web_css::Edges {
+                    top: self.length(&e1.top, &e2.top, false),
+                    right: self.length(&e1.right, &e2.right, false),
+                    bottom: self.length(&e1.bottom, &e2.bottom, false),
+                    left: self.length(&e1.left, &e2.left, false),
+                },
+                radii: std::array::from_fn(|i| self.length(&r1[i], &r2[i], true)),
             },
-            radii: std::array::from_fn(|i| mix_lp(&r1[i], &r2[i], p, true)),
-        },
-        (
-            ClipPath::Circle { r: ShapeRadius::Length(r1), at: a1 },
-            ClipPath::Circle { r: ShapeRadius::Length(r2), at: a2 },
-        ) => ClipPath::Circle { r: ShapeRadius::Length(mix_lp(r1, r2, p, true)), at: mix_pos(a1, a2, p) },
-        (
-            ClipPath::Ellipse { rx: ShapeRadius::Length(rx1), ry: ShapeRadius::Length(ry1), at: a1 },
-            ClipPath::Ellipse { rx: ShapeRadius::Length(rx2), ry: ShapeRadius::Length(ry2), at: a2 },
-        ) => ClipPath::Ellipse {
-            rx: ShapeRadius::Length(mix_lp(rx1, rx2, p, true)),
-            ry: ShapeRadius::Length(mix_lp(ry1, ry2, p, true)),
-            at: mix_pos(a1, a2, p),
-        },
-        (ClipPath::Polygon { even_odd: e1, points: p1 }, ClipPath::Polygon { even_odd: e2, points: p2 })
-            if e1 == e2 && p1.len() == p2.len() =>
-        {
-            ClipPath::Polygon {
-                even_odd: *e1,
-                points: p1.iter().zip(p2.iter()).map(|((x1, y1), (x2, y2))| (mix_lp(x1, x2, p, false), mix_lp(y1, y2, p, false))).collect(),
+            (
+                ClipPath::Circle { r: ShapeRadius::Length(r1), at: a1 },
+                ClipPath::Circle { r: ShapeRadius::Length(r2), at: a2 },
+            ) => ClipPath::Circle { r: ShapeRadius::Length(self.length(r1, r2, true)), at: self.position(a1, a2) },
+            (
+                ClipPath::Ellipse { rx: ShapeRadius::Length(rx1), ry: ShapeRadius::Length(ry1), at: a1 },
+                ClipPath::Ellipse { rx: ShapeRadius::Length(rx2), ry: ShapeRadius::Length(ry2), at: a2 },
+            ) => ClipPath::Ellipse {
+                rx: ShapeRadius::Length(self.length(rx1, rx2, true)),
+                ry: ShapeRadius::Length(self.length(ry1, ry2, true)),
+                at: self.position(a1, a2),
+            },
+            (ClipPath::Polygon { even_odd: e1, points: p1 }, ClipPath::Polygon { even_odd: e2, points: p2 })
+                if e1 == e2 && p1.len() == p2.len() =>
+            {
+                ClipPath::Polygon {
+                    even_odd: *e1,
+                    points: p1.iter().zip(p2.iter()).map(|((x1, y1), (x2, y2))| (self.length(x1, x2, false), self.length(y1, y2, false))).collect(),
+                }
             }
+            _ => self.pick(a, b).clone(),
         }
-        _ => if p < 0.5 { a.clone() } else { b.clone() },
     }
 }
 
@@ -187,177 +219,102 @@ pub(crate) fn mix_aspect_ratio(a: AspectRatio, b: AspectRatio, p: f32) -> Aspect
     AspectRatio { auto: a.auto, ratio: Some((r, 1.0)) }
 }
 
-fn breadth_interpolable(a: &TrackBreadth, b: &TrackBreadth) -> bool {
-    matches!((a, b), (TrackBreadth::Length(_), TrackBreadth::Length(_)) | (TrackBreadth::Fr(_), TrackBreadth::Fr(_)))
-}
-
-fn mix_breadth(a: &TrackBreadth, b: &TrackBreadth, p: f32) -> TrackBreadth {
-    match (a, b) {
-        (TrackBreadth::Length(x), TrackBreadth::Length(y)) => TrackBreadth::Length(mix_lp(x, y, p, true)),
-        (TrackBreadth::Fr(x), TrackBreadth::Fr(y)) => TrackBreadth::Fr(positive(*x, *y, p)),
-        _ => if p < 0.5 { a.clone() } else { b.clone() },
-    }
-}
-
-fn mix_track_size(a: &TrackSize, b: &TrackSize, p: f32) -> TrackSize {
-    match (a, b) {
-        (TrackSize::Single(x), TrackSize::Single(y)) if breadth_interpolable(x, y) => {
-            TrackSize::Single(mix_breadth(x, y, p))
-        }
-        (TrackSize::MinMax(a1, a2), TrackSize::MinMax(b1, b2)) => {
-            TrackSize::MinMax(mix_breadth(a1, b1, p), mix_breadth(a2, b2, p))
-        }
-        (TrackSize::FitContent(x), TrackSize::FitContent(y)) => TrackSize::FitContent(mix_lp(x, y, p, true)),
-        _ => if p < 0.5 { a.clone() } else { b.clone() },
-    }
-}
-
-fn flatten_grid_tracks(entries: &[TrackEntry]) -> Option<Vec<TrackSize>> {
-    let mut out = Vec::new();
-    for e in entries {
-        match e {
-            TrackEntry::LineNames(_) => {}
-            TrackEntry::Size(s) => out.push(s.clone()),
-            TrackEntry::Repeat(TrackRepeat::Count(n), list) => {
-                for _ in 0..*n { out.extend(list.iter().cloned()); }
-            }
-            TrackEntry::Repeat(TrackRepeat::AutoFill | TrackRepeat::AutoFit, _) => return None,
-        }
-    }
-    Some(out)
-}
-
 pub(crate) fn grid_tracks_interpolable(a: &[TrackEntry], b: &[TrackEntry]) -> bool {
-    let sig = |entries: &[TrackEntry]| -> Option<Vec<(u16, usize)>> {
-        let mut out = Vec::new();
-        for e in entries {
-            match e {
-                TrackEntry::LineNames(_) => {}
-                TrackEntry::Size(_) => out.push((0, 1)),
-                TrackEntry::Repeat(TrackRepeat::Count(n), list) => out.push((*n, list.len())),
-                TrackEntry::Repeat(TrackRepeat::AutoFill | TrackRepeat::AutoFit, _) => return None,
-            }
+    let tracks = |t: &&TrackEntry| !matches!(t, TrackEntry::LineNames(_));
+    let (mut a, mut b) = (a.iter().filter(tracks), b.iter().filter(tracks));
+    let mut matched = false;
+    loop {
+        match (a.next(), b.next()) {
+            (Some(TrackEntry::Size(_)), Some(TrackEntry::Size(_))) => {}
+            (Some(TrackEntry::Repeat(TrackRepeat::Count(n), x)),
+             Some(TrackEntry::Repeat(TrackRepeat::Count(m), y))) if n == m && x.len() == y.len() => {}
+            (None, None) => return matched,
+            _ => return false,
         }
-        (!out.is_empty()).then_some(out)
-    };
-    let (Some(sa), Some(sb)) = (sig(a), sig(b)) else { return false };
-    sa == sb
+        matched = true;
+    }
 }
 
-pub(crate) fn mix_grid_tracks(a: &[TrackEntry], b: &[TrackEntry], p: f32) -> Vec<TrackEntry> {
-    if !grid_tracks_interpolable(a, b) {
-        return if p < 0.5 { a.to_vec() } else { b.to_vec() };
+fn grid_len(entries: &[TrackEntry]) -> Option<usize> {
+    let mut len = 0;
+    for entry in entries {
+        len += match entry {
+            TrackEntry::LineNames(_) => 0,
+            TrackEntry::Size(_) => 1,
+            TrackEntry::Repeat(TrackRepeat::Count(n), list) => usize::from(*n) * list.len(),
+            TrackEntry::Repeat(_, _) => return None,
+        };
     }
-    let (Some(fa), Some(fb)) = (flatten_grid_tracks(a), flatten_grid_tracks(b)) else {
-        return if p < 0.5 { a.to_vec() } else { b.to_vec() };
-    };
-    if fa.is_empty() || fa.len() != fb.len() {
-        return if p < 0.5 { a.to_vec() } else { b.to_vec() };
+    (len != 0).then_some(len)
+}
+
+fn grid_sizes(entries: &[TrackEntry], aligned: bool) -> impl Iterator<Item = &TrackSize> {
+    entries.iter().flat_map(move |entry| {
+        let (n, pattern) = match entry {
+            TrackEntry::Size(t) => (1, std::slice::from_ref(t)),
+            TrackEntry::Repeat(TrackRepeat::Count(n), ts) => (if aligned { 1 } else { *n }, ts.as_slice()),
+            _ => (0, &[][..]),
+        };
+        (0..n).flat_map(move |_| pattern)
+    })
+}
+
+impl Blend {
+    fn breadth(self, a: &TrackBreadth, b: &TrackBreadth) -> TrackBreadth {
+        match (a, b) {
+            (TrackBreadth::Length(x), TrackBreadth::Length(y)) => TrackBreadth::Length(self.length(x, y, true)),
+            (TrackBreadth::Fr(x), TrackBreadth::Fr(y)) => TrackBreadth::Fr(self.number(*x, *y).max(0.0)),
+            _ => self.pick(a, b).clone(),
+        }
     }
-    let mixed: Vec<TrackSize> = fa.iter().zip(fb.iter()).map(|(x, y)| mix_track_size(x, y, p)).collect();
-    let template = if p < 0.5 { a } else { b };
-    let mut out = Vec::with_capacity(template.len());
-    let mut idx = 0usize;
-    for e in template {
-        match e {
-            TrackEntry::LineNames(names) => out.push(TrackEntry::LineNames(names.clone())),
-            TrackEntry::Size(_) => {
-                if let Some(t) = mixed.get(idx) { out.push(TrackEntry::Size(t.clone())); }
-                idx += 1;
+
+    fn track_size(self, a: &TrackSize, b: &TrackSize) -> TrackSize {
+        match (a, b) {
+            (TrackSize::Single(x), TrackSize::Single(y)) => TrackSize::Single(self.breadth(x, y)),
+            (TrackSize::MinMax(a1, a2), TrackSize::MinMax(b1, b2)) => {
+                TrackSize::MinMax(self.breadth(a1, b1), self.breadth(a2, b2))
             }
-            TrackEntry::Repeat(TrackRepeat::Count(n), list) => {
-                let k = list.len();
-                let count = (*n as usize) * k;
-                if k > 0 && idx + count <= mixed.len() {
-                    let first = &mixed[idx..idx + k];
-                    if (1..*n as usize).all(|r| &mixed[idx + r * k..idx + (r + 1) * k] == first) {
-                        out.push(TrackEntry::Repeat(TrackRepeat::Count(*n), first.to_vec()));
+            (TrackSize::FitContent(x), TrackSize::FitContent(y)) => TrackSize::FitContent(self.length(x, y, true)),
+            _ => self.pick(a, b).clone(),
+        }
+    }
+
+    pub(crate) fn grid_tracks(self, a: &[TrackEntry], b: &[TrackEntry]) -> Vec<TrackEntry> {
+        let template = self.pick(a, b);
+        let aligned = grid_tracks_interpolable(a, b);
+        if !aligned {
+            if matches!(self, Self::Mix(_)) { return template.to_vec(); }
+            let Some(len) = grid_len(a) else { return template.to_vec() };
+            if grid_len(b) != Some(len) { return template.to_vec(); }
+        }
+        // Aligned repeat() groups only need one pass over the pattern.
+        // Addition can cross group boundaries, so stream the tracks in
+        // expanded order and retain a repeat only if all rows agree.
+        let mut sizes = grid_sizes(a, aligned).zip(grid_sizes(b, aligned)).map(|(x, y)| self.track_size(x, y));
+        let mut out = Vec::with_capacity(template.len());
+        for entry in template {
+            match entry {
+                TrackEntry::Size(_) => out.push(TrackEntry::Size(sizes.next().expect("equal track counts"))),
+                TrackEntry::Repeat(TrackRepeat::Count(n), ts) if *n != 0 && !ts.is_empty() => {
+                    let rows = if aligned { 1 } else { usize::from(*n) };
+                    let mut values = Vec::with_capacity(rows * ts.len());
+                    values.extend(sizes.by_ref().take(rows * ts.len()));
+                    if rows == 1 || values[ts.len()..].chunks_exact(ts.len()).all(|row| row == &values[..ts.len()]) {
+                        values.truncate(ts.len());
+                        out.push(TrackEntry::Repeat(TrackRepeat::Count(*n), values));
                     } else {
-                        for t in &mixed[idx..idx + count] { out.push(TrackEntry::Size(t.clone())); }
+                        out.extend(values.into_iter().map(TrackEntry::Size));
                     }
                 }
-                idx += count;
+                _ => out.push(entry.clone()),
             }
-            other => out.push(other.clone()),
         }
+        out
     }
-    out
-}
-
-pub(crate) fn transforms_interpolable(a: &[TransformOp], b: &[TransformOp]) -> bool {
-    crate::anim_transform3d::transforms_interpolable_3d(a, b)
-}
-
-pub(crate) fn mix_rotate_f64(a: Option<([f32; 3], f32)>, b: Option<([f32; 3], f32)>, p: f32) -> Option<([f32; 3], f32)> {
-    if a.is_none() && b.is_none() {
-        return None;
-    }
-    let unit = |ax: [f32; 3]| -> Option<[f64; 3]> {
-        let (x, y, z) = (f64::from(ax[0]), f64::from(ax[1]), f64::from(ax[2]));
-        let len = (x * x + y * y + z * z).sqrt();
-        (len > 0.0 && len.is_finite()).then_some([x / len, y / len, z / len])
-    };
-    let (ax_a, ang_a) = a.map_or(([0.0, 0.0, 0.0], 0.0f64), |(ax, r)| (ax, f64::from(r)));
-    let (ax_b, ang_b) = b.map_or(([0.0, 0.0, 0.0], 0.0f64), |(ax, r)| (ax, f64::from(r)));
-    let (ua, ub) = (unit(ax_a), unit(ax_b));
-    let same = |u: [f64; 3], v: [f64; 3]| (0..3).all(|i| (u[i] - v[i]).abs() < 1e-6);
-    let axis = match (ua, ub) {
-        (Some(u), Some(v)) if same(u, v) || ang_b == 0.0 => Some(u),
-        (Some(_), Some(v)) if ang_a == 0.0 => Some(v),
-        (Some(u), None) | (None, Some(u)) => Some(u),
-        (None, None) => Some([0.0, 0.0, 1.0]),
-        _ => None,
-    };
-    let pf = f64::from(p);
-    if let Some(u) = axis {
-        let ang = ang_a + (ang_b - ang_a) * pf;
-        return Some(([u[0] as f32, u[1] as f32, u[2] as f32], ang as f32));
-    }
-    let quat = |u: [f64; 3], ang: f64| {
-        let reduced = ang % f64::from(std::f32::consts::TAU);
-        let (s, c) = (reduced * 0.5).sin_cos();
-        [u[0] * s, u[1] * s, u[2] * s, c]
-    };
-    let (qa, mut qb) = (quat(ua.unwrap(), ang_a), quat(ub.unwrap(), ang_b));
-    let mut dot = (qa[0] * qb[0] + qa[1] * qb[1] + qa[2] * qb[2] + qa[3] * qb[3]).clamp(-1.0, 1.0);
-    if dot < 0.0 {
-        qb = qb.map(|v| -v);
-        dot = -dot;
-    }
-    let q = if dot >= 1.0 - 1e-12 {
-        qa
-    } else {
-        let theta = dot.acos();
-        let sin_t = theta.sin();
-        let k = ((1.0 - pf) * theta).sin() / sin_t;
-        let w = (pf * theta).sin() / sin_t;
-        std::array::from_fn(|i| qa[i] * k + qb[i] * w)
-    };
-    let s = (1.0 - q[3] * q[3]).max(0.0).sqrt();
-    if s < 1e-6 {
-        return Some(([0.0, 0.0, 1.0], 0.0));
-    }
-    let ang = 2.0 * q[3].clamp(-1.0, 1.0).acos();
-    Some(([(q[0] / s) as f32, (q[1] / s) as f32, (q[2] / s) as f32], ang as f32))
 }
 
 pub(crate) fn shadows_interpolable(a: &[BoxShadow], b: &[BoxShadow]) -> bool {
     a.iter().zip(b.iter()).all(|(x, y)| x.inset == y.inset)
-}
-
-pub(crate) fn identity_transform_op(op: &TransformOp) -> TransformOp {
-    use TransformOp::*;
-    match op {
-        Translate(..) => Translate(LengthPercentage::ZERO, LengthPercentage::ZERO),
-        Scale(..) => Scale(1.0, 1.0),
-        Rotate(_) => Rotate(0.0),
-        Skew(..) => Skew(0.0, 0.0),
-        Matrix(_) => Matrix([1.0, 0.0, 0.0, 1.0, 0.0, 0.0]),
-        RotateAxis { axis, .. } => RotateAxis { axis: *axis, angle: 0.0 },
-        Scale3(..) => Scale3(1.0, 1.0, 1.0),
-        TranslateZ(_) => TranslateZ(0.0),
-        Matrix3d(_) => Matrix3d(std::array::from_fn(|i| if i % 5 == 0 { 1.0 } else { 0.0 })),
-    }
 }
 
 pub(crate) fn mix_shadows_padded(a: &[BoxShadow], b: &[BoxShadow], p: f32) -> Vec<BoxShadow> {
@@ -411,8 +368,8 @@ impl Coord {
         Some(Self::number(value.strip_suffix("px")?.parse().ok()?))
     }
 
-    fn mix(self, other: Self, p: f32) -> Self {
-        Self { px: lerp(self.px, other.px, p), percent: lerp(self.percent, other.percent, p),
+    fn blend(self, other: Self, op: Blend) -> Self {
+        Self { px: op.number(self.px, other.px), percent: op.number(self.percent, other.percent),
             percentage: self.percentage || other.percentage }
     }
 
@@ -470,6 +427,57 @@ fn svg_commands(data: &str) -> Option<Vec<Command>> {
         verb = match verb { 'M' => 'L', 'm' => 'l', 'Z' | 'z' => ' ', other => other };
     }
     (!out.is_empty()).then_some(out)
+}
+
+impl Command {
+    /// Moves every coordinate by `(dx, dy)`; radii, the rotation and the flags of an arc stay.
+    fn shift(&mut self, dx: f32, dy: f32) {
+        let a = &mut self.args;
+        match self.verb.to_ascii_uppercase() {
+            'H' => a[0].px += dx,
+            'V' => a[0].px += dy,
+            'A' => { a[5].px += dx; a[6].px += dy; }
+            _ => for pair in a.chunks_mut(2) { pair[0].px += dx; pair[1].px += dy; },
+        }
+    }
+
+    /// The current point after this absolute command, drawn from `cur` in a subpath begun at `start`.
+    fn end(&self, cur: (f32, f32), start: (f32, f32)) -> (f32, f32) {
+        let a = &self.args;
+        match self.verb {
+            'Z' => start,
+            'H' => (a[0].px, cur.1),
+            'V' => (cur.0, a[0].px),
+            _ => (a[a.len() - 2].px, a[a.len() - 1].px),
+        }
+    }
+}
+
+/// Two `path()`s interpolate with every command absolute (CSS Shapes 1 §4.2); a
+/// `path()` against a `shape()` keeps its relative commands to pair with `by`.
+fn absolute_commands(commands: &mut [Command]) {
+    let (mut cur, mut start) = ((0.0f32, 0.0f32), (0.0f32, 0.0f32));
+    for c in commands.iter_mut() {
+        if c.verb.is_ascii_lowercase() { c.shift(cur.0, cur.1); }
+        c.verb = c.verb.to_ascii_uppercase();
+        cur = c.end(cur, start);
+        if c.verb == 'M' { start = cur; }
+    }
+}
+
+/// Makes the commands of a path relative where those of `like` are, and absolute elsewhere.
+fn match_relativity(commands: &mut [Command], like: &[Command]) {
+    absolute_commands(commands);
+    let (mut cur, mut start) = ((0.0f32, 0.0f32), (0.0f32, 0.0f32));
+    for (c, like) in commands.iter_mut().zip(like) {
+        let end = c.end(cur, start);
+        if like.verb.is_ascii_lowercase() {
+            c.shift(-cur.0, -cur.1);
+            c.verb = c.verb.to_ascii_lowercase();
+        }
+        cur = end;
+        if c.verb.eq_ignore_ascii_case(&'M') { start = cur; }
+    }
 }
 
 fn shape_command(s: &str) -> Option<Command> {
@@ -587,26 +595,38 @@ impl ShapeCommands {
     }
 }
 
-fn compatible_commands(a: &str, b: &str) -> Option<(ShapeCommands, ShapeCommands)> {
-    let (a, b) = (ShapeCommands::parse(a)?, ShapeCommands::parse(b)?);
+fn compatible_commands(a: &str, b: &str, absolute: bool) -> Option<(ShapeCommands, ShapeCommands)> {
+    let (mut a, mut b) = (ShapeCommands::parse(a)?, ShapeCommands::parse(b)?);
+    match (a.path, b.path) {
+        (true, true) => {
+            absolute_commands(&mut a.commands);
+            absolute_commands(&mut b.commands);
+        }
+        (true, false) if absolute => match_relativity(&mut a.commands, &b.commands),
+        (false, true) if absolute => match_relativity(&mut b.commands, &a.commands),
+        _ => {}
+    }
     if a.evenodd != b.evenodd || a.commands.len() != b.commands.len() { return None; }
     a.commands.iter().zip(&b.commands).all(|(x, y)| x.compatible(y)).then_some((a, b))
 }
 
 pub(crate) fn commands_interpolable(a: &str, b: &str) -> bool {
-    compatible_commands(a, b).is_some()
+    compatible_commands(a, b, false).is_some()
 }
 
-pub(crate) fn mix_commands(a: &str, b: &str, p: f32) -> Option<String> {
-    let (a, b) = compatible_commands(a, b)?;
+/// Two `path()` or `shape()` command lists mixed at `p`, `None` when they do not pair up.
+/// With `absolute`, the computed `path()` lost which of its commands were relative.
+pub(crate) fn mix_commands(a: &str, b: &str, p: f32, absolute: bool) -> Option<String> {
+    let (a, b) = compatible_commands(a, b, absolute)?;
     let path = a.path && b.path;
     let mut commands = Vec::with_capacity(a.commands.len());
     for (i, (mut x, y)) in a.commands.into_iter().zip(b.commands).enumerate() {
         x.single_radius &= y.single_radius;
         for (j, (u, v)) in x.args.iter_mut().zip(y.args).enumerate() {
-            *u = u.mix(v, p);
+            *u = u.blend(v, Blend::Mix(p));
+            // An arc flag is set where its interpolated value is positive.
             if x.verb.eq_ignore_ascii_case(&'A') && matches!(j, 3 | 4) {
-                u.px = f32::from(if path { u.px != 0.0 } else { u.px > 0.0 });
+                u.px = f32::from(u.px > 0.0);
             }
         }
         commands.push(x.css(path, i == 0)?);
@@ -660,7 +680,7 @@ pub(crate) fn mix_view_box(a: &str, b: &str, p: f32) -> Option<String> {
     let name = if name == other { name } else {
         a = as_inset(name, &a); b = as_inset(other, &b); "inset"
     };
-    let values: Vec<_> = a.into_iter().zip(b).map(|(x, y)| x.mix(y, p).css()).collect();
+    let values: Vec<_> = a.into_iter().zip(b).map(|(x, y)| x.blend(y, Blend::Mix(p)).css()).collect();
     let values = if name == "inset" { compress_sides(values) } else { values.join(" ") };
     Some(format!("{name}({values})"))
 }
@@ -702,17 +722,7 @@ fn compress_sides(mut values: Vec<String>) -> String {
 
 /// The typed clip stores horizontal corner radii and polygon vertices. Carry
 /// the second set of radii and polygon rounding through the computed CSS too.
-pub(crate) fn mix_shape_rounding(a: &str, b: &str, mixed: &str, p: f32) -> Option<String> {
-    shape_rounding(a, b, mixed, |x, y| x.mix(y, p), |x, y| positive(x, y, p))
-}
-
-/// [`mix_shape_rounding`] for additive composition: the corner radii of `a` and `b` add up.
-pub(crate) fn add_shape_rounding(a: &str, b: &str, composed: &str) -> Option<String> {
-    let add = |x: Coord, y: Coord| Coord { px: x.px + y.px, percent: x.percent + y.percent, percentage: x.percentage || y.percentage };
-    shape_rounding(a, b, composed, add, |x, y| (x + y).max(0.0))
-}
-
-fn shape_rounding(a: &str, b: &str, mixed: &str, coord: impl Fn(Coord, Coord) -> Coord, radius: impl Fn(f32, f32) -> f32) -> Option<String> {
+pub(crate) fn shape_rounding(a: &str, b: &str, mixed: &str, op: Blend) -> Option<String> {
     fn radii(css: &str) -> Option<[Coord; 4]> {
         let Some((_, round)) = css.strip_suffix(')')?.split_once(" round ") else {
             return Some([Coord::default(); 4]);
@@ -730,7 +740,7 @@ fn shape_rounding(a: &str, b: &str, mixed: &str, coord: impl Fn(Coord, Coord) ->
     if mixed.starts_with("inset(") {
         let a = radii(a)?;
         let b = radii(b)?;
-        let v = compress_sides(a.into_iter().zip(b).map(|(x, y)| coord(x, y).radius()).collect());
+        let v = compress_sides(a.into_iter().zip(b).map(|(x, y)| x.blend(y, op).radius()).collect());
         let css = mixed.strip_suffix(')')?;
         let (body, h) = css.split_once(" round ").unwrap_or((css, "0px"));
         return Some(if h == v { mixed.to_owned() } else { format!("{body} round {h} / {v})") });
@@ -741,7 +751,7 @@ fn shape_rounding(a: &str, b: &str, mixed: &str, coord: impl Fn(Coord, Coord) ->
         let Some(value) = head.strip_prefix("round ") else { return Some(0.0) };
         value.split_once(',')?.0.strip_suffix("px")?.parse().ok()
     }
-    let r = radius(polygon_radius(a)?, polygon_radius(b)?);
+    let r = op.number(polygon_radius(a)?, polygon_radius(b)?).max(0.0);
     let args = mixed.strip_prefix("polygon(")?;
     let rule = if args.starts_with("evenodd, ") { "evenodd " } else { "" };
     Some(if r == 0.0 { mixed.to_owned() } else {

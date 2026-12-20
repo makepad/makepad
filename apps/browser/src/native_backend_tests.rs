@@ -24,7 +24,7 @@ fn hidden_tabs_get_no_animation_frames_but_still_receive_messages() {
     cx.init_cx_os();
     let app = cx.with_vm(|vm| crate::App::from_script_mod(vm, <crate::App as AppMain>::script_mod));
     app.with_webview(&mut cx, |cx, view| {
-        view.native = Some(NativeBackend::new_with_profile_dir(view.widget_uid(), false, None));
+        view.native = Some(NativeBackend::new(view.widget_uid(), false, Default::default()));
         let animating = view.new_tab(cx, "about:blank", true);
         let foreground = view.new_tab(cx, "about:blank", false);
         let native = view.native.as_mut().unwrap();
@@ -42,9 +42,9 @@ fn hidden_tabs_get_no_animation_frames_but_still_receive_messages() {
             html: "<script>const sender = new BroadcastChannel('background')</script>".into(),
         });
         assert_eq!(native.tabs[&animating].site_key, native.tabs[&foreground].site_key, "one site, one thread");
-        assert!(native.has_pending_raf(), "the shown page asks for a display frame");
+        assert!(native.has_pending_raf(surface), "the shown page asks for a display frame");
         native.show(cx, surface, Some(foreground));
-        assert!(!native.has_pending_raf(), "hidden animation must not request display frames");
+        assert!(!native.has_pending_raf(surface), "hidden animation must not request display frames");
         assert!(!native.tabs[&animating].needs_raf, "the hidden page's site withdrew its request");
         let logged = |native: &NativeBackend, message: &str| native.tabs[&animating].log.iter()
             .any(|entry| entry.from_page && entry.text.as_ref() == message);
@@ -56,10 +56,10 @@ fn hidden_tabs_get_no_animation_frames_but_still_receive_messages() {
         assert!(!logged(native, "animation frame"), "hidden turns never run rAF");
 
         native.show(cx, surface, Some(animating));
-        assert!(native.has_pending_raf(), "show restores the queued animation");
+        assert!(native.has_pending_raf(surface), "show restores the queued animation");
         native.render_frame(cx, surface, 2);
         assert!(logged(native, "animation frame"), "the first foreground frame runs the callback");
-        assert!(!native.has_pending_raf(), "the callback ran; no further frame is asked for");
+        assert!(!native.has_pending_raf(surface), "the callback ran; no further frame is asked for");
     }).unwrap();
 }
 
@@ -69,7 +69,7 @@ fn hover_url_change_sets_hover_changed_not_tabs_changed() {
     cx.init_cx_os();
     let app = cx.with_vm(|vm| crate::App::from_script_mod(vm, <crate::App as AppMain>::script_mod));
     app.with_webview(&mut cx, |cx, view| {
-        view.native = Some(NativeBackend::new_with_profile_dir(view.widget_uid(), false, None));
+        view.native = Some(NativeBackend::new(view.widget_uid(), false, Default::default()));
         let id = view.new_tab(cx, "about:blank", true);
         let native = view.native.as_mut().unwrap();
         native.command(cx, &mut view.native_surface, id, wt::PageCommand::LoadHtml {
@@ -95,10 +95,87 @@ fn hover_url_change_sets_hover_changed_not_tabs_changed() {
     }).unwrap();
 }
 
+#[test]
+fn origin_private_files_survive_a_restart_and_stay_out_of_other_profiles() {
+    use crate::persist::{ProfileWriter, TestProfile};
+    let mut cx = Cx::new(Box::new(|_, _| {}));
+    cx.init_cx_os();
+    let app = cx.with_vm(|vm| crate::App::from_script_mod(vm, <crate::App as AppMain>::script_mod));
+    let on_disk = TestProfile::new("opfs");
+    let dir = &on_disk.dir;
+    app.with_webview(&mut cx, |cx, view| {
+        // Says what the last visit left in the file, then writes it.
+        let mut visit = |cx: &mut Cx, dir: Option<PathBuf>, expected: &str| {
+            let profile = Arc::new(ProfileWriter::start(cx, dir));
+            view.native = Some(NativeBackend::new(view.widget_uid(), false, profile));
+            let id = view.new_tab(cx, "about:blank", true);
+            let native = view.native.as_mut().unwrap();
+            native.command(cx, &mut view.native_surface, id, wt::PageCommand::LoadHtml {
+                base_url: "https://files.test/".into(),
+                html: "<script>(async () => {
+                    const dir = await navigator.storage.getDirectory();
+                    const old = await dir.getFileHandle('note').then(h => h.getFile()).then(f => f.text(), () => 'nothing');
+                    const out = await (await dir.getFileHandle('note', {create: true})).createWritable();
+                    await out.write('a note'); await out.close();
+                    console.log('found ' + old);
+                })()</script>".into(),
+            });
+            wait_for(cx, native, &mut view.native_surface, expected, |n| n.tabs[&id].log.iter().any(|e| e.text.as_ref() == expected));
+            view.shutdown_all(cx);
+        };
+        visit(cx, Some(dir.clone()), "found nothing");
+        visit(cx, Some(dir.clone()), "found a note");
+        // A profile without a folder is the private one: it neither reads the files nor leaves any.
+        visit(cx, None, "found nothing");
+        visit(cx, None, "found nothing");
+    }).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let files = std::fs::read_dir(dir.join("o")).unwrap().flatten().map(|e| e.path().join("opfs"))
+            .find(|path| path.is_dir()).expect("versioned OPFS directory");
+        assert_eq!(std::fs::metadata(files).unwrap().permissions().mode() & 0o777, 0o700, "only this user reads them");
+    }
+}
+
 /// Hands the tab's site news to the backend as its thread would.
 fn deliver(cx: &mut Cx, native: &mut NativeBackend, surface: &mut WebSurface, id: TabId, event: impl FnOnce(u64) -> SiteEvent) {
     let (key, wire) = (native.tabs[&id].site_key.clone(), native.tabs[&id].wire_id);
     native.site_event(cx, surface, &key, event(wire));
+}
+
+#[test]
+fn media_permission_answers_the_requesting_frame_only_on_its_original_wire() {
+    let mut cx = Cx::new(Box::new(|_, _| {}));
+    cx.init_cx_os();
+    let app = cx.with_vm(|vm| crate::App::from_script_mod(vm, <crate::App as AppMain>::script_mod));
+    app.with_webview(&mut cx, |cx, view| {
+        view.native = Some(NativeBackend::new(view.widget_uid(), false, Default::default()));
+        let id = view.new_tab(cx, "about:blank", true);
+        let native = view.native.as_mut().unwrap();
+        let surface = &mut view.native_surface;
+        native.command(cx, surface, id, wt::PageCommand::LoadHtml {
+            base_url: "https://top.test/".into(), html: "<title>Top</title>".into(),
+        });
+        let wire = native.tabs[&id].wire_id;
+        assert_ne!(wire, 0);
+        // Keep outgoing commands in the placement's normal retry queue.
+        let viewport = native.viewport.take();
+        for request_id in [11, 12] {
+            let event = RuntimeEvent::MediaPermissionPrompt {
+                request_id, origin: "https://frame.test".into(), audio: true, video: false,
+            };
+            deliver(cx, native, surface, id, |tab_id| SiteEvent::Runtime { tab_id, event });
+            if request_id == 12 { native.tabs.get_mut(&id).unwrap().prompt_wire = wire + 1; }
+            native.respond_media_permission(cx, surface, id, PromptChoice::AllowOnce);
+        }
+        let replies: Vec<_> = native.tabs[&id].retry.iter().filter_map(|cmd| match cmd {
+            SiteCommand::Page { tab_id, cmd: wt::PageCommand::MediaPermissionDecision { request_id, .. } } => Some((*tab_id, *request_id)),
+            _ => None,
+        }).collect();
+        assert_eq!(replies, [(wire, 11)]);
+        native.viewport = viewport;
+    }).unwrap();
 }
 
 #[test]
@@ -108,7 +185,7 @@ fn active_page_stats_refresh_the_status_bar_with_devtools_closed() {
     let mut app = cx.with_vm(|vm| crate::App::from_script_mod(vm, <crate::App as AppMain>::script_mod));
     assert!(!app.devtools_open);
     let (actions, stats) = app.with_webview(&mut cx, |cx, view| {
-        view.native = Some(NativeBackend::new_with_profile_dir(view.widget_uid(), false, None));
+        view.native = Some(NativeBackend::new(view.widget_uid(), false, Default::default()));
         let id = view.new_tab(cx, "about:blank", true);
         let other = view.new_tab(cx, "about:blank", false);
         let native = view.native.as_mut().unwrap();

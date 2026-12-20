@@ -34,23 +34,32 @@ pub struct H3SettingsConfig {
     pub enable_connect: bool,
     pub enable_datagram: bool,
     pub enable_webtransport: bool,
-    pub grease_seed: Option<u64>,
+    /// A reserved setting (RFC 9114 §7.2.4.1): identifier and value.
+    pub grease: Option<(u64, u64)>,
 }
 
 impl H3SettingsConfig {
     pub fn browser() -> Self {
-        let mut bytes = [0; 8];
-        if makepad_network::os_random(&mut bytes).is_err() { bytes = [0; 8]; }
+        let seed = random();
         Self {
             enable_datagram: false, enable_webtransport: false,
-            grease_seed: Some(u64::from_le_bytes(bytes)), ..Self::webtransport()
+            grease: Some((grease_id(seed & 0x0fff_ffff), (seed >> 32) & 0xffff)), ..Self::webtransport()
+        }
+    }
+
+    pub fn chromium() -> Self {
+        let seed = random();
+        Self {
+            max_field_section_size: Some(crate::NetLimits::default().max_head_bytes as u64), qpack_max_table_capacity: 65_536, qpack_blocked_streams: 100,
+            enable_connect: false, enable_datagram: true, enable_webtransport: false,
+            grease: Some((grease_id(seed & u64::from(u32::MAX)), seed >> 32)),
         }
     }
 
     pub fn webtransport() -> Self {
         Self {
-            max_field_section_size: Some(262_144), qpack_max_table_capacity: 0, qpack_blocked_streams: 0,
-            enable_connect: true, enable_datagram: true, enable_webtransport: true, grease_seed: None,
+            max_field_section_size: Some(crate::NetLimits::default().max_head_bytes as u64), qpack_max_table_capacity: 0, qpack_blocked_streams: 0,
+            enable_connect: true, enable_datagram: true, enable_webtransport: true, grease: None,
         }
     }
 }
@@ -60,7 +69,13 @@ impl Default for H3SettingsConfig {
 }
 
 pub const fn is_grease_id(id: u64) -> bool { id >= 0x21 && (id - 0x21) % 0x1f == 0 }
-pub fn grease_id(seed: u64) -> u64 { 0x1f * (seed & 0x0fff_ffff) + 0x21 }
+/// The n-th reserved identifier of a setting, frame or stream.
+pub const fn grease_id(n: u64) -> u64 { 0x1f * n + 0x21 }
+pub(crate) fn random() -> u64 {
+    let mut bytes = [0; 8];
+    if makepad_network::os_random(&mut bytes).is_err() { bytes = [0; 8]; }
+    u64::from_le_bytes(bytes)
+}
 
 pub fn settings(datagrams: bool) -> Result<Vec<u8>> {
     settings_with_config(&H3SettingsConfig {
@@ -83,9 +98,9 @@ pub fn settings_with_config(cfg: &H3SettingsConfig) -> Result<Vec<u8>> {
             put(&mut data, value)?;
         }
     }
-    if let Some(seed) = cfg.grease_seed {
-        put(&mut data, grease_id(seed))?;
-        put(&mut data, (seed >> 32) & 0xffff)?;
+    if let Some((id, value)) = cfg.grease {
+        put(&mut data, id)?;
+        put(&mut data, value)?;
     }
     encode(SETTINGS, &data)
 }

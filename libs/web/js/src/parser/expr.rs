@@ -87,6 +87,9 @@ impl Parser<'_> {
         let mut frames = Vec::new();
         let mut rhs = loop {
             let line = self.tok.line;
+            if let Some(id) = self.seek_child(FuncKind::Arrow)? {
+                break self.ast.add_expr(Expr::Function(id), line);
+            }
             if self.is_contextual(Atom::YIELD) && self.ctx().is_generator {
                 if self.ctx().in_params {
                     return self.err("yield in generator parameters");
@@ -110,7 +113,7 @@ impl Parser<'_> {
                         self.ctx().await_idents += 1;
                     }
                     self.advance()?;
-                    break self.arrow(vec![Pattern::Name(name)], false, line, start)?;
+                    break self.arrow_flags(vec![Pattern::Name(name)], Uses::default(), line, false, start, self.ast.mark())?;
                 }
             }
             let target = self.binary(0)?;
@@ -136,8 +139,8 @@ impl Parser<'_> {
                 None => break target,
             };
             if p == P::Assign
-                && !self.ast.parenthesized.contains(&target.0)
                 && matches!(self.ast.expr(target), Expr::Array(_) | Expr::Object(_))
+                && !self.ast.parenthesized.contains(target)
             {
                 let pat = self.expr_to_pattern(target, false)?;
                 self.advance()?;
@@ -182,44 +185,41 @@ impl Parser<'_> {
         Ok(())
     }
 
-    /// The rest of an arrow function (its source at byte `start`),
-    /// positioned at `=>`.
     /// An arrow function written without parentheses around it: an
     /// assignment expression, so no operand or class heritage.
     pub(super) fn is_bare_arrow(&self, e: ExprId) -> bool {
-        matches!(self.ast.expr(e), Expr::Function(f) if self.ast.func(*f).kind == FuncKind::Arrow) && !self.ast.parenthesized.contains(&e.0)
-    }
-
-    fn arrow(&mut self, params: Vec<Pattern>, param_eval: bool, line: u32, start: usize) -> PResult<ExprId> {
-        self.arrow_flags(params, param_eval, line, false, start)
+        matches!(self.ast.expr(e), Expr::Function(f) if self.ast.func(*f).kind == FuncKind::Arrow) && !self.ast.parenthesized.contains(e)
     }
 
     fn arrow_flags(
         &mut self,
         params: Vec<Pattern>,
-        param_eval: bool,
+        uses: Uses,
         line: u32,
         is_async: bool,
         start: usize,
+        mark: AstMark,
     ) -> PResult<ExprId> {
+        use crate::lazy::{LP_NO_IN, LP_STRICT, LP_SUPER_PROP};
         if self.tok.nl_before {
             return self.err("Illegal newline before '=>'");
         }
         self.expect_p(P::Arrow)?;
         let (strict, super_prop) = (self.ctx().strict, self.ctx().super_prop);
-        let no_in = self.no_in;
-        let f = self.function_body(
-            None,
-            params,
-            FuncKind::Arrow,
-            FnCtx { is_async, strict, super_prop, has_direct_eval: param_eval, ..FnCtx::default() },
-            line,
-            start,
-        )?;
-        // Every arrow starts on the line of its first token (`line`).
-        use crate::lazy::{LP_NO_IN, LP_STRICT, LP_SUPER_PROP};
-        let flags = u8::from(strict) * LP_STRICT | u8::from(super_prop) * LP_SUPER_PROP | u8::from(no_in) * LP_NO_IN;
-        self.record_lazy_parse(f, start as u32, line, line, flags);
+        let flags = u8::from(strict) * LP_STRICT | u8::from(super_prop) * LP_SUPER_PROP | u8::from(self.no_in) * LP_NO_IN;
+        let head = FunctionStart { mark, start, parse: LazyParse { resume_at: start as u32, resume_line: line, line, flags } };
+        let ctx = FnCtx {
+            is_async, strict, super_prop, uses, mode: self.child_mode(false),
+            lexical: self.ctx().lexical & !LC_SELF_BINDING, ..FnCtx::default()
+        };
+        let Some(f) = self.function_body(None, params, FuncKind::Arrow, ctx, head)? else {
+            // The cover grammar already consumed the parameters on the first
+            // pass. Re-enter at the first token so defaults are eager too.
+            let old = std::mem::replace(&mut self.ctx().mode, Mode::Eager);
+            let result = self.assign_inner();
+            self.ctx().mode = old;
+            return result;
+        };
         Ok(self.ast.add_expr(Expr::Function(f), line))
     }
 
@@ -282,7 +282,7 @@ impl Parser<'_> {
             if let Err(current) = op {
                 for child in [left, right] {
                     if let Expr::Logical(other, ..) = self.ast.expr(child) {
-                        if !self.ast.parenthesized.contains(&child.0)
+                        if !self.ast.parenthesized.contains(child)
                             && (current == LogOp::Nullish) != (*other == LogOp::Nullish)
                         {
                             return self.err("Cannot mix ?? with && or || without parentheses");
@@ -326,6 +326,7 @@ impl Parser<'_> {
             _ => return self.postfix(),
         };
         self.advance()?;
+        self.pife = matches!(op, UnOp::Not | UnOp::Pos | UnOp::Neg | UnOp::BitNot | UnOp::Void);
         let operand = self.unary_operand()?;
         Ok(self.ast.add_expr(Expr::Unary(op, operand), line))
     }
@@ -410,11 +411,10 @@ impl Parser<'_> {
         loop {
             let line = self.tok.line;
             if matches!(self.tok.tok, Tok::Template { .. }) {
-                if matches!(self.ast.expr(e), Expr::OptionalChain { .. }) && !self.ast.parenthesized.contains(&e.0) {
+                if matches!(self.ast.expr(e), Expr::OptionalChain { .. }) && !self.ast.parenthesized.contains(e) {
                     return self.err("Tagged template in optional chain");
                 }
-                self.ast.callee_spans.insert(e.0 as u64, (start as u32, self.prev_end as u32));
-                e = self.template(Some(e))?;
+                e = self.template(Some((e, Span::new(start, self.prev_end))))?;
             } else if self.is_p(P::QuestionDot) {
                 if !allow_call {
                     return self.err("Optional chain cannot be the constructor of new");
@@ -425,9 +425,7 @@ impl Parser<'_> {
                     let callee_end = self.prev_end;
                     let optional = self.eat_p(P::QuestionDot)?;
                     let part = if self.is_p(P::LParen) {
-                        let key = Ast::chain_callee_key(base, parts.len());
-                        self.ast.callee_spans.insert(key, (start as u32, callee_end as u32));
-                        ChainPart::Call(self.arguments()?)
+                        ChainPart::Call(self.arguments()?, Span::new(start, callee_end))
                     } else if self.eat_p(P::LBracket)? {
                         let old = std::mem::replace(&mut self.no_in, false);
                         let key = self.expression()?;
@@ -467,41 +465,49 @@ impl Parser<'_> {
                 self.expect_p(P::RBracket)?;
                 e = self.index_expr(e, key, line);
             } else if allow_call && self.is_p(P::LParen) {
-                let callee_span = (start as u32, self.prev_end as u32);
+                let callee_span = Span::new(start, self.prev_end);
                 let async_head = matches!(self.ast.expr(e), Expr::Ident(Atom::ASYNC))
                     && !self.tok.nl_before
-                    && !self.ast.parenthesized.contains(&e.0);
-                let old = std::mem::take(&mut self.ctx().has_direct_eval);
+                    && !self.ast.parenthesized.contains(e);
+                let cover = async_head.then(|| {
+                    let mut mark = self.ast.mark();
+                    mark.exprs = e.0 as usize;
+                    (mark, std::mem::take(&mut self.ctx().uses))
+                });
                 let awaits = self.ctx().await_idents;
                 let (args, trailing) = self.arguments_with_trailing()?;
-                let param_eval = self.ctx().has_direct_eval;
-                if async_head && self.is_p(P::Arrow) {
-                    if self.escaped_ident == Some(e) {
-                        return self.err("Keyword must not contain escaped characters");
-                    }
-                    if self.ctx().await_idents != awaits {
-                        return self.err("Unexpected await in async arrow parameters");
-                    }
-                    self.ctx().has_direct_eval = old;
-                    let mut params = Vec::new();
-                    for (i, &e) in args.iter().enumerate() {
-                        let p = self.expr_to_pattern(e, true)?;
-                        if matches!(p, Pattern::Rest(_)) && (trailing || i + 1 != args.len()) {
-                            return self.err("Rest parameter must be last");
+                if let Some((mark, old)) = cover {
+                    if !self.is_p(P::Arrow) {
+                        self.ctx().uses.merge(old);
+                    } else {
+                        if self.escaped_ident == Some(e) {
+                            return self.err("Keyword must not contain escaped characters");
                         }
-                        params.push(p);
+                        if self.ctx().await_idents != awaits {
+                            return self.err("Unexpected await in async arrow parameters");
+                        }
+                        let uses = std::mem::replace(&mut self.ctx().uses, old);
+                        let mut params = Vec::new();
+                        for (i, &e) in args.iter().enumerate() {
+                            let p = self.expr_to_pattern(e, true)?;
+                            if matches!(p, Pattern::Rest(_)) && (trailing || i + 1 != args.len()) {
+                                return self.err("Rest parameter must be last");
+                            }
+                            params.push(p);
+                        }
+                        return self.arrow_flags(params, uses, line, true, start, mark);
                     }
-                    return self.arrow_flags(params, param_eval, line, true, start);
                 }
-                self.ctx().has_direct_eval |= old;
                 if matches!(self.ast.expr(e), Expr::Ident(Atom::EVAL)) {
                     let ctx = self.ctx();
-                    ctx.has_direct_eval = true;
-                    ctx.uses_arguments = true;
-                    ctx.reads_receiver = true;
+                    ctx.uses.has_direct_eval = true;
+                    ctx.uses.arguments += 1;
+                    ctx.uses.reads_receiver = true;
                 }
-                self.ast.callee_spans.insert(e.0 as u64, callee_span);
-                e = self.ast.add_expr(Expr::Call(e, args), line);
+                if self.forwards_arguments(e, &args) {
+                    self.ctx().uses.forwarded_arguments += 1;
+                }
+                e = self.ast.add_expr(Expr::Call(e, args, callee_span), line);
             } else {
                 return Ok(e);
             }
@@ -534,7 +540,7 @@ impl Parser<'_> {
             if escaped || &*self.atoms.to_rc(name) != "target" {
                 return self.err("Unexpected token after 'new.'");
             }
-            self.ctx().reads_receiver = true;
+            self.ctx().uses.reads_receiver = true;
             return Ok(self.ast.add_expr(Expr::NewTarget, line));
         }
         self.enter()?;
@@ -542,17 +548,24 @@ impl Parser<'_> {
         let callee = self.new_or_primary();
         self.depth -= 1;
         let callee = callee?;
-        if matches!(self.ast.expr(callee), Expr::DynamicImport(..)) && !self.ast.parenthesized.contains(&callee.0) {
+        if matches!(self.ast.expr(callee), Expr::DynamicImport(..)) && !self.ast.parenthesized.contains(callee) {
             return self.err("Cannot use new with import()");
         }
         let callee = self.member_tail(callee, false, callee_start)?;
-        self.ast.callee_spans.insert(callee.0 as u64, (callee_start as u32, self.prev_end as u32));
+        let span = Span::new(callee_start, self.prev_end);
         let args = if self.is_p(P::LParen) { self.arguments()? } else { Vec::new() };
-        Ok(self.ast.add_expr(Expr::New(callee, args), line))
+        Ok(self.ast.add_expr(Expr::New(callee, args, span), line))
+    }
+
+    /// `f.apply(this, arguments)`
+    fn forwards_arguments(&self, callee: ExprId, args: &[ExprId]) -> bool {
+        matches!(self.ast.expr(callee), Expr::Member(_, Atom::APPLY))
+            && matches!(args, [_, list] if matches!(self.ast.expr(*list), Expr::Ident(Atom::ARGUMENTS)))
     }
 
     fn primary(&mut self) -> PResult<ExprId> {
         let (line, start) = (self.tok.line, self.tok.start);
+        let pife = self.pife;
         let e = match self.tok.tok.clone() {
             Tok::Template { .. } => return self.template(None),
             Tok::Num(n) => Expr::Num(n),
@@ -561,7 +574,7 @@ impl Parser<'_> {
             Tok::StrUtf16(u) => Expr::StrUtf16(u),
             Tok::Ident(a) => {
                 if a == Atom::ARGUMENTS {
-                    self.ctx().uses_arguments = true;
+                    self.ctx().uses.arguments += 1;
                 }
                 if self.is_contextual(Atom::ASYNC) && !self.peek()?.nl_before {
                     if matches!(self.peek()?.tok, Tok::Keyword(Kw::Function, _)) {
@@ -569,7 +582,7 @@ impl Parser<'_> {
                         self.advance()?;
                         let star = self.eat_p(P::Star)?;
                         let name = self.function_expr_name(true, star)?;
-                        let f = self.function_flags(name, FuncKind::Normal, false, true, star, line, start)?;
+                        let f = self.function_flags(name, FuncKind::Normal, Form::Expression { pife }, true, star, line, start)?;
                         return Ok(self.ast.add_expr(Expr::Function(f), line));
                     }
                     if matches!(self.peek()?.tok, Tok::Ident(_)) {
@@ -577,7 +590,7 @@ impl Parser<'_> {
                         if ahead.next_token(self.atoms).is_ok_and(|t| t.tok == Tok::Punct(P::Arrow)) {
                             self.advance()?;
                             let name = self.ident()?;
-                            return self.arrow_flags(vec![Pattern::Name(name)], false, line, true, start);
+                            return self.arrow_flags(vec![Pattern::Name(name)], Uses::default(), line, true, start, self.ast.mark());
                         }
                     }
                 }
@@ -602,7 +615,7 @@ impl Parser<'_> {
             Tok::Keyword(kw, _) => match kw {
                 Kw::Import => return self.import_expression(),
                 Kw::This => {
-                    self.ctx().reads_receiver = true;
+                    self.ctx().uses.reads_receiver = true;
                     Expr::This
                 }
                 Kw::Null => Expr::Null,
@@ -612,7 +625,7 @@ impl Parser<'_> {
                     self.advance()?;
                     let star = self.eat_p(P::Star)?;
                     let name = self.function_expr_name(false, star)?;
-                    let f = self.function_flags(name, FuncKind::Normal, false, false, star, line, start)?;
+                    let f = self.function_flags(name, FuncKind::Normal, Form::Expression { pife }, false, star, line, start)?;
                     return Ok(self.ast.add_expr(Expr::Function(f), line));
                 }
                 Kw::Class => {
@@ -621,7 +634,7 @@ impl Parser<'_> {
                     return Ok(self.ast.add_expr(Expr::Class(c), line));
                 }
                 Kw::Super => {
-                    self.ctx().reads_receiver = true;
+                    self.ctx().uses.reads_receiver = true;
                     self.advance()?;
                     if self.is_p(P::LParen) {
                         let args = self.arguments()?;
@@ -650,10 +663,6 @@ impl Parser<'_> {
                 debug_assert!(self.peeked.is_none());
                 let (pattern, flags) = self.lx.regex_literal(self.is_p(P::SlashAssign))?;
                 self.tok.end = self.lx.pos();
-                if let Some(re) = self.kid_regex() {
-                    self.advance()?;
-                    return Ok(self.ast.add_expr(Expr::RegExp(re), line));
-                }
                 let js_pat = match &pattern {
                     crate::wtf16::LiteralStr::Utf8(s) => crate::wtf16::JsStr::Utf8(s),
                     crate::wtf16::LiteralStr::Utf16(u) => crate::wtf16::JsStr::Utf16(u),
@@ -666,7 +675,7 @@ impl Parser<'_> {
         Ok(self.ast.add_expr(e, line))
     }
 
-    fn template(&mut self, tag: Option<ExprId>) -> PResult<ExprId> {
+    fn template(&mut self, tag: Option<(ExprId, Span)>) -> PResult<ExprId> {
         let line = self.tok.line;
         let (mut cooked, mut raw, mut values) = (Vec::new(), Vec::new(), Vec::new());
         while let Tok::Template { cooked: text, raw: source, tail } = &self.tok.tok {
@@ -689,21 +698,24 @@ impl Parser<'_> {
             debug_assert!(self.peeked.is_none());
             self.tok.tok = self.lx.template_chunk()?;
             self.tok.end = self.lx.pos();
+            self.tok.end_line = self.lx.line();
         }
-        Ok(self.ast.add_expr(Expr::Template { tag, cooked, raw, values }, line))
+        let lit = TemplateLit { tag, cooked, raw, values };
+        Ok(self.ast.add_expr(Expr::Template(Box::new(lit)), line))
     }
 
     fn paren_or_arrow(&mut self) -> PResult<ExprId> {
+        let mark = self.ast.mark();
         let (line, start) = (self.tok.line, self.tok.start);
         self.expect_p(P::LParen)?;
         if self.eat_p(P::RParen)? {
             if !self.is_p(P::Arrow) {
                 return self.unexpected();
             }
-            return self.arrow(Vec::new(), false, line, start);
+            return self.arrow_flags(Vec::new(), Uses::default(), line, false, start, mark);
         }
         let saved_no_in = std::mem::replace(&mut self.no_in, false);
-        let saved_eval = std::mem::take(&mut self.ctx().has_direct_eval);
+        let saved = std::mem::take(&mut self.ctx().uses);
         let mut items = vec![self.element()?];
         let mut trailing = false;
         while self.eat_p(P::Comma)? {
@@ -724,20 +736,20 @@ impl Parser<'_> {
                 }
                 params.push(p);
             }
-            let param_eval = std::mem::replace(&mut self.ctx().has_direct_eval, saved_eval);
-            return self.arrow(params, param_eval, line, start);
+            let uses = std::mem::replace(&mut self.ctx().uses, saved);
+            return self.arrow_flags(params, uses, line, false, start, mark);
         }
-        self.ctx().has_direct_eval |= saved_eval;
+        self.ctx().uses.merge(saved);
         if trailing {
             return self.err("Unexpected trailing comma");
         }
         let inner = if items.len() == 1 { items[0] } else { self.ast.add_expr(Expr::Seq(items), line) };
-        self.ast.parenthesized.insert(inner.0);
+        self.ast.parenthesized.insert(inner);
         Ok(inner)
     }
 
     pub(super) fn expr_to_pattern(&self, e: ExprId, binding: bool) -> PResult<Pattern> {
-        if self.ast.parenthesized.contains(&e.0)
+        if self.ast.parenthesized.contains(e)
             && (binding
                 || matches!(
                     self.ast.expr(e),
@@ -746,7 +758,7 @@ impl Parser<'_> {
         {
             return self.err("Invalid destructuring target");
         }
-        if self.rest_comma.contains(&e.0) {
+        if self.rest_comma.contains(e) {
             return self.err("A rest element cannot be followed by a comma");
         }
         let pattern = match self.ast.expr(e) {
@@ -832,7 +844,7 @@ impl Parser<'_> {
         self.no_in = saved_no_in;
         let id = self.ast.add_expr(Expr::Array(items), line);
         if rest_comma {
-            self.rest_comma.insert(id.0);
+            self.rest_comma.insert(id);
         }
         Ok(id)
     }
@@ -874,11 +886,8 @@ impl Parser<'_> {
                 return self.err("Expected a method");
             }
             let kind = if let Some(is_getter) = accessor {
-                let f = self.function_flags(Some(key), FuncKind::Method, false, is_async, star, key_line, key_start)?;
-                let params = &self.ast.func(f).params;
-                if is_getter && !params.is_empty()
-                    || !is_getter && (params.len() != 1 || matches!(params.first(), Some(Pattern::Rest(_))))
-                {
+                let f = self.function_flags(Some(key), FuncKind::Method, Form::Declaration, is_async, star, key_line, key_start)?;
+                if !self.ast.func(f).valid_accessor(is_getter) {
                     return self.err("Invalid accessor parameters");
                 }
                 if is_getter {
@@ -887,27 +896,27 @@ impl Parser<'_> {
                     PropKind::Set(f)
                 }
             } else if self.is_p(P::LParen) {
-                let f = self.function_flags(Some(key), FuncKind::Method, false, is_async, star, key_line, key_start)?;
+                let f = self.function_flags(Some(key), FuncKind::Method, Form::Declaration, is_async, star, key_line, key_start)?;
                 PropKind::Method(f)
             } else if self.eat_p(P::Colon)? {
                 let value = self.assign()?;
                 if key == Atom::PROTO && computed.is_none() {
                     // Duplicate `__proto__` is allowed in an assignment pattern
-                    // and rejected when compiled as an object literal.
+                    // and rejected when checked as an object literal.
                     PropKind::Prototype(value)
                 } else {
                     PropKind::Value(value)
                 }
-            } else if shorthand && self.is_p(P::Assign) {
-                self.check_ident_ref(key, key_escaped, key_line)?;
-                self.advance()?;
-                PropKind::CoverInit(key, self.assign()?)
             } else if shorthand {
                 self.check_ident_ref(key, key_escaped, key_line)?;
                 if key == Atom::ARGUMENTS {
-                    self.ctx().uses_arguments = true;
+                    self.ctx().uses.arguments += 1;
                 }
-                PropKind::Value(self.ast.add_expr(Expr::Ident(key), key_line))
+                if self.eat_p(P::Assign)? {
+                    PropKind::CoverInit(key, self.assign()?)
+                } else {
+                    PropKind::Value(self.ast.add_expr(Expr::Ident(key), key_line))
+                }
             } else {
                 return self.unexpected();
             };
@@ -919,7 +928,7 @@ impl Parser<'_> {
         self.no_in = saved_no_in;
         let id = self.ast.add_expr(Expr::Object(props), line);
         if rest_comma {
-            self.rest_comma.insert(id.0);
+            self.rest_comma.insert(id);
         }
         Ok(id)
     }

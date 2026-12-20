@@ -3,7 +3,6 @@
 use crate::{
     ct_eq, digest, random, HashAlg, KeyMaterial, Result, RngFn, SecretBytes, SignParams, SubtleEngine, ACCESS, DATA, OP,
 };
-use makepad_os_net::rsa::BigUint4096;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RsaAlgKind {
@@ -12,40 +11,39 @@ pub enum RsaAlgKind {
     Pkcs1,
 }
 
-type Words = [u64; 64];
-const ZERO: Words = [0; 64];
-const ONE: Words = {
-    let mut w = ZERO;
-    w[0] = 1;
-    w
-};
+pub const MAX_RSA_BITS: usize = 16_384;
+type Words = Vec<u64>;
 
 fn read(bytes: &[u8]) -> Result<Words> {
-    if bytes.len() > 512 {
+    read_width(bytes, bytes.len().div_ceil(8).max(1))
+}
+/// Pad CRT exponents and coefficients to their prime's width before use.
+fn read_width(bytes: &[u8], k: usize) -> Result<Words> {
+    if k == 0 || k > MAX_RSA_BITS / 64 || bytes.len() > k * 8 {
         return Err(DATA);
     }
-    let mut w = ZERO;
+    let mut w = vec![0; k];
     for (i, &b) in bytes.iter().rev().enumerate() {
         w[i / 8] |= u64::from(b) << (8 * (i % 8))
     }
     Ok(w)
 }
-fn write(w: &Words, n: usize) -> Vec<u8> {
+fn write(w: &[u64], n: usize) -> Vec<u8> {
     (0..n).rev().map(|i| (w[i / 8] >> (8 * (i % 8))) as u8).collect()
 }
 fn minimal(bytes: &[u8]) -> &[u8] {
     &bytes[bytes.iter().position(|&b| b != 0).unwrap_or(bytes.len())..]
 }
-fn bits(w: &Words) -> usize {
-    BigUint4096 { limbs: *w, len: w.iter().rposition(|&v| v != 0).map_or(0, |i| i + 1) }.bit_len()
+fn bits(w: &[u64]) -> usize {
+    w.iter().rposition(|&v| v != 0).map_or(0, |i| 64 * (i + 1) - w[i].leading_zeros() as usize)
 }
-fn small(n: u64) -> Words {
-    let mut w = ZERO;
+fn small(n: u64, k: usize) -> Words {
+    let mut w = vec![0; k];
     w[0] = n;
     w
 }
-fn add(a: &Words, b: &Words, k: usize) -> (Words, u64) {
-    let mut w = ZERO;
+fn add(a: &[u64], b: &[u64], k: usize) -> (Words, u64) {
+    let mut w = vec![0; k];
     let mut c = 0u128;
     for i in 0..k {
         c += u128::from(a[i]) + u128::from(b[i]);
@@ -54,54 +52,71 @@ fn add(a: &Words, b: &Words, k: usize) -> (Words, u64) {
     }
     (w, c as u64)
 }
-fn sub(a: &Words, b: &Words, k: usize) -> (Words, u64) {
-    let mut w = ZERO;
+fn sub(a: &[u64], b: &[u64], k: usize) -> (Words, u64) {
+    let mut w = vec![0; k];
+    let borrow = subtract_into(&mut w, a, b);
+    (w, borrow)
+}
+fn subtract_into(w: &mut [u64], a: &[u64], b: &[u64]) -> u64 {
     let mut c = false;
-    for i in 0..k {
+    for i in 0..w.len() {
         let (d, b1) = a[i].overflowing_sub(b[i]);
         let (d, b2) = d.overflowing_sub(c as u64);
         w[i] = d;
         c = b1 | b2;
     }
-    (w, c as u64)
+    c as u64
 }
-fn select(a: &Words, b: &Words, bit: u64, k: usize) -> Words {
+fn select(a: &[u64], b: &[u64], bit: u64, k: usize) -> Words {
     let mask = 0u64.wrapping_sub(std::hint::black_box(bit));
-    let mut w = ZERO;
+    let mut w = vec![0; k];
     for i in 0..k {
         w[i] = b[i] ^ ((a[i] ^ b[i]) & mask)
     }
     w
 }
-fn equal(a: &Words, b: &Words, k: usize) -> bool {
+fn is_zero(w: &[u64]) -> bool {
+    w.iter().fold(0, |x, v| x | v) == 0
+}
+fn equal(a: &[u64], b: &[u64], k: usize) -> bool {
     a[..k].iter().zip(&b[..k]).fold(0, |v, (a, b)| v | (a ^ b)) == 0
 }
-fn reduce(w: &Words, carry: u64, n: &Words, k: usize) -> (Words, u64) {
+fn reduce(w: &[u64], carry: u64, n: &[u64], k: usize) -> (Words, u64) {
     let (d, borrow) = sub(w, n, k);
     let take = carry | (1 - borrow);
     (select(&d, w, take, k), take)
 }
-fn sub_mod(a: &Words, b: &Words, n: &Words, k: usize) -> Words {
+fn sub_mod(a: &[u64], b: &[u64], n: &[u64], k: usize) -> Words {
     let (d, borrow) = sub(a, b, k);
     select(&add(&d, n, k).0, &d, borrow, k)
 }
+/// Shift in a bit, then conditionally subtract n. Scratch is reused for every bit.
+fn shift_reduce(r: &mut [u64], n: &[u64], diff: &mut [u64], mut bit: u64) -> u64 {
+    for word in r.iter_mut() {
+        let next = *word >> 63;
+        *word = (*word << 1) | bit;
+        bit = next;
+    }
+    let take = bit | (1 - subtract_into(diff, r, n));
+    let mask = 0u64.wrapping_sub(std::hint::black_box(take));
+    for (x, &d) in r.iter_mut().zip(diff.iter()) {
+        *x ^= (*x ^ d) & mask;
+    }
+    take
+}
 /// Binary long division, including the leading zero limbs of the dividend.
-fn divide(a: &[u64], abits: usize, n: &Words, k: usize) -> (Words, Words) {
-    let mut q = ZERO;
-    let mut r = ZERO;
+fn divide(a: &[u64], abits: usize, n: &[u64], k: usize) -> (Words, Words) {
+    let mut q = vec![0; abits.div_ceil(64)];
+    let mut r = vec![0; k];
+    let mut diff = vec![0; k];
     for i in (0..abits).rev() {
-        let (mut doubled, carry) = add(&r, &r, k);
-        doubled[0] |= (a[i / 64] >> (i % 64)) & 1;
-        let (next, take) = reduce(&doubled, carry, n, k);
-        r = next;
-        if i < 4096 {
-            q[i / 64] |= take << (i % 64);
-        }
+        let take = shift_reduce(&mut r, n, &mut diff, (a[i / 64] >> (i % 64)) & 1);
+        q[i / 64] |= take << (i % 64);
     }
     (q, r)
 }
-fn wide_mul(a: &Words, ka: usize, b: &Words, kb: usize) -> [u64; 129] {
-    let mut t = [0; 129];
+fn wide_mul(a: &[u64], ka: usize, b: &[u64], kb: usize) -> Words {
+    let mut t = vec![0; ka + kb];
     for i in 0..ka {
         let mut c = 0u128;
         for j in 0..kb {
@@ -113,15 +128,16 @@ fn wide_mul(a: &Words, ka: usize, b: &Words, kb: usize) -> [u64; 129] {
     }
     t
 }
-fn product(a: &Words, ka: usize, b: &Words, kb: usize) -> Result<Words> {
-    let t = wide_mul(a, ka, b, kb);
-    if t[64..].iter().fold(0, |acc, v| acc | v) != 0 {
+fn product(a: &[u64], ka: usize, b: &[u64], kb: usize, width: usize) -> Result<Words> {
+    let mut t = wide_mul(a, ka, b, kb);
+    if t.iter().skip(width).fold(0, |acc, v| acc | v) != 0 {
         return Err(DATA);
     }
-    Ok(t[..64].try_into().unwrap())
+    t.resize(width, 0);
+    Ok(t)
 }
 struct Field {
-    modulus: BigUint4096,
+    modulus: Words,
     k: usize,
     factor: u64,
     rr: Words,
@@ -133,51 +149,72 @@ impl Field {
         for _ in 0..6 {
             inv = inv.wrapping_mul(2u64.wrapping_sub(n[0].wrapping_mul(inv)))
         }
-        let mut rr = ONE;
-        let mut one = ZERO;
-        for pass in 0..2 {
-            for _ in 0..64 * k {
-                let (w, c) = add(&rr, &rr, k);
-                rr = reduce(&w, c, &n, k).0
-            }
-            if pass == 0 {
-                one = rr
-            }
+        let mut one = small(1, k);
+        let mut diff = vec![0; k];
+        for _ in 0..64 * k {
+            shift_reduce(&mut one, &n, &mut diff, 0);
         }
-        Self { modulus: BigUint4096 { limbs: n, len: k }, k, factor: inv.wrapping_neg(), rr, one }
+        // Starting from R, reach R * 2^k by doubling, then R * 2^(64k) by six
+        // Montgomery squarings. This also works for a partially filled top limb.
+        let mut field = Self { modulus: n, k, factor: inv.wrapping_neg(), rr: one.clone(), one };
+        for _ in 0..k {
+            shift_reduce(&mut field.rr, &field.modulus, &mut diff, 0);
+        }
+        for _ in 0..6 {
+            field.rr = field.mul(&field.rr, &field.rr);
+        }
+        field
     }
-    fn mul(&self, a: &Words, b: &Words) -> Words {
+    fn mul(&self, a: &[u64], b: &[u64]) -> Words {
         let k = self.k;
         let mut t = wide_mul(a, k, b, k);
+        let mut high = 0u128;
         for i in 0..k {
             let m = t[i].wrapping_mul(self.factor);
             let mut c = 0u128;
             for j in 0..k {
-                c += u128::from(m) * u128::from(self.modulus.limbs[j]) + u128::from(t[i + j]);
+                c += u128::from(m) * u128::from(self.modulus[j]) + u128::from(t[i + j]);
                 t[i + j] = c as u64;
                 c >>= 64;
             }
-            for w in &mut t[i + k..=2 * k] {
-                c += u128::from(*w);
-                *w = c as u64;
-                c >>= 64
-            }
+            // The previous row's overflow belongs at i+k. No earlier limb
+            // depends on it, so carry it here instead of traversing the tail.
+            c += u128::from(t[i + k]) + high;
+            t[i + k] = c as u64;
+            high = c >> 64;
         }
-        let mut w = ZERO;
-        w[..k].copy_from_slice(&t[k..2 * k]);
-        reduce(&w, t[2 * k], &self.modulus.limbs, k).0
+        reduce(&t[k..], high as u64, &self.modulus, k).0
     }
-    fn mont(&self, w: &Words) -> Words {
+    fn mont(&self, w: &[u64]) -> Words {
         self.mul(w, &self.rr)
     }
-    fn normal(&self, w: &Words) -> Words {
-        self.mul(w, &ONE)
+    fn normal(&self, w: &[u64]) -> Words {
+        self.mul(w, &small(1, self.k))
     }
-    fn pow(&self, base: &Words, exp: &Words, nbits: usize) -> Words {
-        let mut acc = self.one;
-        for i in (0..nbits).rev() {
-            let sq = self.mul(&acc, &acc);
-            acc = select(&self.mul(&sq, base), &sq, (exp[i / 64] >> (i % 64)) & 1, self.k);
+    fn pow(&self, base: &[u64], exp: &[u64], nbits: usize) -> Words {
+        // Four-bit fixed windows. Scan every power on every lookup so neither
+        // the memory addresses nor the multiply schedule depend on the digit.
+        let mut powers = Vec::with_capacity(16);
+        powers.push(self.one.clone());
+        powers.push(base.to_vec());
+        for i in 2..16 {
+            powers.push(self.mul(&powers[i - 1], base));
+        }
+        let mut acc = self.one.clone();
+        for i in (0..nbits).step_by(4).rev() {
+            let width = (nbits - i).min(4);
+            for _ in 0..width {
+                acc = self.mul(&acc, &acc);
+            }
+            let digit = (exp[i / 64] >> (i % 64)) & ((1 << width) - 1);
+            let mut factor = vec![0; self.k];
+            for (j, power) in powers.iter().enumerate() {
+                let mask = 0u64.wrapping_sub(std::hint::black_box((digit == j as u64) as u64));
+                for limb in 0..self.k {
+                    factor[limb] |= power[limb] & mask;
+                }
+            }
+            acc = self.mul(&acc, &factor);
         }
         acc
     }
@@ -186,8 +223,8 @@ impl Field {
         loop {
             random(rng, &mut buf)?;
             buf[0] &= 0xff >> ((8 - nbits % 8) % 8);
-            let r = read(&buf)?;
-            if (sub(&r, &self.modulus.limbs, self.k).1 == 1) & !equal(&r, &ZERO, self.k) {
+            let r = read_width(&buf, self.k)?;
+            if (sub(&r, &self.modulus, self.k).1 == 1) & !is_zero(&r) {
                 return Ok(r);
             }
         }
@@ -202,7 +239,7 @@ fn half(mut x: Words, mut carry: u64, k: usize) -> Words {
     x
 }
 /// Division by two in the odd ring Z/eZ, keeping the carry above its top limb.
-fn half_mod(a: &Words, e: &Words, k: usize) -> Words {
+fn half_mod(a: &[u64], e: &[u64], k: usize) -> Words {
     let (sum, c) = add(a, e, k);
     let odd = a[0] & 1;
     half(select(&sum, a, odd, k), c & odd, k)
@@ -211,12 +248,13 @@ fn half_mod(a: &Words, e: &Words, k: usize) -> Words {
 /// Each active binary-GCD step halves one operand, decreasing the sum of their
 /// bit lengths. The loop bound depends only on e. The coefficient of the surviving
 /// gcd is the inverse, and (1 + phi * (-inverse mod e)) / e is an exact division.
-fn private_exponent(phi: &Words, k: usize, e: &Words) -> Option<Words> {
+fn private_exponent(phi: &[u64], k: usize, e: &[u64]) -> Option<Words> {
     let ebits = bits(e);
     let ek = ebits.div_ceil(64);
     let mut u = divide(phi, k * 64, e, ek).1;
-    let mut v = *e;
-    let (mut x, mut y) = (ONE, ZERO);
+    let mut v = e.to_vec();
+    let one = small(1, ek);
+    let (mut x, mut y) = (one.clone(), vec![0; ek]);
     for _ in 0..2 * ebits {
         let (diff, borrow) = sub(&u, &v, ek);
         let both_odd = u[0] & v[0] & 1;
@@ -232,8 +270,8 @@ fn private_exponent(phi: &Words, k: usize, e: &Words) -> Option<Words> {
         v = select(&v, &next_v, halve_u, ek);
         y = select(&y, &next_y, halve_u, ek);
     }
-    let u_is_one = equal(&u, &ONE, ek);
-    if !(u_is_one | equal(&v, &ONE, ek)) {
+    let u_is_one = equal(&u, &one, ek);
+    if !(u_is_one | equal(&v, &one, ek)) {
         return None;
     }
     let inverse = select(&x, &y, u_is_one as u64, ek);
@@ -244,9 +282,18 @@ fn private_exponent(phi: &Words, k: usize, e: &Words) -> Option<Words> {
     }
     Some(divide(&numerator, (k + ek) * 64, e, ek).0)
 }
-fn prime(nbits: usize, rng: RngFn, engine: &SubtleEngine) -> Result<Words> {
+fn prime(nbits: usize, e: &[u64], rng: RngFn, engine: &SubtleEngine) -> Result<Words> {
     let k = nbits.div_ceil(64);
     let mut buf = vec![0; nbits.div_ceil(8)];
+    let remainder = |words: &[u64], p: u64| {
+        words.iter().rev().fold(0u128, |r, &v| ((r << 64) | u128::from(v)) % u128::from(p))
+    };
+    let exponent = &e[..bits(e).div_ceil(64)];
+    let sieve = [
+        3u64, 5, 7, 11, 13, 17, 19, 23, 29, 31, 37, 41, 43, 47, 53, 59, 61, 67, 71, 73, 79, 83, 89, 97, 101, 103,
+        107, 109, 113, 127, 131, 137, 139, 149, 151, 157, 163, 167, 173, 179, 181, 191, 193, 197, 199, 211, 223,
+        227, 229, 233, 239, 241, 251,
+    ].map(|p| (p, remainder(exponent, p) == 0));
     'candidate: loop {
         engine.check_active()?;
         random(rng, &mut buf)?;
@@ -256,20 +303,19 @@ fn prime(nbits: usize, rng: RngFn, engine: &SubtleEngine) -> Result<Words> {
         for i in [nbits - 1, nbits - 2, 0] {
             n[i / 64] |= 1 << (i % 64)
         }
-        for p in [
-            3u64, 5, 7, 11, 13, 17, 19, 23, 29, 31, 37, 41, 43, 47, 53, 59, 61, 67, 71, 73, 79, 83, 89, 97, 101, 103,
-            107, 109, 113, 127, 131, 137, 139, 149, 151, 157, 163, 167, 173, 179, 181, 191, 193, 197, 199, 211, 223,
-            227, 229, 233, 239, 241, 251,
-        ] {
-            let rem = n[..k].iter().rev().fold(0u128, |r, &v| ((r << 64) | u128::from(v)) % u128::from(p));
-            if rem == 0 {
+        // A shared factor of n-1 and e would force both primes to be discarded
+        // at inversion, even if this candidate passed every primality round.
+        for &(p, divides_e) in &sieve {
+            let rem = remainder(&n[..k], p);
+            if rem == 0 || (divides_e && rem == 1) {
                 continue 'candidate;
             }
         }
+        let one = small(1, k);
+        let minus_one = sub(&n, &one, k).0;
         let field = Field::new(n, k);
-        let minus_one = sub(&n, &ONE, k).0;
         let neg = field.mont(&minus_one);
-        let mut d = minus_one;
+        let mut d = minus_one.clone();
         let mut s = 0;
         while d[0] & 1 == 0 {
             let mut hi = 0;
@@ -283,7 +329,7 @@ fn prime(nbits: usize, rng: RngFn, engine: &SubtleEngine) -> Result<Words> {
         for _ in 0..64 {
             engine.check_active()?;
             let mut a = field.sample(nbits, rng)?;
-            while equal(&a, &ONE, k) || equal(&a, &minus_one, k) {
+            while equal(&a, &one, k) || equal(&a, &minus_one, k) {
                 a = field.sample(nbits, rng)?
             }
             let mut x = field.pow(&field.mont(&a), &d, nbits - s);
@@ -302,8 +348,16 @@ fn prime(nbits: usize, rng: RngFn, engine: &SubtleEngine) -> Result<Words> {
                 continue 'candidate;
             }
         }
-        return Ok(n);
+        return Ok(field.modulus);
     }
+}
+pub(crate) fn check_parameters(length: u16, exponent: &[u8]) -> Result<()> {
+    let length = usize::from(length);
+    let e = read(minimal(exponent)).map_err(|_| OP)?;
+    if !(1024..=MAX_RSA_BITS).contains(&length) || bits(&e) < 2 || bits(&e) >= length || e[0] & 1 == 0 {
+        return Err(OP);
+    }
+    Ok(())
 }
 pub(crate) fn generate(
     length: u16,
@@ -311,47 +365,53 @@ pub(crate) fn generate(
     rng: RngFn,
     engine: &SubtleEngine,
 ) -> Result<(KeyMaterial, KeyMaterial)> {
+    check_parameters(length, exponent)?;
     let length = usize::from(length);
     let e = minimal(exponent);
     let ew = read(e)?;
-    if !(1024..=4096).contains(&length) || bits(&ew) < 2 || bits(&ew) >= length || ew[0] & 1 == 0 {
-        return Err(OP);
-    }
     let lp = length.div_ceil(2);
     let lq = length / 2;
-    let (kp, kq, k) = (lp.div_ceil(64), lq.div_ceil(64), length.div_ceil(64));
     loop {
-        let p = prime(lp, rng, engine)?;
-        let q = prime(lq, rng, engine)?;
-        if equal(&p, &q, kp) {
-            continue;
+        let p = prime(lp, &ew, rng, engine)?;
+        let q = prime(lq, &ew, rng, engine)?;
+        if let Some(pair) = from_primes((p, lp), (q, lq), e)? {
+            return Ok(pair);
         }
-        let pm = sub(&p, &ONE, kp).0;
-        let qm = sub(&q, &ONE, kq).0;
-        let phi = product(&pm, kp, &qm, kq)?;
-        let Some(d) = private_exponent(&phi, k, &ew) else { continue };
-        let n = write(&product(&p, kp, &q, kq)?, length.div_ceil(8));
-        let fp = Field::new(p, kp);
-        let qi = fp.normal(&fp.pow(&fp.mont(&divide(&q, lq, &p, kp).1), &sub(&pm, &ONE, kp).0, lp));
-        let secret = |w: &Words, width: usize| SecretBytes::new(write(w, width.div_ceil(8)));
-        let private = KeyMaterial::RsaPrivate {
-            n: n.clone(),
-            e: e.to_vec(),
-            d: secret(&d, length),
-            p: secret(&p, lp),
-            q: secret(&q, lq),
-            dp: secret(&divide(&d, length, &pm, kp).1, lp),
-            dq: secret(&divide(&d, length, &qm, kq).1, lq),
-            qi: secret(&qi, lp),
-        };
-        return Ok((KeyMaterial::RsaPublic { n, e: e.to_vec() }, private));
     }
+}
+fn from_primes(
+    (p, lp): (Words, usize), (q, lq): (Words, usize), e: &[u8],
+) -> Result<Option<(KeyMaterial, KeyMaterial)>> {
+    let length = lp + lq;
+    let (kp, kq, k) = (p.len(), q.len(), length.div_ceil(64));
+    if kp == kq && equal(&p, &q, kp) {
+        return Ok(None);
+    }
+    let pm = sub(&p, &small(1, kp), kp).0;
+    let qm = sub(&q, &small(1, kq), kq).0;
+    let phi = product(&pm, kp, &qm, kq, k)?;
+    let Some(d) = private_exponent(&phi, k, &read(e)?) else { return Ok(None) };
+    let n = write(&product(&p, kp, &q, kq, k)?, length.div_ceil(8));
+    let fp = Field::new(p, kp);
+    let qi = fp.normal(&fp.pow(&fp.mont(&divide(&q, lq, &fp.modulus, kp).1), &sub(&pm, &small(1, kp), kp).0, lp));
+    let secret = |w: &[u64], width: usize| SecretBytes::new(write(w, width.div_ceil(8)));
+    let private = KeyMaterial::RsaPrivate {
+        n: n.clone(),
+        e: e.to_vec(),
+        d: secret(&d, length),
+        p: secret(&fp.modulus, lp),
+        q: secret(&q, lq),
+        dp: secret(&divide(&d, length, &pm, kp).1, lp),
+        dq: secret(&divide(&d, length, &qm, kq).1, lq),
+        qi: secret(&qi, lp),
+    };
+    Ok(Some((KeyMaterial::RsaPublic { n, e: e.to_vec() }, private)))
 }
 pub(crate) fn public_bits(n: &[u8], e: &[u8]) -> Result<usize> {
     let n = read(n)?;
-    let e = read(e)?;
+    let e = read_width(e, n.len())?;
     let size = bits(&n);
-    if !(1024..=4096).contains(&size) || n[0] & 1 == 0 || e[0] & 1 == 0 || bits(&e) < 2 || sub(&e, &n, 64).1 == 0 {
+    if !(1024..=MAX_RSA_BITS).contains(&size) || n[0] & 1 == 0 || e[0] & 1 == 0 || bits(&e) < 2 || sub(&e, &n, n.len()).1 == 0 {
         return Err(DATA);
     }
     Ok(size)
@@ -362,22 +422,24 @@ pub(crate) fn validate_private(key: &KeyMaterial) -> Result<()> {
     let k = size.div_ceil(64);
     let (p, q) = (read(&p.0)?, read(&q.0)?);
     let (kp, kq) = (bits(&p).div_ceil(64), bits(&q).div_ceil(64));
-    if bits(&p) < 2 || bits(&q) < 2 || p[0] & q[0] & 1 == 0 || equal(&p, &q, k) || product(&p, kp, &q, kq)? != read(n)?
+    if bits(&p) < 2 || bits(&q) < 2 || p[0] & q[0] & 1 == 0 || (kp == kq && equal(&p, &q, kp))
+        || product(&p, kp, &q, kq, k)? != read(n)?
     {
         return Err(DATA);
     }
-    let d = read(&d.0)?;
+    let d = read_width(&d.0, k)?;
     let e = read(e)?;
-    if sub(&d, &read(n)?, 64).1 == 0 {
+    if sub(&d, &read(n)?, k).1 == 0 {
         return Err(DATA);
     }
     for (prime, width, expected) in [(&p, kp, dp), (&q, kq, dq)] {
-        let m = sub(prime, &ONE, width).0;
+        let one = small(1, width);
+        let m = sub(prime, &one, width).0;
         let r = divide(&d, k * 64, &m, width).1;
-        if r != read(&expected.0)? {
+        if r != read_width(&expected.0, width)? {
             return Err(DATA);
         }
-        let mut v = ZERO;
+        let mut v = vec![0; width];
         for i in (0..bits(&e)).rev() {
             let (a, c) = add(&v, &v, width);
             v = reduce(&a, c, &m, width).0;
@@ -386,13 +448,13 @@ pub(crate) fn validate_private(key: &KeyMaterial) -> Result<()> {
                 v = reduce(&a, c, &m, width).0
             }
         }
-        if v != ONE {
+        if v != one {
             return Err(DATA);
         }
     }
-    let fp = Field::new(p, kp);
-    let qi = read(&qi.0)?;
-    if sub(&qi, &p, 64).1 == 0 || fp.mul(&fp.mont(&divide(&q, kq * 64, &p, kp).1), &qi) != ONE {
+    let fp = Field::new(p.clone(), kp);
+    let qi = read_width(&qi.0, kp)?;
+    if sub(&qi, &p, kp).1 == 0 || fp.mul(&fp.mont(&divide(&q, kq * 64, &p, kp).1), &qi) != small(1, kp) {
         return Err(DATA);
     }
     Ok(())
@@ -405,6 +467,7 @@ fn modulus(key: &KeyMaterial) -> Result<(&[u8], &[u8])> {
 }
 fn transform(key: &KeyMaterial, input: &[u8], private: Option<RngFn>) -> Result<Vec<u8>> {
     let (n, e) = modulus(key)?;
+    let nbits = public_bits(n, e)?;
     let width = n.len();
     let k = width.div_ceil(8);
     let (n, e) = (read(n)?, read(e)?);
@@ -414,31 +477,50 @@ fn transform(key: &KeyMaterial, input: &[u8], private: Option<RngFn>) -> Result<
     }
     let modulus = Field::new(n, k);
     let ebits = bits(&e);
-    let public = |v: &Words| modulus.normal(&modulus.pow(&modulus.mont(v), &e, ebits));
+    // Only the public exponent selects multiplies here. It is usually sparse.
+    let public = |v: &[u64]| {
+        let base = modulus.mont(v);
+        let mut acc = modulus.one.clone();
+        for i in (0..ebits).rev() {
+            acc = modulus.mul(&acc, &acc);
+            if (e[i / 64] >> (i % 64)) & 1 != 0 {
+                acc = modulus.mul(&acc, &base);
+            }
+        }
+        modulus.normal(&acc)
+    };
     let Some(rng) = private else { return Ok(write(&public(&c), width)) };
     let KeyMaterial::RsaPrivate { p, q, dp, dq, qi, .. } = key else { return Err(ACCESS) };
-    let prime_field = |v: &SecretBytes| -> Result<Field> { Ok(Field::new(read(v.as_bytes())?, v.0.len().div_ceil(8))) };
+    let prime_field = |v: &SecretBytes| -> Result<Field> {
+        let n = read(v.as_bytes())?;
+        if n.len() > k || n[0] & 1 == 0 || equal(&n, &small(1, n.len()), n.len()) {
+            return Err(DATA);
+        }
+        let width = n.len();
+        Ok(Field::new(n, width))
+    };
     let (fp, fq) = (prime_field(p)?, prime_field(q)?);
-    let residue = |v: &Words, f: &Field| divide(v, k * 64, &f.modulus.limbs, f.k).1;
+    let residue = |v: &[u64], f: &Field| divide(v, k * 64, &f.modulus, f.k).1;
     let (r, rp, rq) = loop {
-        let r = modulus.sample(modulus.modulus.bit_len(), rng)?;
+        let r = modulus.sample(nbits, rng)?;
         let rp = residue(&r, &fp);
         let rq = residue(&r, &fq);
-        if !(equal(&rp, &ZERO, fp.k) | equal(&rq, &ZERO, fq.k)) {
+        if !(is_zero(&rp) | is_zero(&rq)) {
             break (r, rp, rq);
         }
     };
     let blinded = modulus.mul(&modulus.mont(&public(&r)), &c);
-    let unblind = |f: &Field, d: &SecretBytes, blind_factor: &Words| -> Result<Words> {
-        let m = f.pow(&f.mont(&residue(&blinded, f)), &read(&d.0)?, f.k * 64);
-        let inverse = f.pow(&f.mont(blind_factor), &sub(&f.modulus.limbs, &small(2), f.k).0, f.k * 64);
+    let unblind = |f: &Field, d: &SecretBytes, blind_factor: &[u64]| -> Result<Words> {
+        let m = f.pow(&f.mont(&residue(&blinded, f)), &read_width(&d.0, f.k)?, f.k * 64);
+        let inverse = f.pow(&f.mont(blind_factor), &sub(&f.modulus, &small(2, f.k), f.k).0, f.k * 64);
         Ok(f.normal(&f.mul(&m, &inverse)))
     };
     let mp = unblind(&fp, dp, &rp)?;
-    let mq = unblind(&fq, dq, &rq)?;
-    let delta = sub_mod(&mp, &divide(&mq, fq.k * 64, &fp.modulus.limbs, fp.k).1, &fp.modulus.limbs, fp.k);
-    let h = fp.mul(&fp.mont(&delta), &read(&qi.0)?);
-    let m = add(&product(&h, fp.k, &fq.modulus.limbs, fq.k)?, &mq, k).0;
+    let mut mq = unblind(&fq, dq, &rq)?;
+    let delta = sub_mod(&mp, &divide(&mq, fq.k * 64, &fp.modulus, fp.k).1, &fp.modulus, fp.k);
+    let h = fp.mul(&fp.mont(&delta), &read_width(&qi.0, fp.k)?);
+    mq.resize(k, 0);
+    let m = add(&product(&h, fp.k, &fq.modulus, fq.k, k)?, &mq, k).0;
     if !equal(&public(&m), &c, k) {
         return Err(OP);
     }
@@ -536,7 +618,7 @@ pub(crate) fn sign(
     let em = match (kind, p) {
         (RsaAlgKind::Pkcs1, SignParams::Pkcs1) => pkcs1(h, data, k)?,
         (RsaAlgKind::Pss, SignParams::Pss { salt_length }) => {
-            let nbits = bits(&read(n)?) - 1;
+            let nbits = bits(&read(n)?).checked_sub(1).ok_or(OP)?;
             let len = nbits.div_ceil(8);
             let db_len = len.checked_sub(h.bytes() + 1).ok_or(OP)?;
             if *salt_length >= db_len {
@@ -589,4 +671,76 @@ pub(crate) fn verify(
     } else {
         Ok(ct_eq(&em, &pkcs1(h, data, k)?))
     }
+}
+
+#[test]
+fn montgomery_carries_and_partial_exponent_windows() {
+    // Independently computed (n - 2)^e mod n for dense and short top limbs.
+    let words = |v: u128| read(&v.to_be_bytes()).unwrap();
+    let e = words(0x1_fedc_ba98_7654_3210);
+    for (n, expected) in [
+        (u128::MAX - 158, 0xbc47112f1ffadd8ac43da4fb6ed96557),
+        ((1u128 << 67) - 5, 0x70eb860b545f37b62),
+    ] {
+        let field = Field::new(words(n), 2);
+        let x = field.mont(&words(n - 2));
+        assert_eq!(field.normal(&field.mul(&x, &x)), small(4, 2));
+        assert_eq!(field.normal(&field.pow(&x, &[0; 2], 65)), small(1, 2));
+        assert_eq!(field.normal(&field.pow(&x, &e, 65)), words(expected));
+    }
+}
+
+#[test]
+fn prime_search_rejects_shared_exponent_factors() {
+    fn sample(out: &mut [u8]) -> std::io::Result<()> {
+        thread_local! { static STEP: std::cell::Cell<u16> = const { std::cell::Cell::new(0) }; }
+        let value: u16 = STEP.with(|step| match step.replace(step.get() + 1) {
+            0 => 769, // prime, but 3 divides 768
+            1 => 773,
+            _ => 2,
+        });
+        out.copy_from_slice(&value.to_be_bytes());
+        Ok(())
+    }
+    assert_eq!(prime(10, &small(3, 1), sample, &SubtleEngine::default()).unwrap(), small(773, 1));
+}
+
+#[test]
+fn public_operation_across_limb_boundaries() {
+    // (n - 2)^3 mod n = n - 8, including a partially filled top word.
+    for width in [4097, 8192, MAX_RSA_BITS] {
+        let mut n = vec![255; width.div_ceil(8)];
+        n[0] >>= (8 - width % 8) % 8;
+        let mut input = n.clone();
+        let mut expected = n.clone();
+        *input.last_mut().unwrap() -= 2;
+        *expected.last_mut().unwrap() -= 8;
+        let key = KeyMaterial::RsaPublic { n, e: vec![3] };
+        assert_eq!(transform(&key, &input, None).unwrap(), expected);
+    }
+    assert!(check_parameters(MAX_RSA_BITS as u16, &[1, 0, 1]).is_ok());
+    assert!(check_parameters(MAX_RSA_BITS as u16 + 1, &[1, 0, 1]).is_err());
+    assert!(public_bits(&vec![255; MAX_RSA_BITS / 8 + 1], &[3]).is_err());
+}
+
+#[test]
+fn wide_crt_signature_with_unequal_prime_widths() {
+    // Mersenne primes of known, unequal lengths avoid running a prime search.
+    fn mersenne(bits: usize) -> (Words, usize) {
+        let mut words = vec![u64::MAX; bits.div_ceil(64)];
+        *words.last_mut().unwrap() >>= (64 - bits % 64) % 64;
+        (words, bits)
+    }
+    fn blind(out: &mut [u8]) -> std::io::Result<()> {
+        out.fill(0);
+        *out.last_mut().unwrap() = 2;
+        Ok(())
+    }
+    let (pk, sk) = from_primes(mersenne(2203), mersenne(2281), &[1, 0, 1]).unwrap().unwrap();
+    validate_private(&sk).unwrap();
+    let (kind, hash, params) = (RsaAlgKind::Pkcs1, HashAlg::Sha256, SignParams::Pkcs1);
+    let sig = sign(&sk, kind, hash, &params, b"wide", blind).unwrap();
+    assert_eq!(sig.len(), 4484usize.div_ceil(8));
+    assert!(verify(&pk, kind, hash, &params, &sig, b"wide").unwrap());
+    assert!(!verify(&pk, kind, hash, &params, &sig, b"other").unwrap());
 }

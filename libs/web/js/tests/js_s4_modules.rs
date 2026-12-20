@@ -353,6 +353,34 @@ fn early_syntax_and_link_errors() {
 }
 
 #[test]
+fn deferred_evaluation_keeps_thrown_identity_and_retries_budget_aborts() {
+    let mut rt = runtime();
+    rt.set_stress_gc(true);
+    let ids = graph(&mut rt, &[
+        ("main", "import defer * as bad from 'bad'; import defer * as slow from 'slow';
+                  globalThis.fail = () => bad.x; globalThis.load = () => slow.x;"),
+        ("bad", "log.push('bad'); export const x = 1; throw new Error('module');"),
+        ("slow", "if (++attempts === 1) { while (true) {} } export const x = 42;"),
+    ]);
+    run(&mut rt, ids[0]);
+    script(&mut rt, "eq(log.length, 0); var saved, attempts = 0;
+        try { fail() } catch (e) { saved = e }
+        try { fail(); throw Error('missing throw') } catch (e) { eq(saved, e) }
+        eq(saved.message, 'module'); eq(log.join(), 'bad');");
+    watch(&mut rt, ids[1]);
+    drain(&mut rt);
+    script(&mut rt, "eq(state, 'error'); eq(reason, saved)");
+
+    let budget = rt.budget();
+    let mut limited = budget;
+    limited.ops_remaining = 100;
+    rt.set_budget(limited);
+    assert_eq!(rt.eval("load()", "retry.js"), Err(JsException::BudgetExceeded));
+    rt.set_budget(budget);
+    script(&mut rt, "eq(load(), 42); eq(load(), 42); eq(attempts, 2)");
+}
+
+#[test]
 fn module_fuel_budget_abort_and_recovery() {
     let mut rt = runtime();
     let mut budget = rt.budget();

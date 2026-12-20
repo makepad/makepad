@@ -3,7 +3,7 @@
 
 #[path = "sizing_intrinsic.rs"]
 mod intrinsic;
-pub(crate) use intrinsic::{contained_size_with_ratio, intrinsic_content_widths_with_own_h, outer_intrinsic_widths_with_height, replaced_min_max_w};
+pub(crate) use intrinsic::{contained_by_tracks, contained_size_with_ratio, intrinsic_content_widths_with_own_h, outer_intrinsic_widths_with_height, replaced_min_max_w};
 pub(crate) use intrinsic::{contained_width, cyclic_min_size, outer_intrinsic_widths_in, replaced_flex_constraint, replaced_flex_main};
 
 use crate::bfc::{intrinsic_content_widths, Ctx, EPS};
@@ -31,11 +31,11 @@ pub(crate) fn effective_ratio(ar: &makepad_web_css::AspectRatio, natural: Option
 /// is present (or the ratio is degenerate and behaves as `auto`), CSS Sizing 4
 /// §2.1 applies the ratio to the content box; otherwise to `box-sizing`.
 pub(crate) fn ratio_box(bs: &BoxStyle) -> BoxSizing {
-    let valid_preferred = bs.aspect_ratio.ratio.is_some_and(|(w, h)| {
+    let valid_preferred = bs.limits.aspect_ratio.ratio.is_some_and(|(w, h)| {
         let r = w / h;
         r.is_finite() && r > 0.0
     });
-    if bs.aspect_ratio.auto || !valid_preferred { BoxSizing::ContentBox } else { bs.box_sizing }
+    if bs.limits.aspect_ratio.auto || !valid_preferred { BoxSizing::ContentBox } else { bs.limits.box_sizing }
 }
 
 #[derive(Clone, Copy)]
@@ -46,9 +46,16 @@ pub(crate) struct NaturalSize {
     ratio_only: bool,
 }
 
+impl NaturalSize {
+    /// A ratio with neither a natural width nor a natural height.
+    pub(crate) fn is_ratio_only(&self) -> bool {
+        self.ratio_only
+    }
+}
+
 pub(crate) fn natural_size(ctx: &mut Ctx, b: &BoxNode<'_>, r: &Replaced) -> NaturalSize {
     let bs = &b.style.box_style;
-    let pb = if bs.box_sizing == BoxSizing::BorderBox && bs.aspect_ratio.effective(None).is_some() {
+    let pb = if bs.limits.box_sizing == BoxSizing::BorderBox && bs.limits.aspect_ratio.effective(None).is_some() {
         let edges = box_edges(&b.style, 0.0);
         [edges.pb_width(), edges.pb_height()]
     } else { [0.0; 2] };
@@ -59,7 +66,7 @@ fn natural_size_in(ctx: &mut Ctx, b: &BoxNode<'_>, r: &Replaced, cb: [Option<f32
     let mut overrides = contained_size_with_ratio(b, cb, pb, true);
     let bs = &b.style.box_style;
     let contained = overrides.iter().any(Option::is_some);
-    if let (true, PaintContent::Form(kind)) = (contained, &r.content) {
+    if let (true, Some(kind)) = (contained, r.content.form()) {
         // Controls with an intrinsic UI retain its empty-control dimension
         // on axes with no explicit substitute size.
         if !matches!(kind, FormControlKind::Button { .. }) {
@@ -75,7 +82,8 @@ fn natural_size_in(ctx: &mut Ctx, b: &BoxNode<'_>, r: &Replaced, cb: [Option<f32
         let width = dims.width.or_else(|| Some(dims.height? * ratio?));
         let height = dims.height.or_else(|| Some(dims.width? / ratio?));
         let ratio_only = width.is_none() && height.is_none() && ratio.is_some();
-        let fallback = if ratio_only { Size::ZERO } else { Size::new(300.0, 150.0) };
+        let zoom = b.style.inherited.effective_zoom() as f32;
+        let fallback = if ratio_only { Size::ZERO } else { Size::new(300.0 * zoom, 150.0 * zoom) };
         return NaturalSize {
             width: overrides[0].or(width).unwrap_or(fallback.width),
             height: overrides[1].or(height).unwrap_or(fallback.height),
@@ -83,14 +91,22 @@ fn natural_size_in(ctx: &mut Ctx, b: &BoxNode<'_>, r: &Replaced, cb: [Option<f32
             ratio_only: ratio_only && !contained,
         };
     }
-    let natural = if overrides.iter().all(Option::is_some) { Size::ZERO } else { intrinsic_replaced_size(ctx, b, r) };
+    let natural = if overrides.iter().all(Option::is_some) { Size::ZERO } else {
+        // A size-contained select is as wide as one with no options.
+        let contained_select = bs.contained_intrinsic_size(!b.style.inherited.writing_mode().is_vertical(), true).is_some()
+            && matches!(r.content.form(), Some(FormControlKind::Select { .. }));
+        match contained_select {
+            true => intrinsic_select_size(ctx, b, ""),
+            false => intrinsic_replaced_size(ctx, b, r),
+        }
+    };
     // A handle-less replacement has no element kind or HTML dimension hints.
     // Retain its supplied ratio for bare size containment until the caller can
     // distinguish an HTML presentational hint from a resource's natural ratio.
     let ratio_source = if !contained {
         Some(natural)
-    } else if matches!(r.content, PaintContent::Replaced) && !bs.is_query_container()
-        && bs.aspect_ratio.ratio.is_none() && overrides.iter().all(Option::is_some)
+    } else if matches!(r.content, PaintContent::Replaced) && !bs.is_size_container()
+        && bs.limits.aspect_ratio.ratio.is_none() && overrides.iter().all(Option::is_some)
         && [true, false].iter().all(|&width| bs.contain_intrinsic(width) == makepad_web_css::ContainIntrinsicAxis::None)
     {
         r.intrinsic
@@ -109,40 +125,59 @@ pub(crate) fn natural_ratio(r: &Replaced, natural: NaturalSize) -> Option<f32> {
 }
 
 pub(crate) fn compressible_control(r: &Replaced) -> bool {
-    matches!(r.content, PaintContent::Form(FormControlKind::TextInput { .. } | FormControlKind::Range { .. }))
+    matches!(r.content.form(), Some(FormControlKind::TextInput { .. } | FormControlKind::Range { .. }))
 }
 
 fn intrinsic_replaced_size(ctx: &mut Ctx, b: &BoxNode<'_>, r: &Replaced) -> Size {
     if let Some(s) = r.intrinsic {
         return s;
     }
+    let zoom = b.style.inherited.effective_zoom() as f32;
     match &r.content {
         PaintContent::Form(kind) => {
             let font = b.style.inherited.font();
             let metrics = ctx.measurer.font_metrics(&font);
             let line = b.style.inherited.line_height_px(metrics.line_height);
-            let logical = match kind {
-                FormControlKind::Range { .. } => Size::new(129.0, 16.0),
+            let logical = match &**kind {
+                FormControlKind::Range { .. } => Size::new(129.0 * zoom, 16.0 * zoom),
                 FormControlKind::Button { label, .. } => {
-                    Size::new(ctx.measurer.measure_width(&font, label), line)
+                    // A button value can contain hard breaks. Measure each line
+                    // independently before mapping the logical axes below.
+                    let mut size = Size::ZERO;
+                    for part in label.split('\n') {
+                        let text = part.strip_suffix('\r').unwrap_or(part);
+                        size.width = size.width.max(ctx.measurer.measure_width(&font, text));
+                        size.height += line;
+                    }
+                    size
                 }
                 FormControlKind::TextInput { .. } => {
                     Size::new(ctx.measurer.measure_width(&font, "0") * 20.0, line)
                 }
                 FormControlKind::Checkbox { .. } | FormControlKind::Radio { .. } => {
-                    Size::new(13.0, 13.0)
+                    Size::new(13.0 * zoom, 13.0 * zoom)
                 }
-                FormControlKind::Select { selected_label } => Size::new(
-                    ctx.measurer.measure_width(&font, selected_label) + font.size_px * 1.5,
-                    line,
-                ),
+                FormControlKind::Select { selected_label } => return intrinsic_select_size(ctx, b, selected_label),
             };
             if b.style.inherited.writing_mode().is_vertical() {
                 Size::new(logical.height, logical.width)
             } else { logical }
         }
-        PaintContent::Svg(_) | PaintContent::Canvas(_) => Size::new(300.0, 150.0),
+        PaintContent::Svg(_) | PaintContent::Canvas(_) => Size::new(300.0 * zoom, 150.0 * zoom),
         _ => Size::ZERO,
+    }
+}
+
+/// A drop-down's content size: its selected label and the arrow, one line tall.
+fn intrinsic_select_size(ctx: &mut Ctx, b: &BoxNode<'_>, label: &str) -> Size {
+    let font = b.style.inherited.font();
+    let metrics = ctx.measurer.font_metrics(&font);
+    let line = b.style.inherited.line_height_px(metrics.line_height);
+    let inline = ctx.measurer.measure_width(&font, label) + font.size_px * 1.5;
+    if b.style.inherited.writing_mode().is_vertical() {
+        Size::new(line, inline)
+    } else {
+        Size::new(inline, line)
     }
 }
 
@@ -178,16 +213,16 @@ pub(crate) fn replaced_size_with_edges(
     let (pb_w, pb_h) = (e.pb_width(), e.pb_height());
     let natural = natural_size_in(ctx, b, r, [cb_w, cb_h], [pb_w, pb_h]);
     let nr = natural_ratio(r, natural);
-    let ratio = effective_ratio(&bs.aspect_ratio, nr);
+    let ratio = effective_ratio(&bs.limits.aspect_ratio, nr);
     let rbox = ratio_box(bs);
     let text = intrinsic::text_control_max_content(ctx, b, r);
-    let w = content_size(&bs.width, cb_w, pb_w, bs.box_sizing).or(text[0]);
-    let h = content_size(&bs.height, cb_h, pb_h, bs.box_sizing).or(text[1]);
+    let w = content_size(&bs.width, cb_w, pb_w, bs.limits.box_sizing).or(text[0]);
+    let h = content_size(&bs.height, cb_h, pb_h, bs.limits.box_sizing).or(text[1]);
     let is_intr = |v: &LengthOrAuto| {
         matches!(v, LengthOrAuto::MinContent | LengthOrAuto::MaxContent | LengthOrAuto::FitContent(_))
     };
-    let (min_w, max_w) = min_max(&bs.min_width, &bs.max_width, cb_w, pb_w, bs.box_sizing);
-    let (min_h, max_h) = min_max(&bs.min_height, &bs.max_height, cb_h, pb_h, bs.box_sizing);
+    let (min_w, max_w) = min_max(&bs.limits.min_width, &bs.limits.max_width, cb_w, pb_w, bs.limits.box_sizing);
+    let (min_h, max_h) = min_max(&bs.limits.min_height, &bs.limits.max_height, cb_h, pb_h, bs.limits.box_sizing);
     let replaced_axis = |props: crate::sizing_l4::AxisProps<'_>, cb, space, metrics: crate::sizing_l4::AxisMetrics, pb, values| {
         let [pref, min, max] = props;
         let (w, lo, hi) = values;
@@ -197,9 +232,9 @@ pub(crate) fn replaced_size_with_edges(
         };
         (stretch(pref).or(w), stretch(min).unwrap_or(lo), stretch(max).unwrap_or(hi))
     };
-    let (w, mut min_w, mut max_w) = replaced_axis([&bs.width, &bs.min_width, &bs.max_width], cb_w,
+    let (w, mut min_w, mut max_w) = replaced_axis([&bs.width, &bs.limits.min_width, &bs.limits.max_width], cb_w,
         available[0], e.margin.horizontal().into(), pb_w, (w, min_w, max_w));
-    let (h, mut min_h, mut max_h) = replaced_axis([&bs.height, &bs.min_height, &bs.max_height], cb_h,
+    let (h, mut min_h, mut max_h) = replaced_axis([&bs.height, &bs.limits.min_height, &bs.limits.max_height], cb_h,
         available[1], crate::sizing_l4::block_margins(b, &e.margin), pb_h, (h, min_h, max_h));
     // The block formatting context applies its own calculations after measuring
     // this size. Flex, grid and positioned layout resolve them before transferring
@@ -229,17 +264,17 @@ pub(crate) fn replaced_size_with_edges(
     } else {
         natural.height
     };
-    if is_intr(&bs.min_height) {
+    if is_intr(&bs.limits.min_height) {
         min_h = if compressible
-            && matches!(bs.min_height, LengthOrAuto::MinContent)
-            && (bs.height.has_percent() || bs.max_height.has_percent())
+            && matches!(bs.limits.min_height, LengthOrAuto::MinContent)
+            && (bs.height.has_percent() || bs.limits.max_height.has_percent())
         {
             0.0
         } else {
             intr_h
         };
     }
-    if is_intr(&bs.max_height) {
+    if is_intr(&bs.limits.max_height) {
         max_h = intr_h;
     }
     let eff_h_for_w = clamp(h.unwrap_or(natural.height), min_h, max_h);
@@ -248,17 +283,17 @@ pub(crate) fn replaced_size_with_edges(
     } else {
         natural.width
     };
-    if is_intr(&bs.min_width) {
+    if is_intr(&bs.limits.min_width) {
         min_w = if compressible
-            && matches!(bs.min_width, LengthOrAuto::MinContent)
-            && (bs.width.has_percent() || bs.max_width.has_percent())
+            && matches!(bs.limits.min_width, LengthOrAuto::MinContent)
+            && (bs.width.has_percent() || bs.limits.max_width.has_percent())
         {
             0.0
         } else {
             intr_w
         };
     }
-    if is_intr(&bs.max_width) {
+    if is_intr(&bs.limits.max_width) {
         max_w = intr_w;
     }
     // External constraints are final content sizes in the flex item’s axes.
@@ -322,19 +357,47 @@ pub(crate) fn replaced_size_with_edges(
 pub(crate) fn make_marker(ctx: &mut Ctx, b: &BoxNode<'_>, frag: &mut Frag<'_>, float_left: f32) {
     let Some(marker) = b.marker else { return };
     let style = marker.style.as_ref().unwrap_or(&b.style);
-    let font = style.inherited.font();
-    let metrics = ctx.measurer.font_metrics(&font);
-    let width = ctx.measurer.measure_width(&font, &marker.text);
+    let font_id = ctx.fonts.intern_style(style);
+    let font = ctx.fonts.get(font_id);
+    let metrics = ctx.measurer.font_metrics(font);
+    let run = marker.style.as_deref().map(crate::text_transform::RunTransform::for_style).unwrap_or_default();
+    let transformed = if run != Default::default() {
+        let mut text = String::with_capacity(marker.text.len());
+        let mut capitalize = true;
+        for ch in marker.text.chars() {
+            crate::text_transform::apply_text_transform(&mut text, ch, run, &mut capitalize);
+        }
+        Some(text)
+    } else {
+        None
+    };
+    // Outside markers form their own bidi paragraph. Keep cursive spans in
+    // logical order for shaping at their resolved position in the marker.
+    let rtl = style.inherited.direction == makepad_web_css::Direction::Rtl;
+    let mut text = crate::bidi::reorder_string(transformed.as_deref().unwrap_or(&marker.text), u8::from(rtl));
+    if !text.is_ascii() && text.chars().any(crate::inline_segs::shapes_cursively) {
+        text = crate::paintable::marker_logical(&text);
+    }
+    let width = ctx.measurer.measure_width(font, &text);
     let height = metrics.ascent + metrics.descent;
+    let line = style.inherited.line_height_px(metrics.line_height);
+    frag.marker_leading = [((line - height) * 0.5).max(0.0); 2];
     let baseline = frag.first_baseline.unwrap_or_else(|| {
-        let line = style.inherited.line_height_px(metrics.line_height);
         frag.border.top + frag.padding.top + (line - height) / 2.0 + metrics.ascent
     });
     if frag.first_baseline.is_none() {
         frag.first_baseline = Some(baseline);
         frag.last_baseline = frag.last_baseline.or(Some(baseline));
     }
-    let gap = if marker.from_content { 0.0 } else { font.size_px * 0.4 };
+    // Counter styles have a space after the period, measured in the marker font.
+    use makepad_web_css::ListStyleType as List;
+    let gap = if marker.from_content { 0.0 } else if matches!(b.style.inherited.list_style_type,
+        List::Disc | List::Circle | List::Square | List::DisclosureOpen | List::DisclosureClosed)
+    {
+        font.size_px * 0.4
+    } else {
+        ctx.measurer.measure_width(font, " ")
+    };
     let x = if b.style.inherited.direction == makepad_web_css::Direction::Rtl {
         frag.size.width + gap
     } else if float_left > EPS {
@@ -342,17 +405,19 @@ pub(crate) fn make_marker(ctx: &mut Ctx, b: &BoxNode<'_>, frag: &mut Frag<'_>, f
     } else {
         -width - gap
     };
-    frag.marker = Some(FragText {
+    frag.marker = Some(Box::new(FragText {
         node: None,
         owner: None,
         rect: Rect::new(x, baseline - metrics.ascent, width, height),
-        text: marker.text.clone(),
-        font_id: ctx.fonts.intern(&font),
+        text,
+        font_id,
         color: style.inherited.color,
         decoration: TextDecoration::default(),
         logical_idx: 0,
         rtl_visual: false,
-    });
+        combined: false,
+        trimmed: false,
+    }));
 }
 
 /// Used margins, padding and borders. `auto` flags the auto margins (top,
@@ -413,13 +478,6 @@ pub(crate) fn box_edges(style: &ComputedStyle, cb_width: f32) -> BoxEdges {
     }
 }
 
-// A mixed length/percentage retains its percentage type even when its
-// coefficient is zero. Track lengths wrap the calculation in max(value, 0).
-pub(crate) fn lp_has_percent(v: &LengthPercentage) -> bool {
-    v.has_percent() || matches!(v, LengthPercentage::Calc(n) if matches!(&**n, makepad_web_css::CalcNode::Value { .. })
-        || matches!(&**n, makepad_web_css::CalcNode::Max(items) if matches!(items.first(), Some(makepad_web_css::CalcNode::Value { .. }))))
-}
-
 /// The content-box size a `width`/`height`-like property asks for; `None`
 /// for `auto` and for a percentage of an indefinite base. `pb` is the
 /// padding plus border on that axis.
@@ -429,7 +487,6 @@ pub(crate) fn content_size(
     pb: f32,
     sizing: BoxSizing,
 ) -> Option<f32> {
-    if base.is_none() && matches!(v, LengthOrAuto::Length(l) if lp_has_percent(l)) { return None; }
     let s = v.resolve_opt(base)?;
     Some(match sizing {
         BoxSizing::ContentBox => s,
@@ -479,7 +536,7 @@ pub(crate) fn resolve_width_value(
         LengthOrAuto::MaxContent => Some(intrinsic().1),
         LengthOrAuto::FitContent(limit) => {
             let cap = match limit {
-                Some(l) if cb_w.is_none() && lp_has_percent(l) => return None,
+                Some(l) if cb_w.is_none() && l.has_percent() => return None,
                 Some(l) => l.resolve_opt(cb_w)? - m_h - pb_w,
                 None => avail,
             };
@@ -536,7 +593,7 @@ pub(crate) fn grid_width_limits(
 ) -> (Option<f32>, f32, f32) {
     let bs = &b.style.box_style;
     let m_h = box_edges(&b.style, cb_w).margin.horizontal();
-    let (w_lo, w_hi) = min_max(&bs.min_width, &bs.max_width, Some(cb_w), pb_w, bs.box_sizing);
+    let (w_lo, w_hi) = min_max(&bs.limits.min_width, &bs.limits.max_width, Some(cb_w), pb_w, bs.limits.box_sizing);
     let mut intrinsic = || {
         if let Some(w) = contained_width(b) {
             (w, w)
@@ -544,15 +601,15 @@ pub(crate) fn grid_width_limits(
             crate::grid::intrinsic_grid_with_bounds(ctx, b, own_h, (w_lo, w_hi), (min_h, max_h))
         }
     };
-    let mut value = |v: &LengthOrAuto| resolve_width_value(v, Some(cb_w), avail, pb_w, m_h, bs.box_sizing, &mut intrinsic);
+    let mut value = |v: &LengthOrAuto| resolve_width_value(v, Some(cb_w), avail, pb_w, m_h, bs.limits.box_sizing, &mut intrinsic);
     let width = value(&bs.width);
-    let min_val = value(&bs.min_width);
-    let max_val = value(&bs.max_width);
+    let min_val = value(&bs.limits.min_width);
+    let max_val = value(&bs.limits.max_width);
     let min = min_val.unwrap_or_else(|| {
-        if matches!(bs.min_width, LengthOrAuto::FitContent(Some(_))) { intrinsic().0 } else { 0.0 }
+        if matches!(bs.limits.min_width, LengthOrAuto::FitContent(Some(_))) { intrinsic().0 } else { 0.0 }
     });
     let max = max_val.unwrap_or_else(|| {
-        if matches!(bs.max_width, LengthOrAuto::FitContent(Some(_))) { intrinsic().1 } else { f32::INFINITY }
+        if matches!(bs.limits.max_width, LengthOrAuto::FitContent(Some(_))) { intrinsic().1 } else { f32::INFINITY }
     });
     (width, min, max)
 }
@@ -576,12 +633,12 @@ pub(crate) fn width_limits_with_margin(
     let bs = &b.style.box_style;
     let contained = contained_width(b);
     let mut intrinsic = || contained.map_or_else(|| intrinsic_content_widths(ctx, b), |w| (w, w));
-    let mut value = |v: &LengthOrAuto| resolve_width_value(v, cb_w, avail, pb_w, m_h, bs.box_sizing, &mut intrinsic);
+    let mut value = |v: &LengthOrAuto| resolve_width_value(v, cb_w, avail, pb_w, m_h, bs.limits.box_sizing, &mut intrinsic);
     let width = value(&bs.width);
     // Cyclic percentages in a minimum size resolve against zero while
     // calculating the intrinsic contribution, retaining the fixed term.
-    let min_val = value(&bs.min_width).or_else(|| content_size(&bs.min_width, Some(0.0), pb_w, bs.box_sizing));
-    let max_val = value(&bs.max_width);
+    let min_val = value(&bs.limits.min_width).or_else(|| content_size(&bs.limits.min_width, Some(0.0), pb_w, bs.limits.box_sizing));
+    let max_val = value(&bs.limits.max_width);
     let width = width.or_else(|| {
         if matches!(bs.width, LengthOrAuto::Auto) && matches!(b.kind, BoxKind::Flex)
             && b.style.inherited.writing_mode().is_vertical() {
@@ -595,14 +652,14 @@ pub(crate) fn width_limits_with_margin(
     // CSS Sizing 3 §5.2: cyclic `fit-content(%)` behaves as `fit-content(0)` = `min-content`
     // on `min-width`, and as `fit-content(∞)` = `max-content` on `max-width`.
     let min = min_val.unwrap_or_else(|| {
-        if matches!(bs.min_width, LengthOrAuto::FitContent(Some(_))) {
+        if matches!(bs.limits.min_width, LengthOrAuto::FitContent(Some(_))) {
             intrinsic().0
         } else {
             0.0
         }
     });
     let max = max_val.unwrap_or_else(|| {
-        if matches!(bs.max_width, LengthOrAuto::FitContent(Some(_))) {
+        if matches!(bs.limits.max_width, LengthOrAuto::FitContent(Some(_))) {
             intrinsic().1
         } else {
             f32::INFINITY

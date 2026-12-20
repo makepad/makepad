@@ -10,10 +10,6 @@ fn number_tok(v: f32) -> Vec<Token> {
     vec![Token::Number { value: v, is_integer: true, has_sign: false }]
 }
 
-const BORDER_STYLES: &[&str] = &[
-    "none", "hidden", "solid", "dashed", "dotted", "double", "groove", "ridge", "inset", "outset",
-];
-
 fn is_border_width(c: &[Token]) -> bool {
     match c {
         [Token::Dimension { .. }] => true,
@@ -21,27 +17,19 @@ fn is_border_width(c: &[Token]) -> bool {
         [Token::Function(name), ..] => {
             crate::calc::is_math_function(name)
         }
-        _ => ident_in(c, &["thin", "medium", "thick"]),
+        _ => ident_in(c, &["thin", "medium", "thick", "hairline"]),
     }
 }
 
 /// One to four values assigned to four sides, in the order of `ids`.
 fn four_sides(comps: &[&[Token]], ids: &[PropId], out: &mut Vec<Longhand>) -> bool {
-    let pick: [usize; 4] = match comps.len() {
-        1 => [0, 0, 0, 0],
-        2 => [0, 1, 0, 1],
-        3 => [0, 1, 2, 1],
-        4 => [0, 1, 2, 3],
-        _ => return false,
-    };
-    for (id, i) in ids.iter().zip(pick) {
-        out.push((*id, comps[i].to_vec()));
-    }
+    let Some(sides) = expand_quad(comps.iter().copied()) else { return false };
+    out.extend(ids.iter().copied().zip(sides.map(<[Token]>::to_vec)));
     true
 }
 
 /// One or two values assigned to the two properties of `ids`.
-fn two_values(comps: &[&[Token]], ids: &[PropId], out: &mut Vec<Longhand>) -> bool {
+pub(crate) fn two_values<Id: Copy>(comps: &[&[Token]], ids: &[Id], out: &mut Vec<(Id, Vec<Token>)>) -> bool {
     if comps.is_empty() || comps.len() > 2 || ids.len() != 2 {
         return false;
     }
@@ -50,23 +38,14 @@ fn two_values(comps: &[&[Token]], ids: &[PropId], out: &mut Vec<Longhand>) -> bo
     true
 }
 
-pub(crate) fn expand_border_logical(
+pub(crate) fn expand_border<Id: Copy>(
     comps: &[&[Token]],
-    ids: &[crate::logical::LogicalProp; 3],
-    out: &mut Vec<(crate::logical::LogicalProp, Vec<Token>)>,
+    ids: &[Id],
+    out: &mut Vec<(Id, Vec<Token>)>,
 ) -> bool {
-    let mut tmp = Vec::with_capacity(3);
-    if !expand_border(comps, &[PropId::BorderLeftWidth, PropId::BorderLeftStyle, PropId::BorderLeftColor], &mut tmp) {
-        return false;
-    }
-    out.extend(ids.iter().copied().zip(tmp.into_iter().map(|(_, v)| v)));
-    true
-}
-
-fn expand_border(comps: &[&[Token]], ids: &[PropId], out: &mut Vec<Longhand>) -> bool {
     let (mut width, mut style, mut color) = (None, None, None);
     for c in comps {
-        if style.is_none() && ident_in(c, BORDER_STYLES) {
+        if style.is_none() && crate::prepared_fast::line_style(c, false).is_some() {
             style = Some(*c);
         } else if width.is_none() && is_border_width(c) {
             width = Some(*c);
@@ -89,12 +68,16 @@ fn expand_border(comps: &[&[Token]], ids: &[PropId], out: &mut Vec<Longhand>) ->
 /// `outline`: width, style and colour in any order, each at most once.
 fn expand_outline(comps: &[&[Token]], out: &mut Vec<Longhand>) -> bool {
     let (mut width, mut style, mut color) = (None, None, None);
+    // A lone auto sets the style. An explicit style leaves auto for the colour.
+    let explicit_style = comps.iter().any(|c| crate::prepared_fast::line_style(c, true).is_some_and(|(s, _)| s != "auto"));
     for c in comps {
-        let slot = if ident_in(c, OUTLINE_STYLES) {
+        let slot = if ident_in(c, &["auto"]) && (explicit_style || style.is_some()) {
+            &mut color
+        } else if crate::prepared_fast::line_style(c, true).is_some() {
             &mut style
         } else if is_border_width(c) {
             &mut width
-        } else if ident_in(c, &["currentcolor", "invert"]) || parse_color(c, Color::BLACK).is_some() {
+        } else if ident_in(c, &["currentcolor"]) || parse_color(c, Color::BLACK).is_some() {
             &mut color
         } else {
             return false;
@@ -109,10 +92,6 @@ fn expand_outline(comps: &[&[Token]], out: &mut Vec<Longhand>) -> bool {
     out.push((PropId::OutlineColor, value(color)));
     true
 }
-
-const OUTLINE_STYLES: &[&str] = &[
-    "none", "auto", "solid", "dashed", "dotted", "double", "groove", "ridge", "inset", "outset",
-];
 
 fn expand_flex(comps: &[&[Token]], out: &mut Vec<Longhand>) -> bool {
     let (grow, shrink, basis) = if comps.len() == 1 && ident_in(comps[0], &["none"]) {
@@ -153,64 +132,6 @@ fn expand_flex(comps: &[&[Token]], out: &mut Vec<Longhand>) -> bool {
     out.push((PropId::FlexGrow, grow));
     out.push((PropId::FlexShrink, shrink));
     out.push((PropId::FlexBasis, basis));
-    true
-}
-
-fn expand_font(comps: &[&[Token]], out: &mut Vec<Longhand>) -> bool {
-    if comps.len() == 1
-        && ident_in(comps[0], &["caption", "icon", "menu", "message-box", "small-caption", "status-bar"])
-    {
-        return true;
-    }
-    let (mut style, mut weight) = (None, None);
-    let mut i = 0;
-    while i < comps.len() {
-        let c = comps[i];
-        if ident_in(c, &["italic", "oblique"]) {
-            style = Some(c);
-        } else if ident_in(c, &["bold", "bolder", "lighter"])
-            // A number is a weight only in `1..=1000`: a unitless `0` begins
-            // the required size, and other numbers stay invalid sizes.
-            || matches!(c, [Token::Number { value, .. }] if (1.0..=1000.0).contains(value))
-        {
-            weight = Some(c);
-        } else if !ident_in(
-            c,
-            &[
-                "normal", "small-caps", "condensed", "expanded", "semi-condensed", "semi-expanded",
-                "extra-condensed", "extra-expanded", "ultra-condensed", "ultra-expanded",
-            ],
-        ) {
-            break;
-        }
-        i += 1;
-    }
-    let Some(size) = comps.get(i) else {
-        return false;
-    };
-    i += 1;
-    let mut line_height = None;
-    if let Some([Token::Delim('/')]) = comps.get(i) {
-        line_height = comps.get(i + 1);
-        i += 2;
-    }
-    let mut family: Vec<Token> = Vec::new();
-    for c in comps.iter().skip(i) {
-        let comma = matches!(c, [Token::Comma]);
-        if !comma && !matches!(family.last(), None | Some(Token::Comma)) {
-            family.push(Token::Whitespace);
-        }
-        family.extend(c.iter().cloned());
-    }
-    if family.is_empty() {
-        return false;
-    }
-    let value = |v: Option<&[Token]>| v.map_or_else(|| ident_tok("normal"), <[Token]>::to_vec);
-    out.push((PropId::FontStyle, value(style)));
-    out.push((PropId::FontWeight, value(weight)));
-    out.push((PropId::FontSize, size.to_vec()));
-    out.push((PropId::LineHeight, value(line_height.copied())));
-    out.push((PropId::FontFamily, family));
     true
 }
 
@@ -258,63 +179,79 @@ pub(crate) fn expand(name: &str, value: &[Token], out: &mut Vec<Longhand>) -> bo
         }
         return true;
     }
+    if name.starts_with("page-break-") {
+        let v = trim(value);
+        let between = ids[0] != P::BreakInside;
+        if between && ident_in(v, &["always"]) {
+            out.push((ids[0], ident_tok("page")));
+        } else if ident_in(v, &["auto", "avoid"]) || between && ident_in(v, &["left", "right"]) || crate::attr::contains_subst(v) {
+            out.push((ids[0], v.to_vec()));
+        } else {
+            return false;
+        }
+        return true;
+    }
+    if matches!(name, "background" | "mask") {
+        return crate::bg_parse::expand_layers(value, name == "mask", out).is_some();
+    }
+    if let Some(ok) = crate::gaps_props::expand(name, value, out) {
+        return ok;
+    }
+    if let Some(ok) = crate::fonts_props::expand(name, value, out) {
+        return ok;
+    }
+    if let Some(ok) = crate::corner_props::expand(name, value, out) {
+        return ok;
+    }
+    if let Some(ok) = crate::motion_props::expand(name, value, out) {
+        return ok;
+    }
     let comps = split_components(value);
     if comps.is_empty() {
         return false;
     }
     match name {
-        "margin" | "padding" | "inset" | "border-width" | "border-style" | "border-color" => {
+        "margin" | "padding" | "inset" | "border-width" | "border-style" | "border-color" | "scroll-margin" | "scroll-padding" => {
             four_sides(&comps, ids, out)
-        }
-        "border-radius" => {
-            // Only the horizontal radii (before `/`) are kept; the vertical
-            // ones must still be 1 to 4 non-negative lengths.
-            let mut halves = comps.split(|c| matches!(c, [Token::Delim('/')]));
-            let horizontal = halves.next().unwrap_or(&[]);
-            let vertical_ok = halves.next().is_none_or(|v| {
-                (1..=4).contains(&v.len())
-                    && v.iter().all(|c| parse_length_percentage(c, &LengthCtx::default()).is_some() && !matches!(c, [Token::Dimension { value, .. } | Token::Percentage(value)] if *value < 0.0))
-            });
-            vertical_ok && halves.next().is_none() && four_sides(horizontal, ids, out)
         }
         "all" => false,
         "border" | "border-top" | "border-right" | "border-bottom" | "border-left" | "border-inline" | "border-block" => {
-            expand_border(&comps, ids, out)
+            let sides = ids.strip_suffix(&crate::mask_border::BORDER_LONGHANDS).unwrap_or(ids);
+            if !expand_border(&comps, sides, out) {
+                return false;
+            }
+            // `border` also resets `border-image` (CSS Backgrounds 3 §4.4).
+            for (&id, initial) in ids[sides.len()..].iter().zip(crate::mask_border::BORDER_INITIAL) {
+                out.push((id, crate::tokenizer::tokenize(initial)));
+            }
+            true
         }
         "outline" => expand_outline(&comps, out),
         "transition" => crate::anim::expand_transition(value,out),
         "animation" => crate::anim::expand_animation(value,out),
-        "background" => expand_background(value, out),
         "background-position" => crate::bg_parse::expand_background_position(value, out),
-        "mask" => crate::bg_parse::expand_mask(value, out),
-        "mask-border" => crate::mask_border::expand(value, out),
+        "mask-border" => crate::mask_border::expand(value, out, false),
+        "border-image" => crate::mask_border::expand(value, out, true),
         "flex" => expand_flex(&comps, out),
         "flex-flow" => crate::extra_props::expand_flex_flow(&comps, out),
-        "font" => expand_font(&comps, out),
         "text-decoration" => crate::text_props::expand_text_decoration(&comps, out),
+        "text-emphasis" => crate::decor_props::expand_text_emphasis(&comps, out),
         "container" => crate::container::expand_container(value, out),
         "list-style" => crate::counters::expand_list_style(&comps, out),
         "grid-column" | "grid-row" | "grid-area" => {
-            let parts: Vec<_> = value.split(|token| *token == Token::Delim('/')).map(trim).collect();
-            if parts.len() > ids.len() || parts.iter().any(|part| crate::layout_props::grid_line(part).is_none()) {
-                return false;
+            let mut lines = [None; 4];
+            for (i, part) in value.split(|token| *token == Token::Delim('/')).map(trim).enumerate() {
+                if i == ids.len() { return false; }
+                let Some(line) = crate::layout_props::grid_line(part) else { return false };
+                lines[i] = Some((part, line.is_bare_name()));
             }
-            // A missing part copies its partner when that is a lone
-            // <custom-ident> (Grid 1 §8.4): column-start copies row-start,
-            // each end copies its start; otherwise it is auto.
-            let mut values: Vec<Vec<Token>> = Vec::with_capacity(ids.len());
-            for i in 0..ids.len() {
-                let value = match parts.get(i) {
-                    Some(part) => part.to_vec(),
-                    None => {
-                        let from = &values[if ids.len() == 4 && i == 3 { 1 } else { 0 }];
-                        let named = matches!(crate::layout_props::grid_line(from), Some(crate::GridLine::Named(_, 0)));
-                        if named { from.clone() } else { ident_tok("auto") }
-                    }
-                };
-                values.push(value);
+            for (i, &id) in ids.iter().enumerate() {
+                if lines[i].is_none() {
+                    lines[i] = lines[crate::grid_tracks::placement_source(i)].filter(|(_, named)| *named);
+                }
+                let value = lines[i].map_or_else(|| ident_tok("auto"), |(part, _)| part.to_vec());
+                out.push((id, value));
             }
-            out.extend(ids.iter().copied().zip(values));
             true
         }
         "grid-template" => crate::grid_shorthand::expand_grid_template(value, out),
@@ -323,7 +260,7 @@ pub(crate) fn expand(name: &str, value: &[Token], out: &mut Vec<Longhand>) -> bo
         "place-content" | "place-items" | "place-self" => crate::align::expand_place(name, &comps, out),
         "white-space" => crate::extra_props::expand_white_space(&comps, out),
         "text-wrap" => crate::extra_props::expand_text_wrap(&comps, out),
-        "contain-intrinsic-size" | "text-spacing" | "columns" | "column-rule" => {
+        "contain-intrinsic-size" | "text-spacing" | "columns" | "position-try" | "text-box" | "block-step" | "marker" | "-webkit-text-stroke" | "animation-range" => {
             crate::props_ext::expand_shorthand(name, &comps, out) == Some(true)
         }
         _ => two_values(&comps, ids, out),

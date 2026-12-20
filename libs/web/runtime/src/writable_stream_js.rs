@@ -1,18 +1,27 @@
-//! WHATWG Streams Standard `WritableStream`, `WritableStreamDefaultWriter`,
-//! `WritableStreamDefaultController`, and `ReadableStream.prototype.{pipeTo, pipeThrough}`.
-use crate::transform_stream_js::{bound, then, promise, QueueStrategy, chunk_size};
+//! WHATWG Streams Standard `WritableStream`, its default writer and controller,
+//! and `ReadableStream.prototype.{pipeTo, pipeThrough}`. The operations follow
+//! the standard's abstract operations one for one.
+use crate::streams_js::{self as readable, or_rejected, settle_lock, type_error_value, ReadRequest, StreamStatus};
+use crate::transform_stream_js::{bound, callback, chunk_size, invoke, mark_handled, react, then, thrown, QueueStrategy};
 use crate::fetch_js::{option, Capability};
-use crate::js_host::{accessor, arg, method, with_host, HostClass, WebHost};
+use crate::js_host::{accessor, arg, internal, method, host_parts, with_host, CachedPromise, HostClass, WebHost};
 use makepad_js::error::JsResult;
 use makepad_js::vm::Vm;
-use makepad_js::{GcTracer, JsContext, JsException, JsValue, NativeCallback, ObjId};
-use std::collections::HashMap;
+use makepad_js::{Atom, GcTracer, JsContext, JsException, JsValue, ObjId};
+use std::collections::{HashMap, VecDeque};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum WritableStatus {
     Writable,
-    Closed,
+    Erroring,
     Errored,
+    Closed,
+}
+
+struct PendingAbort {
+    cap: Capability,
+    reason: JsValue,
+    was_erroring: bool,
 }
 
 pub(crate) struct WritableStreamState {
@@ -21,66 +30,111 @@ pub(crate) struct WritableStreamState {
     writer_id: Option<u64>,
     writer_obj: Option<ObjId>,
     strategy: QueueStrategy,
-    queued_size: f64,
-    closing: bool,
-    tail: JsValue,
+    /// Chunks waiting for the sink; `None` is the close sentinel.
+    queue: VecDeque<(Option<JsValue>, f64)>,
+    queue_total: f64,
+    started: bool,
+    backpressure: bool,
+    write_requests: VecDeque<Capability>,
+    in_flight_write: Option<Capability>,
+    close_request: Option<Capability>,
+    in_flight_close: Option<Capability>,
+    pending_abort: Option<PendingAbort>,
+    /// The abort whose sink callback runs now.
+    aborting: Option<Capability>,
     object: JsValue,
     write_fn: Option<ObjId>,
     close_fn: Option<ObjId>,
     abort_fn: Option<ObjId>,
     underlying: JsValue,
     controller_obj: ObjId,
+    /// `controller.signal`, made when first needed.
+    signal: JsValue,
 }
 
 impl WritableStreamState {
     fn trace(&self, tr: &mut GcTracer<'_>) {
         tr.mark_value(self.stored_error);
+        tr.mark_value(self.object);
+        tr.mark_value(self.signal);
         if let Some(obj) = self.writer_obj { tr.mark_obj(obj); }
-        tr.mark_value(self.tail); tr.mark_value(self.object); self.strategy.trace(tr);
-        if let Some(f) = self.write_fn { tr.mark_obj(f); }
-        if let Some(f) = self.close_fn { tr.mark_obj(f); }
-        if let Some(f) = self.abort_fn { tr.mark_obj(f); }
+        self.strategy.trace(tr);
+        for &(chunk, _) in &self.queue { if let Some(v) = chunk { tr.mark_value(v); } }
+        for cap in self.write_requests.iter().copied()
+            .chain([self.in_flight_write, self.close_request, self.in_flight_close, self.aborting].into_iter().flatten())
+        {
+            cap.trace(tr);
+        }
+        if let Some(abort) = &self.pending_abort { abort.cap.trace(tr); tr.mark_value(abort.reason); }
+        for f in [self.write_fn, self.close_fn, self.abort_fn].into_iter().flatten() { tr.mark_obj(f); }
         tr.mark_value(self.underlying);
         tr.mark_obj(self.controller_obj);
+    }
+
+    fn close_queued_or_in_flight(&self) -> bool { self.close_request.is_some() || self.in_flight_close.is_some() }
+    fn desired(&self) -> f64 { self.strategy.hwm - self.queue_total }
+    fn clear_algorithms(&mut self) {
+        (self.write_fn, self.close_fn, self.abort_fn, self.strategy.size) = (None, None, None, None);
     }
 }
 
 pub(crate) struct WritableWriterState {
     stream_id: Option<u64>,
-    closed_cap: Capability,
-    closed_settled: bool,
-    ready_cap: Capability,
-    ready_pending: bool,
+    closed: CachedPromise,
+    ready: CachedPromise,
 }
 
 impl WritableWriterState {
     fn trace(&self, tr: &mut GcTracer<'_>) {
-        self.closed_cap.trace(tr);
-        self.ready_cap.trace(tr);
+        self.closed.trace(tr);
+        self.ready.trace(tr);
     }
 }
 
 #[derive(Clone, Copy)]
+enum Action {
+    None,
+    AbortDest(JsValue),
+    CancelSource(JsValue),
+    CloseDest,
+    /// The pipe's `signal` aborted with this reason.
+    Signal(JsValue),
+}
+
+#[derive(Clone, Copy)]
 struct PipeJob {
-    source: JsValue,
-    dest: JsValue,
+    reader: JsValue,
+    writer: JsValue,
+    rs: u64,
+    ws: u64,
     signal: JsValue,
     abort_listener: JsValue,
-    waiting: bool,
-    stopping: bool,
-    rs_id: u64,
-    ws_id: u64,
     cap: Capability,
     prevent_close: bool,
     prevent_abort: bool,
     prevent_cancel: bool,
+    current_write: JsValue,
+    shutting_down: bool,
+    action: Action,
+    error: Option<JsValue>,
 }
 
 impl PipeJob {
     fn trace(&self, tr: &mut GcTracer<'_>) {
-        for v in [self.source, self.dest, self.signal, self.abort_listener] { tr.mark_value(v); }
+        for v in [self.reader, self.writer, self.signal, self.abort_listener, self.current_write] { tr.mark_value(v); }
+        if let Some(e) = self.error { tr.mark_value(e); }
+        if let Action::AbortDest(v) | Action::CancelSource(v) | Action::Signal(v) = self.action { tr.mark_value(v); }
         self.cap.trace(tr);
     }
+}
+
+/// What the queuing strategy interfaces share.
+pub(crate) struct Strategies {
+    pub(crate) high_water_mark: Atom,
+    /// Each realm's own `size` function per interface, made when its first strategy is.
+    pub(crate) sizes: HashMap<(makepad_js::RealmId, usize), ObjId>,
+    /// The slot naming a `ReadableStream` async iterator's record.
+    pub(crate) iterator_record: Atom,
 }
 
 #[derive(Default)]
@@ -89,11 +143,13 @@ pub(crate) struct WritableStreams {
     writers: HashMap<u64, WritableWriterState>,
     pipes: HashMap<u64, PipeJob>,
     signal_listeners: Option<[ObjId; 2]>,
+    pub(crate) strategies: Option<Strategies>,
 }
 
 impl WritableStreams {
     pub(crate) fn trace_all_pipes(&self, tr: &mut GcTracer<'_>) {
         if let Some(methods) = self.signal_listeners { for f in methods { tr.mark_obj(f); } }
+        if let Some(s) = &self.strategies { for &f in s.sizes.values() { tr.mark_obj(f); } }
         for p in self.pipes.values() {
             p.trace(tr);
         }
@@ -116,99 +172,75 @@ impl WritableStreams {
     }
 }
 
-pub(crate) fn constructor(name: &str) -> Option<NativeCallback> {
-    match name {
-        "WritableStream" => Some(new_writable_stream),
-        "WritableStreamDefaultWriter" => Some(new_writer),
-        _ => None,
-    }
-}
-
 pub(crate) fn install(vm: &mut Vm, h: &mut WebHost) {
     h.writable_streams.signal_listeners = Some(["addEventListener", "removeEventListener"]
-        .map(|k| crate::js_host::own(vm, h.protos["AbortSignal"], k).as_obj().unwrap()));
-    let ws = h.protos["WritableStream"];
-    accessor(
-        vm,
-        ws,
-        "locked",
-        Some(|cx, t, _| {
-            with_host(cx, |vm, h| {
-                let id = h.receiver_id(vm, t, HostClass::WritableStream)?;
-                Ok(JsValue::from_bool(
-                    h.writable_streams.streams[&id].writer_id.is_some(),
-                ))
-            })
-        }),
-        None,
-    );
+        .map(|k| crate::js_host::own(vm, h.bootstrap_root_proto("EventTarget"), k).as_obj().unwrap()));
+    let ws = h.bootstrap_root_proto("WritableStream");
+    accessor(vm, ws, "locked", Some(|cx, t, _| with_host(cx, |vm, h| {
+        let id = h.receiver_id(vm, t, HostClass::WritableStream)?;
+        Ok(JsValue::from_bool(h.writable_streams.streams[&id].writer_id.is_some()))
+    })), None);
     method(vm, ws, "getWriter", 0, get_writer);
     method(vm, ws, "abort", 0, stream_abort);
     method(vm, ws, "close", 0, stream_close);
 
-    let wr = h.protos["WritableStreamDefaultWriter"];
-    accessor(
-        vm,
-        wr,
-        "closed",
-        Some(|cx, t, _| {
-            with_host(cx, |vm, h| {
-                let id = h.receiver_id(vm, t, HostClass::WritableStreamWriter)?;
-                Ok(JsValue::from_obj(
-                    h.writable_streams.writers[&id].closed_cap.promise(),
-                ))
-            })
-        }),
-        None,
-    );
-    accessor(
-        vm,
-        wr,
-        "ready",
-        Some(|cx, t, _| {
-            with_host(cx, |vm, h| {
-                let id = h.receiver_id(vm, t, HostClass::WritableStreamWriter)?;
-                Ok(JsValue::from_obj(
-                    h.writable_streams.writers[&id].ready_cap.promise(),
-                ))
-            })
-        }),
-        None,
-    );
-    accessor(
-        vm,
-        wr,
-        "desiredSize",
-        Some(|cx, t, _| {
-            with_host(cx, |vm, h| {
-                let id = h.receiver_id(vm, t, HostClass::WritableStreamWriter)?;
-                let Some(sid) = h.writable_streams.writers[&id].stream_id else {
-                    return Err(vm.type_error("Writer is not attached to a stream"));
-                };
-                let s = &h.writable_streams.streams[&sid];
-                Ok(match s.status {
-                    WritableStatus::Errored => JsValue::NULL,
-                    WritableStatus::Closed => JsValue::number(0.0),
-                    WritableStatus::Writable => JsValue::number(s.strategy.hwm - s.queued_size),
-                })
-            })
-        }),
-        None,
-    );
+    let wr = h.bootstrap_root_proto("WritableStreamDefaultWriter");
+    accessor(vm, wr, "closed", Some(|cx, t, _| writer_promise(cx, t, |w| w.closed)), None);
+    accessor(vm, wr, "ready", Some(|cx, t, _| writer_promise(cx, t, |w| w.ready)), None);
+    accessor(vm, wr, "desiredSize", Some(|cx, t, _| with_host(cx, |vm, h| {
+        let id = h.receiver_id(vm, t, HostClass::WritableStreamWriter)?;
+        let Some(sid) = h.writable_streams.writers[&id].stream_id else {
+            return Err(vm.type_error("Writer is not attached to a stream"));
+        };
+        let s = &h.writable_streams.streams[&sid];
+        Ok(match s.status {
+            WritableStatus::Errored | WritableStatus::Erroring => JsValue::NULL,
+            WritableStatus::Closed => JsValue::number(0.0),
+            WritableStatus::Writable => JsValue::number(s.desired()),
+        })
+    })), None);
     method(vm, wr, "write", 0, writer_write);
     method(vm, wr, "close", 0, writer_close);
     method(vm, wr, "abort", 0, writer_abort);
     method(vm, wr, "releaseLock", 0, writer_release_lock);
 
-    let ctrl = h.protos["WritableStreamDefaultController"];
+    let ctrl = h.bootstrap_root_proto("WritableStreamDefaultController");
     method(vm, ctrl, "error", 0, ctrl_error);
+    accessor(vm, ctrl, "signal", Some(|cx, t, _| {
+        let sid = with_host(cx, |vm, h| h.receiver_id(vm, t, HostClass::WritableStreamController))?;
+        controller_signal(cx, sid)
+    }), None);
 
-    let rs = h.protos["ReadableStream"];
+    let rs = h.bootstrap_root_proto("ReadableStream");
     method(vm, rs, "pipeTo", 1, pipe_to);
     method(vm, rs, "pipeThrough", 1, pipe_through);
 }
 
-fn new_writable_stream(cx: &mut JsContext, _: JsValue, a: &[JsValue]) -> JsResult<JsValue> {
+/// Runs `f` on a live stream.
+fn state<R>(cx: &mut JsContext, sid: u64, f: impl FnOnce(&mut Vm, &mut WritableStreamState) -> R) -> JsResult<R> {
+    let (vm, h) = host_parts(cx)?;
+    let s = h.writable_streams.streams.get_mut(&sid).ok_or_else(|| vm.type_error("Invalid WritableStream"))?;
+    Ok(f(vm, s))
+}
+
+fn stream_id(cx: &mut JsContext, stream: JsValue) -> JsResult<u64> {
+    with_host(cx, |vm, h| h.receiver_id(vm, stream, HostClass::WritableStream))
+}
+
+fn resolved(cx: &mut JsContext) -> JsResult<JsValue> { Capability::from_result(cx, Ok(JsValue::UNDEFINED)) }
+fn rejected(cx: &mut JsContext, reason: JsValue) -> JsResult<JsValue> { Capability::from_result(cx, Err(JsException::Thrown(reason))) }
+
+fn settle(cx: &mut JsContext, cap: Option<Capability>, outcome: Result<(), JsValue>) -> JsResult<()> {
+    if let Some(cap) = cap {
+        cap.root(cx);
+        cap.settle(cx, outcome.map(|()| JsValue::UNDEFINED).map_err(JsException::Thrown))?;
+    }
+    Ok(())
+}
+
+// ----- Construction -----
+
+pub(crate) fn new_writable_stream(cx: &mut JsContext, _: JsValue, a: &[JsValue]) -> JsResult<JsValue> {
     if cx.vm.native_new_target.is_undefined() {
         return Err(cx.vm.type_error("WritableStream requires new"));
     }
@@ -216,33 +248,27 @@ fn new_writable_stream(cx: &mut JsContext, _: JsValue, a: &[JsValue]) -> JsResul
     if !sink.is_undefined() && !sink.is_object() {
         return Err(cx.vm.type_error("underlyingSink must be an object"));
     }
-    let strategy = QueueStrategy::new(cx, arg(a, 1), 1.)?;
-    let (start_fn, write_fn, close_fn, abort_fn) = if sink.is_object() {
-        let get_cb = |cx: &mut JsContext, k: &str| -> JsResult<Option<ObjId>> {
-            let v = option(cx, sink, k)?;
-            if v.is_undefined() {
-                return Ok(None);
-            }
-            if !cx.vm.is_callable(v) {
-                return Err(cx.vm.type_error(&format!("{k} is not callable")));
-            }
-            Ok(v.as_obj())
-        };
-        (
-            get_cb(cx, "start")?,
-            get_cb(cx, "write")?,
-            get_cb(cx, "close")?,
-            get_cb(cx, "abort")?,
-        )
-    } else {
-        (None, None, None, None)
-    };
-    let (stream, ctrl, sid) = with_host(cx, |vm, h| Ok(alloc_writable(vm, h, sink, strategy, write_fn, close_fn, abort_fn)))?;
-    cx.root(stream);
-    if let Some(start) = start_fn {
-        let value = cx.call(JsValue::from_obj(start), sink, &[ctrl])?;
-        start_writable(cx, sid, stream, value)?;
+    let strategy = QueueStrategy::dictionary(cx, arg(a, 1))?;
+    let (mut abort_fn, mut close_fn, mut start_fn, mut write_fn, mut typed) = (None, None, None, None, false);
+    if sink.is_object() {
+        abort_fn = callback(cx, sink, "abort")?.as_obj();
+        close_fn = callback(cx, sink, "close")?.as_obj();
+        start_fn = callback(cx, sink, "start")?.as_obj();
+        typed = !option(cx, sink, "type")?.is_undefined();
+        write_fn = callback(cx, sink, "write")?.as_obj();
     }
+    if typed { return Err(cx.vm.range_error("WritableStream sinks have no type")); }
+    let strategy = QueueStrategy::extract(cx, strategy, 1.)?;
+    let fallback = with_host(cx, |vm, h| Ok(h.proto(vm, "WritableStream")))?;
+    let proto = cx.prototype_for_new(cx.vm.native_new_target, fallback)?;
+    let (stream, ctrl, _) = with_host(cx, |vm, h| Ok(alloc_writable(vm, h, sink, strategy, write_fn, close_fn, abort_fn)))?;
+    cx.root(stream);
+    cx.vm.set_object_proto(stream.as_obj().unwrap(), Some(proto));
+    let start = match start_fn {
+        Some(start) => cx.call(JsValue::from_obj(start), sink, &[ctrl])?,
+        None => JsValue::UNDEFINED,
+    };
+    start_writable(cx, stream, start)?;
     Ok(stream)
 }
 
@@ -251,370 +277,754 @@ pub(crate) fn alloc_writable(vm: &mut Vm, h: &mut WebHost, sink: JsValue, strate
     let sid = h.fresh_id();
     let stream = h.alloc(vm, HostClass::WritableStream, sid, vec![]);
     let ctrl = h.alloc(vm, HostClass::WritableStreamController, sid, vec![stream]);
+    let backpressure = strategy.hwm <= 0.;
     h.writable_streams.streams.insert(sid, WritableStreamState {
         status: WritableStatus::Writable, stored_error: JsValue::UNDEFINED, writer_id: None, writer_obj: None,
-        strategy, queued_size: 0., closing: false, tail: JsValue::UNDEFINED, object: stream,
-        write_fn, close_fn, abort_fn, underlying: sink, controller_obj: ctrl.as_obj().unwrap(),
+        strategy, queue: VecDeque::new(), queue_total: 0., started: false, backpressure,
+        write_requests: VecDeque::new(), in_flight_write: None, close_request: None, in_flight_close: None,
+        pending_abort: None, aborting: None, object: stream,
+        write_fn, close_fn, abort_fn, underlying: sink, controller_obj: ctrl.as_obj().unwrap(), signal: JsValue::UNDEFINED,
     });
     (stream, ctrl, sid)
 }
 
-pub(crate) fn start_writable(cx: &mut JsContext, sid: u64, stream: JsValue, start: JsValue) -> JsResult<()> {
-    let p = promise(cx, Ok(start))?;
-    let fail = bound(cx, operation_failed, &[stream]);
-    let tail = then(cx, p, JsValue::UNDEFINED, fail)?;
-    with_host(cx, |_, h| { h.writable_streams.streams.get_mut(&sid).unwrap().tail = tail; Ok(()) })
+/// Marks the sink started once `start`'s result settles.
+pub(crate) fn start_writable(cx: &mut JsContext, stream: JsValue, start: JsValue) -> JsResult<()> {
+    let p = Capability::from_result(cx, Ok(start))?;
+    react(cx, p, |cx, _, a| {
+        let sid = stream_id(cx, arg(a, 0))?;
+        state(cx, sid, |_, s| s.started = true)?;
+        advance_queue(cx, sid)?;
+        Ok(JsValue::UNDEFINED)
+    }, |cx, _, a| {
+        let sid = stream_id(cx, arg(a, 0))?;
+        state(cx, sid, |_, s| s.started = true)?;
+        deal_with_rejection(cx, sid, arg(a, 1))?;
+        Ok(JsValue::UNDEFINED)
+    }, &[stream])?;
+    Ok(())
 }
 
+fn controller_signal(cx: &mut JsContext, sid: u64) -> JsResult<JsValue> {
+    let signal = state(cx, sid, |_, s| s.signal)?;
+    if !signal.is_undefined() { return Ok(signal); }
+    let controller = crate::abort_js::new_abort_controller(cx, JsValue::UNDEFINED, &[])?;
+    let signal = internal(cx.vm, controller, 0);
+    cx.root(signal);
+    state(cx, sid, |_, s| s.signal = signal)?;
+    Ok(signal)
+}
+
+fn signal_controller(cx: &mut JsContext, sid: u64, reason: JsValue) -> JsResult<()> {
+    let signal = controller_signal(cx, sid)?;
+    let (id, reason) = with_host(cx, |vm, h| {
+        let id = h.receiver_id(vm, signal, HostClass::AbortSignal)?;
+        let reason = if reason.is_undefined() { thrown(h.dom_exception(vm, "AbortError", "The operation was aborted"))? } else { reason };
+        Ok((id, reason))
+    })?;
+    crate::abort_js::trigger_abort(cx, id, signal, reason)
+}
+
+// ----- Stream operations -----
+
+/// `WritableStreamAbort`.
+fn abort_stream(cx: &mut JsContext, sid: u64, reason: JsValue) -> JsResult<JsValue> {
+    cx.root(reason);
+    let over = |cx: &mut JsContext| state(cx, sid, |_, s| matches!(s.status, WritableStatus::Closed | WritableStatus::Errored));
+    if over(cx)? { return resolved(cx); }
+    signal_controller(cx, sid, reason)?;
+    // Abort listeners can have moved the stream on.
+    if over(cx)? { return resolved(cx); }
+    if let Some(p) = state(cx, sid, |_, s| s.pending_abort.as_ref().map(|a| a.cap.promise()))? {
+        return Ok(JsValue::from_obj(p));
+    }
+    let cap = Capability::new(cx)?;
+    let was_erroring = state(cx, sid, |_, s| {
+        let was_erroring = s.status == WritableStatus::Erroring;
+        s.pending_abort = Some(PendingAbort { cap, reason: if was_erroring { JsValue::UNDEFINED } else { reason }, was_erroring });
+        was_erroring
+    })?;
+    if !was_erroring { start_erroring(cx, sid, reason)?; }
+    Ok(cap.value())
+}
+
+/// `WritableStreamClose`.
+fn close_writable(cx: &mut JsContext, sid: u64) -> JsResult<JsValue> {
+    let status = state(cx, sid, |_, s| (s.status, s.close_queued_or_in_flight()))?;
+    if matches!(status.0, WritableStatus::Closed | WritableStatus::Errored) || status.1 {
+        let e = type_error_value(cx, "WritableStream is closing or closed")?;
+        return rejected(cx, e);
+    }
+    let cap = Capability::new(cx)?;
+    let ready = state(cx, sid, |_, s| {
+        s.close_request = Some(cap);
+        s.queue.push_back((None, 0.));
+        (s.backpressure && s.status == WritableStatus::Writable).then_some(s.writer_id).flatten()
+    })?;
+    if let Some(wid) = ready { settle_ready(cx, wid, Ok(()))?; }
+    advance_queue(cx, sid)?;
+    Ok(cap.value())
+}
+
+pub(crate) fn error_if_needed(cx: &mut JsContext, sid: u64, error: JsValue) -> JsResult<()> {
+    cx.root(error);
+    let writable = state(cx, sid, |_, s| {
+        if s.status != WritableStatus::Writable { return false; }
+        s.clear_algorithms();
+        true
+    })?;
+    if writable { start_erroring(cx, sid, error)?; }
+    Ok(())
+}
+
+/// The stored error of a stream on its way to `errored`.
+pub(crate) fn erroring_reason(cx: &mut JsContext, sid: u64) -> JsResult<Option<JsValue>> {
+    state(cx, sid, |_, s| (s.status == WritableStatus::Erroring).then_some(s.stored_error))
+}
+
+pub(crate) fn errored_reason(cx: &mut JsContext, sid: u64) -> JsResult<Option<JsValue>> {
+    state(cx, sid, |_, s| (s.status == WritableStatus::Errored).then_some(s.stored_error))
+}
+
+fn start_erroring(cx: &mut JsContext, sid: u64, reason: JsValue) -> JsResult<()> {
+    let (writer, finish, writing) = state(cx, sid, |_, s| {
+        s.status = WritableStatus::Erroring;
+        s.stored_error = reason;
+        let in_flight = s.in_flight_write.is_some() || s.in_flight_close.is_some();
+        (s.writer_id, !in_flight && s.started, s.in_flight_write.map(|_| s.underlying))
+    })?;
+    if let Some(wid) = writer { settle_ready(cx, wid, Err(reason))?; }
+    if let Some(ctrl) = writing { crate::transform_stream_js::interrupt_write(cx, ctrl, sid, reason)?; }
+    if finish { finish_erroring(cx, sid)?; }
+    Ok(())
+}
+
+fn finish_erroring(cx: &mut JsContext, sid: u64) -> JsResult<()> {
+    let (error, requests, abort, stream) = state(cx, sid, |_, s| {
+        s.status = WritableStatus::Errored;
+        s.queue.clear();
+        s.queue_total = 0.;
+        (s.stored_error, s.write_requests.drain(..).collect::<Vec<_>>(), s.pending_abort.take(), s.object)
+    })?;
+    cx.root(error);
+    cx.root(stream);
+    for cap in &requests { cap.root(cx); }
+    if let Some(abort) = &abort { abort.cap.root(cx); cx.root(abort.reason); }
+    for cap in requests { settle(cx, Some(cap), Err(error))?; }
+    let Some(abort) = abort else { return reject_close_and_closed(cx, sid) };
+    if abort.was_erroring {
+        settle(cx, Some(abort.cap), Err(error))?;
+        return reject_close_and_closed(cx, sid);
+    }
+    let (f, underlying) = state(cx, sid, |_, s| {
+        s.aborting = Some(abort.cap);
+        (s.abort_fn, s.underlying)
+    })?;
+    let p = invoke(cx, f, underlying, &[abort.reason])?;
+    state(cx, sid, |_, s| s.clear_algorithms())?;
+    react(cx, p, |cx, _, a| {
+        let sid = stream_id(cx, arg(a, 0))?;
+        let cap = state(cx, sid, |_, s| s.aborting.take())?;
+        settle(cx, cap, Ok(()))?;
+        reject_close_and_closed(cx, sid)?;
+        Ok(JsValue::UNDEFINED)
+    }, |cx, _, a| {
+        let sid = stream_id(cx, arg(a, 0))?;
+        let cap = state(cx, sid, |_, s| s.aborting.take())?;
+        settle(cx, cap, Err(arg(a, 1)))?;
+        reject_close_and_closed(cx, sid)?;
+        Ok(JsValue::UNDEFINED)
+    }, &[stream])?;
+    Ok(())
+}
+
+fn reject_close_and_closed(cx: &mut JsContext, sid: u64) -> JsResult<()> {
+    let (error, close, writer) = state(cx, sid, |_, s| (s.stored_error, s.close_request.take(), s.writer_id))?;
+    settle(cx, close, Err(error))?;
+    if let Some(wid) = writer { settle_closed(cx, wid, Err(error))?; }
+    Ok(())
+}
+
+fn deal_with_rejection(cx: &mut JsContext, sid: u64, error: JsValue) -> JsResult<()> {
+    match state(cx, sid, |_, s| s.status)? {
+        WritableStatus::Writable => start_erroring(cx, sid, error),
+        WritableStatus::Erroring => finish_erroring(cx, sid),
+        _ => Ok(()),
+    }
+}
+
+fn update_backpressure(cx: &mut JsContext, sid: u64) -> JsResult<()> {
+    let change = state(cx, sid, |_, s| {
+        let backpressure = s.desired() <= 0.;
+        let changed = backpressure != s.backpressure;
+        s.backpressure = backpressure;
+        s.writer_id.filter(|_| changed).map(|w| (w, backpressure))
+    })?;
+    match change {
+        Some((wid, true)) => {
+            let next = CachedPromise::new(cx)?;
+            with_host(cx, |_, h| {
+                if let Some(w) = h.writable_streams.writers.get_mut(&wid) { w.ready = next; }
+                Ok(())
+            })
+        }
+        Some((wid, false)) => settle_ready(cx, wid, Ok(())),
+        None => Ok(()),
+    }
+}
+
+fn advance_queue(cx: &mut JsContext, sid: u64) -> JsResult<()> {
+    let next = state(cx, sid, |_, s| {
+        if !s.started || s.in_flight_write.is_some() || s.in_flight_close.is_some()
+            || matches!(s.status, WritableStatus::Closed | WritableStatus::Errored) { return None; }
+        if s.status == WritableStatus::Erroring { return Some(None); }
+        s.queue.front().map(|&(chunk, _)| Some(chunk))
+    })?;
+    match next {
+        None => Ok(()),
+        Some(None) => finish_erroring(cx, sid),
+        Some(Some(None)) => process_close(cx, sid),
+        Some(Some(Some(chunk))) => process_write(cx, sid, chunk),
+    }
+}
+
+fn process_close(cx: &mut JsContext, sid: u64) -> JsResult<()> {
+    let (f, underlying, stream) = state(cx, sid, |_, s| {
+        s.in_flight_close = s.close_request.take();
+        s.queue.pop_front();
+        (s.close_fn, s.underlying, s.object)
+    })?;
+    cx.root(stream);
+    let p = invoke(cx, f, underlying, &[])?;
+    state(cx, sid, |_, s| s.clear_algorithms())?;
+    react(cx, p, |cx, _, a| {
+        let sid = stream_id(cx, arg(a, 0))?;
+        let (cap, abort, writer) = state(cx, sid, |_, s| {
+            let cap = s.in_flight_close.take();
+            let mut abort = None;
+            if s.status == WritableStatus::Erroring {
+                s.stored_error = JsValue::UNDEFINED;
+                abort = s.pending_abort.take().map(|a| a.cap);
+            }
+            s.status = WritableStatus::Closed;
+            (cap, abort, s.writer_id)
+        })?;
+        if let Some(cap) = abort { cap.root(cx); }
+        settle(cx, cap, Ok(()))?;
+        settle(cx, abort, Ok(()))?;
+        if let Some(wid) = writer { settle_closed(cx, wid, Ok(()))?; }
+        Ok(JsValue::UNDEFINED)
+    }, |cx, _, a| {
+        let sid = stream_id(cx, arg(a, 0))?;
+        let (cap, abort) = state(cx, sid, |_, s| (s.in_flight_close.take(), s.pending_abort.take().map(|a| a.cap)))?;
+        if let Some(cap) = abort { cap.root(cx); }
+        settle(cx, cap, Err(arg(a, 1)))?;
+        settle(cx, abort, Err(arg(a, 1)))?;
+        deal_with_rejection(cx, sid, arg(a, 1))?;
+        Ok(JsValue::UNDEFINED)
+    }, &[stream])?;
+    Ok(())
+}
+
+fn process_write(cx: &mut JsContext, sid: u64, chunk: JsValue) -> JsResult<()> {
+    cx.root(chunk);
+    let (f, underlying, ctrl, stream) = state(cx, sid, |_, s| {
+        s.in_flight_write = s.write_requests.pop_front();
+        (s.write_fn, s.underlying, JsValue::from_obj(s.controller_obj), s.object)
+    })?;
+    cx.root(stream);
+    let p = invoke(cx, f, underlying, &[chunk, ctrl])?;
+    react(cx, p, |cx, _, a| {
+        let sid = stream_id(cx, arg(a, 0))?;
+        let cap = state(cx, sid, |_, s| s.in_flight_write.take())?;
+        settle(cx, cap, Ok(()))?;
+        let writable = state(cx, sid, |_, s| {
+            if let Some((_, size)) = s.queue.pop_front() {
+                // Rounding may leave a remainder; only a negative one is cleared.
+                s.queue_total = (s.queue_total - size).max(0.);
+            }
+            !s.close_queued_or_in_flight() && s.status == WritableStatus::Writable
+        })?;
+        if writable { update_backpressure(cx, sid)?; }
+        advance_queue(cx, sid)?;
+        Ok(JsValue::UNDEFINED)
+    }, |cx, _, a| {
+        let sid = stream_id(cx, arg(a, 0))?;
+        let cap = state(cx, sid, |_, s| {
+            if s.status == WritableStatus::Writable { s.clear_algorithms(); }
+            s.in_flight_write.take()
+        })?;
+        settle(cx, cap, Err(arg(a, 1)))?;
+        deal_with_rejection(cx, sid, arg(a, 1))?;
+        Ok(JsValue::UNDEFINED)
+    }, &[stream])?;
+    Ok(())
+}
+
+// ----- Writers -----
+
+fn settle_ready(cx: &mut JsContext, wid: u64, outcome: Result<(), JsValue>) -> JsResult<()> {
+    settle_lock(cx, outcome, |h| Some(&mut h.writable_streams.writers.get_mut(&wid)?.ready))
+}
+
+fn settle_closed(cx: &mut JsContext, wid: u64, outcome: Result<(), JsValue>) -> JsResult<()> {
+    settle_lock(cx, outcome, |h| Some(&mut h.writable_streams.writers.get_mut(&wid)?.closed))
+}
+
+/// `SetUpWritableStreamDefaultWriter`.
 fn attach_writer(cx: &mut JsContext, sid: u64) -> JsResult<JsValue> {
-    let closed_cap = Capability::new(cx)?;
-    let ready_cap = Capability::new(cx)?;
-    let mark = cx.root_mark();
-    closed_cap.root(cx);
-    ready_cap.root(cx);
-    let (writer_val, status, stored_error, backpressure) = with_host(cx, |vm, h| {
+    let closed = CachedPromise::new(cx)?;
+    let ready = CachedPromise::new(cx)?;
+    let (writer, wid, status, error, ready) = with_host(cx, |vm, h| {
         if h.writable_streams.streams[&sid].writer_id.is_some() {
             return Err(vm.type_error("WritableStream is already locked"));
         }
         let wid = h.fresh_id();
+        h.writable_streams.writers.insert(wid, WritableWriterState {
+            stream_id: Some(sid), closed, ready,
+        });
         let s = h.writable_streams.streams.get_mut(&sid).unwrap();
         s.writer_id = Some(wid);
-        let status = s.status;
-        let err = s.stored_error;
-        let backpressure = status == WritableStatus::Writable && !s.closing && s.queued_size >= s.strategy.hwm;
-        h.writable_streams.writers.insert(
-            wid,
-            WritableWriterState {
-                stream_id: Some(sid),
-                closed_cap,
-                closed_settled: status != WritableStatus::Writable,
-                ready_cap, ready_pending: backpressure,
-            },
-        );
-        let obj = h.alloc(vm, HostClass::WritableStreamWriter, wid, vec![h.writable_streams.streams[&sid].object]);
-        h.writable_streams.streams.get_mut(&sid).unwrap().writer_obj = obj.as_obj();
-        Ok((obj, status, err, backpressure))
+        let (status, error, stream) = (s.status, s.stored_error, s.object);
+        let ready = s.close_queued_or_in_flight() || !s.backpressure;
+        let writer = h.alloc(vm, HostClass::WritableStreamWriter, wid, vec![stream]);
+        h.writable_streams.streams.get_mut(&sid).unwrap().writer_obj = writer.as_obj();
+        Ok((writer, wid, status, error, ready))
     })?;
-    cx.root(writer_val);
+    cx.root(writer);
     match status {
-        WritableStatus::Writable => {
-            if !backpressure { ready_cap.settle(cx, Ok(JsValue::UNDEFINED))?; }
-        }
-        WritableStatus::Closed => {
-            ready_cap.settle(cx, Ok(JsValue::UNDEFINED))?;
-            closed_cap.settle(cx, Ok(JsValue::UNDEFINED))?;
-        }
-        WritableStatus::Errored => {
-            ready_cap.settle(cx, Err(JsException::Thrown(stored_error)))?;
-            closed_cap.settle(cx, Err(JsException::Thrown(stored_error)))?;
-        }
+        WritableStatus::Writable => if ready { settle_ready(cx, wid, Ok(()))?; },
+        WritableStatus::Erroring => settle_ready(cx, wid, Err(error))?,
+        WritableStatus::Closed => { settle_ready(cx, wid, Ok(()))?; settle_closed(cx, wid, Ok(()))?; }
+        WritableStatus::Errored => { settle_ready(cx, wid, Err(error))?; settle_closed(cx, wid, Err(error))?; }
     }
-    cx.root_reset(mark);
-    Ok(writer_val)
+    Ok(writer)
 }
 
-fn new_writer(cx: &mut JsContext, _: JsValue, a: &[JsValue]) -> JsResult<JsValue> {
+pub(crate) fn new_writer(cx: &mut JsContext, _: JsValue, a: &[JsValue]) -> JsResult<JsValue> {
     if cx.vm.native_new_target.is_undefined() {
         return Err(cx.vm.type_error("WritableStreamDefaultWriter requires new"));
     }
-    let sid = with_host(cx, |vm, h| {
-        h.receiver_id(vm, arg(a, 0), HostClass::WritableStream)
-    })?;
+    let sid = stream_id(cx, arg(a, 0))?;
     attach_writer(cx, sid)
 }
 
 fn get_writer(cx: &mut JsContext, t: JsValue, _: &[JsValue]) -> JsResult<JsValue> {
-    let sid = with_host(cx, |vm, h| h.receiver_id(vm, t, HostClass::WritableStream))?;
+    let sid = stream_id(cx, t)?;
     attach_writer(cx, sid)
 }
 
-fn ctrl_error(cx: &mut JsContext, t: JsValue, a: &[JsValue]) -> JsResult<JsValue> {
-    let reason = arg(a, 0);
-    let sid = with_host(cx, |vm, h| {
-        h.receiver_id(vm, t, HostClass::WritableStreamController)
-    })?;
-    error_writable(cx, sid, reason)?;
-    Ok(JsValue::UNDEFINED)
+fn writer_promise(cx: &mut JsContext, t: JsValue, pick: fn(&WritableWriterState) -> CachedPromise) -> JsResult<JsValue> {
+    let found = with_host(cx, |vm, h| {
+        let id = h.receiver_id(vm, t, HostClass::WritableStreamWriter)?;
+        Ok(pick(&h.writable_streams.writers[&id]).value())
+    });
+    or_rejected(cx, found)
 }
 
-pub(crate) fn error_writable(cx: &mut JsContext, sid: u64, err: JsValue) -> JsResult<()> {
-    let wid = with_host(cx, |_, h| {
-        let Some(s) = h.writable_streams.streams.get_mut(&sid) else {
-            return Ok(None);
-        };
-        if s.status != WritableStatus::Writable {
-            return Ok(None);
+/// The writer's id and the stream it still locks.
+fn writer_stream(cx: &mut JsContext, writer: JsValue) -> JsResult<(u64, u64)> {
+    let (vm, h) = host_parts(cx)?;
+    let wid = h.receiver_id(vm, writer, HostClass::WritableStreamWriter)?;
+    let sid = h.writable_streams.writers[&wid].stream_id.ok_or_else(|| vm.type_error("Writer has been released"))?;
+    Ok((wid, sid))
+}
+
+/// `WritableStreamDefaultWriterWrite`.
+fn write_chunk(cx: &mut JsContext, writer: JsValue, chunk: JsValue) -> JsResult<JsValue> {
+    let (_, sid) = writer_stream(cx, writer)?;
+    cx.root(chunk);
+    let measure = state(cx, sid, |_, s| s.strategy.size)?;
+    let size = match chunk_size(cx, measure, chunk) {
+        Ok(n) => n,
+        Err(e) => {
+            let e = thrown(e)?;
+            error_if_needed(cx, sid, e)?;
+            1.
         }
-        s.status = WritableStatus::Errored;
-        s.stored_error = err;
-        Ok(s.writer_id)
-    })?;
-    if let Some(wid) = wid {
-        let cap = with_host(cx, |_, h| {
-            let Some(w) = h.writable_streams.writers.get_mut(&wid) else {
-                return Ok(None);
-            };
-            if w.closed_settled {
-                return Ok(None);
-            }
-            w.closed_settled = true;
-            Ok(Some((w.closed_cap, w.ready_pending.then_some(w.ready_cap))))
-        })?;
-        if let Some((closed, ready)) = cap {
-            closed.settle(cx, Err(JsException::Thrown(err)))?;
-            if let Some(cap) = ready { cap.settle(cx, Err(JsException::Thrown(err)))?; }
-        }
-        let source = with_host(cx, |_, h| Ok(h.writable_streams.pipes.get(&wid).map(|p| p.rs_id)))?;
-        if let Some(rs) = source { wake_pipe(cx, rs)?; }
+    };
+    // The size function can have released this writer.
+    if writer_stream(cx, writer).map_or(true, |(_, now)| now != sid) {
+        return Err(cx.vm.type_error("Writer has been released"));
     }
-    Ok(())
-}
-
-fn update_ready(cx: &mut JsContext, sid: u64) -> JsResult<()> {
-    let update = with_host(cx, |_, h| {
-        let s = &h.writable_streams.streams[&sid];
-        let pending = !s.closing && s.status == WritableStatus::Writable && s.queued_size >= s.strategy.hwm;
-        let writer = s.writer_id.and_then(|id| h.writable_streams.writers.get_mut(&id).map(|w| (id, w)));
-        Ok(writer.and_then(|(id, w)| {
-            if w.ready_pending == pending { return None; }
-            w.ready_pending = pending;
-            Some((id, pending, w.ready_cap))
-        }))
+    let (status, error, closing) = state(cx, sid, |_, s| (s.status, s.stored_error, s.close_queued_or_in_flight()))?;
+    if status == WritableStatus::Errored { return Err(JsException::Thrown(error)); }
+    if closing || status == WritableStatus::Closed { return Err(cx.vm.type_error("WritableStream is closing or closed")); }
+    if status == WritableStatus::Erroring { return Err(JsException::Thrown(error)); }
+    let cap = Capability::new(cx)?;
+    state(cx, sid, |_, s| {
+        s.write_requests.push_back(cap);
+        s.queue.push_back((Some(chunk), size));
+        s.queue_total += size;
     })?;
-    if let Some((id, pending, cap)) = update {
-        if pending {
-            let next = Capability::new(cx)?;
-            with_host(cx, |_, h| { h.writable_streams.writers.get_mut(&id).unwrap().ready_cap = next; Ok(()) })?;
-        } else { cap.settle(cx, Ok(JsValue::UNDEFINED))?; }
-    }
-    Ok(())
+    update_backpressure(cx, sid)?;
+    advance_queue(cx, sid)?;
+    Ok(cap.value())
 }
 
-fn operation_failed(cx: &mut JsContext, _: JsValue, a: &[JsValue]) -> JsResult<JsValue> {
-    let sid = with_host(cx, |vm, h| h.receiver_id(vm, arg(a, 0), HostClass::WritableStream))?;
-    let reason = arg(a, 1);
-    error_writable(cx, sid, reason)?;
-    Err(JsException::Thrown(reason))
-}
-
-// Every operation follows its predecessor, including the sink's start promise.
-fn schedule(cx: &mut JsContext, sid: u64, chunk: Option<JsValue>) -> JsResult<JsValue> {
-    let measure = with_host(cx, |_, h| Ok(h.writable_streams.streams[&sid].strategy.size))?;
-    let size = match chunk { Some(v) => chunk_size(cx, measure, v)?, None => 0. };
-    let (stream, tail) = with_host(cx, |vm, h| {
-        let s = h.writable_streams.streams.get_mut(&sid).unwrap();
-        if s.status == WritableStatus::Errored { return Err(JsException::Thrown(s.stored_error)); }
-        if s.closing || s.status == WritableStatus::Closed { return Err(vm.type_error("WritableStream is closing or closed")); }
-        s.closing = chunk.is_none();
-        s.queued_size += size;
-        Ok((s.object, s.tail))
-    })?;
-    update_ready(cx, sid)?;
-    let tail = if tail.is_undefined() { promise(cx, Ok(tail))? } else { tail };
-    let close = JsValue::from_bool(chunk.is_none());
-    let run = bound(cx, run_operation, &[stream, close, chunk.unwrap_or(JsValue::UNDEFINED)]);
-    let result = then(cx, tail, run, JsValue::UNDEFINED)?;
-    let done = bound(cx, operation_done, &[stream, close, JsValue::number(size)]);
-    let fail = bound(cx, operation_failed, &[stream]);
-    let result = then(cx, result, done, fail)?;
-    with_host(cx, |_, h| { h.writable_streams.streams.get_mut(&sid).unwrap().tail = result; Ok(()) })?;
-    Ok(result)
-}
-
-fn run_operation(cx: &mut JsContext, _: JsValue, a: &[JsValue]) -> JsResult<JsValue> {
-    let close = cx.vm.truthy(arg(a, 1));
-    let (cb, sink, ctrl) = with_host(cx, |vm, h| {
-        let id = h.receiver_id(vm, arg(a, 0), HostClass::WritableStream)?;
-        let s = &h.writable_streams.streams[&id];
-        if s.status == WritableStatus::Errored { return Err(JsException::Thrown(s.stored_error)); }
-        Ok((if close { s.close_fn } else { s.write_fn }, s.underlying, s.controller_obj))
-    })?;
-    let args = [arg(a, 2), JsValue::from_obj(ctrl)];
-    match cb {
-        Some(cb) => cx.call(JsValue::from_obj(cb), sink, if close { &[] } else { &args }),
-        None => Ok(JsValue::UNDEFINED),
-    }
-}
-
-fn operation_done(cx: &mut JsContext, _: JsValue, a: &[JsValue]) -> JsResult<JsValue> {
-    let sid = with_host(cx, |vm, h| h.receiver_id(vm, arg(a, 0), HostClass::WritableStream))?;
-    let closed = with_host(cx, |vm, h| {
-        let s = h.writable_streams.streams.get_mut(&sid).unwrap();
-        s.queued_size -= arg(a, 2).as_number().unwrap();
-        if vm.truthy(arg(a, 1)) && s.status == WritableStatus::Writable {
-            s.status = WritableStatus::Closed;
-            if let Some(w) = s.writer_id.and_then(|id| h.writable_streams.writers.get_mut(&id)) {
-                w.closed_settled = true;
-                return Ok(Some(w.closed_cap));
-            }
-        }
-        Ok(None)
-    })?;
-    update_ready(cx, sid)?;
-    if let Some(cap) = closed { cap.settle(cx, Ok(JsValue::UNDEFINED))?; }
-    Ok(JsValue::UNDEFINED)
-}
-
-fn invoke_abort(cx: &mut JsContext, sid: u64, reason: JsValue) -> JsResult<JsValue> {
-    let sink = with_host(cx, |vm, h| {
-        let s = h
-            .writable_streams
-            .streams
-            .get(&sid)
-            .ok_or_else(|| vm.type_error("Invalid WritableStream"))?;
-        Ok((s.status == WritableStatus::Writable).then_some((s.abort_fn, s.underlying)))
-    })?;
-    let Some((abort_fn, underlying)) = sink else { return Ok(JsValue::UNDEFINED); };
-    error_writable(cx, sid, reason)?;
-    if let Some(f) = abort_fn {
-        return cx.call(JsValue::from_obj(f), underlying, &[reason]);
-    }
-    Ok(JsValue::UNDEFINED)
+fn unlocked_stream(cx: &mut JsContext, t: JsValue) -> JsResult<u64> {
+    let sid = stream_id(cx, t)?;
+    if state(cx, sid, |_, s| s.writer_id.is_some())? { return Err(cx.vm.type_error("WritableStream is locked")); }
+    Ok(sid)
 }
 
 fn stream_close(cx: &mut JsContext, t: JsValue, _: &[JsValue]) -> JsResult<JsValue> {
-    let cap = Capability::new(cx)?;
-    let res = with_host(cx, |vm, h| {
-        let sid = h.receiver_id(vm, t, HostClass::WritableStream)?;
-        if h.writable_streams.streams[&sid].writer_id.is_some() {
-            return Err(vm.type_error("Cannot close a locked WritableStream"));
-        }
-        Ok(sid)
-    })
-    .and_then(|sid| schedule(cx, sid, None));
-    cap.settle(cx, res)
+    let result = unlocked_stream(cx, t).and_then(|sid| close_writable(cx, sid));
+    or_rejected(cx, result)
 }
 
 fn stream_abort(cx: &mut JsContext, t: JsValue, a: &[JsValue]) -> JsResult<JsValue> {
-    let cap = Capability::new(cx)?;
-    let reason = arg(a, 0);
-    let res = with_host(cx, |vm, h| {
-        let sid = h.receiver_id(vm, t, HostClass::WritableStream)?;
-        if h.writable_streams.streams[&sid].writer_id.is_some() {
-            return Err(vm.type_error("Cannot abort a locked WritableStream"));
-        }
-        Ok(sid)
-    })
-    .and_then(|sid| invoke_abort(cx, sid, reason));
-    cap.settle(cx, res)
+    let result = unlocked_stream(cx, t).and_then(|sid| abort_stream(cx, sid, arg(a, 0)));
+    or_rejected(cx, result)
 }
 
 fn writer_write(cx: &mut JsContext, t: JsValue, a: &[JsValue]) -> JsResult<JsValue> {
-    let cap = Capability::new(cx)?;
-    let chunk = arg(a, 0);
-    let res = with_host(cx, |vm, h| {
-        let wid = h.receiver_id(vm, t, HostClass::WritableStreamWriter)?;
-        h.writable_streams.writers[&wid]
-            .stream_id
-            .ok_or_else(|| vm.type_error("Writer has been released"))
-    })
-    .and_then(|sid| schedule(cx, sid, Some(chunk)));
-    cap.settle(cx, res)
+    let result = write_chunk(cx, t, arg(a, 0));
+    or_rejected(cx, result)
 }
 
 fn writer_close(cx: &mut JsContext, t: JsValue, _: &[JsValue]) -> JsResult<JsValue> {
-    let cap = Capability::new(cx)?;
-    let res = with_host(cx, |vm, h| {
-        let wid = h.receiver_id(vm, t, HostClass::WritableStreamWriter)?;
-        h.writable_streams.writers[&wid]
-            .stream_id
-            .ok_or_else(|| vm.type_error("Writer has been released"))
-    })
-    .and_then(|sid| schedule(cx, sid, None));
-    cap.settle(cx, res)
+    let result = writer_stream(cx, t).and_then(|(_, sid)| close_writable(cx, sid));
+    or_rejected(cx, result)
 }
 
 fn writer_abort(cx: &mut JsContext, t: JsValue, a: &[JsValue]) -> JsResult<JsValue> {
-    let cap = Capability::new(cx)?;
-    let reason = arg(a, 0);
-    let res = with_host(cx, |vm, h| {
-        let wid = h.receiver_id(vm, t, HostClass::WritableStreamWriter)?;
-        h.writable_streams.writers[&wid]
-            .stream_id
-            .ok_or_else(|| vm.type_error("Writer has been released"))
-    })
-    .and_then(|sid| invoke_abort(cx, sid, reason));
-    cap.settle(cx, res)
+    let result = writer_stream(cx, t).and_then(|(_, sid)| abort_stream(cx, sid, arg(a, 0)));
+    or_rejected(cx, result)
+}
+
+fn release_writer(cx: &mut JsContext, writer: JsValue) -> JsResult<()> {
+    let released = with_host(cx, |vm, h| {
+        let wid = h.receiver_id(vm, writer, HostClass::WritableStreamWriter)?;
+        let Some(sid) = h.writable_streams.writers.get_mut(&wid).and_then(|w| w.stream_id.take()) else { return Ok(None) };
+        if let Some(s) = h.writable_streams.streams.get_mut(&sid) {
+            s.writer_id = None;
+            s.writer_obj = None;
+        }
+        Ok(Some(wid))
+    })?;
+    let Some(wid) = released else { return Ok(()) };
+    let error = type_error_value(cx, "Writer lock released")?;
+    settle_ready(cx, wid, Err(error))?;
+    settle_closed(cx, wid, Err(error))
 }
 
 fn writer_release_lock(cx: &mut JsContext, t: JsValue, _: &[JsValue]) -> JsResult<JsValue> {
-    let released = with_host(cx, |vm, h| {
-        let wid = h.receiver_id(vm, t, HostClass::WritableStreamWriter)?;
-        let w = h.writable_streams.writers.get_mut(&wid).unwrap();
-        let Some(sid) = w.stream_id.take() else { return Ok(None); };
-        let s = h.writable_streams.streams.get_mut(&sid).unwrap();
-        s.writer_id = None;
-        s.writer_obj = None;
-        Ok(Some((wid, w.ready_pending.then_some(w.ready_cap), (!w.closed_settled).then_some(w.closed_cap))))
-    })?;
-    if let Some((wid, ready, closed)) = released {
-        let ready = match ready { Some(cap) => cap, None => Capability::new(cx)? };
-        let closed = match closed { Some(cap) => cap, None => Capability::new(cx)? };
-        with_host(cx, |_,h| {
-            let w = h.writable_streams.writers.get_mut(&wid).unwrap();
-            w.ready_cap = ready; w.closed_cap = closed; w.closed_settled = true; w.ready_pending = false;
-            Ok(())
-        })?;
-        for cap in [ready, closed] {
-            let ignore = cx.vm.new_native_fn("", 0, |_,_,_| Ok(JsValue::UNDEFINED), false);
-            then(cx, JsValue::from_obj(cap.promise()), JsValue::UNDEFINED, JsValue::from_obj(ignore))?;
-            let err = cx.vm.type_error("Writer lock released");
-            cap.settle(cx, Err(err))?;
-        }
-    }
+    release_writer(cx, t)?;
     Ok(JsValue::UNDEFINED)
 }
 
+fn ctrl_error(cx: &mut JsContext, t: JsValue, a: &[JsValue]) -> JsResult<JsValue> {
+    let sid = with_host(cx, |vm, h| h.receiver_id(vm, t, HostClass::WritableStreamController))?;
+    error_if_needed(cx, sid, arg(a, 0))?;
+    Ok(JsValue::UNDEFINED)
+}
+
+// ----- Piping -----
+
+struct PipeOptions {
+    prevent_abort: bool,
+    prevent_cancel: bool,
+    prevent_close: bool,
+    signal: JsValue,
+}
+
+fn pipe_options(cx: &mut JsContext, opts: JsValue) -> JsResult<PipeOptions> {
+    if !opts.is_nullish() && !opts.is_object() { return Err(cx.vm.type_error("pipe options must be an object")); }
+    let mut flag = |k| option(cx, opts, k).map(|v| cx.vm.truthy(v));
+    let (prevent_abort, prevent_cancel, prevent_close) = (flag("preventAbort")?, flag("preventCancel")?, flag("preventClose")?);
+    let signal = option(cx, opts, "signal")?;
+    if !signal.is_undefined() { with_host(cx, |vm, h| h.receiver_id(vm, signal, HostClass::AbortSignal))?; }
+    Ok(PipeOptions { prevent_abort, prevent_cancel, prevent_close, signal })
+}
+
+/// Whether both ends of a pipe are free to be locked by it.
+fn check_unlocked(cx: &mut JsContext, source: JsValue, dest: JsValue) -> JsResult<(u64, u64)> {
+    let (vm, h) = host_parts(cx)?;
+    let rs = h.receiver_id(vm, source, HostClass::ReadableStream)?;
+    let ws = h.receiver_id(vm, dest, HostClass::WritableStream)?;
+    if h.host_streams[&rs].reader_id.is_some() || h.writable_streams.streams[&ws].writer_id.is_some() {
+        return Err(vm.type_error("Cannot pipe a locked stream"));
+    }
+    Ok((rs, ws))
+}
+
 fn pipe_to(cx: &mut JsContext, source: JsValue, a: &[JsValue]) -> JsResult<JsValue> {
-    let result = start_pipe(cx, source, arg(a, 0), arg(a, 1));
-    match result { Ok(p) => Ok(p), Err(e) => promise(cx, Err(e)) }
+    let result = (|| {
+        with_host(cx, |vm, h| {
+            h.receiver_id(vm, source, HostClass::ReadableStream)?;
+            h.receiver_id(vm, arg(a, 0), HostClass::WritableStream)
+        })?;
+        let options = pipe_options(cx, arg(a, 1))?;
+        start_pipe(cx, source, arg(a, 0), options)
+    })();
+    or_rejected(cx, result)
 }
 
 fn pipe_through(cx: &mut JsContext, source: JsValue, a: &[JsValue]) -> JsResult<JsValue> {
+    with_host(cx, |vm, h| h.receiver_id(vm, source, HostClass::ReadableStream))?;
     let pair = arg(a, 0);
+    if !pair.is_object() { return Err(cx.vm.type_error("pipeThrough needs a { readable, writable } pair")); }
     let readable = option(cx, pair, "readable")?;
-    let writable = option(cx, pair, "writable")?;
     with_host(cx, |vm, h| h.receiver_id(vm, readable, HostClass::ReadableStream))?;
-    let p = start_pipe(cx, source, writable, arg(a, 1))?;
-    let ignore = cx.vm.new_native_fn("", 0, |_, _, _| Ok(JsValue::UNDEFINED), false);
-    then(cx, p, JsValue::UNDEFINED, JsValue::from_obj(ignore))?;
+    cx.root(readable);
+    let writable = option(cx, pair, "writable")?;
+    with_host(cx, |vm, h| h.receiver_id(vm, writable, HostClass::WritableStream))?;
+    cx.root(writable);
+    let options = pipe_options(cx, arg(a, 1))?;
+    let p = start_pipe(cx, source, writable, options)?;
+    mark_handled(cx, p)?;
     Ok(readable)
 }
 
-fn start_pipe(cx: &mut JsContext, source: JsValue, dest: JsValue, opts: JsValue) -> JsResult<JsValue> {
-    let mut flag = |k| option(cx, opts, k).map(|v| cx.vm.truthy(v));
-    let (prevent_close, prevent_abort, prevent_cancel) = (flag("preventClose")?, flag("preventAbort")?, flag("preventCancel")?);
-    let signal = option(cx, opts, "signal")?;
+fn start_pipe(cx: &mut JsContext, source: JsValue, dest: JsValue, options: PipeOptions) -> JsResult<JsValue> {
+    let (rs, ws) = check_unlocked(cx, source, dest)?;
     let cap = Capability::new(cx)?;
-    let (pid, aborted) = with_host(cx, |vm, h| {
-        let rs_id = h.receiver_id(vm, source, HostClass::ReadableStream)?;
-        let ws_id = h.receiver_id(vm, dest, HostClass::WritableStream)?;
-        let aborted = if signal.is_undefined() { false } else {
-            let id = h.receiver_id(vm, signal, HostClass::AbortSignal)?;
-            h.host_aborts[&id].aborted
-        };
-        if h.host_streams[&rs_id].reader_id.is_some() || h.writable_streams.streams[&ws_id].writer_id.is_some() {
-            return Err(vm.type_error("Cannot pipe a locked stream"));
-        }
+    let reader = readable::acquire_reader(cx, source, false)?;
+    let writer = attach_writer(cx, ws)?;
+    with_host(cx, |_, h| { h.host_streams.get_mut(&rs).unwrap().disturbed = true; Ok(()) })?;
+    let current_write = resolved(cx)?;
+    cx.root(current_write);
+    let pid = with_host(cx, |_, h| {
         let pid = h.fresh_id();
-        let rs = h.host_streams.get_mut(&rs_id).unwrap();
-        rs.reader_id = Some(pid);
-        rs.disturbed = true;
-        h.writable_streams.streams.get_mut(&ws_id).unwrap().writer_id = Some(pid);
         h.writable_streams.pipes.insert(pid, PipeJob {
-            source, dest, signal, abort_listener: JsValue::UNDEFINED, rs_id, ws_id, cap,
-            prevent_close, prevent_abort, prevent_cancel, waiting: false, stopping: false,
+            reader, writer, rs, ws, signal: options.signal, abort_listener: JsValue::UNDEFINED, cap,
+            prevent_close: options.prevent_close, prevent_abort: options.prevent_abort, prevent_cancel: options.prevent_cancel,
+            current_write, shutting_down: false, action: Action::None, error: None,
         });
-        Ok((JsValue::number(pid as f64), aborted))
+        Ok(pid)
     })?;
-    if !signal.is_undefined() {
-        let listener = bound(cx, abort_pipe, &[pid]);
-        with_host(cx, |_, h| { h.writable_streams.pipes.get_mut(&(pid.as_number().unwrap() as u64)).unwrap().abort_listener = listener; Ok(()) })?;
-        if aborted { abort_pipe(cx, signal, &[pid])?; return Ok(JsValue::from_obj(cap.promise())); }
-        signal_listener(cx, signal, listener, true)?;
+    let key = JsValue::number(pid as f64);
+    if !options.signal.is_undefined() {
+        if signal_reason(cx, options.signal)?.is_some() {
+            abort_pipe(cx, JsValue::UNDEFINED, &[key])?;
+            return Ok(cap.value());
+        }
+        let listener = bound(cx, abort_pipe, &[key]);
+        with_host(cx, |_, h| { h.writable_streams.pipes.get_mut(&pid).unwrap().abort_listener = listener; Ok(()) })?;
+        signal_listener(cx, options.signal, listener, true)?;
     }
-    queue_step(cx, pid)?;
-    Ok(JsValue::from_obj(cap.promise()))
+    watch_ends(cx, pid)?;
+    let starting = with_host(cx, |_, h| Ok(h.host_streams[&rs].is_starting()))?;
+    match job(cx, pid)?.filter(|j| !j.shutting_down) {
+        // No source code can run from this read, and it is then the one `start` pulls for.
+        Some(_) if starting && state(cx, ws, |_, s| s.status == WritableStatus::Writable && !s.backpressure)? => {
+            readable::read_stream(cx, rs, ReadRequest::Pipe(pid))?;
+        }
+        _ => pipe_next(cx, pid)?,
+    }
+    Ok(cap.value())
+}
+
+fn job(cx: &mut JsContext, pid: u64) -> JsResult<Option<PipeJob>> {
+    with_host(cx, |_, h| Ok(h.writable_streams.pipes.get(&pid).copied()))
+}
+
+fn pipe_id(key: JsValue) -> u64 { key.as_number().unwrap_or(0.) as u64 }
+
+/// Errors and closes travel between the ends, checked in the standard's order.
+fn watch_ends(cx: &mut JsContext, pid: u64) -> JsResult<()> {
+    let Some(j) = job(cx, pid)? else { return Ok(()) };
+    let key = JsValue::number(pid as f64);
+    let (source, source_error) = with_host(cx, |_, h| {
+        let s = &h.host_streams[&j.rs];
+        Ok((s.status, s.stored_error))
+    })?;
+    let reader_closed = with_host(cx, |vm, h| {
+        let id = h.receiver_id(vm, j.reader, HostClass::ReadableStreamReader)?;
+        Ok(h.host_stream_readers[&id].closed.value())
+    })?;
+    let writer_closed = with_host(cx, |vm, h| {
+        let id = h.receiver_id(vm, j.writer, HostClass::WritableStreamWriter)?;
+        Ok(h.writable_streams.writers[&id].closed.value())
+    })?;
+    if source == StreamStatus::Errored {
+        source_errored(cx, pid, source_error)?;
+    } else {
+        let failed = bound(cx, |cx, _, a| {
+            source_errored(cx, pipe_id(arg(a, 0)), arg(a, 1))?;
+            Ok(JsValue::UNDEFINED)
+        }, &[key]);
+        then(cx, reader_closed, JsValue::UNDEFINED, failed)?;
+    }
+    let (dest, dest_error) = state(cx, j.ws, |_, s| (s.status, s.stored_error))?;
+    if dest == WritableStatus::Errored {
+        dest_errored(cx, pid, dest_error)?;
+    } else {
+        let failed = bound(cx, |cx, _, a| {
+            dest_errored(cx, pipe_id(arg(a, 0)), arg(a, 1))?;
+            Ok(JsValue::UNDEFINED)
+        }, &[key]);
+        then(cx, writer_closed, JsValue::UNDEFINED, failed)?;
+    }
+    if source == StreamStatus::Closed {
+        source_closed(cx, pid)?;
+    } else {
+        let closed = bound(cx, |cx, _, a| {
+            source_closed(cx, pipe_id(arg(a, 0)))?;
+            Ok(JsValue::UNDEFINED)
+        }, &[key]);
+        let noop = bound(cx, |_, _, _| Ok(JsValue::UNDEFINED), &[]);
+        then(cx, reader_closed, closed, noop)?;
+    }
+    if state(cx, j.ws, |_, s| s.close_queued_or_in_flight() || s.status == WritableStatus::Closed)? {
+        let error = type_error_value(cx, "Pipe destination is closed")?;
+        let action = if j.prevent_cancel { Action::None } else { Action::CancelSource(error) };
+        shutdown(cx, pid, action, Some(error))?;
+    }
+    Ok(())
+}
+
+fn source_errored(cx: &mut JsContext, pid: u64, error: JsValue) -> JsResult<()> {
+    let Some(j) = job(cx, pid)? else { return Ok(()) };
+    shutdown(cx, pid, if j.prevent_abort { Action::None } else { Action::AbortDest(error) }, Some(error))
+}
+
+fn dest_errored(cx: &mut JsContext, pid: u64, error: JsValue) -> JsResult<()> {
+    let Some(j) = job(cx, pid)? else { return Ok(()) };
+    shutdown(cx, pid, if j.prevent_cancel { Action::None } else { Action::CancelSource(error) }, Some(error))
+}
+
+fn source_closed(cx: &mut JsContext, pid: u64) -> JsResult<()> {
+    let Some(j) = job(cx, pid)? else { return Ok(()) };
+    shutdown(cx, pid, if j.prevent_close { Action::None } else { Action::CloseDest }, None)
+}
+
+/// Waits for the destination to want a chunk, then reads one.
+fn pipe_next(cx: &mut JsContext, pid: u64) -> JsResult<()> {
+    let Some(j) = job(cx, pid)?.filter(|j| !j.shutting_down) else { return Ok(()) };
+    let ready = with_host(cx, |vm, h| {
+        let id = h.receiver_id(vm, j.writer, HostClass::WritableStreamWriter)?;
+        Ok(h.writable_streams.writers[&id].ready.value())
+    })?;
+    let read = bound(cx, |cx, _, a| {
+        let pid = pipe_id(arg(a, 0));
+        if let Some(j) = job(cx, pid)?.filter(|j| !j.shutting_down) {
+            readable::read_stream(cx, j.rs, ReadRequest::Pipe(pid))?;
+        }
+        Ok(JsValue::UNDEFINED)
+    }, &[JsValue::number(pid as f64)]);
+    let noop = bound(cx, |_, _, _| Ok(JsValue::UNDEFINED), &[]);
+    then(cx, ready, read, noop)?;
+    Ok(())
+}
+
+pub(crate) fn pipe_chunk(cx: &mut JsContext, pid: u64, chunk: JsValue) -> JsResult<()> {
+    let Some(j) = job(cx, pid)? else { return Ok(()) };
+    // The write runs in a microtask so `enqueue()` never calls the sink itself.
+    let write = bound(cx, |cx, _, a| write_chunk(cx, arg(a, 0), arg(a, 1)), &[j.writer, chunk]);
+    let start = resolved(cx)?;
+    let write = then(cx, start, write, JsValue::UNDEFINED)?;
+    cx.root(write);
+    let noop = bound(cx, |_, _, _| Ok(JsValue::UNDEFINED), &[]);
+    let settled = then(cx, write, JsValue::UNDEFINED, noop)?;
+    with_host(cx, |_, h| {
+        if let Some(j) = h.writable_streams.pipes.get_mut(&pid) { j.current_write = settled; }
+        Ok(())
+    })?;
+    let next = bound(cx, |cx, _, a| {
+        pipe_next(cx, pipe_id(arg(a, 0)))?;
+        Ok(JsValue::UNDEFINED)
+    }, &[JsValue::number(pid as f64)]);
+    let done = resolved(cx)?;
+    then(cx, done, next, JsValue::UNDEFINED)?;
+    Ok(())
+}
+
+/// `shutdownWithAction`: accepted chunks are written before the action runs.
+fn shutdown(cx: &mut JsContext, pid: u64, action: Action, error: Option<JsValue>) -> JsResult<()> {
+    let ws = with_host(cx, |_, h| {
+        let Some(j) = h.writable_streams.pipes.get_mut(&pid).filter(|j| !j.shutting_down) else { return Ok(None) };
+        (j.shutting_down, j.action, j.error) = (true, action, error);
+        Ok(Some(j.ws))
+    })?;
+    let Some(ws) = ws else { return Ok(()) };
+    if state(cx, ws, |_, s| s.status == WritableStatus::Writable && !s.close_queued_or_in_flight())? {
+        await_writes(cx, pid)
+    } else {
+        run_action(cx, pid)
+    }
+}
+
+fn await_writes(cx: &mut JsContext, pid: u64) -> JsResult<()> {
+    let Some(j) = job(cx, pid)? else { return Ok(()) };
+    let check = bound(cx, |cx, _, a| {
+        let pid = pipe_id(arg(a, 0));
+        if let Some(j) = job(cx, pid)? {
+            if j.current_write == arg(a, 1) { run_action(cx, pid)?; } else { await_writes(cx, pid)?; }
+        }
+        Ok(JsValue::UNDEFINED)
+    }, &[JsValue::number(pid as f64), j.current_write]);
+    then(cx, j.current_write, check, check)?;
+    Ok(())
+}
+
+fn run_action(cx: &mut JsContext, pid: u64) -> JsResult<()> {
+    let Some(j) = job(cx, pid)? else { return Ok(()) };
+    let p = match j.action {
+        Action::None => return finalize(cx, pid, j.error),
+        Action::AbortDest(e) => abort_stream(cx, j.ws, e)?,
+        Action::CancelSource(e) => readable::cancel_stream(cx, j.rs, e)?,
+        Action::CloseDest => {
+            let (status, error, closing) = state(cx, j.ws, |_, s| (s.status, s.stored_error, s.close_queued_or_in_flight()))?;
+            if closing || status == WritableStatus::Closed { resolved(cx)? }
+            else if status == WritableStatus::Errored { rejected(cx, error)? }
+            else { close_writable(cx, j.ws)? }
+        }
+        Action::Signal(reason) => {
+            let abort = if !j.prevent_abort && state(cx, j.ws, |_, s| s.status == WritableStatus::Writable)? {
+                abort_stream(cx, j.ws, reason)?
+            } else { resolved(cx)? };
+            cx.root(abort);
+            let readable_open = with_host(cx, |_, h| Ok(h.host_streams[&j.rs].status == StreamStatus::Readable))?;
+            let cancel = if !j.prevent_cancel && readable_open { readable::cancel_stream(cx, j.rs, reason)? } else { resolved(cx)? };
+            cx.root(cancel);
+            let both = JsValue::from_obj(cx.vm.new_array(vec![abort, cancel]));
+            cx.root(both);
+            let all = with_host(cx, |_, h| Ok(h.intrinsics.unwrap().promise_all))?;
+            cx.call(JsValue::from_obj(all), JsValue::from_obj(cx.vm.realm.promise_ctor), &[both])?
+        }
+    };
+    react(cx, p, |cx, _, a| {
+        let pid = pipe_id(arg(a, 0));
+        let error = job(cx, pid)?.and_then(|j| j.error);
+        finalize(cx, pid, error)?;
+        Ok(JsValue::UNDEFINED)
+    }, |cx, _, a| {
+        finalize(cx, pipe_id(arg(a, 0)), Some(arg(a, 1)))?;
+        Ok(JsValue::UNDEFINED)
+    }, &[JsValue::number(pid as f64)])?;
+    Ok(())
+}
+
+fn finalize(cx: &mut JsContext, pid: u64, error: Option<JsValue>) -> JsResult<()> {
+    let Some(j) = with_host(cx, |_, h| Ok(h.writable_streams.pipes.remove(&pid)))? else { return Ok(()) };
+    j.cap.root(cx);
+    for v in [j.reader, j.writer, j.signal, j.abort_listener].into_iter().chain(error) { cx.root(v); }
+    release_writer(cx, j.writer)?;
+    readable::release_reader(cx, j.reader)?;
+    if !j.abort_listener.is_undefined() { signal_listener(cx, j.signal, j.abort_listener, false)?; }
+    let result = match error { Some(e) => Err(JsException::Thrown(e)), None => Ok(JsValue::UNDEFINED) };
+    j.cap.settle(cx, result)?;
+    Ok(())
+}
+
+fn signal_reason(cx: &mut JsContext, signal: JsValue) -> JsResult<Option<JsValue>> {
+    let (vm, h) = host_parts(cx)?;
+    let id = h.receiver_id(vm, signal, HostClass::AbortSignal)?;
+    let s = &h.host_aborts[&id];
+    Ok(if s.aborted { Some(s.reason.unwrap_or(JsValue::UNDEFINED)) } else { None })
+}
+
+fn abort_pipe(cx: &mut JsContext, _: JsValue, a: &[JsValue]) -> JsResult<JsValue> {
+    let pid = pipe_id(arg(a, 0));
+    if let Some(j) = job(cx, pid)? {
+        if let Some(reason) = signal_reason(cx, j.signal)? {
+            cx.root(reason);
+            shutdown(cx, pid, Action::Signal(reason), Some(reason))?;
+        }
+    }
+    Ok(JsValue::UNDEFINED)
 }
 
 fn signal_listener(cx: &mut JsContext, signal: JsValue, cb: JsValue, add: bool) -> JsResult<()> {
@@ -622,153 +1032,4 @@ fn signal_listener(cx: &mut JsContext, signal: JsValue, cb: JsValue, add: bool) 
     let event = cx.vm.new_string("abort");
     cx.call(JsValue::from_obj(f), signal, &[event, cb])?;
     Ok(())
-}
-
-fn queue_step(cx: &mut JsContext, pid: JsValue) -> JsResult<()> {
-    let cb = bound(cx, pipe_step, &[pid]);
-    let queue = with_host(cx, |_, h| Ok(h.intrinsics.unwrap().queue_microtask))?;
-    cx.call(JsValue::from_obj(queue), JsValue::UNDEFINED, &[cb])?;
-    Ok(())
-}
-
-// An idle source wakes its pipe exactly once when data, EOF, or an error arrives.
-pub(crate) fn wake_pipe(cx: &mut JsContext, rs_id: u64) -> JsResult<()> {
-    let pid = with_host(cx, |_, h| {
-        let s = h.host_streams.get_mut(&rs_id).unwrap();
-        let job = s.reader_id.and_then(|pid| h.writable_streams.pipes.get_mut(&pid));
-        if let Some(job) = job.filter(|j| j.waiting && !j.stopping) {
-            job.waiting = false;
-            s.pipe_waiting = false;
-            return Ok(s.reader_id);
-        }
-        Ok(None)
-    })?;
-    if let Some(pid) = pid { queue_step(cx, JsValue::number(pid as f64))?; }
-    Ok(())
-}
-
-enum PipeStep { Write(JsValue), Close, Abort(JsValue), Cancel(JsValue), Wait, Finished }
-
-fn pipe_step(cx: &mut JsContext, _: JsValue, a: &[JsValue]) -> JsResult<JsValue> {
-    use crate::streams_js::StreamStatus;
-    let key = arg(a, 0);
-    let pid = key.as_number().unwrap() as u64;
-    let (step, job) = with_host(cx, |vm, h| {
-        let Some(job) = h.writable_streams.pipes.get_mut(&pid).filter(|j| !j.stopping) else { return Ok((PipeStep::Finished, None)); };
-        let ws = &h.writable_streams.streams[&job.ws_id];
-        let rs = h.host_streams.get_mut(&job.rs_id).unwrap();
-        let step = if rs.status == StreamStatus::Errored { PipeStep::Abort(rs.stored_error) }
-        else if ws.status == WritableStatus::Errored { PipeStep::Cancel(ws.stored_error) }
-        else if ws.status == WritableStatus::Closed || ws.closing {
-            let JsException::Thrown(e) = vm.type_error("Pipe destination is closed") else { unreachable!() };
-            PipeStep::Cancel(e)
-        } else if ws.strategy.hwm == 0. && rs.status == StreamStatus::Readable {
-            job.waiting = true;
-            PipeStep::Finished
-        } else if let Some(chunk) = rs.pop() {
-            if rs.close_requested && rs.queue.is_empty() { rs.status = StreamStatus::Closed; }
-            PipeStep::Write(chunk)
-        } else if let Some((bytes, offset)) = rs.bytes_source.take() {
-            rs.status = StreamStatus::Closed;
-            rs.close_requested = true;
-            let data = if offset == 0 { bytes } else { bytes[offset..].to_vec() };
-            vm.check_alloc(data.len())?;
-            PipeStep::Write(JsValue::from_obj(vm.new_uint8_array(data)))
-        } else if rs.status == StreamStatus::Closed || rs.close_requested { PipeStep::Close }
-        else {
-            job.waiting = true;
-            rs.pipe_waiting = true;
-            PipeStep::Wait
-        };
-        Ok((step, Some(*job)))
-    })?;
-    let Some(job) = job else { return Ok(JsValue::UNDEFINED); };
-    match step {
-        PipeStep::Write(chunk) => {
-            cx.root(chunk);
-            let result = schedule(cx, job.ws_id, Some(chunk));
-            let success = bound(cx, pipe_step, &[key]);
-            let fail = bound(cx, pipe_write_failed, &[key]);
-            let p = promise(cx, result)?;
-            then(cx, p, success, fail)?;
-        }
-        PipeStep::Wait => crate::streams_js::pull_if_needed(cx, job.rs_id)?,
-        PipeStep::Close => {
-            let result = if job.prevent_close { Ok(JsValue::UNDEFINED) } else { schedule(cx, job.ws_id, None) };
-            stop_pipe(cx, key, result, None)?;
-        }
-        PipeStep::Abort(e) => {
-            let result = if job.prevent_abort { Ok(JsValue::UNDEFINED) } else { invoke_abort(cx, job.ws_id, e) };
-            stop_pipe(cx, key, result, Some(e))?;
-        }
-        PipeStep::Cancel(e) => { pipe_write_failed(cx, JsValue::UNDEFINED, &[key, e])?; }
-        PipeStep::Finished => {}
-    }
-    Ok(JsValue::UNDEFINED)
-}
-
-fn pipe_write_failed(cx: &mut JsContext, _: JsValue, a: &[JsValue]) -> JsResult<JsValue> {
-    let (key, reason) = (arg(a, 0), arg(a, 1));
-    let job = with_host(cx, |_, h| Ok(h.writable_streams.pipes.get(&(key.as_number().unwrap() as u64)).copied()))?;
-    if let Some(job) = job.filter(|j| !j.stopping) {
-        let result = if job.prevent_cancel { Ok(JsValue::UNDEFINED) }
-            else { crate::streams_js::cancel_stream(cx, job.rs_id, reason) };
-        stop_pipe(cx, key, result, Some(reason))?;
-    }
-    Ok(JsValue::UNDEFINED)
-}
-
-fn abort_pipe(cx: &mut JsContext, _: JsValue, a: &[JsValue]) -> JsResult<JsValue> {
-    let key = arg(a, 0);
-    let job = with_host(cx, |_, h| Ok(h.writable_streams.pipes.get(&(key.as_number().unwrap() as u64)).copied()))?;
-    if let Some(job) = job.filter(|j| !j.stopping) {
-        let reason = with_host(cx, |vm, h| {
-            let id = h.receiver_id(vm, job.signal, HostClass::AbortSignal)?;
-            Ok(h.host_aborts[&id].reason)
-        })?;
-        if let Some(reason) = reason {
-            let abort = if job.prevent_abort { Ok(JsValue::UNDEFINED) } else { invoke_abort(cx, job.ws_id, reason) };
-            let abort = promise(cx, abort)?;
-            let cancel = if job.prevent_cancel { Ok(JsValue::UNDEFINED) } else { crate::streams_js::cancel_stream(cx, job.rs_id, reason) };
-            let cancel = promise(cx, cancel)?;
-            let both = JsValue::from_obj(cx.vm.new_array(vec![abort, cancel]));
-            let all = with_host(cx, |_, h| Ok(h.intrinsics.unwrap().promise_all))?;
-            let result = cx.call(JsValue::from_obj(all), JsValue::from_obj(cx.vm.realm.promise_ctor), &[both]);
-            stop_pipe(cx, key, result, Some(reason))?;
-        }
-    }
-    Ok(JsValue::UNDEFINED)
-}
-
-fn stop_pipe(cx: &mut JsContext, key: JsValue, result: JsResult<JsValue>, reason: Option<JsValue>) -> JsResult<()> {
-    with_host(cx, |_, h| {
-        if let Some(j) = h.writable_streams.pipes.get_mut(&(key.as_number().unwrap() as u64)) { j.stopping = true; }
-        Ok(())
-    })?;
-    let ok = bound(cx, finish_pipe, &[key, JsValue::from_bool(reason.is_some()), reason.unwrap_or(JsValue::UNDEFINED)]);
-    let fail = bound(cx, finish_pipe, &[key, JsValue::TRUE]);
-    let p = promise(cx, result)?;
-    then(cx, p, ok, fail)?;
-    Ok(())
-}
-
-fn finish_pipe(cx: &mut JsContext, _: JsValue, a: &[JsValue]) -> JsResult<JsValue> {
-    let pid = arg(a, 0).as_number().unwrap() as u64;
-    let job = with_host(cx, |_, h| {
-        let job = h.writable_streams.pipes.remove(&pid);
-        if let Some(j) = job {
-            let rs = h.host_streams.get_mut(&j.rs_id).unwrap();
-            rs.reader_id = None;
-            rs.pipe_waiting = false;
-            h.writable_streams.streams.get_mut(&j.ws_id).unwrap().writer_id = None;
-        }
-        Ok(job)
-    })?;
-    if let Some(job) = job {
-        job.cap.root(cx);
-        if !job.signal.is_undefined() { signal_listener(cx, job.signal, job.abort_listener, false)?; }
-        let result = if cx.vm.truthy(arg(a, 1)) { Err(JsException::Thrown(arg(a, 2))) } else { Ok(JsValue::UNDEFINED) };
-        job.cap.settle(cx, result)?;
-    }
-    Ok(JsValue::UNDEFINED)
 }

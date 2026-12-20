@@ -2,8 +2,10 @@
 //! The styled tree layout reads. The caller builds it from its document, so
 //! this crate never depends on the DOM.
 
+use crate::paintable::PaintContent;
 use makepad_web_css::ComputedStyle;
-use makepad_web_types::{CanvasHandle, FormControlKind, ImageHandle, Size, SvgHandle, VideoHandle};
+use makepad_web_types::Size;
+use std::sync::Arc;
 
 /// The caller's key for a node; it comes back in the layout output and in
 /// hit-test results.
@@ -33,8 +35,9 @@ impl Default for TableSpan {
 #[derive(Clone, Debug, PartialEq)]
 pub struct MarkerInput {
     pub text: String,
-    /// `None` takes the list item's own style.
-    pub style: Option<ComputedStyle>,
+    /// `None` takes the list item's own style. A marker must not reserve
+    /// space for another computed style in every element and text input.
+    pub style: Option<Arc<ComputedStyle>>,
     /// Generated `content` supplies its own spacing next to the list item.
     pub from_content: bool,
 }
@@ -49,6 +52,29 @@ pub struct NaturalDims {
     pub ratio: Option<f32>,
 }
 
+/// One picture or control, shared by the styled input and the persistent tree.
+/// A pending picture or frame can have a size before it has a drawable source.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ReplacedInput {
+    pub intrinsic_size: Option<Size>,
+    /// When present, layout uses these dimensions. Paint still receives `intrinsic_size`.
+    pub natural: Option<NaturalDims>,
+    pub content: Option<PaintContent>,
+}
+
+impl ReplacedInput {
+    /// The box kind that participates in sizing and in layout reuse.
+    pub fn content_for(&self, tag: &str) -> Option<&PaintContent> {
+        if let Some(content) = &self.content { return Some(content); }
+        if self.intrinsic_size.is_none() && self.natural.is_none() { return None; }
+        if tag.eq_ignore_ascii_case("iframe") || tag.eq_ignore_ascii_case("frame") {
+            Some(&PaintContent::Frame)
+        } else {
+            Some(&PaintContent::Replaced)
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum LayoutInputNode {
     Element {
@@ -56,21 +82,13 @@ pub enum LayoutInputNode {
         /// The element's local name; `br` breaks the line and `body`
         /// lends its background to the canvas.
         tag: String,
-        style: ComputedStyle,
+        /// Printing and sizing detach on write with Arc::make_mut.
+        style: Arc<ComputedStyle>,
         children: Vec<LayoutInputNode>,
         table_span: TableSpan,
-        /// The natural size of a replaced element (an image's pixel size).
-        intrinsic_size: Option<Size>,
-        /// When present, layout uses these dimensions. Paint still receives `intrinsic_size`.
-        natural: Option<NaturalDims>,
-        image: Option<ImageHandle>,
-        svg: Option<SvgHandle>,
-        canvas: Option<CanvasHandle>,
-        video: Option<VideoHandle>,
-        /// A form control drawn by the renderer; its children are not laid out.
-        form: Option<FormControlKind>,
+        replaced: ReplacedInput,
         /// The marker of a `display: list-item` element; `None` draws none.
-        marker: Option<MarkerInput>,
+        marker: Option<Box<MarkerInput>>,
     },
     /// A text node; it takes the style of its parent element.
     Text { id: LayoutNodeId, text: String },
@@ -87,16 +105,10 @@ impl LayoutInputNode {
         LayoutInputNode::Element {
             id: LayoutNodeId(id),
             tag: tag.to_string(),
-            style,
+            style: Arc::new(style),
             children,
             table_span: TableSpan::ONE,
-            intrinsic_size: None,
-            natural: None,
-            image: None,
-            svg: None,
-            canvas: None,
-            video: None,
-            form: None,
+            replaced: ReplacedInput::default(),
             marker: None,
         }
     }
@@ -108,6 +120,19 @@ impl LayoutInputNode {
     pub fn id(&self) -> LayoutNodeId {
         match self {
             LayoutInputNode::Element { id, .. } | LayoutInputNode::Text { id, .. } => *id,
+        }
+    }
+}
+
+impl Drop for LayoutInputNode {
+    fn drop(&mut self) {
+        let Self::Element { children, .. } = self else { return };
+        // Empty each child's vector before its destructor runs.
+        let mut pending = std::mem::take(children);
+        while let Some(mut item) = pending.pop() {
+            if let Self::Element { children, .. } = &mut item {
+                pending.append(children);
+            }
         }
     }
 }

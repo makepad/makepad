@@ -8,3 +8,4 @@ license = "MIT OR Apache-2.0"
 [dependencies]
 makepad-web-types = { path = "../types" }
 makepad-js = { path = "../js" }
+makepad-texcomp = { path = "../../texcomp" }

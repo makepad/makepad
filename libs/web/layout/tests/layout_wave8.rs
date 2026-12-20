@@ -60,31 +60,26 @@ fn build(engine: &StyleEngine, n: &N, parent: Option<&ComputedStyle>) -> LayoutI
         N::Img(id, css, w, h) => LayoutInputNode::Element {
             id: LayoutNodeId(*id),
             tag: "img".into(),
-            style: engine.compute_style(El("img"), parent, &parse_inline_style(css), vp),
+            style: engine.compute_style(El("img"), parent, &parse_inline_style(css), vp).into(),
             children: Vec::new(),
             table_span: TableSpan::ONE,
-            intrinsic_size: Some(Size::new(*w, *h)),
-            natural: None,
-            image: Some(ImageHandle(1)),
-            svg: None,
-            canvas: None,
-            video: None,
-            form: None,
+            replaced: makepad_web_layout::ReplacedInput {
+                intrinsic_size: Some(Size::new(*w, *h)),
+                content: Some(makepad_web_layout::PaintContent::Image(ImageHandle(1))),
+                ..Default::default()
+            },
             marker: None,
         },
         N::FallbackReplaced(id, t, css, w, h) => LayoutInputNode::Element {
             id: LayoutNodeId(*id),
             tag: (*t).into(),
-            style: engine.compute_style(El(t), parent, &parse_inline_style(css), vp),
+            style: engine.compute_style(El(t), parent, &parse_inline_style(css), vp).into(),
             children: Vec::new(),
             table_span: TableSpan::ONE,
-            intrinsic_size: Some(Size::new(*w, *h)),
-            natural: None,
-            image: None,
-            svg: None,
-            canvas: None,
-            video: None,
-            form: None,
+            replaced: makepad_web_layout::ReplacedInput {
+                intrinsic_size: Some(Size::new(*w, *h)),
+                ..Default::default()
+            },
             marker: None,
         },
     }

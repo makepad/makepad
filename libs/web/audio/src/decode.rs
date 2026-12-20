@@ -2,6 +2,7 @@
 //! WebM (Opus/Vorbis), MP4/M4A/fMP4 (Opus, PCM, injectable AAC), MP3, and raw ADTS AAC,
 //! with quota enforcement and windowed-sinc resampling to the context sample rate.
 
+use crate::detmath::DetMath;
 use crate::buffer::{sanitize_sample, AudioBufferData};
 use crate::{AudioError, MAX_CHANNELS, MAX_SAMPLE_RATE, MIN_SAMPLE_RATE};
 use makepad_audio_decode::{self as adec, AudioFormat, Limits as DecodeLimits, OggCodec};
@@ -100,6 +101,8 @@ fn decode_to_buffer(
         }
     }
 
+    drop(raw.interleaved);
+
     // Resample to target_sample_rate per W3C §1.1.2.
     let final_channels = if ((raw.sample_rate as f32) - target_sample_rate).abs() <= 0.5 {
         planar
@@ -123,8 +126,8 @@ fn decode_to_buffer(
             )));
         }
         planar
-            .iter()
-            .map(|ch| resample_windowed_sinc(ch, raw.sample_rate as f64, target_sample_rate as f64, dst_frames))
+            .into_iter()
+            .map(|ch| resample_windowed_sinc(&ch, raw.sample_rate as f64, target_sample_rate as f64, dst_frames))
             .collect()
     };
 
@@ -221,9 +224,64 @@ fn parse_opus_head(pkt: &[u8]) -> Result<(usize, usize, f32), AudioError> {
     let gain = if gain_q8 == 0 {
         1.0
     } else {
-        10.0f64.powf(gain_q8 as f64 / (20.0 * 256.0)) as f32
+        10.0f64.det_powf(gain_q8 as f64 / (20.0 * 256.0)) as f32
     };
     Ok((ch, pre_skip, gain))
+}
+
+/// The three container formats use the same interleaved Opus decoder. Drop
+/// end padding per packet, then consume the stream pre-skip before charging PCM
+/// against the quota. Only Ogg has a final stream granule to apply afterwards.
+struct OpusStream {
+    container: &'static str,
+    decoder: OpusDecoder,
+    packet: Vec<f32>,
+    skip: usize,
+    gain: f32,
+    max_samples: usize,
+    pcm: RawPcm,
+}
+
+impl OpusStream {
+    fn new(container: &'static str, channels: usize, skip: usize, gain: f32, max_bytes: usize) -> Self {
+        let layout = if channels == 1 { OpusChannels::Mono } else { OpusChannels::Stereo };
+        Self {
+            container,
+            decoder: OpusDecoder::new(layout),
+            packet: vec![0.0; 5760 * channels],
+            skip,
+            gain,
+            max_samples: max_bytes / 4,
+            pcm: RawPcm { sample_rate: OPUS_RATE, channels, interleaved: Vec::new() },
+        }
+    }
+
+    fn push(&mut self, data: &[u8], discard_frames: usize) -> Result<(), AudioError> {
+        if data.is_empty() { return Ok(()); }
+        let frames = self.decoder.decode(data, &mut self.packet).map_err(|error| {
+            AudioError::Encoding(match self.container {
+                "Ogg" => format!("Opus decode error: {error:?}"),
+                name => format!("{name} Opus decode error: {error:?}"),
+            })
+        })?;
+        let keep = frames.saturating_sub(discard_frames);
+        let skip = self.skip.min(keep);
+        self.skip -= skip;
+        let channels = self.pcm.channels;
+        let samples = &mut self.packet[skip * channels..keep * channels];
+        if self.pcm.interleaved.len() + samples.len() > self.max_samples {
+            return Err(AudioError::QuotaExceeded(format!(
+                "decoded {} Opus exceeds buffer quota", self.container
+            )));
+        }
+        if (self.gain - 1.0).abs() > 1e-6 {
+            for sample in samples.iter_mut() {
+                *sample *= self.gain;
+            }
+        }
+        self.pcm.interleaved.extend_from_slice(samples);
+        Ok(())
+    }
 }
 
 fn decode_ogg_opus(bytes: &[u8], max_decoded_bytes: usize) -> Result<RawPcm, AudioError> {
@@ -243,15 +301,7 @@ fn decode_ogg_opus(bytes: &[u8], max_decoded_bytes: usize) -> Result<RawPcm, Aud
         return Err(AudioError::Encoding("expected OpusTags packet".into()));
     }
 
-    let opus_ch = if ch == 1 {
-        OpusChannels::Mono
-    } else {
-        OpusChannels::Stereo
-    };
-    let mut dec = OpusDecoder::new(opus_ch);
-    let mut pkt_pcm = vec![0.0f32; 5760 * ch];
-    let mut all_pcm: Vec<f32> = Vec::new();
-    let max_samples = max_decoded_bytes / 4;
+    let mut stream = OpusStream::new("Ogg", ch, pre_skip, gain, max_decoded_bytes);
     let mut final_granule: Option<u64> = None;
 
     while let Some(pkt) = reader
@@ -261,21 +311,7 @@ fn decode_ogg_opus(bytes: &[u8], max_decoded_bytes: usize) -> Result<RawPcm, Aud
         if pkt.data.is_empty() {
             continue;
         }
-        let frames = dec
-            .decode(pkt.data, &mut pkt_pcm)
-            .map_err(|e| AudioError::Encoding(format!("Opus decode error: {e:?}")))?;
-        let n_samp = frames * ch;
-        if all_pcm.len() + n_samp > max_samples.saturating_add(pre_skip * ch) {
-            return Err(AudioError::QuotaExceeded(
-                "decoded Ogg Opus exceeds buffer quota".into(),
-            ));
-        }
-        if (gain - 1.0).abs() > 1e-6 {
-            for s in &mut pkt_pcm[..n_samp] {
-                *s *= gain;
-            }
-        }
-        all_pcm.extend_from_slice(&pkt_pcm[..n_samp]);
+        stream.push(pkt.data, 0)?;
         if pkt.end_of_stream {
             final_granule = pkt.granule;
             break;
@@ -285,20 +321,11 @@ fn decode_ogg_opus(bytes: &[u8], max_decoded_bytes: usize) -> Result<RawPcm, Aud
         }
     }
 
-    let total_decoded_frames = all_pcm.len() / ch;
-    let trim_front = pre_skip.min(total_decoded_frames);
-    let mut end_frame = total_decoded_frames;
     if let Some(granule) = final_granule {
-        if (granule as usize) < end_frame {
-            end_frame = (granule as usize).max(trim_front);
-        }
+        let frames = (granule as usize).saturating_sub(pre_skip);
+        stream.pcm.interleaved.truncate(frames.saturating_mul(ch));
     }
-    let trimmed = all_pcm[trim_front * ch..end_frame * ch].to_vec();
-    Ok(RawPcm {
-        sample_rate: OPUS_RATE,
-        channels: ch,
-        interleaved: trimmed,
-    })
+    Ok(stream.pcm)
 }
 
 fn decode_webm(
@@ -325,11 +352,7 @@ fn decode_webm(
     }
 
     let track = audio_track.ok_or_else(|| AudioError::Encoding("WebM has no audio track".into()))?;
-    let track_no = track.track_number;
-    let track_pkts: Vec<_> = packets
-        .into_iter()
-        .filter(|p| p.track_number == track_no)
-        .collect();
+    packets.retain(|p| p.track_number == track.track_number);
 
     match track.codec {
         WebmCodec::Opus => {
@@ -340,50 +363,13 @@ fn decode_webm(
                 let skip = ((track.codec_delay_ns as u128 * OPUS_RATE as u128) / 1_000_000_000) as usize;
                 (ch, skip, 1.0)
             };
-            let opus_ch = if ch == 1 {
-                OpusChannels::Mono
-            } else {
-                OpusChannels::Stereo
-            };
-            let mut dec = OpusDecoder::new(opus_ch);
-            let mut pkt_pcm = vec![0.0f32; 5760 * ch];
-            let mut all_pcm: Vec<f32> = Vec::new();
-            let max_samples = max_decoded_bytes / 4;
-
-            for pkt in &track_pkts {
-                if pkt.bytes.is_empty() {
-                    continue;
-                }
-                let frames = dec
-                    .decode(&pkt.bytes, &mut pkt_pcm)
-                    .map_err(|e| AudioError::Encoding(format!("WebM Opus decode error: {e:?}")))?;
-                let discard_frames = if pkt.discard_padding_ns > 0 {
-                    ((pkt.discard_padding_ns as u128 * OPUS_RATE as u128) / 1_000_000_000) as usize
-                } else {
-                    0
-                };
-                let keep_frames = frames.saturating_sub(discard_frames);
-                let n_samp = keep_frames * ch;
-                if all_pcm.len() + n_samp > max_samples.saturating_add(pre_skip * ch) {
-                    return Err(AudioError::QuotaExceeded(
-                        "decoded WebM Opus exceeds buffer quota".into(),
-                    ));
-                }
-                if (gain - 1.0).abs() > 1e-6 {
-                    for s in &mut pkt_pcm[..n_samp] {
-                        *s *= gain;
-                    }
-                }
-                all_pcm.extend_from_slice(&pkt_pcm[..n_samp]);
+            let mut stream = OpusStream::new("WebM", ch, pre_skip, gain, max_decoded_bytes);
+            for pkt in packets {
+                let padding_ns = pkt.discard_padding_ns.max(0) as u128;
+                let discard = (padding_ns * OPUS_RATE as u128 / 1_000_000_000) as usize;
+                stream.push(&pkt.bytes, discard)?;
             }
-
-            let total_frames = all_pcm.len() / ch;
-            let trim = pre_skip.min(total_frames);
-            Ok(RawPcm {
-                sample_rate: OPUS_RATE,
-                channels: ch,
-                interleaved: all_pcm[trim * ch..].to_vec(),
-            })
+            Ok(stream.pcm)
         }
         WebmCodec::Vorbis => {
             // Unpack Xiph-laced 3 Vorbis headers from CodecPrivate, wrap into synthetic Ogg stream.
@@ -394,8 +380,8 @@ fn decode_webm(
             seq += 1;
             write_ogg_page(&mut ogg_bytes, 0x00, 0, 1, seq, &[headers[1], headers[2]]);
             seq += 1;
-            for (idx, pkt) in track_pkts.iter().enumerate() {
-                let flags = if idx + 1 == track_pkts.len() { 0x04 } else { 0x00 };
+            for (idx, pkt) in packets.iter().enumerate() {
+                let flags = if idx + 1 == packets.len() { 0x04 } else { 0x00 };
                 let granule = u64::MAX; // unknown per-page granule; decoder uses all blocks
                 write_ogg_page(&mut ogg_bytes, flags, granule, 1, seq, &[&pkt.bytes]);
                 seq += 1;
@@ -460,22 +446,12 @@ fn decode_mp4(
             .min(bytes.len());
         if moov_start < moov_end {
             let moov_payload = &bytes[moov_start..moov_end];
-            match mp4::aac_track(moov_payload) {
-                Ok(Some(aac)) => {
-                    let mut pkts = Vec::with_capacity(aac.samples.len());
-                    for s in &aac.samples {
-                        let start = s.offset as usize;
-                        let end = start.saturating_add(s.size as usize);
-                        if end <= bytes.len() {
-                            pkts.push(&bytes[start..end]);
-                        }
-                    }
-                    return invoke_aac(aac.sample_rate, aac.channels, &aac.config, &pkts, aac_decoder);
-                }
-                Err(mp4::Mp4Error::Fragmented) => {
-                    return decode_fmp4(bytes, max_decoded_bytes, aac_decoder);
-                }
-                _ => {}
+            if let Ok(Some(aac)) = mp4::aac_track(moov_payload) {
+                let pkts: Vec<_> = aac.samples.iter().filter_map(|sample| {
+                    let start = sample.offset as usize;
+                    bytes.get(start..start.saturating_add(sample.size as usize))
+                }).collect();
+                return invoke_aac(aac.sample_rate, aac.channels, &aac.config, &pkts, aac_decoder);
             }
         }
     }
@@ -508,60 +484,35 @@ fn decode_fmp4(
         }
     }
     let track = audio_track.ok_or_else(|| AudioError::Encoding("MP4 has no supported audio track".into()))?;
-    let tid = track.id;
-    let pkts: Vec<&[u8]> = samples
-        .iter()
-        .filter(|s| s.track_id == tid)
-        .map(|s| s.bytes.as_slice())
-        .collect();
+    let packets = samples.iter().filter(|s| s.track_id == track.id).map(|s| s.bytes.as_slice());
 
     match track.codec {
         MseTrackCodec::Opus(opus) => {
-            let ch = (opus.channels as usize).clamp(1, 2);
-            let opus_ch = if ch == 1 {
-                OpusChannels::Mono
-            } else {
-                OpusChannels::Stereo
-            };
-            let mut dec = OpusDecoder::new(opus_ch);
-            let mut pkt_pcm = vec![0.0f32; 5760 * ch];
-            let mut all_pcm = Vec::new();
-            let pre_skip = opus.pre_skip as usize;
-            let max_samples = max_decoded_bytes / 4;
-            for p in pkts {
-                if p.is_empty() {
-                    continue;
-                }
-                let frames = dec
-                    .decode(p, &mut pkt_pcm)
-                    .map_err(|e| AudioError::Encoding(format!("MP4 Opus decode error: {e:?}")))?;
-                let n_samp = frames * ch;
-                if all_pcm.len() + n_samp > max_samples.saturating_add(pre_skip * ch) {
-                    return Err(AudioError::QuotaExceeded(
-                        "decoded MP4 Opus exceeds buffer quota".into(),
-                    ));
-                }
-                all_pcm.extend_from_slice(&pkt_pcm[..n_samp]);
+            let channels = (opus.channels as usize).clamp(1, 2);
+            let mut stream = OpusStream::new("MP4", channels, opus.pre_skip as usize, 1.0, max_decoded_bytes);
+            for packet in packets {
+                stream.push(packet, 0)?;
             }
-            let total_frames = all_pcm.len() / ch;
-            let trim = pre_skip.min(total_frames);
-            Ok(RawPcm {
-                sample_rate: OPUS_RATE,
-                channels: ch,
-                interleaved: all_pcm[trim * ch..].to_vec(),
-            })
+            Ok(stream.pcm)
         }
         MseTrackCodec::Aac(aac) => {
-            invoke_aac(aac.sample_rate, aac.channels, &aac.config, &pkts, aac_decoder)
+            let packets: Vec<_> = packets.collect();
+            invoke_aac(aac.sample_rate, aac.channels, &aac.config, &packets, aac_decoder)
         }
-        MseTrackCodec::Pcm(fmt) => decode_mp4_pcm(fmt, &pkts, max_decoded_bytes),
+        MseTrackCodec::Pcm(fmt) => decode_mp4_pcm(fmt, packets, max_decoded_bytes),
+        MseTrackCodec::Flac(flac) => {
+            let mut stream = flac.header;
+            packets.for_each(|p| stream.extend_from_slice(p));
+            let limits = DecodeLimits { max_frames: (max_decoded_bytes / 4).max(1), max_channels: MAX_CHANNELS };
+            decode_via_adec(&stream, AudioFormat::Flac, limits)
+        }
         _ => Err(AudioError::Encoding("unsupported MP4 audio track".into())),
     }
 }
 
-fn decode_mp4_pcm(
+fn decode_mp4_pcm<'a>(
     fmt: PcmFormat,
-    pkts: &[&[u8]],
+    packets: impl IntoIterator<Item = &'a [u8]>,
     max_decoded_bytes: usize,
 ) -> Result<RawPcm, AudioError> {
     let ch = fmt.channels as usize;
@@ -571,43 +522,21 @@ fn decode_mp4_pcm(
     }
     let max_samples = max_decoded_bytes / 4;
     let mut out = Vec::new();
-    for p in pkts {
-        for chunk in p.chunks_exact(bps) {
-            if out.len() >= max_samples {
-                return Err(AudioError::QuotaExceeded("MP4 PCM exceeds quota".into()));
-            }
-            let sample = match bps {
-                2 => {
-                    let v = if fmt.little_endian {
-                        i16::from_le_bytes([chunk[0], chunk[1]])
-                    } else {
-                        i16::from_be_bytes([chunk[0], chunk[1]])
-                    };
-                    v as f32 / 32768.0
-                }
-                3 => {
-                    let raw = if fmt.little_endian {
-                        ((chunk[2] as i8 as i32) << 16)
-                            | ((chunk[1] as i32) << 8)
-                            | (chunk[0] as i32)
-                    } else {
-                        ((chunk[0] as i8 as i32) << 16)
-                            | ((chunk[1] as i32) << 8)
-                            | (chunk[2] as i32)
-                    };
-                    raw as f32 / 8_388_608.0
-                }
-                _ => {
-                    let v = if fmt.little_endian {
-                        i32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]])
-                    } else {
-                        i32::from_be_bytes([chunk[0], chunk[1], chunk[2], chunk[3]])
-                    };
-                    (v as f64 / 2_147_483_648.0) as f32
-                }
-            };
-            out.push(sample);
+    for packet in packets {
+        let samples = packet.chunks_exact(bps);
+        if samples.len() > max_samples - out.len() {
+            return Err(AudioError::QuotaExceeded("MP4 PCM exceeds quota".into()));
         }
+        out.extend(samples.map(|sample| {
+            // Left-align every signed sample at bit 31 for one common normalization.
+            let bytes = match (fmt.little_endian, sample) {
+                (true, &[a, b]) | (false, &[b, a]) => [0, 0, a, b],
+                (true, &[a, b, c]) | (false, &[c, b, a]) => [0, a, b, c],
+                (true, &[a, b, c, d]) | (false, &[d, c, b, a]) => [a, b, c, d],
+                _ => unreachable!("validated PCM width and complete chunks"),
+            };
+            (i32::from_le_bytes(bytes) as f64 / 2_147_483_648.0) as f32
+        }));
     }
     Ok(RawPcm {
         sample_rate: fmt.rate,
@@ -769,11 +698,11 @@ fn resample_windowed_sinc(src: &[f32], src_sr: f64, dst_sr: f64, dst_len: usize)
             let sinc = if sx.abs() < 1e-12 {
                 1.0
             } else {
-                (PI * sx).sin() / (PI * sx)
+                (PI * sx).det_sin() / (PI * sx)
             };
             // Symmetric Blackman window over [-RADIUS, +RADIUS].
             let u = (x + r_f) / (2.0 * r_f);
-            let win = 0.42 - 0.5 * (2.0 * PI * u).cos() + 0.08 * (4.0 * PI * u).cos();
+            let win = 0.42 - 0.5 * (2.0 * PI * u).det_cos() + 0.08 * (4.0 * PI * u).det_cos();
             let w = sinc * win * cutoff;
             sum += (src[k as usize] as f64) * w;
             w_sum += w;
@@ -785,4 +714,30 @@ fn resample_windowed_sinc(src: &[f32], src_sr: f64, dst_sr: f64, dst_len: usize)
         };
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn signed_pcm_uses_the_same_scale_for_each_width_and_endian() {
+        for bits in [16, 24, 32] {
+            for little_endian in [true, false] {
+                let fmt = PcmFormat { rate: 48_000, channels: 1, bits, little_endian };
+                let mut packet = Vec::new();
+                for high in [0x80, 0xc0, 0, 0x60] {
+                    let mut sample = vec![0; bits as usize / 8];
+                    sample[0] = high;
+                    if little_endian { sample.reverse(); }
+                    packet.extend(sample);
+                }
+                packet.push(0xff); // Incomplete samples do not cross packet boundaries.
+                let packets = [packet.as_slice(), packet.as_slice()];
+                let raw = decode_mp4_pcm(fmt, packets, 32).unwrap();
+                assert_eq!(raw.interleaved, [-1.0, -0.5, 0.0, 0.75].repeat(2));
+                assert!(matches!(decode_mp4_pcm(fmt, packets, 31), Err(AudioError::QuotaExceeded(_))));
+            }
+        }
+    }
 }

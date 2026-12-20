@@ -28,9 +28,20 @@ pub struct Recovery {
     pub bytes_in_flight: usize,
     recovery_start: Option<u64>,
     pto_count: u32,
-    next_send: u64,
+    /// Carry fractional packet spacing across the millisecond clock ticks.
+    next_send_ns: u64,
     pub lost: u64,
     pub(super) max_ack_delay: u64,
+    /// The largest datagram to send.
+    pub(super) datagram: usize,
+}
+impl Recovery {
+    /// `first` is the number of the first packet in each space.
+    pub(super) fn new(datagram: usize, first: u64) -> Self {
+        let mut recovery = Self { datagram, cwnd: 10 * datagram, ..Self::default() };
+        recovery.spaces.iter_mut().for_each(|s| s.next = first);
+        recovery
+    }
 }
 impl Default for Recovery {
     fn default() -> Self {
@@ -47,15 +58,16 @@ impl Default for Recovery {
             bytes_in_flight: 0,
             recovery_start: None,
             pto_count: 0,
-            next_send: 0,
+            next_send_ns: 0,
             lost: 0,
             max_ack_delay: 25,
+            datagram: MTU,
         }
     }
 }
 impl Recovery {
     pub(super) fn available(&self, now: u64) -> bool {
-        self.bytes_in_flight + MTU <= self.cwnd && now >= self.next_send
+        self.bytes_in_flight + self.datagram <= self.cwnd && now >= self.next_send_ns / 1_000_000
     }
     pub(super) fn number(&self, space: usize) -> u64 {
         self.spaces[space].next
@@ -67,8 +79,15 @@ impl Recovery {
         if in_flight {
             self.bytes_in_flight += bytes;
             s.sent.insert(pn, Sent { at: now, bytes, frames });
-            self.next_send =
-                now.saturating_add((bytes as u64).saturating_mul(self.smoothed_rtt) / self.cwnd as u64);
+            // The initial window may go out as one burst (RFC 9002 §7.7); no round trip paces it yet.
+            if self.min_rtt.is_some() {
+                // RFC 9002 §7.7, 1.25 windows per RTT. Rounding each packet
+                // separately would disable pacing as soon as the interval
+                // fell below one tick. Idle time must not build burst credit.
+                let interval = (bytes as u64).saturating_mul(self.smoothed_rtt.max(1))
+                    .saturating_mul(800_000) / self.cwnd as u64;
+                self.next_send_ns = self.next_send_ns.max(now.saturating_mul(1_000_000)).saturating_add(interval);
+            }
         }
     }
     fn rtt(&mut self, raw: u64, delay: u64) {
@@ -118,18 +137,21 @@ impl Recovery {
                 bytes
             } else {
                 self.avoidance_credit = self.avoidance_credit.saturating_add(bytes);
-                let increase = MTU * (self.avoidance_credit / self.cwnd);
+                let increase = self.datagram * (self.avoidance_credit / self.cwnd);
                 self.avoidance_credit %= self.cwnd;
                 increase
             });
         }
         Ok(self.detect(space, now))
     }
+    fn loss_delay(&self) -> u64 {
+        (self.latest.max(self.smoothed_rtt).saturating_mul(9)).div_ceil(8).max(1)
+    }
     fn detect(&mut self, space: usize, now: u64) -> Vec<Frame> {
+        let lag = self.loss_delay();
         let s = &mut self.spaces[space];
         let mut retry = Vec::new();
         let Some(largest) = s.largest_acked else { return retry };
-        let lag = (self.latest.max(self.smoothed_rtt).saturating_mul(9)).div_ceil(8).max(1);
         let ids: Vec<_> = s
             .sent
             .range(..=largest)
@@ -156,13 +178,13 @@ impl Recovery {
             retry.extend(p.frames.into_iter().filter(Frame::retransmit));
         }
         if cut {
-            self.cwnd = (self.cwnd / 2).max(2 * MTU);
+            self.cwnd = (self.cwnd / 2).max(2 * self.datagram);
             self.ssthresh = self.cwnd;
             self.avoidance_credit = 0;
             self.recovery_start = Some(now);
         }
         if persistent {
-            self.cwnd = 2 * MTU;
+            self.cwnd = 2 * self.datagram;
             self.min_rtt = None;
             self.first_rtt = None;
         }
@@ -175,6 +197,27 @@ impl Recovery {
             .saturating_add(if space == 2 { self.max_ack_delay } else { 0 });
         base.saturating_mul(1u64.checked_shl(self.pto_count).unwrap_or(u64::MAX))
     }
+    fn next_probe(&self) -> Option<(u64, usize)> {
+        self.spaces.iter().enumerate().filter_map(|(i, s)| {
+            let last = s.sent.values().rev().find(|p| !p.frames.is_empty())?;
+            Some((last.at.saturating_add(self.pto(i)), i))
+        }).min()
+    }
+
+    /// The next instant that can change transmit's answer in the absence
+    /// of input. Packet numbers and send times increase together in a space.
+    pub(super) fn next_deadline(&self, now: u64, pending: bool) -> Option<u64> {
+        let paced = self.next_send_ns / 1_000_000;
+        let send = (pending && self.bytes_in_flight + self.datagram <= self.cwnd && paced > now).then_some(paced);
+        let loss = self.spaces.iter().filter_map(|space| {
+            let largest = space.largest_acked?;
+            let (&pn, packet) = space.sent.first_key_value()?;
+            if pn > largest { return None; }
+            Some(if largest - pn >= 3 { now } else { packet.at.saturating_add(self.loss_delay()) })
+        });
+        loss.chain(send).chain(self.next_probe().map(|(at, _)| at)).min()
+    }
+
     pub(super) fn timeout(&mut self, now: u64) -> Option<(usize, Vec<Frame>, bool)> {
         for i in 0..3 {
             let frames = self.detect(i, now);
@@ -182,23 +225,16 @@ impl Recovery {
                 return Some((i, frames, false));
             }
         }
-        let (deadline, i) = (0..3)
-            .filter_map(|i| {
-                self.spaces[i]
-                    .sent
-                    .values()
-                    .rev()
-                    .find(|p| !p.frames.is_empty())
-                    .map(|p| (p.at.saturating_add(self.pto(i)), i))
-            })
-            .min()?;
+        let (deadline, i) = self.next_probe()?;
         if deadline > now {
             return None;
         }
         self.pto_count = self.pto_count.saturating_add(1);
         let p = self.spaces[i].sent.values().find(|p| !p.frames.is_empty())?;
-        let frame = p.frames.iter().find(|f| f.retransmit()).cloned().unwrap_or(Frame::Ping);
-        Some((i, vec![frame], true))
+        // The probe carries all that the packet did: a ClientHello can be in many pieces.
+        let mut frames: Vec<_> = p.frames.iter().filter(|f| f.retransmit()).cloned().collect();
+        if frames.is_empty() { frames.push(Frame::Ping); }
+        Some((i, frames, true))
     }
     pub(super) fn discard(&mut self, i: usize) {
         for (_, p) in std::mem::take(&mut self.spaces[i].sent) {

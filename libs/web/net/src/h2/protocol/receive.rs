@@ -1,6 +1,36 @@
 use super::*;
 
+fn return_credit(w: &mut impl Write, id: u32, received: &mut u32, unread: u32) -> io::Result<()> {
+    let credit = *received - unread;
+    if credit >= CREDIT_BATCH {
+        write_frame(w, WINDOW_UPDATE, 0, id, &credit.to_be_bytes())?;
+        *received = unread;
+    }
+    Ok(())
+}
+
+impl Stream {
+    fn credit(&mut self, w: &mut impl Write, id: u32) -> io::Result<()> {
+        let unread = match &self.reply {
+            Reply::Streaming { unread: Some(bytes), .. } => *bytes,
+            _ => 0,
+        };
+        return_credit(w, id, &mut self.received_credit, unread)
+    }
+}
+
 impl Protocol {
+    pub(in crate::h2) fn taken(&mut self, w: &mut impl Write, id: u32, bytes: u32) -> io::Result<()> {
+        // A terminal frame can overtake the reader.
+        if let Some(stream) = self.streams.get_mut(&id) {
+            if let Reply::Streaming { unread: Some(unread), .. } = &mut stream.reply {
+                *unread -= bytes;
+                stream.credit(w, id)?;
+            }
+        }
+        Ok(())
+    }
+
     pub(super) fn data(
         &mut self,
         w: &mut impl Write,
@@ -18,13 +48,13 @@ impl Protocol {
                 "connection receive window exceeded",
             ));
         }
-        if self.received_credit >= CREDIT_BATCH {
-            write_frame(w, WINDOW_UPDATE, 0, 0, &self.received_credit.to_be_bytes())?;
-            self.received_credit = 0;
-        }
+        return_credit(w, 0, &mut self.received_credit, 0)?;
         let Some(stream) = self.streams.get_mut(&id) else {
             return Ok(());
         };
+        if stream.remote_end {
+            return self.reset(w, id, PROTOCOL_ERROR, NetError::InvalidHttp("DATA after END_STREAM"));
+        }
         let Some(response) = stream.response.as_mut() else {
             return self.reset(
                 w,
@@ -42,7 +72,7 @@ impl Protocol {
                 NetError::InvalidHttp("stream receive window exceeded"),
             );
         }
-        let length = response.body.len().saturating_add(bytes.len());
+        let length = stream.reply.body_len(&response.body).saturating_add(bytes.len());
         if stream
             .content_length
             .is_some_and(|expected| length as u64 > expected)
@@ -54,23 +84,14 @@ impl Protocol {
                 NetError::InvalidHttp("DATA exceeds content-length"),
             );
         }
-        if length > stream.limits.max_body_bytes {
+        if !stream.reply.pulled() && length > stream.limits.max_body_bytes {
             return self.reset(w, id, CANCEL, NetError::ResponseTooLarge);
         }
-        response.body.extend_from_slice(bytes);
+        stream.reply.append(&mut response.body, bytes);
         if flags & END_STREAM != 0 {
             self.finish(w, id)
         } else {
-            if stream.received_credit >= CREDIT_BATCH {
-                write_frame(
-                    w,
-                    WINDOW_UPDATE,
-                    0,
-                    id,
-                    &stream.received_credit.to_be_bytes(),
-                )?;
-                stream.received_credit = 0;
-            }
+            stream.credit(w, id)?;
             Ok(())
         }
     }
@@ -170,6 +191,9 @@ impl Protocol {
         let Some(stream) = self.streams.get_mut(&id) else {
             return Ok(());
         };
+        if stream.remote_end {
+            return self.reset(w, id, PROTOCOL_ERROR, NetError::InvalidHttp("HEADERS after END_STREAM"));
+        }
         let trailers = stream.response.is_some();
         let size = fields
             .iter()
@@ -195,6 +219,9 @@ impl Protocol {
                     NetError::InvalidHttp("trailers without END_STREAM"),
                 );
             }
+            if stream.reply.pulled() {
+                stream.response.as_mut().unwrap().headers = section.headers;
+            }
             return self.finish(w, id);
         }
         let status = section.status.unwrap();
@@ -207,37 +234,52 @@ impl Protocol {
                     NetError::InvalidHttp("informational response ended stream"),
                 );
             }
+            if status == 103 { stream.reply.send_hints(section.headers); }
             return Ok(());
         }
-        stream.content_length = if stream.head_request || matches!(status, 204 | 205 | 304) {
+        stream.content_length = if stream.reply.is_tunnel() && (200..300).contains(&status) {
+            // A successful CONNECT switches to tunnel bytes, not an HTTP message body.
+            None
+        } else if stream.head_request || matches!(status, 204 | 205 | 304) {
             Some(0)
         } else {
             section.length
         };
-        if stream
-            .content_length
-            .is_some_and(|n| n > stream.limits.max_body_bytes as u64)
+        if !stream.reply.pulled() && stream.content_length.is_some_and(|n| n > stream.limits.max_body_bytes as u64)
         {
             return self.reset(w, id, CANCEL, NetError::ResponseTooLarge);
         }
-        stream.response = Some(RawHttpResponse {
+        let mut response = RawHttpResponse {
             status,
+            status_text: Some(String::new()),
             headers: section.headers,
             body: vec![],
-        });
+        };
+        stream.reply.send_head(&mut response);
+        stream.response = Some(response);
         if block.end_stream {
             self.finish(w, id)?;
+        } else if stream.preflight {
+            // Its head decides a preflight, so the body is not waited for.
+            let stream = self.remove(id).unwrap();
+            let _ = stream.reply.send(Ok(stream.response.unwrap()));
+            write_frame(w, RST_STREAM, 0, id, &CANCEL.to_be_bytes())?;
         }
         Ok(())
     }
 
     fn finish(&mut self, w: &mut impl Write, id: u32) -> WireResult {
+        if let Some(stream) = self.streams.get_mut(&id).filter(|s| s.reply.is_tunnel()) {
+            // Preserve the last DATA and the local half for a WebSocket close reply.
+            stream.remote_end = true;
+            return Ok(());
+        }
         let upload_pending = self.uploads.contains(&id);
         let stream = self.remove(id).unwrap();
         let response = stream.response.unwrap();
         if stream
             .content_length
-            .is_some_and(|length| length != response.body.len() as u64)
+            .is_some_and(|length| length != stream.reply.body_len(&response.body) as u64)
         {
             let _ = stream.reply.send(Err(Failure::Error(NetError::InvalidHttp(
                 "response content-length mismatch",

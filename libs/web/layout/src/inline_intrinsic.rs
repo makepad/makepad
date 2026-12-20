@@ -199,7 +199,7 @@ pub(crate) fn intrinsic_inline_with_height(ctx: &mut Ctx, b: &BoxNode<'_>, cb_h:
             while pos < text.len() {
                 let next = next_grapheme_end(text, pos);
                 let slice = &text[pos..next];
-                let cw = ctx.measurer.measure_width(font, slice);
+                let cw = if seg.trimmed { seg.width } else { ctx.measurer.measure_width(font, slice) };
                 let cls = trailing_letter_spacing(font, slice);
                 chunk += cw;
                 chunk_space = 0.0;
@@ -232,7 +232,8 @@ pub(crate) fn intrinsic_inline_with_height(ctx: &mut Ctx, b: &BoxNode<'_>, cb_h:
                 let half_ch = ctx.measurer.measure_width(&segs.fonts[0].font, "0") / 2.0;
                 // Each intrinsic line starts its own tab grid. A preserved tab
                 // after a soft break can be wider than on the unbroken line.
-                (tab_advance(chunk, seg.tab_stop, half_ch), tab_advance(line, seg.tab_stop, half_ch))
+                let origin = crate::ruby::tab_origin(b);
+                (tab_advance(origin + chunk, seg.tab_stop, half_ch), tab_advance(origin + line, seg.tab_stop, half_ch))
             }
             (SegKind::Word | SegKind::Space, _) => {
                 if indent_pending != 0.0 && (seg.kind == SegKind::Word || seg.preserved) {
@@ -247,8 +248,10 @@ pub(crate) fn intrinsic_inline_with_height(ctx: &mut Ctx, b: &BoxNode<'_>, cb_h:
             }
             (SegKind::Open, InlineItem::Open { style, .. }) => {
                 let e = box_edges(style, 0.0);
-                let left = e.margin.left + e.border.left + e.padding.left;
-                let right = e.margin.right + e.border.right + e.padding.right;
+                let ws = style.inherited.writing_space();
+                let [margin, border, padding] = [e.margin, e.border, e.padding].map(|s| crate::ifc::inline_align::line_sides(ws, s));
+                let left = margin.left + border.left + padding.left;
+                let right = margin.right + border.right + padding.right;
                 let (w, closing) = if style.inherited.direction == makepad_web_css::Direction::Ltr {
                     (left, right)
                 } else {
@@ -309,7 +312,14 @@ pub(crate) fn intrinsic_inline_with_height(ctx: &mut Ctx, b: &BoxNode<'_>, cb_h:
                     indent_pending = 0.0;
                 }
                 has_inline_on_line = true;
-                crate::sizing::outer_intrinsic_widths_with_height(ctx, child, cb_h, None)
+                if matches!(child.kind, crate::box_tree::BoxKind::RubyColumn(_)) {
+                    crate::ruby::set_tab_origin(child, crate::ruby::tab_origin(b) + line);
+                    let width = crate::bfc::intrinsic_content_widths(ctx, child).1;
+                    let (left, right) = crate::ruby::overhang(ctx, child, &segs, idx, width);
+                    (width - left - right, width - left - right)
+                } else {
+                    crate::sizing::outer_intrinsic_widths_with_height(ctx, child, cb_h, None)
+                }
             }
             _ => continue,
         };

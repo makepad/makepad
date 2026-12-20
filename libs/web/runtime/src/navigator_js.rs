@@ -1,25 +1,36 @@
-//! The browser's identity as script sees it: `navigator` (a desktop Safari 18.3 on a
-//! Mac, with its built-in PDF viewer's `plugins` and `mimeTypes`), `navigator.sendBeacon`,
-//! `window.opener`, `performance.timing` and the fallback `Intl.DateTimeFormat`.
+//! The browser's identity as script sees it: `navigator` (a desktop Chrome or Safari on a Mac,
+//! as the wire profile says, with its built-in PDF viewer's `plugins` and `mimeTypes`),
+//! Chrome's `navigator.userAgentData` and `window.chrome`, `navigator.sendBeacon`,
+//! `window.opener`.
 //!
-//! Cost: install-time objects; `performance.timing` builds one small object per read.
+//! Cost: install-time objects. `chrome.loadTimes()` and
+//! `chrome.csi()` build one small object per call.
 #![forbid(unsafe_code)]
 
 use crate::blob_js;
+use crate::fetch_js::Capability;
 use crate::fetch_worker::BeaconJob;
-use crate::js_host::{accessor, arg, field, method, own, prop, with_host, WebHost};
+use crate::js_host::{accessor, arg, field, internal, method, prop, host_parts, with_host, HostClass, WebHost};
+use crate::messaging_js::{define_interface, illegal};
 use crate::platform_js::{interface, strings};
 use crate::WireProfile;
 use makepad_js::error::JsResult;
 use makepad_js::object::PropFlags;
 use makepad_js::vm::Vm;
-use makepad_js::{Atom, JsContext, JsValue, ObjId};
-use makepad_web_net::{RequestMode, Url};
+use makepad_js::{JsContext, JsValue, ObjId};
+use makepad_web_dom::NodeId;
+use makepad_web_net::{RequestMode, UaClientHints, Url};
 
 /// The five PDF viewer plugins every current desktop browser lists when it shows PDFs
 /// itself (HTML §8.9.1.6 "PDF viewer plugins"), each for the two PDF types.
 const PDF_PLUGINS: [&str; 5] = ["PDF Viewer", "Chrome PDF Viewer", "Chromium PDF Viewer", "Microsoft Edge PDF Viewer", "WebKit built-in PDF"];
 const PDF_TYPES: [&str; 2] = ["application/pdf", "text/pdf"];
+
+/// Traced slots of a secure Navigator. A frame clones the pristine navigator,
+/// including its own UA data object, before any battery promise is created.
+const UA_DATA: usize = 0;
+const BATTERY_PROMISE: usize = 1;
+pub(crate) const CREDENTIALS: usize = 2;
 
 /// An array-like `PluginArray` / `MimeTypeArray` / `Plugin`: indexed and named entries,
 /// `length`, `item()` and `namedItem()`.
@@ -89,73 +100,276 @@ fn install_pdf_plugins(vm: &mut Vm, h: &mut WebHost) {
 
 /// `navigator.connection` (Network Information): a fast wired link that saves no data.
 fn install_connection(vm: &mut Vm, h: &mut WebHost) {
-    let proto = interface(vm, "NetworkInformation");
-    let connection = vm.alloc_ordinary(Some(proto));
-    strings(vm, connection, &[("effectiveType", "4g"), ("type", "wifi")]);
-    for (key, value) in [("downlink", 10.0), ("rtt", 50.0), ("downlinkMax", f64::INFINITY)] {
-        field(vm, connection, key, JsValue::number(value));
+    let proto = define_interface(vm, h, "NetworkInformation", "EventTarget", illegal);
+    macro_rules! readonly {
+        ($($key:literal => $value:expr),*) => { $(accessor(vm, proto, $key, Some(|cx, t, _| {
+            let (vm, h) = host_parts(cx)?;
+            if !t.as_obj().and_then(|o| vm.object_proto(o)).is_some_and(|p| h.is_proto_any_realm("NetworkInformation", p)) {
+                return Err(vm.type_error("Illegal invocation"));
+            }
+            Ok($value(vm))
+        }), None);)* };
     }
-    field(vm, connection, "saveData", JsValue::FALSE);
-    field(vm, connection, "onchange", JsValue::NULL);
-    navigator_getter(vm, h, "connection", JsValue::from_obj(connection));
+    readonly!("effectiveType" => |vm: &mut Vm| vm.new_string(UaClientHints::EFFECTIVE_TYPE), "type" => |vm: &mut Vm| vm.new_string("wifi"),
+        "downlink" => |_: &mut Vm| JsValue::number(UaClientHints::DOWNLINK_MBPS.into()), "rtt" => |_: &mut Vm| JsValue::number(UaClientHints::RTT_MS.into()),
+        "downlinkMax" => |_: &mut Vm| JsValue::number(f64::INFINITY), "saveData" => |_: &mut Vm| JsValue::FALSE);
+    crate::events_js::event_handlers!(vm, proto; "change");
+    let id = h.fresh_id();
+    h.host_event_targets.insert(id, Vec::new());
+    let connection = h.alloc_with_proto(vm, HostClass::EventTargetObj, proto, id, Vec::new());
+    navigator_getter(vm, h, "connection", connection);
 }
 
-/// `performance.timing` (Navigation Timing 1): the milestones of this document's load as
-/// epoch milliseconds, in order, starting at `timeOrigin`; a milestone not reached yet is 0.
-fn install_timing(vm: &mut Vm, h: &WebHost) {
-    let Some(&perf) = h.protos.get("Performance") else { return };
-    accessor(vm, perf, "timing", Some(|cx, _, _| {
-        let (start, marks) = with_host(cx, |_, h| {
-            Ok((h.clock.time_origin_ms().round(), h.page.timing))
-        })?;
-        let timing = cx.vm.new_object();
-        let nt = marks.net_timing.unwrap_or_default();
-        let ms = |us: u32| f64::from(us) / 1000.0;
-        let net_total = crate::perf_observer_js::net_lead_ms(&nt);
-        let next = |at: f64, duration: f64| (at + duration).round().max(at);
-        let dns_end = next(start, ms(nt.dns_us));
-        let secure = if nt.connection_reused || nt.tls_us == 0 { 0.0 } else { next(dns_end, ms(nt.tcp_us)) };
-        let connect_end = next(dns_end, ms(nt.tcp_us) + ms(nt.tls_us));
-        let response = next(connect_end, ms(nt.ttfb_us));
-        let response_end = next(response, ms(nt.download_us));
-        let loading = (start + net_total).round().max(response_end);
-        let redirect = if marks.redirect_count == 0 { 0.0 } else { start };
-        for (key, at) in [
-            ("navigationStart", start), ("unloadEventStart", 0.0), ("unloadEventEnd", 0.0),
-            ("redirectStart", redirect), ("redirectEnd", redirect), ("fetchStart", start),
-            ("domainLookupStart", start), ("domainLookupEnd", dns_end), ("connectStart", dns_end),
-            ("secureConnectionStart", secure), ("connectEnd", connect_end), ("requestStart", connect_end),
-            ("responseStart", response), ("responseEnd", response_end), ("domLoading", loading),
-        ] {
-            field(cx.vm, timing, key, JsValue::number(at));
+/// Battery Status §6: when the platform supplies no readings, report a full battery
+/// on external power with no estimate of the time remaining on battery.
+fn install_battery(vm: &mut Vm, h: &mut WebHost) {
+    let proto = define_interface(vm, h, "BatteryManager", "EventTarget", illegal);
+    macro_rules! reading {
+        ($key:literal, $name:literal, $value:expr) => {
+            accessor(vm, proto, $key, Some(|cx, t, _| with_host(cx, |vm, h| {
+                h.receiver_id(vm, t, HostClass::EventTargetObj)?;
+                if !t.as_obj().and_then(|o| vm.object_proto(o)).is_some_and(|p| h.is_proto_any_realm("BatteryManager", p)) {
+                    return Err(vm.type_error("Illegal invocation"));
+                }
+                Ok($value)
+            })), None);
+            crate::events_js::event_handlers!(vm, proto; $name);
         }
-        let mut previous = loading;
-        for (key, offset) in [
-            ("domInteractive", marks.dom_interactive_ms), ("domContentLoadedEventStart", marks.dcl_start_ms),
-            ("domContentLoadedEventEnd", marks.dcl_end_ms), ("domComplete", marks.dom_complete_ms),
-            ("loadEventStart", marks.load_start_ms), ("loadEventEnd", marks.load_end_ms),
-        ] {
-            let at = offset.map_or(0.0, |offset| {
-                previous = (start + offset).round().max(previous);
-                previous
-            });
-            field(cx.vm, timing, key, JsValue::number(at));
+    }
+    reading!("charging", "chargingchange", JsValue::TRUE);
+    reading!("chargingTime", "chargingtimechange", JsValue::number(0.));
+    reading!("dischargingTime", "dischargingtimechange", JsValue::number(f64::INFINITY));
+    reading!("level", "levelchange", JsValue::number(1.));
+    method(vm, h.bootstrap_root_proto("Navigator"), "getBattery", 0, get_battery);
+}
+
+fn get_battery(cx: &mut JsContext, t: JsValue, _: &[JsValue]) -> JsResult<JsValue> {
+    enum BatteryRequest { Return(JsValue), Create(ObjId, NodeId) }
+    let owner = with_host(cx, |vm, h| {
+        let doc = navigator_doc(vm, h, t)?;
+        if !h.is_active_doc(doc) { return Ok(BatteryRequest::Return(JsValue::UNDEFINED)); }
+        if !h.policy_allows(doc, "battery") {
+            return Err(h.dom_exception(vm, "NotAllowedError", "Battery status is disabled by Permissions Policy"));
         }
-        method(cx.vm, timing, "toJSON", 0, |cx, t, _| {
-            let copy = cx.vm.new_object();
-            let Some(obj) = t.as_obj() else { return Ok(JsValue::from_obj(copy)) };
-            let keys = cx.vm.own_keys(obj);
-            cx.root_atoms(&keys);
-            for key in keys {
-                if cx.vm.atoms.is_symbol(key) { continue; }
-                let name = cx.vm.atoms.to_rc(key).to_string();
-                let v = own(cx.vm, obj, &name);
-                if v.is_number() { field(cx.vm, copy, &name, v); }
+        let nav = t.as_obj().unwrap();
+        let promise = internal(vm, t, BATTERY_PROMISE);
+        if !promise.is_undefined() { return Ok(BatteryRequest::Return(promise)); }
+        Ok(BatteryRequest::Create(nav, doc))
+    });
+    let (nav, doc) = match owner {
+        Ok(BatteryRequest::Return(value)) => return Ok(value),
+        Ok(BatteryRequest::Create(nav, doc)) => (nav, doc),
+        Err(e) => return Capability::from_result(cx, Err(e)),
+    };
+    let cap = Capability::new(cx)?;
+    let result = with_host(cx, |vm, h| {
+        vm.host_internal_mut(nav).unwrap()[BATTERY_PROMISE] = cap.value();
+        let id = h.fresh_id();
+        h.host_event_targets.insert(id, Vec::new());
+        h.events.target_owner_frame.insert(id, doc);
+        let proto = h.proto_for_realm(h.doc_realm_id(doc), "BatteryManager");
+        Ok(h.alloc_with_proto(vm, HostClass::EventTargetObj, proto, id, vec![]))
+    });
+    cap.settle(cx, result)
+}
+
+/// `navigator.userActivation` (HTML §6.4.4): whether the user has just acted on the page, and
+/// whether they ever have.
+fn install_user_activation(vm: &mut Vm, h: &mut WebHost) {
+    let proto = define_interface(vm, h, "UserActivation", "", illegal);
+    macro_rules! readonly {
+        ($($key:literal => $value:expr),*) => { $(accessor(vm, proto, $key, Some(|cx, t, _| {
+            let (vm, h) = host_parts(cx)?;
+            if !t.as_obj().and_then(|o| vm.object_proto(o)).is_some_and(|p| h.is_proto_any_realm("UserActivation", p)) {
+                return Err(vm.type_error("Illegal invocation"));
             }
-            Ok(JsValue::from_obj(copy))
-        });
-        Ok(JsValue::from_obj(timing))
+            Ok(JsValue::from_bool($value(h)))
+        }), None);)* };
+    }
+    readonly!("hasBeenActive" => |h: &WebHost| h.input.has_been_activated(),
+        "isActive" => |h: &WebHost| h.input.has_transient_activation(h.clock.now()));
+    let activation = vm.alloc_ordinary(Some(proto));
+    navigator_getter(vm, h, "userActivation", JsValue::from_obj(activation));
+}
+
+/// The hints `getHighEntropyValues()` knows, besides the low-entropy `brands`, `mobile` and
+/// `platform` it always returns.
+const HIGH_ENTROPY_HINTS: [&str; 8] =
+    ["architecture", "bitness", "formFactors", "fullVersionList", "model", "platformVersion", "uaFullVersion", "wow64"];
+
+/// `navigator.userAgentData` (User-Agent Client Hints §3): the same brands, platform and device
+/// values the profile's `Sec-CH-UA*` headers carry. Chrome shows it to secure contexts only.
+fn install_ua_data(vm: &mut Vm, h: &mut WebHost) {
+    let proto = define_interface(vm, h, "NavigatorUAData", "", illegal);
+    accessor(vm, proto, "brands", Some(|cx, t, _| {
+        let (hints, _) = ua_hints(cx, t)?;
+        Ok(JsValue::from_obj(brand_list(cx.vm, hints.ua_brands(), true)))
     }), None);
+    accessor(vm, proto, "mobile", Some(|cx, t, _| Ok(JsValue::from_bool(ua_hints(cx, t)?.0.ua_mobile))), None);
+    accessor(vm, proto, "platform", Some(|cx, t, _| {
+        let platform = ua_hints(cx, t)?.0.ua_platform;
+        Ok(cx.vm.new_string(platform))
+    }), None);
+    method(vm, proto, "getHighEntropyValues", 1, high_entropy_values);
+    method(vm, proto, "toJSON", 0, |cx, t, _| {
+        let (hints, _) = ua_hints(cx, t)?;
+        Ok(JsValue::from_obj(ua_values(cx.vm, &hints, &[])))
+    });
+    let owner = h.navigator_obj.unwrap();
+    let class = vm.register_host_class("NavigatorUAData");
+    let data = vm.alloc_host_object(Some(proto), class, 0, vec![JsValue::from_obj(owner)]);
+    vm.host_internal_mut(owner).unwrap().extend([JsValue::from_obj(data), JsValue::UNDEFINED]);
+    accessor(vm, h.bootstrap_root_proto("Navigator"), "userAgentData", Some(|cx, t, _| with_host(cx, |vm, h| {
+        navigator_doc(vm, h, t)?;
+        Ok(internal(vm, t, UA_DATA))
+    })), None);
+}
+
+/// The profile's client hints, once `this` is checked to be a `NavigatorUAData`.
+fn ua_hints(cx: &mut JsContext, this: JsValue) -> JsResult<(UaClientHints, NodeId)> {
+    let (vm, h) = host_parts(cx)?;
+    let Some(obj) = this.as_obj() else { return Err(vm.type_error("Illegal invocation")) };
+    let owner = internal(vm, this, 0);
+    let doc = navigator_doc(vm, h, owner)?;
+    if internal(vm, owner, UA_DATA).as_obj() != Some(obj) { return Err(vm.type_error("Illegal invocation")); }
+    let hints = h.config.client_profile().ua_client_hints.ok_or_else(|| vm.type_error("Illegal invocation"))?;
+    Ok((hints, doc))
+}
+
+/// `NavigatorUABrandVersion` dictionaries, as a frozen array for the `brands` attribute.
+fn brand_list(vm: &mut Vm, brands: [(&str, &str); 3], frozen: bool) -> ObjId {
+    let items = brands.iter().map(|&(brand, version)| {
+        let item = vm.new_object();
+        strings(vm, item, &[("brand", brand), ("version", version)]);
+        JsValue::from_obj(item)
+    }).collect();
+    let list = vm.new_array(items);
+    if frozen { vm.freeze_object(list); }
+    list
+}
+
+/// A `UADataValues` dictionary with the low-entropy members and the known hints of `asked`; its
+/// members are in lexicographic order, as a WebIDL dictionary converts them.
+fn ua_values(vm: &mut Vm, hints: &UaClientHints, asked: &[String]) -> ObjId {
+    let values = vm.new_object();
+    let wants = |name: &str| asked.iter().any(|a| a == name);
+    for name in ["architecture", "bitness", "brands", "formFactors", "fullVersionList", "mobile", "model", "platform",
+        "platformVersion", "uaFullVersion", "wow64"] {
+        let value = match name {
+            "brands" => JsValue::from_obj(brand_list(vm, hints.ua_brands(), false)),
+            "mobile" => JsValue::from_bool(hints.ua_mobile),
+            "platform" => vm.new_string(hints.ua_platform),
+            _ if !wants(name) => continue,
+            "architecture" => vm.new_string(hints.ua_arch),
+            "bitness" => vm.new_string(hints.ua_bitness),
+            "formFactors" => {
+                let items = hints.ua_form_factors.iter().map(|f| vm.new_string(f)).collect();
+                JsValue::from_obj(vm.new_array(items))
+            }
+            "fullVersionList" => JsValue::from_obj(brand_list(vm, hints.ua_full_version_list(), false)),
+            "model" => vm.new_string(hints.ua_model),
+            "platformVersion" => vm.new_string(hints.ua_platform_version),
+            "uaFullVersion" => vm.new_string(&hints.ua_full_version),
+            _ => JsValue::from_bool(hints.ua_wow64),
+        };
+        field(vm, values, name, value);
+    }
+    values
+}
+
+/// `getHighEntropyValues(hints)`: a promise of the low-entropy values and the asked-for hints.
+fn high_entropy_values(cx: &mut JsContext, t: JsValue, a: &[JsValue]) -> JsResult<JsValue> {
+    Capability::run(cx, |cx| {
+        let (hints, doc) = ua_hints(cx, t)?;
+        let Some(list) = cx.iterable_to_list(arg(a, 0))? else {
+            return Err(cx.vm.type_error("getHighEntropyValues: the hints are not a sequence"));
+        };
+        let mut asked = Vec::new();
+        for item in list {
+            let name = cx.to_string(item)?.to_string();
+            if HIGH_ENTROPY_HINTS.contains(&name.as_str()) && !asked.contains(&name) { asked.push(name); }
+        }
+        let allowed = with_host(cx, |_, h| Ok(h.policy_allows(doc, "ch-ua-high-entropy-values")))?;
+        if !allowed { asked.clear(); }
+        Ok(JsValue::from_obj(ua_values(cx.vm, &hints, &asked)))
+    })
+}
+
+/// `window.chrome` as Chrome shows it to a page no extension talks to: `loadTimes()`, `csi()`
+/// and `app`, and no `runtime`.
+fn install_chrome(vm: &mut Vm) {
+    let chrome = vm.new_object();
+    method(vm, chrome, "loadTimes", 0, load_times);
+    method(vm, chrome, "csi", 0, csi);
+    let app = vm.new_object();
+    field(vm, app, "isInstalled", JsValue::FALSE);
+    for (name, states) in [
+        ("InstallState", [("DISABLED", "disabled"), ("INSTALLED", "installed"), ("NOT_INSTALLED", "not_installed")]),
+        ("RunningState", [("CANNOT_RUN", "cannot_run"), ("READY_TO_RUN", "ready_to_run"), ("RUNNING", "running")]),
+    ] {
+        let state = vm.new_object();
+        strings(vm, state, &states);
+        field(vm, app, name, JsValue::from_obj(state));
+    }
+    method(vm, app, "getDetails", 0, |_, _, _| Ok(JsValue::NULL));
+    method(vm, app, "getIsInstalled", 0, |_, _, _| Ok(JsValue::FALSE));
+    method(vm, app, "runningState", 0, |cx, _, _| Ok(cx.vm.new_string("cannot_run")));
+    field(vm, chrome, "app", JsValue::from_obj(app));
+    field(vm, vm.global, "chrome", JsValue::from_obj(chrome));
+}
+
+/// This document's navigation start and load milestones, in epoch milliseconds (0 when not
+/// reached), and the protocol its response came over.
+fn load_milestones(cx: &mut JsContext) -> JsResult<(f64, [f64; 3], makepad_web_net::HttpProtocol)> {
+    with_host(cx, |_, h| {
+        let start = h.clock.time_origin_ms();
+        let marks = h.page.timing;
+        let nt = marks.net_timing.unwrap_or_default();
+        let at = |offset: Option<f64>| offset.map_or(0.0, |offset| start + offset);
+        let commit = start + crate::perf_observer_js::net_lead_ms(&nt);
+        Ok((start, [commit, at(marks.dcl_end_ms), at(marks.load_end_ms)], nt.protocol))
+    })
+}
+
+/// `chrome.loadTimes()`: the legacy load timings, in seconds since the epoch.
+fn load_times(cx: &mut JsContext, _: JsValue, _: &[JsValue]) -> JsResult<JsValue> {
+    use makepad_web_net::HttpProtocol;
+    let (start, [commit, dcl, load], protocol) = load_milestones(cx)?;
+    let paint = with_host(cx, |_, h| Ok(crate::perf_observer_js::first_paint_ms(h)))?.map_or(0.0, |ms| start + ms);
+    let times = cx.vm.new_object();
+    for (key, ms) in [("requestTime", start), ("startLoadTime", start), ("commitLoadTime", commit),
+        ("finishDocumentLoadTime", dcl), ("finishLoadTime", load), ("firstPaintTime", paint), ("firstPaintAfterLoadTime", 0.0)] {
+        field(cx.vm, times, key, JsValue::number(ms / 1000.0));
+    }
+    let (spdy, alpn) = match protocol {
+        HttpProtocol::Http2 => (true, "h2"),
+        HttpProtocol::Http3 => (true, "h3"),
+        HttpProtocol::Http10 | HttpProtocol::Http11 => (false, "http/1.1"),
+        HttpProtocol::Unknown | HttpProtocol::Local => (false, "unknown"),
+    };
+    let navigation = cx.vm.new_string("Other");
+    field(cx.vm, times, "navigationType", navigation);
+    field(cx.vm, times, "wasFetchedViaSpdy", JsValue::from_bool(spdy));
+    field(cx.vm, times, "wasNpnNegotiated", JsValue::from_bool(spdy));
+    let negotiated = cx.vm.new_string(if spdy { alpn } else { "" });
+    field(cx.vm, times, "npnNegotiatedProtocol", negotiated);
+    field(cx.vm, times, "wasAlternateProtocolAvailable", JsValue::FALSE);
+    let info = cx.vm.new_string(alpn);
+    field(cx.vm, times, "connectionInfo", info);
+    Ok(JsValue::from_obj(times))
+}
+
+/// `chrome.csi()`: navigation start and load end in epoch milliseconds, and the time since
+/// the start.
+fn csi(cx: &mut JsContext, _: JsValue, _: &[JsValue]) -> JsResult<JsValue> {
+    let (start, [_, _, load], _) = load_milestones(cx)?;
+    let now = with_host(cx, |_, h| Ok(h.clock.date_now()))?;
+    let timings = cx.vm.new_object();
+    field(cx.vm, timings, "startE", JsValue::number(start.round()));
+    field(cx.vm, timings, "onloadT", JsValue::number(load.round()));
+    field(cx.vm, timings, "pageT", JsValue::number(now - start));
+    field(cx.vm, timings, "tran", JsValue::number(15.0));
+    Ok(JsValue::from_obj(timings))
 }
 
 /// The language tags of an `Accept-Language` value, best first.
@@ -164,13 +378,21 @@ fn languages(accept_language: &str) -> Vec<&str> {
 }
 
 
-pub(crate) fn install(vm: &mut Vm, h: &mut WebHost) {
-    install_navigator(vm, h);
-    install_timing(vm, h);
-    install_intl(vm);
+/// The frozen `navigator.languages` array, made in the current realm.
+pub(crate) fn language_array(vm: &mut Vm, accept_language: &str) -> ObjId {
+    let tags = languages(accept_language).iter().map(|l| vm.new_string(l)).collect();
+    let tags = vm.new_array(tags);
+    vm.freeze_object(tags);
+    tags
 }
 
-const NAV_GETTERS: [makepad_js::NativeCallback; 32] = [
+pub(crate) fn install(vm: &mut Vm, h: &mut WebHost) {
+    install_navigator(vm, h);
+    crate::webmcp_js::install(vm, h);
+    crate::webnn_js::install(vm, h);
+}
+
+const NAV_GETTERS: [makepad_js::NativeCallback; 36] = [
     nav_slot::<0>, nav_slot::<1>, nav_slot::<2>, nav_slot::<3>,
     nav_slot::<4>, nav_slot::<5>, nav_slot::<6>, nav_slot::<7>,
     nav_slot::<8>, nav_slot::<9>, nav_slot::<10>, nav_slot::<11>,
@@ -179,29 +401,46 @@ const NAV_GETTERS: [makepad_js::NativeCallback; 32] = [
     nav_slot::<20>, nav_slot::<21>, nav_slot::<22>, nav_slot::<23>,
     nav_slot::<24>, nav_slot::<25>, nav_slot::<26>, nav_slot::<27>,
     nav_slot::<28>, nav_slot::<29>, nav_slot::<30>, nav_slot::<31>,
+    nav_slot::<32>, nav_slot::<33>, nav_slot::<34>, nav_slot::<35>,
 ];
 
+/// A borrowed Navigator method still uses the document that owns its receiver.
+pub(crate) fn navigator_doc(vm: &mut Vm, h: &WebHost, this: JsValue) -> JsResult<NodeId> {
+    let Some(obj) = this.as_obj() else { return Err(vm.type_error("Illegal invocation")) };
+    if h.navigator_obj == Some(obj) { return Ok(h.page.doc); }
+    if vm.host_data(obj).is_none() || vm.host_data(obj) != h.navigator_obj.and_then(|nav| vm.host_data(nav)) {
+        return Err(vm.type_error("Illegal invocation"));
+    }
+    let current = crate::frame_proxy::current_frame_realm(vm, h);
+    let mut owns = |r: &crate::frame_proxy::IsolatedRealm| {
+        crate::window_attributes::value(vm, h, r.base_global, "navigator").and_then(|v| v.as_obj()) == Some(obj)
+    };
+    if let Some(r) = current.filter(|r| owns(r)).or_else(|| h.frames.isolated_realms.values().find(|r| owns(r))) {
+        return Ok(r.doc);
+    }
+    Err(vm.type_error("Illegal invocation"))
+}
+
 fn nav_slot<const I: usize>(cx: &mut JsContext, this: JsValue, _: &[JsValue]) -> JsResult<JsValue> {
-    with_host(cx, |vm, h| {
-        let mut cur = this.as_obj();
-        while let Some(obj) = cur {
-            cur = vm.heap.obj(obj).proto();
-            if h.navigator_obj == Some(obj) || cur == Some(h.protos["Navigator"]) { return Ok(h.nav_slots[I]); }
-        }
-        Err(vm.type_error("Illegal invocation"))
-    })
+    let (vm, h) = host_parts(cx)?;
+    let doc = navigator_doc(vm, h, this)?;
+    let own = h.frames.isolated_realms.get(&h.doc_realm_id(doc)).and_then(|r| r.nav_slots.get(I).copied());
+    Ok(own.unwrap_or(h.nav_slots[I]))
 }
 
 pub(crate) fn navigator_getter(vm: &mut Vm, h: &mut WebHost, name: &str, value: JsValue) {
     let getter = NAV_GETTERS[h.nav_slots.len()];
     h.nav_slots.push(value);
-    accessor(vm, h.protos["Navigator"], name, Some(getter), None);
+    accessor(vm, h.bootstrap_root_proto("Navigator"), name, Some(getter), None);
 }
 
 fn install_navigator(vm: &mut Vm, h: &mut WebHost) {
-    let proto = interface(vm, "Navigator");
-    h.protos.insert("Navigator", proto);
-    let navigator = vm.alloc_ordinary(Some(proto));
+    let worker = h.config.worker_scope.is_some();
+    let name = if worker { "WorkerNavigator" } else { "Navigator" };
+    let proto = interface(vm, name);
+    h.install_proto("Navigator", proto);
+    let class = vm.register_host_class(name);
+    let navigator = vm.alloc_host_object(Some(proto), class, 0, vec![]);
     h.navigator_obj = Some(navigator);
     field(vm, vm.global, "navigator", JsValue::from_obj(navigator));
     let ua = h.config.effective_user_agent().to_owned();
@@ -219,9 +458,7 @@ fn install_navigator(vm: &mut Vm, h: &mut WebHost) {
         let value = vm.new_string(value);
         navigator_getter(vm, h, name, value);
     }
-    let tags = langs.iter().map(|l| vm.new_string(l)).collect();
-    let tags = vm.new_array(tags);
-    vm.freeze_object(tags);
+    let tags = language_array(vm, &accept_language);
     navigator_getter(vm, h, "languages", JsValue::from_obj(tags));
     for (key, on) in [("cookieEnabled", true), ("onLine", true), ("webdriver", false), ("pdfViewerEnabled", true)] {
         navigator_getter(vm, h, key, JsValue::from_bool(on));
@@ -229,10 +466,18 @@ fn install_navigator(vm: &mut Vm, h: &mut WebHost) {
     navigator_getter(vm, h, "maxTouchPoints", JsValue::number(0.));
     navigator_getter(vm, h, "hardwareConcurrency", JsValue::number(8.));
     if chromium {
-        navigator_getter(vm, h, "deviceMemory", JsValue::number(8.));
         install_connection(vm, h);
+        if h.config.worker_scope.as_ref().map_or_else(|| crate::locks_js::secure_context(h), |w| w.secure_context) {
+            navigator_getter(vm, h, "deviceMemory", JsValue::number(UaClientHints::DEVICE_MEMORY.into()));
+            install_ua_data(vm, h);
+            if !worker { install_battery(vm, h); }
+        }
+        if !worker { install_chrome(vm); }
     }
+    if worker { return; }
+    crate::webauthn_js::install(vm, h);
     install_pdf_plugins(vm, h);
+    install_user_activation(vm, h);
     method(vm, proto, "javaEnabled", 0, |_, _, _| Ok(JsValue::FALSE));
     method(vm, proto, "sendBeacon", 1, send_beacon);
     // A tab the user opened has no opener; the realm of a child frame copies this too.
@@ -241,103 +486,33 @@ fn install_navigator(vm: &mut Vm, h: &mut WebHost) {
 
 /// `navigator.sendBeacon`: queues a POST that outlives the document; false
 /// for a URL that is not http(s) or a body over 64 KiB.
-fn send_beacon(cx: &mut JsContext, _: JsValue, a: &[JsValue]) -> JsResult<JsValue> {
+fn send_beacon(cx: &mut JsContext, this: JsValue, a: &[JsValue]) -> JsResult<JsValue> {
     if a.is_empty() { return Err(cx.vm.type_error("sendBeacon: 1 argument required")); }
     let text = cx.to_string(arg(a, 0))?;
     let mut headers = Vec::new();
     let (body, _) = blob_js::body_from_js(cx, arg(a, 1), &mut headers)?;
-    with_host(cx, |vm, h| {
-        let url = Url::parse_with_base(&text, &h.page.base).map_err(|_| vm.type_error("Invalid URL"))?;
-        if !matches!(url.scheme(), "http" | "https") || body.len() > 65_536 {
-            return Ok(JsValue::FALSE);
-        }
-        let essence = headers.iter().find(|(k, _)| k.eq_ignore_ascii_case("content-type"))
-            .map(|(_, v)| v.split(';').next().unwrap_or("").trim().to_ascii_lowercase());
-        let safelisted = essence.as_deref().is_none_or(|e| {
-            matches!(e, "text/plain" | "application/x-www-form-urlencoded" | "multipart/form-data")
-        });
-        let job = BeaconJob {
-            url, origin: h.page.origin.clone(), referrer: Some(h.page.url.clone()),
-            referrer_policy: h.page.referrer_policy, headers, body,
-            mode: if safelisted { RequestMode::NoCors } else { RequestMode::Cors },
-        };
-        Ok(JsValue::from_bool(h.worker.submit_beacon(job)))
-    })
-}
-
-
-/// `Intl.DateTimeFormat`, when the engine has no `Intl`: the time zone the
-/// host runs in and a numeric `M/D/YYYY` date (in UTC).
-fn install_intl(vm: &mut Vm) {
-    let global = vm.global;
-    let intl = match own(vm, global, "Intl").as_obj() {
-        Some(intl) => intl,
-        None => {
-            let intl = vm.new_object();
-            let key = vm.atoms.intern("Intl");
-            vm.define_value(global, key, JsValue::from_obj(intl), PropFlags::HIDDEN);
-            intl
-        }
-    };
-    if !own(vm, intl, "DateTimeFormat").is_undefined() { return; }
-    let proto = vm.new_object();
-    let ctor = vm.new_native_fn("DateTimeFormat", 0, |cx, _, a| {
-        let locale = arg(a, 0);
-        let locale = if locale.is_undefined() { None } else { Some(cx.to_string(locale)?.to_string()) };
-        let intl = prop(cx, JsValue::from_obj(cx.vm.global), "Intl")?;
-        let ctor = prop(cx, intl, "DateTimeFormat")?;
-        let proto = prop(cx, ctor, "prototype")?.as_obj().ok_or_else(|| cx.vm.type_error("DateTimeFormat.prototype"))?;
-        let format = cx.vm.alloc_ordinary(Some(proto));
-        let locale = match locale {
-            Some(l) => l,
-            None => with_host(cx, |_, h| Ok(languages(&h.config.accept_language).first().unwrap_or(&"en-US").to_string()))?,
-        };
-        let locale = cx.vm.new_string(&locale);
-        let key = cx.vm.atoms.intern("__locale");
-        cx.vm.define_value(format, key, locale, PropFlags::HIDDEN);
-        Ok(JsValue::from_obj(format))
-    }, true);
-    vm.define_value(ctor, Atom::PROTOTYPE, JsValue::from_obj(proto), PropFlags::NONE);
-    let key = vm.atoms.intern("constructor");
-    vm.define_value(proto, key, JsValue::from_obj(ctor), PropFlags::HIDDEN);
-    let key = vm.atoms.intern("DateTimeFormat");
-    vm.define_value(intl, key, JsValue::from_obj(ctor), PropFlags::HIDDEN);
-    method(vm, proto, "resolvedOptions", 0, |cx, t, _| {
-        let locale = prop(cx, t, "__locale")?;
-        let options = cx.vm.new_object();
-        let locale = if locale.is_undefined() { cx.vm.new_string("en-US") } else { locale };
-        field(cx.vm, options, "locale", locale);
-        let zone = time_zone();
-        strings(cx.vm, options, &[("calendar", "gregory"), ("numberingSystem", "latn"), ("timeZone", zone.as_str())]);
-        Ok(JsValue::from_obj(options))
+    let (vm, h) = host_parts(cx)?;
+    let doc = navigator_doc(vm, h, this)?;
+    let mut url = Url::parse_with_base(&text, &h.document_base(doc)).map_err(|_| vm.type_error("Invalid URL"))?;
+    if !matches!(url.scheme(), "http" | "https") || body.len() > 65_536 {
+        return Ok(JsValue::FALSE);
+    }
+    let essence = headers.iter().find(|(k, _)| k.eq_ignore_ascii_case("content-type"))
+        .map(|(_, v)| v.split(';').next().unwrap_or("").trim().to_ascii_lowercase());
+    let safelisted = essence.as_deref().is_none_or(|e| {
+        matches!(e, "text/plain" | "application/x-www-form-urlencoded" | "multipart/form-data")
     });
-    method(vm, proto, "format", 1, |cx, _, a| {
-        let date = arg(a, 0);
-        let ms = match date.as_obj().and_then(|o| cx.vm.date_value(o)) {
-            Some(ms) => ms,
-            _ if date.is_undefined() => with_host(cx, |_, h| Ok(h.clock.date_now()))?,
-            _ => cx.to_number(date)?,
-        };
-        if !ms.is_finite() || ms.abs() > 8.64e15 { return Err(cx.vm.throw_error(makepad_js::error::ErrorKind::RangeError, "Invalid time value")); }
-        let (y, m, d) = civil_from_days((ms / 86_400_000.).floor() as i64);
-        Ok(cx.vm.new_string(&format!("{m}/{d}/{y}")))
-    });
-}
-
-/// The IANA zone the host runs in: `TZ`, else the zone `/etc/localtime` links to, else UTC.
-fn time_zone() -> String {
-    crate::PageSession::detect_host_timezone().unwrap_or_else(|| "UTC".into())
-}
-
-/// The Gregorian (year, month, day) of a day count from 1970-01-01.
-fn civil_from_days(days: i64) -> (i64, u32, u32) {
-    let z = days + 719_468;
-    let era = z.div_euclid(146_097);
-    let doe = z.rem_euclid(146_097);
-    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let d = (doy - (153 * mp + 2) / 5 + 1) as u32;
-    let m = if mp < 10 { mp + 3 } else { mp - 9 } as u32;
-    (yoe + era * 400 + i64::from(m <= 2), m, d)
+    h.settle_meta_policies(doc);
+    h.upgrade_insecure(doc, &mut url);
+    let check = crate::csp::Request::new(&url, crate::csp::Destination::Connect);
+    // To script a refused beacon is one that the network lost.
+    if !h.csp_allows_request(doc, &check, Some(vm)) { return Ok(JsValue::TRUE); }
+    let redirects = h.csp(doc).map(|csp| crate::csp::RedirectCheck::new(csp, &check));
+    let mut request = BeaconJob {
+        url, origin: h.document_origin(doc), referrer: h.document_referrer_url(doc),
+        referrer_policy: h.document_referrer_policy(doc), headers, body,
+        mode: if safelisted { RequestMode::NoCors } else { RequestMode::Cors },
+    }.into_request();
+    request.redirects = redirects;
+    Ok(JsValue::from_bool(h.worker.submit_lasting(request)))
 }

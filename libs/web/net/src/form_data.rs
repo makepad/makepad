@@ -1,8 +1,9 @@
 //! WHATWG Fetch §2.1 & RFC 7578 `multipart/form-data` and
 //! `application/x-www-form-urlencoded` body parsing and serialization.
 
-use crate::mime::MimeType;
+use crate::mime::{MimeType, ParameterSyntax};
 use crate::url::UrlSearchParams;
+use std::borrow::Cow;
 
 /// One entry of a `FormData` payload (either a string field or a file part).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -61,72 +62,95 @@ pub fn parse_form_data(content_type: &str, body: &[u8]) -> Result<Vec<FormDataEn
     }
 }
 
-/// Serializes `entries` as `multipart/form-data` with the supplied `boundary`.
-/// Note: per WHATWG Fetch, an empty entry list still emits the closing
-/// `--{boundary}--\r\n` delimiter (wait: empty FormData produces `--boundary--\r\n`).
-pub fn serialize_multipart(entries: &[FormDataEntry], boundary: &str) -> Vec<u8> {
-    fn escape_param(s: &str) -> String {
-        let mut out = String::with_capacity(s.len());
-        for ch in s.chars() {
-            match ch {
-                '\r' => out.push_str("%0D"),
-                '\n' => out.push_str("%0A"),
-                '"' => out.push_str("%22"),
-                c => out.push(c),
-            }
-        }
-        out
-    }
-    fn normalize_crlf(s: &str) -> String {
-        let mut out = String::with_capacity(s.len());
-        let mut chars = s.chars().peekable();
-        while let Some(c) = chars.next() {
-            match c {
-                '\r' => {
-                    if chars.peek() == Some(&'\n') {
-                        chars.next();
-                    }
-                    out.push_str("\r\n");
+/// Normalize line endings for HTML form names, filenames used as values, and text fields.
+pub fn normalize_crlf(s: &str) -> Cow<'_, str> {
+    if !s.contains(['\r', '\n']) { return Cow::Borrowed(s); }
+    let mut out = String::with_capacity(s.len());
+    let mut chars = s.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '\r' => {
+                if chars.peek() == Some(&'\n') {
+                    chars.next();
                 }
-                '\n' => out.push_str("\r\n"),
-                other => out.push(other),
+                out.push_str("\r\n");
+            }
+            '\n' => out.push_str("\r\n"),
+            other => out.push(other),
+        }
+    }
+    Cow::Owned(out)
+}
+
+/// A multipart body built directly from borrowed fields and file contents.
+pub struct Multipart<'a> {
+    boundary: &'a str,
+    body: Vec<u8>,
+}
+
+impl<'a> Multipart<'a> {
+    pub fn new(boundary: &'a str) -> Self {
+        Self { boundary, body: Vec::new() }
+    }
+
+    fn parameter(&mut self, value: &str) {
+        self.body.push(b'"');
+        for byte in value.bytes() {
+            match byte {
+                b'\r' => self.body.extend_from_slice(b"%0D"),
+                b'\n' => self.body.extend_from_slice(b"%0A"),
+                b'"' => self.body.extend_from_slice(b"%22"),
+                _ => self.body.push(byte),
             }
         }
-        out
+        self.body.push(b'"');
     }
-    let mut out = Vec::new();
+
+    fn start(&mut self, name: &str) {
+        self.body.extend_from_slice(b"--");
+        self.body.extend_from_slice(self.boundary.as_bytes());
+        self.body.extend_from_slice(b"\r\nContent-Disposition: form-data; name=");
+        self.parameter(&normalize_crlf(name));
+    }
+
+    pub fn text(&mut self, name: &str, value: &str) {
+        self.start(name);
+        self.body.extend_from_slice(b"\r\n\r\n");
+        self.body.extend_from_slice(normalize_crlf(value).as_bytes());
+        self.body.extend_from_slice(b"\r\n");
+    }
+
+    pub fn file(&mut self, name: &str, filename: &str, mime: &str, bytes: &[u8]) {
+        self.start(name);
+        self.body.extend_from_slice(b"; filename=");
+        self.parameter(filename);
+        self.body.extend_from_slice(b"\r\nContent-Type: ");
+        let mime = if mime.is_empty() { "application/octet-stream" } else { mime };
+        self.body.extend_from_slice(mime.as_bytes());
+        self.body.extend_from_slice(b"\r\n\r\n");
+        self.body.extend_from_slice(bytes);
+        self.body.extend_from_slice(b"\r\n");
+    }
+
+    /// The closing delimiter is present even with no entries.
+    pub fn finish(mut self) -> Vec<u8> {
+        self.body.extend_from_slice(b"--");
+        self.body.extend_from_slice(self.boundary.as_bytes());
+        self.body.extend_from_slice(b"--\r\n");
+        self.body
+    }
+}
+
+/// Serializes the entries as multipart/form-data with the supplied boundary.
+pub fn serialize_multipart(entries: &[FormDataEntry], boundary: &str) -> Vec<u8> {
+    let mut body = Multipart::new(boundary);
     for entry in entries {
-        out.extend_from_slice(b"--");
-        out.extend_from_slice(boundary.as_bytes());
-        out.extend_from_slice(b"\r\nContent-Disposition: form-data; name=\"");
-        out.extend_from_slice(escape_param(&normalize_crlf(&entry.name)).as_bytes());
         match &entry.value {
-            FormDataValue::Text(v) => {
-                out.extend_from_slice(b"\"\r\n\r\n");
-                out.extend_from_slice(normalize_crlf(v).as_bytes());
-                out.extend_from_slice(b"\r\n");
-            }
-            FormDataValue::File { filename, content_type, bytes } => {
-                out.extend_from_slice(b"\"; filename=\"");
-                out.extend_from_slice(escape_param(filename).as_bytes());
-                out.extend_from_slice(b"\"\r\nContent-Type: ");
-                out.extend_from_slice(
-                    if content_type.is_empty() {
-                        b"application/octet-stream"
-                    } else {
-                        content_type.as_bytes()
-                    },
-                );
-                out.extend_from_slice(b"\r\n\r\n");
-                out.extend_from_slice(bytes);
-                out.extend_from_slice(b"\r\n");
-            }
+            FormDataValue::Text(v) => body.text(&entry.name, v),
+            FormDataValue::File { filename, content_type, bytes } => body.file(&entry.name, filename, content_type, bytes),
         }
     }
-    out.extend_from_slice(b"--");
-    out.extend_from_slice(boundary.as_bytes());
-    out.extend_from_slice(b"--\r\n");
-    out
+    body.finish()
 }
 
 fn find_bytes(haystack: &[u8], needle: &[u8]) -> Option<usize> {
@@ -134,51 +158,6 @@ fn find_bytes(haystack: &[u8], needle: &[u8]) -> Option<usize> {
         return Some(0);
     }
     haystack.windows(needle.len()).position(|w| w == needle)
-}
-
-fn parse_disposition_param(header: &str, target: &str) -> Option<String> {
-    let mut rest = header;
-    while let Some((_, after)) = rest.split_once(';') {
-        let trimmed = after.trim_start_matches([' ', '\t']);
-        let eq = trimmed.find('=');
-        let semi = trimmed.find(';');
-        if semi.is_some_and(|s| eq.is_none_or(|e| s < e)) {
-            rest = &trimmed[semi.unwrap()..];
-            continue;
-        }
-        let Some(eq) = eq else {
-            break;
-        };
-        let (k, val_and_more) = (&trimmed[..eq], &trimmed[eq + 1..]);
-        let key = k.trim_matches([' ', '\t']);
-        let v = val_and_more.trim_start_matches([' ', '\t']);
-        let (parsed, next_rest) = if let Some(after_quote) = v.strip_prefix('"') {
-            let mut out = String::new();
-            let mut chars = after_quote.char_indices();
-            let mut end = after_quote.len();
-            while let Some((i, ch)) = chars.next() {
-                if ch == '\\' {
-                    if let Some((_, esc)) = chars.next() {
-                        out.push(esc);
-                    }
-                } else if ch == '"' {
-                    end = i + 1;
-                    break;
-                } else {
-                    out.push(ch);
-                }
-            }
-            (out, &after_quote[end..])
-        } else {
-            let end = v.find(';').unwrap_or(v.len());
-            (v[..end].trim_end_matches([' ', '\t']).to_owned(), &v[end..])
-        };
-        if key.eq_ignore_ascii_case(target) {
-            return Some(parsed);
-        }
-        rest = next_rest;
-    }
-    None
 }
 
 fn skip_lwsp(bytes: &[u8]) -> &[u8] {
@@ -190,51 +169,21 @@ fn skip_lwsp(bytes: &[u8]) -> &[u8] {
 }
 
 fn boundary_suffix_valid(after_delim: &[u8]) -> bool {
-    if let Some(rest) = after_delim.strip_prefix(b"--") {
-        let rest = skip_lwsp(rest);
-        rest.is_empty() || rest.starts_with(b"\r\n") || rest.starts_with(b"\n")
-    } else {
-        let rest = skip_lwsp(after_delim);
-        rest.starts_with(b"\r\n") || rest.starts_with(b"\n")
-    }
+    let closing = after_delim.strip_prefix(b"--");
+    let rest = skip_lwsp(closing.unwrap_or(after_delim));
+    (closing.is_some() && rest.is_empty()) || rest.starts_with(b"\r\n") || rest.starts_with(b"\n")
 }
 
-fn find_opening_boundary(body: &[u8], delim: &[u8]) -> Option<usize> {
-    if body.starts_with(delim) && boundary_suffix_valid(&body[delim.len()..]) {
-        return Some(0);
-    }
-    let mut i = 0;
-    while i < body.len() {
-        if body[i] == b'\n' {
-            let candidate = i + 1;
-            if body[candidate..].starts_with(delim)
-                && boundary_suffix_valid(&body[candidate + delim.len()..])
-            {
-                return Some(candidate);
-            }
+/// Look for a delimiter at the start of a line. The preceding CRLF or LF belongs
+/// to the delimiter, not the payload.
+fn find_next_boundary(body: &[u8], delim: &[u8]) -> Option<(usize, usize)> {
+    for (at, &b) in body.iter().enumerate() {
+        if b != b'\n' { continue; }
+        let Some(rest) = body[at + 1..].strip_prefix(delim) else { continue };
+        if boundary_suffix_valid(rest) {
+            let start = if at > 0 && body[at - 1] == b'\r' { at - 1 } else { at };
+            return Some((start, body.len() - rest.len()));
         }
-        i += 1;
-    }
-    None
-}
-
-fn find_next_boundary(haystack: &[u8], delim: &[u8]) -> Option<(usize, usize)> {
-    let mut i = 0;
-    while i < haystack.len() {
-        let (eol_len, after_eol) = if haystack[i..].starts_with(b"\r\n") {
-            (2, i + 2)
-        } else if haystack[i] == b'\n' {
-            (1, i + 1)
-        } else {
-            i += 1;
-            continue;
-        };
-        if haystack[after_eol..].starts_with(delim)
-            && boundary_suffix_valid(&haystack[after_eol + delim.len()..])
-        {
-            return Some((i, eol_len + delim.len()));
-        }
-        i += 1;
     }
     None
 }
@@ -245,9 +194,11 @@ fn parse_multipart(boundary: &str, body: &[u8]) -> Result<Vec<FormDataEntry>, &'
     }
     let delim = format!("--{boundary}");
     let delim_bytes = delim.as_bytes();
-    let start =
-        find_opening_boundary(body, delim_bytes).ok_or("Missing opening multipart boundary")?;
-    let mut pos = start + delim_bytes.len();
+    let mut pos = if body.strip_prefix(delim_bytes).is_some_and(boundary_suffix_valid) {
+        delim_bytes.len()
+    } else {
+        find_next_boundary(body, delim_bytes).ok_or("Missing opening multipart boundary")?.1
+    };
     let mut entries = Vec::new();
     loop {
         if body[pos..].starts_with(b"--") {
@@ -263,10 +214,10 @@ fn parse_multipart(boundary: &str, body: &[u8]) -> Result<Vec<FormDataEntry>, &'
         } else {
             return Err("Invalid multipart boundary line ending");
         }
-        let (part_end, consumed) = find_next_boundary(&body[pos..], delim_bytes)
+        let (part_end, next) = find_next_boundary(&body[pos..], delim_bytes)
             .ok_or("Unterminated multipart section")?;
         let part = &body[pos..pos + part_end];
-        pos += part_end + consumed;
+        pos += next;
 
         let (head_bytes, payload) = if let Some(sep) = find_bytes(part, b"\r\n\r\n") {
             (&part[..sep], &part[sep + 4..])
@@ -285,7 +236,7 @@ fn parse_multipart(boundary: &str, body: &[u8]) -> Result<Vec<FormDataEntry>, &'
                 if k.eq_ignore_ascii_case("content-disposition") {
                     disposition = Some(v);
                 } else if k.eq_ignore_ascii_case("content-type") {
-                    content_type = Some(v.to_owned());
+                    content_type = Some(v);
                 }
             }
         }
@@ -298,12 +249,20 @@ fn parse_multipart(boundary: &str, body: &[u8]) -> Result<Vec<FormDataEntry>, &'
         if !disp_type.eq_ignore_ascii_case("form-data") {
             return Err("Invalid Content-Disposition type in multipart part");
         }
-        let name = parse_disposition_param(disp, "name")
-            .ok_or("Missing name parameter in Content-Disposition")?;
-        let value = match parse_disposition_param(disp, "filename") {
+        let (mut name, mut filename) = (None, None);
+        for (key, value) in ParameterSyntax::Disposition.parameters(disp) {
+            if key.eq_ignore_ascii_case("name") {
+                name.get_or_insert(value);
+            } else if key.eq_ignore_ascii_case("filename") {
+                filename.get_or_insert(value);
+            }
+            if name.is_some() && filename.is_some() { break; }
+        }
+        let name = name.ok_or("Missing name parameter in Content-Disposition")?;
+        let value = match filename {
             Some(filename) => FormDataValue::File {
                 filename,
-                content_type: content_type.unwrap_or_else(|| "text/plain".into()),
+                content_type: content_type.unwrap_or("text/plain").into(),
                 bytes: payload.to_vec(),
             },
             None => FormDataValue::Text(String::from_utf8_lossy(payload).into_owned()),

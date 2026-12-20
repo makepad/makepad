@@ -144,7 +144,7 @@ pub struct SourcesPane {
     #[deref]
     view: View,
     #[rust]
-    revision: Option<(TabId, u64, u64, u64)>,
+    page: Option<(TabId, u64)>,
     #[rust]
     entries: Vec<DevToolsSourceEntry>,
     #[rust]
@@ -153,6 +153,9 @@ pub struct SourcesPane {
     tree: Vec<Result<usize, usize>>,
     #[rust]
     selected: Option<u64>,
+    /// The source whose text is in the viewer.
+    #[rust]
+    shown: Option<Option<u64>>,
     #[rust]
     document: SourceText,
     #[rust]
@@ -170,8 +173,15 @@ impl SourcesPane {
             }
         }
     }
-    fn load(&mut self, cx: &mut Cx, w: &WebView) {
-        let text = self.selected.and_then(|id| w.devtools_source_content(id)).unwrap_or_default();
+    /// Shows the selected source, once the page sent its text.
+    fn load(&mut self, cx: &mut Cx, w: &mut WebView) {
+        if self.shown == Some(self.selected) { return; }
+        let text = match self.selected.map(|id| w.devtools_source_content(cx, id)) {
+            Some(None) => return,
+            Some(Some(text)) => text.unwrap_or_default(),
+            None => String::new(),
+        };
+        self.shown = Some(self.selected);
         if self.document.columns == 0 {
             self.document.columns = 100;
         }
@@ -182,24 +192,22 @@ impl SourcesPane {
         self.show_hit(cx);
         self.redraw(cx);
     }
-    pub fn refresh(&mut self, cx: &mut Cx, w: &WebView) -> Option<()> {
-        let version = w.devtools_dom_snapshot(0)?;
-        // The tab's news revision moves with every script the page loads.
-        let rev = (w.active_id()?, version.doc_id, version.dom_generation, w.active_news_revision()?);
-        if self.revision == Some(rev) {
-            return None;
-        }
-        let doc_changed = self.revision.is_none_or(|old| (old.0, old.1) != (rev.0, rev.1));
-        self.revision = Some(rev);
-        let entries = w.devtools_sources()?;
-        if doc_changed || self.entries != entries {
-            self.entries = entries;
-            if doc_changed || !self.entries.iter().any(|e| Some(e.id) == self.selected) {
-                self.selected = self.entries.first().map(|e| e.id);
+    pub fn refresh(&mut self, cx: &mut Cx, w: &mut WebView) -> Option<()> {
+        let page = Some(w.shown_document()?);
+        let entries = w.devtools_sources(cx)?;
+        let switched = self.page != page;
+        if switched || self.entries != entries {
+            let entry = |entries: &[DevToolsSourceEntry], id| entries.iter().find(|e| Some(e.id) == id).cloned();
+            let old = entry(&self.entries, self.selected).filter(|_| !switched);
+            if old.is_none() || entry(&entries, self.selected).is_none() {
+                self.selected = entries.first().map(|e| e.id);
             }
+            if old.is_none() || old != entry(&entries, self.selected) { self.shown = None; }
+            (self.page, self.entries) = (page, entries);
             self.tree();
-            self.load(cx, w);
+            self.redraw(cx);
         }
+        self.load(cx, w);
         Some(())
     }
     fn show_hit(&mut self, cx: &mut Cx) {
@@ -217,13 +225,14 @@ impl SourcesPane {
         );
         self.redraw(cx);
     }
-    pub fn actions(&mut self, cx: &mut Cx, a: &Actions, w: &WebView) {
+    pub fn actions(&mut self, cx: &mut Cx, a: &Actions, w: &mut WebView) {
         for (i, item) in self.view.portal_list(cx, ids!(resources)).items_with_actions(a) {
             if item.as_button().clicked(a) {
                 match self.tree.get(i).copied() {
                     Some(Ok(index)) => {
                         self.selected = Some(self.entries[index].id);
                         self.load(cx, w);
+                        self.redraw(cx);
                     }
                     Some(Err(g)) => {
                         self.closed[g] = !self.closed[g];

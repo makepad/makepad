@@ -1,10 +1,11 @@
 #![forbid(unsafe_code)]
 use crate::{KvOp, KvStore, NetError};
-use makepad_network::digest::sha256_hash;
+use makepad_network::digest::{sha256_hash, Sha256};
+use makepad_web_paged_store as paged;
 use std::{
     collections::BTreeMap,
     fs::{self, OpenOptions},
-    io::{self, Write},
+    io::{self, Read, Write},
     path::{Path, PathBuf},
     sync::{
         atomic::{AtomicU64, Ordering},
@@ -16,8 +17,58 @@ type Records = BTreeMap<String, Arc<[u8]>>;
 const MAGIC: &[u8; 8] = b"MKPIDB01";
 const VERSION: u32 = 1;
 
-/// A single origin's persistent KV store. The profile provider shares one instance
-/// across its connections. Readers take a snapshot without waiting for disk I/O.
+fn legacy_path(dir: &Path, origin: &str) -> PathBuf {
+    let digest: String = sha256_hash(origin.as_bytes()).iter().map(|v| format!("{v:02x}")).collect();
+    dir.join(format!("{digest}.kv"))
+}
+
+/// Stream one legacy record at a time into a private transaction. The caller
+/// must not publish the transaction until the final digest check succeeds.
+pub fn read_legacy_kv(dir: &Path, origin: &str,
+    mut visit: impl FnMut(String, Vec<u8>) -> paged::Result<()>) -> paged::Result<Option<PathBuf>> {
+    let path = legacy_path(dir, origin);
+    let file = match fs::File::open(&path) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        file => file?,
+    };
+    let length = file.metadata()?.len();
+    let mut input = io::BufReader::new(file);
+    let mut hash = Sha256::new();
+    let mut header = [0; 16];
+    input.read_exact(&mut header)?;
+    if &header[..8] != MAGIC || header[8..12] != VERSION.to_be_bytes() {
+        return Err(paged::StoreError::Corrupt("legacy snapshot header"));
+    }
+    hash.update(&header);
+    let mut remaining = length.checked_sub(48).ok_or(paged::StoreError::Corrupt("legacy snapshot size"))?;
+    let mut previous = None;
+    for _ in 0..u32::from_be_bytes(header[12..].try_into().unwrap()) {
+        let mut field = || -> paged::Result<Vec<u8>> {
+            let mut size = [0; 4];
+            input.read_exact(&mut size)?;
+            hash.update(&size);
+            let len = u32::from_be_bytes(size);
+            remaining = remaining.checked_sub(4 + u64::from(len)).ok_or(paged::StoreError::Corrupt("legacy field size"))?;
+            let mut bytes = Vec::new();
+            bytes.try_reserve_exact(len as usize).map_err(|_| io::Error::from(io::ErrorKind::StorageFull))?;
+            bytes.resize(len as usize, 0);
+            input.read_exact(&mut bytes)?;
+            hash.update(&bytes);
+            Ok(bytes)
+        };
+        let key = String::from_utf8(field()?).map_err(|_| paged::StoreError::Corrupt("legacy snapshot key"))?;
+        if previous.as_ref().is_some_and(|last| last >= &key) { return Err(paged::StoreError::Corrupt("legacy key order")); }
+        previous = Some(key.clone());
+        visit(key, field()?)?;
+    }
+    let mut tag = [0; 32];
+    input.read_exact(&mut tag)?;
+    if remaining != 0 || hash.finalise() != tag { return Err(paged::StoreError::Corrupt("legacy snapshot checksum")); }
+    Ok(Some(path))
+}
+
+/// Legacy writer retained only to build migration fixtures.
+#[doc(hidden)]
 pub struct DiskKvStore {
     path: PathBuf,
     writer: Mutex<()>,
@@ -32,16 +83,12 @@ impl DiskKvStore {
     /// Opens the origin's store in `dir` itself (e.g. a profile's `cache_storage/`).
     pub fn open_in(dir: &Path, origin: &str) -> Result<Self, NetError> {
         fs::create_dir_all(dir)?;
-        let digest: String = sha256_hash(origin.as_bytes()).iter().map(|v| format!("{v:02x}")).collect();
-        let path = dir.join(format!("{digest}.kv"));
-        let records = match fs::read(&path) {
-            Ok(data) => decode(&data).unwrap_or_else(|| {
-                eprintln!("IndexedDB: ignoring a corrupt origin snapshot");
-                Records::new()
-            }),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => Records::new(),
-            Err(e) => return Err(e.into()),
-        };
+        let path = legacy_path(dir, origin);
+        let mut records = Records::new();
+        read_legacy_kv(dir, origin, |key, value| {
+            records.insert(key, Arc::from(value));
+            Ok(())
+        }).map_err(io::Error::other)?;
         Ok(Self { path, writer: Mutex::new(()), records: RwLock::new(Arc::new(records)) })
     }
 
@@ -141,30 +188,4 @@ fn encode(map: &Records) -> io::Result<Vec<u8>> {
     }
     bytes.extend(sha256_hash(&bytes));
     Ok(bytes)
-}
-
-fn decode(data: &[u8]) -> Option<Records> {
-    fn word(input: &mut &[u8]) -> Option<u32> {
-        Some(u32::from_be_bytes(input.split_off(..4)?.try_into().ok()?))
-    }
-    fn field<'a>(input: &mut &'a [u8]) -> Option<&'a [u8]> {
-        let size = word(input)? as usize;
-        input.split_off(..size)
-    }
-    let (body, tag) = data.split_at_checked(data.len().checked_sub(32)?)?;
-    if sha256_hash(body) != tag {
-        return None;
-    }
-    let mut input = body.strip_prefix(MAGIC)?;
-    if word(&mut input)? != VERSION {
-        return None;
-    }
-    let mut records = Records::new();
-    for _ in 0..word(&mut input)? {
-        let key = std::str::from_utf8(field(&mut input)?).ok()?.to_owned();
-        if records.insert(key, Arc::from(field(&mut input)?)).is_some() {
-            return None;
-        }
-    }
-    input.is_empty().then_some(records)
 }

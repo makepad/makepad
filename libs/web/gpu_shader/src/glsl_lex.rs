@@ -4,7 +4,11 @@
 
 use makepad_web_types::GpuError;
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+use crate::lex::{scan_number, punctuation, Number};
+
+use crate::glsl_keywords::{classify_word, WordClass};
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub struct Span {
     pub line: u32,
     pub col: u32,
@@ -19,13 +23,15 @@ pub struct GlslToken {
 #[derive(Clone, Debug, PartialEq)]
 pub enum GlslTokKind {
     Ident(String),
+    /// Built-in type name of the shader's language version.
+    TypeName(String),
     IntLit(i64),
     UintLit(u64),
     FloatLit(f64),
     BoolLit(bool),
     // Keywords
     KwVoid, KwStruct, KwConst, KwIn, KwOut, KwInOut, KwUniform, KwAttribute, KwVarying,
-    KwLayout, KwFlat, KwSmooth, KwCentroid, KwInvariant, KwPrecision, KwLowp, KwMediump, KwHighp,
+    KwLayout, KwFlat, KwSmooth, KwNoPerspective, KwCentroid, KwSample, KwInvariant, KwPrecision, KwLowp, KwMediump, KwHighp,
     KwIf, KwElse, KwFor, KwWhile, KwDo, KwSwitch, KwCase, KwDefault,
     KwBreak, KwContinue, KwReturn, KwDiscard,
     // Punctuation & operators
@@ -42,7 +48,7 @@ pub enum GlslTokKind {
     Eof,
 }
 
-pub fn lex_glsl(source: &str) -> Result<Vec<GlslToken>, GpuError> {
+pub fn lex_glsl(source: &str, es3: bool) -> Result<Vec<GlslToken>, GpuError> {
     let b = source.as_bytes();
     let mut out = Vec::with_capacity(source.len() / 4);
     let mut i = 0usize;
@@ -84,10 +90,12 @@ pub fn lex_glsl(source: &str) -> Result<Vec<GlslToken>, GpuError> {
                 "uniform" => GlslTokKind::KwUniform,
                 "attribute" => GlslTokKind::KwAttribute,
                 "varying" => GlslTokKind::KwVarying,
-                "layout" => GlslTokKind::KwLayout,
+                "layout" if es3 => GlslTokKind::KwLayout,
                 "flat" => GlslTokKind::KwFlat,
-                "smooth" => GlslTokKind::KwSmooth,
-                "centroid" => GlslTokKind::KwCentroid,
+                "smooth" if es3 => GlslTokKind::KwSmooth,
+                "noperspective" if es3 => GlslTokKind::KwNoPerspective,
+                "centroid" if es3 => GlslTokKind::KwCentroid,
+                "sample" if es3 => GlslTokKind::KwSample,
                 "invariant" => GlslTokKind::KwInvariant,
                 "precision" => GlslTokKind::KwPrecision,
                 "lowp" => GlslTokKind::KwLowp,
@@ -99,26 +107,28 @@ pub fn lex_glsl(source: &str) -> Result<Vec<GlslToken>, GpuError> {
                 "while" => GlslTokKind::KwWhile,
                 "do" => GlslTokKind::KwDo,
                 "switch" => GlslTokKind::KwSwitch,
-                "case" => GlslTokKind::KwCase,
+                "case" if es3 => GlslTokKind::KwCase,
                 "default" => GlslTokKind::KwDefault,
                 "break" => GlslTokKind::KwBreak,
                 "continue" => GlslTokKind::KwContinue,
                 "return" => GlslTokKind::KwReturn,
                 "discard" => GlslTokKind::KwDiscard,
-                _ => GlslTokKind::Ident(word.to_string()),
+                _ => match classify_word(word, es3) {
+                    WordClass::Ident => GlslTokKind::Ident(word.to_string()),
+                    WordClass::Type => GlslTokKind::TypeName(word.to_string()),
+                    WordClass::Reserved => {
+                        return Err(GpuError::ShaderCompile(format!("GLSL line {line}:{}: '{word}' is a reserved word", span.col)));
+                    }
+                },
             };
             out.push(GlslToken { kind, span });
             continue;
         }
-        if c.is_ascii_digit() || (c == b'.' && b.get(i + 1).is_some_and(u8::is_ascii_digit)) {
+        if let Some((number, end)) = scan_number(b, i) {
             let start = i;
-            if c == b'0' && matches!(b.get(i + 1), Some(b'x' | b'X')) {
-                i += 2;
-                col += 2;
-                while i < b.len() && b[i].is_ascii_hexdigit() {
-                    i += 1;
-                    col += 1;
-                }
+            i = end;
+            col += (end - start) as u32;
+            if number == Number::Hex {
                 let digits = &source[start + 2..i];
                 let val = u64::from_str_radix(digits, 16).map_err(|_| {
                     GpuError::ShaderCompile(format!("line {line}:{col}: invalid hex literal"))
@@ -132,34 +142,8 @@ pub fn lex_glsl(source: &str) -> Result<Vec<GlslToken>, GpuError> {
                 }
                 continue;
             }
-            let mut is_float = false;
-            while i < b.len() && b[i].is_ascii_digit() {
-                i += 1;
-                col += 1;
-            }
-            if i < b.len() && b[i] == b'.' {
-                is_float = true;
-                i += 1;
-                col += 1;
-                while i < b.len() && b[i].is_ascii_digit() {
-                    i += 1;
-                    col += 1;
-                }
-            }
-            if i < b.len() && matches!(b[i], b'e' | b'E') {
-                is_float = true;
-                i += 1;
-                col += 1;
-                if i < b.len() && matches!(b[i], b'+' | b'-') {
-                    i += 1;
-                    col += 1;
-                }
-                while i < b.len() && b[i].is_ascii_digit() {
-                    i += 1;
-                    col += 1;
-                }
-            }
-            let num_end = i;
+            let mut is_float = number == Number::Float;
+            let raw = &source[start..end];
             let mut is_uint = false;
             if i < b.len() && matches!(b[i], b'f' | b'F') {
                 is_float = true;
@@ -170,87 +154,36 @@ pub fn lex_glsl(source: &str) -> Result<Vec<GlslToken>, GpuError> {
                 i += 1;
                 col += 1;
             }
-            let raw = &source[start..num_end];
             let kind = if is_float {
                 let v = raw.parse::<f64>().map_err(|_| {
                     GpuError::ShaderCompile(format!("line {line}:{col}: invalid float literal '{raw}'"))
                 })?;
                 GlslTokKind::FloatLit(v)
-            } else if is_uint {
-                let v = if raw.len() > 1 && raw.starts_with('0') {
-                    u64::from_str_radix(&raw[1..], 8)
-                } else {
-                    raw.parse::<u64>()
-                }
-                .map_err(|_| GpuError::ShaderCompile(format!("line {line}:{col}: invalid uint literal '{raw}'")))?;
-                GlslTokKind::UintLit(v)
             } else {
-                let v = if raw.len() > 1 && raw.starts_with('0') {
-                    i64::from_str_radix(&raw[1..], 8)
+                let (digits, radix) = if raw.len() > 1 && raw.starts_with('0') {
+                    (&raw[1..], 8)
                 } else {
-                    raw.parse::<i64>()
-                }
-                .map_err(|_| GpuError::ShaderCompile(format!("line {line}:{col}: invalid int literal '{raw}'")))?;
-                GlslTokKind::IntLit(v)
+                    (raw, 10)
+                };
+                if is_uint {
+                    u64::from_str_radix(digits, radix).map(GlslTokKind::UintLit)
+                } else {
+                    i64::from_str_radix(digits, radix).map(GlslTokKind::IntLit)
+                }.map_err(|_| {
+                    let ty = if is_uint { "uint" } else { "int" };
+                    GpuError::ShaderCompile(format!("line {line}:{col}: invalid {ty} literal '{raw}'"))
+                })?
             };
             out.push(GlslToken { kind, span });
             continue;
         }
 
-        let next = b.get(i + 1).copied();
-        let next2 = b.get(i + 2).copied();
-        let (kind, adv) = match (c, next, next2) {
-            (b'<', Some(b'<'), Some(b'=')) => (GlslTokKind::ShlAssign, 3),
-            (b'>', Some(b'>'), Some(b'=')) => (GlslTokKind::ShrAssign, 3),
-            (b'+', Some(b'+'), _) => (GlslTokKind::PlusPlus, 2),
-            (b'-', Some(b'-'), _) => (GlslTokKind::MinusMinus, 2),
-            (b'<', Some(b'<'), _) => (GlslTokKind::Shl, 2),
-            (b'>', Some(b'>'), _) => (GlslTokKind::Shr, 2),
-            (b'<', Some(b'='), _) => (GlslTokKind::Le, 2),
-            (b'>', Some(b'='), _) => (GlslTokKind::Ge, 2),
-            (b'=', Some(b'='), _) => (GlslTokKind::EqEq, 2),
-            (b'!', Some(b'='), _) => (GlslTokKind::BangEq, 2),
-            (b'&', Some(b'&'), _) => (GlslTokKind::AndAnd, 2),
-            (b'|', Some(b'|'), _) => (GlslTokKind::OrOr, 2),
-            (b'^', Some(b'^'), _) => (GlslTokKind::CaretCaret, 2),
-            (b'+', Some(b'='), _) => (GlslTokKind::PlusAssign, 2),
-            (b'-', Some(b'='), _) => (GlslTokKind::MinusAssign, 2),
-            (b'*', Some(b'='), _) => (GlslTokKind::StarAssign, 2),
-            (b'/', Some(b'='), _) => (GlslTokKind::SlashAssign, 2),
-            (b'%', Some(b'='), _) => (GlslTokKind::PercentAssign, 2),
-            (b'&', Some(b'='), _) => (GlslTokKind::AmpAssign, 2),
-            (b'|', Some(b'='), _) => (GlslTokKind::PipeAssign, 2),
-            (b'^', Some(b'='), _) => (GlslTokKind::CaretAssign, 2),
-            (b'(', _, _) => (GlslTokKind::LParen, 1),
-            (b')', _, _) => (GlslTokKind::RParen, 1),
-            (b'{', _, _) => (GlslTokKind::LBrace, 1),
-            (b'}', _, _) => (GlslTokKind::RBrace, 1),
-            (b'[', _, _) => (GlslTokKind::LBracket, 1),
-            (b']', _, _) => (GlslTokKind::RBracket, 1),
-            (b';', _, _) => (GlslTokKind::Semi, 1),
-            (b',', _, _) => (GlslTokKind::Comma, 1),
-            (b'.', _, _) => (GlslTokKind::Dot, 1),
-            (b'?', _, _) => (GlslTokKind::Question, 1),
-            (b':', _, _) => (GlslTokKind::Colon, 1),
-            (b'+', _, _) => (GlslTokKind::Plus, 1),
-            (b'-', _, _) => (GlslTokKind::Minus, 1),
-            (b'*', _, _) => (GlslTokKind::Star, 1),
-            (b'/', _, _) => (GlslTokKind::Slash, 1),
-            (b'%', _, _) => (GlslTokKind::Percent, 1),
-            (b'!', _, _) => (GlslTokKind::Bang, 1),
-            (b'~', _, _) => (GlslTokKind::Tilde, 1),
-            (b'&', _, _) => (GlslTokKind::Amp, 1),
-            (b'|', _, _) => (GlslTokKind::Pipe, 1),
-            (b'^', _, _) => (GlslTokKind::Caret, 1),
-            (b'<', _, _) => (GlslTokKind::Lt, 1),
-            (b'>', _, _) => (GlslTokKind::Gt, 1),
-            (b'=', _, _) => (GlslTokKind::Assign, 1),
-            _ => {
-                return Err(GpuError::ShaderCompile(format!(
-                    "line {line}:{col}: unexpected character '{}'",
-                    c as char
-                )));
-            }
+        let (kind, adv) = match &b[i..] {
+            [b'?', ..] => (GlslTokKind::Question, 1),
+            [b'^', b'^', ..] => (GlslTokKind::CaretCaret, 2),
+            bytes => punctuation!(bytes, GlslTokKind).ok_or_else(|| {
+                GpuError::ShaderCompile(format!("line {line}:{col}: unexpected character '{}'", c as char))
+            })?,
         };
         out.push(GlslToken { kind, span });
         i += adv;

@@ -9,11 +9,11 @@
 use crate::effects::box_clip_item;
 use crate::painter::{overflow_clip, scroll_id, visible};
 use crate::inline_tree::Ancestry;
-use crate::text_orient::{emit_glyph_run, padded_bounds};
-use crate::text_paint::{emit_mask_run, LineInk};
+use crate::text_orient::{emit_emphasis, emit_glyph_run};
+use crate::text_paint::{emit_mask_run, InsetIndex, LineInk};
 use makepad_web_css::{map_point, BackgroundClip, BoxStyle, ComputedStyle, Display, Position};
 use makepad_web_layout::{LineItem, PaintContent, PaintNode, PaintableTree};
-use makepad_web_types::{BorderRadii, BorderStyle, Color, DisplayItem, Point, Rect};
+use makepad_web_types::{BorderRadii, BorderStyle, Color, DisplayItem, DisplayList, Point, Rect};
 
 /// Resolved `background-clip` mode for one background layer.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -44,8 +44,8 @@ pub(crate) fn ext_clip_at(bs: &BoxStyle, i: usize) -> ExtBgClip {
             };
         }
     }
-    let len = bs.background_clips.len().max(1);
-    ExtBgClip::Box(bs.background_clips.get(i % len).copied().unwrap_or_default())
+    let len = bs.paint.background_clips.len().max(1);
+    ExtBgClip::Box(bs.paint.background_clips.get(i % len).copied().unwrap_or_default())
 }
 
 /// CSS Backgrounds 3 §4.4. Resolve the two components against their respective
@@ -53,23 +53,17 @@ pub(crate) fn ext_clip_at(bs: &BoxStyle, i: usize) -> ExtBgClip {
 pub(crate) fn elliptical_clip(bs: &BoxStyle, border: Rect, edge: Rect) -> Option<makepad_web_types::ClipShape> {
     use makepad_web_types::{ClipShape, Size};
     if bs.ext.as_deref().and_then(|e| e.border_radius_v.as_ref()).is_none() &&
-        (border.width == border.height || !bs.border_radius.iter().any(|r| r.has_percent())) {
+        (border.width == border.height || !bs.paint.border_radius.iter().any(|r| r.has_percent())) {
         return None;
     }
-    let hr = &bs.border_radius;
-    let vr = bs.ext.as_deref().and_then(|e| e.border_radius_v.as_ref()).unwrap_or(hr);
-    let mut x = hr.each_ref().map(|r| r.resolve(border.width).max(0.0));
-    let mut y = vr.each_ref().map(|r| r.resolve(border.height).max(0.0));
-    if x == y { return None; }
-    let mut scale = 1.0f32;
-    for (side, sum) in [(border.width, x[0] + x[1]), (border.width, x[3] + x[2]),
-                         (border.height, y[0] + y[3]), (border.height, y[1] + y[2])] {
-        if sum > side && sum > 0.0 { scale = scale.min(side / sum); }
-    }
+    let corners = bs.corner_radii(border);
+    if corners.iter().all(|c| c[0] == c[1]) { return None; }
+    let mut x = corners.map(|c| c[0]);
+    let mut y = corners.map(|c| c[1]);
     let (left, top, right, bottom) = (edge.x - border.x, edge.y - border.y, border.right() - edge.right(), border.bottom() - edge.bottom());
     for i in 0..4 {
-        x[i] = (scale * x[i] - [left, right, right, left][i]).max(0.0);
-        y[i] = (scale * y[i] - [top, top, bottom, bottom][i]).max(0.0);
+        x[i] = (x[i] - [left, right, right, left][i]).max(0.0);
+        y[i] = (y[i] - [top, top, bottom, bottom][i]).max(0.0);
     }
     if x.iter().all(|v| *v == edge.width * 0.5) && y.iter().all(|v| *v == edge.height * 0.5) {
         return Some(ClipShape::Ellipse { center: Point::new(edge.x + x[0], edge.y + y[0]), radii: Size::new(x[0], y[0]) });
@@ -83,22 +77,23 @@ pub(crate) fn has_special_bg_clip(bs: &BoxStyle) -> bool {
     })
 }
 
+/// Whether a background layer of `bs` is clipped to its text, so it needs a [`TextMask`].
+pub(crate) fn has_text_bg_clip(bs: &BoxStyle) -> bool {
+    bs.ext.as_deref().and_then(|e| e.bg_clips_css.as_deref()).is_some_and(|list| {
+        list.iter().any(|s| matches!(*s, "text" | "border-area text"))
+    })
+}
+
 /// Alpha mask item representing the box's drawn border stroke area (`background-clip: border-area`).
 pub(crate) fn border_area_mask_item(style: &ComputedStyle, rect: Rect, outer: BorderRadii) -> Option<DisplayItem> {
     let bs = &style.box_style;
     let w = bs.border_width;
     let widths = [w.top, w.right, w.bottom, w.left];
-    let has_any = (0..4).any(|i| widths[i] > 0.0 && !matches!(bs.border_style[i], BorderStyle::None | BorderStyle::Hidden));
+    let has_any = (0..4).any(|i| widths[i] > 0.0 && !matches!(bs.paint.border_style[i], BorderStyle::None | BorderStyle::Hidden));
     if !has_any || rect.width <= 0.0 || rect.height <= 0.0 {
         return None;
     }
-    Some(DisplayItem::Border {
-        rect,
-        widths: w,
-        colors: [Color::BLACK; 4],
-        styles: bs.border_style,
-        radii: outer,
-    })
+    Some(DisplayItem::border(rect, w, [Color::BLACK; 4], bs.paint.border_style, outer))
 }
 
 fn union_opt(acc: Option<Rect>, r: Rect) -> Option<Rect> {
@@ -175,6 +170,7 @@ fn emit_block_text_mask(
     i: usize,
     is_root_clip_box: bool,
     cur_xf: [f32; 6],
+    texts: &mut DisplayList,
     out: &mut Vec<DisplayItem>,
     bounds: &mut Option<Rect>,
 ) {
@@ -184,7 +180,7 @@ fn emit_block_text_mask(
         return;
     }
     if !is_root_clip_box
-        && ((bs.backface_hidden && bs.backface_culled(crate::effects::transform_reference_box(n)))
+        && ((bs.fx.backface_hidden && bs.backface_culled(crate::effects::transform_reference_box(n)))
             || crate::effects::is_singular_3d_transform(n))
     {
         return;
@@ -226,49 +222,54 @@ fn emit_block_text_mask(
     }
     let inner_mark = out.len();
 
-    if let Some(m) = &n.marker {
-        if !m.text.is_empty() && visible(&tree.nodes[m.owner].style) {
-            let mut decoration = m.decoration;
-            if decoration.underline || decoration.overline || decoration.line_through {
-                decoration.color = Color::BLACK;
+    if !crate::skips_node_contents(n) {
+        if let Some(m) = n.marker() {
+            if !m.text.is_empty() && visible(&tree.nodes[m.owner].style) {
+                let mut decoration = m.decoration;
+                if decoration.underline || decoration.overline || decoration.line_through {
+                    decoration.color = Color::BLACK;
+                }
+                let ink = emit_glyph_run(tree, m, Point::ZERO, Color::BLACK, decoration, texts, out);
+                *bounds = union_opt(*bounds, map_rect_bounds(xf, ink));
+                if let Some(marks) = emit_emphasis(tree, m, Point::ZERO, Some(Color::BLACK), texts, out) {
+                    *bounds = union_opt(*bounds, map_rect_bounds(xf, marks));
+                }
             }
-            let ink = emit_glyph_run(tree, m, Point::ZERO, Color::BLACK, decoration, out);
-            *bounds = union_opt(*bounds, map_rect_bounds(xf, ink));
         }
-    }
 
-    for (line_idx, lb) in n.lines.iter().enumerate() {
-        let ink = LineInk::new(tree, &lb.items);
-        for (item, it) in lb.items.iter().enumerate() {
-            match it {
-                LineItem::Text(t) => {
-                    if !t.text.is_empty() && visible(&tree.nodes[t.owner].style) {
-                        emit_mask_run(tree, i, line_idx, item, &ink, out);
-                        let r = padded_bounds(tree, t, tree.fragment_font(t).size_px * 0.5);
-                        *bounds = union_opt(*bounds, map_rect_bounds(xf, r));
+        let mut insets = InsetIndex::default();
+        for (line_idx, lb) in n.lines.iter().enumerate() {
+            let ink = LineInk::new(tree, &lb.items);
+            for (item, it) in lb.items.iter().enumerate() {
+                match it {
+                    LineItem::Text(t) => {
+                        if !t.text.is_empty() && visible(&tree.nodes[t.owner].style) {
+                            let r = emit_mask_run(tree, i, line_idx, item, &ink, &mut insets, texts, out);
+                            *bounds = union_opt(*bounds, map_rect_bounds(xf, r));
+                        }
                     }
+                    LineItem::Atomic { node } => {
+                        emit_block_text_mask(tree, *node, false, xf, texts, out, bounds);
+                    }
+                    LineItem::InlineBox { .. } => {}
                 }
-                LineItem::Atomic { node } => {
-                    emit_block_text_mask(tree, *node, false, xf, out, bounds);
-                }
-                LineItem::InlineBox { .. } => {}
             }
         }
-    }
 
-    if n.lines.is_empty() {
-        for &c in &n.children {
-            if tree.nodes[c].content == PaintContent::Inline {
-                continue;
+        if n.lines.is_empty() {
+            for &c in &n.children {
+                if tree.nodes[c].content == PaintContent::Inline {
+                    continue;
+                }
+                emit_block_text_mask(tree, c, false, xf, texts, out, bounds);
             }
-            emit_block_text_mask(tree, c, false, xf, out, bounds);
-        }
-    } else {
-        // A block with inline formatting content can still have floated children in `n.children`.
-        for &c in &n.children {
-            let cbs = &tree.nodes[c].style.box_style;
-            if cbs.float != makepad_web_css::Float::None && !tree.nodes[c].style.is_out_of_flow() {
-                emit_block_text_mask(tree, c, false, xf, out, bounds);
+        } else {
+            // A block with inline formatting content can still have floated children in `n.children`.
+            for &c in &n.children {
+                let cbs = &tree.nodes[c].style.box_style;
+                if cbs.float != makepad_web_css::Float::None && !tree.nodes[c].style.is_out_of_flow() {
+                    emit_block_text_mask(tree, c, false, xf, texts, out, bounds);
+                }
             }
         }
     }
@@ -282,15 +283,17 @@ fn emit_block_text_mask(
     }
 }
 
-/// Collects opaque-black text runs (and decorations) for `background-clip: text`,
-/// returning `(mask_source_items, bounding_rect)`.
-pub(crate) fn text_mask_items(scope: TextClipScope<'_>) -> (Vec<DisplayItem>, Option<Rect>) {
+/// The mask of `background-clip: text`: opaque-black text runs (and decorations) and their bounds.
+pub(crate) type TextMask = (Vec<DisplayItem>, Option<Rect>);
+
+/// Collects the [`TextMask`] of `scope`, its runs' text and fonts going into `texts`.
+pub(crate) fn text_mask_items(scope: TextClipScope<'_>, texts: &mut DisplayList) -> TextMask {
     let mut out = Vec::new();
     let mut bounds = None;
     let id = [1.0, 0.0, 0.0, 1.0, 0.0, 0.0];
     match scope {
         TextClipScope::Block { tree, node } => {
-            emit_block_text_mask(tree, node, true, id, &mut out, &mut bounds);
+            emit_block_text_mask(tree, node, true, id, texts, &mut out, &mut bounds);
         }
         TextClipScope::Inline { tree, block, line, node } => {
             let lines = &tree.nodes[block].lines;
@@ -299,6 +302,7 @@ pub(crate) fn text_mask_items(scope: TextClipScope<'_>) -> (Vec<DisplayItem>, Op
             };
             let is_first_frag = (0..line).all(|li| !has_box(li));
             let ancestry = Ancestry::new(tree, block);
+            let mut insets = InsetIndex::default();
             for (li, lb) in lines.iter().enumerate() {
                 if li != line && !(is_first_frag && !has_box(li)) {
                     continue;
@@ -315,13 +319,13 @@ pub(crate) fn text_mask_items(scope: TextClipScope<'_>) -> (Vec<DisplayItem>, Op
                                 && visible(&tree.nodes[t.owner].style)
                                 && (in_scope || is_in_flow_descendant_or_self(tree, t.owner, node))
                             {
-                                emit_mask_run(tree, block, li, item, &ink, &mut out);
-                                bounds = union_opt(bounds, padded_bounds(tree, t, tree.fragment_font(t).size_px * 0.5));
+                                let r = emit_mask_run(tree, block, li, item, &ink, &mut insets, texts, &mut out);
+                                bounds = union_opt(bounds, r);
                             }
                         }
                         LineItem::Atomic { node: atom } => {
                             if in_scope || is_in_flow_descendant_or_self(tree, *atom, node) {
-                                emit_block_text_mask(tree, *atom, false, id, &mut out, &mut bounds);
+                                emit_block_text_mask(tree, *atom, false, id, texts, &mut out, &mut bounds);
                             }
                         }
                         LineItem::InlineBox { .. } => {}
@@ -343,16 +347,11 @@ mod tests {
 
     #[test]
     fn border_area_and_text_clip_mask_backgrounds() {
-        let mut bs = BoxStyle {
-            display: Display::Block,
-            width: LengthOrAuto::px(20.0),
-            height: LengthOrAuto::px(20.0),
-            border_width: EdgeSizes::all(4.0),
-            border_style: [BorderStyle::Solid; 4],
-            border_color: [Color::TRANSPARENT; 4],
-            background_color: Color::rgb(0, 128, 0),
-            ..Default::default()
-        };
+        let mut bs = BoxStyle { display: Display::Block, width: LengthOrAuto::px(20.0), height: LengthOrAuto::px(20.0), border_width: EdgeSizes::all(4.0), ..Default::default() }.with_paint(|g| {
+            g.border_style = [BorderStyle::Solid; 4];
+            g.border_color = [Color::TRANSPARENT; 4];
+            g.background_color = Color::rgb(0, 128, 0);
+        });
         bs.ext.get_or_insert_with(Default::default).bg_clips_css = Some(vec!["border-area"]);
         let box_el = LayoutInputNode::element(2, "div", ComputedStyle { box_style: bs, ..Default::default() }, vec![]);
         let root = LayoutInputNode::element(1, "div", ComputedStyle::default().anonymous_block(), vec![box_el]);
@@ -361,14 +360,7 @@ mod tests {
         assert_eq!(fb.pixel(1, 1), Color::rgb(0, 128, 0), "border ring shows background");
         assert_eq!(fb.pixel(10, 10), Color::WHITE, "interior padding box is clipped out");
 
-        let mut tbs = BoxStyle {
-            display: Display::Block,
-            width: LengthOrAuto::px(40.0),
-            height: LengthOrAuto::px(20.0),
-            padding: Edges { left: LengthPercentage::Px(10.0), ..Default::default() },
-            background_color: Color::rgb(0, 0, 255),
-            ..Default::default()
-        };
+        let mut tbs = BoxStyle { display: Display::Block, width: LengthOrAuto::px(40.0), height: LengthOrAuto::px(20.0), padding: Edges { left: LengthPercentage::Px(10.0), ..Default::default() }, ..Default::default() }.with_paint(|g| g.background_color = Color::rgb(0, 0, 255));
         tbs.ext.get_or_insert_with(Default::default).bg_clips_css = Some(vec!["text"]);
         let mut tstyle = ComputedStyle { box_style: tbs, ..Default::default() };
         let inh = Arc::make_mut(&mut tstyle.inherited);

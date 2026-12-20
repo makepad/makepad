@@ -73,6 +73,12 @@ impl PartialEq for IdbKey {
 impl Eq for IdbKey {}
 
 pub fn encode_key(key: &IdbKey) -> Vec<u8> {
+    let mut out = Vec::new();
+    append_key(&mut out, key);
+    out
+}
+
+pub(crate) fn append_key(out: &mut Vec<u8>, key: &IdbKey) {
     fn escaped(out: &mut Vec<u8>, bytes: impl IntoIterator<Item = u8>) {
         for b in bytes {
             out.push(b);
@@ -83,26 +89,31 @@ pub fn encode_key(key: &IdbKey) -> Vec<u8> {
         out.extend([0, 0]);
     }
 
-    fn write_key(out: &mut Vec<u8>, key: &IdbKey) {
-        out.push(key.tag());
-        match key {
-            IdbKey::Number(n) | IdbKey::Date(n) => out.extend(sortable_bits(*n).to_be_bytes()),
-            IdbKey::String(s) => escaped(out, s.iter().flat_map(|u| u.to_be_bytes())),
-            IdbKey::Binary(bytes) => escaped(out, bytes.iter().copied()),
-            IdbKey::Array(items) => {
-                for item in items {
-                    write_key(out, item);
-                }
-                out.push(0);
+    out.push(key.tag());
+    match key {
+        IdbKey::Number(n) | IdbKey::Date(n) => out.extend(sortable_bits(*n).to_be_bytes()),
+        IdbKey::String(s) => escaped(out, s.iter().flat_map(|u| u.to_be_bytes())),
+        IdbKey::Binary(bytes) => escaped(out, bytes.iter().copied()),
+        IdbKey::Array(items) => {
+            for item in items {
+                append_key(out, item);
             }
+            out.push(0);
         }
     }
-    let mut out = Vec::new();
-    write_key(&mut out, key);
-    out
 }
 
 pub fn decode_key(mut bytes: &[u8]) -> Result<IdbKey, IdbError> {
+    let key = decode_key_prefix(&mut bytes)?;
+    if bytes.is_empty() {
+        Ok(key)
+    } else {
+        Err(IdbError::DataError)
+    }
+}
+
+/// Consume one prefix-free key, leaving the primary key of an index entry.
+pub fn decode_key_prefix(bytes: &mut &[u8]) -> Result<IdbKey, IdbError> {
     fn byte(src: &mut &[u8]) -> Result<u8, IdbError> {
         let (&first, rest) = src.split_first().ok_or(IdbError::DataError)?;
         *src = rest;
@@ -155,12 +166,7 @@ pub fn decode_key(mut bytes: &[u8]) -> Result<IdbKey, IdbError> {
             _ => Err(IdbError::DataError),
         }
     }
-    let key = read_key(&mut bytes, 0)?;
-    if bytes.is_empty() {
-        Ok(key)
-    } else {
-        Err(IdbError::DataError)
-    }
+    read_key(bytes, 0)
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

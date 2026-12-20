@@ -6,10 +6,10 @@ use crate::object::{IterKind, MapData, ObjectKind, PropFlags, SlotValue};
 use crate::value::{JsValue, ObjId};
 use crate::vm::{JsContext, Vm};
 use std::collections::hash_map::RandomState;
-use std::hash::{BuildHasher, Hash, Hasher};
+use std::hash::{BuildHasher, Hasher};
 
-const MAP: usize = 0;
-const SET: usize = 1;
+pub(super) const MAP: usize = 0;
+pub(super) const SET: usize = 1;
 const WEAK_MAP: usize = 2;
 const WEAK_SET: usize = 3;
 
@@ -33,9 +33,7 @@ fn install_one<const K: usize>(vm: &mut Vm, name: &str, extra: &[MethodDef]) {
     if K == MAP { methods(vm, ctor, &[("groupBy",2,group_by)]); }
     methods(vm, proto, &[("has",1,has::<K>), ("delete",1,delete::<K>)]);
     methods(vm, proto, extra);
-    let tag = vm.new_string(name);
-    let flags = PropFlags(PropFlags::CONFIGURABLE);
-    vm.define_value(proto, Atom::SYM_TO_STRING_TAG, tag, flags);
+    vm.define_tag(proto, name);
     if K <= SET {
         getter(vm, proto, Atom::SIZE, "get size", size::<K>);
         let key = vm.atoms.intern(if K == MAP { "entries" } else { "values" });
@@ -47,8 +45,7 @@ fn install_one<const K: usize>(vm: &mut Vm, name: &str, extra: &[MethodDef]) {
         }
         let iter = vm.realm.collection_iter_protos[K];
         methods(vm, iter, &[("next",0,iter_next::<K>)]);
-        let name = vm.new_string(&format!("{name} Iterator"));
-        vm.define_value(iter, Atom::SYM_TO_STRING_TAG, name, flags);
+        vm.define_tag(iter, &format!("{name} Iterator"));
     }
 }
 
@@ -87,10 +84,13 @@ fn construct<const K: usize>(cx: &mut JsContext<'_>, _: JsValue, args: &[JsValue
     Ok(obj)
 }
 
-fn receiver<const K: usize>(cx: &mut JsContext<'_>, this: JsValue) -> JsResult<ObjId> {
-    this.as_obj().filter(|o| matches!((K, &cx.vm.heap.obj(*o).kind),
+fn plain_receiver<const K: usize>(vm: &Vm, this: JsValue) -> Option<ObjId> {
+    this.as_obj().filter(|o| matches!((K, &vm.heap.obj(*o).kind),
         (MAP, ObjectKind::Map(_)) | (SET, ObjectKind::Set(_)) | (WEAK_MAP, ObjectKind::WeakMap(_)) | (WEAK_SET, ObjectKind::WeakSet(_))))
-        .ok_or_else(|| cx.vm.type_error("Incompatible collection receiver"))
+}
+
+fn receiver<const K: usize>(cx: &mut JsContext<'_>, this: JsValue) -> JsResult<ObjId> {
+    plain_receiver::<K>(cx.vm, this).ok_or_else(|| cx.vm.type_error("Incompatible collection receiver"))
 }
 
 /// `Map.groupBy(items, callback)`: the items of each key, in first-seen
@@ -105,8 +105,8 @@ fn group_by(cx: &mut JsContext<'_>, _: JsValue, args: &[JsValue]) -> JsResult<Js
     iterator::consume(cx, items, method, |cx, item, i| {
         let key = cx.call(callback, JsValue::UNDEFINED, &[item, JsValue::number(i as f64)])?;
         let key = canonical(key);
-        let group = match find(cx, map, key)? {
-            Some((_, group)) => group,
+        let group = match find(cx.vm, map, key) {
+            Some(group) => group,
             None => {
                 let group = JsValue::from_obj(cx.vm.new_array(Vec::new()));
                 table_insert(cx.vm, map, key, group);
@@ -143,20 +143,34 @@ pub(super) fn data_mut(vm: &mut Vm, id: ObjId) -> &mut MapData {
     match &mut vm.heap.obj_mut(id).kind { ObjectKind::Map(d) | ObjectKind::Set(d) => d, _ => unreachable!() }
 }
 
-/// SipHash under keys random per process: a table picks its bucket from the
+/// A hash under keys random per process: a table picks its bucket from the
 /// hash's low bits, so a script must not be able to aim keys at one bucket.
+/// Strings and BigInts take SipHash over their contents; a number, object,
+/// symbol or other one-word key takes a keyed folded multiply.
 fn hash(vm: &Vm, key: JsValue) -> u64 {
-    static KEYS: std::sync::OnceLock<RandomState> = std::sync::OnceLock::new();
-    let mut h = KEYS.get_or_init(RandomState::new).build_hasher();
-    if let Some(s) = key.as_str_id() { vm.js_str(s).hash_utf16(&mut h); }
-    else if let Some(n) = key.as_number() { (if n == 0.0 { 0 } else { n.to_bits() }).hash(&mut h); }
-    else if let Some(b) = vm.bigint_of(key) { b.hash(&mut h); }
-    else { key.bits().hash(&mut h); }
-    h.finish()
+    static KEYS: std::sync::OnceLock<(RandomState, u64, u64)> = std::sync::OnceLock::new();
+    let (state, seed, factor) = KEYS.get_or_init(|| {
+        let state = RandomState::new();
+        let (seed, factor) = (state.hash_one(0u8), state.hash_one(1u8) | 1);
+        (state, seed, factor)
+    });
+    let word = if let Some(n) = key.as_number() {
+        if n == 0.0 { 0 } else { n.to_bits() }
+    } else if let Some(s) = key.as_str_id() {
+        let mut h = state.build_hasher();
+        vm.js_str(s).hash_utf16(&mut h);
+        return h.finish();
+    } else if let Some(b) = vm.bigint_of(key) {
+        return state.hash_one(b);
+    } else {
+        key.bits()
+    };
+    let product = u128::from(word ^ seed) * u128::from(*factor);
+    (product as u64) ^ ((product >> 64) as u64)
 }
 
 fn position(vm: &Vm, id: ObjId, key: JsValue, hash: u64) -> Option<usize> {
-    data(vm, id).find(hash, |k| vm.same_value_zero(k, key))
+    data(vm, id).find(hash, |k| k == key || vm.same_value_zero(k, key))
 }
 
 pub(super) fn table_has(vm: &Vm, id: ObjId, key: JsValue) -> bool {
@@ -184,18 +198,17 @@ pub(super) fn table_delete(vm: &mut Vm, id: ObjId, key: JsValue) -> bool {
     true
 }
 
-fn find(cx: &mut JsContext<'_>, obj: ObjId, key: JsValue) -> JsResult<Option<(usize, JsValue)>> {
-    match &cx.vm.heap.obj(obj).kind {
+fn find(vm: &Vm, obj: ObjId, key: JsValue) -> Option<JsValue> {
+    match &vm.heap.obj(obj).kind {
         ObjectKind::WeakMap(pairs) => {
-            if !can_be_held_weakly(cx.vm, key) { return Ok(None); }
-            Ok(pairs.get(&key).map(|&v| (0, v)))
+            if !can_be_held_weakly(vm, key) { return None; }
+            pairs.get(&key).copied()
         }
         ObjectKind::WeakSet(keys) => {
-            if !can_be_held_weakly(cx.vm, key) { return Ok(None); }
-            Ok(keys.contains(&key).then_some((0, key)))
+            if !can_be_held_weakly(vm, key) { return None; }
+            keys.contains(&key).then_some(key)
         }
-        _ => Ok(position(cx.vm, obj, key, hash(cx.vm, key))
-            .and_then(|i| data(cx.vm, obj).entries[i].map(|(_,v)| (i,v)))),
+        _ => position(vm, obj, key, hash(vm, key)).and_then(|i| data(vm, obj).entries[i].map(|(_,v)| v)),
     }
 }
 
@@ -226,7 +239,7 @@ fn get_or_insert<const K: usize, const COMPUTED: bool>(cx: &mut JsContext<'_>, t
     let (key, mut value) = (canonical(arg(args,0)), arg(args,1));
     if K == WEAK_MAP && !can_be_held_weakly(cx.vm, key) { return Err(cx.vm.type_error("Invalid weak collection key")); }
     if COMPUTED && !cx.vm.is_callable(value) { return Err(cx.vm.type_error("Callback must be a function")); }
-    if let Some((_, found)) = find(cx, id, key)? { return Ok(found); }
+    if let Some(found) = find(cx.vm, id, key) { return Ok(found); }
     if COMPUTED {
         value = cx.call(value, JsValue::UNDEFINED, &[key])?;
         cx.root(value);
@@ -235,14 +248,22 @@ fn get_or_insert<const K: usize, const COMPUTED: bool>(cx: &mut JsContext<'_>, t
     Ok(value)
 }
 
-fn has<const K: usize>(cx: &mut JsContext<'_>, this: JsValue, args: &[JsValue]) -> JsResult<JsValue> {
-    let id = receiver::<K>(cx,this)?;
-    Ok(JsValue::from_bool(find(cx,id,arg(args,0))?.is_some()))
+pub(super) fn plain_has<const K: usize>(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> Option<JsValue> {
+    let id = plain_receiver::<K>(vm, this)?;
+    Some(JsValue::from_bool(find(vm, id, arg(args, 0)).is_some()))
 }
 
-fn get<const K: usize>(cx: &mut JsContext<'_>, this: JsValue, args: &[JsValue]) -> JsResult<JsValue> {
-    let id = receiver::<K>(cx,this)?;
-    Ok(find(cx,id,arg(args,0))?.map_or(JsValue::UNDEFINED, |(_,v)| v))
+pub(super) fn has<const K: usize>(cx: &mut JsContext<'_>, this: JsValue, args: &[JsValue]) -> JsResult<JsValue> {
+    plain_has::<K>(cx.vm, this, args).ok_or_else(|| cx.vm.type_error("Incompatible collection receiver"))
+}
+
+pub(super) fn plain_get<const K: usize>(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> Option<JsValue> {
+    let id = plain_receiver::<K>(vm, this)?;
+    Some(find(vm, id, arg(args, 0)).unwrap_or(JsValue::UNDEFINED))
+}
+
+pub(super) fn get<const K: usize>(cx: &mut JsContext<'_>, this: JsValue, args: &[JsValue]) -> JsResult<JsValue> {
+    plain_get::<K>(cx.vm, this, args).ok_or_else(|| cx.vm.type_error("Incompatible collection receiver"))
 }
 
 fn delete<const K: usize>(cx: &mut JsContext<'_>, this: JsValue, args: &[JsValue]) -> JsResult<JsValue> {

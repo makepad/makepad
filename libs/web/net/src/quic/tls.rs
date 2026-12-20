@@ -16,7 +16,8 @@ use super::{
 use makepad_network::os_random;
 use makepad_os_net::{
     crypto::*,
-    tls13::{parse_new_session_ticket, TlsClientConfig, TlsError, TlsServerConfig, TlsSessionTicket},
+    tls13::{ech_grease, parse_new_session_ticket, TlsClientConfig, TlsError, TlsHelloProfile, TlsServerConfig,
+        TlsSessionTicket, X25519MlKem768, EXT_APPLICATION_SETTINGS_NEW, GROUP_X25519MLKEM768},
     tls13_verify::{
         certificate_verify_content, verify_certificate_verify, verify_server_chain, HashBuf, TranscriptHash,
     },
@@ -42,10 +43,13 @@ pub(super) struct Tls {
     suite: Suite,
     random: [u8; 32],
     eph_x25519: [u8; 32],
+    hybrid: Option<X25519MlKem768>,
     eph_p256: [u8; 32],
     eph_p384: [u8; 48],
     group: u16,
     retried: bool,
+    /// The server took part in ALPS, so the client's settings go out ahead of its Finished.
+    alps: bool,
     #[cfg(test)]
     pub(super) prefer_group: Option<u16>,
     local_parameters: Vec<u8>,
@@ -85,7 +89,7 @@ impl Tls {
             role,
             stage: Stage::Hello,
             suite: Suite::Aes128,
-            random, eph_x25519, eph_p256, eph_p384, group: 29, retried: false,
+            random, eph_x25519, hybrid: None, eph_p256, eph_p384, group: 29, retried: false, alps: false,
             #[cfg(test)]
             prefer_group: None,
             local_parameters: params,
@@ -117,6 +121,10 @@ impl Tls {
         Self::new(Role::Server(cfg), params)
     }
     pub fn suite(&self) -> Suite { self.suite }
+    /// A client that has the shape of Chromium's on the wire.
+    pub fn chromium(&self) -> bool {
+        matches!(&self.role, Role::Client(cfg) if cfg.hello_profile == TlsHelloProfile::Chromium)
+    }
 
     #[cfg(test)]
     pub(super) fn issue_test_ticket(&mut self) -> Result<TlsSessionTicket> {
@@ -133,7 +141,7 @@ impl Tls {
         Ok(TlsSessionTicket {
             ticket: b"quic ticket".to_vec(),
             psk: makepad_os_net::tls13::derive_resumption_psk(&self.resumption_master, suite, &[7]),
-            suite, age_add: 42, lifetime_secs: 600, received_at: std::time::Instant::now(), alpn: Some(b"h3".to_vec()),
+            suite, age_add: 42, lifetime_secs: 600, received_at: std::time::Instant::now(), received_unix_ms: None, alpn: Some(b"h3".to_vec()),
         })
     }
 
@@ -171,15 +179,25 @@ impl Tls {
 
     fn send_client_hello(&mut self, cookie: Option<&[u8]>) -> Result<()> {
         let Role::Client(cfg) = &self.role else { return Err(invalid("expected TLS client")); };
-        let hello = client_hello(&self.random, self.group, &self.public_share(), cfg, &self.local_parameters,
+        let hybrid = if !self.retried && cfg.hello_profile == TlsHelloProfile::Chromium {
+            let mut seed = [0; 32];
+            os_random(&mut seed)?;
+            let (offer, key) = X25519MlKem768::offer(&seed);
+            self.hybrid = Some(offer);
+            Some(key)
+        } else { None };
+        let ech = self.chromium().then(|| ech_grease(&self.eph_p256)).unwrap_or_default();
+        let hello = client_hello(&self.random, self.group, &self.public_share(), hybrid.as_deref(), &ech, cfg, &self.local_parameters,
             cookie, self.retried.then_some(&self.transcript))?;
         self.transcript.update(&hello);
         self.writes.push((0, hello));
         Ok(())
     }
 
-    fn agreement(&mut self, peer: &[u8], psk: Option<HashBuf>) -> Result<()> {
+    fn shared_secret(&mut self, peer: &[u8]) -> Result<Vec<u8>> {
+        let hybrid = self.hybrid.take();
         let shared = match self.group {
+            GROUP_X25519MLKEM768 => hybrid.ok_or(TlsError::IllegalParameter)?.finish(peer)?,
             29 => {
                 let key = x25519(&self.eph_x25519, peer.try_into().map_err(|_| invalid("invalid X25519 share"))?);
                 if key == [0; 32] { return Err(TlsError::IllegalParameter.into()); }
@@ -191,6 +209,10 @@ impl Tls {
                 .ok_or(TlsError::IllegalParameter)?.to_vec(),
             _ => return Err(invalid("unsupported group")),
         };
+        Ok(shared)
+    }
+
+    fn agreement(&mut self, shared: &[u8], psk: Option<HashBuf>) {
         self.eph_x25519.fill(0);
         self.eph_p256.fill(0);
         self.eph_p384.fill(0);
@@ -200,12 +222,11 @@ impl Tls {
         self.resumed = psk.is_some();
         let early = t.hkdf_extract(zero.as_slice(), psk.as_ref().map_or(zero.as_slice(), HashBuf::as_slice));
         let derived = t.derive_secret(&early, "derived", &empty);
-        let hs = t.hkdf_extract(derived.as_slice(), &shared);
+        let hs = t.hkdf_extract(derived.as_slice(), shared);
         let h = self.hash();
         self.handshake = [t.derive_secret(&hs, "c hs traffic", &h), t.derive_secret(&hs, "s hs traffic", &h)];
         self.master = t.hkdf_extract(t.derive_secret(&hs, "derived", &empty).as_slice(), zero.as_slice());
         self.install(1, self.handshake[0], self.handshake[1]);
-        Ok(())
     }
     fn app_keys(&mut self) {
         let (t, h) = (self.suite.tls(), self.hash());
@@ -262,9 +283,16 @@ impl Tls {
                     return self.send(0, 2, &hrr);
                 };
                 self.peer = Some(params);
-                let body = server_hello(&self.random, self.group, Some(&self.public_share()), hello.session, self.suite, psk.is_some())?;
+                let (response, shared) = if self.group == GROUP_X25519MLKEM768 {
+                    let mut seed = [0; 32];
+                    os_random(&mut seed)?;
+                    X25519MlKem768::accept(&seed, peer_key)?
+                } else {
+                    (self.public_share(), self.shared_secret(peer_key)?)
+                };
+                let body = server_hello(&self.random, self.group, Some(&response), hello.session, self.suite, psk.is_some())?;
                 self.send(0, 2, &body)?;
-                self.agreement(peer_key, psk)?;
+                self.agreement(&shared, psk);
                 let mut exts = Vec::new();
                 ext(&mut exts, 16, H3)?;
                 ext(&mut exts, 57, &self.local_parameters)?;
@@ -294,17 +322,21 @@ impl Tls {
             (Stage::Hello, Role::Client(cfg), 0, 2) => {
                 let hello = parse_hello(b, false, None)?;
                 if hello.is_hrr {
-                    if self.retried || self.group == hello.group || !matches!(hello.group, 29 | 23 | 24) {
+                    if self.retried || !matches!(hello.group, 23 | 24) {
                         return Err(invalid("invalid HelloRetryRequest"));
                     }
                     cfg.resumption_ticket = cfg.resumption_ticket.take()
                         .filter(|t| t.suite.hash_len() == hello.suite.tls().hash_len());
                     self.suite = hello.suite;
                     self.retried = true;
+                    self.hybrid = None;
                     self.group = hello.group;
                     self.transcript.reset_for_hrr(self.suite.tls());
                     self.transcript.update(message);
                     return self.send_client_hello(hello.cookie);
+                }
+                if self.hybrid.is_some() && hello.group == GROUP_X25519MLKEM768 {
+                    self.group = hello.group;
                 }
                 if self.retried && hello.suite != self.suite || hello.group != self.group {
                     return Err(TlsError::IllegalParameter.into());
@@ -316,10 +348,11 @@ impl Tls {
                 };
                 self.select(hello.suite);
                 self.transcript.update(message);
-                self.agreement(hello.key.ok_or(TlsError::IllegalParameter)?, psk)?;
+                let shared = self.shared_secret(hello.key.ok_or(TlsError::IllegalParameter)?)?;
+                self.agreement(&shared, psk);
                 self.stage = Stage::Extensions;
             }
-            (Stage::Extensions, Role::Client(_), 1, 8) => {
+            (Stage::Extensions, Role::Client(cfg), 1, 8) => {
                 let e = extensions(&mut b, false)?;
                 // RFC 9001 §8: ALPN h3 and the transport parameters; a server may add others
                 // (early_data, record_size_limit, ...), which this client does not use.
@@ -328,6 +361,7 @@ impl Tls {
                 }
                 let params = e.get(&57).ok_or_else(|| invalid("missing server transport parameters"))?;
                 self.peer = Some(TransportParams::decode(params, scid, Some(original), retry)?);
+                self.alps = cfg.hello_profile == TlsHelloProfile::Chromium && e.contains_key(&EXT_APPLICATION_SETTINGS_NEW);
                 self.transcript.update(message);
                 self.stage = if self.resumed { Stage::Finished } else { Stage::Certificate };
             }
@@ -350,6 +384,9 @@ impl Tls {
                     list(&mut entries, 2)?;
                 }
                 verify_server_chain(&chain, cfg)?;
+                if matches!(cfg.verify, makepad_os_net::tls13::TlsVerifyMode::WebPki { .. }) {
+                    crate::tls_stream::trust::validate(&chain)?;
+                }
                 self.leaf = chain.remove(0);
                 self.transcript.update(message);
                 self.stage = Stage::Verify;
@@ -365,6 +402,12 @@ impl Tls {
                 self.transcript.update(message);
                 self.stage = Stage::Finished;
             }
+            #[cfg(test)]
+            (Stage::Finished, Role::Server(_), 1, 8) => {
+                assert_eq!(b, [0, 4, 0x44, 0xcd, 0, 0]);
+                self.alps = true;
+                self.transcript.update(message);
+            }
             (Stage::Finished, _, 1, 20) => {
                 let client = matches!(self.role, Role::Client(_));
                 if !constant_time_eq(b, self.finished(client).as_slice()) {
@@ -373,6 +416,14 @@ impl Tls {
                 self.transcript.update(message);
                 if client {
                     self.app_keys();
+                    if self.alps {
+                        // Chromium has no HTTP/3 settings to send this way.
+                        let mut settings = Vec::new();
+                        ext(&mut settings, EXT_APPLICATION_SETTINGS_NEW, &[])?;
+                        let mut body = Vec::new();
+                        push(&mut body, 2, &settings)?;
+                        self.send(1, 8, &body)?;
+                    }
                     let fin = self.finished(false);
                     self.send(1, 20, fin.as_slice())?;
                 }
@@ -397,18 +448,18 @@ mod tests {
 
     #[test]
     fn quic_client_hello_includes_grease_p256_p384_and_browser_extensions() -> Result<()> {
-        use makepad_os_net::tls13::TlsHelloProfile;
         let key = p256_key_from_secret(&[7; 32]).unwrap();
         let cert = build_p256_x509_cert(&key, "localhost", None);
         let cfg = TlsServerConfig { key_x963: key, cert_der: cert.clone() };
         let p = TransportParams::browser();
         let grease = |v: u16| v & 0x0f0f == 0x0a0a && v >> 8 == v & 0xff;
-        for (group, profile) in [(23, TlsHelloProfile::Safari), (24, TlsHelloProfile::Chromium)] {
+        for (group, profile) in [(23, TlsHelloProfile::Safari), (24, TlsHelloProfile::Chromium),
+            (29, TlsHelloProfile::Chromium), (GROUP_X25519MLKEM768, TlsHelloProfile::Chromium)] {
             let mut cc = TlsClientConfig::pinned(Some("localhost".into()), sha256(&cert));
             cc.hello_profile = profile;
             crate::tls_stream::apply_browser_tls_compress(&mut cc);
-            let mut client = Tls::client(cc, p.encode(b"client", None, None)?)?;
-            let mut server = Tls::server(cfg.clone(), p.encode(b"server", Some(b"original"), None)?)?;
+            let mut client = Tls::client(cc, p.encode_client(b"client", profile)?)?;
+            let mut server = Tls::server(cfg.clone(), p.encode_server(b"server", b"original", None)?)?;
             server.prefer_group = Some(group);
             server.force_suite = Some(Suite::Aes256);
             let mut flights = Vec::new();
@@ -418,33 +469,54 @@ mod tests {
                         let mut b = &m[4..];
                         let random = take(&mut b, 34)?.to_vec();
                         assert!(list(&mut b, 1)?.is_empty());
+                        // Chromium has no GREASE here, and an extension set of its own.
+                        let chromium = profile == TlsHelloProfile::Chromium;
                         let mut suites = list(&mut b, 2)?;
-                        assert!(grease(num(&mut suites)?));
+                        assert!(chromium || grease(num(&mut suites)?));
                         assert_eq!(suites, [0x13, 1, 0x13, 2, 0x13, 3]);
                         assert_eq!(list(&mut b, 1)?, [0]);
                         let mut wire = b;
                         let mut exts = list(&mut wire, 2)?;
                         let mut ids = Vec::new();
                         while !exts.is_empty() { ids.push(num(&mut exts)?); list(&mut exts, 2)?; }
-                        assert!(grease(ids[0]) && grease(*ids.last().unwrap()) && ids.first() != ids.last());
                         let e = extensions(&mut b, true)?;
-                        assert_eq!(e[&ids[0]], &[] as &[u8]);
-                        assert_eq!(e[ids.last().unwrap()], [0]);
-                        assert_eq!(e[&5], [1, 0, 0, 0, 0]);
-                        assert!(e[&18].is_empty() && e[&35].is_empty());
-                        assert_eq!(e[&13], [0, 16, 4, 3, 8, 4, 4, 1, 5, 3, 8, 5, 5, 1, 8, 6, 6, 1]);
-                        assert_eq!(e[&27], [2, 0, if profile == TlsHelloProfile::Safari { 1 } else { 2 }]);
                         let mut versions = &e[&43][1..];
-                        assert!(grease(num(&mut versions)?));
-                        assert_eq!(versions, [3, 4]);
                         let mut groups = &e[&10][2..];
-                        let g = num(&mut groups)?;
-                        assert!(grease(g));
-                        assert_eq!(groups, [0, 29, 0, 23, 0, 24]);
                         let mut shares = &e[&51][2..];
-                        assert_eq!(num(&mut shares)?, g);
-                        assert_eq!(list(&mut shares, 2)?, [0]);
+                        if chromium {
+                            let mut sorted = ids.clone();
+                            sorted.sort();
+                            assert_eq!(sorted, [0, 10, 13, 16, 27, 43, 45, 51, 57, 0x44cd, 0xca34, 0xfe0d]);
+                            assert_eq!(e[&13], [0, 18, 4, 3, 8, 4, 4, 1, 5, 3, 8, 5, 5, 1, 8, 6, 6, 1, 2, 1]);
+                            assert_eq!((e[&0x44cd], e[&0xca34]), (H3, &[0, 0][..]));
+                            assert!(e[&0xfe0d].starts_with(&[0, 0, 1, 0, 1]));
+                            assert_eq!(num(&mut groups)?, GROUP_X25519MLKEM768);
+                        } else {
+                            assert!(grease(ids[0]) && grease(*ids.last().unwrap()) && ids.first() != ids.last());
+                            assert_eq!(e[&ids[0]], &[] as &[u8]);
+                            assert_eq!(e[ids.last().unwrap()], [0]);
+                            assert_eq!(e[&5], [1, 0, 0, 0, 0]);
+                            assert!(e[&18].is_empty() && e[&35].is_empty());
+                            assert_eq!(e[&13], [0, 16, 4, 3, 8, 4, 4, 1, 5, 3, 8, 5, 5, 1, 8, 6, 6, 1]);
+                            assert!(grease(num(&mut versions)?));
+                            let g = num(&mut groups)?;
+                            assert!(grease(g));
+                            assert_eq!(num(&mut shares)?, g);
+                            assert_eq!(list(&mut shares, 2)?, [0]);
+                        }
+                        assert_eq!(e[&27], [2, 0, if chromium { 2 } else { 1 }]);
+                        assert_eq!(versions, [3, 4]);
+                        assert_eq!(groups, [0, 29, 0, 23, 0, 24]);
+                        let hybrid = if chromium && flights.is_empty() {
+                            assert_eq!(num(&mut shares)?, GROUP_X25519MLKEM768);
+                            let hybrid = list(&mut shares, 2)?;
+                            assert_eq!(hybrid.len(), 1216);
+                            Some(&hybrid[1184..])
+                        } else { None };
                         assert_eq!(num(&mut shares)?, if flights.is_empty() { 29 } else { group });
+                        let key = list(&mut shares, 2)?;
+                        assert_ne!(hybrid, Some(key));
+                        assert!(shares.is_empty());
                         flights.push((random, ids));
                     }
                     server.receive(level, &m, b"client", b"original", None)?;
@@ -453,10 +525,39 @@ mod tests {
                     client.receive(level, &m, b"server", b"original", None)?;
                 }
             }
-            assert_eq!(flights.len(), 2);
-            assert_eq!(flights[0], flights[1], "HRR retains random, GREASE and extension order");
+            if matches!(group, 23 | 24) {
+                assert_eq!(flights.len(), 2);
+                assert_eq!(flights[0], flights[1], "HRR retains random, GREASE and extension order");
+            } else {
+                assert_eq!(flights.len(), 1);
+            }
             assert!(client.complete() && server.complete());
             assert_eq!((client.group, server.group), (group, group));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn chromium_answers_alps_before_its_finished() -> Result<()> {
+        let key = p256_key_from_secret(&[7; 32]).unwrap();
+        let cert = build_p256_x509_cert(&key, "localhost", None);
+        let p = TransportParams::browser();
+        for profile in [TlsHelloProfile::Chromium, TlsHelloProfile::Safari] {
+            let mut cc = TlsClientConfig::pinned(Some("localhost".into()), sha256(&cert));
+            cc.hello_profile = profile;
+            let mut client = Tls::client(cc, p.encode_client(b"client", profile)?)?;
+            let cfg = TlsServerConfig { key_x963: key, cert_der: cert.clone() };
+            let mut server = Tls::server(cfg, p.encode_server(b"server", b"original", None)?)?;
+            if profile == TlsHelloProfile::Chromium {
+                // An HTTP/3 SETTINGS frame, which the control stream repeats.
+                ext(&mut server.extra_extensions, EXT_APPLICATION_SETTINGS_NEW, &[4, 2, 1, 0])?;
+            }
+            for _ in 0..2 {
+                for (level, m) in std::mem::take(&mut client.writes) { server.receive(level, &m, b"client", b"original", None)?; }
+                for (level, m) in std::mem::take(&mut server.writes) { client.receive(level, &m, b"server", b"original", None)?; }
+            }
+            assert!(client.complete() && server.complete());
+            assert_eq!(server.alps, profile == TlsHelloProfile::Chromium);
         }
         Ok(())
     }
@@ -470,14 +571,14 @@ mod tests {
         let client_cfg = TlsClientConfig::pinned(Some("localhost".into()), sha256(&cert));
         let (cid, sid, original) = (&b"client"[..], &b"server"[..], &b"original"[..]);
         let params = TransportParams::default();
-        let mut client = Tls::client(client_cfg, params.encode(cid, None, None)?)?;
+        let mut client = Tls::client(client_cfg, params.encode_client(cid, TlsHelloProfile::Safari)?)?;
         let hello = &client.writes[0].1;
         assert_eq!(&hello[39..41], &[0, 8]);
         assert_eq!(hello[41] & 15, 10);
         assert_eq!(hello[42], hello[41]);
         assert_eq!(&hello[43..49], &[0x13, 1, 0x13, 2, 0x13, 3]);
         assert!(hello.windows(6).any(|w| w == [0, 45, 0, 2, 1, 1]), "psk_key_exchange_modes psk_dhe_ke");
-        let mut server = Tls::server(TlsServerConfig { cert_der: cert, key_x963: key }, params.encode(sid, Some(original), None)?)?;
+        let mut server = Tls::server(TlsServerConfig { cert_der: cert, key_x963: key }, params.encode_server(sid, original, None)?)?;
         server.force_suite = Some(Suite::Aes256);
         ext(&mut server.extra_extensions, 42, &[])?;
         ext(&mut server.extra_extensions, 28, &[0x40, 0x01])?;

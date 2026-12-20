@@ -107,7 +107,12 @@ fn line_baseline(line: &crate::paintable::FragLine, style: &ComputedStyle) -> f3
 /// same order, so the view also reports where its static anchor falls.
 pub(crate) fn inline_measurement_box<'a>(ctx: &mut Ctx, b: &BoxNode<'a>, inline: Option<f32>, block: Option<f32>,
     keep_out_of_flow: bool, sized: &[LaidOutAtom]) -> Option<BoxNode<'a>> {
-    let mut view = BoxNode::new(BoxKind::Block, b.style.clone(), b.id, b.order, false);
+    // A row with orthogonal atoms still aligns within its ruby column.
+    let kind = match &b.kind {
+        BoxKind::RubyLevel(side, tabs) => BoxKind::RubyLevel(*side, tabs.clone()),
+        _ => BoxKind::Block,
+    };
+    let mut view = BoxNode::new(kind, b.style.clone(), b.id, b.order, false);
     view.inline_content = true;
     view.first_formatted_line = b.first_formatted_line;
     view.anon_ellipsize = b.anon_ellipsize;
@@ -122,11 +127,11 @@ pub(crate) fn inline_measurement_box<'a>(ctx: &mut Ctx, b: &BoxNode<'a>, inline:
                 let cs = &child.style.box_style;
                 let e = crate::bfc::box_edges(&child.style, inline.unwrap_or(0.0));
                 let empty = matches!(child.kind, BoxKind::Block) && child.inline.is_empty()
-                    && child.children.is_empty() && cs.aspect_ratio.effective(None).is_none();
+                    && child.children.is_empty() && cs.limits.aspect_ratio.effective(None).is_none();
                 let definite = |size, min, max, base, pb| {
-                    let v = content_size(size, base, pb, cs.box_sizing)
+                    let v = content_size(size, base, pb, cs.limits.box_sizing)
                         .or_else(|| (empty && matches!(size, LengthOrAuto::Auto)).then_some(0.0))?;
-                    let (lo, hi) = min_max(min, max, base, pb, cs.box_sizing);
+                    let (lo, hi) = min_max(min, max, base, pb, cs.limits.box_sizing);
                     Some(clamp(v, lo, hi) + pb)
                 };
                 let laid_out = matches!(item, InlineItem::Atomic(_))
@@ -137,33 +142,50 @@ pub(crate) fn inline_measurement_box<'a>(ctx: &mut Ctx, b: &BoxNode<'a>, inline:
                     let size = crate::sizing::replaced_used_size(ctx, child, block, inline);
                     (size.width + e.pb_width(), size.height + e.pb_height())
                 } else {
-                    (definite(&cs.width, &cs.min_width, &cs.max_width, block, e.pb_width())?,
-                     definite(&cs.height, &cs.min_height, &cs.max_height, inline, e.pb_height())?)
+                    (definite(&cs.width, &cs.limits.min_width, &cs.limits.max_width, block, e.pb_width())?,
+                     definite(&cs.height, &cs.limits.min_height, &cs.limits.max_height, inline, e.pb_height())?)
                 };
                 let mut style = child.style.anonymous_block();
                 let p = &mut style.box_style;
                 p.width = LengthOrAuto::px(h);
                 p.height = LengthOrAuto::px(w);
                 let owner: &ComputedStyle = owners.last().copied().unwrap_or(&b.style);
-                // An orthogonal atom has no baseline on this axis either (CSS Align 3 §9.1), nor
-                // does a scroll container (CSS 2.1 §10.8.1).
+                // An orthogonal atom has no baseline on this axis (CSS Align 3 §9.1).
                 let orthogonal = !child.style.inherited.writing_mode().is_vertical();
-                let no_baseline = empty || orthogonal || cs.is_scroll_container();
+                let no_baseline = empty || orthogonal;
                 let over_left = ws.mode == WritingMode::SidewaysLr;
-                let lm = line_margins(ws, e.margin);
+                let mut lm = line_margins(ws, e.margin);
+                // Floats are projected outside any line. Their top edge is block-start,
+                // which is line-under in vertical-lr.
+                if matches!(item, InlineItem::Float(_)) && ws.mode == WritingMode::VerticalLr {
+                    std::mem::swap(&mut lm.top, &mut lm.bottom);
+                }
                 let under = lm.bottom;
                 let exported = laid_out.and_then(|a| a.baseline).filter(|_| !no_baseline)
                     .map(|x| if over_left { w - x } else { x });
+                // Keep the requested baseline and shift for the line breaker. Synthesize
+                // a central baseline only for an unresolved default alignment.
+                if let Some(ext) = &cs.ext {
+                    for id in [PropId::AlignmentBaseline, PropId::BaselineShift] {
+                        if let Some(value) = ext.extra(id) {
+                            p.ext.get_or_insert_with(Default::default).set_extra(id, Some(value.to_owned()));
+                        }
+                    }
+                }
                 let central = !alphabetic_baseline(owner);
-                p.vertical_align = match (cs.vertical_align, exported) {
+                let explicit = crate::ifc::inline_align::alignment(&child.style, owner);
+                p.misc_mut().vertical_align = match (cs.misc.vertical_align, exported) {
+                    (makepad_web_css::VerticalAlign::Baseline, _) if explicit.is_some() && explicit != Some("alphabetic") => {
+                        makepad_web_css::VerticalAlign::Baseline
+                    }
                     (makepad_web_css::VerticalAlign::Baseline, Some(x)) => {
                         // Raise the margin box's line-under edge so the exported baseline sits on
                         // the line's central or alphabetic baseline.
                         let metrics = crate::inline_segs::font_info(ctx, owner);
-                        let target = if central { (metrics.above - metrics.below) * 0.5 } else { 0.0 };
+                        let target = if central && explicit.is_none() { (metrics.above - metrics.below) * 0.5 } else { 0.0 };
                         makepad_web_css::VerticalAlign::Length(target - under - x)
                     }
-                    (makepad_web_css::VerticalAlign::Baseline, None) if central
+                    (makepad_web_css::VerticalAlign::Baseline, None) if central && explicit.is_none()
                         && (no_baseline || laid_out.is_some() || matches!(child.kind, BoxKind::Replaced(_))) => {
                         // Project a synthesized central baseline onto the line breaker's
                         // alphabetic baseline. Both the line strut and the atomic margin
@@ -177,6 +199,11 @@ pub(crate) fn inline_measurement_box<'a>(ctx: &mut Ctx, b: &BoxNode<'a>, inline:
                     [lm.top, lm.right, lm.bottom, lm.left].map(LengthOrAuto::px);
                 p.float = cs.float;
                 p.clear = cs.clear;
+                // The line breaker also needs the raise above the first line, independent
+                // of the size and margins of the projected float.
+                if let Some(value) = cs.ext.as_ref().and_then(|e| e.extra(PropId::InitialLetter)) {
+                    p.ext.get_or_insert_with(Default::default).set_extra(PropId::InitialLetter, Some(value.to_owned()));
+                }
                 let projected = BoxNode::new(BoxKind::Block, style.into(), child.id, child.order, true);
                 if matches!(item, InlineItem::Float(_)) { InlineItem::Float(projected) } else { InlineItem::Atomic(projected) }
             }
@@ -242,7 +269,7 @@ pub(crate) fn tab_runs(ctx: &mut Ctx, b: &BoxNode<'_>, view: &BoxNode<'_>, lines
     let full = if view.anon_ellipsize || crate::line_ellipsis::clips_inline_axis(&view.style) {
         let mut full = inline_measurement_box(ctx, b, Some(inline), block, true, sized)?;
         let mut style = (*full.style).clone();
-        style.box_style.text_overflow = makepad_web_css::TextOverflow::Clip;
+        style.box_style.misc_mut().text_overflow = makepad_web_css::TextOverflow::Clip;
         (full.style, full.anon_ellipsize) = (std::sync::Arc::new(style), false);
         Some(crate::ifc::layout_inline(ctx, &full, inline, None, &mut FloatContext::default(), Point::ZERO).lines)
     } else {
@@ -281,11 +308,10 @@ pub(crate) struct LaidOutAtom {
 }
 
 impl LaidOutAtom {
-    /// Inline-flex, inline-grid and inline-table export their first baseline; other
-    /// atomic inlines their last (CSS 2.1 §10.8.1, CSS Align 3 §9.1).
     pub(crate) fn of(f: &Frag<'_>, b: &BoxNode<'_>) -> Self {
-        let first = matches!(b.kind, BoxKind::Flex | BoxKind::Grid | BoxKind::Table);
-        Self { order: b.order, size: f.size, baseline: vertical_line_baseline(f, Some(b), None, first) }
+        let baseline = crate::ifc::inline_align::baseline_source(b)
+            .and_then(|first| vertical_line_baseline(f, Some(b), None, first));
+        Self { order: b.order, size: f.size, baseline }
     }
 }
 
@@ -331,8 +357,10 @@ pub(crate) fn lay_out_atoms<'a>(ctx: &mut Ctx, b: &'a BoxNode<'a>, inline: Optio
 #[allow(clippy::type_complexity)]
 fn lines_view<'a>(ctx: &mut Ctx, b: &BoxNode<'a>, e: &BoxEdges, cb_h: Option<f32>, definite: Option<f32>,
     block: Option<f32>, inline_only: bool) -> Option<(Option<BoxNode<'a>>, [Option<f32>; 2], (f32, f32))> {
+    // A multicol's block size comes from balancing its columns. Reflowing
+    // its text over the entire inline size would replace that measurement.
     if !b.inline_content || !matches!(b.kind, BoxKind::Block) || !b.style.inherited.writing_mode().is_vertical()
-        || b.style.box_style.is_query_container()
+        || b.style.box_style.is_size_container() || (!inline_only && crate::multicol::is_multicol(b))
     {
         return None;
     }
@@ -350,7 +378,7 @@ fn lines_view<'a>(ctx: &mut Ctx, b: &BoxNode<'a>, e: &BoxEdges, cb_h: Option<f32
 /// gives them, but over atoms sized on the inline axis alone ([`lay_out_atoms`]).
 pub(crate) fn intrinsic_lines(ctx: &mut Ctx, b: &BoxNode<'_>, block: Option<f32>) -> (f32, f32) {
     let (bs, e) = (&b.style.box_style, crate::bfc::box_edges(&b.style, 0.0));
-    let definite = content_size(&bs.height, None, e.pb_height(), bs.box_sizing);
+    let definite = content_size(&bs.height, None, e.pb_height(), bs.limits.box_sizing);
     lines_view(ctx, b, &e, None, definite, block, true).map_or_else(|| crate::inline_segs::intrinsic_inline(ctx, b), |v| v.2)
 }
 
@@ -363,7 +391,7 @@ impl VerticalItem {
         available_h: f32, stretch: Option<f32>, block: Option<f32>) -> Option<Self> {
         let bs = &b.style.box_style;
         let pb = e.pb_height();
-        let definite = content_size(&bs.height, cb_h, pb, bs.box_sizing).or(stretch);
+        let definite = content_size(&bs.height, cb_h, pb, bs.limits.box_sizing).or(stretch);
         let (projected, contained, (min_inline, max_inline)) = lines_view(ctx, b, e, cb_h, definite, block, false)?;
         let source = projected.as_ref().unwrap_or(b);
         let available = (available_h - e.margin.vertical() - pb).max(0.0);
@@ -372,10 +400,10 @@ impl VerticalItem {
                 return crate::sizing_l4::block_margins(b, &e.margin).stretch(prop, cb_h, pb);
             }
             crate::sizing::resolve_width_value(prop, cb_h, available, pb,
-                e.margin.vertical(), bs.box_sizing, &mut || (min_inline, max_inline))
+                e.margin.vertical(), bs.limits.box_sizing, &mut || (min_inline, max_inline))
         };
         let inline = value(&bs.height).or(stretch).unwrap_or_else(|| max_inline.min(available.max(min_inline)));
-        let (min, max) = (value(&bs.min_height).unwrap_or(0.0), value(&bs.max_height).unwrap_or(f32::INFINITY));
+        let (min, max) = (value(&bs.limits.min_height).unwrap_or(0.0), value(&bs.limits.max_height).unwrap_or(f32::INFINITY));
         let mut item = Self { min_inline, max_inline, inline: -1.0, block: 0.0, block_override: contained[0], first_baseline: None, last_baseline: None };
         item.reflow(ctx, source, clamp(inline, min, max));
         Some(item)
@@ -404,9 +432,11 @@ impl VerticalItem {
     }
 }
 
+/// Lays out a flex item, whose edges resolve on `cb_inline`. With `measure_only` the caller reads
+/// only the item's size, margins and (for a baseline-aligned item) baselines.
 pub(crate) fn layout_item<'a>(
     ctx: &mut Ctx, it: &mut crate::flex_align::FlexItem<'a>, mut c: Constraint, cb_inline: f32, intrinsic_height: bool,
-    mut width_definite: bool,
+    mut width_definite: bool, measure_only: bool,
 ) -> Frag<'a> {
     if let Some(v) = &mut it.vertical {
         let bs = &it.b.style.box_style;
@@ -422,12 +452,12 @@ pub(crate) fn layout_item<'a>(
                     }).flatten();
                 v.reflow(ctx, projected.as_ref().unwrap_or(it.b), inline);
             }
-        } else if bs.height.is_auto() && bs.aspect_ratio.effective(None).is_none() {
+        } else if bs.height.is_auto() && bs.limits.aspect_ratio.effective(None).is_none() {
             c.forced_height = Some(v.inline + pb_h);
         }
-        if matches!(c.width, WidthMode::FitContent) && bs.width.is_auto() && bs.aspect_ratio.effective(None).is_none() {
+        if matches!(c.width, WidthMode::FitContent) && bs.width.is_auto() && bs.limits.aspect_ratio.effective(None).is_none() {
             let pb_w = it.e.pb_width();
-            let (min, max) = min_max(&bs.min_width, &bs.max_width, Some(c.cb_width), pb_w, bs.box_sizing);
+            let (min, max) = min_max(&bs.limits.min_width, &bs.limits.max_width, Some(c.cb_width), pb_w, bs.limits.box_sizing);
             c.width = WidthMode::Forced(clamp(v.block, min, max) + pb_w);
             width_definite = false;
         }
@@ -435,11 +465,11 @@ pub(crate) fn layout_item<'a>(
     if let (WidthMode::FitContent, Some(h)) = (c.width, c.forced_height) {
         let bs = &it.b.style.box_style;
         if matches!(it.b.kind, BoxKind::Flex) && it.b.style.inherited.writing_mode().is_vertical()
-            && bs.width.is_auto() && bs.aspect_ratio.effective(None).is_none() {
+            && bs.width.is_auto() && bs.limits.aspect_ratio.effective(None).is_none() {
             let pb = it.e.pb_width();
             let (lo, hi) = intrinsic_widths(ctx, it.b, Some((h - it.e.pb_height()).max(0.0)));
             let available = c.cb_width - it.e.margin.horizontal() - pb;
-            let (min, max) = min_max(&bs.min_width, &bs.max_width, Some(c.cb_width), pb, bs.box_sizing);
+            let (min, max) = min_max(&bs.limits.min_width, &bs.limits.max_width, Some(c.cb_width), pb, bs.limits.box_sizing);
             c.width = WidthMode::Forced(clamp(hi.min(available.max(lo)), min, max) + pb);
             width_definite = false;
         }
@@ -449,7 +479,11 @@ pub(crate) fn layout_item<'a>(
             c = crate::sizing::replaced_flex_constraint(ctx, it.b, r, c, it.e, cb_inline);
         }
     }
-    crate::bfc::layout_flex_item_box(ctx, it.b, &c, it.e, intrinsic_height, width_definite)
+    use crate::align_util::SelfKw;
+    let pass = crate::bfc::Pass { intrinsic_height, ignore_ratio: intrinsic_height, forced_width_definite: width_definite,
+        measure_only, needs_baselines: matches!(it.self_align.kw, SelfKw::FirstBaseline | SelfKw::LastBaseline),
+        ..Default::default() };
+    crate::bfc::layout_flex_item_box(ctx, it.b, &c, it.e, cb_inline, pass)
 }
 
 /// Intrinsic physical width of a vertical flex container. CSS Flexbox
@@ -459,12 +493,12 @@ pub(crate) fn intrinsic_widths(ctx: &mut Ctx, b: &BoxNode<'_>, height: Option<f3
     let bs = &b.style.box_style;
     let main_x = !bs.flex_direction.is_row();
     let wrap = bs.flex_wrap != FlexWrap::NoWrap;
-    let width_gap = bs.row_gap.resolve(0.0).max(0.0);
-    let inline_gap = bs.column_gap.resolve(height.unwrap_or(0.0)).max(0.0);
+    let width_gap = bs.limits.row_gap.resolve(0.0).max(0.0);
+    let inline_gap = bs.limits.column_gap.resolve(height.unwrap_or(0.0)).max(0.0);
     let mut children: Vec<_> = b.children.iter().filter(|c| {
         !c.is_out_of_flow() && c.style.inherited.visibility != makepad_web_css::Visibility::Collapse
     }).collect();
-    if wrap && !main_x { children.sort_by_key(|c| c.style.box_style.order); }
+    if wrap && !main_x { children.sort_by_key(|c| c.style.box_style.pos.order); }
     let axes = FlexAxes::new(&b.style);
     let baseline_preference = |cs: &makepad_web_css::BoxStyle| {
         use crate::align_util::SelfKw;
@@ -491,20 +525,20 @@ pub(crate) fn intrinsic_widths(ctx: &mut Ctx, b: &BoxNode<'_>, height: Option<f3
         let vertical = VerticalItem::measure(ctx, c, &e, height, height.unwrap_or(ctx.viewport.height), None);
         let (mut lo, mut hi) = if let Some(v) = vertical {
             let resolve = |prop| crate::sizing::resolve_width_value(prop, None, f32::INFINITY, pb,
-                e.margin.horizontal(), cs.box_sizing, &mut || (v.block, v.block));
-            let (min, max) = (resolve(&cs.min_width).unwrap_or(0.0), resolve(&cs.max_width).unwrap_or(f32::INFINITY));
+                e.margin.horizontal(), cs.limits.box_sizing, &mut || (v.block, v.block));
+            let (min, max) = (resolve(&cs.limits.min_width).unwrap_or(0.0), resolve(&cs.limits.max_width).unwrap_or(f32::INFINITY));
             let width = clamp(resolve(&cs.width).unwrap_or(v.block), min, max) + outer;
             (width, width)
         } else {
             crate::sizing::outer_intrinsic_widths_in(ctx, c, height, None, height.unwrap_or(0.0))
         };
         if main_x {
-            let basis = if cs.flex_basis.is_auto() { &cs.width } else { &cs.flex_basis };
-            if let Some(base) = content_size(basis, None, pb, cs.box_sizing) {
-                let (min, max) = min_max(&cs.min_width, &cs.max_width, None, pb, cs.box_sizing);
+            let basis = if cs.limits.flex_basis.is_auto() { &cs.width } else { &cs.limits.flex_basis };
+            if let Some(base) = content_size(basis, None, pb, cs.limits.box_sizing) {
+                let (min, max) = min_max(&cs.limits.min_width, &cs.limits.max_width, None, pb, cs.limits.box_sizing);
                 let base = clamp(base, min, max) + outer;
-                if cs.flex_grow == 0.0 { lo = lo.min(base); hi = hi.min(base); }
-                if cs.flex_shrink == 0.0 { lo = lo.max(base); hi = hi.max(base); }
+                if cs.limits.flex_grow == 0.0 { lo = lo.min(base); hi = hi.min(base); }
+                if cs.limits.flex_shrink == 0.0 { lo = lo.max(base); hi = hi.max(base); }
             }
             let gap = if index == 0 { 0.0 } else { width_gap };
             low = if wrap { low.max(lo) } else { low + gap + lo };
@@ -512,14 +546,14 @@ pub(crate) fn intrinsic_widths(ctx: &mut Ctx, b: &BoxNode<'_>, height: Option<f3
         } else {
             if let Some(limit) = height.filter(|_| wrap) {
                 let ph = e.pb_height();
-                let basis = if cs.flex_basis.is_auto() { &cs.height } else { &cs.flex_basis };
-                let base = content_size(basis, height, ph, cs.box_sizing).unwrap_or_else(|| {
+                let basis = if cs.limits.flex_basis.is_auto() { &cs.height } else { &cs.limits.flex_basis };
+                let base = content_size(basis, height, ph, cs.limits.box_sizing).unwrap_or_else(|| {
                     vertical.map(|v| v.max_inline).unwrap_or_else(|| {
                         let width = (hi - e.margin.horizontal()).max(0.0);
                         crate::flex::measure_height(ctx, c, WidthMode::Forced(width), width, height, false) - ph
                     })
                 });
-                let (min, max) = min_max(&cs.min_height, &cs.max_height, height, ph, cs.box_sizing);
+                let (min, max) = min_max(&cs.limits.min_height, &cs.limits.max_height, height, ph, cs.limits.box_sizing);
                 let size = clamp(base, min, max) + ph + e.margin.vertical();
                 if index > 0 && used + inline_gap + size > limit + crate::bfc::EPS {
                     low += line_low + width_gap;
@@ -599,7 +633,7 @@ fn baseline_flex_line<'a, 'b>(f: &'a Frag<'b>, first: bool) -> &'a [Frag<'b>] {
 
 /// A vertical container with no lines of its own can export a child's
 /// baseline. An empty container falls back to synthesis by its parent.
-fn vertical_line_baseline(
+pub(crate) fn vertical_line_baseline(
     f: &Frag<'_>, source: Option<&BoxNode<'_>>, measured: Option<VerticalItem>, first: bool,
 ) -> Option<f32> {
     let ws = f.style.inherited.writing_space();
@@ -803,15 +837,15 @@ mod tests {
         style.box_style.width = LengthOrAuto::Length(LengthPercentage::Percent(50.0));
         style.box_style.padding.left = LengthPercentage::Percent(10.0);
         let mut image = LayoutInputNode::element(2, "img", style.clone(), vec![]);
-        if let LayoutInputNode::Element { intrinsic_size, .. } = &mut image {
-            *intrinsic_size = Some(Size::new(40.0, 20.0));
+        if let LayoutInputNode::Element { replaced, .. } = &mut image {
+            replaced.intrinsic_size = Some(Size::new(40.0, 20.0));
         }
         style.box_style.position = Position::Absolute;
         style.box_style.height = LengthOrAuto::px(40.0);
         let positioned = LayoutInputNode::element(3, "div", style.clone(), vec![]);
         let mut positioned_image = LayoutInputNode::element(4, "img", style, vec![]);
-        if let LayoutInputNode::Element { intrinsic_size, .. } = &mut positioned_image {
-            *intrinsic_size = Some(Size::new(40.0, 20.0));
+        if let LayoutInputNode::Element { replaced, .. } = &mut positioned_image {
+            replaced.intrinsic_size = Some(Size::new(40.0, 20.0));
         }
         let tree = compute_layout(&LayoutInputNode::element(1, "div", root, vec![image, positioned, positioned_image]),
             Size::new(300.0, 200.0), &mut FixedTextMeasurer);
@@ -854,6 +888,28 @@ mod tests {
                 // Makepad paints overlay scrollbars. Their layout-space deduction is zero.
                 assert_eq!((a.height, b.height, b.y - a.y), (40.0, 40.0, 40.0), "{mode} {overflow:?}");
             }
+        }
+    }
+
+    #[test]
+    fn vertical_atomic_baseline_respects_explicit_source_even_when_scrolling() {
+        use makepad_web_css::Overflow;
+        for (source, expected) in [(None, None), (Some("first"), Some(45.)), (Some("last"), Some(15.))] {
+            let mut style = ComputedStyle::default();
+            Arc::make_mut(Arc::make_mut(&mut style.inherited).ext.get_or_insert_with(Default::default))
+                .set_extra(PropId::WritingMode, Some("vertical-rl".into()));
+            style.box_style.display = Display::InlineBlock;
+            style.box_style.overflow_x = Overflow::Hidden;
+            style.box_style.overflow_y = Overflow::Hidden;
+            style.box_style.ext.get_or_insert_with(Default::default)
+                .set_extra(PropId::BaselineSource, source.map(str::to_owned));
+            let mut child = BoxNode::new(BoxKind::Block, style.into(), None, 0, true);
+            let mut f = Frag::new(&child);
+            f.size = Size::new(60., 80.);
+            f.vertical_baselines = Some(crate::paintable::VerticalBaselines { first: 45., last: 15. });
+            assert_eq!(LaidOutAtom::of(&f, &child).baseline, expected);
+            child.is_textarea = true;
+            assert_eq!(LaidOutAtom::of(&f, &child).baseline, expected.filter(|_| source == Some("first")));
         }
     }
 

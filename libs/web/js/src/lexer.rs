@@ -83,8 +83,11 @@ impl<'a> Lexer<'a> {
         self.pos
     }
 
+    pub(crate) fn line(&self) -> u32 { self.line }
+
     fn peek(&self) -> Option<char> {
-        self.src[self.pos..].chars().next()
+        let byte = *self.src.as_bytes().get(self.pos)?;
+        if byte.is_ascii() { Some(byte as char) } else { self.src[self.pos..].chars().next() }
     }
 
     fn peek_byte(&self, ahead: usize) -> u8 {
@@ -94,7 +97,7 @@ impl<'a> Lexer<'a> {
     fn bump(&mut self) -> Option<char> {
         let c = self.peek()?;
         self.pos += c.len_utf8();
-        if c == '\n' || (c == '\r' && self.peek() != Some('\n')) || c == '\u{2028}' || c == '\u{2029}' {
+        if c == '\n' || (c == '\r' && self.peek_byte(0) != b'\n') || c == '\u{2028}' || c == '\u{2029}' {
             self.line += 1;
         }
         Some(c)
@@ -115,21 +118,24 @@ impl<'a> Lexer<'a> {
     fn skip_trivia(&mut self) -> Result<bool, ParseError> {
         let mut newline = false;
         loop {
-            let rest = &self.src[self.pos..];
-            match self.peek() {
-                Some(c) if is_line_terminator(c) => {
+            match self.peek_byte(0) {
+                b' ' | b'\t' | 0x0b | 0x0c => self.pos += 1,
+                b'\n' | b'\r' => {
                     newline = true;
                     self.bump();
                 }
-                Some(c) if is_js_whitespace(c) => {
+                0x80..=0xff => {
+                    let c = self.peek().unwrap();
+                    if !is_js_whitespace(c) { return Ok(newline); }
+                    newline |= is_line_terminator(c);
                     self.bump();
                 }
-                Some('/') if self.peek_byte(1) == b'/' => self.skip_to_line_end(),
-                Some('<') if self.allow_html_comments && rest.starts_with("<!--") => self.skip_to_line_end(),
-                Some('-') if self.allow_html_comments && (newline || self.at_line_start) && rest.starts_with("-->") => {
+                b'/' if self.peek_byte(1) == b'/' => self.skip_to_line_end(),
+                b'<' if self.allow_html_comments && self.src[self.pos..].starts_with("<!--") => self.skip_to_line_end(),
+                b'-' if self.allow_html_comments && (newline || self.at_line_start) && self.src[self.pos..].starts_with("-->") => {
                     self.skip_to_line_end()
                 }
-                Some('/') if self.peek_byte(1) == b'*' => {
+                b'/' if self.peek_byte(1) == b'*' => {
                     self.pos += 2;
                     loop {
                         match self.bump() {
@@ -209,7 +215,7 @@ impl<'a> Lexer<'a> {
         };
         self.at_line_start = false;
         let literal_use_strict = matches!(&self.src[start..self.pos], "'use strict'" | "\"use strict\"");
-        Ok(Token { tok, line, nl_before, literal_use_strict, escaped, strict_error, start, end: self.pos })
+        Ok(Token { tok, line, end_line: self.line, nl_before, literal_use_strict, escaped, strict_error, start, end: self.pos })
     }
 
     /// An identifier or keyword; the flag is true when it contained a `\u`
@@ -217,10 +223,14 @@ impl<'a> Lexer<'a> {
     fn identifier(&mut self, atoms: &mut AtomTable) -> Result<(Tok, bool), ParseError> {
         let start = self.pos;
         let mut escaped: Option<String> = None;
-        let mut first = true;
         loop {
-            match self.peek() {
-                Some('\\') => {
+            match self.peek_byte(0) {
+                b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'_' | b'$' => {
+                    if let Some(text) = escaped.as_mut() { text.push(self.peek_byte(0) as char); }
+                    self.pos += 1;
+                }
+                b'\\' => {
+                    let first = self.pos == start;
                     let mut text = escaped.take().unwrap_or_else(|| self.src[start..self.pos].to_string());
                     self.bump();
                     if self.bump() != Some('u') {
@@ -233,25 +243,25 @@ impl<'a> Lexer<'a> {
                     text.push(ch);
                     escaped = Some(text);
                 }
-                Some(c) if is_id_part(c) => {
-                    self.bump();
+                0x80..=0xff => {
+                    let c = self.peek().unwrap();
+                    if !is_id_part(c) { break; }
+                    self.pos += c.len_utf8();
                     if let Some(text) = escaped.as_mut() {
                         text.push(c);
                     }
                 }
                 _ => break,
             }
-            first = false;
         }
-        if let Some(text) = escaped {
-            return Ok((Tok::Ident(atoms.intern(&text)), true));
-        }
-        let text = &self.src[start..self.pos];
-        let atom = atoms.intern(text);
-        Ok((match Kw::from_str(text) {
-            Some(kw) => Tok::Keyword(kw, atom),
-            None => Tok::Ident(atom),
-        }, false))
+        let text = escaped.as_deref().unwrap_or(&self.src[start..self.pos]);
+        let tok = if let Some(kw) = Kw::from_str(text) {
+            let atom = atoms.keyword(kw);
+            if escaped.is_some() { Tok::Ident(atom) } else { Tok::Keyword(kw, atom) }
+        } else {
+            Tok::Ident(atoms.intern_identifier(text))
+        };
+        Ok((tok, escaped.is_some()))
     }
 
     /// The code point of an identifier's `\u` escape: one code point, never
@@ -519,6 +529,105 @@ impl<'a> Lexer<'a> {
     }
 
     fn punct(&mut self) -> Result<P, ParseError> {
+        use P::*;
+        let (p, len) = match self.peek_byte(0) {
+            b'{' => (LBrace, 1),
+            b'}' => (RBrace, 1),
+            b'(' => (LParen, 1),
+            b')' => (RParen, 1),
+            b'[' => (LBracket, 1),
+            b']' => (RBracket, 1),
+            b';' => (Semi, 1),
+            b',' => (Comma, 1),
+            b':' => (Colon, 1),
+            b'~' => (Tilde, 1),
+            b'@' => (At, 1),
+            b'.' if self.peek_byte(1) == b'.' && self.peek_byte(2) == b'.' => (Ellipsis, 3),
+            b'.' => (Dot, 1),
+            b'?' => match self.peek_byte(1) {
+                b'?' if self.peek_byte(2) == b'=' => (NullishAssign, 3),
+                b'?' => (Nullish, 2),
+                b'.' if !self.peek_byte(2).is_ascii_digit() => (QuestionDot, 2),
+                _ => (Question, 1),
+            },
+            b'>' => match self.peek_byte(1) {
+                b'>' => match self.peek_byte(2) {
+                    b'>' if self.peek_byte(3) == b'=' => (UShrAssign, 4),
+                    b'>' => (UShr, 3),
+                    b'=' => (ShrAssign, 3),
+                    _ => (Shr, 2),
+                },
+                b'=' => (Ge, 2),
+                _ => (Gt, 1),
+            },
+            b'<' => match self.peek_byte(1) {
+                b'<' if self.peek_byte(2) == b'=' => (ShlAssign, 3),
+                b'<' => (Shl, 2),
+                b'=' => (Le, 2),
+                _ => (Lt, 1),
+            },
+            b'=' => match self.peek_byte(1) {
+                b'=' if self.peek_byte(2) == b'=' => (EqEqEq, 3),
+                b'=' => (EqEq, 2),
+                b'>' => (Arrow, 2),
+                _ => (Assign, 1),
+            },
+            b'!' => match self.peek_byte(1) {
+                b'=' if self.peek_byte(2) == b'=' => (NotEqEq, 3),
+                b'=' => (NotEq, 2),
+                _ => (Bang, 1),
+            },
+            b'&' => match self.peek_byte(1) {
+                b'&' if self.peek_byte(2) == b'=' => (AndAssign, 3),
+                b'&' => (AmpAmp, 2),
+                b'=' => (AmpAssign, 2),
+                _ => (Amp, 1),
+            },
+            b'|' => match self.peek_byte(1) {
+                b'|' if self.peek_byte(2) == b'=' => (OrAssign, 3),
+                b'|' => (PipePipe, 2),
+                b'=' => (PipeAssign, 2),
+                _ => (Pipe, 1),
+            },
+            b'*' => match self.peek_byte(1) {
+                b'*' if self.peek_byte(2) == b'=' => (StarStarAssign, 3),
+                b'*' => (StarStar, 2),
+                b'=' => (StarAssign, 2),
+                _ => (Star, 1),
+            },
+            b'+' => match self.peek_byte(1) {
+                b'+' => (PlusPlus, 2),
+                b'=' => (PlusAssign, 2),
+                _ => (Plus, 1),
+            },
+            b'-' => match self.peek_byte(1) {
+                b'-' => (MinusMinus, 2),
+                b'=' => (MinusAssign, 2),
+                _ => (Minus, 1),
+            },
+            b'/' if self.peek_byte(1) == b'=' => (SlashAssign, 2),
+            b'/' => (Slash, 1),
+            b'%' if self.peek_byte(1) == b'=' => (PercentAssign, 2),
+            b'%' => (Percent, 1),
+            b'^' if self.peek_byte(1) == b'=' => (CaretAssign, 2),
+            b'^' => (Caret, 1),
+            _ => {
+                let c = self.peek().unwrap_or(' ');
+                return self.err(format!("Invalid or unexpected token '{c}'"));
+            }
+        };
+        self.pos += len;
+        Ok(p)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::atom::Atom;
+
+    #[test]
+    fn punctuator_pairs() {
         const TABLE: &[(&str, P)] = &[
             ("...", P::Ellipsis),
             (">>>=", P::UShrAssign),
@@ -579,14 +688,99 @@ impl<'a> Lexer<'a> {
             ("=", P::Assign),
             ("@", P::At),
         ];
-        let rest = &self.src[self.pos..];
-        for (text, p) in TABLE {
-            if rest.starts_with(text) && (*p != P::QuestionDot || !self.peek_byte(2).is_ascii_digit()) {
-                self.pos += text.len();
-                return Ok(*p);
+
+        // The longest spelling at each position may cross the join. Call
+        // punct directly so comment openers also exercise the dispatcher.
+        for &(left, _) in TABLE {
+            for &(right, _) in TABLE {
+                let src = format!("{left}{right}");
+                let mut lx = Lexer::new(&src);
+                let mut at = 0;
+                while at < src.len() {
+                    let &(spelling, p) = TABLE.iter()
+                        .filter(|(s, _)| src[at..].starts_with(*s))
+                        .max_by_key(|(s, _)| s.len()).unwrap();
+                    assert_eq!(lx.punct().unwrap(), p, "{src} at {at}");
+                    at += spelling.len();
+                    assert_eq!(lx.pos(), at, "{src}");
+                }
             }
         }
-        let c = self.peek().unwrap_or(' ');
-        self.err(format!("Invalid or unexpected token '{c}'"))
+
+        let mut atoms = AtomTable::new();
+        let mut lx = Lexer::new("a?.5:b?.(x)>>>=...=>");
+        use P::*;
+        use Tok::{Eof, Ident, Num, Punct};
+        for token in [
+            Ident(atoms.intern("a")), Punct(Question), Num(0.5), Punct(Colon),
+            Ident(atoms.intern("b")), Punct(QuestionDot), Punct(LParen),
+            Ident(atoms.intern("x")), Punct(RParen), Punct(UShrAssign),
+            Punct(Ellipsis), Punct(Arrow), Eof,
+        ] {
+            assert_eq!(lx.next_token(&mut atoms).unwrap().tok, token);
+        }
+    }
+
+    #[test]
+    fn identifier_cache_is_charged_once_across_lazy_reparses() {
+        let mut atoms = AtomTable::new();
+        let id = atoms.intern("viewer");
+        let before = atoms.estimated_bytes();
+        assert_eq!(Lexer::new("viewer").next_token(&mut atoms).unwrap().tok, Tok::Ident(id));
+        let warm = atoms.estimated_bytes();
+        assert!(warm > before);
+        for _ in 0..8 {
+            assert_eq!(Lexer::new("viewer").next_token(&mut atoms).unwrap().tok, Tok::Ident(id));
+            assert_eq!(atoms.estimated_bytes(), warm);
+        }
+        atoms.sweep(&|_| false);
+        assert_eq!(atoms.intern("replacement"), id);
+        let fresh = atoms.intern("viewer");
+        assert_ne!(fresh, id);
+        assert_eq!(Lexer::new("viewer").next_token(&mut atoms).unwrap().tok, Tok::Ident(fresh));
+    }
+
+    #[test]
+    fn identifier_cache_checks_entire_text_and_live_slot() {
+        let mut atoms = AtomTable::new();
+        let mut lx = Lexer::new(r"abcdefghA abcdefghB abcdefghA abcdefghA \u0061bcdefghA");
+        let a = atoms.intern("abcdefghA");
+        let b = atoms.intern("abcdefghB");
+        assert_eq!(lx.next_token(&mut atoms).unwrap().tok, Tok::Ident(a));
+        let mut ahead = lx.clone();
+        assert_eq!(ahead.next_token(&mut atoms).unwrap().tok, Tok::Ident(b));
+        assert_eq!(lx.next_token(&mut atoms).unwrap().tok, Tok::Ident(b));
+        assert_eq!(lx.next_token(&mut atoms).unwrap().tok, Tok::Ident(a));
+        atoms.sweep(&|i| i == b.0 as usize);
+        assert_eq!(atoms.intern("reused"), a);
+        let fresh = atoms.intern("abcdefghA");
+        assert_ne!(fresh, a);
+        assert_eq!(lx.next_token(&mut atoms).unwrap().tok, Tok::Ident(fresh));
+        let escaped = lx.next_token(&mut atoms).unwrap();
+        assert!(escaped.escaped);
+        assert_eq!(escaped.tok, Tok::Ident(fresh));
+    }
+
+    #[test]
+    fn keyword_atoms_keep_source_order_across_sweeps() {
+        let mut atoms = AtomTable::new();
+        let first = Atom(Atom::SYM_ASYNC_DISPOSE.0 + 1);
+        let mut lx = Lexer::new(r"var valueX return v\u0061r var");
+        assert_eq!(lx.next_token(&mut atoms).unwrap().tok, Tok::Keyword(Kw::Var, first));
+        assert_eq!(lx.next_token(&mut atoms).unwrap().tok, Tok::Ident(Atom(first.0 + 1)));
+        assert_eq!(lx.next_token(&mut atoms).unwrap().tok, Tok::Keyword(Kw::Return, Atom::RETURN));
+        let escaped = lx.next_token(&mut atoms).unwrap();
+        assert!(escaped.escaped);
+        assert_eq!(escaped.tok, Tok::Ident(first));
+        assert_eq!(atoms.lookup("var"), Some(first));
+        assert_eq!(atoms.intern("var"), first);
+        assert_eq!(atoms.intern_rc(&Rc::from("var")), first);
+        assert_eq!(atoms.as_str(first), Some("var"));
+        atoms.sweep(&|i| i == first.0 as usize + 1);
+        assert_eq!(atoms.lookup("var"), None);
+        assert_eq!(atoms.intern("reused"), first);
+        let next = atoms.intern("var");
+        assert_ne!(next, first);
+        assert_eq!(lx.next_token(&mut atoms).unwrap().tok, Tok::Keyword(Kw::Var, next));
     }
 }

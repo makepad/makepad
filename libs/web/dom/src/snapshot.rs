@@ -39,6 +39,8 @@ pub struct ElementSnapshot {
     /// ([`Dom::form_state_mut`]): it is not recorded, so the element counts as
     /// changed in every way a selector can read.
     pub form_state: bool,
+    /// True when the custom state set (`ElementInternals.states`) changed; only `:state()` reads it.
+    pub custom_states: bool,
     /// True when the element was queued without an earlier baseline (so any snapshot
     /// created afterwards must not hide the earlier change).
     pub untracked: bool,
@@ -53,6 +55,7 @@ impl ElementSnapshot {
             pseudo: data.pseudo,
             attrs: Vec::new(),
             form_state: false,
+            custom_states: false,
             untracked: false,
         }
     }
@@ -162,6 +165,16 @@ impl ElementSnapshotStore {
         entries.into_iter().flatten().map(|e| e.snap).collect()
     }
 
+    /// Removes the snapshots `of` picks, in first-mutation order; the others keep their cycle.
+    fn take_where(&mut self, mut of: impl FnMut(NodeId) -> bool) -> Vec<ElementSnapshot> {
+        let (taken, kept): (Vec<_>, Vec<_>) =
+            std::mem::take(&mut self.entries).into_iter().flatten().partition(|e| of(e.snap.node));
+        self.entries = kept.into_iter().map(Some).collect();
+        self.reindex();
+        self.shrink_storage();
+        taken.into_iter().map(|e| e.snap).collect()
+    }
+
     /// Drops every snapshot, returning the storage.
     pub(crate) fn clear(&mut self) {
         self.entries = Vec::new();
@@ -246,6 +259,21 @@ impl Dom {
         self.element_snapshots.take()
     }
 
+    /// [`Self::take_element_snapshots`] for a restyle of `doc` alone: the snapshots of elements
+    /// now in another document stay, for that document's own restyle.
+    /// O(snapshots held * depth).
+    pub fn take_element_snapshots_of(&mut self, doc: NodeId) -> Vec<ElementSnapshot> {
+        self.element_snapshots.mark_consumer_seen();
+        self.dirty_attr_nodes.drop_snapshot_cover();
+        let mut store = std::mem::take(&mut self.element_snapshots);
+        let taken = store.take_where(|n| {
+            let root = self.composed_root(n);
+            root == doc || !matches!(self.node(root).map(|r| &r.data), Some(NodeData::Document { .. }))
+        });
+        self.element_snapshots = store;
+        taken
+    }
+
     /// Makes the caller the snapshots' consumer without taking them (see
     /// [`Self::take_element_snapshots`]): later dirty cycles keep the snapshots of
     /// elements a restyle has queued but not yet diffed.
@@ -311,6 +339,13 @@ impl Dom {
     pub(crate) fn note_form_state_snapshot(&mut self, el: NodeId) {
         if let Some(Some(Node { data: NodeData::Element(data), .. })) = self.nodes.get(el.index()) {
             self.element_snapshots.entry(el, data).form_state = true;
+        }
+    }
+
+    /// Records `el` before a change of its custom state set, which the snapshot marks.
+    pub(crate) fn note_custom_states_snapshot(&mut self, el: NodeId) {
+        if let Some(Some(Node { data: NodeData::Element(data), .. })) = self.nodes.get(el.index()) {
+            self.element_snapshots.entry(el, data).custom_states = true;
         }
     }
 

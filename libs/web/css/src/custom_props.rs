@@ -11,13 +11,17 @@
 //! dropped, and a `None` entry is a tombstone that hides (makes guaranteed-invalid) a name a
 //! layer below still holds. Lookups walk at most `MAX_CHAIN_DEPTH` parents.
 
-use crate::shorthand::has_sibling_fn;
+use crate::tree_count::needs_element;
 use crate::tokenizer::Token;
 use std::collections::HashMap;
 use std::fmt;
 use std::sync::Arc;
 
 type Value = Arc<Vec<Token>>;
+/// Ranges of tokens that retain their source spelling through substitution.
+/// A repeated variable shares the source bytes even for a long interior comment.
+pub(crate) type Spelling = Arc<Vec<(std::ops::Range<usize>, Arc<str>)>>;
+type Spellings = HashMap<String, Spelling>;
 /// One layer's entry for a name: its value, or `None` to hide the name of every layer below.
 type Slot = Option<Value>;
 
@@ -169,6 +173,8 @@ impl<'a> Iterator for OwnIter<'a> {
 pub struct CustomProperties {
     parent: Option<Arc<CustomProperties>>,
     own: CustomOwn,
+    /// Only entries in this layer whose tokens cannot reproduce the source.
+    spellings: Option<Box<Spellings>>,
     /// Parent hops below this layer (0 without a parent).
     depth: u8,
     /// Live (non-tombstoned) names, counted once each.
@@ -186,9 +192,13 @@ impl CustomProperties {
     /// takes its last entry. Returns `parent` itself, allocating nothing, when no entry changes
     /// it (a value equal to the parent's, or the removal of an absent name).
     pub fn from_parent(parent: Arc<CustomProperties>, delta: Vec<(Arc<str>, Option<Arc<Vec<Token>>>)>) -> Arc<Self> {
+        Self::from_spelled_parent(parent, delta, Spellings::new())
+    }
+
+    fn from_spelled_parent(parent: Arc<Self>, delta: Vec<(Arc<str>, Slot)>, mut text: Spellings) -> Arc<Self> {
         let unchanged = |(name, slot): &(Arc<str>, Slot)| match (slot, parent.get(name)) {
             (None, None) => true,
-            (Some(v), Some(p)) => same(v, p),
+            (Some(v), Some(p)) => same(v, p) && parent.spelling(name) == text.get(name.as_ref()),
             _ => false,
         };
         if delta.iter().all(unchanged) {
@@ -201,6 +211,7 @@ impl CustomProperties {
             Self {
                 parent: parent.parent.clone(),
                 own: parent.own.clone(),
+                spellings: parent.spellings.clone(),
                 depth: parent.depth,
                 len: parent.len,
                 sibling_fn_count: parent.sibling_fn_count,
@@ -209,6 +220,7 @@ impl CustomProperties {
             Self {
                 parent: Some(Arc::clone(&parent)),
                 own: CustomOwn::Empty,
+                spellings: None,
                 depth: parent.depth + 1,
                 len: parent.len,
                 sibling_fn_count: parent.sibling_fn_count,
@@ -217,20 +229,26 @@ impl CustomProperties {
             Self::flattened(&parent)
         };
         for (name, slot) in delta {
-            out.set(name, slot);
+            let spelling = text.remove(name.as_ref());
+            out.set(name, slot, spelling);
         }
         out.into_shared()
     }
 
     /// `base` with `delta` applied, sharing `base` when the delta changes nothing. An unshared
     /// `base` (a layer built for this element) takes the delta in place instead of a new layer.
-    pub(crate) fn with_delta(mut base: Arc<Self>, delta: Vec<(Arc<str>, Slot)>) -> Arc<Self> {
+    pub(crate) fn with_delta(base: Arc<Self>, delta: Vec<(Arc<str>, Slot)>) -> Arc<Self> {
+        Self::with_spellings(base, delta, Spellings::new())
+    }
+
+    pub(crate) fn with_spellings(mut base: Arc<Self>, delta: Vec<(Arc<str>, Slot)>, mut text: Spellings) -> Arc<Self> {
         if delta.is_empty() {
             return base;
         }
         if let Some(layer) = Arc::get_mut(&mut base) {
             for (name, slot) in delta {
-                layer.set(name, slot);
+                let spelling = text.remove(name.as_ref());
+                layer.set(name, slot, spelling);
             }
             if layer.own.raw_len() == 0 {
                 if let Some(below) = layer.parent.take() {
@@ -240,7 +258,7 @@ impl CustomProperties {
             layer.own.compact();
             return base;
         }
-        Self::from_parent(base, delta)
+        Self::from_spelled_parent(base, delta, text)
     }
 
     /// The finished layer: the layer below itself when no own entry is left.
@@ -259,28 +277,59 @@ impl CustomProperties {
         let mut map: HashMap<Arc<str>, Slot> = HashMap::with_capacity(parent.len);
         map.extend(parent.iter().map(|(k, v)| (Arc::clone(k), Some(Arc::clone(v)))));
         let own = if map.is_empty() { CustomOwn::Empty } else { CustomOwn::Large(map) };
-        Self { parent: None, own, depth: 0, len: parent.len, sibling_fn_count: parent.sibling_fn_count }
+        let mut spellings = Spellings::new();
+        let mut layer = Some(parent);
+        while let Some(p) = layer {
+            if let Some(text) = &p.spellings {
+                for (key, value) in text.iter() {
+                    if !decided_above(parent, p, key) { spellings.insert(key.clone(), value.clone()); }
+                }
+            }
+            layer = p.parent.as_deref();
+        }
+        Self { parent: None, own, spellings: (!spellings.is_empty()).then(|| Box::new(spellings)),
+            depth: 0, len: parent.len, sibling_fn_count: parent.sibling_fn_count }
+    }
+
+    pub(crate) fn has_spellings(&self) -> bool {
+        self.spellings.is_some() || self.parent.as_ref().is_some_and(|p| p.has_spellings())
+    }
+
+    pub(crate) fn spelling(&self, name: &str) -> Option<&Spelling> {
+        if self.own.get(name).is_some() { self.spellings.as_ref()?.get(name) }
+        else { self.parent.as_ref()?.spelling(name) }
+    }
+
+    fn clear_spelling(&mut self, name: &str) {
+        if let Some(text) = &mut self.spellings {
+            text.remove(name);
+            if text.is_empty() { self.spellings = None; }
+        }
     }
 
     /// Sets (`Some`) or removes (`None`) `name` in this layer, keeping the own entries a pure
     /// difference from the layers below and the live and sibling-function counts exact.
-    fn set(&mut self, name: Arc<str>, slot: Slot) {
+    fn set(&mut self, name: Arc<str>, slot: Slot, spelling: Option<Spelling>) {
+        self.clear_spelling(&name);
         let (was, was_sib) = match self.get(&name) {
-            Some(v) => (true, self.sibling_fn_count != 0 && has_sibling_fn(v)),
+            Some(v) => (true, self.sibling_fn_count != 0 && needs_element(v)),
             None => (false, false),
         };
-        let (now, now_sib) = slot.as_ref().map_or((false, false), |v| (true, has_sibling_fn(v)));
+        let (now, now_sib) = slot.as_ref().map_or((false, false), |v| (true, needs_element(v)));
         self.len = self.len + usize::from(now) - usize::from(was);
         self.sibling_fn_count = self.sibling_fn_count + usize::from(now_sib) - usize::from(was_sib);
         let below = self.parent.as_deref().and_then(|p| p.get(&name));
         let redundant = match (&slot, below) {
-            (Some(v), Some(b)) => same(v, b),
+            (Some(v), Some(b)) => same(v, b) && spelling.as_ref() == self.parent.as_deref().and_then(|p| p.spelling(&name)),
             (None, None) => true,
             _ => false,
         };
         if redundant {
             self.own.remove(&name);
         } else {
+            if let Some(text) = spelling {
+                self.spellings.get_or_insert_with(Default::default).insert(name.to_string(), text);
+            }
             self.own.insert(name, slot);
         }
     }
@@ -316,7 +365,7 @@ impl CustomProperties {
     /// True when a live value holds `sibling-index()`, `sibling-count()`, `random()` or
     /// `random-item()`: O(1), the count is kept as values are set.
     #[inline]
-    pub(crate) fn has_sibling_fn_value(&self) -> bool {
+    pub fn has_sibling_fn_value(&self) -> bool {
         self.sibling_fn_count != 0
     }
 
@@ -328,7 +377,7 @@ impl CustomProperties {
     /// `insert` with a shared name.
     pub(crate) fn insert_arc(&mut self, name: Arc<str>, value: Arc<Vec<Token>>) -> Option<Arc<Vec<Token>>> {
         let prev = self.get(&name).cloned();
-        self.set(name, Some(value));
+        self.set(name, Some(value), None);
         prev
     }
 
@@ -336,8 +385,9 @@ impl CustomProperties {
     /// tombstone. The layers below are never changed.
     pub fn remove(&mut self, name: &str) -> Option<Arc<Vec<Token>>> {
         let prev = self.get(name).cloned()?;
+        self.clear_spelling(name);
         self.len -= 1;
-        if self.sibling_fn_count != 0 && has_sibling_fn(&prev) {
+        if self.sibling_fn_count != 0 && needs_element(&prev) {
             self.sibling_fn_count -= 1;
         }
         if self.parent.as_ref().is_some_and(|p| p.get(name).is_some()) {
@@ -354,7 +404,7 @@ impl CustomProperties {
     }
 
     pub fn keys(&self) -> impl Iterator<Item = &Arc<str>> + '_ {
-        self.iter().map(|(k, _)| k)
+        self.iter().map(|(k, _)| k).filter(|k| !k.starts_with(crate::mixin::PRIVATE))
     }
 
     pub fn values(&self) -> impl Iterator<Item = &Arc<Vec<Token>>> + '_ {
@@ -363,7 +413,7 @@ impl CustomProperties {
 
     /// Same parents (by `Arc`, or equal in turn) and the same own entries.
     fn structural_eq(&self, other: &Self) -> bool {
-        if !self.own.raw_eq(&other.own) {
+        if !self.own.raw_eq(&other.own) || self.spellings != other.spellings {
             return false;
         }
         match (&self.parent, &other.parent) {
@@ -386,8 +436,16 @@ impl PartialEq for CustomProperties {
         if self.structural_eq(other) {
             return true;
         }
+        // A layer holds only differences from its parent, including
+        // tombstones and source spellings. Over the same parent a different
+        // layer therefore proves inequality without walking inherited names.
+        match (&self.parent, &other.parent) {
+            (None, None) => return false,
+            (Some(a), Some(b)) if Arc::ptr_eq(a, b) => return false,
+            _ => {}
+        }
         // Equal counts, so every live entry of `self` found equal in `other` makes the sets equal.
-        self.iter().all(|(k, v)| other.get(k).is_some_and(|o| same(v, o)))
+        self.iter().all(|(k, v)| other.get(k).is_some_and(|o| same(v, o)) && self.spelling(k) == other.spelling(k))
     }
 }
 
@@ -473,7 +531,7 @@ impl CustomProperties {
 
     /// The sibling-function count recomputed from the live values.
     pub(crate) fn sibling_fn_recount(&self) -> usize {
-        self.values().filter(|v| has_sibling_fn(v)).count()
+        self.values().filter(|v| needs_element(v)).count()
     }
 
     pub(crate) fn sibling_fn_count(&self) -> usize {

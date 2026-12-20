@@ -1,3 +1,4 @@
+#![forbid(unsafe_code)]
 //! Slice 1 painting: Appendix E paint order, overflow clips and scrolling
 //! in the display list, and hit testing over the same order.
 
@@ -80,16 +81,16 @@ fn build(engine: &StyleEngine, n: &N, parent: Option<&ComputedStyle>) -> LayoutI
         }
         N::Img(id, css) => {
             let mut node = LayoutInputNode::element(*id, "img", style("img", css), Vec::new());
-            if let LayoutInputNode::Element { intrinsic_size, image, .. } = &mut node {
-                *intrinsic_size = Some(Size::new(40.0, 30.0));
-                *image = Some(ImageHandle(9));
+            if let LayoutInputNode::Element { replaced, .. } = &mut node {
+                replaced.intrinsic_size = Some(Size::new(40.0, 30.0));
+                replaced.content = Some(makepad_web_layout::PaintContent::Image(ImageHandle(9)));
             }
             node
         }
         N::Button(id, label) => {
             let mut node = LayoutInputNode::element(*id, "button", style("button", ""), Vec::new());
-            if let LayoutInputNode::Element { form, .. } = &mut node {
-                *form = Some(FormControlKind::Button { label: label.to_string(), pressed: false });
+            if let LayoutInputNode::Element { replaced, .. } = &mut node {
+                replaced.content = Some(makepad_web_layout::PaintContent::Form(FormControlKind::Button { label: label.to_string(), pressed: false }.into()));
             }
             node
         }
@@ -103,12 +104,12 @@ fn layout(root: N) -> PaintableTree {
 
 /// One word per display item: enough to read the paint order off.
 fn trace(tree: &PaintableTree) -> Vec<String> {
-    build_display_list(tree, VIEWPORT)
-        .items
+    let list = build_display_list(tree, VIEWPORT);
+    list.items
         .iter()
         .map(|item| match item {
             DisplayItem::FillRect { color, .. } => format!("fill {:02x}{:02x}{:02x}", color.r, color.g, color.b),
-            DisplayItem::TextRun { text, .. } => format!("text {text}"),
+            DisplayItem::TextRun { span, .. } => format!("text {}", list.text(*span)),
             DisplayItem::PushOpacity(v) => format!("opacity {v}"),
             DisplayItem::PopOpacity => "pop-opacity".to_string(),
             DisplayItem::PushClip { rect, .. } => format!("clip {} {} {} {}", rect.x, rect.y, rect.width, rect.height),
@@ -117,10 +118,10 @@ fn trace(tree: &PaintableTree) -> Vec<String> {
             DisplayItem::PopScroll => "pop-scroll".to_string(),
             DisplayItem::PushTransform(m) => format!("transform {} {}", m[4], m[5]),
             DisplayItem::PopTransform => "pop-transform".to_string(),
-            DisplayItem::Border { widths, .. } => format!("border {}", widths.top),
-            DisplayItem::BoxShadow { blur, inset, .. } => format!("shadow {blur} {inset}"),
+            DisplayItem::Border(b) => format!("border {}", b.widths.top),
+            DisplayItem::BoxShadow(s) => format!("shadow {} {}", s.blur, s.inset),
             DisplayItem::DrawImage { image, .. } => format!("image {}", image.0),
-            DisplayItem::FormControl { .. } => "control".to_string(),
+            DisplayItem::FormControl(_) => "control".to_string(),
             other => format!("{other:?}"),
         })
         .collect()
@@ -128,6 +129,16 @@ fn trace(tree: &PaintableTree) -> Vec<String> {
 
 fn hit(tree: &PaintableTree, x: f32, y: f32) -> Option<u32> {
     hit_test(tree, Point::new(x, y)).map(|h| h.node.0)
+}
+
+#[test]
+fn inset_outline_uses_the_rounded_border_box() {
+    let tree = layout(el(1, "", vec![el(2,
+        "width:40px;height:30px;border-radius:8px;outline-offset:inset;outline:4px solid red", vec![])]));
+    let rect = tree.find(LayoutNodeId(2)).unwrap().border_box;
+    let list = build_display_list(&tree, VIEWPORT);
+    assert!(list.items.iter().any(|item| matches!(item, DisplayItem::Border(b)
+        if b.rect == rect && b.widths.top == 4.0 && b.radii.tl == 8.0)));
 }
 
 #[test]
@@ -228,7 +239,7 @@ fn stacking_context_z_index_paint_order() {
         vec![el(2, "", vec![N::Img(20, "border-radius:8px;padding:2px")])],
     ));
     let items = build_display_list(&tree, VIEWPORT).items;
-    assert!(items.iter().any(|i| matches!(i, DisplayItem::FillGradient { .. })), "the root keeps its gradient");
+    assert!(items.iter().any(|i| matches!(i, DisplayItem::FillGradient(_))), "the root keeps its gradient");
     assert!(!items.iter().any(|i| matches!(i, DisplayItem::FillRect { .. })), "its colour is the canvas's");
     let image = items.iter().position(|i| matches!(i, DisplayItem::DrawImage { .. })).expect("the picture");
     let DisplayItem::DrawImage { rect, .. } = &items[image] else { unreachable!() };

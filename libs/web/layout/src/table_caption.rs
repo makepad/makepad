@@ -8,27 +8,37 @@ use crate::box_tree::{BoxKind, BoxNode};
 use crate::paintable::{CollapsedSeg, Frag};
 use makepad_web_types::{BorderStyle, Color, EdgeSizes};
 
-fn captions<'a>(b: &'a BoxNode<'a>) -> impl Iterator<Item = &'a BoxNode<'a>> {
+pub(super) fn captions<'a>(b: &'a BoxNode<'a>) -> impl Iterator<Item = &'a BoxNode<'a>> {
     b.children.iter().filter(|c| matches!(c.kind, BoxKind::TableCaption) && !c.is_out_of_flow())
 }
 
-fn layout_caption<'a>(ctx: &mut Ctx, cap: &'a BoxNode<'a>, width: f32, cb_height: Option<f32>) -> Frag<'a> {
-    layout_box(ctx, cap, &Constraint { cb_width: width, cb_height, width: WidthMode::Stretch,
+/// A caption's percentage height behaves as `auto`, whatever the table's height.
+pub(super) fn layout_caption<'a>(ctx: &mut Ctx, cap: &'a BoxNode<'a>, width: f32) -> Frag<'a> {
+    // A vertical caption is an orthogonal flow: its width is its block size.
+    if cap.style.inherited.writing_mode().is_vertical() {
+        let e = crate::bfc::box_edges(&cap.style, width);
+        if let Some(f) = crate::bfc_wm::layout_cell(ctx, cap, None, None, e) { return f }
+    }
+    layout_box(ctx, cap, &Constraint { cb_width: width, cb_height: None, width: WidthMode::Stretch,
         forced_height: None, independent: true })
 }
 
-pub(crate) fn captions_height(ctx: &mut Ctx, b: &BoxNode<'_>, width: f32, cb_h: Option<f32>) -> f32 {
+pub(crate) fn captions_height(ctx: &mut Ctx, b: &BoxNode<'_>, width: f32) -> f32 {
     captions(b).map(|cap| {
-        let c = layout_caption(ctx, cap, width, cb_h);
+        let c = layout_caption(ctx, cap, width);
         c.size.height + c.margin.vertical()
     }).sum()
 }
 
 pub(super) fn layout_captions<'a>(ctx: &mut Ctx, b: &'a BoxNode<'a>, inner: &mut Inner<'a>,
-    width: f32, cb_h: Option<f32>) -> f32 {
+    flow: super::vertical::Flow, width: f32) -> f32 {
     let (mut top, mut bottom) = (0.0, 0.0);
     for cap in captions(b) {
-        let mut c = layout_caption(ctx, cap, width, cb_h);
+        let mut c = if flow.vertical() {
+            super::vertical::layout_caption(ctx, cap, flow, width)
+        } else {
+            layout_caption(ctx, cap, width)
+        };
         let offset = if c.style.inherited.caption_side_bottom() { &mut bottom } else { &mut top };
         c.pos = makepad_web_types::Point::new(c.margin.left, *offset + c.margin.top);
         *offset += c.size.height + c.margin.vertical();
@@ -60,7 +70,7 @@ pub(crate) fn finalize_table_frag<'a>(
         bs.overflow_x = norm_ov(bs.overflow_x);
         bs.overflow_y = norm_ov(bs.overflow_y);
         if collapsed {
-            bs.border_style = [BorderStyle::None; 4];
+            bs.paint_mut().border_style = [BorderStyle::None; 4];
             bs.border_width = frag.border;
             frag.collapsed_edges = collapsed_edges;
         }
@@ -77,13 +87,13 @@ pub(crate) fn finalize_table_frag<'a>(
         let gbs = &mut Arc::make_mut(&mut grid.style).box_style;
         gbs.margin = Default::default();
         gbs.position = makepad_web_css::Position::Static;
-        gbs.z_index = None;
-        gbs.opacity = 1.0;
-        gbs.transform.clear();
+        gbs.pos_mut().z_index = None;
+        gbs.fx_mut().opacity = 1.0;
+        gbs.fx_mut().transform.clear();
         gbs.overflow_x = norm_ov(gbs.overflow_x);
         gbs.overflow_y = norm_ov(gbs.overflow_y);
         if collapsed {
-            gbs.border_style = [BorderStyle::None; 4];
+            gbs.paint_mut().border_style = [BorderStyle::None; 4];
             gbs.border_width = grid.border;
             grid.collapsed_edges = collapsed_edges;
         }
@@ -107,11 +117,11 @@ pub(crate) fn finalize_table_frag<'a>(
     frag.border = EdgeSizes::ZERO;
     frag.padding = EdgeSizes::ZERO;
     let wbs = &mut Arc::make_mut(&mut frag.style).box_style;
-    wbs.background_color = Color::TRANSPARENT;
-    wbs.background_images.clear();
-    wbs.border_style = [BorderStyle::None; 4];
+    wbs.paint_mut().background_color = Color::TRANSPARENT;
+    wbs.paint_mut().background_images.clear();
+    wbs.paint_mut().border_style = [BorderStyle::None; 4];
     wbs.border_width = EdgeSizes::ZERO;
-    wbs.box_shadow.clear();
+    wbs.paint_mut().box_shadow.clear();
     wbs.overflow_x = Overflow::Visible;
     wbs.overflow_y = Overflow::Visible;
 }

@@ -1,14 +1,14 @@
 #![forbid(unsafe_code)]
 //! Box backgrounds, gradient tiles, borders, shadows and outlines.
 
-use crate::background_clip::{border_area_mask_item, ext_clip_at, has_special_bg_clip, text_mask_items, ExtBgClip, TextClipScope};
+use crate::background_clip::{border_area_mask_item, ext_clip_at, has_special_bg_clip, ExtBgClip, TextMask};
 use crate::painter::visible;
 use makepad_web_css::{
     BackgroundClip, BackgroundImage, BackgroundPosition, BackgroundRepeat, BackgroundSize, BgPicture, BoxStyle, ComputedStyle,
     CrossFade, Direction, Display, FlexWrap, LengthPercentage, MaskStyle, PropId, RepeatAxis,
 };
 use crate::software::software_fx::filter_fn;
-use makepad_web_types::{BlendMode, BorderRadii, BorderStyle, Color, DisplayItem, EdgeSizes, PictureRef, Point, Rect, ScrollId, Size};
+use makepad_web_types::{BlendMode, BorderRadii, BorderStyle, Color, DisplayItem, EdgeSizes, FillGradientData, FillImageData, PictureRef, Point, Rect, ScrollId, Size};
 
 #[path = "background_fade.rs"]
 mod fade;
@@ -37,8 +37,9 @@ pub(crate) struct BgContext<'a> {
     pub fixed_origin: Option<Rect>,
     /// Scroll container geometry for `background-attachment: local`, or `None` when not a scroll container.
     pub local: Option<LocalScroll>,
-    /// Text-mask scope for `background-clip: text` / `border-area text`.
-    pub text_clip: Option<TextClipScope<'a>>,
+    /// The text mask for `background-clip: text` / `border-area text`, emitted by whoever holds
+    /// the list's text (see [`crate::painter::bg_context`]).
+    pub text_mask: Option<&'a TextMask>,
 }
 
 pub(crate) fn attachment_at(bs: &BoxStyle, i: usize) -> BgAttachment {
@@ -103,18 +104,17 @@ fn with_local_scroll(local: LocalScroll, out: &mut Vec<DisplayItem>, f: impl FnO
 }
 
 pub(crate) fn radii(style: &ComputedStyle, rect: Rect) -> BorderRadii {
-    let r = &style.box_style.border_radius;
+    let r = &style.box_style.paint.border_radius;
+    let vertical = style.box_style.ext.as_deref().and_then(|e| e.border_radius_v.as_ref()).unwrap_or(r);
     let mut v = [0.0f32; 4];
-    for (out, len) in v.iter_mut().zip(r) {
-        *out = len.resolve(rect.width).max(0.0);
+    for ((out, len), other) in v.iter_mut().zip(r).zip(vertical) {
+        // A corner with either radius zero is square (CSS Backgrounds 3 §4.1).
+        if other.resolve(rect.height) > 0.0 {
+            *out = len.resolve(rect.width).max(0.0);
+        }
     }
     // Corners that would overlap shrink together.
-    let fit = |a: f32, b: f32, side: f32| if a + b > side && a + b > 0.0 { side / (a + b) } else { 1.0 };
-    let f = fit(v[0], v[1], rect.width)
-        .min(fit(v[3], v[2], rect.width))
-        .min(fit(v[0], v[3], rect.height))
-        .min(fit(v[1], v[2], rect.height));
-    BorderRadii { tl: v[0] * f, tr: v[1] * f, br: v[2] * f, bl: v[3] * f }
+    BorderRadii { tl: v[0], tr: v[1], br: v[2], bl: v[3] }.fit(rect.width, rect.height)
 }
 
 /// The radii of the padding edge of a box with the given outer radii.
@@ -181,9 +181,9 @@ pub(crate) struct Layers<'a> {
 impl<'a> Layers<'a> {
     pub(crate) fn background(bs: &'a BoxStyle) -> Self {
         Self {
-            images: &bs.background_images, pictures: &bs.background_pictures, sizes: &bs.background_sizes,
+            images: &bs.paint.background_images, pictures: &bs.paint.background_pictures, sizes: &bs.paint.background_sizes,
             fades: bs.ext.as_deref().and_then(|e| e.bg_cross_fades.as_deref()).unwrap_or_default(),
-            positions: &bs.background_positions, repeats: &bs.background_repeats,
+            positions: &bs.paint.background_positions, repeats: &bs.paint.background_repeats,
             extra_css: bs.ext.as_deref().and_then(|e| e.extra(PropId::BackgroundImage)),
             current_color: Color::BLACK, pixelated: false,
         }
@@ -289,17 +289,17 @@ pub(crate) fn image_layer(bs: Layers, i: usize, origin: Rect, rect: Rect, radii:
                     }
                 }
             }
-            DisplayItem::FillGradient { rect, radii, tile, pitch, fill }
+            DisplayItem::from(FillGradientData { rect, radii, tile, pitch, fill })
         }
         BackgroundImage::Url(_) => {
             let Some(Some(bg)) = bs.pictures.get(i) else { return };
             if bg.natural.width <= 0.0 || bg.natural.height <= 0.0 { return; }
             let Some((tile, pitch)) = layer_tile(bs, i, origin, Some(bg.natural)) else { return };
-            DisplayItem::FillImage { rect, radii, tile, pitch, picture: bg.picture }
+            DisplayItem::from(FillImageData { rect, radii, tile, pitch, picture: bg.picture })
         }
         BackgroundImage::None => return,
     };
-    let pixelated = bs.pixelated && matches!(item, DisplayItem::FillImage { picture: PictureRef::Image(_), .. });
+    let pixelated = bs.pixelated && matches!(&item, DisplayItem::FillImage(f) if matches!(f.picture, PictureRef::Image(_)));
     if pixelated {
         out.push(DisplayItem::SetImageRendering { pixelated: true });
     }
@@ -330,7 +330,7 @@ fn blend_mode_at(bs: &BoxStyle, i: usize) -> BlendMode {
 
 pub(crate) fn has_bg_blend(bs: &BoxStyle) -> bool {
     bs.ext.as_deref().and_then(|e| e.extra(PropId::BackgroundBlendMode)).is_some()
-        && (0..bs.background_images.len()).any(|i| blend_mode_at(bs, i) != BlendMode::Normal)
+        && (0..bs.paint.background_images.len()).any(|i| blend_mode_at(bs, i) != BlendMode::Normal)
 }
 
 fn group(out: &mut Vec<DisplayItem>, blend: BlendMode, isolate: bool, paint: impl FnOnce(&mut Vec<DisplayItem>)) {
@@ -359,14 +359,14 @@ pub(crate) fn canvas_background(
     let bs = &src.style.box_style;
     let blended = has_bg_blend(bs);
     group(out, BlendMode::Normal, blended, |out| {
-        if (include_color || blended) && bs.background_color.a > 0 {
-            out.push(DisplayItem::FillRect { rect: canvas, color: bs.background_color, radii: BorderRadii::ZERO });
+        if (include_color || blended) && bs.paint.background_color.a > 0 {
+            out.push(DisplayItem::FillRect { rect: canvas, color: bs.paint.background_color, radii: BorderRadii::ZERO });
         }
-        for i in (0..bs.background_images.len()).rev() {
+        for i in (0..bs.paint.background_images.len()).rev() {
             let origin = if attachment_at(bs, i) == BgAttachment::Fixed {
                 viewport_origin
             } else {
-                layer_box(&root.style, bs.background_origins[i % bs.background_origins.len()], root.border_box, root.content_box).0
+                layer_box(&root.style, bs.paint.background_origins[i % bs.paint.background_origins.len()], root.border_box, root.content_box).0
             };
             group(out, blend_mode_at(bs, i), false, |out| image_layer(Layers::background(bs).styled(&src.style, false), i, origin, canvas, BorderRadii::ZERO, out));
         }
@@ -399,24 +399,24 @@ fn background_layers(style: &ComputedStyle, rect: Rect, content: Rect, ctx: BgCo
         }
     };
     let emit_color = |clip_rect: Rect, clip_radii: BorderRadii, clip_edge: BackgroundClip, out: &mut Vec<DisplayItem>| {
-        let bottom = bs.background_images.len().saturating_sub(1);
+        let bottom = bs.paint.background_images.len().saturating_sub(1);
         if attachment_at(bs, bottom) == BgAttachment::Local {
             if let Some((l, (_, scroll_pad, scroll_content))) = local_boxes {
                 let lr = local_clip(clip_edge, l, scroll_pad, scroll_content);
                 if lr.width > 0.0 && lr.height > 0.0 {
                     with_local_scroll(l, out, |out| {
-                        out.push(DisplayItem::FillRect { rect: lr, color: bs.background_color, radii: BorderRadii::ZERO });
+                        out.push(DisplayItem::FillRect { rect: lr, color: bs.paint.background_color, radii: BorderRadii::ZERO });
                     });
                 }
                 return;
             }
         }
         if clip_rect.width > 0.0 && clip_rect.height > 0.0 {
-            out.push(DisplayItem::FillRect { rect: clip_rect, color: bs.background_color, radii: clip_radii });
+            out.push(DisplayItem::FillRect { rect: clip_rect, color: bs.paint.background_color, radii: clip_radii });
         }
     };
     let emit_layer = |i: usize, clip_rect: Rect, clip_radii: BorderRadii, clip_edge: BackgroundClip, out: &mut Vec<DisplayItem>| {
-        let origin_edge = bs.background_origins[i % bs.background_origins.len()];
+        let origin_edge = bs.paint.background_origins[i % bs.paint.background_origins.len()];
         match attachment_at(bs, i) {
             BgAttachment::Fixed => {
                 let origin = ctx.fixed_origin.unwrap_or_else(|| background_box(origin_edge).0);
@@ -444,7 +444,7 @@ fn background_layers(style: &ComputedStyle, rect: Rect, content: Rect, ctx: BgCo
     let paint_edge = |edge, out: &mut Vec<DisplayItem>, draw: &mut dyn FnMut(Rect, BorderRadii, &mut Vec<DisplayItem>)| {
         let (cr, r) = background_box(edge);
         if let Some(shape) = crate::background_clip::elliptical_clip(bs, rect, cr) {
-            out.push(DisplayItem::PushClipShape(shape));
+            out.push(DisplayItem::push_clip_shape(shape));
             draw(cr, BorderRadii::ZERO, out);
             out.push(DisplayItem::PopClip);
         } else {
@@ -452,12 +452,12 @@ fn background_layers(style: &ComputedStyle, rect: Rect, content: Rect, ctx: BgCo
         }
     };
     if !has_special_bg_clip(bs) {
-        if bs.background_color.a > 0 {
+        if bs.paint.background_color.a > 0 {
             let clip_edge = bs.background_clip();
             paint_edge(clip_edge, out, &mut |cr, r, out| emit_color(cr, r, clip_edge, out));
         }
-        for i in (0..bs.background_images.len()).rev() {
-            let clip_edge = bs.background_clips[i % bs.background_clips.len()];
+        for i in (0..bs.paint.background_images.len()).rev() {
+            let clip_edge = bs.paint.background_clips[i % bs.paint.background_clips.len()];
             group(out, blend_mode_at(bs, i), false, |out| paint_edge(clip_edge, out, &mut |cr, r, out| emit_layer(i, cr, r, clip_edge, out)));
         }
         return;
@@ -468,16 +468,15 @@ fn background_layers(style: &ComputedStyle, rect: Rect, content: Rect, ctx: BgCo
         Color,
         Layer(usize),
     }
-    let mut entries: Vec<(ExtBgClip, Entry)> = Vec::with_capacity(bs.background_images.len() + 1);
-    if bs.background_color.a > 0 {
-        let bottom = bs.background_images.len().saturating_sub(1);
+    let mut entries: Vec<(ExtBgClip, Entry)> = Vec::with_capacity(bs.paint.background_images.len() + 1);
+    if bs.paint.background_color.a > 0 {
+        let bottom = bs.paint.background_images.len().saturating_sub(1);
         entries.push((ext_clip_at(bs, bottom), Entry::Color));
     }
-    for i in (0..bs.background_images.len()).rev() {
+    for i in (0..bs.paint.background_images.len()).rev() {
         entries.push((ext_clip_at(bs, i), Entry::Layer(i)));
     }
     let outer = radii(style, rect);
-    let mut cached_text: Option<(Vec<DisplayItem>, Option<Rect>)> = None;
     let mut idx = 0;
     while idx < entries.len() {
         let clip = entries[idx].0;
@@ -500,19 +499,26 @@ fn background_layers(style: &ComputedStyle, rect: Rect, content: Rect, ctx: BgCo
                 let mut bounds = rect;
                 let mut has_mask = false;
                 if matches!(clip, ExtBgClip::BorderArea | ExtBgClip::BorderAreaText) {
-                    if let Some(bm) = border_area_mask_item(style, rect, outer) {
+                    if let Some(shape) = crate::border_shape::Shaped::of(style, rect, content) {
+                        shape.border(Color::BLACK, &mut mask_items);
+                        has_mask = !mask_items.is_empty();
+                        if has_mask {
+                            bounds = union_rect(bounds, shape.border_bounds());
+                        }
+                    } else if let Some(shape) = crate::corner_shape::Shaped::of(style, rect) {
+                        let w = bs.border_width;
+                        shape.border([0.0; 4], [w.top, w.right, w.bottom, w.left], [Color::BLACK; 4], bs.paint.border_style, &mut mask_items);
+                        has_mask = !mask_items.is_empty();
+                    } else if let Some(bm) = border_area_mask_item(style, rect, outer) {
                         mask_items.push(bm);
                         has_mask = true;
                     }
                 }
                 if matches!(clip, ExtBgClip::Text | ExtBgClip::BorderAreaText) {
-                    let (t_items, t_bounds) = cached_text.get_or_insert_with(|| {
-                        ctx.text_clip.map(text_mask_items).unwrap_or_default()
-                    });
-                    if let Some(tb) = *t_bounds {
+                    if let Some((t_items, Some(tb))) = ctx.text_mask {
                         if !t_items.is_empty() {
                             mask_items.extend(t_items.iter().cloned());
-                            bounds = union_rect(bounds, tb);
+                            bounds = union_rect(bounds, *tb);
                             has_mask = true;
                         }
                     }
@@ -520,7 +526,7 @@ fn background_layers(style: &ComputedStyle, rect: Rect, content: Rect, ctx: BgCo
                 if has_mask && bounds.width > 0.0 && bounds.height > 0.0 {
                     // Use `BorderRadii::ZERO` on the masked content because the border-area mask
                     // itself already carries `outer` radii (avoiding double-antialiased corners).
-                    let paint_rect = if clip == ExtBgClip::BorderArea { rect } else { bounds };
+                    let paint_rect = bounds;
                     let masked = |entries: &[(ExtBgClip, Entry)], blend_inside: bool, out: &mut Vec<DisplayItem>| {
                         out.push(DisplayItem::PushMask { bounds });
                         for &(_, entry) in entries {
@@ -572,13 +578,13 @@ mod tests {
     #[test]
     fn image_layers_size_and_tile_by_backgrounds_3() {
         use makepad_web_css::{BgPicture, BackgroundSize::*, RepeatAxis::*};
-        use makepad_web_types::{ImageHandle, PictureRef};
+        use makepad_web_types::{FillImageData, ImageHandle, PictureRef};
         let mut style = ComputedStyle::default();
         let bs = &mut style.box_style;
         let picture = PictureRef::Image(ImageHandle(1));
-        bs.background_images.push(BackgroundImage::Url("a.png".into()));
-        bs.background_pictures.push(Some(BgPicture { picture, natural: Size::new(4.0, 2.0) }));
-        bs.background_positions[0].x = LengthPercentage::Percent(100.0);
+        bs.paint_mut().background_images.push(BackgroundImage::Url("a.png".into()));
+        bs.paint_mut().background_pictures.push(Some(BgPicture { picture, natural: Size::new(4.0, 2.0) }));
+        bs.paint_mut().background_positions[0].x = LengthPercentage::Percent(100.0);
         let rect = Rect::new(1.0, 2.0, 9.0, 8.0);
         let px = LengthOrAuto::px;
         let auto = LengthOrAuto::Auto;
@@ -593,20 +599,62 @@ mod tests {
             (Auto, Space, NoRepeat, 1., 4., 2., 5., 0.),
             (Auto, Round, Repeat, 5.5, 4.5, 2.25, 4.5, 2.25),
         ] {
-            bs.background_sizes[0] = size;
-            bs.background_repeats[0] = BackgroundRepeat { x: rx, y: ry };
+            bs.paint_mut().background_sizes[0] = size;
+            bs.paint_mut().background_repeats[0] = BackgroundRepeat { x: rx, y: ry };
             let mut items = Vec::new();
             image_layer(Layers::background(bs), 0, rect, rect, BorderRadii::ZERO, &mut items);
-            assert_eq!(items, [DisplayItem::FillImage {
+            assert_eq!(items, [DisplayItem::from(FillImageData {
                 rect, radii: BorderRadii::ZERO, tile: Rect::new(x, 2., w, h), pitch: Size::new(dx, dy), picture,
-            }], "{rx:?}/{ry:?} {:?}", bs.background_sizes[0]);
+            })], "{rx:?}/{ry:?} {:?}", bs.paint.background_sizes[0]);
+        }
+    }
+
+    #[test]
+    fn a_corner_with_either_radius_zero_is_square() {
+        let mut style = ComputedStyle::default();
+        style.box_style.paint_mut().border_radius = std::array::from_fn(|_| LengthPercentage::Px(25.0));
+        let mut vertical = style.box_style.paint.border_radius.clone();
+        vertical[0] = LengthPercentage::Px(0.0);
+        style.box_style.ext.get_or_insert_with(Default::default).border_radius_v = Some(vertical);
+        let used = radii(&style, Rect::new(0.0, 0.0, 200.0, 100.0));
+        assert_eq!((used.tl, used.tr), (0.0, 25.0));
+    }
+
+    #[test]
+    fn rounded_shadow_meets_the_background_without_a_halo() {
+        use crate::{rasterize_display_list, SoftwareResources};
+        use makepad_web_types::DisplayList;
+        let mut style = ComputedStyle::default();
+        let paint = style.box_style.paint_mut();
+        paint.border_radius = std::array::from_fn(|_| LengthPercentage::Percent(50.0));
+        paint.box_shadow.push(makepad_web_css::BoxShadow {
+            offset_x: 0.0, offset_y: 0.0, blur: 0.0, spread: 5.0, color: Color::BLACK, inset: false,
+        });
+        for width in [16.0, 24.0] {
+            let rect = Rect::new(6.0, 6.0, width, 16.0);
+            let draw = |style: &ComputedStyle| {
+                let mut list = DisplayList::new(Size::new(36.0, 28.0), Size::ZERO, Color::WHITE);
+                decor(style, rect, rect, false, false, BgContext::default(), &mut list.items);
+                rasterize_display_list(&list, &SoftwareResources::default())
+            };
+            style.box_style.paint_mut().background_color = Color::rgb(0, 128, 0);
+            let opaque = draw(&style);
+            for y in 6..22 {
+                for x in 6..6 + width as u32 {
+                    let p = opaque.pixel(x, y);
+                    assert_eq!((p.r, p.b), (0, 0), "background and shadow cover the arc at {x},{y}");
+                }
+            }
+            style.box_style.paint_mut().background_color = Color::rgba(0, 128, 0, 128);
+            let translucent = draw(&style);
+            assert_eq!(translucent.pixel(14, 14), Color::rgb(127, 191, 127));
         }
     }
 
     #[test]
     fn fill_image_samples_bilinear_per_tile() {
         use crate::{rasterize_display_list, RgbaFramebuffer, SoftwareResources};
-        use makepad_web_types::{DisplayList, PictureRef, ImageHandle, SvgHandle};
+        use makepad_web_types::{DisplayList, FillImageData, ImageHandle, PictureRef, SvgHandle};
         let image = ImageHandle(1);
         let mut res = SoftwareResources::default();
         res.images.insert(image, RgbaFramebuffer { width: 2, height: 1, rgba: vec![255,0,0,255, 0,0,255,255] });
@@ -617,10 +665,11 @@ mod tests {
         });
         let render = |picture| rasterize_display_list(&DisplayList {
             viewport: Size::new(6.0, 1.0), background: Color::WHITE, content_size: Size::ZERO,
-            items: vec![DisplayItem::FillImage {
+            items: vec![DisplayItem::from(FillImageData {
                 rect: Rect::new(0.0, 0.0, 6.0, 1.0), radii: BorderRadii::ZERO, tile: Rect::new(0.0, 0.0, 3.0, 1.0),
                 pitch: Size::new(3.0, 0.0), picture,
-            }],
+            })],
+            ..Default::default()
         }, &res);
         let fb = render(PictureRef::Image(image));
         assert_eq!(fb.pixel(0, 0), Color::rgb(255, 0, 0));
@@ -646,31 +695,31 @@ mod tests {
         let mut style = ComputedStyle::default();
         let bs = &mut style.box_style;
         bs.border_width = EdgeSizes::all(2.0);
-        bs.background_color = Color::WHITE;
-        bs.background_images = vec![gradient(Color::BLACK), BackgroundImage::None, gradient(Color::WHITE)];
-        bs.background_clips = vec![BackgroundClip::PaddingBox, BackgroundClip::BorderBox, BackgroundClip::ContentBox];
-        bs.background_origins = vec![BackgroundClip::ContentBox, BackgroundClip::BorderBox];
-        bs.background_sizes = vec![
+        bs.paint_mut().background_color = Color::WHITE;
+        bs.paint_mut().background_images = vec![gradient(Color::BLACK), BackgroundImage::None, gradient(Color::WHITE)];
+        bs.paint_mut().background_clips = vec![BackgroundClip::PaddingBox, BackgroundClip::BorderBox, BackgroundClip::ContentBox];
+        bs.paint_mut().background_origins = vec![BackgroundClip::ContentBox, BackgroundClip::BorderBox];
+        bs.paint_mut().background_sizes = vec![
             BackgroundSize::Explicit(LengthOrAuto::px(10.0), LengthOrAuto::Auto),
             BackgroundSize::Auto, BackgroundSize::Contain,
         ];
-        bs.background_positions = vec![BackgroundPosition {
+        bs.paint_mut().background_positions = vec![BackgroundPosition {
             x: LengthPercentage::Percent(50.0), y: LengthPercentage::ZERO,
         }];
-        bs.background_repeats = vec![BackgroundRepeat { x: RepeatAxis::Repeat, y: RepeatAxis::NoRepeat }];
+        bs.paint_mut().background_repeats = vec![BackgroundRepeat { x: RepeatAxis::Repeat, y: RepeatAxis::NoRepeat }];
         let content = Rect::new(6.0, 6.0, 32.0, 12.0);
         let mut items = Vec::new();
         decor(&style, Rect::new(0.0, 0.0, 44.0, 24.0), content, false, false, BgContext::default(), &mut items);
         assert!(matches!(items[0], DisplayItem::FillRect { rect, .. } if rect == content), "bottom layer clips the color");
-        assert!(matches!(&items[1], DisplayItem::FillGradient { rect, tile, fill, .. }
-            if *rect == content && *tile == content && fill.stops[0].color == Color::WHITE),
+        assert!(matches!(&items[1], DisplayItem::FillGradient(g)
+            if g.rect == content && g.tile == content && g.fill.stops[0].color == Color::WHITE),
             "bottom gradient uses the cyclic content-box origin");
-        let DisplayItem::FillGradient { rect, tile, pitch, fill, .. } = &items[2] else { panic!("expected the top layer") };
-        assert_eq!(*rect, Rect::new(2.0, 2.0, 40.0, 20.0), "one item covers the layer's padding-box clip");
-        assert_eq!(*tile, Rect::new(17.0, 6.0, 10.0, 12.0), "the tile sits at 50% of the content-box origin");
-        assert_eq!(*pitch, Size::new(10.0, 0.0), "repeat-x wraps by the tile width; no-repeat on y");
-        assert_eq!(fill.stops[0].color, Color::BLACK);
-        assert!((fill.stops[0].offset - 0.5).abs() < 1e-5, "stop lengths resolve against a tile");
+        let DisplayItem::FillGradient(g) = &items[2] else { panic!("expected the top layer") };
+        assert_eq!(g.rect, Rect::new(2.0, 2.0, 40.0, 20.0), "one item covers the layer's padding-box clip");
+        assert_eq!(g.tile, Rect::new(17.0, 6.0, 10.0, 12.0), "the tile sits at 50% of the content-box origin");
+        assert_eq!(g.pitch, Size::new(10.0, 0.0), "repeat-x wraps by the tile width; no-repeat on y");
+        assert_eq!(g.fill.stops[0].color, Color::BLACK);
+        assert!((g.fill.stops[0].offset - 0.5).abs() < 1e-5, "stop lengths resolve against a tile");
         assert_eq!(items.len(), 3, "a layer is one item whatever its tile count");
 
         let lp = LengthPercentage::Percent(50.0);
@@ -696,18 +745,18 @@ mod tests {
             ],
         };
         let mut style = ComputedStyle::default();
-        style.box_style.background_images = vec![BackgroundImage::Gradient(g)];
+        style.box_style.paint_mut().background_images = vec![BackgroundImage::Gradient(g)];
         style.box_style.ext.get_or_insert_with(Default::default).set_extra(PropId::BackgroundAttachment, Some("fixed".into()));
         let rect = Rect::new(20.0, 30.0, 40.0, 40.0);
         let vp = Rect::new(0.0, 0.0, 200.0, 100.0);
         let mut items = Vec::new();
-        paint_background(&style, rect, rect, BgContext { fixed_origin: Some(vp), local: None, text_clip: None }, &mut items);
-        let [DisplayItem::FillGradient { rect: r, tile, fill, .. }] = items.as_slice() else {
+        paint_background(&style, rect, rect, BgContext { fixed_origin: Some(vp), local: None, text_mask: None }, &mut items);
+        let [DisplayItem::FillGradient(g)] = items.as_slice() else {
             panic!("expected one fixed gradient item: {items:?}");
         };
-        assert_eq!(*r, rect, "fixed background stays clipped to the element");
-        assert_eq!(*tile, vp, "fixed background positions against the viewport");
-        assert!(!fill.repeating && fill.stops.iter().all(|s| s.color == Color::rgb(0, 0, 255)),
+        assert_eq!(g.rect, rect, "fixed background stays clipped to the element");
+        assert_eq!(g.tile, vp, "fixed background positions against the viewport");
+        assert!(!g.fill.repeating && g.fill.stops.iter().all(|s| s.color == Color::rgb(0, 0, 255)),
             "CSS Images 4 §3.6: zero-period repeating gradient paints the last stop color");
     }
 

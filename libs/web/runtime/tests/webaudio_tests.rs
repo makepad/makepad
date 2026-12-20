@@ -207,14 +207,17 @@ fn js_bytes(b: &[u8]) -> String {
     format!("new Uint8Array([{}]).buffer", b.iter().map(u8::to_string).collect::<Vec<_>>().join(","))
 }
 
+/// The W3C interfaces and their hierarchy.
 #[test]
-fn webaudio_class_hierarchy_and_webkit_alias() {
+fn webaudio_class_hierarchy() {
     let mut pg = Page::allow_all("<p>x</p>");
     let got = pg.eval(r#"
         const ctx = new AudioContext();
-        const r = [webkitAudioContext === AudioContext, ctx instanceof BaseAudioContext, ctx instanceof EventTarget,
+        const r = [typeof webkitAudioContext === 'undefined', ctx.baseLatency === 128 / ctx.sampleRate,
+            ctx.getOutputTimestamp().performanceTime > 0 && ctx.getOutputTimestamp().performanceTime <= performance.now(),
+            ctx instanceof BaseAudioContext, ctx instanceof EventTarget,
             new OfflineAudioContext(1, 128, 48000) instanceof BaseAudioContext,
-            ctx.destination instanceof AudioDestinationNode, ctx.destination.numberOfOutputs === 0,
+            ctx.destination instanceof AudioDestinationNode, ctx.destination.numberOfInputs === 1, ctx.destination.numberOfOutputs === 1,
             ctx.listener instanceof AudioListener, ctx.listener.forwardZ.value === -1, ctx.sampleRate === 48000];
         const made = {
             GainNode: ctx.createGain(), OscillatorNode: ctx.createOscillator(), AudioBufferSourceNode: ctx.createBufferSource(),
@@ -288,8 +291,8 @@ fn webaudio_tab_mute_and_close_halts_render() {
     assert!(pg.out.muted.lock().unwrap()[1], "a context made in a muted tab starts muted");
     pg.p.handle_command(PageCommand::SetMuted(false), &mut FixedTextMeasurer);
     assert!(!pg.out.muted.lock().unwrap()[0], "unmute");
-    pg.eval("ctx.close().then(() => window.closed = ctx.state);");
-    pg.until("window.closed === 'closed'");
+    pg.eval("ctx.close().then(() => window.closedState = ctx.state);");
+    pg.until("window.closedState === 'closed'");
     assert!(pg.out.released(0) && pg.out.render(0, 128).is_none(), "close() frees the output slot");
     pg.p.handle_command(PageCommand::LoadHtml { base_url: "https://page.test/next".into(), html: "<p>y</p>".into() }, &mut FixedTextMeasurer);
     assert!(pg.out.released(1), "leaving the document closes its contexts");
@@ -310,11 +313,11 @@ fn webaudio_quotas_max_contexts_nodes_buffers_delay() {
         r.push(nodes, err);
         r.push(name(() => a.createBuffer(1, 512, 48000)), name(() => a.createBuffer(1, 512, 48000)), name(() => a.createBuffer(1, 512, 48000)));
         r.push(name(() => a.createBuffer(1, 2048, 48000)));
-        r.push(name(() => c.createDelay(11)), name(() => c.createDelay(0)), c.createDelay(5).delayTime.maxValue);
+        r.push(name(() => c.createDelay(180)), name(() => c.createDelay(0)), name(() => c.createDelay(179)), c.createDelay(5).delayTime.maxValue);
         r.join()
     "#);
-    assert_eq!(got, "QuotaExceededError,ok,7,QuotaExceededError,ok,ok,QuotaExceededError,QuotaExceededError,NotSupportedError,NotSupportedError,5",
-        "contexts (2), nodes (8 with the destination), buffer bytes (4096) and delay time (10 s) quotas");
+    assert_eq!(got, "QuotaExceededError,ok,7,QuotaExceededError,ok,ok,QuotaExceededError,QuotaExceededError,NotSupportedError,NotSupportedError,ok,5",
+        "contexts (2), nodes (8 with the destination), buffer bytes (4096), and a maxDelayTime in (0, 180) s (W3C)");
 }
 
 #[test]
@@ -444,6 +447,24 @@ fn webaudio_google_meet_stream_meter_pattern() {
     assert_eq!(pg.eval("level().split(',')[0]"), "0.0", "a disabled track feeds silence");
     pg.eval("stream.getAudioTracks()[0].stop();");
     assert_eq!(pg.eval("[stream.getAudioTracks()[0].readyState, stream.active].join()"), "ended,false");
+    // An empty stream takes WebAudio tracks, and its source plays the first by id.
+    pg.eval(r#"
+        const tone = gain => {
+            const d = ctx.createMediaStreamDestination(), o = new OscillatorNode(ctx), g = new GainNode(ctx, { gain });
+            o.connect(g).connect(d); o.start();
+            return d.stream.getAudioTracks()[0];
+        };
+        const tracks = [tone(1), tone(0.5)].sort((a, b) => a.id < b.id ? -1 : 1);
+        window.both = new MediaStream();
+        both.addTrack(tracks[1]); both.addTrack(tracks[0]);
+        window.first = new AnalyserNode(ctx, { fftSize: 512 });
+        ctx.createMediaStreamSource(both).connect(first);
+        window.peak = () => { const td = new Float32Array(512); first.getFloatTimeDomainData(td); return Math.max(...td).toFixed(1); };
+    "#);
+    pg.out.render(0, 4800).unwrap();
+    assert_eq!(pg.eval("[both.active, both.getAudioTracks().length, peak()].join()"), "true,2,1.0");
+    pg.eval("both.removeTrack(both.getAudioTracks()[0]);");
+    assert_eq!(pg.eval("both.getTracks().length"), "1");
 }
 
 #[test]
@@ -477,7 +498,7 @@ fn webaudio_media_element_source_divert_and_cors_taint() {
 
 #[test]
 fn webaudio_strict_opt_in_policy_default_disabled_and_per_origin() {
-    let probe = "['AudioContext', 'webkitAudioContext', 'OfflineAudioContext'].map(n => typeof window[n]).join()";
+    let probe = "['AudioContext', 'BaseAudioContext', 'OfflineAudioContext'].map(n => typeof window[n]).join()";
     let mut off = Page::new(RuntimeConfig::default(), "<p>x</p>");
     assert_eq!(off.eval(probe), "undefined,undefined,undefined", "WebAudio is off by default, with no stub");
 
@@ -495,8 +516,123 @@ fn webaudio_strict_opt_in_policy_default_disabled_and_per_origin() {
     assert_eq!(pg.eval("(() => { try { new AudioContext(); return 'ok'; } catch (e) { return e.name; } })()"), "NotAllowedError",
         "a grant for another origin does not apply");
     store.allow_origin("https://page.test".into());
-    assert_eq!(pg.eval("new AudioContext().state"), "running", "a granted origin gets the full API");
+    assert_eq!(pg.eval("(window.ac = new AudioContext()).state"), "suspended", "a granted origin gets the full API, suspended at first (W3C)");
+    pg.until("ac.state === 'running'");
     assert_eq!(pg.out.sources.lock().unwrap().len(), 1);
     store.allow_origin("null".into());
     assert!(!store.is_allowed(WebAudioPolicy::PromptPerOrigin, "null"), "an opaque origin is never granted");
+}
+
+#[test]
+fn webaudio_buffer_shares_playback_then_reclaims_versions_on_close_and_gc() {
+    let limits = AudioLimits { max_decoded_buffer_bytes: 4096, ..AudioLimits::default() };
+    let mut pg = Page::new(RuntimeConfig { audio_limits: limits, ..config(WebAudioPolicy::AllowAll, AudioAutoplayPolicy::Allow) }, "");
+    assert_eq!(pg.eval(r#"
+        window.ctx = new AudioContext();
+        window.buf = ctx.createBuffer(1, 512, 48000);
+        buf.getChannelData(0).fill(0.25);
+        function play() {
+            const src = ctx.createBufferSource();
+            src.buffer = buf;
+            src.connect(ctx.destination);
+            src.start();
+        }
+        play(); play();
+        buf.copyToChannel(Float32Array.of(0.625), 0);
+        function allocate(n) {
+            try { return ctx.createBuffer(1, n, 48000).length; }
+            catch (e) { return e.name; }
+        }
+        [buf.getChannelData(0)[0], allocate(1)].join()
+    "#), "0.625,QuotaExceededError");
+    let (left, right) = pg.out.render(0, 128).unwrap();
+    assert_eq!((left, right), (0.5, 0.5), "both sources play the acquired content");
+    pg.eval("window.clock = ctx.currentTime; ctx.close();");
+    pg.poll();
+    assert!(pg.out.released(0));
+    assert_eq!(pg.eval("[ctx.currentTime === clock, ctx.state, allocate(512)].join()"), "true,closed,512");
+    pg.eval("window.view = buf.getChannelData(0); window.buf = null;");
+    pg.p.collect_garbage();
+    assert_eq!(pg.eval("[view[0], allocate(1024)].join()"), "0.625,1024",
+        "a retained closed context no longer roots disconnected wrappers or the old graph");
+}
+
+#[test]
+fn webaudio_decode_queue_shares_pcm_budget_and_releases_it_after_collection() {
+    let limits = AudioLimits { max_decoded_buffer_bytes: 16, ..AudioLimits::default() };
+    let mut pg = Page::new(RuntimeConfig { audio_limits: limits, ..config(WebAudioPolicy::AllowAll, AudioAutoplayPolicy::Allow) }, "");
+    let input = js_bytes(&wav(&[0, 16384, -16384, 8192], 48_000));
+    pg.eval(&format!(r#"
+        const ctx = new AudioContext();
+        window.log = [];
+        function decode() {{
+            const bytes = {input};
+            ctx.decodeAudioData(bytes, b => window.keep = b, e => log.push('callback ' + e.name))
+               .then(b => log.push(b.length), e => log.push(e.name));
+            return bytes.byteLength;
+        }}
+        window.detached = [decode(), decode()];
+    "#));
+    pg.until("log.length === 3");
+    assert_eq!(pg.eval("[detached, log, keep.getChannelData(0)[1]].join()"),
+        "0,0,4,callback EncodingError,EncodingError,0.5");
+    pg.eval("window.keep = null;");
+    pg.p.collect_garbage();
+    assert_eq!(pg.eval("decode()"), "0");
+    pg.until("log.length > 3");
+    assert_eq!(pg.eval("[log[3], keep.length, keep.getChannelData(0)[2]].join()"), "4,4,-0.5");
+}
+
+#[test]
+fn webaudio_idle_turn_reclaims_replaced_curves_and_unblocks_rendering() {
+    let limits = AudioLimits { max_nodes_per_context: 8, max_automation_events: 64, ..AudioLimits::default() };
+    let mut pg = Page::new(RuntimeConfig { audio_limits: limits, ..config(WebAudioPolicy::AllowAll, AudioAutoplayPolicy::Allow) }, "");
+    pg.eval(r#"
+        const ctx = new AudioContext(), src = ctx.createConstantSource(), shape = ctx.createWaveShaper();
+        src.connect(shape).connect(ctx.destination);
+        src.start();
+        const curve = Float32Array.of(0.5, 0.5);
+        for (let i = 0; i < 2200; i++) shape.curve = curve;
+        shape.curve = Float32Array.of(0.75, 0.75);
+    "#);
+    // With no further script calls, the first 2048 returns fill the engine's retirement ring.
+    assert_eq!(pg.out.render(0, 128 * 16), Some((0.5, 0.5)));
+    assert!(pg.p.next_wakeup().is_some_and(|d| d <= Duration::from_millis(10)));
+    pg.poll();
+    assert_eq!(pg.out.render(0, 128 * 2), Some((0.75, 0.75)));
+    pg.poll();
+    pg.eval("ctx.close()");
+}
+
+#[test]
+fn webaudio_queued_offline_chunks_reserve_and_release_their_rounded_size() {
+    let limits = AudioLimits { max_decoded_buffer_bytes: 1024, ..AudioLimits::default() };
+    let mut pg = Page::new(RuntimeConfig { audio_limits: limits, ..config(WebAudioPolicy::AllowAll, AudioAutoplayPolicy::Allow) }, "");
+    pg.eval(r#"
+        const make = () => new OfflineAudioContext({length: null, sampleRate: 48000});
+        const first = make(), next = make();
+        window.res = {};
+        first.startRendering(129).catch(e => res.cancelled = e.name);
+        next.startRendering().catch(e => res.full = e.name);
+        first.close();
+        next.startRendering(129).then(b => res.frames = b.length);
+    "#);
+    pg.until("res.frames !== undefined && res.full !== undefined && res.cancelled !== undefined");
+    assert_eq!(pg.eval("[res.frames, res.full, res.cancelled].join()"), "256,QuotaExceededError,AbortError");
+}
+
+#[test]
+fn webaudio_default_buffer_budget_accepts_long_audio() {
+    let mut pg = Page::new(RuntimeConfig {
+        max_js_heap_bytes: 512 * 1024 * 1024,
+        ..config(WebAudioPolicy::AllowAll, AudioAutoplayPolicy::Allow)
+    }, "");
+    assert_eq!(pg.eval(r#"
+        const frames = 48000 * 360;
+        const b = new AudioBuffer({length: frames, sampleRate: 48000});
+        b.copyToChannel(Float32Array.of(0.75), 0, frames - 1);
+        const last = new Float32Array(1);
+        b.copyFromChannel(last, 0, frames - 1);
+        [b.duration, last[0]].join()
+    "#), "360,0.75");
 }

@@ -29,54 +29,56 @@ impl fmt::Debug for JsValue {
     }
 }
 
-/// `Number::toString(10)` (ECMA-262 §6.1.6.1.20): the shortest digits that
-/// round-trip, laid out the way scripts expect.
-pub fn number_to_string(n: f64) -> String {
-    if n.is_nan() {
-        return "NaN".into();
-    }
-    if n == 0.0 {
-        return "0".into();
-    }
-    if n.is_infinite() {
-        return if n > 0.0 { "Infinity" } else { "-Infinity" }.into();
-    }
-    if n.fract() == 0.0 && n.abs() < 1e15 {
-        return crate::js_string::format_i64_buf(n as i64, &mut [0u8; 24]).to_owned();
-    }
-    // Rust's `{:e}` prints the shortest round-trip digits: `d.ddde±x`.
-    let sci = format!("{:e}", n.abs());
-    let (mantissa, exp) = sci.split_once('e').unwrap_or((&sci, "0"));
-    let digits: String = mantissa.chars().filter(|c| *c != '.').collect();
-    let k = digits.len() as i32;
-    let point = exp.parse::<i32>().unwrap_or(0) + 1; // the spec's `n`
-    let mut out = String::new();
-    if n < 0.0 {
-        out.push('-');
-    }
-    if k <= point && point <= 21 {
-        out.push_str(&digits);
-        out.extend(std::iter::repeat('0').take((point - k) as usize));
-    } else if 0 < point && point <= 21 {
-        out.push_str(&digits[..point as usize]);
-        out.push('.');
-        out.push_str(&digits[point as usize..]);
-    } else if -6 < point && point <= 0 {
-        out.push_str("0.");
-        out.extend(std::iter::repeat('0').take((-point) as usize));
-        out.push_str(&digits);
+/// Special values and small integers need no temporary allocation.
+#[inline]
+fn short_number(n: f64, buf: &mut [u8; 24]) -> Option<&str> {
+    Some(if n.is_nan() {
+        "NaN"
+    } else if n == 0.0 {
+        "0"
+    } else if n.is_infinite() {
+        if n > 0.0 { "Infinity" } else { "-Infinity" }
+    } else if n.abs() < 1e15 && n.fract() == 0.0 {
+        crate::js_string::format_i64_buf(n as i64, buf)
     } else {
-        let e = point - 1;
-        out.push_str(&digits[..1]);
-        if k > 1 {
-            out.push('.');
-            out.push_str(&digits[1..]);
+        return None;
+    })
+}
+
+/// Both Rust formats give the shortest round-trip digits. JavaScript chooses
+/// between them by magnitude and writes an explicit sign on positive exponents.
+fn write_float(n: f64, out: &mut String) {
+    use std::fmt::Write;
+    if (1e-6..1e21).contains(&n.abs()) {
+        let _ = write!(out, "{n}");
+    } else {
+        let start = out.len();
+        let _ = write!(out, "{n:e}");
+        if n.abs() >= 1e21 {
+            let exponent = out[start..].find('e').expect("scientific notation");
+            out.insert(start + exponent + 1, '+');
         }
-        out.push('e');
-        out.push(if e < 0 { '-' } else { '+' });
-        out.push_str(&e.abs().to_string());
     }
+}
+
+/// `Number::toString(10)` (ECMA-262 §6.1.6.1.20).
+pub fn number_to_string(n: f64) -> String {
+    if let Some(text) = short_number(n, &mut [0; 24]) {
+        return text.to_owned();
+    }
+    let mut out = String::new();
+    write_float(n, &mut out);
     out
+}
+
+/// Appends `Number::toString(10)` directly to an array or JSON output buffer.
+#[inline]
+pub(crate) fn write_number_to_buf(n: f64, out: &mut String) {
+    if let Some(text) = short_number(n, &mut [0; 24]) {
+        out.push_str(text);
+    } else {
+        write_float(n, out);
+    }
 }
 
 /// `Number::toString(radix)` for a radix other than 10.

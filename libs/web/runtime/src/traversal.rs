@@ -1,5 +1,5 @@
 //! Filtered, live tree traversal. Script filters run between navigation steps.
-use crate::js_host::{accessor, arg, method, with_host, HostClass, WebHost};
+use crate::js_host::{accessor, arg, method, host_parts, with_host, HostClass, WebHost};
 use makepad_js::error::JsResult;
 use makepad_js::vm::Vm;
 use makepad_js::{JsContext, JsValue, PropFlags};
@@ -76,16 +76,16 @@ pub(crate) fn removing(h: &mut WebHost, n: NodeId) {
 }
 
 pub(crate) fn install(vm: &mut Vm, h: &WebHost) {
-    let d = h.protos["Document"];
+    let d = h.bootstrap_root_proto("Document");
     for (name, iter) in [("TreeWalker", false), ("NodeIterator", true)] {
-        let proto = h.protos[name];
+        let proto = h.bootstrap_root_proto(name);
         if iter {
             method(vm, d, "createNodeIterator", 1, |cx, t, a| {
-                new(cx, t, a, true)
+                crate::js_host::in_receiver_realm(cx, t, |cx| new(cx, t, a, true))
             });
         } else {
             method(vm, d, "createTreeWalker", 1, |cx, t, a| {
-                new(cx, t, a, false)
+                crate::js_host::in_receiver_realm(cx, t, |cx| new(cx, t, a, false))
             });
         }
         macro_rules! prop {($($k:literal),+) => {$(accessor(vm,proto,$k,Some(|cx,t,_|get(cx,t,$k)),None);)+};}
@@ -94,7 +94,10 @@ pub(crate) fn install(vm: &mut Vm, h: &WebHost) {
         ops!("nextNode", "previousNode");
         if iter {
             prop!("referenceNode", "pointerBeforeReferenceNode");
-            method(vm, proto, "detach", 0, |_, _, _| Ok(JsValue::UNDEFINED));
+            method(vm, proto, "detach", 0, |cx, t, _| {
+                with_host(cx, |vm, h| h.receiver_id(vm, t, HostClass::Traversal))?;
+                Ok(JsValue::UNDEFINED)
+            });
         } else {
             accessor(
                 vm,
@@ -102,12 +105,11 @@ pub(crate) fn install(vm: &mut Vm, h: &WebHost) {
                 "currentNode",
                 Some(|cx, t, _| get(cx, t, "currentNode")),
                 Some(|cx, t, a| {
-                    with_host(cx, |vm, h| {
-                        let id = h.receiver_id(vm, t, HostClass::Traversal)?;
-                        let n = h.node(vm, arg(a, 0), HostClass::Node)?;
-                        h.traversals.get_mut(&id).unwrap().current.node = n;
-                        Ok(JsValue::UNDEFINED)
-                    })
+                    let (vm, h) = host_parts(cx)?;
+                    let id = h.receiver_id(vm, t, HostClass::Traversal)?;
+                    let n = h.node(vm, arg(a, 0), HostClass::Node)?;
+                    h.traversals.get_mut(&id).unwrap().current.node = n;
+                    Ok(JsValue::UNDEFINED)
                 }),
             );
             ops!(
@@ -119,7 +121,8 @@ pub(crate) fn install(vm: &mut Vm, h: &WebHost) {
             );
         }
     }
-    let obj = vm.new_object();
+    // A callback interface object is a function that cannot be called (Web IDL §3.12).
+    let obj = vm.new_native_fn("NodeFilter", 0, |cx, _, _| Err(cx.vm.type_error("Illegal constructor")), false);
     for (i, key) in [
         "SHOW_ELEMENT",
         "SHOW_ATTRIBUTE",
@@ -180,47 +183,45 @@ fn new(cx: &mut JsContext, t: JsValue, a: &[JsValue], iterator: bool) -> JsResul
     if !filter.is_null() && !filter.is_object() {
         return Err(cx.vm.type_error("Expected a NodeFilter"));
     }
-    with_host(cx, |vm, h| {
-        let id = h.fresh_id();
-        h.traversals.insert(
-            id,
-            Traversal {
-                root,
-                current: Pointer {
-                    node: root,
-                    before: true,
-                },
-                working: None,
-                mask,
-                filter,
-                iterator,
-                filtering: false,
+    let (vm, h) = host_parts(cx)?;
+    let id = h.fresh_id();
+    h.traversals.insert(
+        id,
+        Traversal {
+            root,
+            current: Pointer {
+                node: root,
+                before: true,
             },
-        );
-        Ok(h.alloc_with_proto(
-            vm,
-            HostClass::Traversal,
-            h.protos[if iterator {
-                "NodeIterator"
-            } else {
-                "TreeWalker"
-            }],
-            id,
-            vec![filter, a[0]],
-        ))
-    })
+            working: None,
+            mask,
+            filter,
+            iterator,
+            filtering: false,
+        },
+    );
+    Ok(h.alloc_with_proto(
+        vm,
+        HostClass::Traversal,
+        h.proto(vm, if iterator {
+            "NodeIterator"
+        } else {
+            "TreeWalker"
+        }),
+        id,
+        vec![filter, a[0]],
+    ))
 }
 fn get(cx: &mut JsContext, t: JsValue, key: &str) -> JsResult<JsValue> {
-    with_host(cx, |vm, h| {
-        let id = h.receiver_id(vm, t, HostClass::Traversal)?;
-        let w = &h.traversals[&id];
-        Ok(match key {
-            "root" => h.wrap_node(vm, w.root),
-            "filter" => w.filter,
-            "whatToShow" => JsValue::number(w.mask as f64),
-            "pointerBeforeReferenceNode" => JsValue::from_bool(w.current.before),
-            _ => h.wrap_node(vm, w.current.node),
-        })
+    let (vm, h) = host_parts(cx)?;
+    let id = h.receiver_id(vm, t, HostClass::Traversal)?;
+    let w = &h.traversals[&id];
+    Ok(match key {
+        "root" => h.wrap_node(vm, w.root),
+        "filter" => w.filter,
+        "whatToShow" => JsValue::number(w.mask as f64),
+        "pointerBeforeReferenceNode" => JsValue::from_bool(w.current.before),
+        _ => h.wrap_node(vm, w.current.node),
     })
 }
 fn accept(cx: &mut JsContext, id: u64, n: NodeId) -> JsResult<u16> {
@@ -262,9 +263,19 @@ fn accept(cx: &mut JsContext, id: u64, n: NodeId) -> JsResult<u16> {
     if answer != 0 {
         return Ok(answer);
     }
+    // Web IDL "call a user object's operation" runs in the realm of the filter
+    // object, so a missing or uncallable `acceptNode` throws that realm's `TypeError`.
+    let realm = with_host(cx, |vm, h| {
+        Ok(filter.as_obj().and_then(|o| crate::frames_nav::callback_realm(vm, h, o))
+            .and_then(|(doc, _)| h.documents.realms.get(&doc).copied()))
+    })?;
+    let caller = cx.vm.current_realm();
     let mark = cx.root_mark();
     cx.root(node);
     let result = (|| {
+        if let Some(realm) = realm {
+            cx.vm.switch_realm(realm);
+        }
         let (f, receiver) = if cx.vm.is_callable(filter) {
             (filter, JsValue::UNDEFINED)
         } else {
@@ -276,11 +287,13 @@ fn accept(cx: &mut JsContext, id: u64, n: NodeId) -> JsResult<u16> {
             Ok(realm.is_some_and(|(doc, _)| !h.is_active_doc(doc)))
         })?;
         if inactive {
+            cx.vm.switch_realm(caller);
             return Err(cx.vm.type_error("NodeFilter callback realm is not active"));
         }
         let value = cx.call(f, receiver, &[node])?;
         Ok(cx.to_uint32(value)? as u16)
     })();
+    cx.vm.switch_realm(caller);
     cx.root_reset(mark);
     with_host(cx, |_, h| {
         h.traversals.get_mut(&id).unwrap().filtering = false;
@@ -302,14 +315,13 @@ fn navigate(cx: &mut JsContext, t: JsValue, op: &str) -> JsResult<JsValue> {
     } else {
         walk(cx, id, root, node, op)?
     };
-    with_host(cx, |vm, h| {
-        Ok(found.map_or(JsValue::NULL, |n| {
-            if !iter {
-                h.traversals.get_mut(&id).unwrap().current.node = n;
-            }
-            h.wrap_node(vm, n)
-        }))
-    })
+    let (vm, h) = host_parts(cx)?;
+    Ok(found.map_or(JsValue::NULL, |n| {
+        if !iter {
+            h.traversals.get_mut(&id).unwrap().current.node = n;
+        }
+        h.wrap_node(vm, n)
+    }))
 }
 fn iterate(cx: &mut JsContext, id: u64, next: bool) -> JsResult<Option<NodeId>> {
     with_host(cx, |_, h| {

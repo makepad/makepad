@@ -1,11 +1,11 @@
 //! `Temporal.Duration.prototype.total` calendar/zoned span computation and exact IEEE-754 ratio rounding.
 
-use super::calendars::{add_cal_date_time, cal_date_add, cal_date_add_raw, cal_date_until, CalendarId};
+use super::calendars::add_cal_date_time;
 use super::iso::{
-    add_days_to_date_raw, dt_from_epoch_ns, epoch_ns_from_dt, instant_within_limits,
-    iso_dt_within_limits, IsoDate, IsoDateTime, IsoDuration, IsoTime, Overflow, TimeZone,
+    add_days_to_date_raw, epoch_ns_from_dt, iso_dt_within_limits,
+    IsoDate, IsoDateTime, IsoDuration, IsoTime, Overflow,
 };
-use super::rounding::{add_zdt_duration, Unit};
+use super::rounding::{add_zdt_duration, CalendarAnchor, Unit};
 
 /// `Duration.prototype.total({ unit, relativeTo })`
 pub fn total_duration(
@@ -14,26 +14,16 @@ pub fn total_duration(
     rel: Option<super::options::RelativeTo>,
 ) -> Result<f64, &'static str> {
     use super::options::RelativeTo;
-    let has_cal = dur.years != 0.0 || dur.months != 0.0 || dur.weeks != 0.0;
+    let has_cal = dur.has_calendar_units();
+    if (has_cal || unit.is_calendar()) && rel.is_none() {
+        return Err("relativeTo is required for calendar units");
+    }
     if dur.sign() == 0 {
-        if (has_cal || unit.is_calendar()) && rel.is_none() {
-            return Err("relativeTo is required for calendar units");
-        }
         if let Some(RelativeTo::Zoned(zdt_ns, tz, cal)) = rel {
             if unit.is_date() {
-                let start = dt_from_epoch_ns(zdt_ns + tz.offset_ns_at(zdt_ns) as i128);
-                let (dy, dm, dw, dd) = match unit {
-                    Unit::Year => (1, 0, 0, 0),
-                    Unit::Month => (0, 1, 0, 0),
-                    Unit::Week => (0, 0, 1, 0),
-                    Unit::Day => (0, 0, 0, 1),
-                    _ => (0, 0, 0, 0),
-                };
-                let next_d = cal_date_add_raw(cal, start.date, dy, dm, dw, dd, Overflow::Constrain)?;
-                let next_ns = tz.disambiguate(epoch_ns_from_dt(IsoDateTime { date: next_d, time: start.time }), "compatible")?;
-                if !instant_within_limits(next_ns) {
-                    return Err("ZonedDateTime out of range");
-                }
+                let mut delta = [0; 4];
+                delta[unit as usize] = 1;
+                CalendarAnchor::zoned(zdt_ns, tz, cal).boundary(delta)?;
             }
         }
         return Ok(0.0);
@@ -44,7 +34,11 @@ pub fn total_duration(
             if !unit.is_date() {
                 return Ok(exact_ratio_f64(end_ns - zdt_ns, unit.ns().unwrap()));
             }
-            total_zdt_calendar_span(zdt_ns, end_ns, tz, cal, unit)
+            let anchor = CalendarAnchor::zoned(zdt_ns, tz, cal);
+            let end = tz.local_datetime(end_ns);
+            let sign = (end_ns - zdt_ns).signum() as i64;
+            let (date, _) = anchor.retreat_from(end.date, end_ns, sign)?;
+            total_calendar_span(&anchor, date, end_ns, unit, sign)
         }
         Some(RelativeTo::Plain(date, cal)) => {
             let start = IsoDateTime { date, time: IsoTime::default() };
@@ -59,110 +53,45 @@ pub fn total_duration(
             if !unit.is_calendar() {
                 return Ok(exact_ratio_f64(epoch_ns_from_dt(end) - epoch_ns_from_dt(start), unit.ns().unwrap()));
             }
-            total_calendar_span(cal, start, end, unit)
+            let anchor = CalendarAnchor::plain(start, cal);
+            let end_ns = epoch_ns_from_dt(end);
+            let sign = (end_ns - anchor.ns).signum() as i64;
+            // Plain relative dates always start at midnight.
+            let date = if sign < 0 && end.time > start.time {
+                add_days_to_date_raw(end.date, 1)?
+            } else {
+                end.date
+            };
+            total_calendar_span(&anchor, date, end_ns, unit, sign)
         }
         None => {
-            if has_cal || unit.is_calendar() {
-                return Err("relativeTo is required for calendar units");
-            }
             let total_ns = dur.day_time_ns_exact().ok_or("Duration out of range")?;
             Ok(exact_ratio_f64(total_ns, unit.ns().unwrap()))
         }
     }
 }
 
-fn total_zdt_calendar_span(
-    start_ns: i128,
-    end_ns: i128,
-    tz: TimeZone,
-    cal: CalendarId,
-    unit: Unit,
-) -> Result<f64, &'static str> {
-    if end_ns == start_ns {
-        return Ok(0.0);
-    }
-    let sign: i64 = if end_ns > start_ns { 1 } else { -1 };
-    let start = dt_from_epoch_ns(start_ns + tz.offset_ns_at(start_ns) as i128);
-    let end = dt_from_epoch_ns(end_ns + tz.offset_ns_at(end_ns) as i128);
-    let mut adj_end_date = end.date;
-    let resolve_mid = |d: IsoDate| -> Result<i128, &'static str> {
-        if d == start.date {
-            Ok(start_ns)
-        } else {
-            tz.disambiguate(epoch_ns_from_dt(IsoDateTime { date: d, time: start.time }), "compatible")
-        }
-    };
-    let mut mid_ns = if (sign > 0 && adj_end_date <= start.date) || (sign < 0 && adj_end_date >= start.date) {
-        adj_end_date = start.date;
-        start_ns
-    } else {
-        resolve_mid(adj_end_date)?
-    };
-    while (sign > 0 && mid_ns > end_ns) || (sign < 0 && mid_ns < end_ns) {
-        if adj_end_date == start.date {
-            break;
-        }
-        adj_end_date = add_days_to_date_raw(adj_end_date, -(sign as i128))?;
-        mid_ns = resolve_mid(adj_end_date)?;
-    }
-    let (y, mo, w, d) = cal_date_until(cal, start.date, adj_end_date, unit as u8);
-    let anchor = |yy: i64, mm: i64, ww: i64, dd: i128| -> Result<i128, &'static str> {
-        if yy == 0 && mm == 0 && ww == 0 && dd == 0 {
-            return Ok(start_ns);
-        }
-        let dt_d = cal_date_add_raw(cal, start.date, yy, mm, ww, dd, Overflow::Constrain)?;
-        let ns = tz.disambiguate(epoch_ns_from_dt(IsoDateTime { date: dt_d, time: start.time }), "compatible")?;
-        if !instant_within_limits(ns) {
-            return Err("ZonedDateTime out of range");
-        }
-        Ok(ns)
-    };
-    let (whole, ns1, ns2) = match unit {
-        Unit::Year => (y, anchor(y, 0, 0, 0)?, anchor(y + sign, 0, 0, 0)?),
-        Unit::Month => (mo, anchor(0, mo, 0, 0)?, anchor(0, mo + sign, 0, 0)?),
-        Unit::Week => (w, anchor(0, 0, w, 0)?, anchor(0, 0, w + sign, 0)?),
-        Unit::Day => (d, anchor(0, 0, 0, d as i128)?, anchor(0, 0, 0, (d + sign) as i128)?),
-        _ => unreachable!(),
-    };
-    let span = (ns2 - ns1).abs();
-    if span == 0 {
-        return Ok(whole as f64);
-    }
-    let prog = (end_ns - ns1).abs();
-    let num = (whole as i128) * span + (sign as i128) * prog;
-    Ok(exact_ratio_f64(num, span))
-}
-
+/// Interpolate between adjacent boundaries without rounding the whole
+/// and fractional parts separately.
 fn total_calendar_span(
-    cal: CalendarId,
-    start: IsoDateTime,
-    end: IsoDateTime,
+    anchor: &CalendarAnchor,
+    end_date: IsoDate,
+    end_ns: i128,
     unit: Unit,
+    sign: i64,
 ) -> Result<f64, &'static str> {
-    let start_ns = epoch_ns_from_dt(start);
-    let end_ns = epoch_ns_from_dt(end);
-    if end_ns == start_ns {
+    if sign == 0 {
         return Ok(0.0);
     }
-    let sign: i64 = if end_ns > start_ns { 1 } else { -1 };
-    let time_ns = end.time.total_ns() - start.time.total_ns();
-    let mut adj_end_date = end.date;
-    if sign > 0 && time_ns < 0 {
-        adj_end_date = add_days_to_date_raw(adj_end_date, -1)?;
-    } else if sign < 0 && time_ns > 0 {
-        adj_end_date = add_days_to_date_raw(adj_end_date, 1)?;
-    }
-    let (y, mo, w, _) = cal_date_until(cal, start.date, adj_end_date, unit as u8);
-    let anchor = |yy: i64, mm: i64, ww: i64| -> Result<i128, &'static str> {
-        let d = cal_date_add(cal, start.date, yy, mm, ww, 0, Overflow::Constrain)?;
-        Ok(epoch_ns_from_dt(IsoDateTime { date: d, time: start.time }))
+    let index = unit as usize;
+    let whole = anchor.until(end_date, unit)[index];
+    let boundary = |count| {
+        let mut delta = [0; 4];
+        delta[index] = count;
+        anchor.boundary(delta)
     };
-    let (whole, ns1, ns2) = match unit {
-        Unit::Year => (y, anchor(y, 0, 0)?, anchor(y + sign, 0, 0)?),
-        Unit::Month => (mo, anchor(0, mo, 0)?, anchor(0, mo + sign, 0)?),
-        Unit::Week => (w, anchor(0, 0, w)?, anchor(0, 0, w + sign)?),
-        _ => unreachable!(),
-    };
+    let ns1 = boundary(whole)?;
+    let ns2 = boundary(whole + sign)?;
     let span = (ns2 - ns1).abs();
     if span == 0 {
         return Ok(whole as f64);
@@ -181,70 +110,50 @@ pub fn exact_ratio_f64(num: i128, den: i128) -> f64 {
     let neg = num < 0;
     let n = num.unsigned_abs();
     let d = den.unsigned_abs();
-    let (mut sig, mut exp): (u128, i32);
-    if n >= d {
-        let q = n / d;
-        let rem = n % d;
-        let bits = 128 - q.leading_zeros();
-        if bits > 53 {
-            let shift = bits - 53;
-            exp = bits as i32 - 1;
-            sig = q >> shift;
-            let mask = (1u128 << shift) - 1;
-            let lost = q & mask;
-            let half = 1u128 << (shift - 1);
-            let gt_half = lost > half || (lost == half && rem > 0);
-            let eq_half = lost == half && rem == 0;
-            if gt_half || (eq_half && (sig & 1) == 1) {
-                sig += 1;
-            }
-        } else {
-            let need = 53 - bits;
-            exp = bits as i32 - 1;
-            sig = q;
-            let mut r = rem;
-            for _ in 0..need {
-                sig <<= 1;
-                let dr = d - r;
-                if r >= dr {
-                    sig |= 1;
-                    r -= dr;
-                } else {
-                    r <<= 1;
-                }
-            }
-            let dr = d - r;
-            match r.cmp(&dr) {
-                std::cmp::Ordering::Greater => sig += 1,
-                std::cmp::Ordering::Equal if (sig & 1) == 1 => sig += 1,
-                _ => {}
-            }
-        }
+    // When both integers fit exactly, the division is the only rounding step.
+    if n <= 1 << 53 && d <= 1 << 53 {
+        return num as f64 / den as f64;
+    }
+    let (mut sig, mut rem, mut exp) = if n >= d {
+        let whole = n / d;
+        (whole, n % d, 127 - whole.leading_zeros() as i32)
     } else {
-        exp = -1;
-        let mut r = n;
-        while r < d - r {
-            r <<= 1;
+        // Shift until the first significant bit of the fraction.
+        let mut rem = n;
+        let mut exp = -1;
+        while rem < d - rem {
+            rem <<= 1;
             exp -= 1;
         }
-        r -= d - r;
-        sig = 1;
-        for _ in 0..52 {
-            sig <<= 1;
-            let dr = d - r;
-            if r >= dr {
-                sig |= 1;
-                r -= dr;
-            } else {
-                r <<= 1;
+        (1, rem - (d - rem), exp)
+    };
+    let round_up = if exp > 52 {
+        let shift = exp - 52;
+        let half = 1u128 << (shift - 1);
+        let lost = sig & ((1u128 << shift) - 1);
+        sig >>= shift;
+        lost > half || (lost == half && (rem > 0 || sig & 1 == 1))
+    } else {
+        // Fill the low bits in one division when the scaled remainder fits.
+        let bits = (52 - exp.max(0)) as u32;
+        if rem.leading_zeros() >= bits {
+            let scaled = rem << bits;
+            sig = (sig << bits) | (scaled / d);
+            rem = scaled % d;
+        } else {
+            // The significand fits in 53 bits even for a full-width divisor.
+            let mut fraction = sig as u64;
+            for _ in 0..bits {
+                let gap = d - rem;
+                fraction = (fraction << 1) | u64::from(rem >= gap);
+                rem = if rem >= gap { rem - gap } else { rem << 1 };
             }
+            sig = u128::from(fraction);
         }
-        let dr = d - r;
-        match r.cmp(&dr) {
-            std::cmp::Ordering::Greater => sig += 1,
-            std::cmp::Ordering::Equal if (sig & 1) == 1 => sig += 1,
-            _ => {}
-        }
+        rem > d - rem || (rem == d - rem && sig & 1 == 1)
+    };
+    if round_up {
+        sig += 1;
     }
     if sig == (1u128 << 53) {
         sig >>= 1;
@@ -254,4 +163,28 @@ pub fn exact_ratio_f64(num: i128, den: i128) -> f64 {
     let biased = (1023i32 + exp) as u64;
     let mant = (sig as u64) & ((1u64 << 52) - 1);
     f64::from_bits(sign_bit | (biased << 52) | mant)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::exact_ratio_f64;
+
+    #[test]
+    fn exact_ratio_rounds_once_across_the_i128_range() {
+        let unit = 1i128 << 100;
+        let half = unit >> 53;
+        for (num, den, expected) in [
+            (i128::MIN, 1, i128::MIN as f64),
+            (1, i128::MAX, 2.0f64.powi(-127)),
+            (unit + half, unit, 1.0),
+            (unit + half + 1, unit, 1.0 + f64::EPSILON),
+            (unit + 3 * half, unit, 1.0 + 2.0 * f64::EPSILON),
+            (2 * unit - 1, unit, 2.0),
+        ] {
+            assert_eq!(exact_ratio_f64(num, den), expected, "{num} / {den}");
+            if let Some(negative) = num.checked_neg() {
+                assert_eq!(exact_ratio_f64(negative, den), -expected);
+            }
+        }
+    }
 }

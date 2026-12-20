@@ -4,26 +4,29 @@
 //! `MediaStream` and `MediaStreamTrack` have one prototype each for WebRTC and WebAudio: a
 //! wrapper's record is in `h.sub.rtc` (camera, microphone, remote and script-made streams) or, with
 //! the `audio` feature, in `h.sub.audio` (`MediaStreamAudioDestinationNode.stream`). Both take their
-//! ids from `h.fresh_id()`, so the two tables never share a key.
+//! ids from `h.fresh_id()`, so the two tables never share a key. A script-made stream in `h.sub.rtc`
+//! may hold tracks of both.
 //!
 //! Privacy: `navigator.mediaDevices` exists only in a secure context; before a grant
 //! `enumerateDevices()` lists at most one blank camera and microphone; a camera or microphone
 //! opens only after the user's answer to `RuntimeEvent::MediaPermissionPrompt` (or a persisted
-//! `AllowOrigin`).
+//! `AllowOrigin`). All of it is for the document that asks: the frames above it must let it use
+//! the feature, and the grants are those of its own origin, never the page's.
 
-use crate::js_host::{accessor, arg, field, internal, method, with_host, HostClass, WebHost};
+use crate::js_host::{accessor, arg, field, internal, method, slot_attributes, host_parts, with_host, HostClass, WebHost};
 use crate::messaging_js::{define_interface, dyn_id, illegal, new_proto};
 use crate::rtc_js::{
-    engine, err_pair, mirror_cached_grants, new_plain, new_target, open_capture, origin, promise_note, set_extra,
+    asked_kinds, engine, mirror_grants_of, new_plain, new_target, open_as, open_capture, origin, promise_note, set_extra,
     Owner, PendingGum, RtcNote, StreamRec, TrackRec,
 };
-use crate::events_js::idl;
+use crate::events_js::event_handlers;
 use crate::fetch_js::Capability;
 use crate::RuntimeEvent;
 use makepad_js::error::{JsException, JsResult};
 use makepad_js::vm::Vm;
 use makepad_js::{JsContext, JsValue, ObjId};
-use makepad_web_rtc::{FilteredMediaDeviceInfo, MediaStreamTrack, TrackKind, TrackReadyState, TrackSettings};
+use makepad_web_dom::NodeId;
+use makepad_web_rtc::{FilteredMediaDeviceInfo, MediaStream, MediaStreamTrack, RtcError, TrackKind, TrackReadyState, TrackSettings};
 use makepad_web_types::rtc::{AudioCaptureParams, MediaDeviceKind, MediaDevicePolicy, VideoCaptureParams};
 use std::sync::Arc;
 
@@ -32,13 +35,13 @@ use std::sync::Arc;
 /// The wrapper of `track` (one per track), made on first use.
 pub(crate) fn wrap_track(vm: &mut Vm, h: &mut WebHost, track: Arc<MediaStreamTrack>, local: bool) -> (u64, ObjId) {
     if let Some(&tid) = h.sub.rtc.track_ids.get(&track.id()) {
-        if let Some(r) = h.sub.rtc.tracks.get(&tid) { return (tid, r.obj); }
+        if let Some((obj, ..)) = any_track(h, tid) { return (tid, obj); }
     }
-    let proto = h.protos["MediaStreamTrack"];
+    let proto = h.proto(vm, "MediaStreamTrack");
     let (tid, obj) = new_target(vm, h, proto, Owner::Track, JsValue::UNDEFINED);
-    let ended_seen = track.ready_state() == TrackReadyState::Ended;
+    let (ended_seen, muted_seen) = (track.ready_state() == TrackReadyState::Ended, track.muted());
     h.sub.rtc.track_ids.insert(track.id(), tid);
-    h.sub.rtc.tracks.insert(tid, TrackRec { obj, track, local, ended_seen });
+    h.sub.rtc.tracks.insert(tid, TrackRec { obj, track, local, ended_seen, muted_seen });
     (tid, obj)
 }
 
@@ -51,15 +54,24 @@ pub(crate) fn new_stream_obj(vm: &mut Vm, h: &mut WebHost, proto: ObjId, id: Str
     (sid, obj)
 }
 
-/// Wraps engine tracks into a new `MediaStream`.
-pub(crate) fn wrap_stream(vm: &mut Vm, h: &mut WebHost, id: String, tracks: Vec<Arc<MediaStreamTrack>>, local: bool) -> JsValue {
-    let tids: Vec<u64> = tracks.into_iter().map(|t| wrap_track(vm, h, t, local).0).collect();
-    let proto = h.protos["MediaStream"];
+/// Transfer a local capture into the stream and track wrappers.
+pub(crate) fn wrap_capture(vm: &mut Vm, h: &mut WebHost, stream: MediaStream) -> JsValue {
+    let (id, tracks) = stream.into_parts();
+    let tids = tracks.into_iter().map(|t| wrap_track(vm, h, t, true).0).collect();
+    let proto = h.proto(vm, "MediaStream");
     JsValue::from_obj(new_stream_obj(vm, h, proto, id, tids).1)
 }
 
 fn track_objs(h: &WebHost, tids: &[u64]) -> Vec<JsValue> {
-    tids.iter().filter_map(|t| h.sub.rtc.tracks.get(t)).map(|t| JsValue::from_obj(t.obj)).collect()
+    tids.iter().filter_map(|&t| any_track(h, t)).map(|(obj, _, _)| JsValue::from_obj(obj)).collect()
+}
+
+/// The wrapper, kind and liveness of an RTC or WebAudio track.
+fn any_track(h: &WebHost, id: u64) -> Option<(ObjId, TrackKind, bool)> {
+    if let Some(t) = h.sub.rtc.tracks.get(&id) { return Some((t.obj, t.track.kind(), t.track.ready_state() == TrackReadyState::Live)); }
+    #[cfg(feature = "audio")]
+    if let Some(t) = h.sub.audio.tracks.get(&id) { return Some((t.obj, TrackKind::Audio, !t.ended.load(std::sync::atomic::Ordering::Acquire))); }
+    None
 }
 
 /// Replaces an RTC stream's track list (and the array keeping their wrappers alive).
@@ -83,13 +95,12 @@ impl From<S> for Option<u64> { fn from(s: S) -> Self { match s { S::Rtc(i) => So
 impl From<T> for Option<u64> { fn from(t: T) -> Self { match t { T::Rtc(i) => Some(i), #[cfg(feature = "audio")] T::Audio(_) => None } } }
 
 fn this_stream(cx: &mut JsContext, t: JsValue) -> JsResult<S> {
-    with_host(cx, |vm, h| {
-        let id = h.try_id(vm, t, HostClass::EventTargetObj);
-        if let Some(id) = id.filter(|id| h.sub.rtc.streams.contains_key(id)) { return Ok(S::Rtc(id)); }
-        #[cfg(feature = "audio")]
-        if let Some(id) = id.filter(|id| h.sub.audio.streams.contains_key(id)) { return Ok(S::Audio(id)); }
-        Err(vm.type_error("Illegal invocation"))
-    })
+    let (vm, h) = host_parts(cx)?;
+    let id = h.try_id(vm, t, HostClass::EventTargetObj);
+    if let Some(id) = id.filter(|id| h.sub.rtc.streams.contains_key(id)) { return Ok(S::Rtc(id)); }
+    #[cfg(feature = "audio")]
+    if let Some(id) = id.filter(|id| h.sub.audio.streams.contains_key(id)) { return Ok(S::Audio(id)); }
+    Err(vm.type_error("Illegal invocation"))
 }
 
 fn this_track(cx: &mut JsContext, t: JsValue) -> JsResult<T> {
@@ -106,11 +117,29 @@ fn track_of(vm: &Vm, h: &WebHost, t: JsValue) -> Option<T> {
 
 fn rtc_track(h: &WebHost, id: u64) -> Arc<MediaStreamTrack> { h.sub.rtc.tracks[&id].track.clone() }
 
+/// The track behind `v` as a connection sends it, when `v` is a `MediaStreamTrack`.
+pub(crate) fn sendable_track(vm: &Vm, h: &mut WebHost, v: JsValue) -> Option<Arc<MediaStreamTrack>> {
+    match track_of(vm, h, v)? {
+        T::Rtc(id) => Some(rtc_track(h, id)),
+        #[cfg(feature = "audio")]
+        T::Audio(id) => Some(crate::rtc_webaudio::engine_track(h, id)),
+    }
+}
+
+/// The id of the stream `v`, when it is a `MediaStream`.
+pub(crate) fn stream_id(vm: &Vm, h: &WebHost, v: JsValue) -> Option<String> {
+    let id = h.try_id(vm, v, HostClass::EventTargetObj)?;
+    if let Some(s) = h.sub.rtc.streams.get(&id) { return Some(s.id.clone()); }
+    #[cfg(feature = "audio")]
+    if let Some(s) = h.sub.audio.streams.get(&id) { return Some(s.id.clone()); }
+    None
+}
+
 /// The stream's track wrappers, of `kind` only when given.
 fn stream_tracks(h: &WebHost, s: S, kind: Option<TrackKind>) -> Vec<JsValue> {
     match s {
-        S::Rtc(id) => h.sub.rtc.streams[&id].tracks.iter().filter_map(|t| h.sub.rtc.tracks.get(t))
-            .filter(|t| kind.is_none_or(|k| t.track.kind() == k)).map(|t| JsValue::from_obj(t.obj)).collect(),
+        S::Rtc(id) => h.sub.rtc.streams[&id].tracks.iter().filter_map(|&t| any_track(h, t))
+            .filter(|t| kind.is_none_or(|k| t.1 == k)).map(|t| JsValue::from_obj(t.0)).collect(),
         #[cfg(feature = "audio")]
         S::Audio(_) if kind == Some(TrackKind::Video) => Vec::new(),
         #[cfg(feature = "audio")]
@@ -153,80 +182,83 @@ fn track_bool(cx: &mut JsContext, t: JsValue, which: u8) -> JsResult<bool> {
 // ----- MediaStream -----
 
 fn stream_ctor(cx: &mut JsContext, _: JsValue, a: &[JsValue]) -> JsResult<JsValue> {
-    let proto = new_proto(cx, "MediaStream")?;
-    let src = arg(a, 0);
-    let mut items: Vec<JsValue> = Vec::new();
-    if src.is_object() {
-        let len = cx.get_named(src, "length")?;
-        let list = if len.is_undefined() {
-            let get = cx.get_named(src, "getTracks")?;
-            cx.call(get, src, &[])?
-        } else { src };
-        let mark = cx.root_mark();
-        cx.root(list);
-        let n = cx.get_named(list, "length")?;
-        for i in 0..cx.to_uint32(n)? as usize { items.push(cx.get_index(list, i)?); cx.root(items[i]); }
-        cx.root_reset(mark);
-    }
-    with_host(cx, |vm, h| {
-        let ids: Vec<u64> = items.iter().filter_map(|&t| h.try_id(vm, t, HostClass::EventTargetObj)).collect();
-        let mut rtc_ids: Vec<u64> = ids.iter().copied().filter(|i| h.sub.rtc.tracks.contains_key(i)).collect();
-        rtc_ids.dedup();
-        #[cfg(feature = "audio")]
-        {
-            let audio_ids: Vec<u64> = ids.iter().copied().filter(|i| h.sub.audio.tracks.contains_key(i)).collect();
-            if rtc_ids.is_empty() && !audio_ids.is_empty() {
-                return Ok(crate::audio_js::new_stream_from_tracks(vm, h, proto, audio_ids));
-            }
+    cx.with_temp_roots(|cx| {
+        let proto = new_proto(cx, "MediaStream")?;
+        cx.root(JsValue::from_obj(proto));
+        let src = arg(a, 0);
+        let mut items: Vec<JsValue> = Vec::new();
+        if src.is_object() {
+            let len = cx.get_named(src, "length")?;
+            let list = if len.is_undefined() {
+                let get = cx.get_named(src, "getTracks")?;
+                cx.call(get, src, &[])?
+            } else { src };
+            cx.root(list);
+            let n = cx.get_named(list, "length")?;
+            for i in 0..cx.to_uint32(n)? as usize { items.push(cx.get_index(list, i)?); cx.root(items[i]); }
+        }
+        let (vm, h) = host_parts(cx)?;
+        let mut ids: Vec<u64> = Vec::new();
+        for &t in &items {
+            let id = h.try_id(vm, t, HostClass::EventTargetObj).filter(|&id| any_track(h, id).is_some());
+            if let Some(id) = id.filter(|id| !ids.contains(id)) { ids.push(id); }
         }
         let id = makepad_web_rtc::MediaStream::new().id().to_string();
-        Ok(JsValue::from_obj(new_stream_obj(vm, h, proto, id, rtc_ids).1))
+        Ok(JsValue::from_obj(new_stream_obj(vm, h, proto, id, ids).1))
     })
 }
 
 /// `addTrack` / `removeTrack` on an RTC stream.
 fn edit_stream(cx: &mut JsContext, t: JsValue, track: JsValue, add: bool) -> JsResult<JsValue> {
     let s = this_stream(cx, t)?;
-    with_host(cx, |vm, h| {
-        let Some(T::Rtc(tid)) = track_of(vm, h, track) else {
-            return match track_of(vm, h, track) { Some(_) => Ok(JsValue::UNDEFINED), None => Err(vm.type_error("not a MediaStreamTrack")) };
-        };
-        let Some(sid) = rtc_of(s) else { return Ok(JsValue::UNDEFINED) };
-        let mut tids = h.sub.rtc.streams[&sid].tracks.clone();
-        let had = tids.contains(&tid);
-        if add && !had { tids.push(tid); } else if !add && had { tids.retain(|&x| x != tid); } else { return Ok(JsValue::UNDEFINED); }
-        set_stream_tracks(vm, h, sid, tids);
-        Ok(JsValue::UNDEFINED)
-    })
+    let (vm, h) = host_parts(cx)?;
+    let tid = match track_of(vm, h, track) {
+        Some(T::Rtc(tid)) => tid,
+        #[cfg(feature = "audio")]
+        Some(T::Audio(tid)) => tid,
+        None => return Err(vm.type_error("not a MediaStreamTrack")),
+    };
+    let Some(sid) = rtc_of(s) else { return Ok(JsValue::UNDEFINED) };
+    let mut tids = h.sub.rtc.streams[&sid].tracks.clone();
+    let had = tids.contains(&tid);
+    if add && !had { tids.push(tid); } else if !add && had { tids.retain(|&x| x != tid); } else { return Ok(JsValue::UNDEFINED); }
+    set_stream_tracks(vm, h, sid, tids);
+    Ok(JsValue::UNDEFINED)
 }
 
 fn stream_clone(cx: &mut JsContext, t: JsValue) -> JsResult<JsValue> {
     let s = this_stream(cx, t)?;
-    with_host(cx, |vm, h| {
-        let proto = h.protos["MediaStream"];
-        match s {
-            S::Rtc(sid) => {
-                let src: Vec<(Arc<MediaStreamTrack>, bool)> = h.sub.rtc.streams[&sid].tracks.iter()
-                    .filter_map(|t| h.sub.rtc.tracks.get(t)).map(|t| (t.track.clone(), t.local)).collect();
-                let mut tids = Vec::new();
-                for (track, local) in src {
-                    let (tid, obj) = wrap_track(vm, h, Arc::new(track.clone_track()), local);
-                    vm.temp_roots.push(JsValue::from_obj(obj));
-                    tids.push(tid);
-                }
-                let n = tids.len();
-                let id = makepad_web_rtc::MediaStream::new().id().to_string();
-                let obj = new_stream_obj(vm, h, proto, id, tids).1;
-                for _ in 0..n { vm.temp_roots.pop(); }
-                Ok(JsValue::from_obj(obj))
+    let (vm, h) = host_parts(cx)?;
+    let proto = h.proto(vm, "MediaStream");
+    match s {
+        S::Rtc(sid) => {
+            let src: Vec<(Arc<MediaStreamTrack>, bool)> = h.sub.rtc.streams[&sid].tracks.iter()
+                .filter_map(|t| h.sub.rtc.tracks.get(t)).map(|t| (t.track.clone(), t.local)).collect();
+            let mut tids = Vec::new();
+            for (track, local) in src {
+                let (tid, obj) = wrap_track(vm, h, Arc::new(track.clone_track()), local);
+                vm.temp_roots.push(JsValue::from_obj(obj));
+                tids.push(tid);
             }
             #[cfg(feature = "audio")]
-            S::Audio(sid) => {
-                let ids = h.sub.audio.streams[&sid].tracks.clone();
-                Ok(crate::audio_js::new_stream_from_tracks(vm, h, proto, ids))
+            for track in h.sub.rtc.streams[&sid].tracks.clone() {
+                if !h.sub.audio.tracks.contains_key(&track) { continue; }
+                let copy = crate::audio_js::clone_track(vm, h, track);
+                vm.temp_roots.push(copy);
+                tids.extend(h.try_id(vm, copy, HostClass::EventTargetObj));
             }
+            let n = tids.len();
+            let id = makepad_web_rtc::MediaStream::new().id().to_string();
+            let obj = new_stream_obj(vm, h, proto, id, tids).1;
+            for _ in 0..n { vm.temp_roots.pop(); }
+            Ok(JsValue::from_obj(obj))
         }
-    })
+        #[cfg(feature = "audio")]
+        S::Audio(sid) => {
+            let ids = h.sub.audio.streams[&sid].tracks.clone();
+            Ok(crate::audio_js::new_stream_from_tracks(vm, h, proto, ids))
+        }
+    }
 }
 
 fn install_stream(vm: &mut Vm, h: &mut WebHost) {
@@ -243,8 +275,7 @@ fn install_stream(vm: &mut Vm, h: &mut WebHost) {
     accessor(vm, s, "active", Some(|cx, t, _| {
         let s = this_stream(cx, t)?;
         with_host(cx, |_, h| Ok(JsValue::from_bool(match s {
-            S::Rtc(id) => h.sub.rtc.streams[&id].tracks.iter().filter_map(|t| h.sub.rtc.tracks.get(t))
-                .any(|t| t.track.ready_state() == TrackReadyState::Live),
+            S::Rtc(id) => h.sub.rtc.streams[&id].tracks.iter().any(|&t| any_track(h, t).is_some_and(|t| t.2)),
             #[cfg(feature = "audio")]
             S::Audio(id) => h.sub.audio.streams[&id].tracks.iter().filter_map(|t| h.sub.audio.tracks.get(t))
                 .any(|t| !t.ended.load(std::sync::atomic::Ordering::Acquire)),
@@ -256,18 +287,16 @@ fn install_stream(vm: &mut Vm, h: &mut WebHost) {
     method(vm, s, "getTrackById", 1, |cx, t, a| {
         let want = cx.to_string(arg(a, 0))?.to_string();
         let s = this_stream(cx, t)?;
-        with_host(cx, |vm, h| {
-            for v in stream_tracks(h, s, None) {
-                if track_of(vm, h, v).is_some_and(|tr| track_id_string(h, tr) == want) { return Ok(v); }
-            }
-            Ok(JsValue::NULL)
-        })
+        let (vm, h) = host_parts(cx)?;
+        for v in stream_tracks(h, s, None) {
+            if track_of(vm, h, v).is_some_and(|tr| track_id_string(h, tr) == want) { return Ok(v); }
+        }
+        Ok(JsValue::NULL)
     });
     method(vm, s, "addTrack", 1, |cx, t, a| edit_stream(cx, t, arg(a, 0), true));
     method(vm, s, "removeTrack", 1, |cx, t, a| edit_stream(cx, t, arg(a, 0), false));
     method(vm, s, "clone", 0, |cx, t, _| stream_clone(cx, t));
-    accessor(vm, s, "onaddtrack", Some(|cx, t, _| idl(cx, t, "addtrack", None)), Some(|cx, t, a| idl(cx, t, "addtrack", Some(arg(a, 0)))));
-    accessor(vm, s, "onremovetrack", Some(|cx, t, _| idl(cx, t, "removetrack", None)), Some(|cx, t, a| idl(cx, t, "removetrack", Some(arg(a, 0)))));
+    event_handlers!(vm, s; "addtrack", "removetrack");
 }
 
 // ----- MediaStreamTrack -----
@@ -290,42 +319,41 @@ fn settings_obj(vm: &mut Vm, s: &TrackSettings) -> JsValue {
 /// `getSettings()` (0), `getCapabilities()` (1) or `getConstraints()` (2).
 fn track_info(cx: &mut JsContext, t: JsValue, which: u8) -> JsResult<JsValue> {
     let tr = this_track(cx, t)?;
-    with_host(cx, |vm, h| {
-        let Some(id) = rtc_of(tr) else { return Ok(JsValue::from_obj(vm.new_object())) };
-        let track = rtc_track(h, id);
-        Ok(match which {
-            0 => settings_obj(vm, &track.settings()),
-            1 => {
-                let c = track.capabilities();
-                let o = vm.new_object();
-                let range = |vm: &mut Vm, lo: u32, hi: u32| {
-                    let r = vm.new_object();
-                    field(vm, r, "min", JsValue::number(f64::from(lo)));
-                    field(vm, r, "max", JsValue::number(f64::from(hi)));
-                    JsValue::from_obj(r)
-                };
-                if track.kind() == TrackKind::Video {
-                    let (w, ht, f) = (range(vm, c.min_width, c.max_width), range(vm, c.min_height, c.max_height), range(vm, 0, c.max_fps));
-                    for (k, v) in [("width", w), ("height", ht), ("frameRate", f)] { field(vm, o, k, v); }
-                } else {
-                    let (sr, ch) = (range(vm, c.sample_rate, c.sample_rate), range(vm, 1, u32::from(c.channel_count.max(1))));
-                    for (k, v) in [("sampleRate", sr), ("channelCount", ch)] { field(vm, o, k, v); }
-                    let ec = vm.new_array(vec![JsValue::TRUE, JsValue::FALSE]);
-                    field(vm, o, "echoCancellation", JsValue::from_obj(ec));
-                }
-                JsValue::from_obj(o)
+    let (vm, h) = host_parts(cx)?;
+    let Some(id) = rtc_of(tr) else { return Ok(JsValue::from_obj(vm.new_object())) };
+    let track = rtc_track(h, id);
+    Ok(match which {
+        0 => settings_obj(vm, &track.settings()),
+        1 => {
+            let c = track.capabilities();
+            let o = vm.new_object();
+            let range = |vm: &mut Vm, lo: u32, hi: u32| {
+                let r = vm.new_object();
+                field(vm, r, "min", JsValue::number(f64::from(lo)));
+                field(vm, r, "max", JsValue::number(f64::from(hi)));
+                JsValue::from_obj(r)
+            };
+            if track.kind() == TrackKind::Video {
+                let (w, ht, f) = (range(vm, c.min_width, c.max_width), range(vm, c.min_height, c.max_height), range(vm, 0, c.max_fps));
+                for (k, v) in [("width", w), ("height", ht), ("frameRate", f)] { field(vm, o, k, v); }
+            } else {
+                let (sr, ch) = (range(vm, c.sample_rate, c.sample_rate), range(vm, 1, u32::from(c.channel_count.max(1))));
+                for (k, v) in [("sampleRate", sr), ("channelCount", ch)] { field(vm, o, k, v); }
+                let ec = vm.new_array(vec![JsValue::TRUE, JsValue::FALSE]);
+                field(vm, o, "echoCancellation", JsValue::from_obj(ec));
             }
-            _ => {
-                let c = track.constraints();
-                let o = vm.new_object();
-                if let Some(d) = &c.device_id { let v = vm.new_string(d); field(vm, o, "deviceId", v); }
-                for (k, v) in [("width", c.ideal_width), ("height", c.ideal_height), ("frameRate", c.ideal_fps)] {
-                    if let Some(v) = v { field(vm, o, k, JsValue::number(f64::from(v))); }
-                }
-                if let Some(e) = c.echo_cancellation { field(vm, o, "echoCancellation", JsValue::from_bool(e)); }
-                JsValue::from_obj(o)
+            JsValue::from_obj(o)
+        }
+        _ => {
+            let c = track.constraints();
+            let o = vm.new_object();
+            if let Some(d) = &c.device_id { let v = vm.new_string(d); field(vm, o, "deviceId", v); }
+            for (k, v) in [("width", c.ideal_width), ("height", c.ideal_height), ("frameRate", c.ideal_fps)] {
+                if let Some(v) = v { field(vm, o, k, JsValue::number(f64::from(v))); }
             }
-        })
+            if let Some(e) = c.echo_cancellation { field(vm, o, "echoCancellation", JsValue::from_bool(e)); }
+            JsValue::from_obj(o)
+        }
     })
 }
 
@@ -348,7 +376,7 @@ fn apply_constraints(cx: &mut JsContext, t: JsValue, a: &[JsValue]) -> JsResult<
         let track = rtc_track(h, id);
         let Some(src) = track.video_source() else { return Ok(JsValue::UNDEFINED) };
         if track.ready_state() == TrackReadyState::Ended { return Ok(JsValue::UNDEFINED); }
-        src.apply_constraints(&p).map(|_| JsValue::UNDEFINED).map_err(|e| ("OverconstrainedError", e))
+        src.apply_constraints(&p).map(|_| JsValue::UNDEFINED).map_err(RtcError::OverconstrainedError)
     })
 }
 
@@ -372,14 +400,16 @@ fn install_track(vm: &mut Vm, h: &mut WebHost) {
     accessor(vm, tr, "enabled", Some(|cx, t, _| Ok(JsValue::from_bool(track_bool(cx, t, 0)?))), Some(|cx, t, a| {
         let tr = this_track(cx, t)?;
         let on = cx.vm.truthy(arg(a, 0));
-        with_host(cx, |_, h| {
-            match tr {
-                T::Rtc(id) => h.sub.rtc.tracks[&id].track.set_enabled(on),
-                #[cfg(feature = "audio")]
-                T::Audio(id) => audio_flag(h, id, 0).store(on, std::sync::atomic::Ordering::Release),
+        let (_, h) = host_parts(cx)?;
+        match tr {
+            T::Rtc(id) => h.sub.rtc.tracks[&id].track.set_enabled(on),
+            #[cfg(feature = "audio")]
+            T::Audio(id) => {
+                audio_flag(h, id, 0).store(on, std::sync::atomic::Ordering::Release);
+                if let Some((_, sent)) = h.sub.rtc.web_audio.get(&id) { sent.set_enabled(on); }
             }
-            Ok(JsValue::UNDEFINED)
-        })
+        }
+        Ok(JsValue::UNDEFINED)
     }));
     accessor(vm, tr, "muted", Some(|cx, t, _| Ok(JsValue::from_bool(track_bool(cx, t, 1)?))), None);
     accessor(vm, tr, "readyState", Some(|cx, t, _| {
@@ -389,19 +419,21 @@ fn install_track(vm: &mut Vm, h: &mut WebHost) {
     accessor(vm, tr, "contentHint", Some(|cx, _, _| Ok(cx.vm.new_string(""))), Some(|_, _, _| Ok(JsValue::UNDEFINED)));
     method(vm, tr, "stop", 0, |cx, t, _| {
         let tr = this_track(cx, t)?;
-        with_host(cx, |_, h| {
-            match tr {
-                T::Rtc(id) => {
-                    let r = h.sub.rtc.tracks.get_mut(&id).expect("checked receiver");
-                    r.ended_seen = true; // script stopping a track fires no `ended`
-                    r.track.stop();
-                    h.sub.rtc.capture_dirty = true;
-                }
-                #[cfg(feature = "audio")]
-                T::Audio(id) => audio_flag(h, id, 2).store(true, std::sync::atomic::Ordering::Release),
+        let (_, h) = host_parts(cx)?;
+        match tr {
+            T::Rtc(id) => {
+                let r = h.sub.rtc.tracks.get_mut(&id).expect("checked receiver");
+                r.ended_seen = true; // script stopping a track fires no `ended`
+                r.track.stop();
+                h.sub.rtc.capture_dirty = true;
             }
-            Ok(JsValue::UNDEFINED)
-        })
+            #[cfg(feature = "audio")]
+            T::Audio(id) => {
+                audio_flag(h, id, 2).store(true, std::sync::atomic::Ordering::Release);
+                if let Some((_, sent)) = h.sub.rtc.web_audio.get(&id) { sent.stop(); }
+            }
+        }
+        Ok(JsValue::UNDEFINED)
     });
     method(vm, tr, "clone", 0, |cx, t, _| {
         let tr = this_track(cx, t)?;
@@ -411,29 +443,28 @@ fn install_track(vm: &mut Vm, h: &mut WebHost) {
                 Ok(JsValue::from_obj(wrap_track(vm, h, Arc::new(track.clone_track()), local).1))
             }
             #[cfg(feature = "audio")]
-            T::Audio(_) => Err(h.dom_exception(vm, "NotSupportedError", "a WebAudio track cannot be cloned")),
+            T::Audio(id) => Ok(crate::audio_js::clone_track(vm, h, id)),
         })
     });
     method(vm, tr, "getSettings", 0, |cx, t, _| track_info(cx, t, 0));
     method(vm, tr, "getCapabilities", 0, |cx, t, _| track_info(cx, t, 1));
     method(vm, tr, "getConstraints", 0, |cx, t, _| track_info(cx, t, 2));
     method(vm, tr, "applyConstraints", 0, apply_constraints);
-    for kind in ["ended", "mute", "unmute"] {
-        let get: makepad_js::NativeCallback = match kind {
-            "ended" => |cx, t, _| idl(cx, t, "ended", None), "mute" => |cx, t, _| idl(cx, t, "mute", None), _ => |cx, t, _| idl(cx, t, "unmute", None),
-        };
-        let set: makepad_js::NativeCallback = match kind {
-            "ended" => |cx, t, a| idl(cx, t, "ended", Some(arg(a, 0))), "mute" => |cx, t, a| idl(cx, t, "mute", Some(arg(a, 0))),
-            _ => |cx, t, a| idl(cx, t, "unmute", Some(arg(a, 0))),
-        };
-        accessor(vm, tr, &format!("on{kind}"), Some(get), Some(set));
-    }
+    event_handlers!(vm, tr; "ended", "mute", "unmute");
 }
 
 /// `MediaStream` and `MediaStreamTrack`, shared by WebRTC and WebAudio.
 pub(crate) fn install_streams(vm: &mut Vm, h: &mut WebHost) {
     install_stream(vm, h);
     install_track(vm, h);
+    let event = define_interface(vm, h, "MediaStreamTrackEvent", "Event", |cx, _, a| {
+        crate::rtc_events_js::construct(cx, a, 2, |cx, init| {
+            let track = crate::rtc_js::required(cx, init, "track")?;
+            this_track(cx, track)?;
+            Ok(vec![("track", track)])
+        })
+    });
+    slot_attributes!(vm, event, "track");
 }
 
 // ----- Constraints -----
@@ -517,75 +548,95 @@ fn parse_constraints(cx: &mut JsContext, c: JsValue, display: bool) -> JsResult<
 
 // ----- navigator.mediaDevices -----
 
-fn devices_this(cx: &mut JsContext, t: JsValue) -> JsResult<()> {
-    with_host(cx, |vm, h| {
-        let ok = h.sub.rtc.devices.is_some() && h.try_id(vm, t, HostClass::EventTargetObj).is_some()
-            && t.as_obj() == h.sub.rtc.devices;
-        if ok { Ok(()) } else { Err(vm.type_error("Illegal invocation")) }
-    })
+/// The document that calls a method of the `MediaDevices` `t`. Windows of the page's origin share
+/// the page's object; a frame of another origin has one of its own.
+fn devices_this(cx: &mut JsContext, t: JsValue) -> JsResult<NodeId> {
+    let (vm, h) = host_parts(cx)?;
+    let id = h.try_id(vm, t, HostClass::EventTargetObj);
+    let proto = t.as_obj().and_then(|o| vm.object_proto(o));
+    if id.is_none() || t.as_obj() != h.sub.rtc.devices && !proto.is_some_and(|p| h.is_proto_any_realm("MediaDevices", p)) {
+        return Err(vm.type_error("Illegal invocation"));
+    }
+    let doc = crate::frames_nav::caller_doc(vm, h).or_else(|| crate::frames_nav::realm_doc(vm, h)).unwrap_or(h.page.doc);
+    if !h.is_active_doc(doc) { return Err(h.dom_exception(vm, "InvalidStateError", "The document is not fully active")); }
+    Ok(doc)
 }
 
-/// A promise already rejected with `e`.
-fn rejected(cx: &mut JsContext, e: JsException) -> JsResult<JsValue> {
-    let cap = Capability::new(cx)?;
-    cap.settle(cx, Err(e))
+/// Refuses `doc` a device that the frames above it keep from it, or that needs a secure context.
+fn allowed(h: &WebHost, doc: NodeId, kinds: &[MediaDeviceKind]) -> Result<(), RtcError> {
+    let refused = |what: &str| Err(RtcError::NotAllowedError(what.into()));
+    if kinds.iter().any(|&k| !h.policy_allows(doc, feature(k))) { return refused("The permissions policy of this document does not allow it"); }
+    let secure = (doc == h.page.doc || h.doc_policy(doc).secure) && makepad_web_rtc::is_secure_context(&h.document_origin(doc).to_string());
+    if !secure && h.config.media_device_policy != MediaDevicePolicy::AllowAllForTests { return refused("Media capture needs a secure context"); }
+    Ok(())
+}
+
+/// The policy-controlled feature that guards devices of kind `k`.
+fn feature(k: MediaDeviceKind) -> &'static str {
+    match k {
+        MediaDeviceKind::AudioInput | MediaDeviceKind::AudioOutput => "microphone",
+        MediaDeviceKind::VideoInput => "camera",
+        MediaDeviceKind::Display => "display-capture",
+    }
 }
 
 fn get_user_media(cx: &mut JsContext, t: JsValue, a: &[JsValue]) -> JsResult<JsValue> {
-    devices_this(cx, t)?;
+    let doc = devices_this(cx, t)?;
     let Want { mut video, mut audio } = match parse_constraints(cx, arg(a, 0), false) {
         Ok(w) => w,
-        Err(e @ JsException::Thrown(_)) => return rejected(cx, e),
+        Err(e @ JsException::Thrown(_)) => return Capability::from_result(cx, Err(e)),
         Err(e) => return Err(e),
     };
     let cap = Capability::new(cx)?;
-    with_host(cx, |vm, h| {
-        let o = origin(h);
-        // Script names the per-origin opaque ids `enumerateDevices()` gave it; the host the raw ones.
-        for id in video.iter_mut().map(|p| &mut p.raw_device_id).chain(audio.iter_mut().map(|p| &mut p.raw_device_id)) {
-            *id = id.take().and_then(|opaque| engine(h).privacy().resolve_raw_device_id(&o, &opaque).map(str::to_owned));
+    let (vm, h) = host_parts(cx)?;
+    let kinds = asked_kinds(&video, &audio);
+    if let Err(e) = allowed(h, doc, &kinds) {
+        h.sub.rtc.notes.push_back(RtcNote::Settle(cap, Err(e)));
+        return Ok(cap.value());
+    }
+    let o = h.document_origin(doc).to_string();
+    // Script names the per-origin opaque ids `enumerateDevices()` gave it; the host the raw ones.
+    for id in video.iter_mut().map(|p| &mut p.raw_device_id).chain(audio.iter_mut().map(|p| &mut p.raw_device_id)) {
+        *id = id.take().and_then(|opaque| engine(h).privacy().resolve_raw_device_id(&o, &opaque).map(str::to_owned));
+    }
+    let res = if h.config.media_device_policy == MediaDevicePolicy::AllowAllForTests {
+        Some(open_capture(vm, h, &o, video.clone(), audio.clone()))
+    } else if h.config.media_device_host.is_none() {
+        Some(Err(RtcError::NotAllowedError("Camera and microphone access is not available".into())))
+    } else {
+        let denied = mirror_grants_of(h, &o);
+        if kinds.iter().any(|k| denied.contains(k)) {
+            Some(Err(RtcError::NotAllowedError("Permission denied".into())))
+        } else if kinds.iter().all(|&k| engine(h).privacy().has_grant(&o, k)) {
+            Some(open_capture(vm, h, &o, video.clone(), audio.clone()))
+        } else { None }
+    };
+    match res {
+        Some(r) => h.sub.rtc.notes.push_back(RtcNote::Settle(cap, r)),
+        None => {
+            let r = &mut h.sub.rtc;
+            r.next_request += 1;
+            let request_id = r.next_request;
+            let (a, v) = (audio.is_some(), video.is_some());
+            r.prompts.insert(request_id, PendingGum { cap, origin: o.clone(), video, audio });
+            h.events_out.push(RuntimeEvent::MediaPermissionPrompt { request_id, origin: o, audio: a, video: v });
         }
-        let mut kinds = Vec::new();
-        if audio.is_some() { kinds.push(MediaDeviceKind::AudioInput); }
-        if video.is_some() { kinds.push(MediaDeviceKind::VideoInput); }
-        let res = if h.config.media_device_policy == MediaDevicePolicy::AllowAllForTests {
-            Some(open_capture(vm, h, video.clone(), audio.clone()))
-        } else if h.config.media_device_host.is_none() {
-            Some(Err(("NotAllowedError", "Camera and microphone access is not available".to_string())))
-        } else {
-            let denied = mirror_cached_grants(h);
-            if kinds.iter().any(|k| denied.contains(k)) {
-                Some(Err(("NotAllowedError", "Permission denied".to_string())))
-            } else if kinds.iter().all(|&k| engine(h).privacy().has_grant(&o, k)) {
-                Some(open_capture(vm, h, video.clone(), audio.clone()))
-            } else { None }
-        };
-        match res {
-            Some(r) => h.sub.rtc.notes.push_back(RtcNote::Settle(cap, r)),
-            None => {
-                let r = &mut h.sub.rtc;
-                r.next_request += 1;
-                let request_id = r.next_request;
-                let (a, v) = (audio.is_some(), video.is_some());
-                r.prompts.insert(request_id, PendingGum { cap, video, audio });
-                h.events_out.push(RuntimeEvent::MediaPermissionPrompt { request_id, origin: o, audio: a, video: v });
-            }
-        }
-        Ok(JsValue::from_obj(cap.promise()))
-    })
+    }
+    Ok(cap.value())
 }
 
 fn get_display_media(cx: &mut JsContext, t: JsValue, a: &[JsValue]) -> JsResult<JsValue> {
-    devices_this(cx, t)?;
+    let doc = devices_this(cx, t)?;
     let constraints = match parse_constraints(cx, arg(a, 0), true) {
         Ok(w) => w,
-        Err(e @ JsException::Thrown(_)) => return rejected(cx, e),
+        Err(e @ JsException::Thrown(_)) => return Capability::from_result(cx, Err(e)),
         Err(e) => return Err(e),
     };
     promise_note(cx, |vm, h| {
+        allowed(h, doc, &[MediaDeviceKind::Display])?;
         // Use the same trusted-input timestamp and five-second lifetime as clipboard access.
         if h.clock.now() - h.sub.edit.st.last_user_activation_ms > 5000.0 {
-            return Err(("NotAllowedError", "display capture requires transient user activation".into()));
+            return Err(RtcError::NotAllowedError("display capture requires transient user activation".into()));
         }
         let wake = h.config.wake.clone().unwrap_or_else(|| Arc::new(|| {}));
         let mut video = constraints.video.expect("display constraints require video");
@@ -593,9 +644,11 @@ fn get_display_media(cx: &mut JsContext, t: JsValue, a: &[JsValue]) -> JsResult<
         // The host chooses the display surface. Device IDs supplied by script cannot select it.
         video.raw_device_id = None;
         if let Some(a) = &mut audio { a.raw_device_id = None; }
-        let stream = engine(h).open_display_capture(video, audio, wake).map_err(err_pair)?;
-        h.sub.rtc.capture_dirty = true;
-        Ok(wrap_stream(vm, h, stream.id().to_owned(), stream.tracks().to_vec(), true))
+        let o = h.document_origin(doc).to_string();
+        let remembered = h.config.media_device_host.as_ref().and_then(|host| host.cached_permission(&o, MediaDeviceKind::Display));
+        if let Some(scope) = remembered.filter(|_| o != origin(h)) { engine(h).privacy_mut().record_grant(&o, MediaDeviceKind::Display, scope); }
+        let stream = open_as(h, &o, &[MediaDeviceKind::Display], |e| e.open_display_capture(video, audio, wake))?;
+        Ok(wrap_capture(vm, h, stream))
     })
 }
 
@@ -609,11 +662,10 @@ fn device_info(vm: &mut Vm, h: &mut WebHost, d: FilteredMediaDeviceInfo) -> JsVa
 }
 
 fn info_slot(cx: &mut JsContext, t: JsValue, i: usize) -> JsResult<JsValue> {
-    with_host(cx, |vm, h| {
-        let c = h.sub.rtc.classes.expect("rtc installed").device;
-        if dyn_id(vm, t, c).is_none() { return Err(vm.type_error("Illegal invocation")); }
-        Ok(internal(vm, t, i))
-    })
+    let (vm, h) = host_parts(cx)?;
+    let c = h.sub.rtc.classes.expect("rtc installed").device;
+    if dyn_id(vm, t, c).is_none() { return Err(vm.type_error("Illegal invocation")); }
+    Ok(internal(vm, t, i))
 }
 
 fn install_device_info(vm: &mut Vm, h: &mut WebHost) {
@@ -641,10 +693,14 @@ pub(crate) fn install(vm: &mut Vm, h: &mut WebHost) {
         method(vm, md, "getDisplayMedia", 0, get_display_media);
     }
     method(vm, md, "enumerateDevices", 0, |cx, t, _| {
-        devices_this(cx, t)?;
+        let doc = devices_this(cx, t)?;
         promise_note(cx, |vm, h| {
-            mirror_cached_grants(h);
-            let list = engine(h).enumerate_devices().map_err(err_pair)?;
+            allowed(h, doc, &[])?;
+            let o = h.document_origin(doc).to_string();
+            mirror_grants_of(h, &o);
+            let mut raw = h.config.media_device_host.as_ref().map(|host| host.enumerate_raw_devices()).unwrap_or_default();
+            raw.retain(|d| d.kind != MediaDeviceKind::Display && h.policy_allows(doc, feature(d.kind)));
+            let list = engine(h).privacy_mut().enumerate_devices_filtered(&o, &raw);
             let n = list.len();
             for d in list { let v = device_info(vm, h, d); vm.temp_roots.push(v); }
             let at = vm.temp_roots.len() - n;
@@ -658,7 +714,7 @@ pub(crate) fn install(vm: &mut Vm, h: &mut WebHost) {
             "echoCancellation", "noiseSuppression", "autoGainControl"] { field(cx.vm, o, k, JsValue::TRUE); }
         Ok(JsValue::from_obj(o))
     });
-    accessor(vm, md, "ondevicechange", Some(|cx, t, _| idl(cx, t, "devicechange", None)), Some(|cx, t, a| idl(cx, t, "devicechange", Some(arg(a, 0)))));
+    event_handlers!(vm, md; "devicechange");
     let (_, obj) = new_target(vm, h, md, |_| Owner::Devices, JsValue::UNDEFINED);
     h.sub.rtc.devices = Some(obj);
     crate::navigator_js::navigator_getter(vm, h, "mediaDevices", JsValue::from_obj(obj));

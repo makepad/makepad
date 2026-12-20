@@ -35,6 +35,14 @@ fn pixels(tree: &PaintableTree, index: &PaintIndex) -> Vec<u8> {
 fn assert_matches_build(tree: &PaintableTree, index: &PaintIndex) {
     let fresh = PaintIndex::build(tree);
     assert_eq!(index.node_count, fresh.node_count);
+    assert_eq!(index.reparented, fresh.reparented);
+    assert_eq!(index.backdrop_descendant, fresh.backdrop_descendant);
+    assert_eq!(index.flex_order, fresh.flex_order);
+    assert_eq!(index.flags, fresh.flags);
+    assert_eq!(index.has_any_fixed, fresh.has_any_fixed);
+    assert_eq!(index.has_any_sticky, fresh.has_any_sticky);
+    assert_eq!(index.has_any_fixed_bg, fresh.has_any_fixed_bg);
+    assert_eq!(index.has_any_inner_scroll, fresh.has_any_inner_scroll);
     for i in 0..fresh.node_count {
         assert!(bounds_eq(index.own_bounds[i], fresh.own_bounds[i]), "own bounds at {i}");
         assert!(bounds_eq(index.subtree_bounds[i], fresh.subtree_bounds[i]), "subtree bounds at {i}");
@@ -45,10 +53,12 @@ fn assert_matches_build(tree: &PaintableTree, index: &PaintIndex) {
             assert_bvh(&actual[i], bvh);
         }
     }
+    assert_eq!(index.planes, fresh.planes, "3D planes");
     assert_eq!(index.stacking.len(), fresh.stacking.len());
     for (sc, entry) in &fresh.stacking {
         let actual = &index.stacking[sc];
         assert_eq!(actual.hoisted, entry.hoisted);
+        assert_eq!((actual.hoisted_blends, actual.split), (entry.hoisted_blends, entry.split));
         for (i, &expected) in entry.hoisted_bounds.iter().enumerate() {
             assert!(bounds_eq(actual.hoisted_bounds[i], expected), "hoisted bounds at {sc}, slot {i}");
         }
@@ -63,6 +73,109 @@ fn assert_matches_build(tree: &PaintableTree, index: &PaintIndex) {
             let p = Point::new(x, y);
             assert_eq!(hit_test_indexed(tree, index, p), hit_test_indexed(tree, &fresh, p), "hit at {p:?}");
         }
+    }
+}
+
+#[test]
+fn tail_updates_keep_order_flags_bounds_pixels_and_hits() {
+    let rows = || (0..96).map(|i| {
+        let mut b = block(3.125);
+        if i % 2 == 0 { b.position = Position::Relative; }
+        b.paint_mut().background_color = Color::rgb(20, i, 160);
+        element(10 + u32::from(i), b, vec![])
+    }).collect::<Vec<_>>();
+    let mut before = layout(rows());
+    let tail = before.nodes.len();
+    let mut index = PaintIndex::build(&before);
+    let mut children = rows();
+    let mut fixed = block(18.);
+    fixed.position = Position::Fixed;
+    fixed.pos_mut().inset.left = LengthOrAuto::px(4.);
+    fixed.pos_mut().inset.top = LengthOrAuto::px(8.);
+    fixed.pos_mut().z_index = Some(-2);
+    fixed.display = Display::Flex;
+    let mut item = block(6.);
+    item.pos_mut().order = 2;
+    let mut overlay = block(12.);
+    overlay.fx_mut().opacity = 0.6;
+    children.push(element(201, fixed, vec![element(203, item, vec![]), element(204, overlay, vec![])]));
+    let mut tree = layout(children);
+    assert_eq!(tree.index_of(LayoutNodeId(201)), Some(tail));
+    assert!(index.refresh_tail(&tree, 0, tail, &[]));
+    assert!(index.has_any_fixed);
+    assert_matches_build(&tree, &index);
+    let moved = tree.nodes[0].children[5..tail - 1].to_vec();
+    for &i in &moved {
+        let n = &mut tree.nodes[i];
+        n.border_box.y += 15.375;
+        n.padding_box.y += 15.375;
+        n.content_box.y += 15.375;
+        n.overflow_rect.y += 15.375;
+    }
+    assert!(index.refresh_tail(&tree, 0, tree.nodes.len(), &moved));
+    assert_matches_build(&tree, &index);
+    before.set_viewport_scroll(Point::new(0., 81.125));
+    assert!(index.refresh_tail(&before, 0, tail, &moved));
+    assert!(!index.has_any_fixed);
+    assert_matches_build(&before, &index);
+    assert!(!index.refresh_tail(&before, 0, tail + 1, &[]));
+    assert_matches_build(&before, &index);
+}
+
+#[test]
+fn tail_updates_extend_a_stationary_sticky_box_and_respect_hoisted_item_order() {
+    let rows = |count| {
+        let mut sticky = block(16.);
+        sticky.position = Position::Sticky;
+        sticky.pos_mut().inset.top = LengthOrAuto::px(4.);
+        sticky.paint_mut().background_color = Color::rgb(20, 100, 160);
+        let mut flex = block(14.);
+        flex.display = Display::Flex;
+        let mut item = block(10.);
+        item.fx_mut().opacity = 0.6;
+        let mut late = item.clone();
+        late.pos_mut().order = 2;
+        let mut children = vec![
+            element(2, sticky, vec![]),
+            element(3, flex, vec![element(4, late, vec![]), element(5, item, vec![])]),
+        ];
+        children.extend((0..count).map(|k| element(10 + k, block(13.875), vec![])));
+        let root = element(1, BoxStyle { display: Display::Block, ..Default::default() }, children);
+        compute_layout(&root, Size::new(120., 60.), &mut FixedTextMeasurer)
+    };
+    let short = rows(3);
+    let mut tall = rows(46);
+    tall.set_viewport_scroll(Point::new(0., 342.5));
+    let mut index = PaintIndex::build(&short);
+    assert!(index.refresh_tail(&tall, 0, short.nodes.len(), &[]));
+    assert_matches_build(&tall, &index);
+    assert!(index.refresh_tail(&short, 0, short.nodes.len(), &[]));
+    assert_matches_build(&short, &index);
+}
+
+#[test]
+fn nested_opacity_changes_regroup_z_levels_and_reordered_flex_items() {
+    let mut rail = block(44.);
+    rail.display = Display::Flex;
+    let mut item = block(36.);
+    item.width = LengthOrAuto::px(55.);
+    item.pos_mut().order = 2;
+    item.fx_mut().opacity = 0.6;
+    let mut pos = block(3.);
+    pos.position = Position::Relative;
+    pos.paint_mut().background_color = Color::rgb(20, 100, 160);
+    let mut tree = layout(vec![element(2, rail, vec![
+        element(3, item, vec![element(4, block(35.), (10..52).map(|id| element(id, pos.clone(), vec![])).collect())]),
+        element(5, block(32.), vec![element(6, pos, vec![])]),
+    ])]);
+    let mut index = PaintIndex::build(&tree);
+    let changed = [4, 3, 5, 2].map(|id| tree.index_of(LayoutNodeId(id)).unwrap());
+    for next in [[0.4, 1., 0.6, 0.3], [0.4, 0.6, 1., 1.], [1.; 4], [1., 0.6, 1., 1.]] {
+        for (&i, opacity) in changed.iter().zip(next) {
+            std::sync::Arc::make_mut(&mut tree.nodes[i].style).box_style.fx_mut().opacity = opacity;
+        }
+        assert!(index.restack_opacity(&tree, &changed));
+        assert_matches_build(&tree, &index);
     }
 }
 
@@ -99,17 +212,28 @@ fn refresh_subtree_matches_full_paint_index_build() {
 }
 
 #[test]
+fn refresh_subtree_finds_a_box_patched_into_a_projected_plane() {
+    // A 2D transform stacks it already, as a patch needs.
+    let mut flat = block(20.0);
+    flat.fx_mut().transform = vec![makepad_web_css::TransformOp::Matrix([1., 0., 0., 1., 0., 0.])];
+    let mut tree = layout(vec![element(10, flat, vec![element(11, block(10.0), vec![])])]);
+    let i = tree.index_of(LayoutNodeId(10)).unwrap();
+    let mut index = PaintIndex::build(&tree);
+    assert!(!index.has_3d());
+    // `perspective(400px) translateZ(40px)`: its plane maps affinely, yet paint projects it.
+    let fx = std::sync::Arc::make_mut(&mut tree.nodes[i].style).box_style.fx_mut();
+    fx.transform = vec![makepad_web_css::TransformOp::Matrix3d([
+        1., 0., 0., 0., 0., 1., 0., 0., 0., 0., 1., -0.0025, 0., 0., 40., 0.9,
+    ])];
+    index.refresh_subtree(&tree, i);
+    assert!(index.has_3d(), "a projected plane is added to the index");
+    assert_matches_build(&tree, &index);
+}
+
+#[test]
 fn refresh_subtree_updates_hoisted_child_inside_overflow_hidden_root() {
-    let children = (0..64).map(|i| element(10 + i, BoxStyle {
-        position: Position::Relative,
-        z_index: Some(if i < 32 { -1 } else { 1 }),
-        background_color: Color::rgb(70, 90, 130),
-        ..block(2.0)
-    }, vec![])).collect();
-    let clip = element(2, BoxStyle {
-        overflow_x: Overflow::Hidden, overflow_y: Overflow::Hidden,
-        position: Position::Relative, z_index: Some(0), ..block(180.0)
-    }, children);
+    let children = (0..64).map(|i| element(10 + i, BoxStyle { position: Position::Relative, ..block(2.0) }.with_pos(|g| g.z_index = Some(if i < 32 { -1 } else { 1 })).with_paint(|g| g.background_color = Color::rgb(70, 90, 130)), vec![])).collect();
+    let clip = element(2, BoxStyle { overflow_x: Overflow::Hidden, overflow_y: Overflow::Hidden, position: Position::Relative, ..block(180.0) }.with_pos(|g| g.z_index = Some(0)), children);
     let mut tree = layout(vec![clip]);
     let root = tree.index_of(LayoutNodeId(2)).unwrap();
     let mut index = PaintIndex::build(&tree);
@@ -130,10 +254,7 @@ fn refresh_subtree_updates_hoisted_child_inside_overflow_hidden_root() {
 
 #[test]
 fn refresh_subtree_updates_ancestor_line_bvh_for_atomic_child_and_guards() {
-    let atomic = element(3, BoxStyle {
-        display: Display::InlineBlock, width: LengthOrAuto::px(30.0),
-        background_color: Color::rgb(130, 47, 21), ..block(10.0)
-    }, vec![]);
+    let atomic = element(3, BoxStyle { display: Display::InlineBlock, width: LengthOrAuto::px(30.0), ..block(10.0) }.with_paint(|g| g.background_color = Color::rgb(130, 47, 21)), vec![]);
     let text = LayoutInputNode::text(4, &"paragraph ".repeat(48));
     let mut tree = layout(vec![element(2, block(2500.0), vec![atomic, text])]);
     let child = tree.index_of(LayoutNodeId(3)).unwrap();

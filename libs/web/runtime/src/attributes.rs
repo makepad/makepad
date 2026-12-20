@@ -2,30 +2,23 @@
 //! Namespace-aware Attr wrappers, Element attribute APIs (`*AttributeNS`, `*AttributeNode*`),
 //! `NamedNodeMap` (`element.attributes`), and `Node.lookupNamespaceURI` / `lookupPrefix` / `isDefaultNamespace`.
 use crate::custom_elements_js::{mutated, set_attr as ce_attr};
-use crate::js_host::{accessor, arg, field, method, with_host, HostClass, WebHost};
+use crate::js_host::{accessor, arg, method, node_parts, with_dom_node, host_parts, with_host, HostClass, WebHost};
 use makepad_js::{error::JsResult, vm::Vm};
 use makepad_js::{Atom, JsContext, JsValue, PropFlags};
+use makepad_web_css::FastSet;
 use makepad_web_dom::{Dom, NodeData, NodeId};
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 
-const XML: &str = "http://www.w3.org/XML/1998/namespace";
-const XMLNS: &str = "http://www.w3.org/2000/xmlns/";
-const XLINK: &str = "http://www.w3.org/1999/xlink";
-const HTML: &str = "http://www.w3.org/1999/xhtml";
+use makepad_web_dom::{HTML_NAMESPACE as HTML, XLINK_NAMESPACE as XLINK, XML_NAMESPACE as XML, XMLNS_NAMESPACE as XMLNS};
 
-fn dom_attr_parts(a: &makepad_web_dom::Attr) -> (Option<String>, Option<String>, String) {
-    use makepad_web_dom::AttrNamespace;
-    let ns = match a.ns {
-        AttrNamespace::None => return (None, None, a.name.clone()),
-        AttrNamespace::XLink => XLINK,
-        AttrNamespace::Xml => XML,
-        AttrNamespace::Xmlns => XMLNS,
-    };
+pub(crate) fn dom_attr_parts(a: &makepad_web_dom::Attr) -> (Option<&'static str>, Option<&str>, &str) {
+    let Some(ns) = a.ns.uri() else { return (None, None, &a.name) };
     let (prefix, local) = match a.name.split_once(':') {
-        Some((p, l)) => (Some(p.to_owned()), l.to_owned()),
-        None => (None, a.name.clone()),
+        Some((p, l)) => (Some(p), l),
+        None => (None, a.name.as_str()),
     };
-    (Some(ns.to_owned()), prefix, local)
+    (Some(ns), prefix, local)
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -47,12 +40,35 @@ pub(crate) struct NsAttr {
     pub node: Option<NodeId>,
 }
 
-impl NsAttr {
-    pub fn qualified_name(&self) -> String {
-        match &self.prefix {
-            Some(p) => format!("{p}:{}", self.local_name),
-            None => self.local_name.clone(),
+/// One entry of the effective attribute list, whether or not the element has
+/// promoted its plain DOM attributes to namespace-aware entries.
+#[derive(Clone, Copy)]
+pub(crate) struct AttrRef<'a> {
+    pub ns: Option<&'a str>,
+    pub prefix: Option<&'a str>,
+    pub local: &'a str,
+    pub value: &'a str,
+}
+
+impl<'a> AttrRef<'a> {
+    pub fn qualified_name(&self) -> Cow<'a, str> {
+        match self.prefix {
+            Some(p) => Cow::Owned(format!("{p}:{}", self.local)),
+            None => Cow::Borrowed(self.local),
         }
+    }
+
+    fn named(&self, name: &str) -> bool {
+        match self.prefix {
+            Some(p) => name.strip_prefix(p).and_then(|s| s.strip_prefix(':')) == Some(self.local),
+            None => name == self.local,
+        }
+    }
+}
+
+impl NsAttr {
+    fn view(&self) -> AttrRef<'_> {
+        AttrRef { ns: self.ns.as_deref(), prefix: self.prefix.as_deref(), local: &self.local_name, value: &self.value }
     }
 }
 
@@ -62,13 +78,25 @@ pub(crate) struct Attributes {
     by_element: HashMap<NodeId, HashMap<String, NodeId>>,
     pub ns_attrs: HashMap<NodeId, Vec<NsAttr>>,
     pub option_selected: HashMap<NodeId, bool>,
+    /// Messages of `setCustomValidity`.
+    pub custom_validity: HashMap<NodeId, String>,
+    /// `defaultValue` of an `output` whose `value` was set.
+    pub output_default: HashMap<NodeId, String>,
+    /// `input.indeterminate`.
+    pub indeterminate: HashSet<NodeId>,
     pub element_nonces: HashMap<NodeId, String>,
     pub text_selection: HashMap<NodeId, (usize, usize, &'static str)>,
     pub image_submit_coords: HashMap<NodeId, (i32, i32)>,
+    /// The files of the file inputs, traced through their elements.
+    pub chosen_files: HashMap<NodeId, crate::blob_js::ChosenFiles>,
+    /// The forms whose `submit` event is being dispatched.
+    pub submitting: HashSet<NodeId>,
+    /// The forms whose entry list is being constructed.
+    pub listing_entries: HashSet<NodeId>,
 }
 
 impl Attributes {
-    pub fn prune(&mut self, freed: &HashSet<NodeId>) {
+    pub fn prune(&mut self, freed: &FastSet<NodeId>) {
         self.nodes.retain(|n, _| !freed.contains(n));
         self.by_element.retain(|el, attrs| {
             attrs.retain(|_, n| !freed.contains(n));
@@ -81,9 +109,13 @@ impl Attributes {
             !freed.contains(el)
         });
         self.option_selected.retain(|el, _| !freed.contains(el));
+        self.custom_validity.retain(|el, _| !freed.contains(el));
+        self.output_default.retain(|el, _| !freed.contains(el));
+        self.indeterminate.retain(|el| !freed.contains(el));
         self.element_nonces.retain(|el, _| !freed.contains(el));
         self.text_selection.retain(|el, _| !freed.contains(el));
         self.image_submit_coords.retain(|el, _| !freed.contains(el));
+        self.chosen_files.retain(|el, _| !freed.contains(el));
     }
 
     pub fn removed(&mut self, el: NodeId, name: &str, old: &str) {
@@ -127,31 +159,31 @@ impl Attributes {
                 e.attrs.iter().map(|a| {
                     let (ns, prefix, local_name) = dom_attr_parts(a);
                     let node = if ns.is_none() { self.by_element.get(&el).and_then(|m| m.get(&a.name).copied()) } else { None };
-                    NsAttr { ns, prefix, local_name, value: a.value.clone(), node }
+                    NsAttr {
+                        ns: ns.map(str::to_owned), prefix: prefix.map(str::to_owned),
+                        local_name: local_name.to_owned(), value: a.value.clone(), node,
+                    }
                 }).collect()
             })
         })
     }
 
-    pub fn copy_for_clone(&mut self, dom: &Dom, src: NodeId, dst: NodeId) {
-        if let Some(list) = self.ns_attrs.get(&src).cloned() {
-            let cloned: Vec<NsAttr> = list.into_iter().map(|mut a| { a.node = None; a }).collect();
-            self.ns_attrs.insert(dst, cloned);
-        } else {
-            let _ = dom;
+    pub fn copy_for_clone(&mut self, src: NodeId, dst: NodeId) {
+        if let Some(mut list) = self.ns_attrs.get(&src).cloned() {
+            for attr in &mut list { attr.node = None; }
+            self.ns_attrs.insert(dst, list);
         }
     }
 
-    /// Effective ordered attribute list of `el`: `(ns, prefix, local_name, qualified_name, value)`.
-    pub fn snapshot(&self, dom: &Dom, el: NodeId) -> Vec<(Option<String>, Option<String>, String, String, String)> {
-        if let Some(list) = self.ns_attrs.get(&el) {
-            return list.iter().map(|a| (a.ns.clone(), a.prefix.clone(), a.local_name.clone(), a.qualified_name(), a.value.clone())).collect();
-        }
-        dom.element_data(el).map_or_else(Vec::new, |e| {
-            e.attrs.iter().map(|a| {
-                let (ns, prefix, local) = dom_attr_parts(a);
-                (ns, prefix, local, a.name.clone(), a.value.clone())
-            }).collect()
+    /// The ordered list, with constant-time length and indexed access.
+    pub fn iter<'a>(&'a self, dom: &'a Dom, el: NodeId) -> impl ExactSizeIterator<Item = AttrRef<'a>> + Clone {
+        let promoted = self.ns_attrs.get(&el);
+        let plain = dom.element_data(el).map_or(&[][..], |e| e.attrs.as_slice());
+        (0..promoted.map_or(plain.len(), Vec::len)).map(move |i| {
+            if let Some(list) = promoted { return list[i].view(); }
+            let a = &plain[i];
+            let (ns, prefix, local) = dom_attr_parts(a);
+            AttrRef { ns, prefix, local, value: &a.value }
         })
     }
 }
@@ -180,13 +212,21 @@ pub(crate) fn validate_attr_ns(
 }
 
 impl WebHost {
-    pub(crate) fn is_html_element_in_html_doc(&self, el: NodeId) -> bool {
-        self.page.dom.element_data(el).is_some_and(|e| self.element_namespace(el, e.ns).0 == HTML)
-            && !self.documents.xml.contains(&self.owner_document(el))
+    pub(crate) fn has_html_owner(&self, n: NodeId) -> bool {
+        self.documents.xml.is_empty() || !self.documents.xml.contains(&self.owner_document(n))
     }
 
-    pub(crate) fn normalize_attr_name(&self, el: NodeId, raw: &str) -> String {
-        if self.is_html_element_in_html_doc(el) { raw.to_ascii_lowercase() } else { raw.to_owned() }
+    pub(crate) fn is_html_element_in_html_doc(&self, el: NodeId) -> bool {
+        self.page.dom.element_data(el).is_some_and(|e| self.element_namespace(el, e.ns).0 == HTML)
+            && self.has_html_owner(el)
+    }
+
+    fn normalize_attr_name<'a>(&self, el: NodeId, raw: &'a str) -> Cow<'a, str> {
+        if raw.bytes().any(|b| b.is_ascii_uppercase()) && self.is_html_element_in_html_doc(el) {
+            Cow::Owned(raw.to_ascii_lowercase())
+        } else {
+            Cow::Borrowed(raw)
+        }
     }
 
     pub fn attr_value<'a>(&'a self, attr: &'a Attribute) -> &'a str {
@@ -253,7 +293,7 @@ impl WebHost {
                     Some(prev)
                 });
                 if let Some(attr) = self.attrs.nodes.get_mut(&n) { attr.value = s.into(); }
-                self.dirty.style = true;
+                self.dirty.style |= self.is_in_active_doc(el);
                 crate::observers_js::record_ns_attr_mutation(self, el, ns.as_deref(), &local_name, old);
             }
         } else if let Some(attr) = self.attrs.nodes.get_mut(&n) {
@@ -261,13 +301,18 @@ impl WebHost {
         }
     }
 
-    pub(crate) fn get_attr_qualified(&self, el: NodeId, raw: &str) -> Option<String> {
+    pub(crate) fn get_attr_qualified(&self, el: NodeId, raw: &str) -> Option<&str> {
         let key = self.normalize_attr_name(el, raw);
         if let Some(list) = self.attrs.ns_attrs.get(&el) {
-            list.iter().find(|a| a.qualified_name() == key).map(|a| a.value.clone())
+            list.iter().find(|a| a.view().named(&key)).map(|a| a.value.as_str())
         } else {
-            self.page.dom.get_attr(el, &key).map(str::to_owned)
+            self.page.dom.get_attr(el, &key)
         }
+    }
+
+    pub(crate) fn change_plain_attr(&mut self, el: NodeId, name: &str, value: Option<&str>) {
+        ce_attr(self, el, name, value);
+        crate::elem_bindings::changed(self, el, name);
     }
 
     pub(crate) fn set_attr_qualified(&mut self, vm: &mut Vm, el: NodeId, raw: &str, value: &str) -> JsResult<()> {
@@ -275,125 +320,91 @@ impl WebHost {
             return Err(self.dom_exception(vm, "InvalidCharacterError", "Invalid attribute name"));
         }
         let key = self.normalize_attr_name(el, raw);
-        if let Some(list) = self.attrs.ns_attrs.get_mut(&el) {
-            if let Some(slot) = list.iter_mut().find(|a| a.qualified_name() == key) {
-                let is_null_ns = slot.ns.is_none();
-                slot.value = value.to_owned();
-                if let Some(n) = slot.node {
-                    if let Some(attr) = self.attrs.nodes.get_mut(&n) { attr.value = value.to_owned(); }
-                }
-                if is_null_ns {
-                    ce_attr(self, el, &key, Some(value));
-                    crate::elem_bindings::changed(self, el, &key);
-                }
-                return Ok(());
-            }
+        if let Some(slot) = self.attrs.ns_attrs.get_mut(&el).and_then(|l| l.iter_mut().find(|a| a.view().named(&key))) {
+            slot.value = value.to_owned();
+            if let Some(attr) = slot.node.and_then(|n| self.attrs.nodes.get_mut(&n)) { attr.value = value.to_owned(); }
+            if slot.ns.is_some() { return Ok(()); }
         }
-        ce_attr(self, el, &key, Some(value));
-        crate::elem_bindings::changed(self, el, &key);
+        self.change_plain_attr(el, &key, Some(value));
         Ok(())
     }
 
     pub(crate) fn remove_attr_qualified(&mut self, el: NodeId, raw: &str) -> bool {
         let key = self.normalize_attr_name(el, raw);
-        if let Some(pos) = self.attrs.ns_attrs.get(&el).and_then(|l| l.iter().position(|a| a.qualified_name() == key)) {
-            let removed = self.attrs.ns_attrs.get_mut(&el).unwrap().remove(pos);
-            if let Some(n) = removed.node {
-                if let Some(attr) = self.attrs.nodes.get_mut(&n) {
-                    attr.element = None;
-                    attr.value = removed.value.clone();
-                }
-            }
-            if removed.ns.is_none() {
-                ce_attr(self, el, &removed.local_name, None);
-                crate::elem_bindings::changed(self, el, &removed.local_name);
-            }
-            return true;
-        }
-        let had = self.page.dom.has_attr(el, &key);
-        if had {
-            ce_attr(self, el, &key, None);
-            crate::elem_bindings::changed(self, el, &key);
-        }
-        had
+        self.remove_list_entry(el, |a| a.named(&key)).is_some() || self.remove_plain_attr(el, &key)
     }
 
     pub(crate) fn set_attr_ns(&mut self, vm: &mut Vm, el: NodeId, ns: Option<&str>, qname: &str, value: &str) -> JsResult<()> {
         let (ns, prefix, local_name) = validate_attr_ns(vm, self, ns, qname)?;
         if ns.is_none() && !self.attrs.ns_attrs.contains_key(&el) {
-            ce_attr(self, el, &local_name, Some(value));
-            crate::elem_bindings::changed(self, el, &local_name);
+            self.change_plain_attr(el, &local_name, Some(value));
             return Ok(());
         }
-        let dom = &self.page.dom;
-        let list = self.attrs.ensure_list(dom, el);
-        if let Some(slot) = list.iter_mut().find(|a| a.ns == ns && a.local_name == local_name) {
-            let is_null_ns = slot.ns.is_none();
+        let list = self.attrs.ensure_list(&self.page.dom, el);
+        let old = if let Some(slot) = list.iter_mut().find(|a| a.ns == ns && a.local_name == local_name) {
             let old = std::mem::replace(&mut slot.value, value.to_owned());
-            if let Some(n) = slot.node {
-                if let Some(attr) = self.attrs.nodes.get_mut(&n) { attr.value = value.to_owned(); }
-            }
-            if is_null_ns {
-                ce_attr(self, el, &local_name, Some(value));
-                crate::elem_bindings::changed(self, el, &local_name);
-            } else {
-                self.dirty.style = true;
-                crate::observers_js::record_ns_attr_mutation(self, el, ns.as_deref(), &local_name, Some(old));
-            }
+            if let Some(attr) = slot.node.and_then(|n| self.attrs.nodes.get_mut(&n)) { attr.value = value.to_owned(); }
+            Some(old)
         } else {
-            let is_null_ns = ns.is_none();
-            let is_xlink_href = ns.as_deref() == Some(XLINK) && local_name == "href";
             list.push(NsAttr { ns: ns.clone(), prefix, local_name: local_name.clone(), value: value.to_owned(), node: None });
-            if is_null_ns {
-                ce_attr(self, el, &local_name, Some(value));
-                crate::elem_bindings::changed(self, el, &local_name);
-            } else {
-                self.dirty.style = true;
-                crate::observers_js::record_ns_attr_mutation(self, el, ns.as_deref(), &local_name, None);
-                if is_xlink_href { crate::scripts::script_connected(self, el); }
+            None
+        };
+        if ns.is_none() {
+            self.change_plain_attr(el, &local_name, Some(value));
+        } else {
+            let added = old.is_none();
+            self.dirty.style |= self.is_in_active_doc(el);
+            crate::observers_js::record_ns_attr_mutation(self, el, ns.as_deref(), &local_name, old);
+            // An SVG <image> loads what xlink:href names.
+            if ns.as_deref() == Some(XLINK) && local_name == "href" {
+                if added { crate::scripts::script_connected(self, el); }
+                crate::media_js::picture_attr_changed(self, el, "href");
             }
         }
         Ok(())
     }
 
-    pub(crate) fn get_attr_ns(&self, el: NodeId, ns: Option<&str>, local: &str) -> Option<String> {
+    pub(crate) fn get_attr_ns(&self, el: NodeId, ns: Option<&str>, local: &str) -> Option<&str> {
         let ns = ns.filter(|s| !s.is_empty());
-        if let Some(list) = self.attrs.ns_attrs.get(&el) {
-            list.iter().find(|a| a.ns.as_deref() == ns && a.local_name == local).map(|a| a.value.clone())
-        } else if ns.is_none() {
-            self.page.dom.get_attr(el, local).map(str::to_owned)
-        } else {
-            self.page.dom.element_data(el)?.attrs.iter().find_map(|a| {
-                let (a_ns, _, a_local) = dom_attr_parts(a);
-                (a_ns.as_deref() == ns && a_local == local).then(|| a.value.clone())
-            })
+        if ns.is_none() && !self.attrs.ns_attrs.contains_key(&el) {
+            return self.page.dom.get_attr(el, local);
         }
+        self.attrs.iter(&self.page.dom, el).find(|a| a.ns == ns && a.local == local).map(|a| a.value)
+    }
+
+    /// SVG 2 gives href precedence even when its value is empty.
+    pub(crate) fn svg_href(&self, el: NodeId) -> Option<&str> {
+        self.get_attr_ns(el, None, "href").or_else(|| self.get_attr_ns(el, Some(XLINK), "href"))
+    }
+
+    /// Detach the Attr wrapper before firing change hooks.
+    fn remove_list_entry(&mut self, el: NodeId, matches: impl Fn(AttrRef<'_>) -> bool) -> Option<NsAttr> {
+        let list = self.attrs.ns_attrs.get_mut(&el)?;
+        let pos = list.iter().position(|a| matches(a.view()))?;
+        let removed = list.remove(pos);
+        if let Some(attr) = removed.node.and_then(|n| self.attrs.nodes.get_mut(&n)) {
+            attr.element = None;
+            attr.value = removed.value.clone();
+        }
+        if removed.ns.is_none() { self.change_plain_attr(el, &removed.local_name, None); }
+        Some(removed)
+    }
+
+    fn remove_plain_attr(&mut self, el: NodeId, key: &str) -> bool {
+        if !self.page.dom.has_attr(el, key) { return false; }
+        self.change_plain_attr(el, key, None);
+        true
     }
 
     pub(crate) fn remove_attr_ns(&mut self, el: NodeId, ns: Option<&str>, local: &str) -> bool {
         let ns = ns.filter(|s| !s.is_empty());
-        if let Some(pos) = self.attrs.ns_attrs.get(&el).and_then(|l| l.iter().position(|a| a.ns.as_deref() == ns && a.local_name == local)) {
-            let removed = self.attrs.ns_attrs.get_mut(&el).unwrap().remove(pos);
-            if let Some(n) = removed.node {
-                if let Some(attr) = self.attrs.nodes.get_mut(&n) {
-                    attr.element = None;
-                    attr.value = removed.value.clone();
-                }
-            }
-            if removed.ns.is_none() {
-                ce_attr(self, el, &removed.local_name, None);
-                crate::elem_bindings::changed(self, el, &removed.local_name);
-            } else {
-                crate::observers_js::record_ns_attr_mutation(self, el, removed.ns.as_deref(), &removed.local_name, Some(removed.value));
-            }
-            return true;
+        let Some(removed) = self.remove_list_entry(el, |a| a.ns == ns && a.local == local) else {
+            return ns.is_none() && self.remove_plain_attr(el, local);
+        };
+        if ns.is_some() {
+            crate::observers_js::record_ns_attr_mutation(self, el, ns, local, Some(removed.value));
         }
-        if ns.is_none() && self.page.dom.has_attr(el, local) {
-            ce_attr(self, el, local, None);
-            crate::elem_bindings::changed(self, el, local);
-            return true;
-        }
-        false
+        true
     }
 }
 
@@ -405,18 +416,19 @@ fn opt_ns(cx: &mut JsContext, v: JsValue) -> JsResult<Option<String>> {
 }
 
 pub(crate) fn install(vm: &mut Vm, h: &WebHost) {
-    let el = h.protos["Element"];
-    let doc = h.protos["Document"];
-    let attr = h.protos["Attr"];
-    let node = h.protos["Node"];
+    let el = h.bootstrap_root_proto("Element");
+    let doc = h.bootstrap_root_proto("Document");
+    let attr = h.bootstrap_root_proto("Attr");
+    let node = h.bootstrap_root_proto("Node");
 
     method(vm, el, "setAttributeNS", 3, |cx, t, a| {
         if a.len() < 3 { return Err(cx.vm.type_error("setAttributeNS requires 3 arguments")); }
         let ns = opt_ns(cx, a[0])?;
         let qname = cx.to_string(a[1])?.to_string();
-        let val = cx.to_string(a[2])?.to_string();
-        with_host(cx, |vm, h| {
-            let el = h.node(vm, t, HostClass::Node)?;
+        let local = qname.split_once(':').map_or(&*qname, |(_, local)| local);
+        let val = crate::trusted_types_js::verify_attr_of(cx, t, Some(ns.as_deref().unwrap_or_default()), local, a[2])?;
+        let val = cx.to_string(val)?.to_string();
+        with_dom_node(cx, t, |vm, h, el| {
             h.set_attr_ns(vm, el, ns.as_deref(), &qname, &val)?;
             Ok(JsValue::UNDEFINED)
         })?;
@@ -426,26 +438,21 @@ pub(crate) fn install(vm: &mut Vm, h: &WebHost) {
         if a.len() < 2 { return Err(cx.vm.type_error("getAttributeNS requires 2 arguments")); }
         let ns = opt_ns(cx, a[0])?;
         let local = cx.to_string(a[1])?.to_string();
-        with_host(cx, |vm, h| {
-            let el = h.node(vm, t, HostClass::Node)?;
-            Ok(h.get_attr_ns(el, ns.as_deref(), &local).map_or(JsValue::NULL, |s| vm.new_string(&s)))
-        })
+        let (vm, h, el) = node_parts(cx, t)?;
+        Ok(h.get_attr_ns(el, ns.as_deref(), &local).map_or(JsValue::NULL, |s| vm.new_string(s)))
     });
     method(vm, el, "hasAttributeNS", 2, |cx, t, a| {
         if a.len() < 2 { return Err(cx.vm.type_error("hasAttributeNS requires 2 arguments")); }
         let ns = opt_ns(cx, a[0])?;
         let local = cx.to_string(a[1])?.to_string();
-        with_host(cx, |vm, h| {
-            let el = h.node(vm, t, HostClass::Node)?;
-            Ok(JsValue::from_bool(h.get_attr_ns(el, ns.as_deref(), &local).is_some()))
-        })
+        let (_, h, el) = node_parts(cx, t)?;
+        Ok(JsValue::from_bool(h.get_attr_ns(el, ns.as_deref(), &local).is_some()))
     });
     method(vm, el, "removeAttributeNS", 2, |cx, t, a| {
         if a.len() < 2 { return Err(cx.vm.type_error("removeAttributeNS requires 2 arguments")); }
         let ns = opt_ns(cx, a[0])?;
         let local = cx.to_string(a[1])?.to_string();
-        with_host(cx, |vm, h| {
-            let el = h.node(vm, t, HostClass::Node)?;
+        with_dom_node(cx, t, |_, h, el| {
             h.remove_attr_ns(el, ns.as_deref(), &local);
             Ok(JsValue::UNDEFINED)
         })?;
@@ -454,25 +461,21 @@ pub(crate) fn install(vm: &mut Vm, h: &WebHost) {
     method(vm, el, "getAttributeNode", 1, |cx, t, a| {
         if a.is_empty() { return Err(cx.vm.type_error("Missing attribute name")); }
         let key = cx.to_string(a[0])?.to_string();
-        with_host(cx, |vm, h| {
-            let el = h.node(vm, t, HostClass::Node)?;
-            get_attr_node_qualified(vm, h, el, &key)
-        })
+        let (vm, h, el) = node_parts(cx, t)?;
+        get_attr_node_qualified(vm, h, el, &key)
     });
     method(vm, el, "getAttributeNodeNS", 2, |cx, t, a| {
         if a.len() < 2 { return Err(cx.vm.type_error("Missing arguments")); }
         let ns = opt_ns(cx, a[0])?;
         let local = cx.to_string(a[1])?.to_string();
-        with_host(cx, |vm, h| {
-            let el = h.node(vm, t, HostClass::Node)?;
-            get_attr_node_ns(vm, h, el, ns.as_deref(), &local)
-        })
+        let (vm, h, el) = node_parts(cx, t)?;
+        get_attr_node_ns(vm, h, el, ns.as_deref(), &local)
     });
     for name in ["setAttributeNode", "setAttributeNodeNS"] {
         method(vm, el, name, 1, |cx, t, a| {
             if a.is_empty() { return Err(cx.vm.type_error("Missing Attr argument")); }
-            let val = with_host(cx, |vm, h| {
-                let el = h.node(vm, t, HostClass::Node)?;
+            verify_attr_node(cx, t, a[0])?;
+            let val = with_dom_node(cx, t, |vm, h, el| {
                 let attr_n = h.node(vm, a[0], HostClass::Node)?;
                 set_attr_node(vm, h, el, attr_n)
             })?;
@@ -481,8 +484,7 @@ pub(crate) fn install(vm: &mut Vm, h: &WebHost) {
     }
     method(vm, el, "removeAttributeNode", 1, |cx, t, a| {
         if a.is_empty() { return Err(cx.vm.type_error("Missing Attr argument")); }
-        let val = with_host(cx, |vm, h| {
-            let el = h.node(vm, t, HostClass::Node)?;
+        let val = with_dom_node(cx, t, |vm, h, el| {
             let attr_n = h.node(vm, a[0], HostClass::Node)?;
             remove_attr_node(vm, h, el, attr_n)
         })?;
@@ -492,58 +494,50 @@ pub(crate) fn install(vm: &mut Vm, h: &WebHost) {
         if a.is_empty() { return Err(cx.vm.type_error("Missing attribute name")); }
         crate::dom_bindings::maybe_reap_dom(cx, 2)?;
         let raw = cx.to_string(a[0])?.to_string();
-        with_host(cx, |vm, h| {
-            let doc = h.document_receiver(vm, t)?;
-            if !valid_attr_name(&raw) {
-                return Err(h.dom_exception(vm, "InvalidCharacterError", "Invalid attribute name"));
-            }
-            let name = if h.documents.xml.contains(&doc) { raw } else { raw.to_ascii_lowercase() };
-            h.attr_node(vm, doc, None, name)
-        })
+        let (vm, h) = host_parts(cx)?;
+        let doc = h.document_receiver(vm, t)?;
+        if !valid_attr_name(&raw) {
+            return Err(h.dom_exception(vm, "InvalidCharacterError", "Invalid attribute name"));
+        }
+        let name = if h.documents.xml.contains(&doc) { raw } else { raw.to_ascii_lowercase() };
+        h.attr_node(vm, doc, None, name)
     });
     method(vm, doc, "createAttributeNS", 2, |cx, t, a| {
         if a.len() < 2 { return Err(cx.vm.type_error("createAttributeNS requires 2 arguments")); }
         crate::dom_bindings::maybe_reap_dom(cx, 2)?;
         let ns = opt_ns(cx, a[0])?;
         let qname = cx.to_string(a[1])?.to_string();
-        with_host(cx, |vm, h| {
-            let doc = h.document_receiver(vm, t)?;
-            let (ns, prefix, local) = validate_attr_ns(vm, h, ns.as_deref(), &qname)?;
-            h.attr_node_ns(vm, doc, None, ns, prefix, local)
-        })
+        let (vm, h) = host_parts(cx)?;
+        let doc = h.document_receiver(vm, t)?;
+        let (ns, prefix, local) = validate_attr_ns(vm, h, ns.as_deref(), &qname)?;
+        h.attr_node_ns(vm, doc, None, ns, prefix, local)
     });
     method(vm, node, "lookupNamespaceURI", 1, |cx, t, a| {
-        let prefix = if arg(a, 0).is_nullish() { None } else {
-            let s = cx.to_string(a[0])?.to_string();
-            (!s.is_empty()).then_some(s)
-        };
-        with_host(cx, |vm, h| {
-            let n = h.node(vm, t, HostClass::Node)?;
-            Ok(locate_namespace(h, n, prefix.as_deref()).map_or(JsValue::NULL, |s| vm.new_string(&s)))
-        })
+        crate::dom_bindings::require_args(cx, a, 1)?;
+        let prefix = opt_ns(cx, a[0])?;
+        let (vm, h, n) = node_parts(cx, t)?;
+        Ok(locate_namespace(h, n, prefix.as_deref()).map_or(JsValue::NULL, |s| vm.new_string(s)))
     });
     method(vm, node, "isDefaultNamespace", 1, |cx, t, a| {
+        crate::dom_bindings::require_args(cx, a, 1)?;
         let ns = opt_ns(cx, arg(a, 0))?;
-        with_host(cx, |vm, h| {
-            let n = h.node(vm, t, HostClass::Node)?;
-            let default_ns = locate_namespace(h, n, None);
-            Ok(JsValue::from_bool(default_ns.as_deref() == ns.as_deref()))
-        })
+        let (_, h, n) = node_parts(cx, t)?;
+        let default_ns = locate_namespace(h, n, None);
+        Ok(JsValue::from_bool(default_ns == ns.as_deref()))
     });
     method(vm, node, "lookupPrefix", 1, |cx, t, a| {
+        crate::dom_bindings::require_args(cx, a, 1)?;
         let ns = opt_ns(cx, arg(a, 0))?;
-        with_host(cx, |vm, h| {
-            let n = h.node(vm, t, HostClass::Node)?;
-            let Some(ns) = ns.as_deref() else { return Ok(JsValue::NULL) };
-            Ok(locate_prefix(h, n, ns).map_or(JsValue::NULL, |s| vm.new_string(&s)))
-        })
+        let (vm, h, n) = node_parts(cx, t)?;
+        let Some(ns) = ns.as_deref() else { return Ok(JsValue::NULL) };
+        Ok(locate_prefix(h, n, ns).map_or(JsValue::NULL, |s| vm.new_string(s)))
     });
     macro_rules! prop {($($k:literal),+) => {$(accessor(vm,attr,$k,Some(|cx,t,_|get(cx,t,$k)),None);)+};}
     prop!("name", "ownerElement", "localName", "specified", "namespaceURI", "prefix");
     accessor(vm, attr, "value", Some(|cx, t, _| get(cx, t, "value")), Some(|cx, t, a| {
-        let s = cx.to_string(arg(a, 0))?.to_string();
-        with_host(cx, |vm, h| {
-            let n = h.node(vm, t, HostClass::Node)?;
+        let v = crate::trusted_types_js::verify_sink(cx, t, "nodeValue", arg(a, 0))?;
+        let s = cx.to_string(v)?.to_string();
+        with_dom_node(cx, t, |vm, h, n| {
             if !h.attrs.nodes.contains_key(&n) { return Err(vm.type_error("Expected Attr")); }
             h.attr_set(n, &s);
             Ok(())
@@ -552,20 +546,31 @@ pub(crate) fn install(vm: &mut Vm, h: &WebHost) {
     }));
 }
 
+/// Puts the value of attribute node `attr`, which is to become one of element `el`, through the
+/// check that writing it there takes.
+pub(crate) fn verify_attr_node(cx: &mut JsContext, el: JsValue, attr: JsValue) -> JsResult<()> {
+    let Some((n, ns, local, value)) = with_dom_node(cx, attr, |_, h, n| {
+        Ok(h.attrs.nodes.get(&n).filter(|a| a.element.is_none()).map(|a| (n, a.ns.clone().unwrap_or_default(), a.local_name.clone(), a.value.clone())))
+    })? else { return Ok(()) };
+    let given = cx.vm.new_string(&value);
+    let verified = crate::trusted_types_js::verify_attr_of(cx, el, Some(&ns), &local, given)?;
+    let verified = cx.to_string(verified)?.to_string();
+    if verified != value { with_host(cx, |_, h| { h.attr_set(n, &verified); Ok(()) })?; }
+    Ok(())
+}
+
 fn get(cx: &mut JsContext, t: JsValue, key: &str) -> JsResult<JsValue> {
-    with_host(cx, |vm, h| {
-        let n = h.node(vm, t, HostClass::Node)?;
-        let attr = h.attrs.nodes.get(&n).ok_or_else(|| vm.type_error("Expected Attr"))?;
-        Ok(match key {
-            "name" => vm.new_string(&attr.name),
-            "localName" => vm.new_string(&attr.local_name),
-            "prefix" => attr.prefix.as_deref().map_or(JsValue::NULL, |s| vm.new_string(s)),
-            "namespaceURI" => attr.ns.as_deref().map_or(JsValue::NULL, |s| vm.new_string(s)),
-            "ownerElement" => attr.element.map_or(JsValue::NULL, |n| h.wrap_node(vm, n)),
-            "specified" => JsValue::TRUE,
-            "value" => vm.new_string(h.attr_value(attr)),
-            _ => JsValue::NULL,
-        })
+    let (vm, h, n) = node_parts(cx, t)?;
+    let attr = h.attrs.nodes.get(&n).ok_or_else(|| vm.type_error("Expected Attr"))?;
+    Ok(match key {
+        "name" => vm.new_string(&attr.name),
+        "localName" => vm.new_string(&attr.local_name),
+        "prefix" => attr.prefix.as_deref().map_or(JsValue::NULL, |s| vm.new_string(s)),
+        "namespaceURI" => attr.ns.as_deref().map_or(JsValue::NULL, |s| vm.new_string(s)),
+        "ownerElement" => attr.element.map_or(JsValue::NULL, |n| h.wrap_node(vm, n)),
+        "specified" => JsValue::TRUE,
+        "value" => vm.new_string(h.attr_value(attr)),
+        _ => JsValue::NULL,
     })
 }
 
@@ -573,12 +578,12 @@ pub(crate) fn get_attr_node_qualified(vm: &mut Vm, h: &mut WebHost, el: NodeId, 
     let key = h.normalize_attr_name(el, raw);
     let doc = h.owner_document(el);
     if let Some((ns, prefix, local)) = h.attrs.ns_attrs.get(&el).and_then(|l| {
-        l.iter().find(|a| a.qualified_name() == key).map(|a| (a.ns.clone(), a.prefix.clone(), a.local_name.clone()))
+        l.iter().find(|a| a.view().named(&key)).map(|a| (a.ns.clone(), a.prefix.clone(), a.local_name.clone()))
     }) {
         return h.attr_node_ns(vm, doc, Some(el), ns, prefix, local);
     }
     if !h.page.dom.has_attr(el, &key) { return Ok(JsValue::NULL); }
-    h.attr_node(vm, doc, Some(el), key)
+    h.attr_node(vm, doc, Some(el), key.into_owned())
 }
 
 pub(crate) fn get_attr_node_ns(vm: &mut Vm, h: &mut WebHost, el: NodeId, ns: Option<&str>, local: &str) -> JsResult<JsValue> {
@@ -621,10 +626,9 @@ pub(crate) fn set_attr_node(vm: &mut Vm, h: &mut WebHost, el: NodeId, attr_n: No
                 let n = h.page.dom.create_fragment();
                 h.attrs.nodes.insert(n, Attribute {
                     ns: old.ns.clone(), prefix: old.prefix.clone(), local_name: old.local_name.clone(),
-                    name: old.qualified_name(), value: old.value.clone(), element: None,
+                    name: old.view().qualified_name().into_owned(), value: old.value.clone(), element: None,
                 });
-                h.set_owner(n, doc);
-                h.detached_roots.insert(n);
+                h.own_detached(n, doc);
                 Some(n)
             }
         };
@@ -638,8 +642,7 @@ pub(crate) fn set_attr_node(vm: &mut Vm, h: &mut WebHost, el: NodeId, attr_n: No
     h.attrs.nodes.get_mut(&attr_n).unwrap().element = Some(el);
     h.set_owner(attr_n, doc);
     if attr.ns.is_none() {
-        ce_attr(h, el, &attr.local_name, Some(&val));
-        crate::elem_bindings::changed(h, el, &attr.local_name);
+        h.change_plain_attr(el, &attr.local_name, Some(&val));
     }
     Ok(old_val.map_or(JsValue::NULL, |n| h.wrap_node(vm, n)))
 }
@@ -659,8 +662,7 @@ pub(crate) fn remove_attr_node(vm: &mut Vm, h: &mut WebHost, el: NodeId, attr_n:
     }
     if let Some(a) = h.attrs.nodes.get_mut(&attr_n) { a.element = None; a.value = cur_val; }
     if attr.ns.is_none() {
-        ce_attr(h, el, &attr.local_name, None);
-        crate::elem_bindings::changed(h, el, &attr.local_name);
+        h.change_plain_attr(el, &attr.local_name, None);
     }
     Ok(h.wrap_node(vm, attr_n))
 }

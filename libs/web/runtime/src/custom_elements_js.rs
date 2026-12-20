@@ -4,34 +4,27 @@
 //!
 //! Cost: with no definitions every hook returns at once. With definitions,
 //! an insertion or removal walks the moved subtree (shadow trees included);
-//! the checkpoint after a turn scans the document once per DOM generation
-//! for elements a definition can upgrade.
+//! the checkpoint after a turn scans the documents of the windows that have
+//! definitions once per DOM generation for elements they can upgrade.
+use crate::element_internals_js::{Association, Internals};
 use crate::fetch_js::Capability;
-use crate::js_host::{method, with_host, HostClass, WebHost};
+use crate::js_host::{accessor, method, host_parts, with_host, HostClass, WebHost, WrapperKind};
 use crate::session::{Events, PageSession};
 use makepad_js::error::JsResult;
 use makepad_js::vm::Vm;
-use makepad_js::{Atom, GcTracer, JsContext, JsException, JsValue, NativeCallback, ObjId};
+use makepad_js::{Atom, GcTracer, JsContext, JsException, JsValue, ObjId, RealmId};
+use makepad_web_css::{FastMap, FastSet};
 use makepad_web_dom::{Dom, Namespace, NodeId};
 use std::collections::{HashMap, HashSet, VecDeque};
 
-const MAX_CE_REACTIONS_PER_TURN: usize = 4096;
+const MAX_CE_REACTIONS_PER_TURN: usize = 65_536;
 
-/// HTML's "valid custom element name" (§4.13.3): a lowercase ASCII letter,
-/// then PCENChars with at least one hyphen, and none of the reserved names.
-pub(crate) fn is_valid_custom_element_name(name: &str) -> bool {
-    let mut chars = name.chars();
-    if !chars.next().is_some_and(|c| c.is_ascii_lowercase()) || !name.contains('-') { return false; }
-    let reserved = matches!(name, "annotation-xml" | "color-profile" | "font-face" | "font-face-src"
-        | "font-face-uri" | "font-face-format" | "font-face-name" | "missing-glyph");
-    !reserved && chars.all(|c| matches!(c, '-' | '.' | '0'..='9' | '_' | 'a'..='z' | '\u{B7}' | '\u{C0}'..='\u{D6}'
-        | '\u{D8}'..='\u{F6}' | '\u{F8}'..='\u{37D}' | '\u{37F}'..='\u{1FFF}' | '\u{200C}'..='\u{200D}'
-        | '\u{203F}'..='\u{2040}' | '\u{2070}'..='\u{218F}' | '\u{2C00}'..='\u{2FEF}' | '\u{3001}'..='\u{D7FF}'
-        | '\u{F900}'..='\u{FDCF}' | '\u{FDF0}'..='\u{FFFD}' | '\u{10000}'..='\u{EFFFF}'))
-}
+pub(crate) use makepad_web_dom::name_validation::is_valid_registry_name as is_valid_custom_element_name;
 
 pub(crate) struct CustomElementDef {
     pub name: String,
+    /// The window whose registry this is: nodes of its documents take it.
+    pub realm: RealmId,
     pub ctor: ObjId,
     pub proto: ObjId,
     pub observed_attrs: Vec<String>,
@@ -40,24 +33,36 @@ pub(crate) struct CustomElementDef {
     pub connected_move_cb: Option<ObjId>,
     pub adopted_cb: Option<ObjId>,
     pub attr_changed_cb: Option<ObjId>,
+    pub form_associated_cb: Option<ObjId>,
+    pub form_disabled_cb: Option<ObjId>,
+    pub form_reset_cb: Option<ObjId>,
+    /// `disabledFeatures` names `"shadow"`: the element takes no shadow root.
+    pub shadow_disabled: bool,
+    /// `disabledFeatures` names `"internals"`: `attachInternals()` refuses.
+    pub internals_disabled: bool,
+    pub form_associated: bool,
 }
 
-pub(crate) enum Reaction {
-    Upgrade(NodeId),
-    Connected(NodeId),
-    Disconnected(NodeId),
-    ConnectedMove(NodeId),
-    Adopted(NodeId),
-    AttrChanged { node: NodeId, name: String, old: Option<String>, new: Option<String> },
-}
-
-impl Reaction {
-    fn node(&self) -> NodeId {
-        match self {
-            Self::Upgrade(n) | Self::Connected(n) | Self::Disconnected(n) | Self::ConnectedMove(n) | Self::Adopted(n) => *n,
-            Self::AttrChanged { node, .. } => *node,
+impl CustomElementDef {
+    pub(crate) fn trace(&self, tr: &mut GcTracer<'_>) {
+        for f in [Some(self.ctor), Some(self.proto), self.connected_cb, self.disconnected_cb, self.connected_move_cb, self.adopted_cb,
+            self.attr_changed_cb, self.form_associated_cb, self.form_disabled_cb, self.form_reset_cb].into_iter().flatten() {
+            tr.mark_obj(f);
         }
     }
+}
+
+pub(crate) enum ReactionKind {
+    /// Takes the definition the registry of this realm has for the element.
+    Upgrade(RealmId),
+    Connected,
+    Disconnected,
+    ConnectedMove,
+    Adopted { from: NodeId, to: NodeId },
+    AttrChanged { name: String, old: Option<String>, new: Option<String> },
+    FormAssociated(Option<NodeId>),
+    FormDisabled(bool),
+    FormReset,
 }
 
 pub(crate) enum ConstructionEntry {
@@ -68,69 +73,182 @@ pub(crate) enum ConstructionEntry {
 #[derive(Default)]
 pub(crate) struct CustomElementsState {
     pub registry_obj: Option<ObjId>,
-    pub by_name: HashMap<String, CustomElementDef>,
-    pub by_ctor: HashMap<ObjId, String>,
-    pub when_defined: HashMap<String, Vec<Capability>>,
+    /// Each name's definitions, one per window that defined it.
+    pub by_name: HashMap<String, Vec<CustomElementDef>>,
+    pub by_ctor: HashMap<ObjId, (RealmId, String)>,
+    /// One promise per name still undefined, shared by its `whenDefined` calls.
+    pub when_defined: HashMap<(RealmId, String), Capability>,
+    /// The registry each upgraded element's definition came from. Adoption
+    /// does not change it.
+    element_realms: FastMap<NodeId, RealmId>,
     pub construction_stack: Vec<ConstructionEntry>,
-    pub reactions: VecDeque<Reaction>,
-    pub draining: bool,
-    /// Names whose `define` is reading the class right now.
-    defining: HashSet<String>,
-    /// Elements whose upgrade threw: never upgraded again.
+    /// Per-element custom element reaction queues (HTML §4.13.5).
+    pub element_reactions: HashMap<NodeId, VecDeque<ReactionKind>>,
+    /// The current element queue at the top of the [CEReactions] stack.
+    pub current_queue: VecDeque<NodeId>,
+    /// Active element queues currently being invoked (outer frames sit below nested ones).
+    pub reaction_stack: Vec<VecDeque<NodeId>>,
+    turn_reactions: usize,
+    /// A `define` is reading its class right now.
+    defining: bool,
+    /// Elements whose constructor has not returned, or threw: they take no reactions, and are
+    /// never upgraded again.
     failed: HashSet<NodeId>,
     scanned_generation: Option<u64>,
+    /// Elements the upgrade scans have looked at: the undefined custom elements, however
+    /// large the documents around them.
+    pub(crate) scanned_candidates: usize,
+    /// The constructed form-associated elements.
+    pub associated: HashMap<NodeId, Association>,
+    /// Those whose form owner or disabled state may have changed since their callbacks ran.
+    pub reassociate: Vec<NodeId>,
+    pub internals: HashMap<NodeId, Internals>,
 }
 
 impl CustomElementsState {
-    pub fn trace(&self, tr: &mut GcTracer<'_>) {
-        if let Some(r) = self.registry_obj { tr.mark_obj(r); }
-        for d in self.by_name.values() {
-            for f in [Some(d.ctor), Some(d.proto), d.connected_cb, d.disconnected_cb, d.connected_move_cb, d.adopted_cb, d.attr_changed_cb].into_iter().flatten() {
-                tr.mark_obj(f);
+    pub(crate) fn enqueue(&mut self, node: NodeId, kind: ReactionKind) {
+        if self.failed.contains(&node) { return; }
+        self.element_reactions.entry(node).or_default().push_back(kind);
+        self.current_queue.push_back(node);
+    }
+
+    /// The definition of `name` in the registry of `realm`.
+    pub(crate) fn def(&self, name: &str, realm: RealmId) -> Option<&CustomElementDef> {
+        self.by_name.get(name)?.iter().find(|d| d.realm == realm)
+    }
+
+    pub(crate) fn save_mark(&self) -> usize {
+        self.current_queue.len()
+    }
+
+    pub(crate) fn rollback(&mut self, mark: usize) {
+        while self.current_queue.len() > mark {
+            if let Some(node) = self.current_queue.pop_back() {
+                if let Some(q) = self.element_reactions.get_mut(&node) {
+                    q.pop_back();
+                    if q.is_empty() {
+                        self.element_reactions.remove(&node);
+                    }
+                }
             }
         }
-        for cap in self.when_defined.values().flatten() { cap.trace(tr); }
+    }
+
+    fn pop_reaction(&mut self, node: NodeId) -> Option<ReactionKind> {
+        let q = self.element_reactions.get_mut(&node)?;
+        let kind = q.pop_front();
+        if q.is_empty() {
+            self.element_reactions.remove(&node);
+        }
+        kind
+    }
+
+    pub fn trace(&self, tr: &mut GcTracer<'_>) {
+        if let Some(r) = self.registry_obj { tr.mark_obj(r); }
+        for d in self.by_name.values().flatten() { d.trace(tr); }
+        for cap in self.when_defined.values() { cap.trace(tr); }
         for e in &self.construction_stack {
             if let ConstructionEntry::Upgrade { ctor, .. } = e { tr.mark_obj(*ctor); }
         }
     }
 
     pub fn pin_nodes(&self, pin: &mut impl FnMut(NodeId)) {
-        for r in &self.reactions { pin(r.node()); }
+        for (&n, queue) in &self.element_reactions {
+            pin(n);
+            for r in queue {
+                match r {
+                    ReactionKind::FormAssociated(Some(form)) => pin(*form),
+                    ReactionKind::Adopted { from, to } => { pin(*from); pin(*to); }
+                    _ => {}
+                }
+            }
+        }
+        for &n in self.current_queue.iter().chain(self.reaction_stack.iter().flatten()) { pin(n); }
         for e in &self.construction_stack {
             if let ConstructionEntry::Upgrade { node, .. } = e { pin(*node); }
         }
     }
 
-    pub fn prune_nodes(&mut self, freed: &HashSet<NodeId>) {
-        self.reactions.retain(|r| !freed.contains(&r.node()));
+    pub fn prune_nodes(&mut self, freed: &FastSet<NodeId>) {
+        self.element_reactions.retain(|n, _| !freed.contains(n));
+        self.current_queue.retain(|n| !freed.contains(n));
+        for q in &mut self.reaction_stack {
+            q.retain(|n| !freed.contains(n));
+        }
         self.failed.retain(|n| !freed.contains(n));
+        self.element_realms.retain(|n, _| !freed.contains(n));
+        self.associated.retain(|n, _| !freed.contains(n));
+        self.reassociate.retain(|n| !freed.contains(n));
+        self.internals.retain(|n, _| !freed.contains(n));
+    }
+
+    /// The window of `realm` is gone, with its registry.
+    pub(crate) fn forget_realm(&mut self, realm: RealmId) {
+        self.element_realms.retain(|_, r| *r != realm);
+        self.element_reactions.retain(|_, queue| {
+            queue.retain(|r| !matches!(r, ReactionKind::Upgrade(r) if *r == realm));
+            !queue.is_empty()
+        });
+    }
+}
+
+impl WebHost {
+    /// The registry that defines `n`: the one that upgraded it, else its document's. A document
+    /// no window shows has none.
+    fn element_registry(&self, n: NodeId) -> Option<RealmId> {
+        self.custom_elements.element_realms.get(&n).copied()
+            .or_else(|| self.document_registry(self.owner_document(n)))
+    }
+
+    /// The realm whose registry the elements of `doc` are looked up in.
+    fn document_registry(&self, doc: NodeId) -> Option<RealmId> {
+        (doc == self.page.doc || self.frames.by_doc.contains_key(&doc)).then(|| self.doc_realm_id(doc))
+    }
+
+    /// The document whose elements the registry of `realm` defines, while its window shows it.
+    fn registry_document(&self, realm: RealmId) -> Option<NodeId> {
+        let doc = self.frames.isolated_realms.get(&realm).map_or(self.page.doc, |r| r.doc);
+        (self.document_registry(doc) == Some(realm)).then_some(doc)
+    }
+
+    /// DOM "connected": the shadow-including root of `n` is a document, whichever it is.
+    fn in_a_document(&self, n: NodeId) -> bool {
+        let dom = &self.page.dom;
+        dom.node(dom.composed_root(n)).is_some_and(|root| root.is_document())
     }
 
     /// The definition an HTML element's tag names, when it has one.
-    fn def_for(&self, dom: &Dom, n: NodeId) -> Option<&CustomElementDef> {
-        let e = dom.element_data(n).filter(|e| e.ns == Namespace::Html)?;
-        self.by_name.get(&e.tag)
+    pub(crate) fn element_definition(&self, n: NodeId) -> Option<&CustomElementDef> {
+        let e = self.page.dom.element_data(n).filter(|e| e.ns == Namespace::Html)?;
+        if !self.custom_elements.by_name.contains_key(&e.tag) { return None; }
+        self.custom_elements.def(&e.tag, self.element_registry(n)?)
     }
 
-    /// True for an element a definition can upgrade now.
-    fn upgradable(&self, dom: &Dom, n: NodeId) -> bool {
-        !self.failed.contains(&n) && dom.element_data(n).is_some_and(|e| !e.custom_defined) && self.def_for(dom, n).is_some()
+    /// The registry with the definition that can upgrade the element `n` now.
+    fn upgrade_from(&self, n: NodeId) -> Option<RealmId> {
+        if self.page.dom.element_data(n).is_none_or(|e| e.custom_defined) { return None; }
+        self.element_definition(n).map(|d| d.realm)
+    }
+
+    /// Upgrade reactions for the undefined custom elements under `root`, in shadow-including
+    /// tree order. The DOM's candidate index skips every branch without one.
+    fn enqueue_upgrades(&mut self, root: NodeId) {
+        let candidates = self.page.dom.custom_element_candidates(root);
+        self.custom_elements.scanned_candidates += candidates.len();
+        for n in candidates {
+            if let Some(realm) = self.upgrade_from(n) { self.custom_elements.enqueue(n, ReactionKind::Upgrade(realm)); }
+        }
     }
 }
 
 /// The shadow-including inclusive descendants of `root`, in shadow-including
 /// tree order (a host's shadow tree before its children). Template contents
 /// are other documents' and stay out.
-fn shadow_including(dom: &Dom, root: NodeId) -> Vec<NodeId> {
+pub(crate) fn shadow_including(dom: &Dom, root: NodeId) -> Vec<NodeId> {
     let (mut out, mut stack) = (Vec::new(), vec![root]);
     while let Some(n) = stack.pop() {
         out.push(n);
-        let mut child = dom.last_child(n);
-        while let Some(c) = child {
-            stack.push(c);
-            child = dom.prev_sibling(c);
-        }
+        stack.extend(dom.children_rev(n));
         stack.extend(dom.shadow_root(n));
     }
     out
@@ -142,45 +260,80 @@ fn shadow_including(dom: &Dom, root: NodeId) -> Vec<NodeId> {
 /// callbacks for the custom elements leaving the document.
 pub(crate) fn removing(h: &mut WebHost, node: NodeId) {
     if h.page.dom.parent(node).is_none() { return; }
+    h.owners_changed(node);
+    // Pointer Events: removal releases capture (`moveBefore` does not come here).
+    if h.input.capture.is_some_and(|t| h.page.dom.is_shadow_including_ancestor(node, t)) {
+        h.input.capture = None;
+    }
+    // The transitions and animations on it and in it end, also when it comes back elsewhere.
+    h.animations.note_removed(node);
+    for f in h.frames.by_iframe.values_mut() { f.render.animations.note_removed(node); }
+    // A wheel turned over it goes on to what is there without it.
+    if h.input.wheel_transaction.as_ref().is_some_and(|w| h.page.dom.is_shadow_including_ancestor(node, w.target)) {
+        h.input.wheel_transaction = None;
+    }
     crate::shadow_js::signal_for(h, node);
     crate::shadow_js::signal_slots_in(h, node);
-    if h.custom_elements.by_name.is_empty() || !h.page.dom.is_connected(h.page.doc, node) { return; }
-    let ce = &mut h.custom_elements;
+    crate::media_js::picture_child_mutated(h, node);
+    // HTML removing steps: a removed element leaves the top layer.
+    if h.media.top_layer_set().is_some() {
+        let dom = &h.page.dom;
+        let gone = |n: NodeId| dom.contains(node, n);
+        let media = &mut h.media;
+        media.modal_dialogs.retain(|&n| !gone(n));
+        media.open_popovers.retain(|&n| !gone(n));
+        media.fullscreen_element = media.fullscreen_element.filter(|&n| !gone(n));
+        h.dirty.style = true;
+    }
+    if h.custom_elements.by_name.is_empty() || !h.in_a_document(node) { return; }
     for n in shadow_including(&h.page.dom, node) {
         let defined = h.page.dom.element_data(n).is_some_and(|e| e.custom_defined);
-        if defined && ce.def_for(&h.page.dom, n).is_some_and(|d| d.disconnected_cb.is_some()) {
-            ce.reactions.push_back(Reaction::Disconnected(n));
+        if defined && h.element_definition(n).is_some_and(|d| d.disconnected_cb.is_some()) {
+            h.custom_elements.enqueue(n, ReactionKind::Disconnected);
         }
     }
 }
 
-/// `adoptNode` moved `node` to another document: queue `adoptedCallback`
-/// for every defined element in its shadow-including subtree.
-pub(crate) fn adopting(h: &mut WebHost, node: NodeId) {
+/// `node` moved from the document `from` to another: its nodes keep the realm
+/// they were made in, and `adoptedCallback` is queued for every defined
+/// element in its shadow-including subtree.
+pub(crate) fn adopting(h: &mut WebHost, node: NodeId, from: NodeId, to: NodeId) {
+    h.keep_creation_realms(node, from, to);
+    h.drop_adopted_sheets(node, from, to);
     if h.custom_elements.by_name.is_empty() { return; }
-    let ce = &mut h.custom_elements;
     for n in shadow_including(&h.page.dom, node) {
         let defined = h.page.dom.element_data(n).is_some_and(|e| e.custom_defined);
-        if defined && ce.def_for(&h.page.dom, n).is_some_and(|d| d.adopted_cb.is_some()) {
-            ce.reactions.push_back(Reaction::Adopted(n));
+        if defined && h.element_definition(n).is_some_and(|d| d.adopted_cb.is_some()) {
+            h.custom_elements.enqueue(n, ReactionKind::Adopted { from, to });
         }
+    }
+}
+
+/// Before `nodes` are inserted into `parent`: those from another document are
+/// adopted by the parent's.
+pub(crate) fn adopting_into(h: &mut WebHost, nodes: &[NodeId], parent: NodeId) {
+    if h.frames.by_doc.is_empty() && h.documents.realms.is_empty() && h.custom_elements.by_name.is_empty() { return; }
+    let to = h.owner_document(parent);
+    for &n in nodes {
+        let from = h.owner_document(n);
+        if from != to { adopting(h, n, from, to); }
     }
 }
 
 /// After `node` was inserted: slot signals, then connected callbacks or
 /// upgrades for the custom elements it brought into the document.
 pub(crate) fn inserted(h: &mut WebHost, node: NodeId) {
+    h.owners_changed(node);
     crate::shadow_js::signal_for(h, node);
     crate::shadow_js::signal_slots_in(h, node);
-    if h.custom_elements.by_name.is_empty() || !h.page.dom.is_connected(h.page.doc, node) { return; }
-    let ce = &mut h.custom_elements;
+    crate::media_js::picture_child_mutated(h, node);
+    if h.custom_elements.by_name.is_empty() || !h.in_a_document(node) { return; }
     for n in shadow_including(&h.page.dom, node) {
-        let dom = &h.page.dom;
-        let Some(def) = ce.def_for(dom, n) else { continue };
-        if dom.element_data(n).is_some_and(|e| e.custom_defined) {
-            if def.connected_cb.is_some() { ce.reactions.push_back(Reaction::Connected(n)); }
-        } else if ce.upgradable(dom, n) {
-            ce.reactions.push_back(Reaction::Upgrade(n));
+        let Some(connected) = h.element_definition(n).map(|d| d.connected_cb.is_some()) else { continue };
+        if h.page.dom.element_data(n).is_some_and(|e| e.custom_defined) {
+            if connected { h.custom_elements.enqueue(n, ReactionKind::Connected); }
+        } else if let Some(realm) = h.upgrade_from(n) {
+            h.custom_elements.enqueue(n, ReactionKind::Upgrade(realm));
         }
     }
 }
@@ -188,21 +341,21 @@ pub(crate) fn inserted(h: &mut WebHost, node: NodeId) {
 /// After `node` was atomically moved via `moveBefore`: slot signals and
 /// `connectedMoveCallback` (or `disconnectedCallback` + `connectedCallback`).
 pub(crate) fn moved(h: &mut WebHost, node: NodeId) {
+    h.owners_changed(node);
     crate::shadow_js::signal_for(h, node);
     crate::shadow_js::signal_slots_in(h, node);
-    if h.custom_elements.by_name.is_empty() || !h.page.dom.is_connected(h.page.doc, node) { return; }
-    let ce = &mut h.custom_elements;
+    if h.custom_elements.by_name.is_empty() || !h.in_a_document(node) { return; }
     for n in shadow_including(&h.page.dom, node) {
-        let dom = &h.page.dom;
-        let Some((has_move, has_disc, has_conn)) = ce.def_for(dom, n).map(|d| {
+        let Some((has_move, has_disc, has_conn)) = h.element_definition(n).map(|d| {
             (d.connected_move_cb.is_some(), d.disconnected_cb.is_some(), d.connected_cb.is_some())
         }) else { continue };
-        if dom.element_data(n).is_some_and(|e| e.custom_defined) {
+        let ce = &mut h.custom_elements;
+        if h.page.dom.element_data(n).is_some_and(|e| e.custom_defined) {
             if has_move {
-                ce.reactions.push_back(Reaction::ConnectedMove(n));
+                ce.enqueue(n, ReactionKind::ConnectedMove);
             } else {
-                if has_disc { ce.reactions.push_back(Reaction::Disconnected(n)); }
-                if has_conn { ce.reactions.push_back(Reaction::Connected(n)); }
+                if has_disc { ce.enqueue(n, ReactionKind::Disconnected); }
+                if has_conn { ce.enqueue(n, ReactionKind::Connected); }
             }
         }
     }
@@ -211,9 +364,7 @@ pub(crate) fn moved(h: &mut WebHost, node: NodeId) {
 /// Queues upgrades for the elements a fragment parser just made.
 pub(crate) fn upgrade_new(h: &mut WebHost, root: NodeId) {
     if h.custom_elements.by_name.is_empty() { return; }
-    for n in shadow_including(&h.page.dom, root) {
-        if h.custom_elements.upgradable(&h.page.dom, n) { h.custom_elements.reactions.push_back(Reaction::Upgrade(n)); }
-    }
+    h.enqueue_upgrades(root);
 }
 
 /// Sets (`Some`) or removes an attribute, queueing `attributeChangedCallback`
@@ -237,12 +388,15 @@ pub(crate) fn set_attr(h: &mut WebHost, n: NodeId, name: &str, value: Option<&st
     }
     if slotting { crate::shadow_js::signal_for(h, n); }
     if name == "name" { crate::shadow_js::signal_renamed(h, n); }
-    let dom = &h.page.dom;
-    if !dom.element_data(n).is_some_and(|e| e.custom_defined) { return; }
-    let ce = &mut h.custom_elements;
-    let observed = ce.def_for(dom, n).is_some_and(|d| d.attr_changed_cb.is_some() && d.observed_attrs.iter().any(|a| a == name));
+    match name {
+        "form" | "disabled" => h.owners_changed(n),
+        "id" => h.named_owners_changed(),
+        _ => {}
+    }
+    if !h.page.dom.element_data(n).is_some_and(|e| e.custom_defined) { return; }
+    let observed = h.element_definition(n).is_some_and(|d| d.attr_changed_cb.is_some() && d.observed_attrs.iter().any(|a| a == name));
     if observed {
-        ce.reactions.push_back(Reaction::AttrChanged { node: n, name: name.into(), old, new: value.map(str::to_owned) });
+        h.custom_elements.enqueue(n, ReactionKind::AttrChanged { name: name.into(), old, new: value.map(str::to_owned) });
     }
 }
 
@@ -251,7 +405,8 @@ pub(crate) fn set_attr(h: &mut WebHost, n: NodeId, name: &str, value: Option<&st
 pub(crate) fn mutated(cx: &mut JsContext, value: JsValue) -> JsResult<JsValue> {
     let mark = cx.root_mark();
     cx.root(value);
-    let result = crate::scripts::run_connected_scripts(cx).and_then(|_| drain_reactions(cx))
+    let result = with_host(cx, |_, h| { crate::media_js::run_image_updates(h); Ok(()) })
+        .and_then(|_| crate::scripts::run_connected_scripts(cx)).and_then(|_| drain_reactions(cx))
         .and_then(|_| crate::shadow_js::schedule_slotchange(cx));
     cx.root_reset(mark);
     result?;
@@ -260,60 +415,91 @@ pub(crate) fn mutated(cx: &mut JsContext, value: JsValue) -> JsResult<JsValue> {
 
 // ----- reactions -----
 
+/// HTML §4.13.5 "Invoke custom element reactions": pops the current element
+/// queue off the [CEReactions] stack and drains each element's own reaction
+/// queue in order. Nested [CEReactions] operate on a fresh element queue while
+/// sharing each element's per-element reaction queue, so a reaction already
+/// drained by an inner operation is never re-invoked by an outer frame.
 pub(crate) fn drain_reactions(cx: &mut JsContext) -> JsResult<()> {
-    let start = with_host(cx, |_, h| {
+    let (has_work, is_outer) = with_host(cx, |_, h| {
+        h.reassociate();
         let ce = &mut h.custom_elements;
-        if ce.draining || ce.reactions.is_empty() { return Ok(false); }
-        ce.draining = true;
-        Ok(true)
+        if ce.current_queue.is_empty() {
+            return Ok((false, false));
+        }
+        let is_outer = ce.reaction_stack.is_empty();
+        let queue = std::mem::take(&mut ce.current_queue);
+        ce.reaction_stack.push(queue);
+        Ok((true, is_outer))
     })?;
-    if !start { return Ok(()); }
-    let mut count = 0;
+    if !has_work { return Ok(()); }
     let result = loop {
-        let next = match with_host(cx, |_, h| Ok(h.custom_elements.reactions.pop_front())) {
-            Ok(Some(r)) => r,
+        let node = match with_host(cx, |_, h| {
+            let Some(frame) = h.custom_elements.reaction_stack.last_mut() else { return Ok(None); };
+            Ok(frame.pop_front())
+        }) {
+            Ok(Some(n)) => n,
             Ok(None) => break Ok(()),
             Err(e) => break Err(e),
         };
-        count += 1;
-        if count > MAX_CE_REACTIONS_PER_TURN {
-            let _ = with_host(cx, |_, h| {
-                h.custom_elements.reactions.clear();
-                h.js_errors += 1;
-                h.console(3, "Custom element reaction limit exceeded".into());
-                Ok(())
-            });
-            break Ok(());
-        }
-        let ran = match next {
-            Reaction::Upgrade(n) => upgrade(cx, n),
-            other => callback(cx, other),
+        let step = loop {
+            let next = match with_host(cx, |_, h| {
+                let ce = &mut h.custom_elements;
+                let Some(kind) = ce.pop_reaction(node) else { return Ok(None); };
+                ce.turn_reactions += 1;
+                if ce.turn_reactions > MAX_CE_REACTIONS_PER_TURN {
+                    ce.element_reactions.clear();
+                    ce.current_queue.clear();
+                    ce.reaction_stack.clear();
+                    h.js_errors += 1;
+                    h.console(3, "Custom element reaction limit exceeded".into());
+                    return Ok(None);
+                }
+                Ok(Some(kind))
+            }) {
+                Ok(Some(k)) => k,
+                Ok(None) => break Ok(()),
+                Err(e) => break Err(e),
+            };
+            let ran = match next {
+                ReactionKind::Upgrade(realm) => upgrade(cx, node, realm),
+                other => callback(cx, node, other),
+            };
+            if let Err(e) = ran { break Err(e); }
         };
-        if let Err(e) = ran { break Err(e); }
+        if let Err(e) = step { break Err(e); }
     };
-    with_host(cx, |_, h| { h.custom_elements.draining = false; Ok(()) })?;
+    let _ = with_host(cx, |_, h| {
+        h.custom_elements.reaction_stack.pop();
+        if is_outer {
+            h.custom_elements.turn_reactions = 0;
+        }
+        Ok(())
+    });
     result
 }
 
-fn callback(cx: &mut JsContext, r: Reaction) -> JsResult<()> {
+fn callback(cx: &mut JsContext, node: NodeId, kind: ReactionKind) -> JsResult<()> {
     let mark = cx.root_mark();
     let call = with_host(cx, |vm, h| {
-        let node = r.node();
         if !h.page.dom.element_data(node).is_some_and(|e| e.custom_defined) { return Ok(None); }
-        let Some(d) = h.custom_elements.def_for(&h.page.dom, node) else { return Ok(None) };
-        let cb = match &r {
-            Reaction::Connected(_) => d.connected_cb,
-            Reaction::Disconnected(_) => d.disconnected_cb,
-            Reaction::ConnectedMove(_) => d.connected_move_cb,
-            Reaction::Adopted(_) => d.adopted_cb,
-            Reaction::AttrChanged { .. } => d.attr_changed_cb,
-            Reaction::Upgrade(_) => None,
+        let Some(d) = h.element_definition(node) else { return Ok(None) };
+        let cb = match &kind {
+            ReactionKind::Connected => d.connected_cb,
+            ReactionKind::Disconnected => d.disconnected_cb,
+            ReactionKind::ConnectedMove => d.connected_move_cb,
+            ReactionKind::Adopted { .. } => d.adopted_cb,
+            ReactionKind::AttrChanged { .. } => d.attr_changed_cb,
+            ReactionKind::FormAssociated(_) => d.form_associated_cb,
+            ReactionKind::FormDisabled(_) => d.form_disabled_cb,
+            ReactionKind::FormReset => d.form_reset_cb,
+            ReactionKind::Upgrade(_) => None,
         };
         let Some(cb) = cb else { return Ok(None) };
         let this = h.wrap_node(vm, node);
         vm.temp_roots.push(this);
         let mut args = Vec::new();
-        if let Reaction::AttrChanged { name, old, new, .. } = &r {
+        if let ReactionKind::AttrChanged { name, old, new } = &kind {
             for s in [Some(name), old.as_ref(), new.as_ref()] {
                 let v = s.map_or(JsValue::NULL, |s| vm.new_string(s));
                 vm.temp_roots.push(v);
@@ -321,12 +507,18 @@ fn callback(cx: &mut JsContext, r: Reaction) -> JsResult<()> {
             }
             args.push(JsValue::NULL);
         }
+        match kind {
+            ReactionKind::FormAssociated(form) => args.push(form.map_or(JsValue::NULL, |f| h.wrap_node(vm, f))),
+            ReactionKind::FormDisabled(disabled) => args.push(JsValue::from_bool(disabled)),
+            ReactionKind::Adopted { from, to } => args.extend([from, to].map(|doc| h.wrap_node(vm, doc))),
+            _ => {}
+        }
         Ok(Some((cb, this, args)))
     });
     let result = match call {
         Ok(Some((cb, this, args))) => match cx.call(JsValue::from_obj(cb), this, &args) {
             Ok(_) => Ok(()),
-            Err(JsException::Thrown(e)) => { cx.root(e); crate::events_extra::report_exception_at(cx, e, "", 0, 0) }
+            Err(JsException::Thrown(e)) => report_thrown(cx, cb, e),
             Err(e) => Err(e),
         },
         Ok(None) => Ok(()),
@@ -336,49 +528,62 @@ fn callback(cx: &mut JsContext, r: Reaction) -> JsResult<()> {
     result
 }
 
-/// HTML's "upgrade an element": runs the constructor over the existing
-/// element, then queues its observed attributes and, when connected,
-/// `connectedCallback` to run next. A throwing constructor queues nothing.
-fn upgrade(cx: &mut JsContext, n: NodeId) -> JsResult<()> {
-    let ctor = with_host(cx, |_, h| {
+/// Reports `e`, which the constructor or callback `thrower` threw, to the window that made that.
+fn report_thrown(cx: &mut JsContext, thrower: ObjId, e: JsValue) -> JsResult<()> {
+    cx.root(e);
+    let window = with_host(cx, |vm, h| Ok(crate::frames_nav::listener_realm(vm, h, thrower).map_or_else(|| h.frames.root_global_or(vm), |r| r.1)))?;
+    crate::events_extra::report_exception_on(cx, Some(window), e, "", 0, 0)
+}
+
+/// HTML's "upgrade an element": queues its observed attributes and, when connected,
+/// `connectedCallback`, then runs the constructor over it. What the constructor does to the
+/// element queues nothing, and one that throws leaves nothing queued.
+fn upgrade(cx: &mut JsContext, n: NodeId, realm: RealmId) -> JsResult<()> {
+    let found = with_host(cx, |vm, h| {
+        let Some(e) = h.page.dom.element_data(n).filter(|e| !e.custom_defined) else { return Ok(None) };
+        let Some(d) = h.custom_elements.def(&e.tag, realm).filter(|_| !h.custom_elements.failed.contains(&n)) else { return Ok(None) };
+        let mut queue = VecDeque::new();
+        if d.attr_changed_cb.is_some() {
+            queue.extend(e.attrs.iter().filter(|a| d.observed_attrs.contains(&a.name))
+                .map(|a| ReactionKind::AttrChanged { name: a.name.clone(), old: None, new: Some(a.value.clone()) }));
+        }
+        if d.connected_cb.is_some() && h.in_a_document(n) { queue.push_back(ReactionKind::Connected); }
+        let (ctor, refused) = (d.ctor, d.shadow_disabled && h.page.dom.shadow_root(n).is_some());
         let ce = &mut h.custom_elements;
-        if !ce.upgradable(&h.page.dom, n) { return Ok(None); }
-        let ctor = ce.def_for(&h.page.dom, n).map(|d| d.ctor).unwrap();
+        ce.failed.insert(n);
+        ce.element_realms.insert(n, realm);
+        if !queue.is_empty() { ce.element_reactions.entry(n).or_default().append(&mut queue); }
         ce.construction_stack.push(ConstructionEntry::Upgrade { node: n, ctor });
-        Ok(Some(ctor))
+        Ok(Some((ctor, refused.then(|| h.dom_exception(vm, "NotSupportedError", "This element's definition disables shadow trees and it has one")))))
     })?;
-    let Some(ctor) = ctor else { return Ok(()) };
+    let Some((ctor, refusal)) = found else { return Ok(()) };
     let c = JsValue::from_obj(ctor);
     let mark = cx.root_mark();
-    let result = cx.construct(c, &[], c);
+    let result = refusal.map_or_else(|| cx.construct(c, &[], c), Err);
     if let Ok(v) = result { cx.root(v); }
     let outcome = with_host(cx, |vm, h| {
         h.custom_elements.construction_stack.pop();
-        let same = result.as_ref().is_ok_and(|v| v.as_obj().is_some() && v.as_obj() == h.node_to_obj.get(&n).copied());
+        let same = result.as_ref().is_ok_and(|v| v.as_obj().is_some() && v.as_obj() == h.wrapper(n, WrapperKind::Node));
         let done = same && h.page.dom.element_data(n).is_some_and(|e| e.custom_defined);
         if !done {
             h.page.dom.set_custom_defined(n, false);
-            h.custom_elements.failed.insert(n);
+            let ce = &mut h.custom_elements;
+            ce.associated.remove(&n);
+            ce.element_reactions.remove(&n);
+            ce.element_realms.remove(&n);
             return Ok(if result.is_ok() { Some(vm.type_error("Custom element constructor did not return the upgraded element")) } else { None });
         }
-        let dom = &h.page.dom;
-        let ce = &mut h.custom_elements;
-        let d = ce.def_for(dom, n).unwrap();
-        let mut queue = Vec::new();
-        if d.attr_changed_cb.is_some() {
-            for a in &dom.element_data(n).unwrap().attrs {
-                if d.observed_attrs.iter().any(|o| *o == a.name) {
-                    queue.push(Reaction::AttrChanged { node: n, name: a.name.clone(), old: None, new: Some(a.value.clone()) });
-                }
-            }
+        h.custom_elements.failed.remove(&n);
+        if h.page.dom.element_data(n).is_some_and(|e| e.form_associated) {
+            h.associate(n);
+            h.custom_elements.reassociate.push(n);
+            h.reassociate();
         }
-        if d.connected_cb.is_some() && dom.is_connected(h.page.doc, n) { queue.push(Reaction::Connected(n)); }
-        for r in queue.into_iter().rev() { ce.reactions.push_front(r); }
         Ok(None)
     });
     let reported = match (outcome, result) {
         (Err(e), _) => Err(e),
-        (Ok(Some(JsException::Thrown(e))), _) | (Ok(None), Err(JsException::Thrown(e))) => { cx.root(e); crate::events_extra::report_exception_at(cx, e, "", 0, 0) }
+        (Ok(Some(JsException::Thrown(e))), _) | (Ok(None), Err(JsException::Thrown(e))) => report_thrown(cx, ctor, e),
         (Ok(Some(e)), _) | (Ok(None), Err(e)) => Err(e),
         (Ok(None), Ok(_)) => Ok(()),
     };
@@ -390,12 +595,13 @@ fn upgrade(cx: &mut JsContext, n: NodeId) -> JsResult<()> {
 
 /// `HTMLElement` as `super()` reaches it: finishes an upgrade in progress,
 /// or makes a new element for `new MyElement()`.
-fn html_element(cx: &mut JsContext, _: JsValue, _: &[JsValue]) -> JsResult<JsValue> {
+pub(crate) fn html_element(cx: &mut JsContext, _: JsValue, _: &[JsValue]) -> JsResult<JsValue> {
+    crate::dom_bindings::maybe_reap_dom(cx, 1)?;
     let nt = cx.vm.native_new_target;
     let found = with_host(cx, |vm, h| {
-        let def = nt.as_obj().and_then(|nt| h.custom_elements.by_ctor.get(&nt)).and_then(|n| h.custom_elements.by_name.get(n));
+        let def = nt.as_obj().and_then(|nt| h.custom_elements.by_ctor.get(&nt)).and_then(|(realm, n)| h.custom_elements.def(n, *realm));
         let Some(def) = def else { return Err(vm.type_error("Illegal constructor")) };
-        let (name, proto, ctor) = (def.name.clone(), def.proto, def.ctor);
+        let (name, proto, ctor, realm, in_forms) = (def.name.clone(), def.proto, def.ctor, def.realm, def.form_associated);
         let mut upgrading = None;
         if let Some(entry) = h.custom_elements.construction_stack.last_mut() {
             if let ConstructionEntry::Upgrade { node, ctor: c } = *entry {
@@ -405,55 +611,79 @@ fn html_element(cx: &mut JsContext, _: JsValue, _: &[JsValue]) -> JsResult<JsVal
                 }
             }
         }
-        let Some(node) = upgrading else { return Ok(Ok((name, proto))) };
+        let Some(node) = upgrading else { return Ok(Ok((name, proto, realm, in_forms))) };
+        // Adopted by the document of another window since: the registry there has no such class.
+        if h.document_registry(h.owner_document(node)).is_some_and(|r| r != realm) { return Err(vm.type_error("Illegal constructor")); }
         // The existing wrapper keeps its identity and takes the class's prototype.
         h.page.dom.set_custom_defined(node, true);
+        if in_forms { h.associate(node); }
         let wrapper = h.wrap_node(vm, node);
-        vm.set_object_proto(wrapper.as_obj().unwrap(), Some(proto));
+        set_wrapper_proto(vm, wrapper, proto);
         Ok(Err(wrapper))
     })?;
-    let (name, proto) = match found { Err(upgraded) => return Ok(upgraded), Ok(def) => def };
+    let (name, proto, realm, in_forms) = match found { Err(upgraded) => return Ok(upgraded), Ok(def) => def };
     let proto = cx.prototype_for_new(nt, proto)?;
-    with_host(cx, |vm, h| {
-        if h.page.dom.node_count() >= h.config.max_dom_nodes { return Err(vm.range_error("DOM node limit exceeded")); }
-        let n = h.page.dom.create_element(Namespace::Html, &name);
-        h.page.dom.set_custom_defined(n, true);
-        h.detached_roots.insert(n);
-        let wrapper = h.wrap_node(vm, n);
-        vm.set_object_proto(wrapper.as_obj().unwrap(), Some(proto));
-        Ok(wrapper)
-    })
+    let (vm, h) = host_parts(cx)?;
+    if h.page.dom.node_count() >= h.config.max_dom_nodes { return Err(vm.range_error("DOM node limit exceeded")); }
+    let n = h.page.dom.create_element(Namespace::Html, &name);
+    h.page.dom.set_custom_defined(n, true);
+    if in_forms { h.associate(n); }
+    h.detached_roots.insert(n);
+    h.custom_elements.element_realms.insert(n, realm);
+    // The new element belongs to the document of the registry's window.
+    let doc = h.frames.isolated_realms.get(&realm).map_or(h.page.doc, |r| r.doc);
+    h.set_owner(n, doc);
+    let wrapper = h.wrap_node(vm, n);
+    set_wrapper_proto(vm, wrapper, proto);
+    Ok(wrapper)
 }
 
-pub(crate) fn constructor(name: &str) -> Option<NativeCallback> {
-    (name == "HTMLElement").then_some(html_element as NativeCallback)
+/// Gives an element's wrapper its class's prototype; an exotic wrapper keeps it on its target.
+fn set_wrapper_proto(vm: &mut Vm, wrapper: JsValue, proto: ObjId) {
+    let object = wrapper.as_obj().unwrap();
+    let object = vm.proxy_info(object).and_then(|p| p.target).unwrap_or(object);
+    vm.set_object_proto(object, Some(proto));
 }
 
-/// `document.createElement` of a defined name: runs the constructor. A
-/// constructor that throws or returns something else is reported, and the
-/// caller makes a plain element instead (`None`).
-pub(crate) fn create_defined(cx: &mut JsContext, name: &str) -> JsResult<Option<JsValue>> {
-    let Some(ctor) = with_host(cx, |_, h| Ok(h.custom_elements.by_name.get(name).map(|d| d.ctor)))? else { return Ok(None) };
+/// `createElement` of a defined name in `doc`: runs the constructor. When that throws or makes
+/// something else, the error is reported and an `HTMLUnknownElement` takes the element's place.
+/// `None` when `name` is not defined.
+pub(crate) fn create_defined(cx: &mut JsContext, doc: NodeId, name: &str) -> JsResult<Option<JsValue>> {
+    let found = with_host(cx, |_, h| {
+        Ok(h.document_registry(doc).and_then(|realm| h.custom_elements.def(name, realm)).map(|d| d.ctor))
+    })?;
+    let Some(ctor) = found else { return Ok(None) };
     let c = JsValue::from_obj(ctor);
     let mark = cx.root_mark();
-    let result = match cx.construct(c, &[], c) {
-        Ok(v) => {
-            cx.root(v);
-            let ok = with_host(cx, |vm, h| Ok(h.try_id(vm, v, HostClass::Node).map(crate::shadow_js::node_id).is_some_and(|n| {
-                let dom = &h.page.dom;
-                dom.parent(n).is_none() && dom.first_child(n).is_none()
-                    && dom.element_data(n).is_some_and(|e| e.tag == name && e.custom_defined && e.attrs.is_empty())
-            })))?;
-            if ok { Ok(Some(v)) } else {
-                let e = cx.vm.type_error("Custom element constructor returned a wrong element");
-                match e { JsException::Thrown(e) => { cx.root(e); crate::events_extra::report_exception_at(cx, e, "", 0, 0).map(|_| None) } e => Err(e) }
-            }
+    let made = cx.construct(c, &[], c).and_then(|v| {
+        cx.root(v);
+        let (vm, h) = host_parts(cx)?;
+        let dom = &h.page.dom;
+        let new = h.try_id(vm, v, HostClass::Node).map(crate::shadow_js::node_id)
+            .and_then(|n| Some((n, dom.element_data(n).filter(|e| e.ns == Namespace::Html)?)))
+            .map(|(n, e)| e.attrs.is_empty() && dom.first_child(n).is_none() && dom.parent(n).is_none()
+                && h.owner_document(n) == doc && e.tag == name);
+        match new {
+            Some(true) => Ok(v),
+            Some(false) => Err(h.dom_exception(vm, "NotSupportedError",
+                "A custom element constructor must return an element of its name with no attributes, children, parent or other document")),
+            None => Err(vm.type_error("A custom element constructor must return an HTMLElement")),
         }
-        Err(JsException::Thrown(e)) => { cx.root(e); crate::events_extra::report_exception_at(cx, e, "", 0, 0).map(|_| None) }
-        Err(e) => Err(e),
+    });
+    let result = match made {
+        Err(JsException::Thrown(e)) => report_thrown(cx, ctor, e).and_then(|_| with_host(cx, |vm, h| {
+            crate::dom_bindings::reserve(vm, h, 1)?;
+            let n = h.page.dom.create_element(Namespace::Html, name);
+            h.own_detached(n, doc);
+            h.custom_elements.failed.insert(n);
+            let wrapper = h.wrap_node(vm, n);
+            set_wrapper_proto(vm, wrapper, h.proto_for_realm(h.doc_realm_id(doc), "HTMLUnknownElement"));
+            Ok(wrapper)
+        })),
+        made => made,
     };
     cx.root_reset(mark);
-    result
+    result.map(Some)
 }
 
 fn define(cx: &mut JsContext, _: JsValue, a: &[JsValue]) -> JsResult<JsValue> {
@@ -461,13 +691,15 @@ fn define(cx: &mut JsContext, _: JsValue, a: &[JsValue]) -> JsResult<JsValue> {
     let ctor = crate::js_host::arg(a, 1);
     if !cx.vm.is_constructor(ctor) { return Err(cx.vm.type_error("customElements.define: not a constructor")); }
     let ctor_obj = ctor.as_obj().unwrap();
-    let taken = |h: &WebHost| h.custom_elements.by_name.contains_key(&name) || h.custom_elements.by_ctor.contains_key(&ctor_obj);
+    let realm = cx.vm.current_realm();
+    let taken = |h: &WebHost| h.custom_elements.def(&name, realm).is_some()
+        || h.custom_elements.by_ctor.get(&ctor_obj).is_some_and(|(r, _)| *r == realm);
     with_host(cx, |vm, h| {
         if !is_valid_custom_element_name(&name) { return Err(h.dom_exception(vm, "SyntaxError", "Invalid custom element name")); }
-        if taken(h) || h.custom_elements.defining.contains(&name) {
+        if taken(h) || h.custom_elements.defining {
             return Err(h.dom_exception(vm, "NotSupportedError", "This name or constructor is already defined"));
         }
-        if h.custom_elements.by_name.len() >= h.config.max_custom_elements {
+        if h.custom_elements.by_ctor.len() >= h.config.max_custom_elements {
             return Err(h.dom_exception(vm, "QuotaExceededError", "Too many custom element definitions"));
         }
         Ok(())
@@ -476,48 +708,71 @@ fn define(cx: &mut JsContext, _: JsValue, a: &[JsValue]) -> JsResult<JsValue> {
     if options.is_object() && !cx.get_named(options, "extends")?.is_undefined() {
         return with_host(cx, |vm, h| Err(h.dom_exception(vm, "NotSupportedError", "Customized built-in elements are not supported")));
     }
-    with_host(cx, |_, h| { h.custom_elements.defining.insert(name.clone()); Ok(()) })?;
+    with_host(cx, |_, h| { h.custom_elements.defining = true; Ok(()) })?;
     let mark = cx.root_mark();
-    let read = (|| -> JsResult<(ObjId, [Option<ObjId>; 5], Vec<String>)> {
+    let read = (|| -> JsResult<CustomElementDef> {
         let proto = cx.get_v(ctor, Atom::PROTOTYPE)?;
         let Some(proto_obj) = proto.as_obj() else { return Err(cx.vm.type_error("Custom element prototype is not an object")) };
         cx.root(proto);
-        let mut cbs = [None; 5];
-        for (i, key) in ["connectedCallback", "disconnectedCallback", "adoptedCallback", "attributeChangedCallback", "connectedMoveCallback"].iter().enumerate() {
+        let callback = |cx: &mut JsContext, key: &str| {
             let v = cx.get_named(proto, key)?;
-            if v.is_undefined() { continue; }
+            if v.is_undefined() { return Ok(None); }
             if !cx.vm.is_callable(v) { return Err(cx.vm.type_error(&format!("{key} is not a function"))); }
             cx.root(v);
-            cbs[i] = v.as_obj();
-        }
-        let mut observed = Vec::new();
-        if cbs[3].is_some() {
+            Ok(v.as_obj())
+        };
+        let mut def = CustomElementDef {
+            name: name.clone(), realm, ctor: ctor_obj, proto: proto_obj, observed_attrs: Vec::new(),
+            connected_cb: callback(cx, "connectedCallback")?, disconnected_cb: callback(cx, "disconnectedCallback")?,
+            connected_move_cb: callback(cx, "connectedMoveCallback")?, adopted_cb: callback(cx, "adoptedCallback")?,
+            attr_changed_cb: callback(cx, "attributeChangedCallback")?,
+            form_associated_cb: None, form_disabled_cb: None, form_reset_cb: None,
+            shadow_disabled: false, internals_disabled: false, form_associated: false,
+        };
+        if def.attr_changed_cb.is_some() {
             let list = cx.get_named(ctor, "observedAttributes")?;
             if !list.is_undefined() {
-                crate::web_apis::for_each_iterable(cx, list, |cx, v| { observed.push(cx.to_string(v)?.to_string()); Ok(()) })?;
+                crate::web_apis::for_each_iterable(cx, list, |cx, v| { def.observed_attrs.push(cx.to_string(v)?.to_string()); Ok(()) })?;
             }
         }
-        Ok((proto_obj, cbs, observed))
+        let disabled = cx.get_named(ctor, "disabledFeatures")?;
+        if !disabled.is_undefined() {
+            crate::web_apis::for_each_iterable(cx, disabled, |cx, v| {
+                match &*cx.to_string(v)? {
+                    "shadow" => def.shadow_disabled = true,
+                    "internals" => def.internals_disabled = true,
+                    _ => {}
+                }
+                Ok(())
+            })?;
+        }
+        let associated = cx.get_named(ctor, "formAssociated")?;
+        def.form_associated = cx.vm.truthy(associated);
+        if def.form_associated {
+            def.form_associated_cb = callback(cx, "formAssociatedCallback")?;
+            def.form_reset_cb = callback(cx, "formResetCallback")?;
+            def.form_disabled_cb = callback(cx, "formDisabledCallback")?;
+            // No form restores its controls here: this one is only held to being a function.
+            callback(cx, "formStateRestoreCallback")?;
+        }
+        Ok(def)
     })();
-    let caps = with_host(cx, |vm, h| {
-        h.custom_elements.defining.remove(&name);
-        let (proto, [connected_cb, disconnected_cb, adopted_cb, attr_changed_cb, connected_move_cb], observed_attrs) = read?;
+    let cap = with_host(cx, |vm, h| {
+        h.custom_elements.defining = false;
+        let def = read?;
         if taken(h) { return Err(h.dom_exception(vm, "NotSupportedError", "This name or constructor is already defined")); }
         let ce = &mut h.custom_elements;
-        ce.by_name.insert(name.clone(), CustomElementDef {
-            name: name.clone(), ctor: ctor_obj, proto, observed_attrs, connected_cb, disconnected_cb, connected_move_cb, adopted_cb, attr_changed_cb,
-        });
-        ce.by_ctor.insert(ctor_obj, name.clone());
-        for n in shadow_including(&h.page.dom, h.page.doc) {
-            if ce.upgradable(&h.page.dom, n) { ce.reactions.push_back(Reaction::Upgrade(n)); }
-        }
-        Ok(ce.when_defined.remove(&name).unwrap_or_default())
+        ce.by_name.entry(name.clone()).or_default().push(def);
+        ce.by_ctor.insert(ctor_obj, (realm, name.clone()));
+        if let Some(doc) = h.registry_document(realm) { h.enqueue_upgrades(doc); }
+        Ok(h.custom_elements.when_defined.remove(&(realm, name.clone())))
     });
-    let result = caps.and_then(|caps| {
-        // Root every capability first: settling one may run script (a
-        // `then` getter on the constructor) and collect the others.
-        for cap in &caps { cap.root(cx); }
-        for cap in caps { cap.settle(cx, Ok(ctor))?; }
+    let result = cap.and_then(|cap| {
+        if let Some(cap) = cap {
+            // Settling may run script (a `then` getter on the constructor).
+            cap.root(cx);
+            cap.settle(cx, Ok(ctor))?;
+        }
         drain_reactions(cx)
     });
     cx.root_reset(mark);
@@ -528,37 +783,40 @@ fn registry(cx: &mut JsContext, a: &[JsValue], op: &str) -> JsResult<JsValue> {
     let first = crate::js_host::arg(a, 0);
     match op {
         "getName" => with_host(cx, |vm, h| {
-            let name = first.as_obj().and_then(|c| h.custom_elements.by_ctor.get(&c));
-            Ok(name.map_or(JsValue::NULL, |n| vm.new_string(n)))
+            if !vm.is_callable(first) { return Err(vm.type_error("getName takes a constructor")); }
+            let realm = vm.current_realm();
+            let name = first.as_obj().and_then(|c| h.custom_elements.by_ctor.get(&c)).filter(|(r, _)| *r == realm);
+            Ok(name.map_or(JsValue::NULL, |(_, n)| vm.new_string(n)))
         }),
         "upgrade" => {
             with_host(cx, |vm, h| {
                 let root = h.node(vm, first, HostClass::Node)?;
-                for n in shadow_including(&h.page.dom, root) {
-                    if h.custom_elements.upgradable(&h.page.dom, n) { h.custom_elements.reactions.push_back(Reaction::Upgrade(n)); }
-                }
+                h.enqueue_upgrades(root);
                 Ok(())
             })?;
             drain_reactions(cx).map(|_| JsValue::UNDEFINED)
         }
         "get" => {
             let name = cx.to_string(first)?;
-            with_host(cx, |_, h| Ok(h.custom_elements.by_name.get(&*name).map_or(JsValue::UNDEFINED, |d| JsValue::from_obj(d.ctor))))
+            with_host(cx, |vm, h| Ok(h.custom_elements.def(&name, vm.current_realm()).map_or(JsValue::UNDEFINED, |d| JsValue::from_obj(d.ctor))))
         }
         _ => {
             let name = cx.to_string(first)?.to_string();
             let mark = cx.root_mark();
+            let key = (cx.vm.current_realm(), name.clone());
+            let pending = with_host(cx, |_, h| Ok(h.custom_elements.when_defined.get(&key).copied()))?;
+            if let Some(cap) = pending { return Ok(cap.value()); }
             let result = Capability::new(cx).and_then(|cap| {
                 let state = with_host(cx, |vm, h| {
                     if !is_valid_custom_element_name(&name) { return Ok(Err(h.dom_exception(vm, "SyntaxError", "Invalid custom element name"))); }
-                    if let Some(d) = h.custom_elements.by_name.get(&name) { return Ok(Ok(Some(d.ctor))); }
-                    h.custom_elements.when_defined.entry(name).or_default().push(cap);
+                    if let Some(d) = h.custom_elements.def(&name, key.0) { return Ok(Ok(Some(d.ctor))); }
+                    h.custom_elements.when_defined.insert(key, cap);
                     Ok(Ok(None))
                 })?;
                 match state {
                     Err(e) => cap.settle(cx, Err(e)),
                     Ok(Some(ctor)) => cap.settle(cx, Ok(JsValue::from_obj(ctor))),
-                    Ok(None) => Ok(JsValue::from_obj(cap.promise())),
+                    Ok(None) => Ok(cap.value()),
                 }
             });
             cx.root_reset(mark);
@@ -568,15 +826,41 @@ fn registry(cx: &mut JsContext, a: &[JsValue], op: &str) -> JsResult<JsValue> {
 }
 
 pub(crate) fn install(vm: &mut Vm, h: &mut WebHost) {
-    let p = h.protos["CustomElementRegistry"];
+    let p = h.bootstrap_root_proto("CustomElementRegistry");
     method(vm, p, "define", 2, define);
     method(vm, p, "get", 1, |cx, _, a| registry(cx, a, "get"));
     method(vm, p, "getName", 1, |cx, _, a| registry(cx, a, "getName"));
     method(vm, p, "whenDefined", 1, |cx, _, a| registry(cx, a, "whenDefined"));
     method(vm, p, "upgrade", 1, |cx, _, a| registry(cx, a, "upgrade"));
+    for name in ["Document", "ShadowRoot", "Element"] {
+        accessor(vm, h.bootstrap_root_proto(name), "customElementRegistry", Some(registry_of), None);
+    }
     let obj = h.alloc(vm, HostClass::CustomElementRegistry, 0, vec![]);
     h.custom_elements.registry_obj = obj.as_obj();
     crate::js_host::field(vm, vm.global, "customElements", obj);
+}
+
+/// A window kept for another document gets a registry that defines nothing yet.
+pub(crate) fn renew_registry(vm: &mut Vm, h: &mut WebHost, window: ObjId) {
+    let realm = vm.current_realm();
+    let state = &mut h.custom_elements;
+    state.by_name.retain(|_, defs| { defs.retain(|d| d.realm != realm); !defs.is_empty() });
+    state.by_ctor.retain(|_, d| d.0 != realm);
+    state.when_defined.retain(|k, _| k.0 != realm);
+    let registry = h.alloc(vm, HostClass::CustomElementRegistry, 0, vec![]);
+    crate::js_host::field(vm, window, "customElements", registry);
+}
+
+/// `customElementRegistry`: the registry of the window that shows the node's document,
+/// `null` for a document without one.
+fn registry_of(cx: &mut JsContext, t: JsValue, _: &[JsValue]) -> JsResult<JsValue> {
+    let (vm, h) = host_parts(cx)?;
+    let n = h.node(vm, t, HostClass::Node)?;
+    let doc = h.owner_document(n);
+    let registry = if doc == h.page.doc { h.custom_elements.registry_obj } else {
+        h.frames.doc_window(doc).and_then(|window| crate::js_host::own(vm, window, "customElements").as_obj())
+    };
+    Ok(registry.map_or(JsValue::NULL, JsValue::from_obj))
 }
 
 impl PageSession {
@@ -585,27 +869,30 @@ impl PageSession {
     /// schedules pending `slotchange` events.
     pub(crate) fn custom_element_checkpoint(&mut self, events: &mut Events) {
         let h = &mut self.host;
-        let generation = h.page.dom.generation();
+        // Only a change to the set of undefined custom elements can make a new upgrade due:
+        // attribute, text and other tree edits leave the candidates where they were.
+        let generation = h.page.dom.custom_element_generation();
         if !h.custom_elements.by_name.is_empty() && h.custom_elements.scanned_generation != Some(generation) {
             h.custom_elements.scanned_generation = Some(generation);
-            let queued: HashSet<NodeId> = h.custom_elements.reactions.iter()
-                .filter_map(|r| matches!(r, Reaction::Upgrade(_)).then(|| r.node())).collect();
-            for n in shadow_including(&h.page.dom, h.page.doc) {
-                if !queued.contains(&n) && h.custom_elements.upgradable(&h.page.dom, n) {
-                    h.custom_elements.reactions.push_back(Reaction::Upgrade(n));
+            let queued: HashSet<NodeId> = h.custom_elements.element_reactions.iter()
+                .filter_map(|(&n, q)| q.iter().any(|r| matches!(r, ReactionKind::Upgrade(_))).then_some(n))
+                .collect();
+            // The windows with definitions: scanning the documents of the others finds nothing.
+            let realms: HashSet<RealmId> = h.custom_elements.by_name.values().flatten().map(|d| d.realm).collect();
+            for doc in realms.into_iter().filter_map(|realm| h.registry_document(realm)).collect::<Vec<_>>() {
+                let candidates = h.page.dom.custom_element_candidates(doc);
+                h.custom_elements.scanned_candidates += candidates.len();
+                for n in candidates {
+                    let Some(realm) = h.upgrade_from(n).filter(|_| !queued.contains(&n)) else { continue };
+                    h.custom_elements.enqueue(n, ReactionKind::Upgrade(realm));
                 }
             }
         }
         let slots = !h.shadow.pending_slotchanges.is_empty() && !h.shadow.slotchange_queued;
-        if h.custom_elements.reactions.is_empty() && !slots { return; }
-        self.set_fuel(self.config.turn_ops_budget);
-        let Some(js) = &mut self.js else { return };
-        let result = js.with_context(Some(&mut self.host), |cx| {
+        if h.custom_elements.current_queue.is_empty() && h.custom_elements.reassociate.is_empty() && !slots { return; }
+        self.run_js_task(events, |cx| {
             drain_reactions(cx)?;
             crate::shadow_js::schedule_slotchange(cx)
         });
-        self.record_ops();
-        if let Err(e) = result { self.report_error(e); }
-        self.microtasks(events);
     }
 }

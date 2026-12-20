@@ -1,47 +1,76 @@
 #![forbid(unsafe_code)]
-//! The pure-Rust page engine behind the page area. Every page runs on the thread of its site
-//! (`ThreadSiteTransport`: one thread per similar-origin site, a private one per tab for opaque
-//! origins); the UI thread keeps what the chrome, the surface and the tools show of each tab
-//! and never waits on a page.
+//! The pure-Rust page engine behind the page area. The UI owns the chrome,
+//! surfaces and inspection tools. Each site's transport owns its pages.
 //!
 //! Cost on the UI thread: a command is a non-blocking send. The sites' news is drained on a
 //! signal or a frame, bounded per site and beat: resource uploads first, then an O(1) swap of the
 //! committed frame (one copy of its display list into the surface's `Rc`). A tab switch swaps two
-//! resource stores and uploads nothing. Tools ask a site with a bounded timeout; draws never ask.
+//! resource stores and uploads nothing. Tools ask a site and go on; the answer comes with its
+//! news (`WebView::ask`). Draws never ask.
 
 use crate::gpu_permissions::{canonical_origin, Tab3d, Web3dSettings};
 use crate::media_perm::{MediaPermStore, MediaPrompt, PromptChoice, RtcFlags, TabAudio, TabMedia};
+use crate::persist::ProfileWriter;
 use crate::tabs::{Tab, TabId};
 use makepad_web_media_host::HostMediaBackend;
+use makepad_web_net::origin::{ProfileTag, StorageNamespace};
+use makepad_web_net::http_cache::ProfileNetwork;
+use makepad_web_net::NetworkContext;
+use makepad_web_net::storage::{self, paged};
 use makepad_web_renderer::{wt, CompositorScrollResult, FontCatalog, ScrollFallbackReason, WebSurface};
+#[cfg(test)]
+use makepad_web_runtime::protocol_check::{ProtocolEvent, ProtocolViolation};
+use makepad_web_runtime::opfs_store::{attach_profile_opfs, OpfsStore};
+use makepad_web_runtime::protocol_check::TraceRecorder;
+use makepad_web_runtime::site_wire::WheelDispatch;
 use makepad_web_runtime::{
     CacheStorageHub, IdbEngine, IdbStorageProvider, NavigationInitiator, OriginStorage, PageSession, PageStats,
-    PerfFrameSample, ServiceWorkerRegistry, SharedCookieJar, SiteCommand, SiteKey, SiteQuery,
+    PerfFrameSample, ServiceWorkerRegistry, SharedCookieJar, SiteCommand, SiteError, SiteKey, SiteQuery,
+    SiteReply,
 };
 use makepad_widgets::*;
 use std::collections::{HashMap, VecDeque};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Duration;
 
+#[cfg(feature = "web-ai")]
+#[path = "live_captions.rs"]
+mod live_captions;
+#[path = "bfcache_host.rs"]
+mod bfcache_host;
+#[path = "embedded_sites.rs"]
+mod embedded_sites;
+#[path = "preconnect.rs"]
+pub(crate) mod preconnect;
 #[path = "site_events.rs"]
 mod site_events;
+#[path = "site_scene.rs"]
+mod site_scene;
 #[path = "site_link.rs"]
 mod site_link;
 #[path = "site_tab.rs"]
 mod site_tab;
-pub(crate) use site_link::{SiteEntry, Start, PAGE_TIMEOUT, TOOL_TIMEOUT};
-pub(crate) use site_tab::NativeTab;
+pub(crate) use makepad_web_runtime::site_wire::SiteLoad as Start;
+pub(crate) use site_link::SiteEntry;
+#[cfg(test)]
+pub(crate) use site_link::PAGE_TIMEOUT;
+use site_link::{Asked, Then};
+pub(crate) use site_tab::{NativeTab, TabPerf};
 use site_tab::Optimistic;
 
-/// The viewport a page is laid out in until the page area has been drawn once.
-const FIRST_VIEWPORT: (f32, f32) = (1280.0, 770.0);
+/// Used by hosts without a drawable page area.
+const FALLBACK_VIEWPORT: (f32, f32, f32) = (1280.0, 770.0, 1.0);
+
+/// A document being read for printing: the answer is the log entry that starts with `marker`.
+struct PendingPrint { tab: TabId, wire_id: u64, marker: String }
 
 #[derive(Clone)]
 pub struct ConsoleEntry { pub seq: u64, pub from_page: bool, pub level: u8, pub text: Rc<str> }
 
 pub struct NativeBackend {
+    pub(crate) download_sink: Option<makepad_web_runtime::DownloadSink>,
     timezone: Option<String>,
     pub(crate) perf_hud_active: bool,
     pub(crate) inspector: Option<crate::devtools::DevToolsTab>,
@@ -49,12 +78,23 @@ pub struct NativeBackend {
     pub(crate) inspector_sent: Option<std::time::Instant>,
     pub(crate) webview_uid: WidgetUid,
     storage: Arc<OriginStorage>,
+    #[cfg(test)]
+    pub(crate) create_session: fn(wt::Size, makepad_web_runtime::RuntimeConfig) -> PageSession,
     idb: Arc<IdbEngine>,
+    profile_id: Arc<makepad_web_runtime::ProfileId>,
+    _passkeys: makepad_web_runtime::WebAuthnRegistration,
+    /// Puts the profile's changes on disk, off this thread.
+    profile: Arc<ProfileWriter>,
     /// The profile's cookies, shared by every tab and kept on disk between runs.
     pub(crate) cookies: Arc<SharedCookieJar>,
+    network: Option<Arc<ProfileNetwork>>,
+    script_cache: Arc<makepad_web_runtime::ScriptCache>,
     media_host: Arc<HostMediaBackend>,
+    #[cfg(feature = "web-ai")]
+    captions: Option<live_captions::HostAiBridge>,
     audio_installed: bool,
     next_eval: u64,
+    print_pending: Option<PendingPrint>,
     pub(crate) tabs: HashMap<TabId, NativeTab>,
     /// Every site's thread and the tabs on it; a thread ends with its last tab.
     pub(crate) transports: HashMap<SiteKey, SiteEntry>,
@@ -65,13 +105,18 @@ pub struct NativeBackend {
     pub(crate) tab_urls: HashMap<TabId, String>,
     pub(crate) favicon_origins: HashMap<TabId, String>,
     next_wire: u64,
-    /// Requests whose answers come back with the sites' news, and the tab that asked.
-    replies: HashMap<u64, TabId>,
+    /// Requests whose answers come back with the sites' news.
+    pub(crate) replies: HashMap<u64, Asked>,
     next_req: u64,
+    /// Answers that are in, for [`crate::WebView::take_answers`].
+    answered: VecDeque<(Then, Result<SiteReply, SiteError>)>,
+    /// What the open DevTools pane has asked the shown page.
+    pub(crate) panes: crate::devtools_backend::PaneAnswers,
     render_cycle: u64,
     /// The last display frame's vsync time, its interval telling a 120 Hz display from 60 Hz.
     last_vsync_ns: u64,
-    vsync_interval_ns: u64,
+    /// Placement and document awaiting the latest display tick behind an outstanding cycle.
+    deferred_render: Option<(u64, (u64, u64))>,
     /// The fonts every site measures with, and its generation the sites were last told.
     catalog: Option<Arc<FontCatalog>>,
     catalog_generation: u64,
@@ -82,6 +127,7 @@ pub struct NativeBackend {
     pub(crate) settle_each_turn: bool,
     active: Option<TabId>,
     dark: bool,
+    /// While absent, startup placements and all later commands wait in each tab's send queue.
     viewport: Option<(f32, f32, f32)>,
     /// Something the chrome shows is different since [`Self::take_changed`].
     changed: bool,
@@ -93,11 +139,20 @@ pub struct NativeBackend {
     pub(crate) web3d: Web3dSettings,
     /// Whether pages get WebAudio, and the sites granted it.
     pub(crate) web_audio: (wt::WebAudioPolicy, Arc<wt::WebAudioPermissionStore>),
+    /// Whether every site runs hot WebAssembly and JavaScript natively (Settings' JIT switch).
+    pub(crate) jit_enabled: bool,
+    /// Profile-wide live JIT gate shared with worker and service-worker configs.
+    pub(crate) jit_gate: Arc<std::sync::atomic::AtomicBool>,
     /// `BroadcastChannel` and `MessagePort` queues shared by every tab.
+    popup_groups: HashMap<u64, makepad_web_runtime::BrowsingContextGroup>,
+    popup_members: HashMap<TabId, u64>,
+    storage_events: (std::sync::mpsc::Sender<SiteCommand>, std::sync::mpsc::Receiver<SiteCommand>),
+    worker_quota: Arc<makepad_web_runtime::OriginWorkerQuota>,
+    cache_budget: Arc<makepad_web_runtime::BfCacheBudget>,
     hubs: (Arc<makepad_web_runtime::BroadcastHub>, Arc<makepad_web_runtime::PortHub>),
     /// The system clipboard the pages write and, with a grant, read.
     pub(crate) clipboard: Arc<crate::clipboard_bridge::BrowserClipboardBridge>,
-    /// The profile's `caches` (`cache_storage/`) and service worker registrations, shared by every tab.
+    /// The profile's `caches` and service worker registrations, shared by every tab.
     sw: (Arc<CacheStorageHub>, Arc<ServiceWorkerRegistry>),
     /// Camera, microphone and WebRTC: the flags and the profile's per-site decisions.
     pub(crate) rtc: (RtcFlags, Arc<MediaPermStore>),
@@ -106,83 +161,155 @@ pub struct NativeBackend {
     media_devices: Option<Arc<crate::media_devices::BrowserMediaDeviceHost>>,
     /// Last audio output list handed to `Cx::use_audio_outputs`, to skip redundant re-selections.
     last_audio_outputs: Option<Vec<makepad_widgets::makepad_platform::audio::AudioDeviceId>>,
+    /// Live compositor ⇄ site protocol trace recorder (active when `MAKEPAD_WEB_TRACE_CHECK=1`).
+    pub(crate) trace: TraceRecorder,
+    /// Pages are drawn from their scenes. `MAKEPAD_WEB_SCENES=0` selects display lists.
+    pub(crate) scenes: bool,
+    /// Connections opened ahead of the navigations the pointer and the address bar point at.
+    preconnect: preconnect::Preconnector,
+    /// Pages left for another site, kept frozen for Back and Forward.
+    bfcache: bfcache_host::HostBfCache,
 }
 
 /// The folder of the browser profile: `.makepad-native-browser` in the home
 /// folder. Hidden (automated) runs keep no profile on disk.
 pub(crate) fn default_profile_dir() -> Option<PathBuf> {
-    if std::env::var_os("MAKEPAD_HIDE_WINDOWS").is_some() {
+    if crate::persist::incognito() || std::env::var_os("MAKEPAD_HIDE_WINDOWS").is_some() {
         return None;
     }
     let home = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")).filter(|h| !h.is_empty())?;
     Some(PathBuf::from(home).join(".makepad-native-browser"))
 }
 
+fn profile_idb(root: &Path) -> std::io::Result<IdbEngine> {
+    let owner = storage::profile(root).map_err(std::io::Error::other)?;
+    let legacy = root.join("indexeddb");
+    let legacy = if legacy.try_exists()? {
+        Some(Arc::new(paged::StdFs::existing(legacy)?) as Arc<dyn paged::StorageFs>)
+    } else { None };
+    let config = paged::ProfileConfig { page_budget: owner.page_budget() };
+    IdbEngine::with_filesystem(Arc::new(paged::StdFs::new(root.join("idb"))?), legacy,
+        Default::default(), config).map_err(std::io::Error::other)
+}
+
 impl Drop for NativeBackend {
     fn drop(&mut self) {
-        let _ = self.cookies.flush_if_dirty();
-        let _ = self.storage.flush_if_dirty();
+        if self.trace.is_enabled() {
+            if let Err(violation) = self.trace.check() {
+                log!("browser: protocol trace check violation: {violation}");
+            }
+        }
     }
 }
 
 impl NativeBackend {
-    pub fn new(webview_uid: WidgetUid, dark: bool) -> Self {
-        Self::new_with_profile_dir(webview_uid, dark, default_profile_dir())
-    }
-
-    /// A backend whose cookies persist in `profile_dir/cookies.json`; `None`
-    /// keeps them in memory only.
-    pub fn new_with_profile_dir(webview_uid: WidgetUid, dark: bool, profile_dir: Option<PathBuf>) -> Self {
+    /// A backend whose sites' data persists in `profile`'s folder, or lives in memory when it has
+    /// none.
+    pub(crate) fn new(webview_uid: WidgetUid, dark: bool, profile: Arc<ProfileWriter>) -> Self {
+        let profile_dir = profile.dir().map(Path::to_path_buf);
         PageSession::set_diag_enabled(crate::launch::diag_enabled());
         let timezone = PageSession::detect_host_timezone();
-        let idb = profile_dir.clone().map(IdbStorageProvider::profile).unwrap_or_else(IdbStorageProvider::memory);
         let sw = (Arc::new(profile_dir.clone().map(CacheStorageHub::profile).unwrap_or_default()),
             Arc::new(profile_dir.clone().map(ServiceWorkerRegistry::profile).unwrap_or_default()));
         sw.1.set_timezone(timezone.clone());
-        let rtc = (RtcFlags::from_process(), Arc::new(MediaPermStore::load(profile_dir.as_ref().map(|d| d.join("media_permissions.json")))));
+        let rtc = (RtcFlags::from_process(), Arc::new(MediaPermStore::load(profile.file("media_permissions.json"))));
         rtc.0.origins.iter().for_each(|origin| rtc.1.preset(origin));
         let media_host = Arc::new(HostMediaBackend::new());
         #[cfg(feature = "rtc")]
         let media_devices = rtc.0.capture.then(|| crate::media_devices::BrowserMediaDeviceHost::new(
             rtc.1.clone(), Some(media_host.mixer().clone()), Arc::new(SignalToUI::set_ui_signal)));
-        let cookies = match &profile_dir {
+        let network = profile_dir.as_ref().and_then(|dir| ProfileNetwork::open(dir)
+            .map_err(|e| log!("browser: profile network state unavailable: {e}")).ok());
+        let cookies = network.as_ref().map(|n| n.cookies.clone()).unwrap_or_else(|| Arc::new(match &profile_dir {
             Some(dir) => SharedCookieJar::load_or_create(dir.join("cookies.json")),
             None => SharedCookieJar::in_memory(),
-        };
+        }));
         let storage = match &profile_dir {
-            Some(dir) => OriginStorage::load_or_create(dir.join("local_storage.json")),
+            Some(dir) => OriginStorage::profile(dir),
             None => OriginStorage::in_memory(),
         };
-        NativeBackend {
+        let storage = Arc::new(storage);
+        let saved = (cookies.clone(), storage.clone());
+        let script_cache = Arc::new(makepad_web_runtime::ScriptCache::new(profile_dir.clone(), profile.wake_sender()));
+        if let Some(cache) = network.clone() {
+            cache.defer_cache_writes(profile.wake_sender());
+            let scripts = script_cache.clone();
+            cache.on_cache_clear(move |origin| scripts.clear(origin));
+            let scripts = script_cache.clone();
+            profile.add("script cache", move || scripts.flush().map_err(std::io::Error::other));
+            profile.wake();
+            let predictor = cache.clone();
+            profile.add("HTTP cache", move || cache.flush_cache().map_err(std::io::Error::other));
+            profile.add("net-predictor", move || predictor.flush_predictor().map_err(std::io::Error::other));
+        }
+        NetworkContext::of(&cookies).predictor().exclude(|page| crate::history_store::private_url(&page.as_str()));
+        profile.add("cookies", move || saved.0.flush_if_dirty());
+        profile.add("localStorage", move || saved.1.flush_if_dirty());
+        let namespace = match &profile_dir {
+            Some(dir) => StorageNamespace::Persistent(ProfileTag::from_root(dir)),
+            None => StorageNamespace::transient(),
+        };
+        let profile_id = Arc::new(makepad_web_runtime::ProfileId(namespace));
+        let opfs = attach_profile_opfs(&profile_id, profile_dir.clone().map(OpfsStore::profile).unwrap_or_else(OpfsStore::memory));
+        profile.add("OPFS", move || opfs.flush_pending());
+        let idb = profile_dir.map_or_else(IdbEngine::default, |dir| {
+            profile_idb(&dir).unwrap_or_else(|e| {
+                log!("browser: IndexedDB open failed, deferring until first access: {e}");
+                IdbEngine::new(IdbStorageProvider::profile(dir), Default::default())
+            })
+        });
+        let mut backend = NativeBackend {
+            network, script_cache,
+            download_sink: None,
             timezone,
             perf_hud_active: false,
             inspector: None, inspector_revision: None, inspector_sent: None,
             webview_uid,
-            idb: Arc::new(IdbEngine::new(idb, Default::default())),
-            tabs: HashMap::new(), storage: Arc::new(storage), next_eval: 0, cookies: Arc::new(cookies),
+            #[cfg(test)]
+            create_session: PageSession::new,
+            _passkeys: makepad_web_webauthn::attach_platform(&profile_id),
+            profile_id,
+            profile,
+            idb: Arc::new(idb),
+            tabs: HashMap::new(), storage, next_eval: 0, print_pending: None, cookies,
             transports: HashMap::new(), wire_to_tab: HashMap::new(), next_wire: 0,
             tab_urls: HashMap::new(), favicon_origins: HashMap::new(),
-            replies: HashMap::new(), next_req: 0, render_cycle: 0, last_vsync_ns: 0, vsync_interval_ns: 0,
+            replies: HashMap::new(), next_req: 0, answered: VecDeque::new(), panes: Default::default(),
+            render_cycle: 0, last_vsync_ns: 0, deferred_render: None,
             catalog: None, catalog_generation: 0,
             // The transport's own default.
             unresponsive_threshold: Duration::from_secs(3),
             #[cfg(test)]
             settle_each_turn: true,
             media_host, audio_installed: false,
+            #[cfg(feature = "web-ai")]
+            captions: None,
             active: None,
             dark,
             web3d: Web3dSettings::from_process(),
             web_audio: crate::media_perm::web_audio_from_process(),
-            viewport: None,
+            jit_enabled: false,
+            jit_gate: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            viewport: Some(FALLBACK_VIEWPORT),
             changed: false,
             hover_changed: false,
             status_changed: false,
+            popup_groups: HashMap::new(), popup_members: HashMap::new(), storage_events: std::sync::mpsc::channel(),
+            worker_quota: Arc::default(), cache_budget: Arc::default(),
             hubs: (makepad_web_runtime::BroadcastHub::new(), makepad_web_runtime::PortHub::new()),
             clipboard: Arc::default(), sw, rtc,
             #[cfg(feature = "rtc")]
             media_devices,
             last_audio_outputs: None,
+            trace: TraceRecorder::from_env(),
+            scenes: std::env::var_os("MAKEPAD_WEB_SCENES").is_none_or(|v| v != "0"),
+            preconnect: Default::default(),
+            bfcache: Default::default(),
+        };
+        if crate::launch::js_jit_enabled() {
+            backend.set_engine_switch(crate::settings_page::EngineSwitch::Jit, true);
         }
+        backend
     }
 
     /// The host behind `navigator.mediaDevices`; without one every `getUserMedia` is refused.
@@ -191,6 +318,34 @@ impl NativeBackend {
         return self.media_devices.clone().map(|host| host as Arc<dyn wt::rtc::MediaDeviceHost>);
         #[cfg(not(feature = "rtc"))]
         None
+    }
+
+    /// Enables live protocol trace recording (also activated by `MAKEPAD_WEB_TRACE_CHECK=1`).
+    #[cfg(test)]
+    pub fn enable_trace_check(&mut self) {
+        self.trace.set_enabled(true);
+    }
+
+    /// Marks `id` as quiescent at a synchronization checkpoint for invariant 6 checking.
+    #[cfg(test)]
+    pub fn record_quiescent(&mut self, id: TabId) {
+        if self.trace.is_enabled() {
+            if let Some(tab) = self.tabs.get(&id).filter(|t| t.wire_id != 0) {
+                self.trace.record(ProtocolEvent::Quiescent { tab_id: tab.wire_id });
+            }
+        }
+    }
+
+    /// Returns the recorded protocol events collected while trace checking is enabled.
+    #[cfg(test)]
+    pub fn protocol_trace_events(&self) -> &[ProtocolEvent] {
+        self.trace.events()
+    }
+
+    /// Checks all recorded protocol events against the six compositor ⇄ site invariants.
+    #[cfg(test)]
+    pub fn check_protocol_trace(&self) -> Result<(), ProtocolViolation> {
+        self.trace.check()
     }
 
     /// Whether the chrome has to read the tabs again.
@@ -234,18 +389,30 @@ impl NativeBackend {
 
     /// Loads `url` in the tab, placing its page on the site's thread when it goes to another site.
     pub fn open(&mut self, cx: &mut Cx, surface: &mut WebSurface, id: TabId, url: &str, initiator: Option<NavigationInitiator>) {
+        #[cfg(feature = "web-ai")]
+        if self.active == Some(id) { self.set_live_captions(cx, false); }
         if !self.audio_installed {
             self.media_host.install_audio_output(cx);
             self.audio_installed = true;
+        }
+        let upgraded = url.get(..5).filter(|s| s.eq_ignore_ascii_case("http:")).and_then(|_| {
+            let parsed = makepad_web_net::Url::parse(url).ok()?;
+            makepad_web_net::HstsStore::preload_upgrade(&parsed).or_else(||
+                self.network.as_ref()?.hsts.upgrade_cached(&parsed, makepad_civil_time::now_secs())).map(|u| u.as_str())
+        });
+        let url = upgraded.as_deref().unwrap_or(url);
+        if let Some(from) = &initiator {
+            if from.noopener || from.opener_tab_id.is_some() {
+                let group = if from.noopener { id.0 } else { from.opener_group_id.unwrap_or_default() };
+                self.popup_members.insert(id, group);
+            }
         }
         self.tabs.entry(id).or_insert_with(NativeTab::new).intended_url = url.to_string();
         self.forget_foreign_favicon(id, url);
         self.changed = true;
         let key = Self::site_key_for(id, url);
-        if self.needs_placement(id, &key) {
-            // A script's opener context stays with its own site: a page on another thread
-            // starts as a browser navigation.
-            self.place(cx, surface, id, key, Start::Url(url));
+        if self.needs_placement(id, &key, url) {
+            self.place(cx, surface, id, key, Start::Navigate { url: url.into(), initiator });
         } else if let Some(initiator) = initiator {
             let url = url.to_string();
             self.send_tab(cx, surface, id, |tab_id| SiteCommand::OpenFrom { tab_id, url, initiator });
@@ -275,23 +442,29 @@ impl NativeBackend {
     }
 
     pub fn command(&mut self, cx: &mut Cx, surface: &mut WebSurface, id: TabId, command: wt::PageCommand) {
+        #[cfg(feature = "web-ai")]
+        if self.active == Some(id) && matches!(command, wt::PageCommand::LoadHtml { .. } | wt::PageCommand::Back
+            | wt::PageCommand::Forward | wt::PageCommand::Reload | wt::PageCommand::SetMuted(true)) {
+            self.set_live_captions(cx, false);
+        }
         // A navigation changes what the chrome shows even when it says little.
         self.changed |= !matches!(command, wt::PageCommand::Input(_) | wt::PageCommand::SetDarkMode(_));
         if matches!(&command, wt::PageCommand::Input(wt::WebInputEvent::MouseDown {..} | wt::WebInputEvent::MouseUp {..}
-                | wt::WebInputEvent::TextInput {..} | wt::WebInputEvent::KeyDown {..} | wt::WebInputEvent::Wheel {..})) {
+                | wt::WebInputEvent::TextInput {..} | wt::WebInputEvent::KeyDown {..} | wt::WebInputEvent::Wheel {..}
+                | wt::WebInputEvent::CompositionUpdate {..} | wt::WebInputEvent::CompositionEnd {..}
+                | wt::WebInputEvent::Paste {..} | wt::WebInputEvent::Cut)) {
             self.invalidate_parts(id);
         }
         let live = self.has_live_placement(id);
         let Some(tab) = self.tabs.get(&id) else { return };
         let (crashed, unresponsive) = (tab.crashed.is_some(), tab.unresponsive_ms.is_some());
         let url = tab.url().to_string();
-        let (can_back, can_forward) = (tab.chrome.can_go_back, tab.chrome.can_go_forward);
         match command {
             wt::PageCommand::Navigate { url } => self.open(cx, surface, id, &url, None),
             wt::PageCommand::LoadHtml { base_url, html } => {
                 self.forget_foreign_favicon(id, &base_url);
                 let key = Self::site_key_for(id, &base_url);
-                if self.needs_placement(id, &key) {
+                if self.needs_placement(id, &key, &base_url) {
                     self.place(cx, surface, id, key, Start::Html { base_url, html });
                 } else {
                     if let Some(tab) = self.tabs.get_mut(&id) { tab.intended_url = base_url.clone(); }
@@ -299,18 +472,33 @@ impl NativeBackend {
                 }
             }
             wt::PageCommand::Stop if unresponsive => self.terminate_site(cx, surface, id),
+            wt::PageCommand::Back | wt::PageCommand::Forward => {
+                let delta = if matches!(command, wt::PageCommand::Back) { -1 } else { 1 };
+                let from = tab.traversal_target.unwrap_or(tab.history.cursor());
+                if let Some(index) = from.checked_add_signed(delta) {
+                    let Some(dest) = tab.history.get(index) else { return };
+                    let key = Self::site_key_for(id, &dest.url);
+                    if self.needs_placement(id, &key, &dest.url) {
+                        self.place(cx, surface, id, key, Start::Traverse(index));
+                    } else {
+                        self.send_tab(cx, surface, id, |tab_id| SiteCommand::TraverseTo { tab_id, index });
+                    }
+                    self.show_until_run(cx, surface, id, None, true);
+                }
+            }
             // A crashed or unplaced page starts again on a fresh thread of its site.
-            wt::PageCommand::Reload | wt::PageCommand::Back | wt::PageCommand::Forward if crashed || !live => {
+            wt::PageCommand::Reload if crashed || !live => {
                 let key = Self::site_key_for(id, &url);
-                self.place(cx, surface, id, key, Start::Url(&url));
+                let load = if tab.history.current().is_some_and(|e| e.url == url) {
+                    Start::Traverse(tab.history.cursor())
+                } else { Start::Replace(url) };
+                self.place(cx, surface, id, key, load);
                 self.show_until_run(cx, surface, id, None, true);
             }
             cmd => {
                 let loading = match cmd {
                     wt::PageCommand::Stop => Some(false),
                     wt::PageCommand::Reload => Some(true),
-                    wt::PageCommand::Back if can_back => Some(true),
-                    wt::PageCommand::Forward if can_forward => Some(true),
                     _ => None,
                 };
                 self.send_tab(cx, surface, id, |tab_id| SiteCommand::Page { tab_id, cmd });
@@ -321,11 +509,13 @@ impl NativeBackend {
 
     /// Loads `url` over the tab's current page, adding nothing to its history.
     pub fn replace(&mut self, cx: &mut Cx, surface: &mut WebSurface, id: TabId, url: &str) {
+        #[cfg(feature = "web-ai")]
+        if self.active == Some(id) { self.set_live_captions(cx, false); }
         self.changed = true;
         self.forget_foreign_favicon(id, url);
         let key = Self::site_key_for(id, url);
-        if self.needs_placement(id, &key) {
-            self.place(cx, surface, id, key, Start::Url(url));
+        if self.needs_placement(id, &key, url) {
+            self.place(cx, surface, id, key, Start::Replace(url.into()));
         } else {
             let url = url.to_string();
             self.send_tab(cx, surface, id, |tab_id| SiteCommand::Replace { tab_id, url });
@@ -353,15 +543,38 @@ impl NativeBackend {
     }
 
     pub fn cookie_count_for_host(&self, host: &str) -> usize {
-        self.cookies.lock().unwrap_or_else(|e| e.into_inner()).count_for_host(host)
+        self.cookies.try_count_for_host(host).unwrap_or_default()
     }
 
     pub fn clear_cookies_for_host(&mut self, host: &str) -> usize {
-        let count = self.cookies.lock().unwrap_or_else(|e| e.into_inner()).clear_for_host(host);
-        if let Err(err) = self.cookies.flush_if_dirty() {
-            log!("browser: could not persist site cookie removal: {err}");
-        }
+        let count = self.cookies.clear_for_host_soon(host).unwrap_or_else(|e| {
+            log!("browser: could not queue cookie removal: {e}");
+            0
+        });
+        NetworkContext::of(&self.cookies).forget_host(host);
+        self.profile.wake();
         count
+    }
+
+    pub(crate) fn group(&mut self, id: TabId) -> &mut makepad_web_runtime::BrowsingContextGroup {
+        let group = self.popup_members.get(&id).copied().unwrap_or_default();
+        self.popup_groups.entry(group).or_insert_with(|| makepad_web_runtime::BrowsingContextGroup::new(group))
+    }
+
+    pub(crate) fn sever(&mut self, id: TabId) {
+        self.leave_group(id);
+        self.popup_members.insert(id, id.0);
+    }
+
+    fn leave_group(&mut self, id: TabId) {
+        self.group(id).remove(makepad_web_runtime::TabHandle(id.0));
+        if let Some(group) = self.popup_members.remove(&id) {
+            if group != 0 && !self.popup_members.values().any(|&g| g == group) { self.popup_groups.remove(&group); }
+        }
+    }
+
+    pub(crate) fn popup_origin(&self, id: TabId) -> Option<String> {
+        Some(self.tabs.get(&id)?.storage_grant.as_ref()?.origin().to_string())
     }
 
     /// The tab's site (canonical origin), for a page with a real one.
@@ -374,12 +587,23 @@ impl NativeBackend {
     /// Zooms the tab: it is laid out again for its new viewport and drawn scaled at once.
     pub fn set_zoom(&mut self, cx: &mut Cx, surface: &mut WebSurface, id: TabId, zoom: f32) {
         let Some(tab) = self.tabs.get_mut(&id) else { return };
-        tab.zoom = crate::zoom::clamp(zoom);
-        tab.viewport = None;
-        let list = tab.make_surface_list();
+        let previous = std::mem::replace(&mut tab.zoom, crate::zoom::clamp(zoom));
         self.changed = true;
-        if self.active != Some(id) { tab.display_list = list; return; }
-        if let Some(list) = list { surface.set_display_list_with_gen(cx, list, tab.structure_gen(), tab.zoom); }
+        let shown = self.active == Some(id);
+        if shown && previous != tab.zoom { surface.begin_page_zoom(tab.zoom); }
+        if tab.latest_frame.as_ref().is_some_and(|f| f.scene_required)
+            && !tab.scene.as_ref().is_some_and(|v| v.shows())
+        {
+            // Until the first frame after wake the sole drawable copy is the
+            // snapshot taken from the surface, even if the tab is visible.
+            let list = if shown { surface.display_list() } else { tab.display_list.as_ref() };
+            if let Some(list) = list.filter(|_| previous != tab.zoom) {
+                let scaled = Rc::new(crate::zoom::rezoom_snapshot(list, previous, tab.zoom));
+                if shown { surface.set_display_list(cx, scaled); } else { tab.display_list = Some(scaled); }
+            }
+        } else if shown { tab.show_on(cx, surface); }
+        else { tab.display_list = tab.make_surface_list(); }
+        if !shown { return; }
         if let Some(raw) = self.viewport { self.tell_viewport(cx, surface, id, raw); }
     }
 
@@ -387,10 +611,12 @@ impl NativeBackend {
     /// with them), the camera and microphone close, and the cookies reach the disk.
     pub fn shutdown(&mut self, cx: &mut Cx) {
         self.active = None;
+        self.forget_all_parked(cx);
         for (_, mut tab) in self.tabs.drain() { tab.resources.clear_with_cx(cx); }
         self.wire_to_tab.clear();
         (self.tab_urls.clear(), self.favicon_origins.clear());
         self.replies.clear();
+        self.answered.clear();
         // Signal all transports to abort active JS in parallel before joining/reaping.
         let drained: Vec<_> = self.transports.drain().map(|(_, e)| {
             e.transport.terminate();
@@ -406,8 +632,12 @@ impl NativeBackend {
         }
         #[cfg(feature = "rtc")]
         if let Some(host) = &self.media_devices { host.apply_pending_cx_ops(cx); }
-        let _ = self.cookies.flush_if_dirty();
-        let _ = self.storage.flush_if_dirty();
+        self.profile.finish();
+        if self.trace.is_enabled() {
+            if let Err(violation) = self.trace.check() {
+                log!("browser: protocol trace check violation: {violation}");
+            }
+        }
     }
 
     pub fn tool_snapshot(&self, id: TabId) -> Option<u64> {
@@ -431,9 +661,11 @@ impl NativeBackend {
         }
     }
 
-    fn os_filter() -> wt::WebA11yFilter {
-        wt::WebA11yFilter { limits: wt::AiContentLimits { max_nodes: 2000, max_snapshot_bytes: 64 * 1024, ..Default::default() },
-            ..Default::default() }
+    /// What an action in the tab is authorized for now; a tab that moves to another site's thread
+    /// is another one.
+    pub(crate) fn grant_scope(&self, id: TabId) -> Option<wt::AiGrantScope> {
+        let tab = self.tabs.get(&id).filter(|tab| tab.wire_id != 0)?;
+        Some(makepad_web_runtime::a11y::grant_scope(&self.profile_id, tab.wire_id))
     }
 
     /// Asks the shown page for its OS accessibility snapshot; it arrives with the site's news.
@@ -445,27 +677,37 @@ impl NativeBackend {
         let os_gen = tab.os_gen;
         let req = self.alloc_req(id);
         if let Some(tab) = self.tabs.get_mut(&id) { tab.a11y_req = Some((req, os_gen)); }
-        if !self.send_query(cx, surface, id, req, SiteQuery::A11ySnapshot { filter: Self::os_filter() }) {
+        if !self.send_query(cx, surface, id, req, SiteQuery::A11yOsSnapshot { window: Default::default() }) {
             if let Some(tab) = self.tabs.get_mut(&id) { tab.a11y_req = None; }
         }
     }
 
-    /// The shown page's OS snapshot now, for an action on one of its parts (an event, not a draw).
-    pub fn prepare_parts_now(&mut self, cx: &mut Cx, surface: &mut WebSurface) {
-        let Some(id) = self.active else { return };
-        if self.tabs.get(&id).is_none_or(|tab| tab.os_snapshot.is_some()) { return; }
-        let reply = self.query_tab_now(cx, surface, id, SiteQuery::A11ySnapshot { filter: Self::os_filter() }, PAGE_TIMEOUT);
-        if let (Ok(makepad_web_runtime::SiteReply::A11ySnapshot(snapshot)), Some(tab)) = (reply, self.tabs.get_mut(&id)) {
-            tab.a11y_req = None;
-            tab.os_key = tab.latest_frame.as_ref().map(site_tab::frame_key);
-            tab.os_snapshot = Some(snapshot);
-        }
-    }
-
     /// What the user did over the page.
-    pub fn input(&mut self, cx: &mut Cx, surface: &mut WebSurface, input: wt::WebInputEvent) {
+    pub fn input(&mut self, cx: &mut Cx, surface: &mut WebSurface, mut input: wt::WebInputEvent) {
+        use wt::WebInputEvent::*;
+        if matches!(input, MouseDown { .. }) { self.pressed(); }
         if let Some(id) = self.active {
-            let zoom = self.tabs.get(&id).map_or(1.0, |tab| tab.zoom);
+            let Some(tab) = self.tabs.get_mut(&id) else { return };
+            let zoom = tab.zoom;
+            let down = matches!(input, MouseDown { .. });
+            let target = match &mut input {
+                Wheel { x, y, dx, dy } => return self.wheel_scroll(cx, surface, *x, *y, *dx, *dy),
+                MouseMove { x, y } | MouseDown { x, y, .. } | MouseUp { x, y, .. } => {
+                    let hit = surface.hit_surface(wt::Point::new(*x, *y)).and_then(|h| tab.pointer_target(h));
+                    let target = hit.map(|(wire, _)| wire);
+                    if down { tab.focused_surface = target; }
+                    if target != tab.hovered_surface {
+                        if let Some(old) = tab.hovered_surface.and_then(|w| tab.embedded.get_mut(&w)) { old.input(MouseLeave); }
+                        tab.hovered_surface = target;
+                    }
+                    if let Some((_, p)) = hit { (*x, *y) = (p.x, p.y); }
+                    target
+                }
+                MouseLeave => tab.hovered_surface.take(),
+                Resize { .. } => None,
+                _ => tab.focused_surface,
+            };
+            if let Some(child) = target.and_then(|w| tab.embedded.get_mut(&w)) { return child.input(input); }
             self.command(cx, surface, id, wt::PageCommand::Input(crate::zoom::unzoom_input(input, zoom)));
         }
     }
@@ -481,6 +723,7 @@ impl NativeBackend {
     /// (`displayed_scroll`), and the site, acknowledging it in a frame, the rest.
     pub fn scroll_page_to(&mut self, cx: &mut Cx, surface: &mut WebSurface, x: f32, y: f32) {
         let Some(id) = self.active else { return };
+        if self.scene_scroll_to(cx, surface, id, wt::Point::new(x, y)) { return; }
         let zoom = self.tabs.get(&id).map_or(1.0, |tab| tab.zoom);
         let c = surface.compositor();
         let (target, view) = match c.committed.as_ref() {
@@ -500,38 +743,128 @@ impl NativeBackend {
     }
 
     /// A wheel over the shown page, in surface points. The compositor scrolls the shown list
-    /// by itself, in this event, when no wheel listener may cancel the wheel and no inner
-    /// scroller takes it, and tells the site the new scroll; past the covered rectangle it
+    /// by itself, in this event, when no wheel listener may cancel the wheel and the
+    /// scroll chain is covered, and tells the site the new offsets. Past the covered rectangle it
     /// shows what it has and asks the site for the rest; else the page takes the wheel,
     /// numbered (`pending_wheel_seq`) so wheels over inner scrollers wait for it to be taken in.
     /// O(wheel regions + fixed and sticky boxes); never waits on the site.
     pub fn wheel_scroll(&mut self, cx: &mut Cx, surface: &mut WebSurface, x: f32, y: f32, dx: f32, dy: f32) {
+        self.wheel_step(cx, surface, x, y, dx, dy, Some(wt::Point::new(dx, dy)));
+    }
+
+    /// [`Self::wheel_scroll`] by one step of a smooth glide. The page's passive listeners hear
+    /// `heard` (surface points): the whole notch the step starts, or nothing for a later step,
+    /// which leaves the site's wheel transaction as it was.
+    pub(crate) fn wheel_step(&mut self, cx: &mut Cx, surface: &mut WebSurface, x: f32, y: f32, dx: f32, dy: f32, heard: Option<wt::Point>) {
         let Some(id) = self.active else { return };
-        let zoom = self.tabs.get(&id).map_or(1.0, |tab| tab.zoom);
+        let Some(tab) = self.tabs.get_mut(&id) else { return };
+        let at = wt::Point::new(x, y);
+        let point = wt::Point::new(x / tab.zoom, y / tab.zoom);
+        let c = surface.compositor_mut();
+        if !c.begin_wheel(std::time::Instant::now()) { tab.wheel_site = None; }
+        let held = c.cancelable_wheel == Some(point);
+        if !held { c.cancelable_wheel = None; }
+        if !held && surface.hit_surface(at).is_some_and(|hit| tab.embedded_wheel(hit, at, dx, dy)) {
+            return;
+        }
+        // Only a physical wheel targeted at the parent can start its
+        // transaction. A child's chained remainder also uses root_wheel.
+        let site = if heard.is_some() { tab.wheel_site.take() } else { tab.wheel_site };
+        let dispatch = if site != Some((wt::SurfaceId::LOCAL, point)) { WheelDispatch::Start }
+            else { WheelDispatch::continuation(tab.wheel_coalescing()) };
+        let before = surface.compositor().pending_wheel_seq;
+        self.root_wheel(cx, surface, x, y, dx, dy, dispatch, heard);
+        let c = surface.compositor_mut();
+        if c.pending_wheel_seq <= before { return; }
+        let Some(tab) = self.tabs.get(&id) else { return };
+        let cancelable = held || if let Some(view) = tab.scene.as_ref().filter(|v| v.shows()) {
+            view.compositor().culler().scene().wheel_regions.iter().any(|r| r.handling == wt::WheelHandling::Cancelable)
+        } else {
+            tab.latest_frame.as_ref().is_some_and(|f| !f.non_passive_wheel_rects.is_empty())
+        };
+        if cancelable { c.cancelable_wheel = Some(point); }
+    }
+
+    pub(crate) fn resize_pending(&self) -> bool {
+        self.active.and_then(|id| self.tabs.get(&id)).is_some_and(NativeTab::resize_pending)
+    }
+
+    /// A wheel the shown page's root document places, `heard` by its passive listeners (see
+    /// [`Self::wheel_step`]).
+    fn root_wheel(&mut self, cx: &mut Cx, surface: &mut WebSurface, x: f32, y: f32, dx: f32, dy: f32, dispatch: WheelDispatch, heard: Option<wt::Point>) {
+        let Some(id) = self.active else { return };
+        let Some(zoom) = self.tabs.get(&id).filter(|tab| tab.latest_frame.is_some()).map(|tab| tab.zoom) else { return };
         let (x, y, dx, dy) = (x / zoom, y / zoom, dx / zoom, dy / zoom);
-        let sent = surface.compositor().latest_scroll_seq;
-        match surface.apply_compositor_scroll(cx, x, y, dx, dy, zoom) {
-            CompositorScrollResult::AsyncShifted { scroll_seq, target, needs_refill } => {
+        let heard = heard.map(|h| wt::Point::new(h.x / zoom, h.y / zoom));
+        let c = surface.compositor();
+        let sent = c.latest_scroll_seq;
+        let pending = c.committed.as_ref().is_some_and(|f| f.ack_wheel_seq < c.pending_wheel_seq);
+        // A pending reflow can move a cancelable listener or change the
+        // scroll chain. Let the site hit-test after its queued Resize.
+        let result = if self.resize_pending() || surface.compositor().in_wheel_transaction(wt::Point::new(x, y)) {
+            surface.compositor_mut().fallback_scroll_hits += 1;
+            CompositorScrollResult::FallbackToSite { reason: ScrollFallbackReason::CannotShift }
+        } else {
+            if self.scene_wheel(cx, surface, id, wt::Point::new(x, y), wt::Point::new(dx, dy), dispatch, heard) { return; }
+            surface.apply_compositor_scroll(cx, x, y, dx, dy, zoom)
+        };
+        if let Some(heard) = heard.filter(|_| !pending && matches!(result, CompositorScrollResult::AsyncShifted { .. }
+            | CompositorScrollResult::FallbackToSite { reason: ScrollFallbackReason::OutsideOverscan { .. } })
+            && self.tabs.get(&id).and_then(|tab| tab.latest_frame.as_ref()).is_some_and(|f| f.observes_wheel)) {
+            self.send_wheel(cx, surface, id, None, wt::Point::new(x, y), heard, dispatch, None);
+        }
+        match result {
+            CompositorScrollResult::AsyncShifted { scroll_seq, target, needs_refill } if !pending => {
                 self.invalidate_parts(id);
                 self.note_view_scroll(id, target);
-                if scroll_seq != sent {
-                    let nav_epoch = surface.compositor().current_nav_epoch;
-                    self.send_tab(cx, surface, id, |tab_id| SiteCommand::SyncScroll { tab_id, nav_epoch, scroll_seq, x: target.x, y: target.y });
+                let (nav_epoch, doc_incarnation) = surface.compositor().document();
+                let layers: Vec<_> = surface.compositor_mut().take_scroll_updates()
+                    .map(|(node, p)| (node.0, p.x, p.y)).collect();
+                if !layers.is_empty() {
+                    let root = (scroll_seq != surface.compositor().layers.scroll_seq).then_some(target);
+                    self.send_tab(cx, surface, id, |tab_id| SiteCommand::SyncLayerScrolls {
+                        tab_id, nav_epoch, doc_incarnation, scroll_seq, root, layers,
+                    });
+                } else if scroll_seq != sent {
+                    self.send_tab(cx, surface, id, |tab_id| SiteCommand::SyncScroll { tab_id, nav_epoch, doc_incarnation, scroll_seq, x: target.x, y: target.y });
                 }
                 if needs_refill { self.offer_render(cx, surface, id, self.last_vsync_ns); }
             }
-            CompositorScrollResult::FallbackToSite { reason: ScrollFallbackReason::OutsideOverscan { target, .. } } => {
+            CompositorScrollResult::FallbackToSite { reason: ScrollFallbackReason::OutsideOverscan { target, .. } } if !pending => {
                 self.invalidate_parts(id);
                 self.scroll_page_to(cx, surface, target.x, target.y);
             }
-            CompositorScrollResult::FallbackToSite { .. } => {
+            _ => {
                 self.invalidate_parts(id);
+                // A wheel still at the site can move the root before this
+                // one. Show the list's prediction but send a relative wheel.
+                let prediction = if let CompositorScrollResult::AsyncShifted { scroll_seq, target, .. } = result {
+                    self.note_view_scroll(id, target);
+                    (scroll_seq != sent).then_some((scroll_seq, target))
+                } else { None };
                 let c = surface.compositor_mut();
                 c.pending_wheel_seq += 1;
+                if let Some(view) = self.tabs.get_mut(&id).and_then(|tab| tab.scene.as_mut()) { view.share_numbering(c); }
                 let wheel_seq = c.pending_wheel_seq;
-                self.send_tab(cx, surface, id, |tab_id| SiteCommand::Wheel { tab_id, wheel_seq, x, y, dx, dy });
+                self.send_wheel(cx, surface, id, Some(wheel_seq), wt::Point::new(x, y), wt::Point::new(dx, dy), dispatch, prediction);
             }
         }
+    }
+
+    /// A numbered wheel awaits the page's decision. A passive notification
+    /// precedes the compositor's offset update so the site hit-tests at the
+    /// pre-scroll position. Both target the document on screen.
+    fn send_wheel(&mut self, cx: &mut Cx, surface: &mut WebSurface, id: TabId, seq: Option<u64>, at: wt::Point, delta: wt::Point,
+        dispatch: WheelDispatch, prediction: Option<(u64, wt::Point)>) {
+        let Some(tab) = self.tabs.get_mut(&id) else { return };
+        let Some(frame) = tab.latest_frame.as_ref() else { return };
+        if !dispatch.is_chained() { tab.wheel_site = Some((wt::SurfaceId::LOCAL, at)); }
+        let (nav_epoch, doc_incarnation) = (frame.nav_epoch, frame.doc_incarnation);
+        let (x, y, dx, dy) = (at.x, at.y, delta.x, delta.y);
+        self.send_tab(cx, surface, id, |tab_id| match seq {
+            Some(wheel_seq) => SiteCommand::Wheel { tab_id, nav_epoch, doc_incarnation, wheel_seq, dispatch, prediction, x, y, dx, dy },
+            None => SiteCommand::ObserveWheel { tab_id, nav_epoch, doc_incarnation, dispatch, x, y, dx, dy },
+        });
     }
 
     /// Shows the shown page at `view` (CSS px, when its frame can be shifted; the compositor's
@@ -541,8 +874,8 @@ impl NativeBackend {
         if let Some(view) = view.filter(|&view| surface.shift_active_display_list(cx, view, zoom)) {
             self.note_view_scroll(id, view);
         }
-        let nav_epoch = surface.compositor().current_nav_epoch;
-        self.send_tab(cx, surface, id, |tab_id| SiteCommand::SyncScroll { tab_id, nav_epoch, scroll_seq, x: target.x, y: target.y });
+        let (nav_epoch, doc_incarnation) = surface.compositor().document();
+        self.send_tab(cx, surface, id, |tab_id| SiteCommand::SyncScroll { tab_id, nav_epoch, doc_incarnation, scroll_seq, x: target.x, y: target.y });
     }
 
     /// The scroll the shown list has now, for what is drawn over it (find matches, tools).
@@ -552,9 +885,18 @@ impl NativeBackend {
         }
     }
 
-    /// Whether the shown page wants a display frame (its animation frame or a scroll).
-    pub fn has_pending_raf(&self) -> bool {
-        self.active.and_then(|id| self.tabs.get(&id)).is_some_and(|tab| tab.needs_raf)
+    /// A site with an outstanding opportunity wakes us on its frame or ack.
+    /// Embedded sites and compositor animations can still advance independently.
+    pub fn has_pending_raf(&self, surface: &WebSurface) -> bool {
+        self.active.and_then(|id| self.tabs.get(&id)).is_some_and(|tab|
+            (tab.needs_raf && surface.compositor().in_flight_cycle.is_none()) || tab.embedded.values().any(|c| c.can_render())
+                || tab.scene.as_ref().is_some_and(|view| view.shows() && view.compositor().animation_frame_needed()))
+    }
+
+    pub fn next_video_due(&mut self) -> Option<std::time::Instant> {
+        let now_ns = wt::media::host_now_ns();
+        let due = self.tabs.get_mut(&self.active?)?.video_sources.values_mut().filter_map(|s| s.next_due_ns(now_ns, None)).min();
+        due.map(wt::media::host_instant)
     }
 
     pub fn console(&self, id: TabId) -> Option<(u64, &VecDeque<ConsoleEntry>)> {
@@ -570,8 +912,54 @@ impl NativeBackend {
         self.command(cx, surface, id, wt::PageCommand::EvalJs { id: self.next_eval, source });
     }
 
+    /// Asks the tab's page for its printable document without waiting; [`Self::take_print`]
+    /// has the answer once the site's news brought it. A later request replaces this one.
+    pub fn request_print(&mut self, cx: &mut Cx, surface: &mut WebSurface, id: TabId) -> Result<(), &'static str> {
+        let tab = self.tabs.get(&id).ok_or("No page to print")?;
+        if tab.crashed.is_some() || tab.unresponsive_ms.is_some() || tab.wire_id == 0 {
+            return Err("The page is not responding");
+        }
+        let wire_id = tab.wire_id;
+        self.next_eval += 1;
+        let marker = format!("MPPRINT {} {}", self.next_eval, crate::uptime_us());
+        let source = crate::print::extract_script(&marker);
+        self.print_pending = Some(PendingPrint { tab: id, wire_id, marker });
+        self.command(cx, surface, id, wt::PageCommand::EvalJs { id: self.next_eval, source });
+        Ok(())
+    }
+
+    /// The pending document, or why it will never come. It leaves the console's log.
+    pub fn take_print(&mut self) -> Option<Result<String, &'static str>> {
+        let pending = self.print_pending.as_ref()?;
+        let answer = match self.tabs.get_mut(&pending.tab) {
+            Some(tab) if tab.wire_id == pending.wire_id && tab.crashed.is_none() && tab.unresponsive_ms.is_none() => {
+                let at = tab.log.iter().rposition(|entry| !entry.from_page && entry.text.starts_with(&pending.marker))?;
+                let entry = tab.log.remove(at)?;
+                // The answers to requests this one replaced came first.
+                tab.log.retain(|entry| entry.from_page || !entry.text.starts_with("MPPRINT "));
+                tab.log_revision += 1;
+                Ok(entry.text.to_string())
+            }
+            _ => Err("Printing stopped: the page changed or stopped responding"),
+        };
+        self.print_pending = None;
+        Some(answer)
+    }
+
     pub(crate) fn perf_monitoring_active(&self) -> bool {
         self.inspector == Some(crate::devtools::DevToolsTab::Performance) || self.perf_hud_active
+    }
+
+    /// Whether the Network panel is open: only the shown page's answers then keep previews.
+    pub(crate) fn network_tools_open(&self) -> bool {
+        self.inspector == Some(crate::devtools::DevToolsTab::Network)
+    }
+
+    /// Tells the shown page's site whether the Network panel shows it.
+    pub(crate) fn sync_network_tools(&mut self, cx: &mut Cx, surface: &mut WebSurface) {
+        let open = self.network_tools_open();
+        let Some(id) = self.active else { return };
+        self.send_tab(cx, surface, id, |tab_id| SiteCommand::SetNetworkToolsOpen { tab_id, open });
     }
 
     /// Tells the shown page's site whether its frames carry perf samples.
@@ -584,12 +972,17 @@ impl NativeBackend {
         }
     }
 
-    /// Shows the tab: its pictures, frame and cursor move into the surface.
+    /// Shows the tab: its pictures, frame and cursor move into the surface. The tab left behind
+    /// hibernates: its pictures that decode again leave the GPU (the first paint after it is
+    /// shown again restores them), and its site drops its frame caches and collects its heap.
     pub fn show(&mut self, cx: &mut Cx, surface: &mut WebSurface, id: Option<TabId>) {
         let id = id.filter(|id| self.tabs.contains_key(id));
         if id == self.active {
             return;
         }
+        self.deferred_render = None;
+        #[cfg(feature = "web-ai")]
+        self.set_live_captions(cx, false);
         // The one surface paints every tab, and a static page paints once: without this the
         // layer textures of the tab left behind stay until some later paint trims them.
         surface.release_layers(cx);
@@ -599,32 +992,45 @@ impl NativeBackend {
             // The tab takes its list back (the surface held the only one) and its compositor,
             // with any render cycle still out: the site answers it, hidden or not.
             old.display_list = surface.display_list().cloned();
+            if let Some(view) = &mut old.scene { view.release(); }
             std::mem::swap(surface.compositor_mut(), &mut old.compositor);
+            old.compositor.cancelable_wheel = None;
+            old.wheel_site = None;
             std::mem::swap(surface.resources(), &mut old.resources);
+            old.resources.shed_background_memory();
         }
         cx.a11y.retire_parts(self.webview_uid.0);
         self.active = id;
         self.changed = true;
-        if let Some(old_id) = old_id {
-            self.command(cx, surface, old_id, wt::PageCommand::Input(wt::WebInputEvent::MouseLeave));
-            self.send_tab(cx, surface, old_id, |tab_id| SiteCommand::SetVisible { tab_id, visible: false });
-            self.send_tab(cx, surface, old_id, |tab_id| SiteCommand::SetPerfMonitoring { tab_id, enabled: false });
-        }
-        let monitoring = self.perf_monitoring_active();
-        let Some(tab) = id.and_then(|id| self.tabs.get_mut(&id)) else {
+        if let Some(tab) = id.and_then(|id| self.tabs.get_mut(&id)) {
+            std::mem::swap(surface.resources(), &mut tab.resources);
+            std::mem::swap(surface.compositor_mut(), &mut tab.compositor);
+            surface.set_cursor(tab.cursor);
+            let list = tab.display_list.take();
+            if !tab.show_scene_on(cx, surface) {
+                match list {
+                    Some(list) => surface.set_display_list_with_gen(cx, list, tab.structure_gen(), tab.zoom),
+                    None => surface.clear_display_list(cx),
+                }
+            }
+        } else {
             surface.clear_display_list(cx);
             *surface.compositor_mut() = Default::default();
             surface.set_cursor(wt::CursorKind::Default);
-            return;
-        };
-        std::mem::swap(surface.resources(), &mut tab.resources);
-        std::mem::swap(surface.compositor_mut(), &mut tab.compositor);
-        surface.set_cursor(tab.cursor);
-        match tab.display_list.take() {
-            Some(list) => surface.set_display_list_with_gen(cx, list, tab.structure_gen(), tab.zoom),
-            None => surface.clear_display_list(cx),
         }
+        if let Some(old_id) = old_id {
+            if let Some(tab) = self.tabs.get_mut(&old_id) { for child in tab.embedded.values_mut() { child.set_visible(false); } }
+            self.command(cx, surface, old_id, wt::PageCommand::Input(wt::WebInputEvent::MouseLeave));
+            self.send_tab(cx, surface, old_id, |tab_id| SiteCommand::SetVisible { tab_id, visible: false });
+            self.send_tab(cx, surface, old_id, |tab_id| SiteCommand::SetPerfMonitoring { tab_id, enabled: false });
+            self.send_tab(cx, surface, old_id, |tab_id| SiteCommand::SetNetworkToolsOpen { tab_id, open: false });
+            self.send_tab(cx, surface, old_id, |tab_id| SiteCommand::HibernateTab { tab_id });
+        }
+        let (monitoring, network) = (self.perf_monitoring_active(), self.network_tools_open());
         if let Some(new_id) = id {
+            if let Some(tab) = self.tabs.get_mut(&new_id) { for child in tab.embedded.values_mut() { child.set_visible(true); } }
+            // Before the page hears it is visible: its `visibilitychange` handlers' loads see the panel.
+            self.send_tab(cx, surface, new_id, |tab_id| SiteCommand::SetNetworkToolsOpen { tab_id, open: network });
             self.send_tab(cx, surface, new_id, |tab_id| SiteCommand::SetVisible { tab_id, visible: true });
             self.send_tab(cx, surface, new_id, |tab_id| SiteCommand::SetPerfMonitoring { tab_id, enabled: monitoring });
         }
@@ -632,23 +1038,54 @@ impl NativeBackend {
 
     /// Closes the tab's page; its site's thread ends with its last tab, off the UI thread.
     pub fn close(&mut self, cx: &mut Cx, surface: &mut WebSurface, id: TabId) {
+        #[cfg(feature = "web-ai")]
+        if self.active == Some(id) { self.set_live_captions(cx, false); }
+        use makepad_web_runtime::{TabHandle, PopupAction};
+        if let Some((opener, proxy)) = self.group(id).opener(TabHandle(id.0)) {
+            let origin = self.tab_origin(id).unwrap_or_default();
+            self.send_tab(cx, surface, TabId(opener.0), |tab_id| SiteCommand::Popup {
+                tab_id, proxy, origin, action: PopupAction::Close,
+            });
+        }
+        self.leave_group(id);
         if self.active == Some(id) {
             self.show(cx, surface, None);
         }
-        self.unplace(cx, id);
+        self.unplace(cx, surface, id);
         if let Some(mut tab) = self.tabs.remove(&id) {
             tab.resources.clear_with_cx(cx);
         }
+        self.drop_parked_tab(cx, id);
         (self.tab_urls.remove(&id), self.favicon_origins.remove(&id));
-        self.replies.retain(|_, tab| *tab != id);
+    }
+
+    /// Windowed hosts know the page's actual size and scale only at the first draw.
+    pub fn wait_for_first_viewport(&mut self) {
+        self.viewport = None;
     }
 
     /// Tells the shown page the size of the page area, before it is drawn.
     pub fn sync_viewport(&mut self, cx: &mut Cx, surface: &mut WebSurface, size: Vec2d, dpi: f64) {
-        let viewport = (size.x as f32, size.y as f32, dpi as f32);
-        self.viewport = Some(viewport);
+        let (width, height, dpi) = (size.x as f32, size.y as f32, dpi as f32);
+        let mut raw = self.viewport.unwrap_or(FALLBACK_VIEWPORT);
+        if width.is_finite() && width > 0. && height.is_finite() && height > 0. {
+            (raw.0, raw.1) = (width, height);
+        }
+        if dpi.is_finite() && dpi > 0. { raw.2 = dpi; }
+        if self.viewport.replace(raw).is_none() {
+            // PlaceTab always leads the queue for a new wire, including for background tabs.
+            for tab in self.tabs.values_mut() {
+                if let Some(SiteCommand::PlaceTab { viewport, dpi, .. }) = tab.retry.front_mut() {
+                    let (w, h, scale) = crate::zoom::page_viewport(raw, tab.zoom);
+                    *viewport = wt::Size::new(w, h);
+                    *dpi = scale;
+                    tab.viewport = Some((w, h, scale));
+                }
+            }
+            self.retry_sends(surface);
+        }
         let Some(id) = self.active else { return };
-        self.tell_viewport(cx, surface, id, viewport);
+        self.tell_viewport(cx, surface, id, raw);
     }
 
     /// The tab's page is told the area of `raw` (points, density), divided by its zoom.
@@ -660,6 +1097,7 @@ impl NativeBackend {
         }
         tab.viewport = Some(viewport);
         let (width, height, dpi) = viewport;
+        for child in tab.embedded.values_mut() { child.resize(None, dpi); }
         self.send_tab(cx, surface, id, |tab_id| SiteCommand::Resize { tab_id, width, height, dpi });
     }
 
@@ -679,8 +1117,8 @@ impl NativeBackend {
         model.title = tab.chrome.title.clone();
         model.loading = tab.loading() || tab.unresponsive_ms.is_some();
         model.nav_generation = tab.nav_generation;
-        model.can_go_back = tab.chrome.can_go_back;
-        model.can_go_forward = tab.chrome.can_go_forward;
+        model.can_go_back = tab.history.can_go_back();
+        model.can_go_forward = tab.history.can_go_forward();
         model.capture = tab.capture;
         model.muted = tab.muted;
         model.favicon = tab.favicon.clone();
@@ -693,12 +1131,9 @@ impl NativeBackend {
     }
 
     fn tab_audio(&self, tab: &NativeTab) -> TabAudio {
-        let (policy, store) = (self.web_audio.0, &self.web_audio.1);
-        let url = tab.url();
-        let allowed = canonical_origin(url).is_some_and(|origin| store.is_allowed(policy, &origin));
         // Without the engine there is no WebAudio to switch; mute still silences media elements.
-        let policy = if cfg!(feature = "audio") { policy } else { wt::WebAudioPolicy::Disabled };
-        TabAudio::new(policy, allowed, url, tab.muted).with_activity(tab.audio)
+        let policy = if cfg!(feature = "audio") { self.web_audio.0 } else { wt::WebAudioPolicy::Disabled };
+        TabAudio::new(policy, &self.web_audio.1, tab.url(), tab.muted).with_activity(tab.audio)
     }
 
     /// The tab's camera / microphone use, waiting prompt and sound, for the chrome.
@@ -711,20 +1146,50 @@ impl NativeBackend {
 
     /// The person's answer to the tab's camera / microphone prompt, for every request it shows.
     pub fn respond_media_permission(&mut self, cx: &mut Cx, surface: &mut WebSurface, id: TabId, choice: PromptChoice) {
+        let Some((prompt, prompt_wire)) = self.take_prompt(cx, surface, id) else { return };
         let Some(tab) = self.tabs.get_mut(&id) else { return };
-        let Some(prompt) = tab.prompt.take() else { return };
-        let prompt_wire = std::mem::take(&mut tab.prompt_wire);
-        // Only apply the decision if the tab is still on the same placement and origin as the prompt.
-        let same_doc = tab.wire_id != 0 && tab.wire_id == prompt_wire
-            && canonical_origin(tab.url()).as_deref() == Some(prompt.origin.as_str());
-        if same_doc {
-            prompt.decisions(choice).into_iter().for_each(|decision| self.command(cx, surface, id, decision));
+        // The placement owns the request IDs. The runtime binds each one to
+        // the requesting frame's origin and checks its live document token.
+        if tab.wire_id == 0 || prompt_wire == 0 { return; }
+        let Ok(frame) = makepad_web_net::Url::parse(&prompt.origin) else { return };
+        if frame.origin().to_string() != prompt.origin { return; }
+        if tab.wire_id == prompt_wire {
+            for decision in prompt.decisions(choice) { self.command(cx, surface, id, decision); }
+        } else if !tab.embedded.get_mut(&wt::SurfaceId(prompt_wire)).is_some_and(|child| child.answer_media(&prompt, choice)) {
+            return;
         }
         if choice == PromptChoice::Dismiss {
             // Esc refuses these requests and remembers nothing: the next one asks again.
             self.rtc.1.forget_denied(&prompt.origin, prompt.audio, prompt.video);
         }
+    }
+
+    /// Tells the page that asked of the card the tab shows now, so that it is in its snapshots.
+    pub(crate) fn announce_prompt(&mut self, cx: &mut Cx, surface: &mut WebSurface, id: TabId) {
+        self.invalidate_parts(id);
+        let Some(tab) = self.tabs.get(&id) else { return };
+        let Some(prompt) = &tab.prompt else { return };
+        let document = tab.history.current().map_or(tab.documents, |entry| entry.document);
+        for prompt in prompt.notices() {
+            self.send_query(cx, surface, id, 0, SiteQuery::A11yRegisterPermissionPrompt { prompt, document });
+        }
+    }
+
+    /// Takes the tab's card down, and out of its page's snapshots with it. Every way a card goes
+    /// while its page lives on ends here. Also the placement that asked.
+    pub(crate) fn take_prompt(&mut self, cx: &mut Cx, surface: &mut WebSurface, id: TabId) -> Option<(MediaPrompt, u64)> {
+        let tab = self.tabs.get_mut(&id)?;
+        let prompt = tab.prompt.take()?;
+        let wire = std::mem::take(&mut tab.prompt_wire);
+        let placed = wire != 0 && (wire == tab.wire_id || tab.embedded.contains_key(&wt::SurfaceId(wire)));
         self.changed = true;
+        self.invalidate_parts(id);
+        if placed {
+            for notice in prompt.notices() {
+                self.send_query(cx, surface, id, 0, SiteQuery::A11yClearPermissionPrompt { prompt_id: notice.prompt_id });
+            }
+        }
+        Some((prompt, wire))
     }
 
     /// Stop & revoke: the tab's capture ends at once (the camera light goes off) and its site's
@@ -765,6 +1230,10 @@ impl NativeBackend {
 
     /// Device lists, OS permission answers and the capture handles' queued ops, on the UI thread.
     pub fn media_event(&mut self, cx: &mut Cx, surface: &mut WebSurface, event: &Event) {
+        #[cfg(feature = "web-ai")]
+        if self.captions.is_some() && matches!(event, Event::Signal | Event::Draw(_)) {
+            self.update_live_captions(cx);
+        }
         if let Event::AudioDevices(ev) = event {
             select_audio_output_devices(cx, ev, &mut self.last_audio_outputs);
         }
@@ -886,7 +1355,7 @@ mod audio_output_tests {
         cx.init_cx_os();
         let app = cx.with_vm(|vm| crate::App::from_script_mod(vm, <crate::App as AppMain>::script_mod));
         app.with_webview(&mut cx, |cx, view| {
-            let mut native = NativeBackend::new_with_profile_dir(view.widget_uid(), false, None);
+            let mut native = NativeBackend::new(view.widget_uid(), false, Default::default());
             assert_eq!(native.web_audio.0, wt::WebAudioPolicy::PromptPerOrigin);
             assert!(native.web_audio.1.default_allow());
             assert!(native.web_audio.1.is_allowed(native.web_audio.0, "https://a.test"));
@@ -901,3 +1370,89 @@ mod tests;
 #[cfg(test)]
 #[path = "site_transport_tests.rs"]
 mod site_transport_tests;
+
+#[test]
+fn incognito_browses_in_memory_and_discards_the_session() {
+    use crate::persist::TestProfile;
+    use makepad_web_net::{FetchRequest, MockTransport, NetLimits, RawHttpResponse, SharedFetchClient, Url};
+    use makepad_web_runtime::RuntimeEvent;
+    use wt::{FixedTextMeasurer, PageCommand, PageEvent};
+
+    let root = TestProfile::new("incognito");
+    std::fs::create_dir(&root.dir).unwrap();
+    // Observe even a short-lived .part or staging file removed before shutdown.
+    #[cfg(unix)]
+    let original = {
+        let dir = std::fs::File::open(&root.dir).unwrap();
+        dir.set_modified(std::time::UNIX_EPOCH + Duration::from_secs(1)).unwrap();
+        dir.metadata().unwrap().modified().unwrap()
+    };
+    let cx = Cx::new(Box::new(|_, _| {}));
+    let url = Url::parse("https://private.example/").unwrap();
+    let mut persistent_writes = 0;
+    for first in [true, false] {
+        let writer = Arc::new(ProfileWriter::start_mode(&cx, Some(root.dir.clone()), true));
+        let backend = NativeBackend::new(WidgetUid(1), false, writer.clone());
+        assert!(writer.dir().is_none() && backend.cookies.path().is_none() && backend.storage.path().is_none());
+        assert!(matches!(backend.profile_id.0, StorageNamespace::Transient(_)));
+        let mut history = crate::history_store::HistoryStore::load(writer.file("history.json"));
+        assert!(history.entries().is_empty());
+        assert!(backend.cookies.lock().unwrap().cookie_header(&url).is_empty());
+        let mut config = backend.services().config;
+        config.shared_storage = Some(backend.storage.clone());
+        let (wake, ready) = std::sync::mpsc::sync_channel(1);
+        config.wake = Some(Arc::new(move || { let _ = wake.try_send(()); }));
+        let mut page = PageSession::with_transport(wt::Size::new(600., 400.), config, MockTransport::default());
+        let script = if first { r#"
+            document.cookie = 'mode=private; Secure; Max-Age=600';
+            localStorage.setItem('test', 'memory');
+            const cache = await caches.open('private');
+            await cache.put('/entry', new Response('body'));
+            document.title = [document.cookie, localStorage.test, await (await cache.match('/entry')).text()].join('/');
+        "# } else { r#"
+            document.title = [document.cookie, localStorage.length, await caches.has('private')].join('/');
+        "# };
+        page.handle_command(PageCommand::LoadHtml { base_url: url.as_str(), html: "<body>".into() }, &mut FixedTextMeasurer);
+        let source = format!("(async () => {{ {script} }})().then(() => console.log('private-ready'), e => console.error(e.name + ': ' + e.message))");
+        let mut events = page.handle_command(PageCommand::EvalJs { id: 1, source }, &mut FixedTextMeasurer);
+        // Document load completion does not cover the cache worker. Follow
+        // the page's wakeups until the last read promise settles.
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        'waiting: loop {
+            for event in events {
+                match event {
+                    RuntimeEvent::Page(PageEvent::Console { message, .. }) if message == "private-ready" => break 'waiting,
+                    RuntimeEvent::Page(PageEvent::Console { level, message }) if level >= 3 => panic!("{message}"),
+                    RuntimeEvent::Page(PageEvent::EvalResult { ok: false, value, .. }) => panic!("{value}"),
+                    _ => {}
+                }
+            }
+            let left = deadline.saturating_duration_since(std::time::Instant::now());
+            assert!(!left.is_zero() && ready.recv_timeout(left).is_ok(), "private page did not finish");
+            events = page.poll(&mut FixedTextMeasurer);
+        }
+        assert_eq!(page.title(), if first { "mode=private/memory/body" } else { "/0/false" });
+        let mut transport = MockTransport::default();
+        let mut response = RawHttpResponse::new(200, b"private".to_vec());
+        response.headers.push(("Cache-Control".into(), "max-age=300".into()));
+        transport.insert("GET", &url, response);
+        let client = SharedFetchClient::with_cookies_and_profile(transport, NetLimits::default(),
+            backend.cookies.clone(), Default::default());
+        assert_eq!(client.cache_stats().entries, 0);
+        if first {
+            history.record(&url.as_str(), page.title(), 1);
+            assert_eq!(history.entries()[0].title, page.title());
+            for _ in 0..2 {
+                assert_eq!(client.fetch(FetchRequest::get(url.clone())).unwrap().body, b"private");
+            }
+            assert_eq!(client.transport.requests().len(), 1);
+            assert_eq!(client.cache_stats().hits, 1);
+        }
+        writer.finish();
+        drop((page, history, client, backend, writer));
+        persistent_writes += std::fs::read_dir(&root.dir).unwrap().count();
+        #[cfg(unix)]
+        { persistent_writes += usize::from(root.dir.metadata().unwrap().modified().unwrap() != original); }
+    }
+    assert_eq!(persistent_writes, 0);
+}

@@ -56,16 +56,10 @@ fn build(engine: &StyleEngine, n: &N, parent: Option<&ComputedStyle>) -> LayoutI
             LayoutInputNode::Element {
                 id: LayoutNodeId(*id),
                 tag: (*t).into(),
-                style,
+                style: style.into(),
                 children,
                 table_span: TableSpan::ONE,
-                intrinsic_size: None,
-                natural: None,
-                image: None,
-                svg: None,
-                canvas: None,
-            video: None,
-                form: None,
+                replaced: Default::default(),
                 marker: None,
             }
         }
@@ -489,12 +483,12 @@ fn block_in_inline_wrapper_preserves_opacity_zindex_and_filter() {
     let wrap1_idx = tree.nodes[blk1_idx].parent.expect("opacity wrapper parent");
     assert_ne!(wrap1_idx, root_idx, "block should be wrapped by anonymous ib wrapper");
     assert!(tree.nodes[wrap1_idx].id.is_none());
-    assert_near(tree.nodes[wrap1_idx].style.box_style.opacity, 0.5, "ib wrapper inherits opacity");
+    assert_near(tree.nodes[wrap1_idx].style.box_style.fx.opacity, 0.5, "ib wrapper inherits opacity");
 
     let blk2_idx = tree.index_of(LayoutNodeId(5)).unwrap();
     let wrap2_idx = tree.nodes[blk2_idx].parent.expect("z-index wrapper parent");
     assert_ne!(wrap2_idx, root_idx, "block should be wrapped by anonymous ib wrapper");
     assert!(tree.nodes[wrap2_idx].id.is_none());
-    assert_eq!(tree.nodes[wrap2_idx].style.box_style.z_index, Some(7));
+    assert_eq!(tree.nodes[wrap2_idx].style.box_style.pos.z_index, Some(7));
     assert_near(bbox(&tree, 5).y, 50.0, "ib wrapper applies relative top: -50px offset");
 }

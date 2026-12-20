@@ -1,5 +1,6 @@
 //! Zero-allocation iterative radix-2 Cooley-Tukey FFT (`2..=32768`) and W3C Blackman window.
 
+use crate::detmath::DetMath;
 use std::f64::consts::PI;
 
 /// Precomputed radix-2 Cooley-Tukey FFT plan.
@@ -39,8 +40,8 @@ impl FftPlan {
         let step = 2.0 * PI / (size as f64);
         for k in 0..half {
             let angle = step * (k as f64);
-            cos_tab.push(angle.cos() as f32);
-            sin_tab.push(angle.sin() as f32);
+            cos_tab.push(angle.det_cos() as f32);
+            sin_tab.push(angle.det_sin() as f32);
         }
         Some(Self {
             size,
@@ -125,7 +126,7 @@ pub fn apply_blackman_window(samples: &mut [f32]) {
     let inv_n = 1.0 / (n as f64);
     for (i, s) in samples.iter_mut().enumerate() {
         let x = 2.0 * PI * (i as f64) * inv_n;
-        let w = A0 - A1 * x.cos() + A2 * (2.0 * x).cos();
+        let w = A0 - A1 * x.det_cos() + A2 * (2.0 * x).det_cos();
         *s = (*s as f64 * w) as f32;
     }
 }

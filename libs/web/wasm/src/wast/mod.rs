@@ -6,7 +6,7 @@
 //! ordinary invocations after `link` and `initialize`.
 //!
 //! Text-level errors are reported as [`WatError::Malformed`]; text the encoder does not
-//! implement (GC type definitions and instructions, exceptions, threads) is reported as
+//! implement (such as threads) is reported as
 //! [`WatError::Unsupported`] and never counts as a pass.
 
 pub mod lexer;

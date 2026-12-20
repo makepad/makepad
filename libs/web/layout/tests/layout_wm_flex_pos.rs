@@ -82,11 +82,15 @@ fn positioned_insets_and_sticky_constraints_follow_the_containing_block() {
         ("position:absolute;inset:10px;width:40px;height:20px;align-self:end;justify-self:start;writing-mode:horizontal-tb", ""),
         ("position:sticky;inset:30px;width:140px;height:100px;align-self:center", ""),
     ]);
-    assert_eq!(rect(&tree, 1), Rect::new(-110., 210., 40., 20.), "justify-self acts on Y and align-self on X");
+    let cb = rect(&tree, 0);
+    assert_eq!(cb, Rect::new(-120., -120., 300., 240.), "both start edges meet the viewport in vertical-rl RTL");
+    let abs = rect(&tree, 1);
+    assert_eq!(Rect::new(abs.x - cb.x, abs.y - cb.y, abs.width, abs.height), Rect::new(10., 210., 40., 20.),
+        "justify-self acts on Y and align-self on X");
     let idx = tree.index_of(LayoutNodeId(2)).unwrap();
     let r = rect(&tree, 2);
     let shift = tree.sticky_offset(idx);
-    assert_eq!(Point::new(r.x + shift.x, r.y + shift.y), Point::new(10., 0.), "the right and bottom constraints win inside the viewport");
+    assert_eq!(Point::new(r.x + shift.x, r.y + shift.y), Point::new(10., -10.), "the right and bottom constraints win inside the viewport");
 }
 
 #[test]

@@ -6,7 +6,7 @@ use super::{arg, getter, methods};
 use crate::error::{ErrorKind, JsResult};
 use crate::object::{ObjectKind, PropFlags};
 use crate::regexp::compile;
-use crate::value::{is_js_whitespace, JsValue};
+use crate::value::{is_js_whitespace, JsValue, StrId};
 use crate::vm::{JsContext, LegacyMatch, NativeCallback, Vm};
 use std::fmt::Write;
 
@@ -70,22 +70,28 @@ fn escape(cx: &mut JsContext, _: JsValue, a: &[JsValue]) -> JsResult<JsValue> {
     Ok(cx.vm.new_string(&out))
 }
 
-/// Notes a successful built-in match of `string` by `regexp` for the legacy
-/// static properties. A RegExp whose prototype is not `%RegExp.prototype%`
-/// invalidates them instead (the proposal flags the object at construction
-/// by `new.target`). Cost: at most 11 span writes into a reused `Vec`.
-pub(super) fn record(vm: &mut Vm, regexp: JsValue, string: JsValue, captures: &[Option<(usize, usize)>]) {
-    let own = regexp.as_obj().is_some_and(|o| vm.heap.obj(o).proto() == Some(vm.realm.regexp_proto));
-    vm.realm.regexp_legacy_valid = own;
-    let (true, Some(text)) = (own, string.as_str_id()) else { return };
-    let mut spans = vm.realm.regexp_last.take().map_or_else(Vec::new, |last| last.spans);
-    spans.clear();
-    let narrow = |span: &Option<(usize, usize)>| span.map(|(lo, hi)| (lo as u32, hi as u32));
-    spans.extend(captures.iter().take(10).map(narrow));
-    if captures.len() > 10 {
-        spans.push(captures.last().and_then(|s| narrow(s)));
+fn empty_record(text: StrId) -> LegacyMatch {
+    LegacyMatch { input: text, text, spans: [None; 11], span_count: 0 }
+}
+
+/// A successful match by a subclass invalidates the legacy statics.
+pub(super) fn record(vm: &mut Vm, regexp: JsValue, string: JsValue) {
+    if vm.heap.obj(regexp.as_obj().unwrap()).proto() != Some(vm.realm.regexp_proto) {
+        vm.realm.regexp_legacy_valid = false;
+        return;
     }
-    vm.realm.regexp_last = Some(LegacyMatch { input: text, text, spans });
+    record_plain(vm,string.as_str_id().unwrap());
+}
+
+#[inline]
+pub(super) fn record_plain(vm: &mut Vm, text: StrId) {
+    vm.realm.regexp_legacy_valid = true;
+    let last = vm.realm.regexp_last.get_or_insert_with(|| empty_record(text));
+    last.input = text;
+    last.text = text;
+    let spans = vm.regexp_scratch.captures.legacy();
+    last.span_count = spans.len() as u8;
+    last.spans[..spans.len()].copy_from_slice(spans);
 }
 
 /// The receiver of a legacy static accessor must be `%RegExp%` itself.
@@ -107,15 +113,16 @@ fn legacy<const N: usize>(cx: &mut JsContext, this: JsValue, _: &[JsValue]) -> J
     if N == 0 {
         return Ok(JsValue::from_str_id(last.input));
     }
-    let Some((start, end)) = last.spans.first().copied().flatten() else { return Ok(cx.vm.new_string("")) };
+    let spans = &last.spans[..last.span_count as usize];
+    let Some((start, end)) = spans.first().copied().flatten() else { return Ok(cx.vm.new_string("")) };
     let text = OwnedInput::from_str_id(cx.vm, last.text);
     let input = text.as_input();
     let span = match N {
         1 => Some((start, end)),
-        2 => last.spans.last().copied().flatten().filter(|_| last.spans.len() > 1),
+        2 => spans.last().copied().flatten().filter(|_| spans.len() > 1),
         3 => Some((0, start)),
         4 => Some((end, input.len() as u32)),
-        n => last.spans.get(n - 4).copied().flatten(),
+        n => spans.get(n - 4).copied().flatten(),
     };
     match span {
         Some((lo, hi)) => input.slice_value(cx.vm, lo as usize, hi as usize),
@@ -130,7 +137,7 @@ fn set_input(cx: &mut JsContext, this: JsValue, a: &[JsValue]) -> JsResult<JsVal
     let Some(input) = value.as_str_id() else { return Ok(JsValue::UNDEFINED) };
     match &mut cx.vm.realm.regexp_last {
         Some(last) => last.input = input,
-        None => cx.vm.realm.regexp_last = Some(LegacyMatch { input, text: input, spans: Vec::new() }),
+        None => cx.vm.realm.regexp_last = Some(empty_record(input)),
     }
     Ok(JsValue::UNDEFINED)
 }

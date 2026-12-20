@@ -7,16 +7,16 @@
 
 use std::collections::HashMap;
 
-use makepad_hal::types::{buffer_kind, Draw, Id as HalId, Inst};
+use makepad_hal::types::{buffer_kind, draw_ext_flags, Draw, DrawExt, Id as HalId, Inst};
 use makepad_web_types::{
     GpuBufferId, GpuBufferUsage, GpuError, GpuIndexFormat, GpuLimits, GpuPrimitiveTopology, GpuRenderPassCmd,
     GpuRenderPipelineId, GpuResourceBinding, GpuTextureId, GpuVertexBufferLayout,
 };
 
 use super::{HalSession, SessionTransport};
-use crate::bind_state::{merge_view_writes, render_binds, validate_bindings, DrawBinds, MergeBack, PassViews, ViewCharge};
+use crate::bind_state::{merge_view_writes, render_binds, validate_bindings, DrawBinds, MergeBack, PassBindings, PassViews};
 use crate::buffer::{validate_draw_bounds, validate_draw_indexed_bounds, BoundVertexBuffer, BufferEntry};
-use crate::pipeline::{build_draw_ext, PreparedDraw, RenderPipelineEntry};
+use crate::pipeline::{build_draw_ext, PreparedDraw, PreparedPass, RenderPipelineEntry};
 use crate::texture::{ensure_all_texture_mips_initialized, TextureEntry};
 use crate::vertex_repack::VaoRepackCache;
 
@@ -31,6 +31,7 @@ impl HalSession {
         buffer: GpuBufferId,
         offset: u64,
         indexed: bool,
+        allow_first_instance: bool,
     ) -> Result<Option<GpuRenderPassCmd>, GpuError> {
         let e = buffers.get(&buffer)
             .ok_or_else(|| GpuError::Validation("unknown indirect draw buffer".into()))?;
@@ -50,15 +51,15 @@ impl HalSession {
         };
         let w: Vec<u32> = bytes.chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
         let first_instance = if indexed { w[4] } else { w[3] };
-        if first_instance != 0 {
+        if first_instance != 0 && !allow_first_instance {
             return Ok(None);
         }
         Ok(Some(if indexed {
             GpuRenderPassCmd::DrawIndexed {
-                index_count: w[0], instance_count: w[1], first_index: w[2], base_vertex: w[3] as i32, first_instance: 0,
+                index_count: w[0], instance_count: w[1], first_index: w[2], base_vertex: w[3] as i32, first_instance,
             }
         } else {
-            GpuRenderPassCmd::Draw { vertex_count: w[0], instance_count: w[1], first_vertex: w[2], first_instance: 0 }
+            GpuRenderPassCmd::Draw { vertex_count: w[0], instance_count: w[1], first_vertex: w[2], first_instance }
         }))
     }
 
@@ -91,27 +92,27 @@ impl HalSession {
 
     /// Validates, repacks, and collects all draws for a render pass of `pass_samples` samples.
     #[allow(clippy::too_many_arguments)]
-    pub fn prepare_render_pass_draws(
+    pub fn prepare_render_pass_draws<'cmd>(
         &mut self,
         limits: GpuLimits,
-        charge: ViewCharge,
+        views: &mut PassViews,
         pass_samples: u32,
         draws_this_submit: &mut u32,
         render_pipelines: &HashMap<GpuRenderPipelineId, RenderPipelineEntry>,
         buffers: &mut HashMap<GpuBufferId, BufferEntry>,
         textures: &mut HashMap<GpuTextureId, TextureEntry>,
         vao_cache: &mut VaoRepackCache,
-        commands: &[GpuRenderPassCmd],
-    ) -> Result<Vec<PreparedDraw>, GpuError> {
-        let mut prepared: Vec<PreparedDraw> = Vec::new();
+        commands: &'cmd [GpuRenderPassCmd],
+    ) -> Result<PreparedPass<'cmd>, GpuError> {
+        let mut prepared = PreparedPass::default();
         let mut active_pipe: Option<GpuRenderPipelineId> = None;
         let mut bound_vbs: HashMap<u32, BoundVertexBuffer> = HashMap::new();
         let mut constant_attribs: HashMap<u32, [f32; 4]> = HashMap::new();
         let mut bound_ib: Option<(GpuBufferId, GpuIndexFormat, u64, u64)> = None;
         let (mut bound, mut epoch): (&[GpuResourceBinding], u32) = (&[], 0);
         let mut binds: Option<(GpuRenderPipelineId, u32, DrawBinds)> = None;
-        let mut views = PassViews::immediate(charge);
         let mut dynamic = DynamicState { scissor: [f32::NAN; 4], ..Default::default() };
+        vao_cache.begin_pass();
         self.render_copy_backs.clear();
         self.render_merges.clear();
 
@@ -125,17 +126,20 @@ impl HalSession {
                 epoch += 1;
                 continue;
             }
+            // How far an indirect or indexed WebGPU draw reads is in its buffers alone: past a
+            // buffer's end it is no error, and draws nothing.
+            let lenient = !matches!(cmd, GpuRenderPassCmd::Draw { .. });
             let resolved;
             let cmd = match *cmd {
-                GpuRenderPassCmd::DrawIndirect { indirect_buffer, indirect_offset } => {
-                    match self.resolve_indirect_draw(buffers, indirect_buffer, indirect_offset, false)? {
+                GpuRenderPassCmd::DrawIndirect { indirect_buffer, indirect_offset, allow_first_instance } => {
+                    match self.resolve_indirect_draw(buffers, indirect_buffer, indirect_offset, false, allow_first_instance)? {
                         Some(c) => resolved = c,
                         None => continue,
                     }
                     &resolved
                 }
-                GpuRenderPassCmd::DrawIndexedIndirect { indirect_buffer, indirect_offset } => {
-                    match self.resolve_indirect_draw(buffers, indirect_buffer, indirect_offset, true)? {
+                GpuRenderPassCmd::DrawIndexedIndirect { indirect_buffer, indirect_offset, allow_first_instance } => {
+                    match self.resolve_indirect_draw(buffers, indirect_buffer, indirect_offset, true, allow_first_instance)? {
                         Some(c) => resolved = c,
                         None => continue,
                     }
@@ -147,6 +151,9 @@ impl HalSession {
                 GpuRenderPassCmd::SetPipeline(pid) => {
                     let p = render_pipelines.get(pid)
                         .ok_or_else(|| GpuError::Validation("unknown render pipeline".into()))?;
+                    if self.pending_pipelines.contains_key(&p.hal_id) {
+                        return Err(GpuError::Validation("unfinished render pipeline".into()));
+                    }
                     if !p.desc.is_webgl && p.desc.sample_count.max(1) != pass_samples.max(1) {
                         return Err(GpuError::Validation(format!(
                             "render pipeline sampleCount {} does not match the render pass sample count {}",
@@ -193,24 +200,36 @@ impl HalSession {
                     dynamic.scissor = [*x as f32, *y as f32, *width as f32, *height as f32];
                 }
                 GpuRenderPassCmd::SetBlendConstant(c) => dynamic.blend_color = Some(*c),
+                GpuRenderPassCmd::BeginOcclusionQuery { set, index } => {
+                    let e = buffers.get(set).ok_or_else(|| GpuError::Validation("unknown occlusion query set".into()))?;
+                    if u64::from(*index).checked_add(1).is_none_or(|n| n * 8 > e.size) {
+                        return Err(GpuError::Validation(format!("occlusion query {index} lies past its set")));
+                    }
+                    dynamic.occlusion = Some((e.hal_id, *index));
+                }
+                GpuRenderPassCmd::EndOcclusionQuery => dynamic.occlusion = None,
                 GpuRenderPassCmd::SetStencilReference(r) => dynamic.stencil_ref = Some(*r & 0xff),
+                GpuRenderPassCmd::SetWireframe(lines) => dynamic.wireframe = *lines,
                 GpuRenderPassCmd::Draw { vertex_count, instance_count, first_vertex, first_instance } => {
                     *draws_this_submit += 1;
                     if *draws_this_submit > limits.max_draws_per_frame {
                         return Err(GpuError::QuotaExceeded("max_draws_per_frame exceeded".into()));
                     }
                     let pid = active_pipe.ok_or_else(|| GpuError::Validation("draw without pipeline".into()))?;
-                    let p = &render_pipelines[&pid];
-                    validate_draw_bounds(
+                    let p = render_pipelines.get(&pid).expect("validated pipeline");
+                    match validate_draw_bounds(
                         &p.desc.vertex_buffers, &bound_vbs, buffers,
                         *vertex_count, *first_vertex, *instance_count, *first_instance, &constant_attribs,
-                    )?;
+                    ) {
+                        Err(GpuError::Validation(_)) if lenient && !p.desc.is_webgl => continue,
+                        checked => checked?,
+                    }
                     if *vertex_count == 0 || *instance_count == 0 { continue; }
                     let ix = ShaderIndices::of(p, *first_vertex, *vertex_count, *first_instance, *instance_count);
                     let (vb_hal, inst_hal, draw_first_v) = if !p.desc.vertex_buffers.is_empty() {
                         let ((vs, vc), (is, ic)) = (ix.vertices, ix.instances);
                         let (v, i) = self.repack_and_upload_vbs(
-                            vao_cache, p.vertex_sig, &p.desc.vertex_buffers, &bound_vbs, buffers,
+                            vao_cache, p.vertex_sig, p.float_inputs, &p.desc.vertex_buffers, &bound_vbs, buffers,
                             &constant_attribs, vs, vc, is, ic,
                         )?;
                         (v, i, ix.draw_first_vertex)
@@ -223,8 +242,8 @@ impl HalSession {
                         index: [draw_first_v, *vertex_count], inst, flags: Draw::NON_INDEXED,
                         ..Default::default()
                     };
-                    let b = self.draw_binds(&mut binds, pid, p, bound, epoch, buffers, textures, &mut views)?;
-                    prepared.push(dynamic.prepared(draw, b, 0, inst_range));
+                    let b = self.draw_binds(&mut prepared.bindings, &mut binds, pid, p, bound, epoch, buffers, textures, views)?;
+                    prepared.draws.push(dynamic.prepared(draw, p, b, 0, inst_range));
                 }
                 GpuRenderPassCmd::DrawIndexed { index_count, instance_count, first_index, base_vertex, first_instance } => {
                     *draws_this_submit += 1;
@@ -234,20 +253,24 @@ impl HalSession {
                     let pid = active_pipe.ok_or_else(|| GpuError::Validation("drawIndexed without pipeline".into()))?;
                     let (ib_id, ib_fmt, ib_off, ib_size) = bound_ib
                         .ok_or_else(|| GpuError::Validation("drawIndexed without index buffer".into()))?;
-                    let p = &render_pipelines[&pid];
+                    let p = render_pipelines.get(&pid).expect("validated pipeline");
                     let strip = matches!(p.desc.topology, GpuPrimitiveTopology::LineStrip | GpuPrimitiveTopology::TriangleStrip);
-                    let Some(max_v) = validate_draw_indexed_bounds(
+                    let max_v = match validate_draw_indexed_bounds(
                         &p.desc.vertex_buffers, &bound_vbs, buffers,
                         ib_id, ib_fmt, ib_off, ib_size,
                         *first_index, *index_count, *base_vertex, *instance_count, *first_instance,
                         strip, &constant_attribs,
-                    )? else { continue; };
+                    ) {
+                        Err(GpuError::Validation(_)) if lenient && !p.desc.is_webgl => continue,
+                        checked => checked?,
+                    };
+                    let Some(max_v) = max_v else { continue; };
                     // Indexed vertices are repacked from 0 (the shader's vertex index is the index).
                     let ix = ShaderIndices::of(p, 0, max_v.saturating_add(1), *first_instance, *instance_count);
                     let (vb_hal, inst_hal) = if !p.desc.vertex_buffers.is_empty() {
                         let (is, ic) = ix.instances;
                         self.repack_and_upload_vbs(
-                            vao_cache, p.vertex_sig, &p.desc.vertex_buffers, &bound_vbs, buffers,
+                            vao_cache, p.vertex_sig, p.float_inputs, &p.desc.vertex_buffers, &bound_vbs, buffers,
                             &constant_attribs, 0, max_v + 1, is, ic,
                         )?
                     } else {
@@ -263,8 +286,8 @@ impl HalSession {
                         index: [effective_first, *index_count], inst, flags,
                         ..Default::default()
                     };
-                    let b = self.draw_binds(&mut binds, pid, p, bound, epoch, buffers, textures, &mut views)?;
-                    prepared.push(dynamic.prepared(draw, b, *base_vertex, inst_range));
+                    let b = self.draw_binds(&mut prepared.bindings, &mut binds, pid, p, bound, epoch, buffers, textures, views)?;
+                    prepared.draws.push(dynamic.prepared(draw, p, b, *base_vertex, inst_range));
                 }
                 // Resolved into direct draws above.
                 GpuRenderPassCmd::DrawIndirect { .. } | GpuRenderPassCmd::DrawIndexedIndirect { .. } => {}
@@ -284,12 +307,13 @@ impl HalSession {
 
     /// The HAL resources a draw of `pid` binds from `bound`, reused while neither changes.
     #[allow(clippy::too_many_arguments)]
-    fn draw_binds<'c>(
+    fn draw_binds<'cmd, 'c>(
         &mut self,
+        out: &mut PassBindings<'cmd>,
         cache: &'c mut Option<(GpuRenderPipelineId, u32, DrawBinds)>,
         pid: GpuRenderPipelineId,
         p: &RenderPipelineEntry,
-        bound: &[GpuResourceBinding],
+        bound: &'cmd [GpuResourceBinding],
         epoch: u32,
         buffers: &mut HashMap<GpuBufferId, BufferEntry>,
         textures: &HashMap<GpuTextureId, TextureEntry>,
@@ -297,7 +321,7 @@ impl HalSession {
     ) -> Result<&'c DrawBinds, GpuError> {
         let hit = cache.as_ref().is_some_and(|(c, e, _)| *c == pid && *e == epoch);
         if !hit {
-            let b = render_binds(self, p.layout.as_ref(), bound, buffers, textures, views)?;
+            let b = render_binds(out, self, p.layout.as_ref(), p.desc.is_webgl, bound, buffers, textures, views)?;
             *cache = Some((pid, epoch, b));
         }
         Ok(&cache.as_ref().expect("draw binds cached").2)
@@ -308,6 +332,7 @@ impl HalSession {
         &mut self,
         vao_cache: &mut VaoRepackCache,
         vertex_sig: u64,
+        float_inputs: u32,
         layouts: &[GpuVertexBufferLayout],
         bound_vbs: &HashMap<u32, BoundVertexBuffer>,
         buffers: &HashMap<GpuBufferId, BufferEntry>,
@@ -318,7 +343,7 @@ impl HalSession {
         instance_count: u32,
     ) -> Result<(HalId, HalId), GpuError> {
         let (entry, evicted) = vao_cache.get_or_repack(
-            vertex_sig, layouts, bound_vbs, buffers, constant_attribs,
+            vertex_sig, float_inputs, layouts, bound_vbs, buffers, constant_attribs,
             vertex_start, vertex_count, instance_start, instance_count,
         )?;
         for dead in evicted {
@@ -399,21 +424,26 @@ struct DynamicState {
     depth_range: Option<[f32; 2]>,
     blend_color: Option<[f32; 4]>,
     stencil_ref: Option<u32>,
+    wireframe: bool,
+    /// the query set's buffer and the query the draws count into
+    occlusion: Option<(HalId, u32)>,
 }
 
 impl DynamicState {
-    fn prepared(&self, mut draw: Draw, b: &DrawBinds, base_vertex: i32, inst_range: Option<[u32; 2]>) -> PreparedDraw {
+    fn prepared(&self, mut draw: Draw, p: &RenderPipelineEntry, b: &DrawBinds, base_vertex: i32, inst_range: Option<[u32; 2]>) -> PreparedDraw {
+        if self.wireframe { draw.flags |= Draw::WIREFRAME; }
         draw.scissor = self.scissor;
         draw.bounds = [f32::NAN; 4];
         draw.ubufs = [b.ubufs[0], b.ubufs[1], b.ubufs[2], b.ubufs[3]];
-        let ext = build_draw_ext(
-            &b.ubufs, &b.samplers, self.blend_color, self.stencil_ref, self.vp_override, self.depth_range, base_vertex,
+        let mut ext = build_draw_ext(
+            b, self.blend_color, self.stencil_ref, self.vp_override, self.depth_range, base_vertex,
         );
-        PreparedDraw {
-            draw, ext, inst_range,
-            ubufs_extra: [b.ubufs[4], b.ubufs[5], b.ubufs[6], b.ubufs[7]],
-            textures: b.textures.clone(), storage: b.storage.clone(),
-            samplers: b.samplers.clone(), inline_uniforms: b.inline_uniforms.clone(),
+        if let Some((set, query)) = self.occlusion {
+            let e = ext.get_or_insert_with(DrawExt::default);
+            e.flags |= draw_ext_flags::HAS_OCCLUSION_QUERY;
+            (e.occlusion_set, e.occlusion_query) = (set, query);
         }
+        let depth_range_word = p.layout.as_ref().and_then(|l| l.depth_range_word);
+        PreparedDraw { draw, ext, inst_range, binds: b.clone(), depth_range_word }
     }
 }

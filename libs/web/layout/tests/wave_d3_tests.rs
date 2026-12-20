@@ -72,6 +72,24 @@ fn d3_1_block_rtl_root_margin_and_overflow() {
 }
 
 #[test]
+fn oversized_reversed_inline_axis_scrolls_back_from_the_viewport_edge() {
+    use makepad_web_types::Point;
+    for (mode, dir, x, y) in [
+        ("horizontal-tb", Direction::Rtl, -100., 0.),
+        ("vertical-rl", Direction::Rtl, -100., -50.),
+        ("vertical-lr", Direction::Rtl, 0., -50.),
+        ("sideways-lr", Direction::Ltr, 0., -50.),
+    ] {
+        let mut s = sized(style(Display::Block), 900., 650.);
+        inherit(&mut s, PropId::WritingMode, mode);
+        Arc::make_mut(&mut s.inherited).direction = dir;
+        let mut tree = layout(Node::element(0, "html", s, vec![]));
+        assert_eq!(rect(&tree, 0), Rect::new(x, y, 900., 650.), "{mode}");
+        assert_eq!(tree.set_viewport_scroll(Point::new(-200., -200.)), Point::new(x, y), "{mode}");
+    }
+}
+
+#[test]
 fn d3_1_top_layer_box_covers_in_flow_box_in_rl_roots() {
     for mode in ["vertical-rl", "sideways-rl"] {
         for dir in [Direction::Ltr, Direction::Rtl] {
@@ -151,8 +169,8 @@ fn d3_4_multicol_contain_intrinsic_width() {
             for (height, h) in [("none", 0.), ("50px", 50.)] {
                 let mut s = style(Display::InlineBlock);
                 s.box_style.border_width = makepad_web_types::EdgeSizes::all(5.);
-                s.box_style.column_gap = makepad_web_css::LengthPercentage::Px(5.);
-                s.box_style.column_gap_normal = false;
+                s.box_style.limits_mut().column_gap = makepad_web_css::LengthPercentage::Px(5.);
+                s.box_style.limits_mut().column_gap_normal = false;
                 for (prop, value) in [(PropId::Contain, "size"), (PropId::ColumnCount, count),
                     (PropId::ColumnWidth, column), (PropId::ContainIntrinsicWidth, width),
                     (PropId::ContainIntrinsicHeight, height)] { extra(&mut s, prop, value); }
@@ -233,7 +251,7 @@ fn clamped_column(text: &str, height: f32, white_space: makepad_web_css::WhiteSp
         inherit(&mut s, PropId::TextJustify, method);
     }
     s.box_style.height = LengthOrAuto::px(height);
-    s.box_style.std_line_clamp = Some(makepad_web_css::LineClamp { lines: Some(1), ellipsis: Some("…".into()) });
+    s.box_style.misc_mut().std_line_clamp = Some(makepad_web_css::LineClamp { lines: Some(1), ellipsis: Some("…".into()) });
     let col = Node::element(1, "div", s, vec![Node::text(2, text)]);
     let tree = layout(Node::element(0, "body", style(Display::Block), vec![col]));
     let lines = &tree.find(LayoutNodeId(1)).unwrap().lines;
@@ -285,10 +303,10 @@ fn vertical_line_clamp_keeps_balanced_columns() {
             let atom = Node::element(1, "span", column, text);
             let mut outer = style(Display::Block);
             inherit(&mut outer, PropId::WritingMode, mode);
-            outer.box_style.std_line_clamp = Some(clamp.clone());
+            outer.box_style.misc_mut().std_line_clamp = Some(clamp.clone());
             Node::element(0, "div", outer, vec![atom])
         } else {
-            column.box_style.std_line_clamp = Some(clamp.clone());
+            column.box_style.misc_mut().std_line_clamp = Some(clamp.clone());
             Node::element(1, "div", column, text)
         };
         let tree = layout(root);

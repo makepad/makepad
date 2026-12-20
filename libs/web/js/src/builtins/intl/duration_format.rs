@@ -2,20 +2,21 @@
 //! full duration formatting (`long`, `short`, `narrow`, `digital`), per-unit styles/displays,
 //! `fractionalDigits`, subsecond folding, `format`, `formatToParts`, and `Temporal.Duration` input.
 
-use super::list::list_separators;
+use super::list::Separators;
 use super::locale_tag::locale_list;
 use super::number::{format_math_val, resolve_numbering_system, NumberFormat, RoundingType};
 use super::number_dec::{Decimal, MathVal};
 use super::{
-    get_number_option, get_option, options_object, record, supported_locales_of, this_data,
-    IntlData, IntlObject, Part, Props, DURATION_FORMAT,
+    get_number_option, get_option, options_object, record, this_data,
+    IntlData, Part, Props, DURATION_FORMAT,
 };
-use crate::atom::Atom;
-use crate::builtins::temporal::iso::IsoDuration;
+use crate::builtins::temporal::duration::{read_duration_fields, UNIT_NAMES};
+use crate::builtins::temporal::iso::{
+    IsoDuration, MAX_TIME_DURATION_NS, NS_PER_DAY, NS_PER_HOUR, NS_PER_MIN, NS_PER_MS, NS_PER_SEC, NS_PER_US,
+};
 use crate::builtins::temporal::{get_temporal, TemporalObj};
 use crate::builtins::{arg, methods};
 use crate::error::JsResult;
-use crate::object::{ObjectKind, PropFlags};
 use crate::value::{JsValue, ObjId};
 use crate::vm::{JsContext, Vm};
 
@@ -31,10 +32,6 @@ pub struct DurationFormat {
     pub fractional_digits: Option<u32>,
 }
 
-const UNIT_NAMES: [&str; 10] = [
-    "years", "months", "weeks", "days", "hours", "minutes", "seconds",
-    "milliseconds", "microseconds", "nanoseconds",
-];
 const UNIT_SINGULAR: [&str; 10] = [
     "year", "month", "week", "day", "hour", "minute", "second",
     "millisecond", "microsecond", "nanosecond",
@@ -46,14 +43,7 @@ const DISPLAY_NAMES: [&str; 10] = [
 ];
 
 pub(super) fn install(vm: &mut Vm, intl: ObjId) {
-    let proto = vm.new_object();
-    vm.realm.intl_protos[DURATION_FORMAT] = proto;
-    let ctor = vm.new_native_fn("DurationFormat", 0, construct, true);
-    vm.define_value(ctor, Atom::PROTOTYPE, JsValue::from_obj(proto), PropFlags::NONE);
-    vm.define_value(proto, Atom::CONSTRUCTOR, JsValue::from_obj(ctor), PropFlags::HIDDEN);
-    let key = vm.atoms.intern("DurationFormat");
-    vm.define_value(intl, key, JsValue::from_obj(ctor), PropFlags::HIDDEN);
-    methods(vm, ctor, &[("supportedLocalesOf", 1, supported_locales_of)]);
+    let proto = super::install_ctor::<DURATION_FORMAT>(vm, intl, 0);
     methods(
         vm,
         proto,
@@ -63,8 +53,7 @@ pub(super) fn install(vm: &mut Vm, intl: ObjId) {
             ("resolvedOptions", 0, resolved_options),
         ],
     );
-    let tag = vm.new_string("Intl.DurationFormat");
-    vm.define_value(proto, Atom::SYM_TO_STRING_TAG, tag, PropFlags(PropFlags::CONFIGURABLE));
+    vm.define_tag(proto, "Intl.DurationFormat");
 }
 
 /// ECMA-402 `GetDurationUnitOptions` for unit index `i` (0..10).
@@ -80,75 +69,36 @@ fn read_unit_option(
         4..=6 => &["long", "short", "narrow", "numeric", "2-digit"],
         _ => &["long", "short", "narrow", "numeric"],
     };
-    let digital_base: &'static str = match i {
-        0..=3 => "short",
-        4..=6 => "numeric",
-        _ => "numeric",
-    };
     let style_opt = get_option(cx, o, UNIT_NAMES[i], styles, None)?;
-    let display_default: &'static str = if style_opt.is_some() {
-        "always"
-    } else if base_style == "digital" && (4..=6).contains(&i) {
-        "always"
-    } else {
-        "auto"
-    };
     let display_opt = get_option(cx, o, DISPLAY_NAMES[i], &["auto", "always"], None)?;
-    let display = display_opt.unwrap_or(display_default);
-
+    let numeric = matches!(prev_style, "numeric" | "2-digit");
+    let digital = base_style == "digital";
     let style = match style_opt {
         Some(s) => s,
-        None => {
-            if base_style == "digital" {
-                digital_base
-            } else if prev_style == "numeric" || prev_style == "2-digit" {
-                if i == 5 || i == 6 {
-                    "2-digit"
-                } else {
-                    "numeric"
-                }
-            } else {
-                base_style
-            }
-        }
+        None if numeric && matches!(i, 5 | 6) => "2-digit",
+        None if digital && i < 4 => "short",
+        None if digital || numeric => "numeric",
+        None => base_style,
     };
 
-    // Spec conflict checks:
-    // 1. If display is "always" and style is "numeric" for subseconds (ms/us/ns), RangeError!
-    if i >= 7 && style == "numeric" && display == "always" && display_opt.is_some() {
-        return Err(cx.vm.range_error("Subsecond unit with numeric style cannot have display 'always'"));
-    }
-    // 2. If previous unit is "numeric" or "2-digit", minutes/seconds MUST be "numeric" or "2-digit"
-    //    and subseconds MUST be "numeric"!
-    if prev_style == "numeric" || prev_style == "2-digit" {
-        if i == 5 || i == 6 {
-            if style != "numeric" && style != "2-digit" {
-                return Err(cx.vm.range_error("Incompatible duration unit style after numeric/2-digit"));
-            }
-            // In digital/numeric sequences, minutes/seconds default to "2-digit" if unspecified
-        } else if i >= 7 && style != "numeric" {
-            return Err(cx.vm.range_error("Subsecond unit must be numeric when previous unit is numeric"));
+    // Numeric subseconds are folded into the preceding unit.
+    if i >= 7 && style == "numeric" {
+        if display_opt == Some("always") {
+            return Err(cx.vm.range_error("Subsecond unit with numeric style cannot have display 'always'"));
         }
+        return Ok((style, "auto"));
     }
-    // 3. `seconds`/`minutes` as `"numeric"`/`"2-digit"` or subseconds as `"numeric"` with incompatible display
-    let final_style = if style_opt.is_none() && (i == 5 || i == 6) && (prev_style == "numeric" || prev_style == "2-digit") {
-        "2-digit"
-    } else {
-        style
-    };
-    let final_display = if i >= 7 && final_style == "numeric" { "auto" } else { display };
-    Ok((final_style, final_display))
+    if numeric && matches!(i, 5 | 6) && !matches!(style, "numeric" | "2-digit") {
+        return Err(cx.vm.range_error("Incompatible duration unit style after numeric/2-digit"));
+    }
+    if numeric && i >= 7 {
+        return Err(cx.vm.range_error("Subsecond unit must be numeric when previous unit is numeric"));
+    }
+    let always = style_opt.is_some() || (digital && (4..=6).contains(&i));
+    Ok((style, display_opt.unwrap_or(if always { "always" } else { "auto" })))
 }
 
-fn construct(cx: &mut JsContext<'_>, _: JsValue, args: &[JsValue]) -> JsResult<JsValue> {
-    let nt = cx.vm.native_new_target;
-    if nt.is_undefined() {
-        return Err(cx.vm.type_error("Intl.DurationFormat requires new"));
-    }
-    let default = cx.vm.realm.intl_protos[DURATION_FORMAT];
-    let proto = cx.prototype_for_new(nt, default)?;
-    cx.root(JsValue::from_obj(proto));
-
+pub(super) fn options(cx: &mut JsContext<'_>, args: &[JsValue]) -> JsResult<DurationFormat> {
     let requested = locale_list(cx, arg(args, 0))?;
     let o = options_object(cx, arg(args, 1), true)?;
 
@@ -167,7 +117,7 @@ fn construct(cx: &mut JsContext<'_>, _: JsValue, args: &[JsValue]) -> JsResult<J
     }
     let fractional_digits = get_number_option(cx, o, "fractionalDigits", 0, 9)?;
 
-    let data = IntlData::DurationFormat(DurationFormat {
+    Ok(DurationFormat {
         locale,
         data_locale,
         numbering_system,
@@ -175,15 +125,11 @@ fn construct(cx: &mut JsContext<'_>, _: JsValue, args: &[JsValue]) -> JsResult<J
         unit_styles,
         unit_displays,
         fractional_digits,
-    });
-    cx.vm.heap.note_alloc(std::mem::size_of::<IntlObject>());
-    Ok(JsValue::from_obj(
-        cx.vm.alloc_object(Some(proto), ObjectKind::Intl(Box::new(IntlObject { data, bound: None }))),
-    ))
+    })
 }
 
 fn resolved_options(cx: &mut JsContext<'_>, this: JsValue, _: &[JsValue]) -> JsResult<JsValue> {
-    let (_, IntlData::DurationFormat(df)) = this_data(cx, this, DURATION_FORMAT)? else { unreachable!() };
+    let IntlData::DurationFormat(df) = this_data(cx, this, DURATION_FORMAT)? else { unreachable!() };
     let mut props: Props = vec![
         ("locale", cx.vm.new_string(&df.locale)),
         ("numberingSystem", cx.vm.new_string(&df.numbering_system)),
@@ -207,50 +153,20 @@ fn to_duration_record(cx: &mut JsContext<'_>, v: JsValue) -> JsResult<IsoDuratio
     }
     if v.is_string() {
         let s = cx.to_string(v)?;
-        let Ok(d) = crate::builtins::temporal::parse::parse_iso_duration(&s) else {
-            return Err(cx.vm.range_error("Invalid ISO duration string"));
-        };
-        if !is_valid_duration(&d) {
-            return Err(cx.vm.range_error("Duration out of valid range"));
-        }
-        return Ok(d);
+        return crate::builtins::temporal::parse::parse_iso_duration(&s)
+            .map_err(|_| cx.vm.range_error("Invalid ISO duration string"));
     }
     if !v.is_object() {
         return Err(cx.vm.type_error("Duration must be an object or ISO duration string"));
     }
-    let obj = v.as_obj().unwrap();
     cx.root(v);
-    // Exact alphabetical read order per ECMA-402 ToDurationRecord:
-    // days, hours, microseconds, milliseconds, minutes, months, nanoseconds, seconds, weeks, years
-    let mut any = false;
-    let mut read_int = |name: &str| -> JsResult<f64> {
-        let val = cx.get_named(JsValue::from_obj(obj), name)?;
-        if val.is_undefined() {
-            return Ok(0.0);
-        }
-        any = true;
-        let n = cx.to_number(val)?;
+    let d = read_duration_fields(cx, v, [0.0; 10], |cx, name, value| {
+        let n = cx.to_number(value)?;
         if !n.is_finite() || n.fract() != 0.0 {
             return Err(cx.vm.range_error(&format!("Invalid duration field {name}")));
         }
-        Ok(if n == 0.0 { 0.0 } else { n })
-    };
-    let days = read_int("days")?;
-    let hours = read_int("hours")?;
-    let microseconds = read_int("microseconds")?;
-    let milliseconds = read_int("milliseconds")?;
-    let minutes = read_int("minutes")?;
-    let months = read_int("months")?;
-    let nanoseconds = read_int("nanoseconds")?;
-    let seconds = read_int("seconds")?;
-    let weeks = read_int("weeks")?;
-    let years = read_int("years")?;
-    if !any {
-        return Err(cx.vm.type_error("Duration object must have at least one duration property"));
-    }
-    let d = IsoDuration {
-        years, months, weeks, days, hours, minutes, seconds, milliseconds, microseconds, nanoseconds,
-    };
+        Ok(n)
+    })?.ok_or_else(|| cx.vm.type_error("Duration object must have at least one duration property"))?;
     if !is_valid_duration(&d) {
         return Err(cx.vm.range_error("Invalid duration values (mixed signs or out of range)"));
     }
@@ -258,46 +174,23 @@ fn to_duration_record(cx: &mut JsContext<'_>, v: JsValue) -> JsResult<IsoDuratio
 }
 
 fn is_valid_duration(d: &IsoDuration) -> bool {
-    let vals = [
-        d.years, d.months, d.weeks, d.days, d.hours, d.minutes, d.seconds,
-        d.milliseconds, d.microseconds, d.nanoseconds,
-    ];
-    let mut sign = 0i8;
-    for v in vals {
-        if !v.is_finite() {
-            return false;
-        }
-        if v > 0.0 {
-            if sign < 0 { return false; }
-            sign = 1;
-        } else if v < 0.0 {
-            if sign > 0 { return false; }
-            sign = -1;
-        }
-    }
-    if d.years.abs() >= 4_294_967_296.0
-        || d.months.abs() >= 4_294_967_296.0
-        || d.weeks.abs() >= 4_294_967_296.0
-    {
+    if !d.has_valid_fields() {
         return false;
     }
-    // Normalized time seconds must fit within ±2^53 seconds
-    let total_ns: i128 = (d.days as i128) * 86_400_000_000_000i128
-        + (d.hours as i128) * 3_600_000_000_000i128
-        + (d.minutes as i128) * 60_000_000_000i128
-        + (d.seconds as i128) * 1_000_000_000i128
-        + (d.milliseconds as i128) * 1_000_000i128
-        + (d.microseconds as i128) * 1_000i128
+    // Normalized time must fit within ±2^53 seconds.
+    let total_ns = (d.days as i128) * NS_PER_DAY
+        + (d.hours as i128) * NS_PER_HOUR
+        + (d.minutes as i128) * NS_PER_MIN
+        + (d.seconds as i128) * NS_PER_SEC
+        + (d.milliseconds as i128) * NS_PER_MS
+        + (d.microseconds as i128) * NS_PER_US
         + (d.nanoseconds as i128);
-    total_ns.abs() < 9_007_199_254_740_992i128 * 1_000_000_000i128
+    total_ns.abs() < MAX_TIME_DURATION_NS
 }
 
 /// Builds `(type, value, optional_unit)` parts for `DurationFormat`.
 fn partition_duration(df: &DurationFormat, d: &IsoDuration) -> Vec<(Part, String, Option<&'static str>)> {
-    let values = [
-        d.years, d.months, d.weeks, d.days, d.hours, d.minutes, d.seconds,
-        d.milliseconds, d.microseconds, d.nanoseconds,
-    ];
+    let values = d.fields();
     let is_neg = values.iter().any(|&v| v < 0.0);
 
     // Collect formatted element groups; each group is `Vec<(Part, String, Option<&'static str>)>`
@@ -340,7 +233,7 @@ fn partition_duration(df: &DurationFormat, d: &IsoDuration) -> Vec<(Part, String
                     || (j == 5 && any_shown && (values[6] != 0.0 || df.unit_displays[6] == "always" || (df.unit_styles[7] == "numeric" && (values[7] != 0.0 || values[8] != 0.0 || values[9] != 0.0))));
                 if must_show {
                     if any_shown {
-                        dig_parts.push(("literal", ":".into(), None));
+                        dig_parts.push(("literal", super::locales::find(&df.data_locale).number("tsep").unwrap_or(":").into(), None));
                     }
                     let mut nf = NumberFormat::decimal_default(
                         df.locale.clone(),
@@ -486,14 +379,16 @@ fn partition_duration(df: &DurationFormat, d: &IsoDuration) -> Vec<(Part, String
 
     // Join elements using ListFormat(type: "unit", style: list_style)
     let list_style = if df.style == "digital" { "short" } else { df.style };
-    let lang = df.data_locale.split('-').next().unwrap_or("en");
-    let (pair, last, middle) = list_separators(lang, "unit", list_style);
+    let separators = Separators::new(&df.data_locale, "unit", list_style);
     let count = elements.len();
     let mut out = Vec::new();
     for (idx, elem) in elements.into_iter().enumerate() {
         if idx > 0 {
-            let sep = if count == 2 { pair } else if idx == count - 1 { last } else { middle };
-            out.push(("literal", sep.to_string(), None));
+            let next = elem.first().map_or("", |part| part.1.as_str());
+            let separator = separators.before(idx, count, next);
+            if !separator.is_empty() {
+                out.push(("literal", separator.to_string(), None));
+            }
         }
         out.extend(elem);
     }
@@ -501,7 +396,7 @@ fn partition_duration(df: &DurationFormat, d: &IsoDuration) -> Vec<(Part, String
 }
 
 fn format_method<const PARTS: bool>(cx: &mut JsContext<'_>, this: JsValue, args: &[JsValue]) -> JsResult<JsValue> {
-    let (_, IntlData::DurationFormat(df)) = this_data(cx, this, DURATION_FORMAT)? else { unreachable!() };
+    let IntlData::DurationFormat(df) = this_data(cx, this, DURATION_FORMAT)? else { unreachable!() };
     let dur = to_duration_record(cx, arg(args, 0))?;
     let parts = partition_duration(&df, &dur);
     if !PARTS {
@@ -528,30 +423,7 @@ pub(in crate::builtins) fn duration_to_locale_string(
     dur: &IsoDuration,
     args: &[JsValue],
 ) -> JsResult<JsValue> {
-    let requested = locale_list(cx, arg(args, 0))?;
-    let o = options_object(cx, arg(args, 1), true)?;
-    get_option(cx, o, "localeMatcher", &["lookup", "best fit"], Some("best fit"))?;
-    let (locale, data_locale, numbering_system) = resolve_numbering_system(cx, &requested, o)?;
-    let style = get_option(cx, o, "style", &["long", "short", "narrow", "digital"], Some("short"))?.unwrap();
-    let mut unit_styles = ["short"; 10];
-    let mut unit_displays = ["auto"; 10];
-    let mut prev_style = "";
-    for i in 0..10 {
-        let (us, ud) = read_unit_option(cx, o, i, style, prev_style)?;
-        unit_styles[i] = us;
-        unit_displays[i] = ud;
-        prev_style = us;
-    }
-    let fractional_digits = get_number_option(cx, o, "fractionalDigits", 0, 9)?;
-    let df = DurationFormat {
-        locale,
-        data_locale,
-        numbering_system,
-        style,
-        unit_styles,
-        unit_displays,
-        fractional_digits,
-    };
+    let df = options(cx, args)?;
     let parts = partition_duration(&df, dur);
     let s: String = parts.iter().map(|(_, v, _)| v.as_str()).collect();
     Ok(cx.vm.new_string(&s))

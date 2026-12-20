@@ -94,50 +94,6 @@ impl<'a> JsStr<'a> {
         }
     }
 
-    pub(crate) fn code_unit_at(self, index: usize) -> Option<u16> {
-        match self {
-            Self::Utf8(s) => {
-                if s.is_ascii() {
-                    s.as_bytes().get(index).map(|&b| b as u16)
-                } else {
-                    s.encode_utf16().nth(index)
-                }
-            }
-            Self::Utf16(u) => u.get(index).copied(),
-        }
-    }
-
-    pub(crate) fn code_point_at(self, index: usize) -> Option<u32> {
-        match self {
-            Self::Utf8(s) => {
-                if s.is_ascii() {
-                    return s.as_bytes().get(index).map(|&b| b as u32);
-                }
-                let mut it = s.encode_utf16().skip(index);
-                let first = it.next()?;
-                if is_high_surrogate(first) {
-                    if let Some(lo) = it.next() {
-                        if is_low_surrogate(lo) {
-                            return Some(combine_surrogates(first, lo));
-                        }
-                    }
-                }
-                Some(first as u32)
-            }
-            Self::Utf16(u) => {
-                let first = *u.get(index)?;
-                if is_high_surrogate(first) {
-                    if let Some(&lo) = u.get(index + 1) {
-                        if is_low_surrogate(lo) {
-                            return Some(combine_surrogates(first, lo));
-                        }
-                    }
-                }
-                Some(first as u32)
-            }
-        }
-    }
-
     pub(crate) fn eq_str(self, other: Self) -> bool {
         match (self, other) {
             (Self::Utf8(a), Self::Utf8(b)) => a == b,
@@ -149,8 +105,16 @@ impl<'a> JsStr<'a> {
 
     pub(crate) fn cmp_utf16(self, other: Self) -> Ordering {
         match (self, other) {
-            (Self::Utf8(a), Self::Utf8(b)) if a.is_ascii() && b.is_ascii() => a.cmp(b),
-            (Self::Utf8(a), Self::Utf8(b)) => a.encode_utf16().cmp(b.encode_utf16()),
+            (Self::Utf8(a), Self::Utf8(b)) => {
+                // UTF-8 bytes order like UTF-16 units, except that a surrogate
+                // pair (lead byte F0 and up) sorts below U+E000..=U+FFFF (EE, EF).
+                let (a, b) = (a.as_bytes(), b.as_bytes());
+                match a.iter().zip(b).find(|(x, y)| x != y) {
+                    Some((&x, &y)) if x.min(y) >= 0xEE => (x < 0xF0).cmp(&(y < 0xF0)).then(x.cmp(&y)),
+                    Some((x, y)) => x.cmp(y),
+                    None => a.len().cmp(&b.len()),
+                }
+            }
             (Self::Utf16(a), Self::Utf16(b)) => a.cmp(b),
             (Self::Utf8(a), Self::Utf16(b)) => a.encode_utf16().cmp(b.iter().copied()),
             (Self::Utf16(a), Self::Utf8(b)) => a.iter().copied().cmp(b.encode_utf16()),
@@ -170,16 +134,6 @@ impl<'a> JsStr<'a> {
         }
     }
 
-    pub(crate) fn slice_utf16(self, start: usize, end: usize) -> Vec<u16> {
-        if start >= end {
-            return Vec::new();
-        }
-        match self {
-            Self::Utf8(s) => s.encode_utf16().skip(start).take(end - start).collect(),
-            Self::Utf16(u) => u[start..end.min(u.len())].to_vec(),
-        }
-    }
-
     /// Decodes UTF-16 code points (paired surrogates as scalar values, lone
     /// surrogates as `0xD800..=0xDFFF`).
     pub(crate) fn code_points(self) -> Vec<u32> {
@@ -187,20 +141,8 @@ impl<'a> JsStr<'a> {
             Self::Utf8(s) => s.chars().map(|c| c as u32).collect(),
             Self::Utf16(u) => {
                 let mut out = Vec::with_capacity(u.len());
-                let mut i = 0;
-                while i < u.len() {
-                    let hi = u[i];
-                    if is_high_surrogate(hi) {
-                        if let Some(&lo) = u.get(i + 1) {
-                            if is_low_surrogate(lo) {
-                                out.push(combine_surrogates(hi, lo));
-                                i += 2;
-                                continue;
-                            }
-                        }
-                    }
-                    out.push(hi as u32);
-                    i += 1;
+                for point in char::decode_utf16(u.iter().copied()) {
+                    out.push(point.map_or_else(|e| e.unpaired_surrogate() as u32, u32::from));
                 }
                 out
             }
@@ -314,30 +256,14 @@ impl Utf16Builder {
 pub(crate) fn encode_source_utf16(units: &[u16]) -> (String, Vec<(usize, u16)>) {
     let mut out = String::with_capacity(units.len());
     let mut surrogates = Vec::new();
-    let mut i = 0;
-    while i < units.len() {
-        let u = units[i];
-        if is_high_surrogate(u) {
-            if let Some(&lo) = units.get(i + 1) {
-                if is_low_surrogate(lo) {
-                    if let Some(c) = char::from_u32(combine_surrogates(u, lo)) {
-                        out.push(c);
-                        i += 2;
-                        continue;
-                    }
-                }
+    for point in char::decode_utf16(units.iter().copied()) {
+        out.push(match point {
+            Ok(c) => c,
+            Err(e) => {
+                surrogates.push((out.len(), e.unpaired_surrogate()));
+                char::REPLACEMENT_CHARACTER
             }
-            surrogates.push((out.len(), u));
-            out.push('\u{FFFD}');
-            i += 1;
-        } else if is_low_surrogate(u) {
-            surrogates.push((out.len(), u));
-            out.push('\u{FFFD}');
-            i += 1;
-        } else {
-            out.push(char::from_u32(u as u32).unwrap());
-            i += 1;
-        }
+        });
     }
     (out, surrogates)
 }
@@ -367,22 +293,41 @@ pub(crate) fn slice_with_surrogates(src: &str, surrogates: &[(usize, u16)], star
 }
 
 impl Vm {
+    /// Returns the exact JavaScript code units, including any unpaired surrogates.
+    pub fn str_to_utf16(&self, id: StrId) -> Cow<'_, [u16]> {
+        self.js_str(id).to_utf16()
+    }
+
     /// Allocates a JS string from UTF-16 code units, preserving lone surrogates
     /// while folding well-formed sequences back to pure UTF-8 and hitting
     /// permanent empty/ASCII caches.
-    pub(crate) fn new_string_utf16(&mut self, units: &[u16]) -> JsValue {
-        if units.is_empty() {
-            return JsValue::from_str_id(self.empty_str);
-        }
-        if units.len() == 1 && units[0] < 128 {
-            return JsValue::from_str_id(self.ascii_chars[units[0] as usize]);
-        }
-        JsValue::from_str_id(self.heap.alloc_utf16(units))
+    pub fn new_string_utf16(&mut self, units: &[u16]) -> JsValue {
+        let id = self.cached_string(units).unwrap_or_else(|| self.heap.alloc_utf16(units));
+        JsValue::from_str_id(id)
     }
 
     #[inline]
     pub(crate) fn js_str(&self, id: StrId) -> JsStr<'_> {
         self.heap.js_str(id)
+    }
+
+    /// The strings that `a + b` joins when one is a string and the other a string or an int32.
+    #[inline]
+    pub(crate) fn plain_strings(&mut self, a: JsValue, b: JsValue) -> Option<(StrId, StrId)> {
+        match (a.as_str_id(), b.as_str_id()) {
+            (Some(a), Some(b)) => Some((a, b)),
+            (Some(a), None) => Some((a, self.int_to_str_id(b.as_int()?))),
+            (None, Some(b)) => Some((self.int_to_str_id(a.as_int()?), b)),
+            _ => None,
+        }
+    }
+
+    /// `a + b` of `plain_strings`, unless that fails.
+    pub fn jit_concat(&mut self, a: JsValue, b: JsValue) -> Option<JsValue> {
+        let (a, b) = self.plain_strings(a, b)?;
+        let len = self.heap.str_entry(a).byte_len() + self.heap.str_entry(b).byte_len();
+        if len > crate::error::MAX_STRING_BYTES { return None; }
+        self.concat_str_ids(a, b).ok()
     }
 
     /// Concatenates two `StrId`s while preserving lone surrogates (and pairing
@@ -402,25 +347,27 @@ impl Vm {
         if !self.heap.is_ill_formed(a) && !self.heap.is_ill_formed(b) {
             let total = a_len.saturating_add(b_len);
             self.check_string_len(total)?;
+            // Adjacent expressions can repeat both halves of a join.
+            // These weak entries expire before the next collection.
+            for (left, right, id) in self.heap.recent_joins.into_iter().flatten() {
+                if (left, right) == (a, b) { return Ok(JsValue::from_str_id(id)); }
+            }
             let a_u16 = self.heap.str_entry(a).utf16_len();
             let b_u16 = self.heap.str_entry(b).utf16_len();
             let ascii = self.heap.str_entry(a).is_ascii() && self.heap.str_entry(b).is_ascii();
-            if total >= crate::js_string::ROPE_MIN_BYTES && total <= u32::MAX as usize {
-                let id = self.heap.alloc_rope(
-                    a,
-                    b,
-                    total as u32,
-                    (a_u16 + b_u16) as u32,
-                    ascii,
-                    a_len.min(b_len),
-                );
-                return Ok(JsValue::from_str_id(id));
-            }
-            let mut buf = [0u8; crate::js_string::ROPE_MIN_BYTES];
-            buf[..a_len].copy_from_slice(self.heap.str(a).as_bytes());
-            buf[a_len..total].copy_from_slice(self.heap.str(b).as_bytes());
-            let s = std::str::from_utf8(&buf[..total]).expect("valid utf8 concat");
-            let id = self.heap.alloc_str_meta(s, (a_u16 + b_u16) as u32, ascii);
+            let id = if total >= crate::js_string::ROPE_MIN_BYTES && total <= u32::MAX as usize {
+                self.heap.alloc_rope(a, b, total as u32, (a_u16 + b_u16) as u32, ascii, a_len.min(b_len))
+            } else if let Some(id) = self.heap.concat_inline(a, b) {
+                id
+            } else {
+                let mut buf = [0u8; crate::js_string::ROPE_MIN_BYTES];
+                buf[..a_len].copy_from_slice(self.heap.str_bytes(a));
+                buf[a_len..total].copy_from_slice(self.heap.str_bytes(b));
+                let s = std::str::from_utf8(&buf[..total]).expect("valid utf8 concat");
+                self.heap.alloc_str_meta(s, (a_u16 + b_u16) as u32, ascii)
+            };
+            self.heap.recent_joins[1] = self.heap.recent_joins[0];
+            self.heap.recent_joins[0] = Some((a, b, id));
             return Ok(JsValue::from_str_id(id));
         }
         let len = self.js_str(a).utf16_len().saturating_add(self.js_str(b).utf16_len());
@@ -446,6 +393,24 @@ impl JsContext<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn repeated_joins_are_weak_across_collection() {
+        let mut rt = crate::JsRuntime::new();
+        rt.with_context(None, |cx| {
+            let a = cx.vm.heap.alloc_str("a long string that will become a rope");
+            let b = cx.vm.heap.alloc_str(" suffix");
+            cx.root(JsValue::from_str_id(a));
+            cx.root(JsValue::from_str_id(b));
+            let joined = cx.vm.concat_str_ids(a, b)?;
+            assert_eq!(cx.vm.concat_str_ids(a, b)?, joined);
+            cx.collect_garbage();
+            assert!(cx.vm.heap.recent_joins.iter().all(Option::is_none));
+            let fresh = cx.vm.concat_str_ids(a, b)?.as_str_id().unwrap();
+            assert_eq!(cx.vm.str_of(fresh), "a long string that will become a rope suffix");
+            Ok(())
+        }).unwrap();
+    }
 
     #[test]
     fn utf16_builder_pairs_and_preserves_lone_surrogates() {

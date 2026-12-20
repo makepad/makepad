@@ -14,17 +14,62 @@ use makepad_web_layout::{compute_layout, LayoutInputNode, LayoutNodeId, Paintabl
 use makepad_web_types::{BorderStyle, Color, FixedTextMeasurer, Point, Size};
 
 #[test]
+fn url_filter_keeps_source_ink_outside_the_paint_window() {
+    let viewport = Size::new(32., 24.);
+    let mut group = ComputedStyle::default().anonymous_block();
+    group.box_style.ext.get_or_insert_with(Default::default).filter_css = Some("url(#shift)".into());
+    let mut gap = ComputedStyle::default().anonymous_block();
+    gap.box_style.height = LengthOrAuto::px(120.);
+    let mut ink = ComputedStyle::default().anonymous_block();
+    ink.box_style.height = LengthOrAuto::px(8.);
+    ink.box_style.paint_mut().background_color = Color::rgb(255, 0, 0);
+    let filtered = LayoutInputNode::element(2, "div", group, vec![
+        LayoutInputNode::element(3, "div", gap, vec![]), LayoutInputNode::element(4, "div", ink, vec![]),
+    ]);
+    let root = LayoutInputNode::element(1, "div", ComputedStyle::default().anonymous_block(), vec![filtered]);
+    let tree = compute_layout(&root, viewport, &mut FixedTextMeasurer);
+    let window = build_display_list_windowed(&tree, &PaintIndex::build(&tree), viewport, Size::ZERO);
+    let mut res = crate::SoftwareResources::default();
+    res.put_svg(makepad_web_types::SvgHandle::DOC_DEFS, "<svg><filter id='shift'><feOffset dy='-120'/></filter></svg>");
+    let reference = rasterize_display_list(&build_display_list(&tree, viewport), &res);
+    assert_eq!(reference.pixel(4, 4), Color::rgb(255, 0, 0));
+    assert_eq!(rasterize_display_list(&window.list, &res), reference);
+}
+
+#[test]
+fn styled_scrollbars_follow_scroll_offsets_in_both_lists() {
+    use makepad_web_css::PropId;
+    let viewport = Size::new(60., 40.);
+    let mut scroller = ComputedStyle::default().anonymous_block();
+    scroller.box_style.overflow_y = Overflow::Auto;
+    scroller.box_style.height = LengthOrAuto::px(40.);
+    scroller.box_style.ext.get_or_insert_with(Default::default).set_extra(PropId::ScrollbarWidth, Some("thin".into()));
+    let inherited = std::sync::Arc::make_mut(&mut scroller.inherited);
+    std::sync::Arc::make_mut(inherited.ext.get_or_insert_with(Default::default))
+        .set_extra(PropId::ScrollbarColor, Some("red blue".into()));
+    let mut content = ComputedStyle::default().anonymous_block();
+    content.box_style.height = LengthOrAuto::px(80.);
+    let child = LayoutInputNode::element(3, "div", content, vec![]);
+    let div = LayoutInputNode::element(2, "div", scroller, vec![child]);
+    let root = LayoutInputNode::element(1, "div", ComputedStyle::default().anonymous_block(), vec![div]);
+    let mut tree = compute_layout(&root, viewport, &mut FixedTextMeasurer);
+    for (offset, y) in [(0., 0), (40., 20)] {
+        tree.set_scroll_offset(LayoutNodeId(2), Point::new(0., offset));
+        let full = build_display_list(&tree, viewport);
+        let window = build_display_list_windowed(&tree, &PaintIndex::build(&tree), viewport, Size::ZERO);
+        for list in [&full, &window.list] {
+            let fb = rasterize_display_list(list, &Default::default());
+            assert_eq!(fb.pixel(58, y + 5), Color::rgb(255, 0, 0));
+            assert_eq!(fb.pixel(58, 25 - y), Color::rgb(0, 0, 255));
+            assert_eq!(fb.pixel(53, y + 5), Color::WHITE);
+        }
+    }
+}
+
+#[test]
 fn windowed_paint_and_indexed_hit_test_match_full_walk_pixel_for_pixel() {
     let mut children = Vec::new();
-    let fixed_bs = BoxStyle {
-        display: Display::Block,
-        position: Position::Fixed,
-        width: LengthOrAuto::px(200.0),
-        height: LengthOrAuto::px(24.0),
-        background_color: Color::rgb(20, 40, 80),
-        z_index: Some(10),
-        ..Default::default()
-    };
+    let fixed_bs = BoxStyle { display: Display::Block, position: Position::Fixed, width: LengthOrAuto::px(200.0), height: LengthOrAuto::px(24.0), ..Default::default() }.with_pos(|g| g.z_index = Some(10)).with_paint(|g| g.background_color = Color::rgb(20, 40, 80));
     children.push(LayoutInputNode::element(
         2,
         "div",
@@ -32,47 +77,36 @@ fn windowed_paint_and_indexed_hit_test_match_full_walk_pixel_for_pixel() {
         vec![],
     ));
     for i in 0..120u32 {
-        let mut card_bs = BoxStyle {
-            display: Display::Block,
-            width: LengthOrAuto::px(200.0),
-            height: LengthOrAuto::px(40.0),
-            background_color: if i % 2 == 0 {
+        let mut card_bs = BoxStyle { display: Display::Block, width: LengthOrAuto::px(200.0), height: LengthOrAuto::px(40.0), border_width: makepad_web_types::EdgeSizes::all(1.0), ..Default::default() }.with_paint(|g| {
+            g.background_color = if i % 2 == 0 {
                 Color::rgb(240, 240, 240)
             } else {
                 Color::rgb(220, 230, 245)
-            },
-            border_width: makepad_web_types::EdgeSizes::all(1.0),
-            border_style: [BorderStyle::Solid; 4],
-            border_color: [Color::rgb(120, 120, 120); 4],
-            ..Default::default()
-        };
+            };
+            g.border_style = [BorderStyle::Solid; 4];
+            g.border_color = [Color::rgb(120, 120, 120); 4];
+        });
         if i % 10 == 0 {
-            card_bs.opacity = 0.75;
+            card_bs.fx_mut().opacity = 0.75;
         }
         if i == 15 {
-            card_bs.transform = vec![TransformOp::Translate(
+            card_bs.fx_mut().transform = vec![TransformOp::Translate(
                 LengthPercentage::Px(12.0),
                 LengthPercentage::Px(-4.0),
             )];
         }
         if i == 25 {
-            card_bs.filter = vec![Filter::Blur(4.0)];
+            card_bs.fx_mut().filter = vec![Filter::Blur(4.0)];
         }
         if i == 45 {
-            card_bs.outline_width = 4.0;
-            card_bs.outline_offset = 6.0;
-            card_bs.outline_style = BorderStyle::Solid;
-            card_bs.outline_color = Color::rgb(190, 40, 160);
+            card_bs.paint_mut().outline_width = 4.0;
+            card_bs.paint_mut().outline_offset = 6.0;
+            card_bs.paint_mut().outline_style = BorderStyle::Solid;
+            card_bs.paint_mut().outline_color = Color::rgb(190, 40, 160);
         }
         let inner = if i == 30 {
-            let mut sticky_bs = BoxStyle {
-                display: Display::Block,
-                position: Position::Sticky,
-                height: LengthOrAuto::px(16.0),
-                background_color: Color::rgb(200, 50, 50),
-                ..Default::default()
-            };
-            sticky_bs.inset.top = LengthOrAuto::px(24.0);
+            let mut sticky_bs = BoxStyle { display: Display::Block, position: Position::Sticky, height: LengthOrAuto::px(16.0), ..Default::default() }.with_paint(|g| g.background_color = Color::rgb(200, 50, 50));
+            sticky_bs.pos_mut().inset.top = LengthOrAuto::px(24.0);
             vec![LayoutInputNode::element(
                 500 + i,
                 "div",
@@ -94,14 +128,7 @@ fn windowed_paint_and_indexed_hit_test_match_full_walk_pixel_for_pixel() {
         901,
         "div",
         ComputedStyle {
-            box_style: BoxStyle {
-                display: Display::Block,
-                position: Position::Relative,
-                width: LengthOrAuto::px(180.0),
-                height: LengthOrAuto::px(400.0),
-                background_color: Color::rgb(50, 180, 90),
-                ..Default::default()
-            },
+            box_style: BoxStyle { display: Display::Block, position: Position::Relative, width: LengthOrAuto::px(180.0), height: LengthOrAuto::px(400.0), ..Default::default() }.with_paint(|g| g.background_color = Color::rgb(50, 180, 90)),
             ..Default::default()
         },
         vec![],
@@ -124,7 +151,7 @@ fn windowed_paint_and_indexed_hit_test_match_full_walk_pixel_for_pixel() {
     );
     children.push(sc_box);
 
-    let root_bs = BoxStyle { display: Display::Block, background_color: Color::WHITE, ..Default::default() };
+    let root_bs = BoxStyle { display: Display::Block, ..Default::default() }.with_paint(|g| g.background_color = Color::WHITE);
     let root = LayoutInputNode::element(1, "div", ComputedStyle { box_style: root_bs, ..Default::default() }, children);
     let viewport = Size::new(200.0, 160.0);
     let mut tree = compute_layout(&root, viewport, &mut FixedTextMeasurer);
@@ -186,7 +213,77 @@ fn block(id: u32, bs: BoxStyle, children: Vec<LayoutInputNode>) -> LayoutInputNo
 }
 
 fn sized(w: Option<f32>, h: f32, color: Color) -> BoxStyle {
-    BoxStyle { width: w.map_or(LengthOrAuto::Auto, LengthOrAuto::px), height: LengthOrAuto::px(h), background_color: color, ..Default::default() }
+    BoxStyle { width: w.map_or(LengthOrAuto::Auto, LengthOrAuto::px), height: LengthOrAuto::px(h), ..Default::default() }.with_paint(|g| g.background_color = color)
+}
+
+#[test]
+fn windowed_scroll_keeps_only_intersecting_3d_scenes() {
+    use makepad_web_css::PropId;
+    use makepad_web_types::DisplayItem;
+    let green = Color::rgb(0, 128, 0);
+    let rows = (0..256).map(|row| {
+        let mut style = sized(None, 20., Color::BLACK);
+        let mut children = Vec::new();
+        if row == 100 {
+            let ext = style.ext.get_or_insert_with(Default::default);
+            ext.set_extra(PropId::TransformStyle, Some("preserve-3d".into()));
+            ext.set_extra(PropId::Perspective, Some("400px".into()));
+            let mut plane = sized(None, 20., green);
+            plane.fx_mut().transform = vec![
+                TransformOp::Translate(LengthPercentage::Px(0.), LengthPercentage::Px(-90.)),
+                TransformOp::TranslateZ(100.),
+            ];
+            children.push(block(900, plane, vec![]));
+        }
+        block(10 + row, style, children)
+    }).collect();
+    let viewport = Size::new(100., 60.);
+    let mut tree = compute_layout(&block(1, BoxStyle::default(), rows), viewport, &mut FixedTextMeasurer);
+    let index = PaintIndex::build(&tree);
+    for (y, planes) in [(0., 0), (1860., 2), (1990., 2), (4000., 0)] {
+        tree.set_viewport_scroll(Point::new(0., y));
+        let mut win = build_display_list_windowed(&tree, &index, viewport, Size::new(0., 20.));
+        let count = win.list.items.iter().filter(|i| matches!(i, DisplayItem::BeginPlane3D(_))).count();
+        assert_eq!(count, planes, "at {y}");
+        assert!(win.can_compositor_shift() && win.list.items.len() < 20);
+        assert!(index.paints_nothing_in(&tree, tree.index_of(LayoutNodeId(260)).unwrap(), win.window_rect));
+        let scroll = tree.set_viewport_scroll(Point::new(0., y + 10.));
+        assert!(win.can_shift_scroll(viewport, scroll) && win.shift_scroll(scroll));
+        let expected = rasterize_display_list(&build_display_list(&tree, viewport), &Default::default());
+        let actual = rasterize_display_list(&win.list, &Default::default());
+        assert!(actual.rgba == expected.rgba, "shifted pixels at {scroll:?}");
+        let p = Point::new(50., 20.);
+        assert_eq!(hit_test_indexed(&tree, &index, p), hit_test(&tree, p));
+        if y == 1860. {
+            // The child projects into view while its parent is outside the window.
+            assert_eq!(actual.pixel(50, 20), green);
+            assert_eq!(hit_test_indexed(&tree, &index, p).unwrap().node, LayoutNodeId(900));
+        }
+    }
+}
+
+#[test]
+fn shaped_corners_clip_hits_on_the_border_and_descendants() {
+    use makepad_web_css::PropId;
+    let mut bs = sized(Some(100.), 100., Color::BLACK);
+    bs.paint_mut().border_radius = std::array::from_fn(|_| LengthPercentage::Px(40.));
+    let ext = bs.ext.get_or_insert_with(Default::default);
+    ext.set_extra(PropId::CornerTopLeftShape, Some("superellipse(0)".into()));
+    ext.set_extra(PropId::CornerTopRightShape, Some("superellipse(-1)".into()));
+    ext.set_extra(PropId::CornerBottomLeftShape, Some("superellipse(infinity)".into()));
+    ext.border_radius_v = Some([40., 40., 10., 40.].map(LengthPercentage::Px));
+    bs.overflow_x = Overflow::Hidden;
+    bs.overflow_y = Overflow::Hidden;
+    let child = block(3, sized(None, 100., Color::BLACK), vec![]);
+    let parent = block(2, bs, vec![child]);
+    let root = block(1, sized(None, 100., Color::WHITE), vec![parent]);
+    let tree = compute_layout(&root, Size::new(100., 100.), &mut FixedTextMeasurer);
+    let index = PaintIndex::build(&tree);
+    for (x, y, expected) in [(16., 16., 1), (76., 24., 1), (1., 99., 3), (96., 91., 3), (50., 50., 3)] {
+        let p = Point::new(x, y);
+        assert_eq!(hit_test(&tree, p).unwrap().node, LayoutNodeId(expected), "{p:?}");
+        assert_eq!(hit_test_indexed(&tree, &index, p).unwrap().node, LayoutNodeId(expected), "{p:?}");
+    }
 }
 
 /// A sticky box `w`×`h`, `margin-left: ml`, with insets `[top, right, bottom, left]`.
@@ -194,7 +291,7 @@ fn sticky(id: u32, (w, h, ml): (f32, f32, f32), insets: [Option<f32>; 4], color:
     let mut bs = BoxStyle { position: Position::Sticky, ..sized(Some(w), h, color) };
     bs.margin.left = LengthOrAuto::px(ml);
     let [t, r, b, l] = insets.map(|v| v.map_or(LengthOrAuto::Auto, LengthOrAuto::px));
-    (bs.inset.top, bs.inset.right, bs.inset.bottom, bs.inset.left) = (t, r, b, l);
+    (bs.pos_mut().inset.top, bs.pos_mut().inset.right, bs.pos_mut().inset.bottom, bs.pos_mut().inset.left) = (t, r, b, l);
     block(id, bs, vec![])
 }
 
@@ -203,7 +300,8 @@ fn sticky_shift_scroll_matches_full_windowed_paint_at_every_offset() {
     let px = |v: f32| Some(v);
     let mut transformed = sticky(41, (60.0, 20.0, 20.0), [px(12.0), None, None, None], Color::rgb(230, 140, 20));
     if let LayoutInputNode::Element { style, .. } = &mut transformed {
-        style.box_style.transform = vec![TransformOp::Translate(LengthPercentage::Px(15.0), LengthPercentage::Px(3.0))];
+        let style = std::sync::Arc::make_mut(style);
+        style.box_style.fx_mut().transform = vec![TransformOp::Translate(LengthPercentage::Px(15.0), LengthPercentage::Px(3.0))];
     }
     let sections = vec![
         // Top inset, clamped at its containing block's bottom once scrolled past it.
@@ -267,7 +365,8 @@ fn nested_scroller_sticky_falls_back_to_full_window_rebuild() {
     let outer = BoxStyle { position: Position::Sticky, ..sized(Some(180.0), 60.0, Color::rgb(220, 230, 245)) };
     let mut outer_sticky = block(30, outer, vec![top(31)]);
     if let LayoutInputNode::Element { style, .. } = &mut outer_sticky {
-        style.box_style.inset.top = LengthOrAuto::px(0.0);
+        let style = std::sync::Arc::make_mut(style);
+        style.box_style.pos_mut().inset.top = LengthOrAuto::px(0.0);
     }
     for (case, child) in [("in a nested scroller", block(20, scroller, vec![top(21), tall(22)])), ("in a sticky ancestor", outer_sticky)] {
         let root = block(1, sized(Some(200.0), 2000.0, Color::WHITE), vec![tall(10), child, tall(40)]);
@@ -308,11 +407,7 @@ fn assert_shift_pixels(tree: &PaintableTree, index: &PaintIndex, win: &mut crate
 fn windowed_shift_scroll_matches_full_paint_with_overflow_sticky() {
     let element = |id, tag, display, bs, children| LayoutInputNode::element(id, tag,
         ComputedStyle { box_style: BoxStyle { display, ..bs }, ..Default::default() }, children);
-    let sticky_style = |top, width, height, color| BoxStyle {
-        position: Position::Sticky,
-        inset: Edges { top: LengthOrAuto::px(top), ..Default::default() },
-        ..sized(Some(width), height, color)
-    };
+    let sticky_style = |top, width, height, color| BoxStyle { position: Position::Sticky, ..sized(Some(width), height, color) }.with_pos(|g| g.inset = Edges { top: LengthOrAuto::px(top), ..Default::default() });
     let port = |x, y, w, h| BoxStyle { overflow_x: x, overflow_y: y, ..sized(Some(w), h, Color::WHITE) };
     let toc = block(3, sticky_style(62.0, 40.0, 12.0, Color::rgb(20, 120, 10)), vec![]);
     let th = element(7, "th", Display::TableCell, sticky_style(50.0, 160.0, 18.0, Color::rgb(195, 40, 0)),
@@ -330,13 +425,13 @@ fn windowed_shift_scroll_matches_full_paint_with_overflow_sticky() {
     // At build time this child's outline and fill are entirely above the port's clip.
     // Scrolling into the section carries them into view along the root-dependent Y axis.
     let marker = Color::rgb(215, 15, 197);
-    let overflow = block(23, BoxStyle {
-        transform: vec![TransformOp::Translate(LengthPercentage::Px(0.0), LengthPercentage::Px(-16.0))],
-        outline_style: BorderStyle::Solid, outline_width: 1.0, outline_color: marker,
-        ..sized(Some(15.0), 6.0, marker)
-    }, vec![]);
+    let overflow = block(23, (sized(Some(15.0), 6.0, marker)).with_paint(|g| {
+        g.outline_style = BorderStyle::Solid;
+        g.outline_width = 1.0;
+        g.outline_color = marker;
+    }).with_fx(|g| g.transform = vec![TransformOp::Translate(LengthPercentage::Px(0.0), LengthPercentage::Px(-16.0))]), vec![]);
     let mut both = sticky_style(20.0, 48.0, 20.0, Color::rgb(74, 91, 150));
-    both.inset.left = LengthOrAuto::px(10.0);
+    both.pos_mut().inset.left = LengthOrAuto::px(10.0);
     let mixed = block(21, port(Overflow::Hidden, Overflow::Clip, 100.0, 200.0), vec![block(22, both, vec![overflow])]);
     let viewport = Size::new(128.0, 112.0);
     let overscan = Size::new(0.0, 72.0);
@@ -473,6 +568,34 @@ fn compositor_shift_of_a_zoomed_copy_matches_the_cached_shift() {
     assert!(fixed.contains_for_wheel(at, Point::new(0.0, 900.0), 0.0, 5.0), "a fixed scroller stays put as the root scrolls");
 }
 
+/// A wheel moves only the axes the user may scroll: a clipping `overflow: hidden` box is no
+/// wheel target, and a carousel scrolling across with `overflow-y: hidden` passes every
+/// vertical wheel on to the page, also while a wheel the page has not taken in is out.
+#[test]
+fn nested_scroll_rects_take_wheels_only_along_user_scrollable_axes() {
+    use crate::collect_nested_scroll_rects;
+    let content = |id| block(id, sized(Some(600.0), 300.0, Color::rgb(230, 230, 250)), vec![]);
+    let clip = BoxStyle { overflow_x: Overflow::Hidden, overflow_y: Overflow::Hidden, ..sized(Some(180.0), 100.0, Color::WHITE) };
+    let carousel = BoxStyle { overflow_x: Overflow::Auto, overflow_y: Overflow::Hidden, ..sized(Some(180.0), 100.0, Color::WHITE) };
+    let root = block(1, sized(Some(200.0), 1000.0, Color::WHITE), vec![block(10, clip, vec![content(11)]), block(20, carousel, vec![content(21)])]);
+    let tree = compute_layout(&root, Size::new(200.0, 160.0), &mut FixedTextMeasurer);
+    let nested = collect_nested_scroll_rects(&tree);
+    assert_eq!(nested.len(), 1, "only the carousel takes wheels: {nested:?}");
+    let car = nested[0];
+    assert_eq!(car.rect, tree.nodes[tree.index_of(LayoutNodeId(20)).unwrap()].border_box);
+    assert!(car.max_scroll.x > 400.0 && car.min_scroll.y == car.max_scroll.y, "the hidden axis is pinned at its offset: {car:?}");
+    let over = Point::new(car.rect.x + 5.0, car.rect.y + 5.0);
+    for (dx, dy, takes, may_take, why) in [
+        (10.0, 0.0, true, true, "across"),
+        (-10.0, 0.0, false, true, "back across from its start"),
+        (0.0, 10.0, false, false, "down"),
+        (0.0, -10.0, false, false, "up"),
+    ] {
+        assert_eq!(car.contains_for_wheel(over, Point::ZERO, dx, dy), takes, "{why}");
+        assert_eq!(car.may_take_wheel(over, Point::ZERO, dx, dy), may_take, "{why}, with a wheel out");
+    }
+}
+
 /// Wheel routing sees inner scrollers where they are painted and as far as they go: a sticky
 /// scroller rides the live root scroll, an iframe holding scrollers takes every wheel over it
 /// (also at its own viewport's end), and reversed axes scroll over negative offsets. A shift
@@ -483,7 +606,7 @@ fn nested_scroll_rects_follow_sticky_iframes_and_signed_ranges() {
     use makepad_web_css::{Direction, FlexDirection, FlexWrap};
     use makepad_web_types::{DisplayItem as D, DisplayList};
     let mut pinned = BoxStyle { position: Position::Sticky, overflow_y: Overflow::Auto, ..sized(Some(180.0), 100.0, Color::WHITE) };
-    pinned.inset.top = LengthOrAuto::px(0.0);
+    pinned.pos_mut().inset.top = LengthOrAuto::px(0.0);
     let reversed = BoxStyle { display: Display::Flex, flex_direction: FlexDirection::ColumnReverse, overflow_y: Overflow::Auto,
         ..sized(Some(180.0), 100.0, Color::WHITE) };
     let root = block(1, sized(Some(200.0), 3000.0, Color::WHITE), vec![
@@ -491,7 +614,7 @@ fn nested_scroll_rects_follow_sticky_iframes_and_signed_ranges() {
             block(11, pinned, vec![block(12, sized(None, 400.0, Color::rgb(230, 230, 250)), vec![])]),
         ]),
         LayoutInputNode::element(20, "div", ComputedStyle { box_style: reversed, ..Default::default() },
-            vec![block(21, BoxStyle { flex_shrink: 0.0, ..sized(None, 400.0, Color::rgb(250, 230, 230)) }, vec![])]),
+            vec![block(21, (sized(None, 400.0, Color::rgb(250, 230, 230))).with_limits(|g| g.flex_shrink = 0.0), vec![])]),
         block(30, sized(Some(180.0), 100.0, Color::WHITE), vec![]),
     ]);
     let viewport = Size::new(200.0, 160.0);
@@ -550,4 +673,189 @@ fn nested_scroll_rects_follow_sticky_iframes_and_signed_ranges() {
     assert!(!shift_display_list_root_scroll(&mut scaled, &plan(1), 0, Point::new(0.0, 50.0), 1.0), "a CSS transform is not the plan's");
     assert!(!shift_display_list_root_scroll(&mut plain, &plan(usize::MAX), 1, Point::ZERO, 1.0), "an index past usize patches nothing");
     assert!(matches!(plain.items[1], D::PushTransform(m) if m[5] == 50.0), "and leaves the list as it was");
+}
+
+/// Scrolls through `ys` as a caller does, shifting in place where the list allows and building
+/// again where not, and checks every frame's pixels and hits against the full walk. Returns how
+/// many frames were shifted and built.
+fn sweep(tree: &mut PaintableTree, index: &PaintIndex, overscan: Size, ys: impl Iterator<Item = f32>) -> (u32, u32) {
+    let viewport = tree.viewport;
+    let mut cached = build_display_list_windowed(tree, index, viewport, overscan);
+    let (mut shifted, mut built) = (0, 0);
+    for y in ys {
+        let s = tree.set_viewport_scroll(Point::new(0.0, y));
+        if cached.can_shift_scroll(viewport, s) && cached.shift_scroll(s) {
+            shifted += 1;
+        } else {
+            cached = build_display_list_windowed(tree, index, viewport, overscan);
+            built += 1;
+        }
+        let full = rasterize_display_list(&build_display_list(tree, viewport), &Default::default());
+        assert!(full.rgba == rasterize_display_list(&cached.list, &Default::default()).rgba, "pixels at {s:?}");
+        for at in [Point::new(5.0, 5.0), Point::new(40.0, 60.0), Point::new(20.0, 150.0)] {
+            assert_eq!(hit_test(tree, at), hit_test_indexed(tree, index, at), "hit at {s:?} {at:?}");
+        }
+    }
+    (shifted, built)
+}
+
+#[test]
+fn fixed_boxes_below_a_clipped_positioned_box_shift_with_the_full_walk_pixels() {
+    use makepad_web_types::DisplayItem as D;
+    let relative = |z: Option<i32>, bs: BoxStyle| {
+        let mut bs = BoxStyle { position: Position::Relative, ..bs };
+        bs.pos_mut().z_index = z;
+        bs
+    };
+    // A positioned box around a stacked layer around the fixed box: the clips above the
+    // positioned box open around it, while the fixed box itself escapes them.
+    let app = || {
+        let mut bar = BoxStyle { position: Position::Fixed, ..sized(Some(120.0), 30.0, Color::rgb(20, 40, 80)) };
+        bar.pos_mut().inset.top = LengthOrAuto::px(0.0);
+        let fixed = block(4, bar, vec![]);
+        block(8, relative(None, sized(Some(150.0), 40.0, Color::rgb(250, 230, 200))), vec![
+            block(3, relative(Some(1), sized(None, 40.0, Color::WHITE)), vec![fixed]),
+        ])
+    };
+    let filler = |id| block(id, sized(None, 700.0, Color::rgb(240, 240, 240)), vec![]);
+    let clipping = |w, h| BoxStyle { overflow_x: Overflow::Hidden, overflow_y: Overflow::Hidden, ..sized(w, h, Color::rgb(200, 220, 240)) };
+    // A page-long `body`, a clip that scrolls out of view, and one that comes into it.
+    let body = block(2, clipping(None, 1500.0), vec![app(), filler(5)]);
+    let near = block(2, clipping(None, 50.0), vec![app()]);
+    let far = block(2, clipping(Some(90.0), 50.0), vec![app()]);
+    for (name, children) in [("body", vec![body]), ("near", vec![near, filler(6), filler(7)]), ("far", vec![filler(6), far, filler(7)])] {
+        let root = block(1, sized(Some(200.0), 1500.0, Color::WHITE), children);
+        let viewport = Size::new(200.0, 160.0);
+        let overscan = Size::new(0.0, 128.0);
+        let mut tree = compute_layout(&root, viewport, &mut FixedTextMeasurer);
+        let index = PaintIndex::build(&tree);
+        let win = build_display_list_windowed(&tree, &index, viewport, overscan);
+        assert!(!win.fixed_transform_indices.is_empty(), "{name}");
+        assert!(name == "far" || win.list.items.iter().any(|item| matches!(item, D::PushClip { .. })), "{name}");
+        assert!(!win.has_clipped_fixed && win.can_compositor_shift(), "{name}");
+        let ys = (0..=56).chain((0..56).rev()).map(|i| i as f32 * 25.0);
+        let (shifted, built) = sweep(&mut tree, &index, overscan, ys);
+        assert!(shifted > 2 * built, "{name}: {shifted} shifted, {built} built");
+    }
+}
+
+#[test]
+fn offscreen_nested_sticky_boxes_leave_the_window_shiftable() {
+    let element = |id, display, bs, children| LayoutInputNode::element(id, "div",
+        ComputedStyle { box_style: BoxStyle { display, ..bs }, ..Default::default() }, children);
+    let stuck = |top: Option<f32>, left: Option<f32>, mut bs: BoxStyle| {
+        bs.position = Position::Sticky;
+        bs.pos_mut().inset.top = top.map_or(LengthOrAuto::Auto, LengthOrAuto::px);
+        bs.pos_mut().inset.left = left.map_or(LengthOrAuto::Auto, LengthOrAuto::px);
+        bs
+    };
+    let filler = |id, h| block(id, sized(None, h, Color::rgb(240, 240, 240)), vec![]);
+    // A sticky box inside a sticky box, in blocks and in a table's sticky head.
+    let blocks = block(10, sized(None, 500.0, Color::rgb(220, 230, 245)), vec![
+        block(11, stuck(Some(0.0), None, sized(None, 120.0, Color::rgb(30, 160, 60))), vec![
+            block(12, stuck(Some(20.0), None, sized(Some(60.0), 20.0, Color::rgb(200, 40, 40))), vec![]),
+        ]),
+    ]);
+    let th = element(23, Display::TableCell, stuck(None, Some(0.0), sized(Some(60.0), 24.0, Color::rgb(140, 40, 160))), vec![]);
+    let row = element(22, Display::TableRow, BoxStyle::default(), vec![th]);
+    let head = element(21, Display::TableHeaderGroup, stuck(Some(8.0), None, BoxStyle::default()), vec![row]);
+    let body_cell = element(26, Display::TableCell, sized(Some(150.0), 400.0, Color::rgb(250, 240, 210)), vec![]);
+    let body = element(24, Display::TableRowGroup, BoxStyle::default(), vec![element(25, Display::TableRow, BoxStyle::default(), vec![body_cell])]);
+    let table = element(20, Display::Table, sized(Some(150.0), 424.0, Color::WHITE), vec![head, body]);
+    for (name, section, inner) in [("blocks", blocks, 12), ("table", table, 23)] {
+        let root = block(1, sized(Some(200.0), 2600.0, Color::WHITE), vec![filler(2, 900.0), section, filler(3, 1200.0)]);
+        let viewport = Size::new(200.0, 160.0);
+        let overscan = Size::new(0.0, 128.0);
+        let mut tree = compute_layout(&root, viewport, &mut FixedTextMeasurer);
+        let index = PaintIndex::build(&tree);
+        let win = build_display_list_windowed(&tree, &index, viewport, overscan);
+        assert!(win.can_shift_scroll(viewport, Point::new(0.0, 40.0)), "{name}: nothing sticky is near the top");
+        let near = tree.set_viewport_scroll(Point::new(0.0, tree.nodes[tree.index_of(LayoutNodeId(inner)).unwrap()].border_box.y));
+        assert!(build_display_list_windowed(&tree, &index, viewport, overscan).has_nonroot_sticky_in_window, "{name}: {near:?}");
+        sweep(&mut tree, &index, overscan, (0..=96).chain((0..96).rev()).map(|i| i as f32 * 25.0));
+    }
+}
+
+#[test]
+fn reused_paint_scratch_builds_the_same_lists() {
+    use crate::{build_display_list_windowed_with_scratch, WindowPaintScratch};
+    // Positioned boxes hoisted out of clipping ancestors walk the ancestor-chain buffers.
+    let positioned = |id, children| {
+        let mut bs = BoxStyle { position: Position::Relative, ..sized(Some(80.0), 40.0, Color::rgb(200, 40, 40)) };
+        bs.pos_mut().z_index = Some(2);
+        block(id, bs, children)
+    };
+    let clip = |id, children| block(id, BoxStyle { overflow_x: Overflow::Hidden, overflow_y: Overflow::Hidden, ..sized(Some(120.0), 60.0, Color::WHITE) }, children);
+    let deep = block(1, sized(Some(200.0), 900.0, Color::WHITE), (0..8).map(|i| {
+        let base = 10 + i * 10;
+        clip(base, vec![clip(base + 1, vec![positioned(base + 2, vec![clip(base + 3, vec![positioned(base + 4, vec![])])])])])
+    }).collect());
+    let flat = block(1, sized(Some(200.0), 900.0, Color::WHITE), vec![clip(2, vec![positioned(3, vec![LayoutInputNode::text(4, "text")])])]);
+    let viewport = Size::new(200.0, 160.0);
+    let mut scratch = WindowPaintScratch::default();
+    for root in [&deep, &flat, &deep] {
+        let tree = compute_layout(root, viewport, &mut FixedTextMeasurer);
+        let index = PaintIndex::build(&tree);
+        let reused = build_display_list_windowed_with_scratch(&tree, &index, viewport, Size::new(0.0, 80.0), &mut scratch);
+        let fresh = build_display_list_windowed_with_scratch(&tree, &index, viewport, Size::new(0.0, 80.0), &mut WindowPaintScratch::default());
+        assert!(reused.list == fresh.list, "a reused scratch changes nothing");
+        let full = rasterize_display_list(&build_display_list(&tree, viewport), &Default::default());
+        assert!(full.rgba == rasterize_display_list(&reused.list, &Default::default()).rgba);
+    }
+}
+
+#[test]
+fn promoted_scroller_includes_overscan_and_preserves_layer_identity() {
+    use crate::{build_display_list_windowed_with_scratch, LayerProperty, WindowPaintScratch};
+    use makepad_web_types::DisplayItem;
+    let viewport = Size::new(100., 80.);
+    let mut scratch = WindowPaintScratch::default();
+    for insert in [false, true] {
+        let mut style = ComputedStyle::default().anonymous_block();
+        style.box_style.height = LengthOrAuto::px(40.);
+        style.box_style.overflow_y = Overflow::Auto;
+        style.box_style.fx_mut().will_change = vec!["transform".into(), "opacity".into()];
+        style.box_style.ext.get_or_insert_with(Default::default)
+            .set_extra(makepad_web_css::PropId::OverscrollBehaviorY, Some("contain".into()));
+        let rows = (0..10).map(|k| {
+            let mut row = ComputedStyle::default().anonymous_block();
+            row.box_style.height = LengthOrAuto::px(20.);
+            row.box_style.paint_mut().background_color = Color::rgb(k as u8 * 20, 0, 0);
+            LayoutInputNode::element(10 + k, "div", row, Vec::new())
+        }).collect();
+        let mut children = vec![LayoutInputNode::element(2, "div", style, rows)];
+        if insert {
+            let mut sibling = ComputedStyle::default().anonymous_block();
+            sibling.box_style.position = Position::Absolute;
+            sibling.box_style.fx_mut().opacity = 0.6;
+            sibling.box_style.pos_mut().z_index = Some(-1);
+            sibling.box_style.height = LengthOrAuto::px(5.);
+            sibling.box_style.width = LengthOrAuto::px(5.);
+            sibling.box_style.paint_mut().background_color = Color::BLACK;
+            children.insert(0, LayoutInputNode::element(3, "div", sibling, Vec::new()));
+        }
+        let root = LayoutInputNode::element(1, "div", ComputedStyle::default().anonymous_block(), children);
+        let mut tree = compute_layout(&root, viewport, &mut FixedTextMeasurer);
+        let mut window = build_display_list_windowed_with_scratch(&tree, &PaintIndex::build(&tree),
+            viewport, Size::new(0., 40.), &mut scratch);
+        let mut count = 0;
+        for slot in window.list.layer_slots.iter().filter(|s| s.node == 2) {
+            match (slot.property, &mut window.list.items[slot.item]) {
+                (LayerProperty::Scroll(b), DisplayItem::PushScroll { offset, .. }) => {
+                    assert_eq!((b.max.y, b.covered_max.y, b.chain), (160., 40., [true, false]));
+                    offset.y = 40.;
+                }
+                (LayerProperty::Transform, DisplayItem::PushTransform(m)) => assert_eq!(*m, [1., 0., 0., 1., 0., 0.]),
+                (LayerProperty::Opacity, DisplayItem::PushOpacity(a)) => assert_eq!(*a, 1.),
+                _ => panic!("unexpected slot {slot:?}"),
+            }
+            count += 1;
+        }
+        assert_eq!(count, 3);
+        tree.set_scroll_offset(LayoutNodeId(2), Point::new(0., 40.));
+        let shifted = rasterize_display_list(&window.list, &Default::default());
+        let fresh = rasterize_display_list(&build_display_list(&tree, viewport), &Default::default());
+        assert_eq!(shifted.pixel(10, 10), Color::rgb(40, 0, 0));
+        assert!(shifted.rgba == fresh.rgba);
+    }
 }

@@ -7,15 +7,15 @@
 //! box measured with the site's own text measurer. The boxes are kept in document px and drawn
 //! as a highlight over the page (the active one stronger) at the scroll of the tab's last
 //! committed frame, and the active one is scrolled into view.
-//! Cost: one bounded query per query change or step (O(text), on the site's thread; the UI waits
-//! at most `PAGE_TIMEOUT`), nothing per frame but the visible boxes' quads.
+//! Cost: one query per query change or step (O(text), on the site's thread), nothing per frame
+//! but the visible boxes' quads. The UI never waits for it: one search is under way at a time, the
+//! newest query goes next, and the counter follows the answer (`FindChanged`).
 #![forbid(unsafe_code)]
 
-use crate::native_backend::PAGE_TIMEOUT;
 use crate::tabs::TabId;
-use crate::webview::WebView;
+use crate::webview::{WebView, WebViewAction};
 use makepad_web_renderer::wt;
-use makepad_web_runtime::{SiteQuery, SiteReply};
+use makepad_web_runtime::{SiteError, SiteQuery, SiteReply};
 use makepad_widgets::*;
 
 script_mod! {
@@ -110,6 +110,17 @@ pub struct FindState {
     pub query: String,
     pub matches: Vec<wt::Rect>,
     pub active: usize,
+    /// The query to find; the matches are `query`'s until the page answers.
+    wanted: String,
+    /// Steps taken before the wanted query's matches were in.
+    steps: isize,
+    /// Scrolls to the active match once its matches are in.
+    reveal: bool,
+    /// A search is under way; with `again`, another follows it.
+    asking: bool,
+    again: bool,
+    /// Grows when the bar closes: an older search's answer is dropped.
+    session: u64,
 }
 
 impl FindState {
@@ -141,35 +152,65 @@ impl FindState {
 }
 
 impl WebView {
-    /// Searches the active tab for `query` (native engine); the counter's text.
-    pub fn find(&mut self, cx: &mut Cx, query: &str) -> String {
-        let id = self.tabs.active_id();
-        let matches = match (&self.native, id) {
-            (Some(native), Some(id)) if !query.is_empty() => {
-                match native.query_tab(id, SiteQuery::FindInPage { query: query.to_string() }, PAGE_TIMEOUT) {
-                    Ok(SiteReply::FindInPage(rects)) => rects,
-                    _ => Vec::new(),
-                }
-            }
-            _ => Vec::new(),
-        };
-        self.find.set_matches(id, query, matches);
-        self.reveal_active_match(cx);
-        self.find.label()
+    /// Searches the active tab for `query` (native engine).
+    pub fn find(&mut self, cx: &mut Cx, query: &str) {
+        (self.find.wanted, self.find.steps, self.find.reveal) = (query.to_string(), 0, true);
+        self.search(cx);
     }
 
-    /// The next or previous match, searching again first (the page may have changed).
-    pub fn find_step(&mut self, cx: &mut Cx, forward: bool) -> String {
-        let query = self.find.query.clone();
-        self.find(cx, &query);
-        self.find.step(forward);
-        self.reveal_active_match(cx);
-        self.find.label()
+    /// The next or previous match, searching again too (the page may have changed).
+    pub fn find_step(&mut self, cx: &mut Cx, forward: bool) {
+        if self.find.tab == self.tabs.active_id() && self.find.query == self.find.wanted {
+            self.find.step(forward);
+            self.reveal_active_match(cx);
+        } else {
+            self.find.steps += if forward { 1 } else { -1 };
+            self.find.reveal = true;
+        }
+        self.search(cx);
     }
 
     pub fn find_clear(&mut self, cx: &mut Cx) {
-        self.find = FindState::default();
+        self.find = FindState { session: self.find.session + 1, ..FindState::default() };
         self.redraw(cx);
+    }
+
+    /// Asks the active page for the wanted query's matches, after the search under way.
+    fn search(&mut self, cx: &mut Cx) {
+        if self.find.asking {
+            self.find.again = true;
+            return;
+        }
+        let query = self.find.wanted.clone();
+        let Some(id) = self.tabs.active_id().filter(|_| !query.is_empty()) else {
+            self.find.set_matches(self.tabs.active_id(), &query, Vec::new());
+            self.redraw(cx);
+            cx.widget_action(self.widget_uid(), WebViewAction::FindChanged);
+            return;
+        };
+        self.find.asking = true;
+        let session = self.find.session;
+        self.ask(cx, id, SiteQuery::FindInPage { query: query.clone() }, move |view, cx, reply| {
+            if view.find.session == session { view.found(cx, id, &query, reply); }
+        });
+    }
+
+    /// The page's matches, unless another search is wanted by now.
+    fn found(&mut self, cx: &mut Cx, id: TabId, query: &str, reply: Result<SiteReply, SiteError>) {
+        self.find.asking = false;
+        if std::mem::take(&mut self.find.again) { return self.search(cx); }
+        if self.tabs.active_id() != Some(id) { return; }
+        let matches = match reply { Ok(SiteReply::FindInPage(rects)) => rects, _ => Vec::new() };
+        let before = self.find.active_rect();
+        self.find.set_matches(Some(id), query, matches);
+        let steps = std::mem::take(&mut self.find.steps);
+        for _ in 0..steps.unsigned_abs() { self.find.step(steps > 0); }
+        if std::mem::take(&mut self.find.reveal) || self.find.active_rect() != before {
+            self.reveal_active_match(cx);
+        } else {
+            self.redraw(cx);
+        }
+        cx.widget_action(self.widget_uid(), WebViewAction::FindChanged);
     }
 
     /// Scrolls the active match into view when it is off screen, a third from the top.
@@ -260,7 +301,7 @@ pub fn command(cx: &mut Cx, ui: &WidgetRef, actions: &Actions) -> Option<FindCom
 impl crate::App {
     /// Carries out a find command on the active tab and shows the counter.
     pub(crate) fn run_find(&mut self, cx: &mut Cx, command: FindCommand) {
-        let label = match command {
+        match command {
             FindCommand::Query(query) => self.with_webview(cx, |cx, wv| wv.find(cx, &query)),
             FindCommand::Next => self.with_webview(cx, |cx, wv| wv.find_step(cx, true)),
             FindCommand::Prev => self.with_webview(cx, |cx, wv| wv.find_step(cx, false)),
@@ -270,6 +311,11 @@ impl crate::App {
                 return;
             }
         };
+        self.show_find_count(cx);
+    }
+
+    pub(crate) fn show_find_count(&mut self, cx: &mut Cx) {
+        let label = self.with_webview(cx, |_, wv| wv.find.label());
         set_label(cx, &self.ui, &label.unwrap_or_default());
     }
 

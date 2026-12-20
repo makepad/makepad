@@ -3,7 +3,7 @@
 use crate::atom::Atom;
 use crate::object::{ObjectKind, PropFlags};
 use crate::value::{JsValue, ObjId};
-use crate::vm::Vm;
+use crate::vm::{JsContext, Vm};
 
 /// Why a call into the engine stopped early.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -16,6 +16,24 @@ pub enum JsException {
 }
 
 pub type JsResult<T> = Result<T, JsException>;
+
+/// The limit that ended a script with `JsException::BudgetExceeded`
+/// (`JsRuntime::last_budget_limit`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BudgetLimit {
+    /// `JsBudget::ops_remaining` safepoints in one entry from the host.
+    Operations,
+    /// `JsBudget::max_run_time` in one entry from the host.
+    RunTime,
+    /// `JsBudget::max_heap_bytes`.
+    Heap,
+    /// The host's abort flag (`JsRuntime::set_abort_flag`).
+    Stopped,
+    /// `JsBudget::max_regex_steps` in one RegExp execution.
+    RegExpSteps,
+    /// The host's microtask allowance for one checkpoint.
+    Microtasks,
+}
 
 /// The longest string a script can build, in UTF-8 bytes.
 pub const MAX_STRING_BYTES: usize = 1 << 30;
@@ -37,12 +55,27 @@ impl Vm {
     /// against the fuel like a loop back-edge. A built-in cannot collect (its
     /// locals are not roots), so what it allocates stays until it returns:
     /// the loop also bounds heap growth between safepoints.
+    /// Ends the script, remembering which limit ran out.
+    #[cold]
+    pub(crate) fn budget_exceeded(&mut self, limit: BudgetLimit) -> JsException {
+        self.budget_limit = Some(limit);
+        JsException::BudgetExceeded
+    }
+
+    #[inline]
+    pub(crate) fn tick_heap_exceeded(&self) -> bool {
+        let total = self.heap.total_allocated_bytes();
+        self.resident_jit_over_budget(total) || total / 2 > self.budget.max_heap_bytes
+    }
+
     #[inline]
     pub fn tick(&mut self) -> JsResult<()> {
         self.charge_atoms();
-        let total = self.heap.total_allocated_bytes();
-        if self.fuel == 0 || self.resident_jit_over_budget(total) || total / 2 > self.budget.max_heap_bytes {
-            return Err(JsException::BudgetExceeded);
+        if self.fuel == 0 {
+            return Err(self.budget_exceeded(BudgetLimit::Operations));
+        }
+        if self.tick_heap_exceeded() {
+            return Err(self.budget_exceeded(BudgetLimit::Heap));
         }
         self.fuel -= 1;
         Ok(())
@@ -53,7 +86,7 @@ impl Vm {
     pub fn charge_fuel(&mut self, units: u64) -> JsResult<()> {
         if self.fuel < units {
             self.fuel = 0;
-            return Err(JsException::BudgetExceeded);
+            return Err(self.budget_exceeded(BudgetLimit::Operations));
         }
         self.fuel -= units;
         Ok(())
@@ -70,11 +103,10 @@ impl Vm {
     }
 
     /// A data block longer than `MAX_BUFFER_BYTES` is a RangeError the
-    /// script can catch (`CreateByteDataBlock`); `check_alloc` then ends a
-    /// script whose block the heap budget cannot hold.
+    /// script can catch (`CreateByteDataBlock`).
     pub fn check_block_len(&mut self, bytes: usize) -> JsResult<()> {
         if bytes > MAX_BUFFER_BYTES {
-            return Err(self.range_error("Array buffer allocation failed"));
+            return Err(self.range_error(BLOCK_FAILED));
         }
         Ok(())
     }
@@ -84,10 +116,75 @@ impl Vm {
         let limit = self.budget.max_heap_bytes;
         let total = self.heap.total_allocated_bytes();
         if bytes > limit || self.resident_jit_over_budget(total) || total.saturating_add(bytes) > limit.saturating_mul(2) {
-            return Err(JsException::BudgetExceeded);
+            return Err(self.budget_exceeded(BudgetLimit::Heap));
         }
         Ok(())
     }
+}
+
+impl JsContext<'_> {
+    /// Makes room for one block of `bytes` before it is allocated. When the
+    /// heap budget lacks it, garbage goes first: a minor collection, then a
+    /// full one. A block the live heap still leaves no room for is a
+    /// RangeError (`message`) the script can catch, and so is one the system
+    /// has no memory for. Nothing is charged yet (`note_alloc` counts a block
+    /// that exists), so a failure leaves nothing to release. Only at a
+    /// safepoint, like `collect_garbage`.
+    pub fn reserve_alloc(&mut self, bytes: usize, message: &str) -> JsResult<()> {
+        /// Shorter blocks are paced like every other allocation: safepoints
+        /// collect for them, and end a script that keeps too many.
+        const RESERVED: usize = 1 << 16;
+        /// Asking the system first costs little next to a block this long.
+        const PROBED: usize = 1 << 20;
+        if bytes < RESERVED {
+            return Ok(());
+        }
+        self.vm.charge_atoms();
+        let fits = |vm: &Vm| vm.heap.total_allocated_bytes().saturating_add(bytes) <= vm.budget.max_heap_bytes;
+        if bytes <= self.vm.budget.max_heap_bytes {
+            for _ in 0..2 {
+                if fits(self.vm) {
+                    break;
+                }
+                // Loops of failing allocations pay for their collections.
+                self.vm.charge_fuel(self.vm.heap.total_allocated_bytes() as u64 / 1024 + 1)?;
+                self.collect_garbage();
+            }
+        }
+        if !fits(self.vm) || (bytes >= PROBED && Vec::<u8>::new().try_reserve_exact(bytes).is_err()) {
+            return Err(self.vm.range_error(message));
+        }
+        Ok(())
+    }
+
+    /// `reserve_alloc` for a string of `bytes`.
+    pub fn reserve_string(&mut self, bytes: usize) -> JsResult<()> {
+        if bytes > MAX_STRING_BYTES {
+            return Err(self.vm.range_error("Invalid string length"));
+        }
+        self.reserve_alloc(bytes.saturating_add(crate::gc::STRING_BYTES), "Invalid string length")
+    }
+
+    /// `reserve_alloc` for a data block (`CreateByteDataBlock`) and the
+    /// object that holds it.
+    pub(crate) fn reserve_block(&mut self, bytes: usize) -> JsResult<()> {
+        self.vm.check_block_len(bytes)?;
+        self.reserve_alloc(bytes.saturating_add(crate::gc::OBJECT_BYTES), BLOCK_FAILED)
+    }
+}
+
+pub(crate) const BLOCK_FAILED: &str = "Array buffer allocation failed";
+
+/// Grows or cuts `data` to `len` bytes, new ones zero; false where the
+/// system has no memory for it, which leaves `data` as it was.
+pub(crate) fn try_resize(data: &mut Vec<u8>, len: usize) -> bool {
+    let growth = len.saturating_sub(data.len());
+    // The spare room that makes steady growth cheap is optional.
+    if data.try_reserve(growth).is_err() && data.try_reserve_exact(growth).is_err() {
+        return false;
+    }
+    data.resize(len, 0);
+    true
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -131,15 +228,39 @@ impl ErrorKind {
     }
 }
 
-/// Frames a captured stack trace lists at most.
-const STACK_TRACE_LIMIT: usize = 16;
+/// `Error.stackTraceLimit` of a new realm, and the most frames a trace lists
+/// however high a script sets it.
+pub(crate) const DEFAULT_STACK_TRACE_LIMIT: i32 = 16;
+const MAX_STACK_TRACE_LIMIT: usize = 1024;
 
 impl Vm {
     /// The running call stack, innermost first, one `    at name (file:line)`
     /// line per frame.
-    pub fn capture_stack(&self) -> String {
+    pub fn capture_stack(&mut self) -> String {
+        self.capture_stack_above(None)
+    }
+
+    /// `Error.stackTraceLimit` of the current realm, read without running
+    /// script: a value that is no number lists no frames.
+    fn stack_trace_limit(&mut self) -> usize {
+        let key = self.atoms.intern("stackTraceLimit");
+        match self.get_own(self.realm.error_ctor, key) {
+            // The cast saturates: NaN and negatives are 0.
+            Some((crate::object::SlotValue::Data(v), _)) => v.as_number().map_or(0, |n| (n as usize).min(MAX_STACK_TRACE_LIMIT)),
+            _ => 0,
+        }
+    }
+
+    /// `capture_stack` starting at the caller of the innermost frame running
+    /// `above`; empty when `above` is not running.
+    pub(crate) fn capture_stack_above(&mut self, above: Option<ObjId>) -> String {
         let mut out = String::new();
-        for frame in self.frames.iter().rev().take(STACK_TRACE_LIMIT) {
+        let limit = self.stack_trace_limit();
+        let end = match above {
+            Some(f) => self.frames.iter().rposition(|frame| frame.closure == f).unwrap_or(0),
+            None => self.frames.len(),
+        };
+        for frame in self.frames[..end].iter().rev().take(limit) {
             let code = self.heap.func(frame.func);
             let name = self.atoms.to_rc(code.name);
             let name = if !name.is_empty() { &*name } else if self.safari_compat { "global code" } else { "<anonymous>" };
@@ -157,13 +278,13 @@ impl Vm {
     /// Keeps `text` as the stack trace of error `obj`.
     pub fn set_error_stack(&mut self, obj: ObjId, text: &str) {
         let stack = self.new_string(text);
-        let key = self.realm.error_stack_key;
+        let key = self.error_stack_key;
         self.define_value(obj, key, stack, PropFlags::HIDDEN);
     }
 
     /// The stack trace error `obj` was made with.
     pub fn error_stack(&mut self, obj: ObjId) -> Option<JsValue> {
-        let key = self.realm.error_stack_key;
+        let key = self.error_stack_key;
         match self.get_own(obj, key) {
             Some((crate::object::SlotValue::Data(v), _)) => Some(v),
             _ => None,
@@ -207,16 +328,10 @@ impl Vm {
         Some(format!("{file}:{}", code.line_at(frame.pc.saturating_sub(1) as usize)))
     }
 
-    /// A TypeError whose message ends with where script was running:
-    /// `message [file:line]`. For the errors a page hits most (a call of a
-    /// non-function, a property of `null` or `undefined`), where the
-    /// message is all a console line shows.
+    /// `new_error_with_proto` captures the script location in `stack`.
+    /// Keep the message passed by the call or property operation intact.
     pub fn located_type_error(&mut self, message: &str) -> JsException {
-        if self.safari_compat { return self.type_error(message); }
-        match self.script_location() {
-            Some(at) => self.type_error(&format!("{message} [{at}]")),
-            None => self.type_error(message),
-        }
+        self.type_error(message)
     }
 
     /// `Cannot <verb> properties of <null|undefined> (<ing> '<name>')`.

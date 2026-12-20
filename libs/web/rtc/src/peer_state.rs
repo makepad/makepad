@@ -1,161 +1,97 @@
 //! JSEP `RTCPeerConnection` state machine types, transceiver/sender/receiver metadata,
-//! rollback snapshots, `RTCStatsReport` records, and event bus enums.
+//! `RTCStatsReport` records, and event bus enums.
 
-use crate::stream::{MediaStreamTrack, TrackId, TrackKind};
-use makepad_webrtc::sdp_jsep::{Direction, JsepSession, MediaKind};
+use crate::{
+    certificate::RtcCertificate,
+    peer_conn::dtmf::ToneBuffer,
+    peer_conn::operations::{OperationId, OperationResult},
+    peer_conn::parameters::{RtpParameters, SenderEncoding},
+    sdp::RtpCodecCapability,
+    stream::{MediaStreamTrack, TrackId, TrackKind},
+    RtcError,
+};
+use makepad_webrtc::sdp_jsep::{Direction, MediaKind};
 use std::sync::Arc;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum SignalingState {
-    Stable,
-    HaveLocalOffer,
-    HaveRemoteOffer,
-    HaveLocalPranswer,
-    HaveRemotePranswer,
-    Closed,
-}
-
-impl SignalingState {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Stable => "stable",
-            Self::HaveLocalOffer => "have-local-offer",
-            Self::HaveRemoteOffer => "have-remote-offer",
-            Self::HaveLocalPranswer => "have-local-pranswer",
-            Self::HaveRemotePranswer => "have-remote-pranswer",
-            Self::Closed => "closed",
-        }
+rtc_enum! {
+    SignalingState {
+        Stable => "stable",
+        HaveLocalOffer => "have-local-offer",
+        HaveRemoteOffer => "have-remote-offer",
+        HaveLocalPranswer => "have-local-pranswer",
+        HaveRemotePranswer => "have-remote-pranswer",
+        Closed => "closed",
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum IceGatheringState {
-    New,
-    Gathering,
-    Complete,
-}
-
-impl IceGatheringState {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::New => "new",
-            Self::Gathering => "gathering",
-            Self::Complete => "complete",
-        }
+rtc_enum! {
+    IceGatheringState {
+        New => "new",
+        Gathering => "gathering",
+        Complete => "complete",
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum IceConnectionState {
-    New,
-    Checking,
-    Connected,
-    Completed,
-    Failed,
-    Disconnected,
-    Closed,
-}
-
-impl IceConnectionState {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::New => "new",
-            Self::Checking => "checking",
-            Self::Connected => "connected",
-            Self::Completed => "completed",
-            Self::Failed => "failed",
-            Self::Disconnected => "disconnected",
-            Self::Closed => "closed",
-        }
+rtc_enum! {
+    IceConnectionState {
+        New => "new",
+        Checking => "checking",
+        Connected => "connected",
+        Completed => "completed",
+        Failed => "failed",
+        Disconnected => "disconnected",
+        Closed => "closed",
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum DtlsTransportState {
-    New,
-    Connecting,
-    Connected,
-    Failed,
-    Closed,
-}
-
-impl DtlsTransportState {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::New => "new",
-            Self::Connecting => "connecting",
-            Self::Connected => "connected",
-            Self::Failed => "failed",
-            Self::Closed => "closed",
-        }
+rtc_enum! {
+    DtlsTransportState {
+        New => "new",
+        Connecting => "connecting",
+        Connected => "connected",
+        Failed => "failed",
+        Closed => "closed",
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum PeerConnectionState {
-    New,
-    Connecting,
-    Connected,
-    Disconnected,
-    Failed,
-    Closed,
+rtc_enum! {
+    PeerConnectionState {
+        New => "new",
+        Connecting => "connecting",
+        Connected => "connected",
+        Disconnected => "disconnected",
+        Failed => "failed",
+        Closed => "closed",
+    }
 }
 
 impl PeerConnectionState {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::New => "new",
-            Self::Connecting => "connecting",
-            Self::Connected => "connected",
-            Self::Disconnected => "disconnected",
-            Self::Failed => "failed",
-            Self::Closed => "closed",
-        }
-    }
-
     /// W3C WebRTC §4.4.1 combined `connectionState` derivation.
     pub fn derive(
         signaling: SignalingState,
         ice: IceConnectionState,
         dtls: DtlsTransportState,
     ) -> Self {
+        use {DtlsTransportState as Dtls, IceConnectionState as Ice};
         if signaling == SignalingState::Closed {
             return Self::Closed;
         }
-        if ice == IceConnectionState::Failed || dtls == DtlsTransportState::Failed {
-            return Self::Failed;
+        match (ice, dtls) {
+            (Ice::Failed, _) | (_, Dtls::Failed) => Self::Failed,
+            (Ice::Disconnected, _) => Self::Disconnected,
+            (Ice::New | Ice::Closed, Dtls::New | Dtls::Closed) => Self::New,
+            (Ice::Connected | Ice::Completed | Ice::Closed, Dtls::Connected | Dtls::Closed) => Self::Connected,
+            _ => Self::Connecting,
         }
-        if ice == IceConnectionState::Disconnected {
-            return Self::Disconnected;
-        }
-        if matches!(ice, IceConnectionState::Connected | IceConnectionState::Completed)
-            && dtls == DtlsTransportState::Connected
-        {
-            return Self::Connected;
-        }
-        if ice == IceConnectionState::Checking || dtls == DtlsTransportState::Connecting {
-            return Self::Connecting;
-        }
-        Self::New
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum SdpType {
-    Offer,
-    Pranswer,
-    Answer,
-    Rollback,
-}
-
-impl SdpType {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Offer => "offer",
-            Self::Pranswer => "pranswer",
-            Self::Answer => "answer",
-            Self::Rollback => "rollback",
-        }
+rtc_enum! {
+    SdpType {
+        Offer => "offer",
+        Pranswer => "pranswer",
+        Answer => "answer",
+        Rollback => "rollback",
     }
 }
 
@@ -197,10 +133,21 @@ pub enum BundlePolicy {
 
 #[derive(Clone, Debug, Default)]
 pub struct RtcConfiguration {
+    /// The first is used. Without any, the connection makes its own.
+    pub certificates: Vec<RtcCertificate>,
     pub ice_servers: Vec<IceServerConfig>,
     pub ice_transport_policy: IceTransportPolicy,
     pub bundle_policy: BundlePolicy,
     pub ice_candidate_pool_size: u8,
+}
+
+/// `createOffer` options: the ICE restart flag and the legacy receive members, which work on the
+/// transceivers before the offer is made.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct OfferOptions {
+    pub ice_restart: bool,
+    pub offer_to_receive_audio: Option<bool>,
+    pub offer_to_receive_video: Option<bool>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -238,8 +185,14 @@ pub struct RtpSender {
     pub kind: TrackKind,
     pub track: Option<Arc<MediaStreamTrack>>,
     pub stream_ids: Vec<String>,
-    pub ssrc: u32,
-    pub rtx_ssrc: Option<u32>,
+    /// The id descriptions give the sent track (`a=msid`). It outlives `replaceTrack`.
+    pub msid_track: String,
+    /// Its streams: one, or the layers of simulcast.
+    pub encodings: Vec<SenderEncoding>,
+    /// What `getParameters` gave script in this task, and whether the next task has no use for it.
+    pub(crate) last_parameters: Option<RtpParameters>,
+    pub(crate) parameters_spent: bool,
+    pub(crate) tones: ToneBuffer,
 }
 
 #[derive(Clone)]
@@ -247,8 +200,12 @@ pub struct RtpReceiver {
     pub id: u64,
     pub kind: TrackKind,
     pub track: Arc<MediaStreamTrack>,
+    /// The streams the peer has the track in. Script was told.
+    pub stream_ids: Vec<String>,
     pub remote_ssrc: Option<u32>,
     pub remote_rtx_ssrc: Option<u32>,
+    /// In ms.
+    pub jitter_buffer_target: Option<f64>,
 }
 
 #[derive(Clone)]
@@ -260,50 +217,36 @@ pub struct RtpTransceiver {
     pub current_direction: Option<TransceiverDirection>,
     pub sender: RtpSender,
     pub receiver: RtpReceiver,
-    pub payload_type: u8,
-    pub rtx_payload_type: Option<u8>,
-    pub mid_ext_id: Option<u8>,
+    pub codec_preferences: Vec<RtpCodecCapability>,
+    /// Script stopped it, or its section is refused. While `current_direction` is not `Stopped` too,
+    /// the peer is still to be told.
     pub stopped: bool,
+    /// The remote side sends on this transceiver, and script was told.
     pub remote_track_announced: bool,
+    /// Made by `addTrack`, or by the pending remote offer and then taken by `addTrack`: a remote
+    /// offer may claim it ahead of others.
+    pub by_add_track: bool,
+    /// Made by the remote offer that is still pending: a rollback removes it.
+    pub by_pending_offer: bool,
+    /// It has been negotiated to send, so `addTrack` no longer takes it over.
+    pub has_sent: bool,
 }
 
 impl RtpTransceiver {
     pub fn media_kind(&self) -> MediaKind {
-        match self.kind {
-            TrackKind::Audio => MediaKind::Audio,
-            TrackKind::Video => MediaKind::Video,
-        }
+        crate::sdp::media_kind(self.kind)
     }
 }
 
-/// Snapshot captured before pending offer so RFC 8829 `rollback` restores cleanly.
-#[derive(Clone)]
-pub struct RollbackSnapshot {
-    pub signaling_state: SignalingState,
-    pub current_local: Option<(SessionDescription, JsepSession)>,
-    pub current_remote: Option<(SessionDescription, JsepSession)>,
-    pub transceivers: Vec<RtpTransceiver>,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct DataChannelId(pub u64);
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum DataChannelState {
-    Connecting,
-    Open,
-    Closing,
-    Closed,
-}
-
-impl DataChannelState {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Connecting => "connecting",
-            Self::Open => "open",
-            Self::Closing => "closing",
-            Self::Closed => "closed",
-        }
+rtc_enum! {
+    DataChannelState {
+        Connecting => "connecting",
+        Open => "open",
+        Closing => "closing",
+        Closed => "closed",
     }
 }
 
@@ -353,10 +296,17 @@ pub enum RtcEvent {
     IceGatheringStateChange(IceGatheringState),
     IceConnectionStateChange(IceConnectionState),
     ConnectionStateChange(PeerConnectionState),
+    /// An empty candidate ends those of its section, and `None` those of all.
     IceCandidate(Option<IceCandidateInit>),
     Track {
         transceiver_id: u64,
         mid: String,
+        track_id: TrackId,
+        stream_ids: Vec<String>,
+    },
+    /// A remote track left these streams: each fires `removetrack`.
+    TrackRemoved {
+        transceiver_id: u64,
         track_id: TrackId,
         stream_ids: Vec<String>,
     },
@@ -377,6 +327,57 @@ pub enum RtcEvent {
     DataChannelBufferedAmountLow {
         id: DataChannelId,
     },
+    /// Comes ahead of the `ConnectionStateChange` it leads to.
+    DtlsStateChange(DtlsTransportState),
+    /// The handshake or the connection failed. Comes after the state change to `Failed`.
+    DtlsError(DtlsFailure),
+    SctpStateChange(SctpTransportState),
+    /// ICE took another path, which `RtcPeerConnection::selected_candidate_pair` tells.
+    SelectedCandidatePairChange,
+    /// W3C `icecandidateerror`.
+    IceCandidateError {
+        /// The local address the server was asked from, if script may know it.
+        address: Option<String>,
+        port: u16,
+        url: String,
+        error_code: u16,
+        error_text: String,
+    },
+    /// An operation given to `RtcPeerConnection::chain` ended. Comes after the events it caused.
+    OperationDone {
+        id: OperationId,
+        result: Result<OperationResult, RtcError>,
+    },
+}
+
+rtc_enum! {
+    /// W3C `RTCSctpTransportState`.
+    #[derive(Default)]
+    SctpTransportState {
+        #[default]
+        Connecting => "connecting",
+        Connected => "connected",
+        Closed => "closed",
+    }
+}
+
+/// Why DTLS failed, as an `RTCError` tells it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DtlsFailure {
+    /// `fingerprint-failure`: the peer showed another certificate than its description names.
+    Fingerprint,
+    /// `dtls-failure`, with the fatal alert the peer sent.
+    Dtls { received_alert: Option<u8> },
+}
+
+impl DtlsFailure {
+    /// `RTCErrorDetailType`.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Fingerprint => "fingerprint-failure",
+            Self::Dtls { .. } => "dtls-failure",
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -431,4 +432,25 @@ pub enum RtcStatEntry {
 pub struct RtcStatsReport {
     pub timestamp_ms: u64,
     pub entries: Vec<RtcStatEntry>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn connection_state_follows_the_w3c_table() {
+        use {DtlsTransportState as Dtls, IceConnectionState as Ice, PeerConnectionState as State};
+        let ice = [Ice::New, Ice::Checking, Ice::Connected, Ice::Completed, Ice::Disconnected, Ice::Failed, Ice::Closed];
+        for (dtls, expected) in [
+            (Dtls::New, [State::New, State::Connecting, State::Connecting, State::Connecting, State::Disconnected, State::Failed, State::New]),
+            (Dtls::Connecting, [State::Connecting, State::Connecting, State::Connecting, State::Connecting, State::Disconnected, State::Failed, State::Connecting]),
+            (Dtls::Connected, [State::Connecting, State::Connecting, State::Connected, State::Connected, State::Disconnected, State::Failed, State::Connected]),
+            (Dtls::Closed, [State::New, State::Connecting, State::Connected, State::Connected, State::Disconnected, State::Failed, State::New]),
+            (Dtls::Failed, [State::Failed; 7]),
+        ] {
+            assert_eq!(ice.map(|i| State::derive(SignalingState::Stable, i, dtls)), expected, "DTLS {dtls:?}");
+            assert_eq!(ice.map(|i| State::derive(SignalingState::Closed, i, dtls)), [State::Closed; 7]);
+        }
+    }
 }

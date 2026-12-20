@@ -230,9 +230,10 @@ fn runtime_config_timezone_propagates_to_page_and_iframe() {
     assert_eq!(tab.eval(dates), "UTC,0,0");
 }
 
+/// A Safari page that may ask for 3D graphics.
 fn gpu_config(store: Arc<Web3dPermissionStore>) -> RuntimeConfig {
     RuntimeConfig { web_gpu_policy: WebGpuPolicy::PromptPerOrigin, gpu_backend: Some(Arc::new(MockGpuBackend::new())),
-        web_3d_permissions: Some(store), ..Default::default() }
+        web_3d_permissions: Some(store), ..RuntimeConfig::safari_macos() }
 }
 
 #[test]
@@ -247,7 +248,7 @@ fn safari_profile_hides_blink_globals_and_navigator_gpu() {
 
 #[test]
 fn safari_profile_webidl_tags_descriptors_frozen_languages_and_geometry() {
-    let mut tab = Tab::new(MockTransport::default(), Default::default());
+    let mut tab = Tab::new(MockTransport::default(), RuntimeConfig::safari_macos());
     tab.load("<body>");
     assert_eq!(tab.eval("[navigator,screen,screen.orientation,crypto,navigator.plugins,console].map(v=>Object.prototype.toString.call(v)).join()"),
         "[object Navigator],[object Screen],[object ScreenOrientation],[object Crypto],[object PluginArray],[object console]");

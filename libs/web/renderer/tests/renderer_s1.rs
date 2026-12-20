@@ -1,12 +1,13 @@
 #![forbid(unsafe_code)]
 //! Renderer Slice 1: the wire codec, the resource store, the paint plan and the text measurer.
 
+use makepad_web_types::{BorderData, BoxShadowData, FillGradientData, FillImageData, FormControlData, Plane3DData, SvgClipPathData, SvgFilterData, SvgMaskData, Transform3DData};
 use makepad_web_renderer::domain_ipc::{
     decode_command, decode_event, encode_command, encode_event, IpcError, MAGIC, VERSION,
 };
 use makepad_web_renderer::image_store::{decode_image, parse_svg_document};
 use makepad_web_renderer::makepad_widgets;
-use makepad_web_renderer::painter::{item_bounds, plan_paint, Affine, PaintOp};
+use makepad_web_renderer::painter::{item_bounds_in, plan_paint, Affine, PaintOp};
 use makepad_web_renderer::text_measurer::choose_families;
 use makepad_web_renderer::web_surface::{dom_code, dom_key};
 use makepad_web_renderer::wt::{
@@ -114,13 +115,14 @@ fn item_variant(item: &DisplayItem) -> usize {
     match item {
         DisplayItem::PushClip { .. } => 0, DisplayItem::PopClip => 1, DisplayItem::PushOpacity(_) => 2, DisplayItem::PopOpacity => 3,
         DisplayItem::PushTransform(_) => 4, DisplayItem::PopTransform => 5, DisplayItem::PushScroll { .. } => 6, DisplayItem::PopScroll => 7,
-        DisplayItem::FillRect { .. } => 8, DisplayItem::FillGradient { .. } => 9, DisplayItem::BoxShadow { .. } => 10, DisplayItem::Border { .. } => 11,
+        DisplayItem::FillRect { .. } => 8, DisplayItem::FillGradient(_) => 9, DisplayItem::BoxShadow(_) => 10, DisplayItem::Border(_) => 11,
         DisplayItem::TextRun { .. } => 12, DisplayItem::DrawImage { .. } => 13, DisplayItem::DrawSvg { .. } => 14, DisplayItem::DrawCanvas { .. } => 15,
-        DisplayItem::FormControl { .. } => 16, DisplayItem::PushClipShape(_) => 17, DisplayItem::PushFilter { .. } => 18, DisplayItem::PopFilter => 19,
-        DisplayItem::BackdropFilter { .. } => 20, DisplayItem::FillImage { .. } => 21, DisplayItem::PushMask { .. } => 22, DisplayItem::MaskSource { .. } => 23,
+        DisplayItem::EmbedSurface { .. } => 38, DisplayItem::SurfaceHitRegion { .. } => 39,
+        DisplayItem::FormControl(_) => 16, DisplayItem::PushClipShape(_) => 17, DisplayItem::PushFilter(_) => 18, DisplayItem::PopFilter => 19,
+        DisplayItem::BackdropFilter(_) => 20, DisplayItem::FillImage(_) => 21, DisplayItem::PushMask { .. } => 22, DisplayItem::MaskSource { .. } => 23,
         DisplayItem::PopMask => 24, DisplayItem::PushGroup { .. } => 25, DisplayItem::PopGroup => 26, DisplayItem::DrawVideo { .. } => 27,
-        DisplayItem::PushSvgFilter { .. } => 28, DisplayItem::PushSvgClipPath { .. } => 29, DisplayItem::PushSvgMask { .. } => 30, DisplayItem::PushTransform3D { .. } => 31,
-        DisplayItem::PopTransform3D => 32, DisplayItem::PushScene3D => 33, DisplayItem::BeginPlane3D { .. } => 34, DisplayItem::EndPlane3D => 35,
+        DisplayItem::PushSvgFilter(_) => 28, DisplayItem::PushSvgClipPath(_) => 29, DisplayItem::PushSvgMask(_) => 30, DisplayItem::PushTransform3D(_) => 31,
+        DisplayItem::PopTransform3D => 32, DisplayItem::PushScene3D => 33, DisplayItem::BeginPlane3D(_) => 34, DisplayItem::EndPlane3D => 35,
         DisplayItem::PopScene3D => 36, DisplayItem::SetImageRendering { .. } => 37,
     }
 }
@@ -217,7 +219,7 @@ fn domain_ipc_command_roundtrip() {
 
 fn font(i: usize) -> FontSpec {
     FontSpec {
-        families: vec!["Helvetica Neue".to_string(), "sans-serif".to_string()][..1 + i % 2].to_vec(),
+        families: FontSpec::families_from_strs(&["Helvetica Neue", "sans-serif"][..1 + i % 2]),
         size_px: 12.0 + (i % 5) as f32,
         weight: [400u16, 700, 300][i % 3],
         italic: i % 2 == 1,
@@ -243,8 +245,9 @@ fn control(i: usize) -> FormControlKind {
     }
 }
 
-/// Item `i` of a list that cycles through every variant, each with values of its own.
-fn item(i: usize) -> DisplayItem {
+/// Item `i` of a list that cycles through every variant, each with values of its own. A text
+/// run keeps its text and font in `list`, which the item must then go into.
+fn item(list: &mut DisplayList, i: usize) -> DisplayItem {
     let f = i as f32;
     let rect = Rect::new(f * 3.0, f * 2.0, 40.0 + f, 20.0 + f * 0.5);
     let radii = BorderRadii { tl: f % 7.0, tr: 1.0, br: 2.5, bl: 0.0 };
@@ -259,7 +262,7 @@ fn item(i: usize) -> DisplayItem {
         6 => DisplayItem::PushScroll { id: ScrollId(i as u64), offset: Point::new(0.0, f) },
         7 => DisplayItem::PopScroll,
         8 => DisplayItem::FillRect { rect, color, radii },
-        9 => DisplayItem::FillGradient {
+        9 => DisplayItem::from(FillGradientData {
             rect,
             radii,
             tile: rect,
@@ -271,8 +274,8 @@ fn item(i: usize) -> DisplayItem {
                     .collect(),
                 repeating: false,
             },
-        },
-        10 => DisplayItem::BoxShadow {
+        }),
+        10 => DisplayItem::from(BoxShadowData {
             rect,
             offset: Point::new(2.0, 4.0),
             blur: 8.0,
@@ -280,38 +283,43 @@ fn item(i: usize) -> DisplayItem {
             color,
             radii,
             inset: i % 2 == 0,
-        },
-        11 => DisplayItem::Border {
+        }),
+        11 => DisplayItem::from(BorderData {
             rect,
             widths: EdgeSizes { top: 1.0, right: 2.0, bottom: 3.0, left: 4.0 },
             colors: [color, Color::BLACK, Color::WHITE, Color::TRANSPARENT],
             styles: [BorderStyle::Solid, BorderStyle::Dashed, BorderStyle::Dotted, BorderStyle::Double],
             radii,
-        },
-        12 => DisplayItem::TextRun {
-            pos: Point::new(f, f + 1.0),
-            max_width: 200.0,
-            text: format!("run {i} caf\u{e9}"),
-            font: font(i),
-            color,
-            decoration: TextDecoration { underline: i % 2 == 0, line_through: i % 3 == 0, color, ..TextDecoration::default() },
-        },
+        }),
+        12 => {
+            let decoration = TextDecoration { underline: i % 2 == 0, line_through: i % 3 == 0, color, ..TextDecoration::default() };
+            list.text_run(Point::new(f, f + 1.0), 200.0, &format!("run {i} caf\u{e9}"), &font(i), color, decoration)
+        }
         13 => DisplayItem::DrawImage { rect, image: ImageHandle(i as u64) },
         14 => DisplayItem::DrawSvg { rect, svg: SvgHandle(u64::MAX - i as u64) },
         15 => DisplayItem::DrawCanvas { rect, canvas: CanvasHandle(i as u64 * 1000) },
-        _ => DisplayItem::FormControl { rect, kind: control(i), font_size: 13.0, disabled: i % 2 == 0, face: i % 3 != 0,
-            accent: (i % 4 == 0).then_some(color), ink: color },
+        _ => DisplayItem::from(FormControlData { rect, kind: control(i), font_size: 13.0, disabled: i % 2 == 0, face: i % 3 != 0,
+            accent: (i % 4 == 0).then_some(color), ink: color }),
     }
+}
+
+/// `list` with items `0..count` of [`item`] appended.
+fn with_items(mut list: DisplayList, count: usize) -> DisplayList {
+    for i in 0..count {
+        let next = item(&mut list, i);
+        list.push(next);
+    }
+    list
 }
 
 #[test]
 fn fill_image_round_trips_the_wire() {
     let rect = Rect::new(1.0, 2.0, 8.0, 7.0);
     for picture in [PictureRef::Image(ImageHandle(u64::MAX)), PictureRef::Svg(SvgHandle(7))] {
-        let event = PageEvent::Frame(page(vec![DisplayItem::FillImage {
+        let event = PageEvent::Frame(page(vec![DisplayItem::from(FillImageData {
             rect, radii: BorderRadii::all(2.0), tile: Rect::new(-1.0, 0.0, 3.0, 4.0),
             pitch: Size::new(5.0, 0.0), picture,
-        }]));
+        })]));
         let mut frame = event_frame(&event);
         assert_eq!(frame[1], VERSION);
         assert_eq!(decode_event(&frame).unwrap(), event);
@@ -323,41 +331,38 @@ fn fill_image_round_trips_the_wire() {
 
 #[test]
 fn domain_ipc_display_list_roundtrip() {
-    let list = DisplayList {
-        viewport: Size::new(1024.0, 768.0),
-        content_size: Size::new(1024.0, 9000.5),
-        background: Color::rgb(250, 251, 252),
-        items: (0..200).map(item).collect(),
-    };
+    let list = with_items(DisplayList::new(Size::new(1024.0, 768.0), Size::new(1024.0, 9000.5), Color::rgb(250, 251, 252)), 200);
     assert_eq!(list.items.len(), 200);
     assert!(covers(list.items.iter().map(item_variant), 17), "a DisplayItem variant is not covered");
     // The two border styles the cycle above never reaches.
     let mut list = list;
-    list.items.push(DisplayItem::Border {
+    list.items.push(DisplayItem::from(BorderData {
         rect: Rect::ZERO,
         widths: EdgeSizes::ZERO,
         colors: [Color::BLACK; 4],
         styles: [BorderStyle::None, BorderStyle::Hidden, BorderStyle::Solid, BorderStyle::Solid],
         radii: BorderRadii::ZERO,
-    });
+    }));
     // SVG references and 3D planes, each mask reading of `luminance`.
     let (svg, bbox) = (SvgHandle(u64::MAX - 1), Rect::new(1.0, 2.0, 3.0, 4.0));
     let matrix: [f32; 16] = std::array::from_fn(|i| i as f32 - 0.5);
     list.items.extend([
-        DisplayItem::PushSvgFilter { bounds: bbox, bbox, svg, filter: "blur(1px) url(#f)".into(), current_color: Color::BLACK },
-        DisplayItem::PushSvgClipPath { bbox, svg, clip_id: "c".into() },
-        DisplayItem::PushSvgMask { bounds: bbox, bbox, svg, mask_id: "m".into(), luminance: None },
-        DisplayItem::PushSvgMask { bounds: bbox, bbox, svg, mask_id: "m".into(), luminance: Some(false) },
-        DisplayItem::PushTransform3D { matrix, backface_hidden: true },
+        DisplayItem::from(SvgFilterData { bounds: bbox, bbox, svg, filter: "blur(1px) url(#f)".into(), current_color: Color::BLACK }),
+        DisplayItem::from(SvgClipPathData { bbox, svg, clip_id: "c".into() }),
+        DisplayItem::from(SvgMaskData { bounds: bbox, bbox, svg, mask_id: "m".into(), luminance: None }),
+        DisplayItem::from(SvgMaskData { bounds: bbox, bbox, svg, mask_id: "m".into(), luminance: Some(false) }),
+        DisplayItem::from(Transform3DData { matrix, backface_hidden: true }),
         DisplayItem::PopTransform3D,
         DisplayItem::PushScene3D,
-        DisplayItem::BeginPlane3D { matrix, bounds: bbox, backface_hidden: false },
+        DisplayItem::from(Plane3DData { matrix, bounds: bbox, backface_hidden: false }),
         DisplayItem::EndPlane3D,
         DisplayItem::PopScene3D,
         DisplayItem::SetImageRendering { pixelated: true },
         DisplayItem::SetImageRendering { pixelated: false },
+        DisplayItem::SurfaceHitRegion { surface_id: makepad_web_renderer::wt::SurfaceId::LOCAL, rect: bbox, radii: BorderRadii::ZERO },
+        DisplayItem::EmbedSurface { surface_id: makepad_web_renderer::wt::SurfaceId(u64::MAX), rect: bbox, clip_radii: BorderRadii::ZERO },
     ]);
-    assert!((28..38).all(|v| list.items.iter().any(|i| item_variant(i) == v)), "an SVG, 3D or image-rendering item is not covered");
+    assert!((28..40).all(|v| list.items.iter().any(|i| item_variant(i) == v)), "an SVG, 3D or image-rendering item is not covered");
 
     let events = vec![
         PageEvent::TitleChanged("Example Domain".to_string()),
@@ -389,19 +394,23 @@ fn domain_ipc_display_list_roundtrip() {
     let frame = event_frame(&PageEvent::Frame(list.clone()));
     let PageEvent::Frame(decoded) = decode_event(&frame).unwrap() else { panic!("a frame decoded as another event") };
     assert_eq!(decoded, list, "the display list changed on the wire");
-    assert_eq!(decoded.items.len(), 213);
+    assert_eq!(decoded.items.len(), 215);
     // A frame cut anywhere is refused, as is a command decoder handed an event.
     for len in (0..frame.len()).step_by(7) {
         assert!(decode_event(&frame[..len]).is_err(), "a list decoded from its first {len} bytes");
     }
     assert_eq!(decode_command(&frame), Err(IpcError::WrongKind { expected: 0, found: 1 }));
     // An item count the frame cannot hold is refused before room is reserved for it. The count
-    // follows the header (3), the event tag (1), two sizes (16) and the background (4).
+    // follows the geometry, the font table and the text arena: it ends the frame of the same
+    // list with no items.
+    let tables = event_frame(&PageEvent::Frame(DisplayList { items: Vec::new(), ..list.clone() }));
+    assert_eq!(frame[..tables.len() - 4], tables[..tables.len() - 4], "the item count does not follow the tables");
+    let count_at = tables.len() - 4;
     let mut huge = frame.clone();
-    huge[24..28].copy_from_slice(&u32::MAX.to_le_bytes());
+    huge[count_at..count_at + 4].copy_from_slice(&u32::MAX.to_le_bytes());
     assert_eq!(decode_event(&huge), Err(IpcError::LengthOverflow { what: "display items", count: u32::MAX as u64 }));
     let mut bad_item = frame.clone();
-    bad_item[28] = 255;
+    bad_item[count_at + 4] = 255;
     assert_eq!(decode_event(&bad_item), Err(IpcError::InvalidTag { what: "DisplayItem", tag: 255 }));
     for at in (0..frame.len()).step_by(3) {
         let mut bad = frame.clone();
@@ -498,6 +507,10 @@ fn resource_store_image_limits_and_decode() {
     assert!(parse_svg_document("this is not svg").is_err(), "text without an <svg> element parsed");
     assert!(parse_svg_document("<html><body>no</body></html>").is_err(), "HTML parsed as SVG");
     assert!(parse_svg_document("<svg></svg>").is_err(), "an SVG with no content and no size parsed");
+    assert!(
+        parse_svg_document("<svg><defs><clipPath id=\"c\"><rect width=\"10\" height=\"10\"/></clipPath></defs></svg>").is_ok(),
+        "a defs-only SVG document (such as DOC_DEFS) should parse cleanly"
+    );
     assert!(parse_svg_document("<svg width=\"0\" height=\"10\"><rect/></svg>").is_err(), "a zero-wide SVG parsed");
 
     // The store, on a Cx with no window and no GPU.
@@ -554,6 +567,7 @@ fn page(items: Vec<DisplayItem>) -> DisplayList {
         content_size: Size::new(800.0, 6000.0),
         background: Color::WHITE,
         items,
+        ..Default::default()
     }
 }
 
@@ -668,26 +682,20 @@ fn painter_clip_stack_and_bounds_culling() {
     assert_eq!(draws[0].transform.map_point(Point::new(10.0, 5000.0)), Point::new(10.0, 100.0), "scroll offset is not subtracted");
     assert_eq!(draws[1].transform.map_bounds(Rect::new(390.0, 10.0, 20.0, 20.0)), Rect::new(780.0, 20.0, 40.0, 40.0));
     assert_eq!(draws[2].opacity, 1.0, "the inner group applies its opacity at composite time");
-    assert_eq!((plan.stats.layers, plan.stats.approximated_clips), (2, 1));
+    assert_eq!((plan.stats.layers, plan.stats.approximated_clips), (3, 0), "the turned clip cuts in a layer of its own");
     assert_eq!(draws[3].transform.map_point(Point::new(10.0, 0.0)), Point::new(100.0, 10.0));
-    assert!(draws[4].rounded_clip.is_none(), "a rounded clip under a rotation kept its radii");
+    assert!(draws[4].rounded_clip.is_none(), "a turned clip cuts its layer, not each draw in it");
     assert_eq!((draws[5].opacity, draws[5].transform.is_axis_aligned()), (1.0, true), "the inner pop must return to the outer layer");
 
     // A list with no viewport is planned unculled; text gets generous bounds.
     let mut unbounded = page(vec![fill(10.0, 5000.0, 50.0, 50.0)]);
     unbounded.viewport = Size::ZERO;
     assert_eq!(plan_paint(&unbounded).stats.drawn, 1);
-    let run = DisplayItem::TextRun {
-        pos: Point::new(100.0, 200.0),
-        max_width: 0.0,
-        text: "hello".to_string(),
-        font: FontSpec::default(),
-        color: Color::BLACK,
-        decoration: TextDecoration::default(),
-    };
-    let bounds = item_bounds(&run).unwrap();
+    let mut texts = DisplayList::default();
+    let run = texts.text_run(Point::new(100.0, 200.0), 0.0, "hello", &FontSpec::default(), Color::BLACK, TextDecoration::default());
+    let bounds = item_bounds_in(&texts, &run).unwrap();
     assert!(bounds.x < 100.0 && bounds.y < 200.0 && bounds.right() >= 180.0 && bounds.bottom() >= 232.0);
-    assert!(item_bounds(&DisplayItem::PopClip).is_none());
+    assert!(item_bounds_in(&texts, &DisplayItem::PopClip).is_none());
 
     // The same lists through the real painter and the widget: nothing panics, the shaders
     // compile, and the Cx2d clip stack is left as it was found.
@@ -702,7 +710,7 @@ fn painter_clip_stack_and_bounds_culling() {
         store.put_rgba(&mut cx, CanvasHandle(15000), 1, 1, &[0, 255, 0, 255]);
         store.put_svg(SvgHandle(u64::MAX - 14), SVG).unwrap();
         // Every variant with every kind of unbalanced pop, in the viewport.
-        let mut everything = page((0..17 * 6).map(item).collect());
+        let mut everything = with_items(page(Vec::new()), 17 * 6);
         everything.items.extend([DisplayItem::PopClip, DisplayItem::PopTransform, DisplayItem::PopScroll, DisplayItem::PopOpacity]);
         let expected = plan_paint(&everything).stats;
         assert!(expected.drawn > 20 && expected.unbalanced_pops == 4);
@@ -717,10 +725,10 @@ fn painter_clip_stack_and_bounds_culling() {
         cx2d.begin_pass(&pass, None);
         draw_list.begin_always(&mut cx2d);
         cx2d.begin_root_turtle(size, Layout::flow_down());
-        painter.paint(&mut cx2d, dvec2(0.0, 0.0), &everything, &store);
-        painter.paint(&mut cx2d, dvec2(40.0, 30.0), &list, &store);
+        painter.paint(&mut cx2d, dvec2(0.0, 0.0), &everything, &mut store);
+        painter.paint(&mut cx2d, dvec2(40.0, 30.0), &list, &mut store);
         assert_eq!(painter.stats, planned, "the painter did not follow its plan");
-        painter.paint(&mut cx2d, dvec2(0.0, 0.0), &everything, &store);
+        painter.paint(&mut cx2d, dvec2(0.0, 0.0), &everything, &mut store);
         assert_eq!(painter.stats, expected);
         assert_eq!(painter.missing_resources, 15, "draws of handles the store does not hold were not skipped");
         surface.set_display_list(&mut cx2d, Rc::new(everything.clone()));
@@ -755,19 +763,20 @@ fn rotated_and_skewed_affine_plan_and_range_control() {
     let skew = [1.0, 0.0, 30f32.to_radians().tan(), 1.0, 0.0, 0.0];
     let transform = Affine::from_array(turn).then_inner(&Affine::from_array(skew));
     let rect = Rect::new(0.0, 0.0, 32.0, 16.0);
-    let list = page(vec![
+    let mut list = page(Vec::new());
+    let run = list.text_run(Point::new(0.0, 0.0), 32.0, "V", &FontSpec::default(), Color::BLACK, TextDecoration::default());
+    list.items = vec![
         DisplayItem::PushTransform(turn), DisplayItem::PushTransform(skew),
         DisplayItem::DrawCanvas { rect, canvas: CanvasHandle(1) },
         DisplayItem::DrawImage { rect, image: ImageHandle(2) },
         DisplayItem::DrawSvg { rect, svg: SvgHandle(3) },
-        DisplayItem::TextRun { pos: Point::new(0.0, 0.0), text: "V".into(), font: FontSpec::default(),
-            color: Color::BLACK, max_width: 32.0, decoration: TextDecoration::default() },
-        DisplayItem::FormControl { rect, kind: FormControlKind::Range { value: 0.75, focused: true, active: true },
-            font_size: 12.0, disabled: false, face: true, accent: None, ink: Color::BLACK },
+        run,
+        DisplayItem::from(FormControlData { rect, kind: FormControlKind::Range { value: 0.75, focused: true, active: true },
+            font_size: 12.0, disabled: false, face: true, accent: None, ink: Color::BLACK }),
         DisplayItem::PushTransform([1.0, 2.0, 2.0, 4.0, 0.0, 0.0]),
         fill(0.0, 0.0, 10.0, 10.0),
         DisplayItem::PopTransform, DisplayItem::PopTransform, DisplayItem::PopTransform,
-    ]);
+    ];
     let event = PageEvent::Frame(list.clone());
     assert_eq!(decode_event(&event_frame(&event)).unwrap(), event);
     let plan = plan_paint(&list);
@@ -797,7 +806,7 @@ fn rotated_and_skewed_affine_plan_and_range_control() {
         drawing.begin_pass(&pass, None);
         draw_list.begin_always(&mut drawing);
         drawing.begin_root_turtle(size, Layout::flow_down());
-        painter.paint(&mut drawing, dvec2(12.0, 8.0), &list, &store);
+        painter.paint(&mut drawing, dvec2(12.0, 8.0), &list, &mut store);
         drawing.end_pass_sized_turtle();
         draw_list.end(&mut drawing);
         drawing.end_pass(&pass);
@@ -819,6 +828,7 @@ fn rotated_and_skewed_affine_plan_and_range_control() {
             assert_eq!(slots, expected.len());
             assert_eq!(&svg.draw_vars.dyn_uniforms[offset..offset + slots], expected);
         }
+        painter.draw_blend.draw_vars.ensure_compiled(&mut cx);
         for (name, shader) in [("box", painter.draw_box.draw_vars.draw_shader_id),
                 ("blend", painter.draw_blend.draw_vars.draw_shader_id),
                 ("texture", painter.draw_image.draw_vars.draw_shader_id), ("text", painter.draw_text.draw_vars.draw_shader_id),
@@ -844,7 +854,8 @@ fn text_measurer_units_signs_and_families() {
     assert!(families(&["Menlo", "monospace"]).mono && families(&["Menlo", "monospace"]).names == ["Menlo"]);
     assert_eq!(families(&["'Segoe UI'", "Roboto", "Arial", "Helvetica", "sans-serif"]).names, ["Segoe UI", "Roboto", "Arial", "Helvetica"]);
     assert_eq!(families(&["Georgia", "serif"]).names, ["Georgia", "Times New Roman", "Liberation Serif", "DejaVu Serif"]);
-    assert_eq!(families(&["A", "B", "C", "D", "E", "F", "G"]).names, ["A", "B", "C", "D", "E", "F"], "a long stack keeps its first six");
+    let stack = ["A", "B", "C", "D", "E", "F", "G"];
+    assert_eq!(families(&stack).names, stack, "a long stack keeps every family in order");
     assert_eq!(families(&["sans-serif", "Arial"]).names.len(), 0, "a family after the generic one was read");
 
     on_test_cx(|| {
@@ -867,12 +878,12 @@ fn text_measurer_units_signs_and_families() {
         // A trailing space has width: inline layout measures words with their spaces.
         assert!(measurer.measure_width(&spec(16.0), "hello ") > narrow);
         let bold = FontSpec { weight: 700, ..spec(16.0) };
-        let mono = FontSpec { families: vec!["monospace".to_string()], ..spec(16.0) };
+        let mono = FontSpec { families: FontSpec::families_from_strs(&["monospace"]), ..spec(16.0) };
         assert!(measurer.measure_width(&bold, "hello") > narrow, "bold is not wider than regular");
         let (i, m) = (measurer.measure_width(&mono, "iiii"), measurer.measure_width(&mono, "mmmm"));
         assert!(i > 0.0 && (i - m).abs() < 0.01, "monospace is not fixed-pitch: {i} and {m}");
         // A named family that is not installed measures with the bundled face behind it.
-        let named = FontSpec { families: vec!["No Such Family 7f3a".to_string(), "sans-serif".to_string()], ..spec(16.0) };
+        let named = FontSpec { families: FontSpec::families_from_strs(&["No Such Family 7f3a", "sans-serif"]), ..spec(16.0) };
         assert!((measurer.measure_width(&named, "hello") - narrow).abs() < 0.01, "an unknown family did not fall back");
     });
 }
@@ -882,18 +893,16 @@ fn web_text_compiles_all_backends_and_carries_slug_and_rounded_clip() {
     let rect = Rect::new(10.0, 20.0, 200.0, 60.0);
     let (sin, cos) = 10f32.to_radians().sin_cos();
     // The clip is pushed while the transform is still axis-aligned, so it keeps its radii.
-    let list = page(vec![
-        DisplayItem::PushClip { rect, radii: BorderRadii::all(12.0) },
-        DisplayItem::PushTransform([1.25 * cos, 1.25 * sin, -1.25 * sin, 1.25 * cos, 20.25, 30.5]),
-        DisplayItem::TextRun { pos: Point::new(0.0, 0.0), text: "Slug".into(), font: FontSpec::default(),
-            color: Color::BLACK, max_width: 100.0, decoration: TextDecoration::default() },
-        DisplayItem::PopTransform,
-        DisplayItem::PopClip,
-    ]);
+    let mut list = page(Vec::new());
+    list.push(DisplayItem::PushClip { rect, radii: BorderRadii::all(12.0) });
+    list.push(DisplayItem::PushTransform([1.25 * cos, 1.25 * sin, -1.25 * sin, 1.25 * cos, 20.25, 30.5]));
+    list.push_text_run(Point::new(0.0, 0.0), 100.0, "Slug", &FontSpec::default(), Color::BLACK, TextDecoration::default());
+    list.push(DisplayItem::PopTransform);
+    list.push(DisplayItem::PopClip);
     on_test_cx(move || {
         let mut cx = test_cx();
         let mut painter = cx.with_vm(DisplayListPainter::script_new_with_default);
-        let store = WebResourceStore::new();
+        let mut store = WebResourceStore::new();
         let pass = DrawPass::new(&mut cx);
         let size = dvec2(320.0, 200.0);
         pass.set_size(&mut cx, size);
@@ -904,7 +913,7 @@ fn web_text_compiles_all_backends_and_carries_slug_and_rounded_clip() {
         drawing.begin_pass(&pass, None);
         draw_list.begin_always(&mut drawing);
         drawing.begin_root_turtle(size, Layout::flow_down());
-        painter.paint(&mut drawing, dvec2(0.0, 0.0), &list, &store);
+        painter.paint(&mut drawing, dvec2(0.0, 0.0), &list, &mut store);
         drawing.end_pass_sized_turtle();
         draw_list.end(&mut drawing);
         drawing.end_pass(&pass);
@@ -912,7 +921,8 @@ fn web_text_compiles_all_backends_and_carries_slug_and_rounded_clip() {
         drop(draw);
         assert_eq!(painter.stats.drawn, 1, "the text run was culled");
         assert!(painter.draw_text.force_slug, "web text must draw as GPU vector outlines");
-        assert_eq!(painter.draw_text.clip_rect, vec4(rect.x, rect.y, rect.width, rect.height), "rounded clip rect");
+        assert_eq!(painter.draw_text.xf_anchor, vec2(20.25, 30.5));
+        assert_eq!(painter.draw_text.clip_rect, vec4(rect.x - 20.25, rect.y - 30.5, rect.width, rect.height), "run-relative rounded clip");
         assert_eq!(painter.draw_text.clip_radii, vec4(12.0, 12.0, 12.0, 12.0), "rounded clip radii");
         let id = painter.draw_text.draw_vars.draw_shader_id.expect("text shader");
         cx.with_vm(|vm| {

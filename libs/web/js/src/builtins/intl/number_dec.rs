@@ -1,7 +1,6 @@
 //! Arbitrary-precision decimal math (`ToIntlMathematicalValue`) and all 9 ECMA-402
 //! rounding modes + 15 rounding increments for `Intl.NumberFormat` and `Intl.PluralRules`.
 
-use crate::builtins::number::fixed_digits;
 use crate::error::JsResult;
 use crate::value::{Hint, JsValue};
 use crate::vm::JsContext;
@@ -438,7 +437,8 @@ pub(crate) fn math_val_from_f64(n: f64) -> MathVal {
         MathVal::Infinity { negative: n < 0.0 }
     } else {
         let neg = n.is_sign_negative();
-        let text = fixed_digits(n);
+        // The digits a number prints with, as other engines round them: 0.15 is fifteen hundredths.
+        let text = n.abs().to_string();
         MathVal::Finite(Decimal::parse_unsigned(&text, neg).unwrap_or_else(|| Decimal::zero(neg)))
     }
 }

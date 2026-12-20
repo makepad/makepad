@@ -3,7 +3,7 @@ use super::array_buffer::{f16_bits_to_f64, f64_to_f16_bits};
 use super::{arg, constant, constructor, getter, methods, relative_index, resizable::view_on};
 use crate::atom::Atom;
 use crate::bigint::JsBigInt;
-use crate::error::JsResult;
+use crate::error::{JsResult, BLOCK_FAILED};
 use crate::object::{ObjectKind, PropFlags, SlotValue, TypedArrayInfo};
 use crate::value::{f64_to_int32, number_to_string, string_to_number, JsValue, ObjId};
 use crate::vm::{JsContext, NativeCallback, Vm};
@@ -229,24 +229,22 @@ impl Vm {
         let ObjectKind::TypedArray { kind: target, .. } = self.heap.obj(to).kind else { return };
         self.typed_store(to, j, kind.recode(bits, target));
     }
-    /// A block the whole heap budget could not hold is a RangeError the
-    /// script can catch (`CreateByteDataBlock`); one that only the heap in
-    /// use leaves no room for ends the script.
-    pub(super) fn allocate_buffer(&mut self, proto: ObjId, n: usize) -> JsResult<ObjId> {
-        self.check_block_len(n)?;
-        self.check_alloc(n.saturating_add(crate::gc::OBJECT_BYTES))?;
-        let data = vec![0; n];
-        self.heap.note_alloc(n);
-        Ok(self.alloc_object(Some(proto), ObjectKind::new_array_buffer(data)))
-    }
-    fn new_typed(&mut self, kind: TypedArrayKind, proto: ObjId, len: usize) -> JsResult<ObjId> {
-        let bytes = len.saturating_mul(kind.elem_size());
-        let buffer = self.allocate_buffer(self.realm.buffer_proto, bytes)?;
-        Ok(self.alloc_object(Some(proto), ObjectKind::new_typed_array(kind, buffer, 0, len)))
-    }
 }
 
 impl JsContext<'_> {
+    /// `AllocateArrayBuffer`. It can collect: `proto` and all else in use
+    /// must be rooted.
+    pub(super) fn allocate_buffer(&mut self, proto: ObjId, n: usize) -> JsResult<ObjId> {
+        self.reserve_block(n)?;
+        self.vm.heap.note_alloc(n);
+        Ok(self.vm.alloc_object(Some(proto), ObjectKind::new_array_buffer(vec![0; n])))
+    }
+    /// A new array on a buffer of its own; collects like `allocate_buffer`.
+    fn new_typed(&mut self, kind: TypedArrayKind, proto: ObjId, len: usize) -> JsResult<ObjId> {
+        let bytes = len.saturating_mul(kind.elem_size());
+        let buffer = self.allocate_buffer(self.vm.realm.buffer_proto, bytes)?;
+        Ok(self.vm.alloc_object(Some(proto), ObjectKind::new_typed_array(kind, buffer, 0, len)))
+    }
     /// `TypedArraySetElement`: converts `v` to the element type, then writes
     /// it if the buffer is still attached and `i` is an index of `o`.
     pub(crate) fn typed_set(&mut self, o: ObjId, i: Option<usize>, v: JsValue) -> JsResult<()> {
@@ -345,7 +343,7 @@ fn typed_ctor<const K: usize>(cx: &mut JsContext, _: JsValue, a: &[JsValue]) -> 
         require_new(cx)?;
         let len = index(cx, source)?;
         let p = proto(cx, cx.vm.realm.typed_protos[K])?;
-        return Ok(JsValue::from_obj(cx.vm.new_typed(kind, p, len)?));
+        return Ok(JsValue::from_obj(cx.new_typed(kind, p, len)?));
     };
     let p = proto(cx, cx.vm.realm.typed_protos[K])?;
     {
@@ -361,7 +359,7 @@ fn typed_ctor<const K: usize>(cx: &mut JsContext, _: JsValue, a: &[JsValue]) -> 
         if matches!(cx.vm.heap.obj(id).kind, ObjectKind::TypedArray { .. }) {
             let (_, from, _, _, len) = typed(cx, source)?;
             same_content(cx, from, kind)?;
-            let out = cx.vm.new_typed(kind, p, len)?;
+            let out = cx.new_typed(kind, p, len)?;
             for i in 0..len {
                 cx.vm.tick()?;
                 cx.vm.typed_copy(id, i, out, i);
@@ -376,7 +374,7 @@ fn typed_ctor<const K: usize>(cx: &mut JsContext, _: JsValue, a: &[JsValue]) -> 
             super::iterator::consume(cx, source, method, |cx, v, _| cx.push_literal_item(list, v))?;
         }
         let len = cx.length_of(input)?;
-        let out = cx.vm.new_typed(kind, p, len)?;
+        let out = cx.new_typed(kind, p, len)?;
         cx.root(JsValue::from_obj(out));
         for i in 0..len {
             cx.vm.tick()?;
@@ -419,9 +417,9 @@ fn subarray<const COPY: bool>(cx: &mut JsContext, t: JsValue, a: &[JsValue]) -> 
         _ if COPY => typed(cx, t)?,
         _ => attached(cx, t)?,
     };
-    let start = relative_index(cx, arg(a, 0), len, 0)?;
-    let end = relative_index(cx, arg(a, 1), len, len)?;
-    let n = end.saturating_sub(start);
+    let range = super::slice_range(cx, a, len)?;
+    let start = range.start;
+    let n = range.len();
     let count = JsValue::number(n as f64);
     if !COPY {
         let offset = JsValue::number((base + start * kind.elem_size()) as f64);
@@ -464,21 +462,11 @@ fn typed_species_create(cx: &mut JsContext, exemplar: ObjId, kind: TypedArrayKin
 fn species_create(cx: &mut JsContext, exemplar: ObjId, kind: TypedArrayKind, args: &[JsValue], write: bool) -> JsResult<ObjId> {
     let intrinsic = cx.vm.realm.typed_ctors[kind as usize];
     let ctor = cx.get_prop(exemplar, Atom::CONSTRUCTOR, JsValue::from_obj(exemplar))?;
-    let mut species = JsValue::from_obj(intrinsic);
-    match ctor.as_obj() {
-        Some(c) if c == intrinsic && builtin_species(cx.vm, c) => {}
-        Some(c) => {
-            let s = cx.get_prop(c, Atom::SYM_SPECIES, ctor)?;
-            if !s.is_nullish() {
-                if !cx.is_constructor(s) {
-                    return Err(cx.vm.type_error("object.constructor[Symbol.species] is not a constructor"));
-                }
-                species = s;
-            }
-        }
-        None if ctor.is_undefined() => {}
-        None => return Err(cx.vm.type_error("object.constructor is not an object")),
-    }
+    let species = if ctor.as_obj() == Some(intrinsic) && builtin_species(cx.vm, intrinsic) {
+        ctor
+    } else {
+        super::array_buffer::buffer_species(cx, ctor)?.unwrap_or(JsValue::from_obj(intrinsic))
+    };
     let number = |v: &JsValue| v.as_number().unwrap_or(0.) as usize;
     if species.as_obj() == Some(intrinsic) {
         // Constructing the intrinsic has no effect script could see.
@@ -486,7 +474,7 @@ fn species_create(cx: &mut JsContext, exemplar: ObjId, kind: TypedArrayKind, arg
         let out = match args {
             // The range is checked here: script ran since it was derived.
             [buffer, offset, len @ ..] => view_on(cx, proto, Some(kind), *buffer, number(offset), len.first().map(number))?,
-            _ => cx.vm.new_typed(kind, proto, args.first().map_or(0, number))?,
+            _ => cx.new_typed(kind, proto, args.first().map_or(0, number))?,
         };
         cx.root(JsValue::from_obj(out));
         return Ok(out);
@@ -528,7 +516,7 @@ fn set(cx: &mut JsContext, t: JsValue, a: &[JsValue]) -> JsResult<JsValue> {
             return Ok(JsValue::UNDEFINED);
         }
         if src_buf == b {
-            cx.vm.check_alloc(n.saturating_mul(8))?;
+            cx.reserve_alloc(n.saturating_mul(8), BLOCK_FAILED)?;
             let mut values = Vec::with_capacity(n);
             for i in 0..n {
                 cx.vm.tick()?;
@@ -566,7 +554,7 @@ fn sort(cx: &mut JsContext, t: JsValue, a: &[JsValue]) -> JsResult<JsValue> {
     if !f.is_undefined() && !cx.vm.is_callable(f) {
         return Err(cx.vm.type_error("Expected a comparison function"));
     }
-    cx.vm.check_alloc(n.saturating_mul(16))?;
+    cx.reserve_alloc(n.saturating_mul(16), BLOCK_FAILED)?;
     let mut vals = Vec::with_capacity(n);
     for i in 0..n {
         cx.vm.tick()?;
@@ -596,7 +584,7 @@ fn sort(cx: &mut JsContext, t: JsValue, a: &[JsValue]) -> JsResult<JsValue> {
 /// A new array of `t`'s kind with `t`'s elements, rooted.
 fn copy_of(cx: &mut JsContext, t: JsValue) -> JsResult<ObjId> {
     let (o, kind, _, _, len) = typed(cx, t)?;
-    let out = cx.vm.new_typed(kind, cx.vm.realm.typed_protos[kind as usize], len)?;
+    let out = cx.new_typed(kind, cx.vm.realm.typed_protos[kind as usize], len)?;
     cx.root(JsValue::from_obj(out));
     for i in 0..len {
         cx.vm.tick()?;
@@ -614,7 +602,7 @@ fn to_sorted(cx: &mut JsContext, t: JsValue, a: &[JsValue]) -> JsResult<JsValue>
 }
 fn to_reversed(cx: &mut JsContext, t: JsValue, _: &[JsValue]) -> JsResult<JsValue> {
     let (o, kind, _, _, len) = typed(cx, t)?;
-    let out = cx.vm.new_typed(kind, cx.vm.realm.typed_protos[kind as usize], len)?;
+    let out = cx.new_typed(kind, cx.vm.realm.typed_protos[kind as usize], len)?;
     for i in 0..len {
         cx.vm.tick()?;
         cx.vm.typed_copy(o, len - 1 - i, out, i);
@@ -636,7 +624,7 @@ fn with(cx: &mut JsContext, t: JsValue, a: &[JsValue]) -> JsResult<JsValue> {
     }
     // The copy has the length the array had; an element the array lost
     // reads `undefined`, which no BigInt array takes.
-    let out = cx.vm.new_typed(kind, cx.vm.realm.typed_protos[kind as usize], len)?;
+    let out = cx.new_typed(kind, cx.vm.realm.typed_protos[kind as usize], len)?;
     for i in 0..len {
         cx.vm.tick()?;
         if i == at as usize {

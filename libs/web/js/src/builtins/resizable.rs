@@ -23,7 +23,7 @@
 use super::array_buffer::require_buffer;
 use super::typed_array::{index, TypedArrayKind};
 use super::{arg, getter, methods};
-use crate::error::JsResult;
+use crate::error::{try_resize, JsResult, BLOCK_FAILED};
 use crate::gc::GcHeap;
 use crate::object::ObjectKind;
 use crate::value::{JsValue, ObjId};
@@ -70,7 +70,7 @@ impl GcHeap {
     /// Makes `buffer` resizable up to `max_len` bytes. It has no views yet.
     pub(crate) fn make_resizable(&mut self, buffer: ObjId, max_len: usize) {
         self.note_alloc(std::mem::size_of::<ResizableBuffer>());
-        self.buffer_flags |= crate::gc::HAS_RESIZABLE;
+        self.note_buffer_kind(buffer, crate::gc::HAS_RESIZABLE);
         self.resizable.insert(buffer.0, ResizableBuffer { max_len, views: Vec::new() });
     }
 
@@ -207,10 +207,12 @@ fn resize(cx: &mut JsContext, this: JsValue, a: &[JsValue]) -> JsResult<JsValue>
         return Err(cx.vm.range_error("The new length is beyond the buffer's maxByteLength"));
     }
     let growth = n.saturating_sub(old);
-    cx.vm.check_alloc(growth)?;
+    cx.reserve_alloc(growth, BLOCK_FAILED)?;
     cx.vm.charge_fuel(growth as u64 / 64 + 1)?;
     let data = &mut cx.vm.heap.obj_mut(b).kind.buffer_mut().unwrap().data;
-    data.resize(n, 0);
+    if !try_resize(data, n) {
+        return Err(cx.vm.range_error(BLOCK_FAILED));
+    }
     // A buffer gives back what it no longer uses once that is the larger
     // half, so the bytes moved here stay within the growth already charged.
     if data.capacity() / 2 > n {

@@ -18,10 +18,13 @@
 #![forbid(unsafe_code)]
 
 use crate::{wt, WebResourceStore};
+use crate::font_catalog::shaping::{Generations, ShapedText, ShapedGlyph, ResolvedFace};
+use crate::font_catalog::{glyph_paint, face_id};
+use std::sync::Arc;
 use makepad_widgets::makepad_draw::text::{font::{Font, FontId}, font_family::FontFamilyId, fonts::Fonts, layouter::LaidoutText};
 use makepad_widgets::*;
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::hash::{BuildHasher, Hash, Hasher};
 use std::rc::Rc;
 use std::task::Poll;
@@ -29,11 +32,8 @@ use std::task::Poll;
 /// CSS px to typographic points.
 pub const PT_PER_CSS_PX: f32 = 0.75;
 
-/// Named families tried before the bundled face. A longer list keeps its first ones.
-const MAX_NAMED_FAMILIES: usize = 6;
 pub(crate) const MAX_STYLE_CACHE: usize = 512;
 pub(crate) const MAX_METRICS_CACHE: usize = 512;
-pub(crate) const MAX_WIDTH_CACHE: usize = 32_768;
 
 #[derive(Clone, Copy, Default)]
 pub(crate) struct FnvBuildHasher;
@@ -73,10 +73,8 @@ pub(crate) fn font_hash(font: &wt::FontSpec) -> u64 {
     h.finish()
 }
 
-pub(crate) type FastMap<K, V> = HashMap<K, V, FnvBuildHasher>;
-
 pub(crate) trait StyleKey {
-    fn families(&self) -> &[String];
+    fn families(&self) -> &[std::sync::Arc<str>];
     fn weight(&self) -> u16;
     fn italic(&self) -> bool;
     fn opsz_display(&self) -> bool;
@@ -105,7 +103,7 @@ impl Hash for dyn StyleKey + '_ {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct OwnedStyleKey {
-    families: Box<[String]>,
+    families: wt::text::FontFamilies,
     weight: u16,
     italic: bool,
     opsz_display: bool,
@@ -119,7 +117,7 @@ impl Hash for OwnedStyleKey {
 }
 
 impl StyleKey for OwnedStyleKey {
-    fn families(&self) -> &[String] { &self.families }
+    fn families(&self) -> &[std::sync::Arc<str>] { &self.families }
     fn weight(&self) -> u16 { self.weight }
     fn italic(&self) -> bool { self.italic }
     fn opsz_display(&self) -> bool { self.opsz_display }
@@ -131,7 +129,7 @@ impl<'a> std::borrow::Borrow<dyn StyleKey + 'a> for OwnedStyleKey {
 }
 
 pub(crate) struct BorrowedStyleKey<'a> {
-    families: &'a [String],
+    families: &'a wt::text::FontFamilies,
     weight: u16,
     italic: bool,
     opsz_display: bool,
@@ -145,75 +143,20 @@ impl<'a> BorrowedStyleKey<'a> {
     }
 
     pub(crate) fn owned(&self) -> OwnedStyleKey {
-        OwnedStyleKey { families: self.families.into(), weight: self.weight, italic: self.italic,
+        OwnedStyleKey { families: std::sync::Arc::clone(self.families), weight: self.weight, italic: self.italic,
             opsz_display: self.opsz_display, res_fonts_gen: self.res_fonts_gen }
     }
 }
 
 impl StyleKey for BorrowedStyleKey<'_> {
-    fn families(&self) -> &[String] { self.families }
+    fn families(&self) -> &[std::sync::Arc<str>] { self.families }
     fn weight(&self) -> u16 { self.weight }
     fn italic(&self) -> bool { self.italic }
     fn opsz_display(&self) -> bool { self.opsz_display }
     fn res_fonts_gen(&self) -> u64 { self.res_fonts_gen }
 }
 
-trait WidthKey {
-    fn family_id(&self) -> FontFamilyId;
-    fn size_bits(&self) -> u32;
-    fn text(&self) -> &str;
-}
-
-impl PartialEq for dyn WidthKey + '_ {
-    fn eq(&self, other: &Self) -> bool {
-        self.family_id() == other.family_id()
-            && self.size_bits() == other.size_bits()
-            && self.text() == other.text()
-    }
-}
-impl Eq for dyn WidthKey + '_ {}
-impl Hash for dyn WidthKey + '_ {
-    fn hash<H: Hasher>(&self, state: &mut H) {
-        self.family_id().hash(state);
-        self.size_bits().hash(state);
-        self.text().hash(state);
-    }
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-struct OwnedWidthKey {
-    family_id: FontFamilyId,
-    size_bits: u32,
-    text: Box<str>,
-}
-
-impl Hash for OwnedWidthKey {
-    fn hash<H: Hasher>(&self, state: &mut H) {
-        (self as &dyn WidthKey).hash(state);
-    }
-}
-
-impl WidthKey for OwnedWidthKey {
-    fn family_id(&self) -> FontFamilyId { self.family_id }
-    fn size_bits(&self) -> u32 { self.size_bits }
-    fn text(&self) -> &str { &self.text }
-}
-
-impl<'a> std::borrow::Borrow<dyn WidthKey + 'a> for OwnedWidthKey {
-    fn borrow(&self) -> &(dyn WidthKey + 'a) { self }
-}
-
-struct BorrowedWidthKey<'a> {
-    family_id: FontFamilyId,
-    size_bits: u32,
-    text: &'a str,
-}
-
-impl WidthKey for BorrowedWidthKey<'_> {
-    fn family_id(&self) -> FontFamilyId { self.family_id }
-    fn size_bits(&self) -> u32 { self.size_bits }
-    fn text(&self) -> &str { self.text }
-}
+pub(crate) type ShapeCache<K> = crate::font_catalog::shaping::ShapeCache<K, FnvBuildHasher>;
 
 /// Splits `text` into word-spacing units: contiguous non-space runs `(seg, false)` and individual
 /// space separators `(seg, true)` (`' '` or U+00A0). Preserves intra-word kerning and ligatures
@@ -310,19 +253,21 @@ pub struct WebFonts {
     /// Lays text out for measuring; never draws.
     #[live]
     measure_text: DrawText,
-    #[rust]
-    named: HashMap<NamedKey, TextStyle>,
-    #[rust]
-    web_styles: HashMap<(Vec<FontId>, NamedKey), TextStyle>,
+    #[rust(Generations::new(MAX_STYLE_CACHE))]
+    named: Generations<NamedKey, TextStyle>,
+    #[rust(Generations::new(MAX_STYLE_CACHE))]
+    web_styles: Generations<(Vec<FontId>, NamedKey), TextStyle>,
     /// Fast style cache keyed directly by raw `FontSpec` fields + store font generation.
-    #[rust]
-    style_cache: FastMap<OwnedStyleKey, TextStyle>,
+    #[rust(Generations::new(MAX_STYLE_CACHE))]
+    style_cache: Generations<OwnedStyleKey, TextStyle, FnvBuildHasher>,
     /// Cached font metrics for settled families, invalidated on font/resource generation changes.
-    #[rust]
-    metrics_cache: FastMap<(FontFamilyId, u32), wt::FontMetrics>,
+    #[rust(Generations::new(MAX_METRICS_CACHE))]
+    metrics_cache: Generations<(FontFamilyId, u32), wt::FontMetrics, FnvBuildHasher>,
     /// Cached unwrapped text advances for settled families, invalidated on generation changes.
     #[rust]
-    width_cache: FastMap<OwnedWidthKey, f32>,
+    width_cache: ShapeCache<(FontFamilyId, u32)>,
+    #[rust]
+    draw_faces: HashMap<FontId, Arc<ResolvedFace>>,
     #[rust]
     measure_gen: (u64, u64),
     /// Lookups that hit and missed the width, metrics and style caches, since creation.
@@ -332,7 +277,7 @@ pub struct WebFonts {
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 struct NamedKey {
-    names: [String; MAX_NAMED_FAMILIES],
+    names: Vec<String>,
     mono: bool,
     weight: u16,
     italic: bool,
@@ -459,15 +404,16 @@ pub fn system_font_ascent_fudge_in_ems(family: &str) -> f32 {
 }
 
 /// Reads a CSS family list up to its first generic keyword.
-pub fn choose_families(families: &[String]) -> FamilyChoice {
+pub fn choose_families<S: AsRef<str>>(families: &[S]) -> FamilyChoice {
     let mut choice = FamilyChoice::default();
-    let push = |names: &mut Vec<String>, name: &str| {
-        if names.len() < MAX_NAMED_FAMILIES && !names.iter().any(|known| known.eq_ignore_ascii_case(name)) {
+    let mut seen = HashSet::new();
+    let mut push = |names: &mut Vec<String>, name: &str| {
+        if seen.insert(name.to_ascii_lowercase()) {
             names.push(name.to_string());
         }
     };
     for family in families {
-        let name = family_name(family);
+        let name = family_name(family.as_ref());
         if name.is_empty() {
             continue;
         }
@@ -504,33 +450,41 @@ pub fn choose_families(families: &[String]) -> FamilyChoice {
     choice
 }
 
-/// The named families as installed faces, the bundled face behind them. A variable face with an
-/// optical size axis (`opsz`) gets its text master below 20 px and its display master above;
-/// a face without one ignores the axis.
-macro_rules! named_text_style {
-    ($vm:expr, $key:expr, $resource:literal) => {{
-        let [n0, n1, n2, n3, n4, n5] = $key.names.clone();
-        let [a0, a1, a2, a3, a4, a5] = [&n0, &n1, &n2, &n3, &n4, &n5].map(|n| system_font_ascent_fudge_in_ems(n));
-        let weight = $key.weight as f32;
-        let italic = $key.italic;
-        let axes = if $key.opsz_display { "opsz 28" } else { "opsz 17" };
-        let value = script_eval!($vm, {
-            use mod.prelude.widgets_internal.*
-            TextStyle{
-                line_spacing: 1.0
-                font_family: FontFamily{
-                    n0 := FontMember{system: #(n0) asc: #(a0) weight: #(weight) italic: #(italic) axes: #(axes)}
-                    n1 := FontMember{system: #(n1) asc: #(a1) weight: #(weight) italic: #(italic) axes: #(axes)}
-                    n2 := FontMember{system: #(n2) asc: #(a2) weight: #(weight) italic: #(italic) axes: #(axes)}
-                    n3 := FontMember{system: #(n3) asc: #(a3) weight: #(weight) italic: #(italic) axes: #(axes)}
-                    n4 := FontMember{system: #(n4) asc: #(a4) weight: #(weight) italic: #(italic) axes: #(axes)}
-                    n5 := FontMember{system: #(n5) asc: #(a5) weight: #(weight) italic: #(italic) axes: #(axes)}
-                    latin := FontMember{res: crate_resource($resource) asc: 0.0 desc: 0.0}
-                }
-            }
-        });
-        TextStyle::script_from_value($vm, value)
-    }};
+/// Keep the entire installed-family tail in CSS order. No user-provided
+/// family or unbounded slot number is interned as a script identifier.
+fn named_text_style(vm: &mut ScriptVm, key: &NamedKey) -> TextStyle {
+    let member_proto = script_eval!(vm, { mod.text.FontMember });
+    let family_proto = script_eval!(vm, { mod.text.FontFamily });
+    let family = vm.new_with_proto(family_proto);
+    let axes = vm.new_string(if key.opsz_display { "opsz 28" } else { "opsz 17" });
+    for name in &key.names {
+        let member = vm.new_with_proto(member_proto);
+        let system = vm.new_string(name);
+        vm.set_value(member, id!(system), system);
+        vm.set_value(member, id!(asc), system_font_ascent_fudge_in_ems(name) as f64);
+        vm.set_value(member, id!(weight), key.weight as f64);
+        vm.set_value(member, id!(italic), key.italic);
+        vm.set_value(member, id!(axes), axes);
+        vm.vec_push(family, ScriptValue::NIL, member);
+    }
+    let path = match (key.mono, key.weight >= 600, key.italic) {
+        (true, _, _) => "makepad_widgets/resources/LiberationMono-Regular.ttf",
+        (false, false, false) => "makepad_widgets/resources/IBMPlexSans-Text.ttf",
+        (false, true, false) => "makepad_widgets/resources/IBMPlexSans-SemiBold.ttf",
+        (false, false, true) => "makepad_widgets/resources/IBMPlexSans-Italic.ttf",
+        (false, true, true) => "makepad_widgets/resources/IBMPlexSans-BoldItalic.ttf",
+    };
+    let latin = vm.new_with_proto(member_proto);
+    let resource = makepad_widgets::makepad_platform::script::res::register_crate_resource_path(vm, path);
+    vm.set_value(latin, id!(res), resource);
+    vm.set_value(latin, id!(asc), 0.0);
+    vm.set_value(latin, id!(desc), 0.0);
+    vm.vec_push(family, id!(latin), latin);
+    let value = script_eval!(vm, {
+        use mod.prelude.widgets_internal.*
+        TextStyle{line_spacing: 1.0 font_family: #(family)}
+    });
+    TextStyle::script_from_value(vm, value)
 }
 
 impl WebFonts {
@@ -561,14 +515,8 @@ impl WebFonts {
         if let Some(style) = self.named.get(key) {
             return style.clone();
         }
-        let style = cx.with_vm(|vm| match (key.mono, key.weight >= 600, key.italic) {
-            (true, _, _) => named_text_style!(vm, key, "makepad_widgets:resources/LiberationMono-Regular.ttf"),
-            (false, false, false) => named_text_style!(vm, key, "makepad_widgets:resources/IBMPlexSans-Text.ttf"),
-            (false, true, false) => named_text_style!(vm, key, "makepad_widgets:resources/IBMPlexSans-SemiBold.ttf"),
-            (false, false, true) => named_text_style!(vm, key, "makepad_widgets:resources/IBMPlexSans-Italic.ttf"),
-            (false, true, true) => named_text_style!(vm, key, "makepad_widgets:resources/IBMPlexSans-BoldItalic.ttf"),
-        });
-        self.named.insert(key.clone(), style.clone());
+        let style = cx.with_vm(|vm| named_text_style(vm, key));
+        self.named.insert(key.clone(), style.clone(), 1);
         style
     }
 
@@ -588,7 +536,7 @@ impl WebFonts {
         opsz_display: bool,
         res_fonts_gen: u64,
     ) -> TextStyle {
-        let choice = choose_families(&font.families);
+        let choice = choose_families(&font.families[..]);
         let mut settled = true;
         let style = if choice.names.is_empty() {
             self.bundled(choice.mono, font.weight >= 600, font.italic).clone()
@@ -612,10 +560,7 @@ impl WebFonts {
                     }
                 }
             }
-            let mut names: [String; MAX_NAMED_FAMILIES] = Default::default();
-            for (slot, name) in names.iter_mut().zip(families) {
-                *slot = name;
-            }
+            let names = families.collect();
             let key = NamedKey { names, mono: choice.mono, weight: font.weight, italic: font.italic, opsz_display };
             if ids.is_empty() {
                 self.named_style(cx, &key)
@@ -624,28 +569,21 @@ impl WebFonts {
                 if let Some(style) = self.web_styles.get(&key) {
                     style.clone()
                 } else {
-                    let mut style = if key.1.names[0].is_empty() {
+                    let mut style = if key.1.names.is_empty() {
                         self.bundled(choice.mono, font.weight >= 600, font.italic).clone()
                     } else {
                         self.named_style(cx, &key.1)
                     };
                     style.font_family = style.font_family.with_prepended_fonts(&key.0);
-                    const MAX_WEB_STYLES: usize = 256;
-                    if self.web_styles.len() >= MAX_WEB_STYLES {
-                        self.web_styles.clear();
-                    }
-                    self.web_styles.insert(key, style.clone());
+                    self.web_styles.insert(key, style.clone(), 1);
                     style
                 }
             }
         };
         // Rebuild the prefix when an earlier installed face finishes loading.
         if !settled { return style; }
-        if self.style_cache.len() >= MAX_STYLE_CACHE {
-            self.style_cache.clear();
-        }
         let owned = BorrowedStyleKey::new(font, res_fonts_gen).owned();
-        self.style_cache.insert(owned, style.clone());
+        self.style_cache.insert(owned, style.clone(), 1);
         style
     }
 
@@ -731,6 +669,7 @@ impl WebFonts {
             self.measure_gen = gen;
             self.metrics_cache.clear();
             self.width_cache.clear();
+            self.draw_faces.clear();
         }
     }
 
@@ -780,10 +719,7 @@ impl WebFonts {
         };
         self.sync_measure_cache(cx);
         if !Self::is_family_loading(cx, family_id) && !laidout.rows.is_empty() {
-            if self.metrics_cache.len() >= MAX_METRICS_CACHE {
-                self.metrics_cache.clear();
-            }
-            self.metrics_cache.insert((family_id, size_bits), metrics);
+            self.metrics_cache.insert((family_id, size_bits), metrics, 1);
         }
         metrics
     }
@@ -800,24 +736,63 @@ impl WebFonts {
     }
 
     fn width_resolved(&mut self, cx: &mut Cx, font: &wt::FontSpec, text: &str, res: Option<&WebResourceStore>, family_id: FontFamilyId, size_px: f32) -> f32 {
-        let size_bits = size_px.to_bits();
-        let lookup = BorrowedWidthKey { family_id, size_bits, text };
-        if let Some(&width) = self.width_cache.get(&lookup as &dyn WidthKey) {
+        let key = (family_id, size_px.to_bits());
+        if let Some(shaped) = self.width_cache.get(key, text) {
             self.cache_stats[0][0] += 1;
-            return width;
+            return shaped.width;
         }
+        self.shape_resolved(cx, font, text, res, key).width
+    }
+
+    /// The actual unwrapped DrawText glyph stream, in the same CSS-pixel coordinates
+    /// and UTF-8 byte offsets as site layout. Spacing is applied by the caller.
+    pub fn shape_text(&mut self, cx: &mut Cx, font: &wt::FontSpec, text: &str,
+        res: Option<&WebResourceStore>) -> Arc<ShapedText> {
+        self.sync_measure_cache(cx);
+        let (family, size) = self.resolve_family_id(cx, font, res);
+        let key = (family, size.to_bits());
+        if let Some(shaped) = self.width_cache.get(key, text) {
+            self.cache_stats[0][0] += 1;
+            return shaped.clone();
+        }
+        self.shape_resolved(cx, font, text, res, key)
+    }
+
+    fn shape_resolved(&mut self, cx: &mut Cx, font: &wt::FontSpec, text: &str,
+        res: Option<&WebResourceStore>, key: (FontFamilyId, u32)) -> Arc<ShapedText> {
+        use makepad_widgets::makepad_draw::text::shaper::Direction;
         self.cache_stats[0][1] += 1;
         self.measure_text.text_style = self.resolve_style(cx, font, res);
         let laidout = self.measure_text.layout(cx, 0.0, 0.0, None, false, Align::default(), text);
-        let width = laidout.rows.iter().map(|row| row.width_in_lpxs).fold(0.0, f32::max);
         self.sync_measure_cache(cx);
-        if !Self::is_family_loading(cx, family_id) && (!laidout.has_missing_glyph || text.is_ascii()) {
-            if self.width_cache.len() >= MAX_WIDTH_CACHE {
-                self.width_cache.clear();
+        let mut shaped = ShapedText::new(self.measure_gen.0);
+        let mut start = 0;
+        for (i, row) in laidout.rows.iter().enumerate() {
+            shaped.width = shaped.width.max(row.width_in_lpxs);
+            for g in &row.glyphs {
+                let font = &g.font;
+                let face = self.draw_faces.entry(font.id()).or_insert_with(|| Arc::new(ResolvedFace {
+                    id: face_id(font.data().as_slice()), index: font.face().index(),
+                    variations: font.variation_coords().into(), unicode_ranges: Arc::default(),
+                }));
+                shaped.push(face, g.direction == Direction::Rtl, i, ShapedGlyph {
+                    id: g.id, cluster: start + g.cluster, x: g.origin_in_lpxs.x + g.offset_in_lpxs(),
+                    y: g.origin_in_lpxs.y, advance: g.advance_in_lpxs(),
+                    paint: font.with_ttf_parser_face(|face| glyph_paint(face, g.id)),
+                });
             }
-            self.width_cache.insert(OwnedWidthKey { family_id, size_bits, text: text.into() }, width);
+            start += row.text.len();
+            if row.newline && start < text.len() {
+                let rest = &text[start..];
+                start += if rest.starts_with("\r\n") { 2 } else { rest.chars().next().map_or(0, char::len_utf8) };
+            }
         }
-        width
+        shaped.missing = laidout.has_missing_glyph;
+        let shaped = Arc::new(shaped);
+        if !Self::is_family_loading(cx, key.0) && (!shaped.missing || text.is_ascii()) {
+            self.width_cache.insert(key, text, shaped.clone());
+        }
+        shaped
     }
 
     /// Hits, misses and entries of the text-width, font-metrics and font-style caches, in that
@@ -928,6 +903,26 @@ mod tests {
     }
 
     #[test]
+    fn long_family_chains_keep_all_installed_and_web_slots() {
+        on_test_cx(|| {
+            let mut cx = checkout_test_cx(register);
+            let mut fonts = WebFonts::new(&mut cx);
+            let mut store = WebResourceStore::new();
+            let families: Vec<_> = (0..15).map(|i| format!("Missing{i}")).collect();
+            let spec = wt::FontSpec::from_families(families.iter().map(|name| name.as_str().into()).collect());
+            let style = fonts.style_for(&mut cx, &spec);
+            let members: Vec<_> = style.font_family.member_ids().take(16).collect();
+            assert_eq!(members.len(), 16);
+            assert_eq!(&members[14..], ["missing14", "latin"]);
+            store.put_font(&mut cx, 1, "Missing14", 400, 400, false, vec![], &fixture(ANTON)).unwrap();
+            let expected = store.matching_fonts(&spec)[0];
+            let line = fonts.layout_with(&mut cx, &spec, "A", &store);
+            assert_eq!(line.rows[0].glyphs[0].font.id(), expected);
+            store.clear_with_cx(&mut cx);
+        });
+    }
+
+    #[test]
     fn loaded_webfonts_keep_their_css_slots_and_skip_system_lookup() {
         on_test_cx(|| {
             let mut cx = checkout_test_cx(register);
@@ -936,20 +931,20 @@ mod tests {
             let anton = fixture(ANTON);
             store.put_font(&mut cx, 1, "google sans", 400, 400, false, vec![], &anton).unwrap();
             let spec = wt::FontSpec {
-                families: vec!["\"Google Sans\"".into(), "Helvetica Neue".into(), "Arial".into(), "sans-serif".into()],
+                families: wt::FontSpec::families_from_strs(&["\"Google Sans\"", "Helvetica Neue", "Arial", "sans-serif"]),
                 ..Default::default()
             };
             let web = store.matching_fonts(&spec)[0];
             let style = fonts.style_for_with(&mut cx, &spec, &store);
             let key = fonts.named.keys().next().unwrap();
             assert_eq!(key.names.iter().map(String::as_str).collect::<Vec<_>>(),
-                ["Helvetica Neue", "Arial", "", "", "", ""], "only installed fallbacks get system slots");
+                ["Helvetica Neue", "Arial"], "only installed fallbacks get system slots");
             let members: Vec<_> = style.font_family.member_ids().take(3).collect();
-            assert_eq!(members, [format!("web:{web:?}"), "n0".into(), "n1".into()]);
+            assert_eq!(members, [format!("web:{web:?}"), "helvetica neue".into(), "arial".into()]);
 
             store.put_font(&mut cx, 2, "WebSecond", 400, 400, false, vec![], &anton).unwrap();
             let mixed = wt::FontSpec {
-                families: vec!["LocalFirst".into(), "WebSecond".into(), "LocalLast".into()], ..spec
+                families: wt::FontSpec::families_from_strs(&["LocalFirst", "WebSecond", "LocalLast"]), ..spec
             };
             let web = store.matching_fonts(&mixed)[0];
             // Supply a known local face when its lookup completes, independent of OS font inventory.
@@ -963,8 +958,8 @@ mod tests {
             let local_id = cx.get_global::<PrefixFaces>().settled[&local].as_ref().unwrap().id();
             let style = fonts.style_for_with(&mut cx, &mixed, &store);
             let members: Vec<_> = style.font_family.member_ids().take(3).collect();
-            assert_eq!(members, [format!("web:{local_id:?}"), format!("web:{web:?}"), "n0".into()]);
-            assert!(fonts.named.keys().any(|key| key.names[0] == "LocalLast" && key.names[1..].iter().all(String::is_empty)));
+            assert_eq!(members, [format!("web:{local_id:?}"), format!("web:{web:?}"), "locallast".into()]);
+            assert!(fonts.named.keys().any(|key| key.names == ["LocalLast"]));
             let loaded = fonts.layout_with(&mut cx, &mixed, "A", &store);
             assert_eq!(loaded.rows[0].glyphs[0].font.id(), local_id, "LocalFirst wins overlapping coverage");
             cx.get_global::<PrefixFaces>().settled.remove(&local);
@@ -978,8 +973,8 @@ mod tests {
             let mut cx = checkout_test_cx(register);
             let mut fonts = WebFonts::new(&mut cx);
             let mut store = WebResourceStore::new();
-            let wide = wt::FontSpec { families: vec!["CustomDisplay".into()], ..Default::default() };
-            let narrow = wt::FontSpec { families: vec!["CustomCondensed".into()], ..wide.clone() };
+            let wide = wt::FontSpec { families: wt::FontSpec::families_from_strs(&["CustomDisplay"]), ..Default::default() };
+            let narrow = wt::FontSpec { families: wt::FontSpec::families_from_strs(&["CustomCondensed"]), ..wide.clone() };
             let baseline = width(&mut cx, &mut fonts, &store, &wide);
             assert!(baseline > 0.0, "missing bundled baseline");
             let generation = WebFonts::generation(&mut cx);
@@ -1014,7 +1009,7 @@ mod tests {
             let mut cx = checkout_test_cx(register);
             let mut fonts = WebFonts::new(&mut cx);
             let (mut a, mut b) = (WebResourceStore::new(), WebResourceStore::new());
-            let spec = wt::FontSpec { families: vec![" \"Brand\" ".into()], ..Default::default() };
+            let spec = wt::FontSpec { families: wt::FontSpec::families_from_strs(&[" \"Brand\" "]), ..Default::default() };
             let (anton, lexend) = (fixture(ANTON), fixture(LEXEND));
             a.put_font(&mut cx, 1, "brand", 400, 400, false, vec![], &anton).unwrap();
             b.put_font(&mut cx, 1, "brand", 400, 400, false, vec![], &lexend).unwrap();
@@ -1060,7 +1055,7 @@ mod tests {
             let mut fonts = WebFonts::new(&mut cx);
             let mut store = WebResourceStore::new();
             store.put_font(&mut cx, 1, "Variable", 100, 900, false, vec![], &fixture(LEXEND)).unwrap();
-            let spec = |weight| wt::FontSpec { families: vec!["Variable".into()], weight, ..Default::default() };
+            let spec = |weight| wt::FontSpec { families: wt::FontSpec::families_from_strs(&["Variable"]), weight, ..Default::default() };
             let base = store.matching_fonts(&spec(400))[0];
             let mut ids = Vec::new();
             let mut widths = Vec::new();
@@ -1088,7 +1083,7 @@ mod tests {
         on_test_cx(|| {
             let mut cx = checkout_test_cx(register);
             let mut fonts = WebFonts::new(&mut cx);
-            let named = wt::FontSpec { families: vec!["No Such Family 99a1".into()], size_px: 16.0, ..Default::default() };
+            let named = wt::FontSpec { families: wt::FontSpec::families_from_strs(&["No Such Family 99a1"]), size_px: 16.0, ..Default::default() };
             let named_style = fonts.style_for(&mut cx, &named);
             for (name, style) in [("sans", &fonts.sans), ("sans_bold", &fonts.sans_bold), ("sans_italic", &fonts.sans_italic),
                     ("sans_bold_italic", &fonts.sans_bold_italic), ("named", &named_style)] {

@@ -111,6 +111,25 @@ fn flags_g_i_m_s_y_and_last_index_semantics() {
 }
 
 #[test]
+fn flags_respect_own_and_redefined_prototype_accessors() {
+    check(r#"
+        let r = /x/ygiv, p = RegExp.prototype, reads = [];
+        let original = r.flags;
+        Object.defineProperty(p, "global", {get() { reads.push("g"); return false; }});
+        Object.defineProperty(p, "unicodeSets", {get() { reads.push("v"); return false; }});
+        Object.defineProperty(p, "sticky", {get() { reads.push("y"); return true; }});
+        let changed = r.flags;
+        Object.defineProperty(r, "global", {value:true});
+        [original, changed, r.flags, reads.join("")].join("|")
+    "#, "givy|iy|giy|gvyvy");
+    check(r#"
+        let r = /a/g, p = RegExp.prototype;
+        Object.defineProperty(p, "global", Object.getOwnPropertyDescriptor(p, "sticky"));
+        [r.flags, "aa".replace(r, "z"), r.lastIndex].join("|")
+    "#, "|za|1");
+}
+
+#[test]
 fn unicode_flag_surrogate_pairs_and_property_escapes() {
     let text = "😀😀";
     let units: Vec<_> = text.encode_utf16().collect();
@@ -130,6 +149,11 @@ fn unicode_flag_surrogate_pairs_and_property_escapes() {
          first.indices[0],second.indices[0], /^(.)\1$/.test("😀")].join("|")
     "#, "false|true|😀|2|true|true|true|true|true|false|true|true|0|1|1|2|0,1|1,2|false");
     syntax_errors(&[r"/\p{Letter}/", r"/\p{Not_A_Property}/u",r"/\p{script=Greek}/u"]);
+    // Scripts can agree with their extensions (Lao) or differ (prolonged sound mark).
+    check(r#"
+        [/\p{sc=Laoo}/u.test("\u0e81"), /\p{Script_Extensions=Lao}/u.test("\u0e81"),
+         /\p{sc=Katakana}/u.test("\u30fc"), /\p{scx=Kana}/u.test("\u30fc")].join()
+    "#, "true,true,false,true");
     // Properties of strings (`v` flag): the longest sequence matches first,
     // and the set operators take sequences as members.
     check(r#"
@@ -184,6 +208,39 @@ fn string_replace_replaceall_and_substitutions() {
 }
 
 #[test]
+fn literal_replace_preserves_sticky_legacy_and_observable_exec() {
+    check(r#"
+        let r = /(?<a>😀)(b)?/duy, seen = [];
+        r.lastIndex = {valueOf() { seen.push("index"); return 1; }};
+        let hit = "x😀x".replace(r,"z"), end = r.lastIndex, capture = RegExp.$1;
+        let miss = "x😀x".replace(r,"z"), reset = r.lastIndex;
+        let custom = /a/;
+        Object.defineProperty(custom, "exec", {get() {
+            seen.push("exec"); return () => ({0:"b", length:1, index:1});
+        }});
+        [hit,end,capture,miss,reset,"ab".replace(custom,"*"),seen.join(),
+            "a\ud800b".replace(/a/,"").charCodeAt(0)].join("|")
+    "#, "xzx|3|😀|x😀x|0|a*|index,exec|55296");
+    check(r#"
+        let r = /a/;
+        r.lastIndex = {valueOf() { r.compile("(b)","g"); return 1; }};
+        ["abb".replace(r,"!"), r.lastIndex, RegExp.$1].join("|")
+    "#, "a!b|2|b");
+}
+
+#[test]
+fn literal_replace_preserves_capture_and_match_limits() {
+    let mut rt = JsRuntime::with_budget(JsBudget { ops_remaining: 128, ..JsBudget::default() });
+    let source = format!("'a'.replace(/{}a/, '!')", "()".repeat(160));
+    assert_eq!(rt.eval(&source, "replace.js"), Err(JsException::BudgetExceeded));
+    assert_eq!(rt.last_budget_limit(), Some(makepad_js::BudgetLimit::Operations));
+    check_in(&mut rt, "'a'.replace(/(a)/, '!')", "!");
+    let mut rt = JsRuntime::with_budget(JsBudget { max_regex_steps: 20, ..JsBudget::default() });
+    assert_eq!(rt.eval("'xxxxxxxxxxxxxxxxxxxxxxxx'.replace(/x+/, '')", "replace.js"), Err(JsException::BudgetExceeded));
+    assert_eq!(rt.last_budget_limit(), Some(makepad_js::BudgetLimit::RegExpSteps));
+}
+
+#[test]
 fn string_split_with_regexp_and_captures() {
     check(r#"
         let r=/(\d)/g; r.lastIndex=3;
@@ -192,6 +249,63 @@ fn string_split_with_regexp_and_captures() {
          parts.length,parts[1]===undefined,"abc".split(/(?:)/), "".split(/a/).length,
          "".split(/(?:)/).length, "abc".split(/./,0).length,r.lastIndex].join("|")
     "#, "a,b,c|a,1,b,2,c|a,1,b|3|true|a,b,c|1|0|0|3");
+}
+
+#[test]
+fn split_skips_only_impossible_sticky_starts() {
+    use makepad_js::regexp::StartHint;
+    assert!(matches!(compile("~?(=)", "y").unwrap().start_hint, StartHint::AsciiBitmap(_)));
+    assert!(matches!(compile("~?", "y").unwrap().start_hint, StartHint::None));
+    check(r#"
+        let r = /~?(=)(x)?/g, clone;
+        r.lastIndex = 42;
+        r.constructor = { [Symbol.species]: function(p,f){ return clone = new RegExp(p,f); } };
+        let out = ["head~=xtail".split(r,2), clone.lastIndex, RegExp.lastMatch];
+        let parts = "abc=tail".split(r);
+        out.push(parts, parts[2]===undefined, clone.lastIndex, RegExp.$1, r.lastIndex);
+        out.push("abc=".split(r), clone.lastIndex, "xyz".split(/x?/), "😀B".split(/(?:)/u));
+        out.push("oneATtwoTthree".split(/a?t/i), "a~q=b".split(/~?=/));
+        out.join("|")
+    "#, "head,=|7|~=x|abc,=,,tail|true|0|=|42|abc,=,,|4|,y,z|😀,B|one,,wo,,hree|a~q,b");
+}
+
+#[test]
+fn split_rechecks_exec_after_limit_coercion() {
+    check(r#"
+        const intrinsic = RegExp.prototype.exec, seen = [], r = /#/;
+        let clone, inner;
+        r.constructor = { [Symbol.species]: function(p,f){ return clone = new RegExp(p,f); } };
+        const limit = { valueOf() {
+            Object.defineProperty(RegExp.prototype,"exec",{get(){
+                if (this === clone) {
+                    seen.push(this.lastIndex);
+                    inner = "a:b".split(/:/).length;
+                }
+                return intrinsic;
+            }});
+            return 10;
+        }};
+        ["abc#z".split(r,limit), seen, inner, clone.lastIndex].join("|")
+    "#, "abc,z|0,1,2,3,4|2|0");
+    check(r#"
+        const r = /#/;
+        r.constructor = { [Symbol.species]: function(p,f){
+            return Object.defineProperty(new RegExp(p,f),"lastIndex",{writable:false});
+        }};
+        try { "miss".split(r); } catch(e) { e.name; }
+    "#, "TypeError");
+}
+
+#[test]
+fn split_preserves_operation_and_match_limits() {
+    let mut rt = JsRuntime::with_budget(JsBudget { ops_remaining: 1024, ..JsBudget::default() });
+    let source = format!("'{}'.split(/~?=/)", "k".repeat(2048));
+    assert_eq!(rt.eval(&source, "split.js"), Err(JsException::BudgetExceeded));
+    assert_eq!(rt.last_budget_limit(), Some(makepad_js::BudgetLimit::Operations));
+    let mut rt = JsRuntime::with_budget(JsBudget { max_regex_steps: 20, ..JsBudget::default() });
+    assert_eq!(rt.eval("'abc!xxxxxxxxxxxxxxxxxxxxxxxx'.split(/!x+/)", "split.js"), Err(JsException::BudgetExceeded));
+    assert_eq!(rt.last_budget_limit(), Some(makepad_js::BudgetLimit::RegExpSteps));
+    check_in(&mut rt, "'abc!def'.split(/!x*/).join(',')", "abc,def");
 }
 
 #[test]

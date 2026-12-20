@@ -49,9 +49,9 @@ fn attr_invalidator_handles_sibling_with_not_has_and_lhs_has_sibling() {
         assert!(crate::hover_fast::apply_incremental_restyle(&mut p.host, &roots));
         let patched = p.host.styles.elements.clone();
         let red = makepad_web_types::Color::rgb(255, 0, 0);
-        assert_ne!(patched[&rhs].box_style.background_color, red);
+        assert_ne!(patched[&rhs].box_style.paint.background_color, red);
         for sibling in [b, d] {
-            assert_eq!(patched[&sibling].box_style.background_color == red, node == c);
+            assert_eq!(patched[&sibling].box_style.paint.background_color == red, node == c);
         }
         p.host.dirty.style = true;
         p.host.flush_layout(&mut FixedTextMeasurer);
@@ -189,7 +189,7 @@ fn check_class_change(p: &mut PageSession, inv: &AttrInvalidator, node: NodeId, 
 
 fn check_against_full(p: &mut PageSession, target: NodeId, expect_red: bool) {
     let patched = p.host.styles.elements.clone();
-    assert_eq!(patched[&target].box_style.background_color == makepad_web_types::Color::rgb(255, 0, 0), expect_red);
+    assert_eq!(patched[&target].box_style.paint.background_color == makepad_web_types::Color::rgb(255, 0, 0), expect_red);
     p.host.dirty.style = true;
     p.host.flush_layout(&mut FixedTextMeasurer);
     assert_eq!(patched, p.host.styles.elements, "computed styles differ from the full cascade");
@@ -254,21 +254,13 @@ fn attr_invalidator_serp_unkeyed_has_uses_its_nearest_keyed_ancestor() {
 /// A page laid out once, so attribute changes can take the incremental path.
 fn rendered(html: &str) -> PageSession {
     let mut p = page(html);
+    p.devtools_set_perf_monitoring(true);
     p.host.flush_layout(&mut FixedTextMeasurer);
     assert!(p.host.has_rendered_once && !p.host.paint_tree.nodes.is_empty(), "laid out");
     p
 }
 
-/// `node`'s inherited style, which only a restyle reaching `node` replaces.
-fn witness(p: &PageSession, node: NodeId) -> std::sync::Arc<makepad_web_css::InheritedStyle> {
-    p.host.styles.elements[&node].inherited.clone()
-}
-
-fn restyled(p: &PageSession, node: NodeId, before: &std::sync::Arc<makepad_web_css::InheritedStyle>) -> bool {
-    !std::sync::Arc::ptr_eq(&p.host.styles.elements[&node].inherited, before)
-}
-
-/// Runs a frame with a fresh restyle count; returns the elements the incremental paths restyled.
+/// Runs a frame with a fresh restyle count; includes a document-wide cascade when one ran.
 fn frame(p: &mut PageSession) -> u32 {
     p.host.sub.devtools.frame_accum.style_dirty_count = 0;
     p.host.flush_layout(&mut FixedTextMeasurer);
@@ -280,12 +272,303 @@ fn items(n: usize, attrs: &str) -> String {
 }
 
 #[test]
+fn container_markers_invalidate_only_their_readers() {
+    let mut p = rendered(&format!("<!doctype html><html id=root><style>
+        html[compact] #target, body[expanded] #target, main:has([playing]) #target,
+        :lang(de) #target, main:read-write #target {{background:red}}
+        </style><body id=body><main id=list><span id=status></span><i id=target>x</i>{}</main>", items(256, "")));
+    let [root, body, list, status, target] = ["root", "body", "list", "status", "target"].map(|id| by_id(&p, id));
+    for node in [root, body, list, status] {
+        p.host.page.dom.set_attr(node, "animated", "");
+    }
+    assert_eq!(frame(&mut p), 0);
+    check_against_full(&mut p, target, false);
+    for (node, attr, value) in [(root, "compact", ""), (body, "expanded", ""), (status, "playing", ""),
+        (root, "lang", "de"), (list, "contenteditable", "true")]
+    {
+        for add in [true, false] {
+            if add { p.host.page.dom.set_attr(node, attr, value); } else { p.host.page.dom.remove_attr(node, attr); }
+            let styled = frame(&mut p);
+            if matches!(attr, "compact" | "expanded") { assert_eq!(styled, 1, "{attr}"); }
+            check_against_full(&mut p, target, add);
+        }
+    }
+}
+
+#[test]
+fn ancestor_keys_restyle_only_candidate_descendants() {
+    let mut p = rendered(&format!("<!doctype html><style>
+        .hot .target, [data-hot=yes] > section .target {{background:red}}
+        .theme {{color:blue}} .theme .target {{background:red}}
+        </style><main id=root><section><b class=target id=target>x</b></section>{}</main>", items(300, "")));
+    let [root, target] = ["root", "target"].map(|id| by_id(&p, id));
+    for (name, value, red) in [("class", "hot", true), ("class", "", false),
+        ("data-hot", "yes", true), ("data-hot", "no", false)]
+    {
+        p.host.page.dom.set_attr(root, name, value);
+        assert_eq!(frame(&mut p), 1, "{name}={value}");
+        check_against_full(&mut p, target, red);
+    }
+    // This key is also read on the subject and changes inherited values.
+    p.host.page.dom.set_attr(root, "class", "theme");
+    assert!(frame(&mut p) > 300);
+    check_against_full(&mut p, target, true);
+}
+
+#[test]
+fn ancestor_keys_also_read_by_generated_content_restyle_the_owner() {
+    for (name, selector, content, registration) in [
+        ("data-state", "[data-state=new]", "attr(data-state)", ""),
+        ("class", ".new", "attr(class)", ""),
+        ("data-state", "[data-state=new]", "var(--caption)",
+            "@property --caption{syntax:'*';inherits:false;initial-value:attr(data-state)}"),
+    ] {
+        let mut p = rendered(&format!("<!doctype html><style>{registration}
+            main::before{{content:{content}}} {selector} b{{background:red}}
+            </style><main id=root {name}=old><b id=target>x</b></main>"));
+        let [root, target] = ["root", "target"].map(|id| by_id(&p, id));
+        let old = p.host.styles.before[&root].box_style.misc.content.clone();
+        let full = p.host.page.full_restyles;
+        p.host.page.dom.set_attr(root, name, "new");
+        frame(&mut p);
+        assert_eq!(p.host.page.full_restyles, full, "{content}");
+        let patched = p.host.styles.before.clone();
+        assert_ne!(patched[&root].box_style.misc.content, old, "{content}");
+        check_against_full(&mut p, target, true);
+        assert_eq!(patched, p.host.styles.before, "{content}");
+    }
+}
+
+#[test]
+fn linked_shadow_sheet_tracks_only_the_attributes_its_content_reads() {
+    use makepad_web_css::Content;
+    use makepad_web_net::{MockTransport, RawHttpResponse, Url};
+    let mut transport = MockTransport::default();
+    let url = Url::parse("https://example.test/label.css").unwrap();
+    let mut response = RawHttpResponse::new(200, b"span::before{content:attr(data-caption)}".to_vec());
+    response.headers.push(("Content-Type".into(), "text/css".into()));
+    transport.insert("GET", &url, response);
+    let mut p = PageSession::with_transport(Size::new(400., 300.), RuntimeConfig::default(), transport);
+    p.handle_command(PageCommand::LoadHtml { base_url: "https://example.test/".into(),
+        html: "<!doctype html><div id=host><template shadowrootmode=open>
+            <link rel=stylesheet href=label.css><span data-caption=old>text</span></template></div>".into()
+    }, &mut FixedTextMeasurer);
+    p.poll_until_idle(&mut FixedTextMeasurer, std::time::Duration::from_secs(1));
+    let root = p.host.page.dom.shadow_root(by_id(&p, "host")).unwrap();
+    let inv = AttrInvalidator::build(&p.host.page.sheets, &p.host.shadow);
+    let dom = &mut p.host.page.dom;
+    let label = dom.descendants(root).find(|&n| dom.has_attr(n, "data-caption")).unwrap();
+    assert_eq!(p.host.styles.before[&label].box_style.misc.content, Content::Text("old".into()));
+    dom.set_attr(label, "data-other", "1");
+    assert_eq!(inv.deps.diff(dom, label, dom.element_data(label).unwrap(), dom.element_snapshot(label).unwrap()), (None, false));
+    dom.set_attr(label, "data-caption", "new");
+    frame(&mut p);
+    assert_eq!(p.host.styles.before[&label].box_style.misc.content, Content::Text("new".into()));
+}
+
+#[test]
+fn structural_selectors_reach_inside_unchanged_siblings() {
+    let mut p = rendered("<style>
+        .card:has(+ .card:empty) b {background:red}
+        .card:last-child b {color:blue}
+        :is(.card + .card i) {color:green}
+        </style><section id=list><div class=card><b id=label>label</b></div></section>");
+    let (list, label) = (by_id(&p, "list"), by_id(&p, "label"));
+    let card = p.host.page.dom.create_element(makepad_web_dom::Namespace::Html, "div");
+    p.host.page.dom.set_attr(card, "class", "card");
+    p.host.page.dom.append_child(list, card).unwrap();
+    let restyles = p.host.page.full_restyles;
+    frame(&mut p);
+    assert_eq!(p.host.page.full_restyles, restyles);
+    check_against_full(&mut p, label, true);
+    p.host.page.dom.set_text_content(card, "content");
+    frame(&mut p);
+    check_against_full(&mut p, label, false);
+}
+
+#[test]
+fn structural_selectors_are_local_to_possible_list_and_subject_keys() {
+    let rules = "<!doctype html><style>
+        .card:last-child b, .action + .card i, .card:has(+ .card) .badge,
+        :has(> [role=dialog] .active) [data-dialog], :is(.action + .card .badge) {background:red}
+        </style>";
+    let p = rendered(&format!("{rules}<div id=list>
+        <section><div class=card><b>Nested card</b></div></section><section></section>
+        </div><div id=cards><section class=card><b>Card</b></section></div>
+        <div id=dialogs><section><i data-dialog>Dialog</i></section></div>"));
+    let inv = AttrInvalidator::build(&p.host.page.sheets, &p.host.shadow);
+    let crosses = |id| inv.structural_descendants.crosses(&p.host.page.dom, by_id(&p, id));
+    assert!(!crosses("list"));
+    assert!(crosses("cards"));
+    assert!(crosses("dialogs"));
+}
+
+#[test]
+fn a_new_child_and_attribute_edits_recheck_their_sibling_rules() {
+    for selector in [".hot + .row b", ".row:has(+ .extra) b", ":is(.hot + .row b)", ":nth-last-child(2) b",
+        "main:has(> .hot) b", ":has(> .extra) [data-label]"] {
+        let mut p = rendered(&format!("<!doctype html><style>{selector} {{background:red}}</style>
+            <main id=list><div id=first></div><div class=row><b id=label data-label>Label</b></div></main>"));
+        let [list, first, label] = ["list", "first", "label"].map(|id| by_id(&p, id));
+        let dom = &mut p.host.page.dom;
+        let extra = dom.create_element(makepad_web_dom::Namespace::Html, "div");
+        dom.set_attr(extra, "class", "extra");
+        dom.append_child(list, extra).unwrap();
+        dom.set_attr(first, "class", "hot");
+        frame(&mut p);
+        check_against_full(&mut p, label, true);
+    }
+}
+
+#[test]
+fn edits_below_a_relational_anchor_relayout_just_the_changed_boxes() {
+    let mut p = rendered("<!doctype html><style>
+        main:has(.on) + aside {background:red}
+        </style><main><article><section id=a>old</section><section id=b>more</section></article>
+        <article><b>unchanged</b></article></main><aside id=label></aside>");
+    let [a, b, label] = ["a", "b", "label"].map(|id| by_id(&p, id));
+    p.host.page.dom.set_text_content(a, "first");
+    p.host.page.dom.set_text_content(b, "second");
+    p.host.prepare_style_only();
+    assert!(!p.host.dirty.layout);
+    let roots: HashSet<_> = p.host.dirty.local_layout_roots.iter().copied().collect();
+    assert_eq!(roots, HashSet::from([a, b]));
+    frame(&mut p);
+    check_against_full(&mut p, label, false);
+    p.host.page.dom.set_attr(a, "class", "on");
+    p.host.page.dom.set_text_content(b, "new");
+    frame(&mut p);
+    check_against_full(&mut p, label, true);
+}
+
+#[test]
+fn functional_has_slotted_follows_changes_inside_an_assigned_element() {
+    let mut p = rendered("<!doctype html><div><template shadowrootmode=open>
+        <style>slot{display:block} slot:has-slotted(:empty),slot:has-slotted(:has(.live)){background:red}</style>
+        <slot></slot></template><span id=light></span></div>");
+    let light = by_id(&p, "light");
+    let slot = p.host.page.dom.assigned_slot(light).unwrap();
+    let child = p.host.page.dom.create_element(makepad_web_dom::Namespace::Html, "i");
+    check_against_full(&mut p, slot, true);
+    p.host.page.dom.append_child(light, child).unwrap();
+    frame(&mut p);
+    check_against_full(&mut p, slot, false);
+    for (class, red) in [("live", true), ("", false)] {
+        p.host.page.dom.set_attr(child, "class", class);
+        frame(&mut p);
+        check_against_full(&mut p, slot, red);
+    }
+    crate::dom_replace::detach(&mut p.host, child);
+    frame(&mut p);
+    check_against_full(&mut p, slot, true);
+}
+
+#[test]
+fn queued_slot_and_light_tree_edits_keep_both_selector_origins() {
+    let mut p = rendered("<!doctype html><style>#host:has(b) + aside{background:red}</style>
+        <div id=host><template shadowrootmode=open><section><slot></slot></section></template>
+        <div id=light></div></div><aside id=target>status</aside>");
+    let [host, light, target] = ["host", "light", "target"].map(|id| by_id(&p, id));
+    let dom = &mut p.host.page.dom;
+    let wrapper = dom.first_child(dom.shadow_root(host).unwrap()).unwrap();
+    assert!(crate::shadow_js::flat_ancestors(dom, light).any(|n| n == wrapper));
+    let b = dom.create_element(makepad_web_dom::Namespace::Html, "b");
+    let i = dom.create_element(makepad_web_dom::Namespace::Html, "i");
+    dom.append_child(light, b).unwrap();
+    p.host.reconcile_dom();
+    assert!(p.host.dirty.tree_parents.contains(&light));
+    p.host.page.dom.append_child(wrapper, i).unwrap();
+    frame(&mut p);
+    check_against_full(&mut p, target, true);
+}
+
+#[test]
+fn edits_inside_a_list_can_restyle_descendants_of_an_untouched_row() {
+    for selector in ["main:has(.on) b", "section:has(+ section .on) b", "main.hot b"] {
+        let mut p = rendered(&format!("<!doctype html><style>{selector} {{background:red}}</style>
+            <main id=list><section><b id=label>label</b></section>
+            <section><i id=item></i><div id=a></div><div id=b></div></section></main>"));
+        let [list, item, a, b, label] = ["list", "item", "a", "b", "label"].map(|id| by_id(&p, id));
+        let dom = &mut p.host.page.dom;
+        dom.set_text_content(a, "changed");
+        dom.set_text_content(b, "changed again");
+        dom.set_attr(item, "class", "on");
+        dom.set_attr(list, "class", "hot");
+        frame(&mut p);
+        check_against_full(&mut p, label, true);
+    }
+}
+
+#[test]
+fn attributes_below_a_relational_anchor_preserve_selector_and_inheritance_changes() {
+    for (selector, direct) in [
+        ("main:has([data-on]) b", false),
+        ("section:has(+ section [data-on]) b", false),
+        ("section:has(+ section [data-on])", false),
+        ("main.hot b", true),
+    ] {
+        let mut p = rendered(&format!("<!doctype html><style>
+            main:has([data-on]){{padding:2px}} b{{background:currentColor}} {selector}{{color:red}}
+            </style><main id=list><section><b id=label>label</b></section>
+            <section><i id=item></i></section></main>"));
+        let [list, item, label] = ["list", "item", "label"].map(|id| by_id(&p, id));
+        if direct { p.host.page.dom.set_attr(list, "class", "hot"); }
+        p.host.page.dom.set_attr(item, "data-on", "");
+        frame(&mut p);
+        check_against_full(&mut p, label, true);
+    }
+}
+
+#[test]
+fn queued_hover_reaches_descendants_despite_unrelated_dom_marks() {
+    let mut p = rendered("<!doctype html><style>main:hover b{background:red}</style>
+        <main id=list><section><b id=label>label</b></section><section id=other></section></main>");
+    let [list, label, other] = ["list", "label", "other"].map(|id| by_id(&p, id));
+    p.host.page.dom.set_attr(other, "data-unused", "");
+    frame(&mut p);
+    p.host.page.dom.set_pseudo_state_direct(list, makepad_web_dom::PseudoState::HOVER, true);
+    p.host.dirty.pseudo_nodes.push(list);
+    frame(&mut p);
+    check_against_full(&mut p, label, true);
+}
+
+#[test]
+fn wide_sibling_invalidation_keeps_both_directions_local() {
+    let p = rendered(&format!("<style>.start ~ i {{color:red}} i:has(~ .end) {{color:blue}}</style>
+        <div><i id=start></i>{}<i id=end></i></div><i id=outside></i>", "<i></i>".repeat(300)));
+    let inv = AttrInvalidator::build(&p.host.page.sheets, &p.host.shadow);
+    let [start, end, outside] = ["start", "end", "outside"].map(|id| by_id(&p, id));
+    for changed in [start, end] {
+        let roots = inv.expand_roots(&p.host.page.dom, p.host.page.doc, &[changed]).unwrap();
+        assert_eq!(roots.len(), 302);
+        assert!(roots.contains(&start) && roots.contains(&end) && !roots.contains(&outside));
+    }
+}
+
+#[test]
+fn nonlocal_rules_only_reject_attributes_they_read() {
+    let mut p = rendered("<style>
+        .row:nth-child(2 of .watched) {background:red}
+        .accent {color:green}
+        </style><div><div id=a></div><div id=b class='row watched'></div></div>");
+    let (a, b) = (by_id(&p, "a"), by_id(&p, "b"));
+    let restyles = p.host.page.full_restyles;
+    p.host.page.dom.set_attr(a, "class", "accent");
+    frame(&mut p);
+    p.host.page.dom.set_attr(b, "style", "height:24px");
+    frame(&mut p);
+    assert_eq!(p.host.page.full_restyles, restyles);
+    p.host.page.dom.set_attr(a, "class", "accent watched");
+    frame(&mut p);
+    assert_eq!(p.host.page.full_restyles, restyles + 1);
+    check_against_full(&mut p, b, true);
+}
+
+#[test]
 fn attr_mutation_of_400_nodes_past_256_cliff_uses_snapshots_without_full_restyle() {
     let mut p = rendered(&format!("<style>.hovered{{background-color:rgb(255,0,0)}} .x + .x{{margin-left:1px}} #w{{color:rgb(1,2,3)}}</style>\
         <p id=w>w</p><div>{}</div>", items(400, "class=x data-ved=a")));
     let els: Vec<NodeId> = (0..400).map(|i| by_id(&p, &format!("e{i}"))).collect();
-    let w = by_id(&p, "w");
-    let before = witness(&p, w);
     // 400 writes of an attribute no selector names: past the DOM's 256-element list the
     // snapshots name every element, and the diff drops all of them.
     for (i, &e) in els.iter().enumerate() {
@@ -295,7 +578,6 @@ fn attr_mutation_of_400_nodes_past_256_cliff_uses_snapshots_without_full_restyle
     assert_eq!(dom.element_snapshot_count(), 400, "one snapshot per element, no cap");
     assert!(dom.dirty_attr_overflow_by_count(), "the list overflowed by its bound alone");
     assert_eq!(frame(&mut p), 0, "no element restyled");
-    assert!(!restyled(&p, w, &before), "no full-document restyle");
     assert_eq!(p.host.page.dom.element_snapshot_count(), 0, "the restyle took the snapshots");
 
     // 390 more `data-ved` writes and `.hovered` on 10: the 10 restyle alone, as the full cascade.
@@ -307,43 +589,96 @@ fn attr_mutation_of_400_nodes_past_256_cliff_uses_snapshots_without_full_restyle
         }
     }
     assert_eq!(frame(&mut p), 10, "only the elements whose class changed");
-    assert!(!restyled(&p, w, &before), "still no full-document restyle");
     check_against_full(&mut p, els[0], true);
 
-    // Past half the document with a change a selector reads: one clean full restyle.
-    let before = witness(&p, w);
+    // The remaining class changes must produce the same styles however the batch is handled.
     for &e in &els {
         p.host.page.dom.set_attr(e, "class", "x hovered");
     }
     frame(&mut p);
-    assert!(restyled(&p, w, &before), "`.hovered` on 390 more of 406 elements: full restyle");
     assert_eq!(p.host.page.dom.element_snapshot_count(), 0);
     check_against_full(&mut p, els[1], true);
+}
 
-    // The ratio itself: below the bound of one incremental restyle, past half the elements.
-    let mut p = rendered(&format!("<style>.on{{background-color:rgb(255,0,0)}} #w{{color:rgb(1,2,3)}}</style><p id=w>w</p>{}", items(60, "")));
-    let (w, e0) = (by_id(&p, "w"), by_id(&p, "e0"));
-    assert_eq!((SNAPSHOT_FULL_RESTYLE_RATIO_NUM, SNAPSHOT_FULL_RESTYLE_RATIO_DEN), (1, 2));
-    assert!(past_full_restyle_ratio(&p.host.page.dom, 40) && !past_full_restyle_ratio(&p.host.page.dom, 32),
-        "65 elements: 40 changed is past half, 32 is not");
-    let before = witness(&p, w);
-    for i in 0..40 {
-        let e = by_id(&p, &format!("e{i}"));
-        p.host.page.dom.set_attr(e, "class", "on");
+#[test]
+fn repeated_overflow_before_one_flush_queues_each_snapshot_once() {
+    let batch = makepad_web_dom::MAX_DIRTY_ATTR_NODES + 1;
+    let mut p = rendered(&format!("<main>{}</main>", "<i></i>".repeat(batch * 4)));
+    let rows = p.host.page.dom.descendants(p.host.page.doc)
+        .filter(|&n| p.host.page.dom.is_element(n, makepad_web_dom::Namespace::Html, "i")).collect::<Vec<_>>();
+    for (i, chunk) in rows.chunks(batch).enumerate() {
+        for &n in chunk { p.host.page.dom.set_attr(n, "data-count", "1"); }
+        p.host.reconcile_dom();
+        assert_eq!(p.host.dirty.attr_nodes.len(), batch * (i + 1));
     }
+    assert_eq!(frame(&mut p), 0);
+    assert_eq!(p.host.page.dom.element_snapshot_count(), 0);
+}
+
+#[test]
+fn wide_text_and_attribute_batches_keep_local_roots_on_a_page_with_slots() {
+    let rows = makepad_web_dom::MAX_DIRTY_TREE_PARENTS + 1;
+    let mut p = rendered(&format!("<!doctype html><style>
+        slot:has-slotted {{ color:green }} .hot {{background:red}}
+        </style><main><div><template shadowrootmode=open><slot></slot></template><i id=label>w</i></div>
+        <section id=rows>{}</section></main>", "<div>before</div>".repeat(rows)));
+    let root = by_id(&p, "rows");
+    let label = by_id(&p, "label");
+    let restyles = p.host.page.full_restyles;
+    let dom = &mut p.host.page.dom;
+    for row in dom.children(root).collect::<Vec<_>>() {
+        dom.set_attr(row, "data-count", "1");
+        dom.set_text_content(row, "after");
+    }
+    dom.set_attr(label, "class", "hot");
+    assert!(dom.dirty_attr_overflow_by_count());
     frame(&mut p);
-    assert!(restyled(&p, w, &before), "40 of 65 elements: full restyle, though 40 fit one incremental pass");
-    check_against_full(&mut p, e0, true);
+    assert_eq!(p.host.page.full_restyles, restyles, "a known edit in every row need not recascade the page");
+    assert_eq!(p.host.page.dom.element_snapshot_count(), 0);
+    assert_eq!(p.host.page.dom.text_content(root), "after".repeat(rows));
+    check_against_full(&mut p, label, true);
+}
+
+#[test]
+fn sparse_and_dense_batches_match_full_geometry_and_pixels() {
+    let html = format!("<style>body{{margin:0}} i{{display:inline-block;width:6px;height:7px}} \
+        .on{{width:8px;background:red}}</style>{}", items(60, ""));
+    let (mut current, mut reference) = (rendered(&html), rendered(&html));
+    let leaves = |p: &PageSession| p.host.page.dom.descendants(p.host.page.doc)
+        .filter(|&n| p.host.page.dom.is_element(n, makepad_web_dom::Namespace::Html, "i")).collect::<Vec<_>>();
+    let (left, right) = (leaves(&current), leaves(&reference));
+    assert_eq!((left.len(), right.len()), (60, 60));
+    for (count, class) in [(1, "on"), (40, "on"), (32, ""), (60, "on")] {
+        for (p, ids) in [(&mut current, &left), (&mut reference, &right)] {
+            for &node in &ids[..count] {
+                p.host.page.dom.set_attr(node, "class", class);
+            }
+        }
+        let styled = frame(&mut current);
+        if count == 1 { assert!(styled <= 4, "one changed leaf restyled {styled} elements"); }
+        reference.invalidate_render_tree();
+        frame(&mut reference);
+        let rect = |p: &PageSession, id| p.paint_tree().bounding_client_rect(crate::tree_build::layout_id(id)).unwrap();
+        assert_eq!(rect(&current, left[0]).width, if class == "on" { 8. } else { 6. });
+        for (i, (&a, &b)) in left.iter().zip(&right).enumerate() {
+            assert_eq!(rect(&current, a), rect(&reference, b), "{count} edits, leaf {i}");
+        }
+        current.host.build_frame_display_list();
+        let pixels = makepad_web_paint::rasterize_display_list(current.display_list().unwrap(), &Default::default());
+        let tree = reference.paint_tree();
+        let full = makepad_web_paint::build_display_list(tree, tree.viewport);
+        assert!(pixels.rgba == makepad_web_paint::rasterize_display_list(&full, &Default::default()).rgba,
+            "{count} edits, class {class:?}");
+    }
 }
 
 #[test]
 fn snapshot_diff_only_invalidates_actually_changed_class_and_ignores_unused_data_attr() {
-    // Witnesses carry an inherited property of their own, so any restyle replaces it.
     let mut p = rendered("<style>.c3 + .sib{background-color:rgb(255,0,0)} .hovered{color:rgb(0,0,255)}
         [DATA-Used]{color:rgb(0,128,0)} .anchor:has(.deep){outline:1px solid} #sib, #anchor, #w{color:rgb(1,2,3)}</style>
         <div><div id=t class='c0 c1 c2 c3 c4 c5 c6 c7 c8 c9 c10 c11'></div><div id=sib class=sib></div></div>
         <div id=anchor class=anchor><i id=d></i></div><p id=w>w</p>");
-    let [anchor, t, sib, d, w] = ["anchor", "t", "sib", "d", "w"].map(|id| by_id(&p, id));
+    let [anchor, t, sib, d] = ["anchor", "t", "sib", "d"].map(|id| by_id(&p, id));
     let inv = AttrInvalidator::build(&p.host.page.sheets, &p.host.shadow);
     let (doc, own) = (p.host.page.doc, Reach::SELF);
     let mut diff = |edit: &dyn Fn(&mut Dom)| -> (Option<Reach>, bool) {
@@ -360,9 +695,9 @@ fn snapshot_diff_only_invalidates_actually_changed_class_and_ignores_unused_data
     assert_eq!(diff(&|d| d.set_attr(t, "class", &with(" hovered unused"))), (None, false));
     // `.c3` removed: the sibling rule's left-hand side changed.
     let c3_gone = with(" hovered unused").replace("c3 ", "");
-    assert_eq!(diff(&|d| d.set_attr(t, "class", &c3_gone)), (Some(Reach { siblings: true, has: false }), false));
+    assert_eq!(diff(&|d| d.set_attr(t, "class", &c3_gone)), (Some(Reach { siblings: true, ..Reach::SELF }), false));
     // `.deep` reaches the `:has()` anchor above.
-    assert_eq!(diff(&|d| d.set_attr(t, "class", &format!("{c3_gone} deep"))), (Some(Reach { siblings: false, has: true }), false));
+    assert_eq!(diff(&|d| d.set_attr(t, "class", &format!("{c3_gone} deep"))), (Some(Reach { has: true, ..Reach::SELF }), false));
     // `data-*`: unused is nothing; a case-insensitive `[DATA-Used]` reads presence, removal and "".
     assert_eq!(diff(&|d| d.set_attr(t, "data-ved", "1")), (None, false));
     assert_eq!(diff(&|d| d.set_attr(t, "data-used", "x")), (Some(own), false));
@@ -379,10 +714,10 @@ fn snapshot_diff_only_invalidates_actually_changed_class_and_ignores_unused_data
     // a `:has()` key the anchors above (none above t; d's anchor wraps d).
     let dom = &p.host.page.dom;
     assert_eq!(inv.expand_reach(dom, doc, &[(t, own)]), Some(vec![t]));
-    assert_eq!(inv.expand_reach(dom, doc, &[(t, Reach { siblings: true, has: false })]), Some(vec![t, sib]));
-    assert_eq!(inv.expand_reach(dom, doc, &[(t, Reach { siblings: false, has: true })]), Some(vec![t]));
+    assert_eq!(inv.expand_reach(dom, doc, &[(t, Reach { siblings: true, ..Reach::SELF })]), Some(vec![t, sib]));
+    assert_eq!(inv.expand_reach(dom, doc, &[(t, Reach { has: true, ..Reach::SELF })]), Some(vec![t]));
     assert_eq!(inv.expand_reach(dom, doc, &[(d, own)]), Some(vec![d]), "d's own change skips the `:has()` walk");
-    assert_eq!(inv.expand_reach(dom, doc, &[(d, Reach { siblings: false, has: true })]), Some(vec![anchor]));
+    assert_eq!(inv.expand_reach(dom, doc, &[(d, Reach { has: true, ..Reach::SELF })]), Some(vec![anchor]));
     // No UA rule reads a style-inert attribute, so author selectors alone decide them.
     let mut ua = DepKeys::default();
     fn scan(rules: &[CssRule], keys: &mut DepKeys) {
@@ -397,7 +732,8 @@ fn snapshot_diff_only_invalidates_actually_changed_class_and_ignores_unused_data
         }
     }
     scan(&makepad_web_css::parse_stylesheet(makepad_web_css::ua::UA_STYLESHEET).rules, &mut ua);
-    assert!(ua.attrs.contains("hidden") && !ua.attrs.iter().any(|a| is_style_inert_attr(a)), "UA attributes: {:?}", ua.attrs);
+    assert!(ua.attrs.contains("hidden") && !ua.attrs.iter().any(|a| is_style_inert_attr(dom.element_data(t).unwrap(), a)),
+        "UA attributes: {:?}", ua.attrs);
 
     // Through a frame: `.hovered` on the element with 12 classes, and an unused `data-ved`,
     // restyle that element alone; its `.c3 + .sib` sibling and the rest stay.
@@ -405,11 +741,9 @@ fn snapshot_diff_only_invalidates_actually_changed_class_and_ignores_unused_data
     p.host.page.dom.set_attr(t, "class", &with(""));
     p.host.page.dom.remove_attr(t, "style");
     p.host.flush_layout(&mut FixedTextMeasurer);
-    let [before_sib, before_anchor, before_w] = [sib, anchor, w].map(|n| witness(&p, n));
     p.host.page.dom.set_attr(t, "class", &with(" hovered"));
     p.host.page.dom.set_attr(t, "data-ved", "2");
     assert_eq!(frame(&mut p), 1, "t alone");
-    assert!(!restyled(&p, sib, &before_sib) && !restyled(&p, anchor, &before_anchor) && !restyled(&p, w, &before_w));
     check_against_full(&mut p, sib, true);
 }
 
@@ -417,7 +751,7 @@ fn snapshot_diff_only_invalidates_actually_changed_class_and_ignores_unused_data
 fn snapshot_lifecycle_cleans_up_after_restyle_without_leaking() {
     let mut p = rendered(&format!("<style>.a{{background-color:rgb(255,0,0)}} .b{{background-color:rgb(0,0,255)}} #w{{color:rgb(1,2,3)}}</style>\
         <p id=w>w</p><table id=t><tr><td>c</td></tr></table><div>{}</div>", items(300, "class=a")));
-    let (w, t, e0) = (by_id(&p, "w"), by_id(&p, "t"), by_id(&p, "e0"));
+    let (t, e0) = (by_id(&p, "t"), by_id(&p, "e0"));
     let els: Vec<NodeId> = (0..300).map(|i| by_id(&p, &format!("e{i}"))).collect();
     let count = |p: &PageSession| p.host.page.dom.element_snapshot_count();
     // Frame 1, incremental: the restyle takes the snapshot.
@@ -425,11 +759,9 @@ fn snapshot_lifecycle_cleans_up_after_restyle_without_leaking() {
     assert_eq!((frame(&mut p), count(&p)), (1, 0));
     check_against_full(&mut p, e0, false);
     // Frame 2, a full restyle chosen at reconciliation (a table hint): the snapshots go with it.
-    let before = witness(&p, w);
     p.host.page.dom.set_attr(e0, "class", "a");
     p.host.page.dom.set_attr(t, "border", "1");
     frame(&mut p);
-    assert!(restyled(&p, w, &before), "a full restyle");
     assert_eq!(count(&p), 0, "no snapshot left");
     check_against_full(&mut p, e0, true);
     // Frame 3: a queued restyle a full one replaces (here forced) leaves its snapshots behind,
@@ -472,19 +804,59 @@ fn snapshot_lifecycle_cleans_up_after_restyle_without_leaking() {
 }
 
 #[test]
+fn inline_svg_edits_update_the_picture_and_its_intrinsic_box_locally() {
+    let markup = |width: u32, x: u32| format!("<!doctype html><style>
+        #panel{{position:relative;overflow:hidden;height:50px}}
+        svg{{display:block}} [x='12']{{fill:red}}</style>
+        <div id=panel><svg id=icon width='{width}' height='20'><g><rect id=rect x='{x}' width='8' height='9'/></g></svg></div>
+        <main>{}</main>", items(50, ""));
+    let mut p = rendered(&markup(30, 2));
+    let (svg, rect) = (by_id(&p, "icon"), by_id(&p, "rect"));
+    let before = (p.host.page.full_restyles, p.host.page.work.boxes_laid_out);
+    let original = p.host.page.svg_sources[&svg].clone();
+    p.host.page.dom.set_attr(rect, "x", "12");
+    frame(&mut p);
+    assert_ne!(p.host.page.svg_sources[&svg], original);
+    assert_eq!((p.host.page.full_restyles, p.host.page.work.boxes_laid_out), before);
+    p.host.page.dom.set_attr(svg, "width", "65");
+    frame(&mut p);
+    let reference = rendered(&markup(65, 12));
+    assert_eq!(p.host.page.svg_sources[&svg], reference.host.page.svg_sources[&by_id(&reference, "icon")]);
+    let bounds = |page: &PageSession| page.host.paint_tree.find(crate::tree_build::layout_id(by_id(page, "icon"))).unwrap().border_box;
+    assert_eq!(bounds(&p), bounds(&reference));
+    assert_eq!(bounds(&p).width, 65.);
+    assert_eq!(p.host.page.full_restyles, before.0);
+}
+
+#[test]
+fn hidden_inline_svg_edits_republish_document_filters() {
+    let mut p = rendered("<!doctype html><div style='display:none'>
+        <svg id=defs><filter id=blur><feGaussianBlur id=g stdDeviation='1'/></filter></svg>
+        </div><p style='filter:url(#blur)'>text</p>");
+    let [svg, blur] = ["defs", "g"].map(|id| by_id(&p, id));
+    assert!(!p.host.styles.elements.contains_key(&svg));
+    let original = p.host.page.svg_sources[&svg].clone();
+    p.host.events_out.clear();
+    p.host.page.dom.set_attr(blur, "stdDeviation", "8");
+    frame(&mut p);
+    let updated = &p.host.page.svg_sources[&svg];
+    assert_ne!(updated, &original);
+    assert!(p.host.events_out.iter().any(|e| matches!(e,
+        crate::RuntimeEvent::Resource(crate::ResourceOp::PutSvg { handle, source })
+            if *handle == makepad_web_types::SvgHandle::DOC_DEFS && source.contains(updated.as_str()))));
+}
+
+#[test]
 fn snapshot_diff_handles_attr_fn_svg_container_style_and_cover_loss() {
     // 1. Named stylesheet `attr(title)` only tracks `title`: 400 `data-ved` edits still skip restyle.
     let mut p = rendered(&format!(
         "<style>p::before{{content:attr(title)}} #w{{color:rgb(1,2,3)}}</style><p id=w title=hi>w</p><div>{}</div>",
         items(400, "data-ved=a")
     ));
-    let w = by_id(&p, "w");
-    let before = witness(&p, w);
     for i in 0..400 {
         p.host.page.dom.set_attr(by_id(&p, &format!("e{i}")), "data-ved", "b");
     }
     assert_eq!(frame(&mut p), 0);
-    assert!(!restyled(&p, w, &before));
 
     // 2. Inline `attr(id)`, escaped `at\74r(data-x)`, `@container style(...)`, and SVG `id` rename.
     let mut p2 = rendered(
@@ -536,4 +908,330 @@ fn snapshot_diff_handles_attr_fn_svg_container_style_and_cover_loss() {
     p3.host.page.dom.set_attr(e0, "data-ved", "late");
     assert_eq!(frame(&mut p3), 1, "untracked queued node is not masked by later inert write");
     check_against_full(&mut p3, e0, false);
+}
+
+#[test]
+fn unkeyed_has_keeps_unrelated_mutations_local_and_falls_back_when_key_changes() {
+    let mut p = rendered(r#"<style>
+        :has(> [data-flag] .channel-host) .target { background: rgb(255, 0, 0); }
+        .playing { opacity: 0.5; }
+    </style>
+    <div id=wrap><div id=mid><span id=host></span></div><div id=target class=target>t</div></div>
+    <div id=prog style="transform: scaleX(0.1)"></div>
+    <video id=vid></video>"#);
+    let [mid, host, target, prog, vid] = ["mid", "host", "target", "prog", "vid"].map(|id| by_id(&p, id));
+    let inv = AttrInvalidator::build(&p.host.page.sheets, &p.host.shadow);
+    assert!(!inv.has_nonlocal_selectors, "plain unkeyed :has() does not mark whole doc nonlocal");
+    assert!(inv.has_unkeyed_has);
+
+    // Unrelated inline style, class, custom attribute, and <video> playback attrs stay local (1 node, no full restyle).
+    p.host.page.dom.set_attr(prog, "style", "transform: scaleX(0.8)");
+    assert_eq!(frame(&mut p), 1, "inline style update on progress bar stays local under unkeyed :has()");
+    p.host.page.dom.set_attr(prog, "class", "playing");
+    assert_eq!(frame(&mut p), 1, "unrelated class toggle stays local under unkeyed :has()");
+    p.host.page.dom.set_attr(prog, "video-id", "abc123");
+    assert_eq!(frame(&mut p), 0, "unused custom attr stays local under unkeyed :has()");
+    p.host.page.dom.set_attr(vid, "controlslist", "nodownload");
+    p.host.page.dom.set_attr(vid, "playsinline", "");
+    assert!(frame(&mut p) <= 1, "non-layout <video> attrs do not force full restyle");
+
+    // Mutating the attribute and class inside the unkeyed :has() triggers a sound full restyle.
+    p.host.page.dom.set_attr(mid, "data-flag", "1");
+    p.host.page.dom.set_attr(host, "class", "channel-host");
+    assert!(frame(&mut p) > 1, "mutating keys inside unkeyed :has() falls back soundly");
+    check_against_full(&mut p, target, true);
+
+    p.host.page.dom.remove_attr(mid, "data-flag");
+    assert!(frame(&mut p) > 1, "removing attr inside unkeyed :has() falls back soundly");
+    check_against_full(&mut p, target, false);
+}
+
+#[test]
+fn unkeyed_has_child_checks_the_required_branch_before_restyling() {
+    let mut p = rendered(r#"<style>
+        :has(> [role=dialog]:not([aria-hidden=true]) .item) .target { background: red }
+        [aria-hidden=true] { opacity: 0.5 }
+    </style>
+    <div id=wrap><div id=dialog role=dialog><span class=item id=item></span></div>
+        <div class=target id=target></div></div><div id=tip></div>"#);
+    let [dialog, item, target, tip] = ["dialog", "item", "target", "tip"].map(|id| by_id(&p, id));
+    p.host.page.dom.set_attr(tip, "aria-hidden", "true");
+    assert_eq!(frame(&mut p), 1, "an unrelated attribute change stays local");
+    check_against_full(&mut p, target, true);
+    p.host.page.dom.set_text_content(tip, "0:12");
+    assert!(frame(&mut p) <= 1, "adding text outside a matching branch stays local");
+    check_against_full(&mut p, target, true);
+
+    crate::dom_replace::detach(&mut p.host, item);
+    frame(&mut p);
+    check_against_full(&mut p, target, false);
+    p.host.page.dom.append_child(dialog, item).unwrap();
+    frame(&mut p);
+    check_against_full(&mut p, target, true);
+    p.host.page.dom.remove_attr(dialog, "role");
+    crate::dom_replace::detach(&mut p.host, item);
+    frame(&mut p);
+    check_against_full(&mut p, target, false);
+    p.host.page.dom.set_attr(dialog, "role", "dialog");
+    p.host.page.dom.append_child(dialog, item).unwrap();
+    frame(&mut p);
+    check_against_full(&mut p, target, true);
+    crate::dom_replace::detach(&mut p.host, dialog);
+    frame(&mut p);
+    check_against_full(&mut p, target, false);
+}
+
+#[test]
+fn unkeyed_has_sibling_can_match_outside_the_changed_branch() {
+    let mut p = rendered(r#"<style>
+        :has(> .first + .next) .target { background: red }
+    </style>
+    <div><i class=first></i><i id=next></i><i class=target id=target></i></div>"#);
+    let [next, target] = ["next", "target"].map(|id| by_id(&p, id));
+    p.host.page.dom.set_attr(next, "class", "next");
+    frame(&mut p);
+    check_against_full(&mut p, target, true);
+}
+
+#[test]
+fn unkeyed_has_covers_nested_anchors_and_their_siblings() {
+    let mut p = rendered(&format!("<!doctype html><style>
+        :has(> .branch .active) + .result b {{background:red}}
+        </style><section id=top><div class=branch id=outer><div class=branch id=inner>
+        <i id=item></i></div></div></section><div class=result id=result><b id=target>text</b></div>
+        <aside>{}</aside>", items(100, "")));
+    let [top, outer, inner, item, result, target] =
+        ["top", "outer", "inner", "item", "result", "target"].map(|id| by_id(&p, id));
+    let inv = AttrInvalidator::build(&p.host.page.sheets, &p.host.shadow);
+    let roots = inv.expand_roots(&p.host.page.dom, p.host.page.doc, &[item]).expect("bounded branch");
+    assert_eq!(roots.into_iter().collect::<HashSet<_>>(), HashSet::from([top, result]));
+    let verify = |p: &mut PageSession, red| {
+        let before = p.host.page.full_restyles;
+        assert!(frame(p) < 100, "the unrelated aside was restyled");
+        assert_eq!(p.host.page.full_restyles, before);
+        check_against_full(p, target, red);
+    };
+    p.host.page.dom.set_attr(item, "class", "active");
+    verify(&mut p, true);
+    p.host.page.dom.remove_attr(outer, "class");
+    verify(&mut p, false);
+    p.host.page.dom.set_attr(outer, "class", "branch");
+    verify(&mut p, true);
+    crate::dom_replace::detach(&mut p.host, item);
+    verify(&mut p, false);
+    p.host.page.dom.append_child(inner, item).unwrap();
+    verify(&mut p, true);
+    p.host.page.dom.remove_attr(outer, "class");
+    crate::dom_replace::detach(&mut p.host, item);
+    verify(&mut p, false);
+}
+
+#[test]
+fn unkeyed_has_checks_old_key_values_before_widening() {
+    let mut p = rendered("<!doctype html><style>
+        :has(> .branch .active), :has(> #panel [id]), :has(> [role=dialog] .active) {background:red}
+        </style><section id=wrap><div id=node role=menu><i class=active id=leaf></i></div></section>");
+    let [wrap, node] = ["wrap", "node"].map(|id| by_id(&p, id));
+    for (name, value) in [("role", "cell"), ("class", "active"), ("id", "other")] {
+        p.host.page.dom.set_attr(node, name, value);
+        assert!(frame(&mut p) <= 2, "{name} did not match a first child before or after the write");
+        check_against_full(&mut p, wrap, false);
+    }
+    for (name, value) in [("role", "dialog"), ("class", "branch"), ("id", "panel")] {
+        for (next, red) in [(value, true), ("other", false)] {
+            let before = p.host.page.full_restyles;
+            p.host.page.dom.set_attr(node, name, next);
+            frame(&mut p);
+            assert_eq!(p.host.page.full_restyles, before, "{name}={next}");
+            check_against_full(&mut p, wrap, red);
+        }
+    }
+}
+
+#[test]
+fn nonlocal_attribute_filter_preserves_explicit_and_pseudo_dependencies() {
+    let mut p = rendered("<!doctype html><style>
+        #target:nth-child(2 of [title]) {background:red}
+        </style><section><i id=item></i><i id=target title=x>text</i></section>");
+    let [item, target] = ["item", "target"].map(|id| by_id(&p, id));
+    let before = p.host.page.full_restyles;
+    p.host.page.dom.set_attr(item, "name", "first");
+    frame(&mut p);
+    assert_eq!(p.host.page.full_restyles, before);
+    p.host.page.dom.set_attr(item, "title", "first");
+    frame(&mut p);
+    assert_eq!(p.host.page.full_restyles, before + 1);
+    check_against_full(&mut p, target, true);
+
+    let mut p = rendered("<!doctype html><style>
+        #target:nth-child(2 of :lang(en)) {background:red}
+        </style><section><i id=item lang=fr></i><i id=target lang=en>text</i></section>");
+    let [item, target] = ["item", "target"].map(|id| by_id(&p, id));
+    let before = p.host.page.full_restyles;
+    p.host.page.dom.set_attr(item, "lang", "en");
+    frame(&mut p);
+    assert_eq!(p.host.page.full_restyles, before + 1);
+    check_against_full(&mut p, target, true);
+}
+
+#[test]
+fn unkeyed_has_qualified_child_key_reaches_past_a_nearer_branch() {
+    let mut p = rendered("<!doctype html><style>
+        :has(> .branch .active), :has(> :is([*|lang]) .active) {background:red}
+        </style><section id=outer><div id=key><div class=branch><i id=item></i></div></div></section>");
+    let [outer, key, item] = ["outer", "key", "item"].map(|id| by_id(&p, id));
+    p.host.page.dom.set_attr(key, "xml:lang", "en");
+    frame(&mut p);
+    for (node, name, value, red) in [
+        (item, "class", "active", true), (key, "xml:lang", "", false),
+        (key, "xml:lang", "fr", true), (item, "class", "", false),
+    ] {
+        let before = p.host.page.full_restyles;
+        if value.is_empty() { p.host.page.dom.remove_attr(node, name); }
+        else { p.host.page.dom.set_attr(node, name, value); }
+        frame(&mut p);
+        assert_eq!(p.host.page.full_restyles, before + 1);
+        check_against_full(&mut p, outer, red);
+    }
+}
+
+#[test]
+fn automatic_direction_rechecks_clean_descendants_when_css_direction_stays_put() {
+    for (tag, attr) in [("main", "dir=Auto"), ("bdi", "")] {
+        let mut p = rendered(&format!("<!doctype html><style>b:dir(rtl){{background:red}}</style>
+            <{tag} id=box {attr} style='direction:ltr'><span id=row><b id=label>A</b></span></{tag}>"));
+        let [container, row, label] = ["box", "row", "label"].map(|id| by_id(&p, id));
+        let before = p.host.page.full_restyles;
+        let dom = &mut p.host.page.dom;
+        let rtl = dom.create_text("א");
+        dom.insert_before(container, rtl, Some(row)).unwrap();
+        frame(&mut p);
+        assert_eq!(p.host.page.full_restyles, before);
+        check_against_full(&mut p, label, true);
+        crate::dom_replace::detach(&mut p.host, rtl);
+        frame(&mut p);
+        check_against_full(&mut p, label, false);
+    }
+}
+
+#[test]
+fn automatic_direction_text_edits_reach_the_owner_and_its_siblings() {
+    let mut p = rendered("<!doctype html><style>main:dir(rtl) + aside{background:red}</style>
+        <main dir=auto><span id=source>A</span><b>label</b></main><aside id=out></aside>");
+    let [source, out] = ["source", "out"].map(|id| by_id(&p, id));
+    let text = p.host.page.dom.first_child(source).unwrap();
+    let before = p.host.page.full_restyles;
+    p.host.page.dom.set_character_data(text, "א");
+    frame(&mut p);
+    assert_eq!(p.host.page.full_restyles, before);
+    check_against_full(&mut p, out, true);
+}
+
+#[test]
+fn direction_boundaries_change_which_text_the_ua_reads() {
+    use makepad_web_css::Direction;
+    let mut p = rendered("<!doctype html><main id=box dir=auto><span id=source>א</span><b>A</b></main>");
+    let [container, source] = ["box", "source"].map(|id| by_id(&p, id));
+    let dir = |p: &PageSession| p.host.styles.elements[&container].inherited.direction;
+    assert_eq!(dir(&p), Direction::Rtl);
+    p.host.page.dom.set_attr(source, "dir", "ltr");
+    frame(&mut p);
+    assert_eq!(dir(&p), Direction::Ltr);
+    p.host.page.dom.remove_attr(source, "dir");
+    frame(&mut p);
+    assert_eq!(dir(&p), Direction::Rtl);
+    let text = p.host.page.dom.first_child(source).unwrap();
+    p.host.page.dom.set_character_data(text, "A");
+    frame(&mut p);
+    assert_eq!(dir(&p), Direction::Ltr);
+}
+
+#[test]
+fn disabled_fieldset_restyles_controls_when_the_first_legend_changes() {
+    let mut p = rendered("<!doctype html><style>input:disabled{background:red}</style>
+        <fieldset id=group disabled><legend id=old><input id=control></legend></fieldset>");
+    let [group, old, control] = ["group", "old", "control"].map(|id| by_id(&p, id));
+    check_against_full(&mut p, control, false);
+    let dom = &mut p.host.page.dom;
+    let first = dom.create_element(makepad_web_dom::Namespace::Html, "legend");
+    dom.insert_before(group, first, Some(old)).unwrap();
+    frame(&mut p);
+    check_against_full(&mut p, control, true);
+    crate::dom_replace::detach(&mut p.host, first);
+    frame(&mut p);
+    check_against_full(&mut p, control, false);
+}
+
+#[test]
+fn keyed_has_rechecks_indeterminate_radios_in_a_clean_branch() {
+    let mut p = rendered("<!doctype html><style>
+        .branch:has(input:indeterminate) b, .active {background:red}
+        </style><form><section><div class=branch><input type=radio name=g><b id=label>x</b></div></section>
+        <input type=radio name=g checked id=peer></form><div id=probe></div>");
+    let [label, peer, probe] = ["label", "peer", "probe"].map(|id| by_id(&p, id));
+    let before = p.host.page.full_restyles;
+    p.host.page.dom.set_attr(probe, "class", "active");
+    frame(&mut p);
+    assert_eq!(p.host.page.full_restyles, before, "an unrelated class edit stays local");
+    check_against_full(&mut p, probe, true);
+    for (name, red) in [("h", true), ("g", false)] {
+        p.host.page.dom.set_attr(peer, "name", name);
+        frame(&mut p);
+        check_against_full(&mut p, label, red);
+    }
+    crate::dom_replace::detach(&mut p.host, peer);
+    frame(&mut p);
+    check_against_full(&mut p, label, true);
+}
+
+#[test]
+fn default_submit_button_tracks_a_peer_in_another_branch() {
+    let mut p = rendered("<!doctype html><style>button:is(:default){background:red}</style>
+        <form id=f><section id=card><button id=submit>Send</button></section></form>");
+    let [form, card, submit] = ["f", "card", "submit"].map(|id| by_id(&p, id));
+    check_against_full(&mut p, submit, true);
+    let dom = &mut p.host.page.dom;
+    let peer = dom.create_element(makepad_web_dom::Namespace::Html, "button");
+    dom.insert_before(form, peer, Some(card)).unwrap();
+    frame(&mut p);
+    check_against_full(&mut p, submit, false);
+    p.host.page.dom.set_attr(peer, "type", "button");
+    frame(&mut p);
+    check_against_full(&mut p, submit, true);
+}
+
+#[test]
+fn unkeyed_has_radio_group_can_depend_on_a_peer_outside_the_branch() {
+    let mut p = rendered("<!doctype html><style>
+        :has(> .branch input:indeterminate) {background:red}
+        </style><form><section id=outer><div class=branch><input type=radio name=g></div></section>
+        <aside><input type=radio name=h checked id=peer></aside></form>");
+    let [outer, peer] = ["outer", "peer"].map(|id| by_id(&p, id));
+    check_against_full(&mut p, outer, true);
+    p.host.page.dom.set_attr(peer, "name", "g");
+    frame(&mut p);
+    check_against_full(&mut p, outer, false);
+    crate::dom_replace::detach(&mut p.host, peer);
+    frame(&mut p);
+    check_against_full(&mut p, outer, true);
+}
+
+#[test]
+fn shadow_hints_survive_separate_dom_reconciliations_before_restyle() {
+    let mut p = rendered("<!doctype html><main id=parent><div id=host>
+        <template shadowrootmode=open><hr width=20></template></div></main>");
+    let [parent, host] = ["parent", "host"].map(|id| by_id(&p, id));
+    let dom = &p.host.page.dom;
+    let root = dom.shadow_root(host).unwrap();
+    let rule = dom.descendants(root).find(|&n| dom.is_element(n, makepad_web_dom::Namespace::Html, "hr")).unwrap();
+    let width = |p: &PageSession| p.host.styles.elements[&rule].box_style.width.clone();
+    assert_eq!(width(&p), makepad_web_css::LengthOrAuto::px(20.));
+    crate::dom_replace::detach(&mut p.host, host);
+    p.host.reconcile_dom();
+    assert!(p.host.shadow.shadow_engines.inputs(&root).is_some(), "the previous engine is still cached");
+    p.host.page.dom.set_attr(rule, "width", "70");
+    p.host.reconcile_dom();
+    p.host.page.dom.append_child(parent, host).unwrap();
+    frame(&mut p);
+    assert_eq!(width(&p), makepad_web_css::LengthOrAuto::px(70.));
 }

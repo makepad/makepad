@@ -1,46 +1,50 @@
 #![forbid(unsafe_code)]
 //! The UI's side of the site threads: which `SiteTransport` hosts which tab, placing a page on
-//! its site's thread (and moving it when it goes to another site), commands that never block,
-//! bounded queries, the shared font catalog, and taking a dead or idle site's thread down off
-//! the UI thread.
+//! its site's thread (and moving it when it goes to another site), commands and questions that
+//! never block, the shared font catalog, and taking a dead or idle site's thread down off the UI
+//! thread.
 //!
 //! Every placement gets a new `wire_id`; news is taken only from the transport and wire id the
 //! tab is placed on now, so a late event of a page the tab left can never reach it.
 
-use super::{NativeBackend, FIRST_VIEWPORT};
-use crate::tabs::TabId;
+use super::{NativeBackend, Start, FALLBACK_VIEWPORT};
+use crate::{tabs::TabId, webview::WebView};
 use makepad_web_renderer::{wt, FontCatalog, SiteTextMeasurer, WebFonts, WebSurface};
 use makepad_web_runtime::{
-    BrowserServicesHandle, RuntimeConfig, SiteCommand, SiteError, SiteKey, SiteQuery, SiteReply,
-    SiteTextMeasurerOps, SiteTransport, SiteTransportConfig, ThreadSiteTransport, WakeFn,
+    process_transport::{site_peer, HostTransportServices}, BrowserContextId, BrowserHost, IsolatedBrowserHost,
+    BrowserServicesHandle, HostServiceBundle, RendererInitConfig, RuntimeConfig, SiteCommand, SiteError, SiteKey, SiteQuery, SiteReply,
+    site_wire::SerializingSiteTransport, SiteTextMeasurerOps, SiteTransport, SiteTransportConfig, ThreadSiteTransport, WakeFn,
 };
 use makepad_widgets::makepad_platform::thread::Class;
 use makepad_widgets::*;
 use std::collections::HashSet;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
-
-/// Tools (DevTools panes, the picker) wait at most this long for a site.
-#[cfg(not(test))]
-pub(crate) const TOOL_TIMEOUT: Duration = Duration::from_millis(250);
-/// Find in page and the AI tools, whose answers are worth a little longer.
-#[cfg(not(test))]
-pub(crate) const PAGE_TIMEOUT: Duration = Duration::from_millis(500);
-/// Tests check what a site answers, not how fast: a JIT box compiles a site's code on first use.
-/// The busy-site test sets its own short bound.
 #[cfg(test)]
-pub(crate) const TOOL_TIMEOUT: Duration = Duration::from_secs(10);
+use std::time::Duration;
+
+/// Tests check what a site answers, not how fast: a JIT box compiles a site's code on first use.
 #[cfg(test)]
 pub(crate) const PAGE_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// What is done with a page's answer, on the beat that brings it.
+pub(crate) type Then = Box<dyn FnOnce(&mut WebView, &mut Cx, Result<SiteReply, SiteError>)>;
+
+/// A request under way: the tab it asks, and who wants to hear (`None`: the backend itself).
+pub(crate) struct Asked { pub(crate) tab: TabId, pub(crate) then: Option<Then> }
 
 /// One site's thread and the tabs placed on it.
 pub(crate) struct SiteEntry {
     pub transport: Box<dyn SiteTransport>,
     pub tabs: HashSet<TabId>,
+    /// Wires of pages parked on the thread for Back and Forward (see `bfcache_host`).
+    pub parked_wires: HashSet<u64>,
+    pub(super) placements: makepad_web_runtime::embedded_navigation::FramePlacements,
     /// The thread was reported busy; any later news from it clears its tabs' warnings.
     pub unresponsive: bool,
     /// Latest catalog generation confirmed delivered to this transport.
     pub sent_catalog_gen: u64,
+    /// The JIT switch this transport has been told.
+    pub sent_jit: bool,
 }
 
 /// The site thread's text measurer: its own shaping caches over the process' font catalog.
@@ -60,12 +64,9 @@ impl SiteTextMeasurerOps for CatalogMeasurer {
     }
     fn clear_web_fonts(&mut self) { self.0.clear_web_fonts(); }
     fn sync_generation(&mut self) -> bool { self.0.sync_generation() }
-}
-
-/// What a placement starts the new page with.
-pub(crate) enum Start<'a> {
-    Url(&'a str),
-    Html { base_url: String, html: String },
+    fn intern_web_font(&self, bytes: &[u8]) -> Arc<[u8]> { self.0.intern_web_font_bytes(bytes) }
+    fn prune_web_fonts(&self) { self.0.prune_web_fonts() }
+    fn shaper_catalog(&self) -> Option<Arc<makepad_web_renderer::ShaperCatalog>> { Some(self.0.catalog().shaper().clone()) }
 }
 
 impl NativeBackend {
@@ -76,23 +77,31 @@ impl NativeBackend {
         if key.0.starts_with("opaque:") { SiteKey(format!("opaque:tab{}", id.0)) } else { key }
     }
 
+    // A popup can sever its opener on response headers, before script runs.
+    // Keep its transport private from creation, including across redirects.
+    fn pool_key(&self, id: TabId, site: &SiteKey) -> SiteKey {
+        if self.popup_members.contains_key(&id) && !site.0.starts_with("opaque:") {
+            SiteKey(format!("{}#popup-{}", site.0, id.0))
+        } else { site.clone() }
+    }
+
     /// The process' font catalog, made on first use; a site's missing system font wakes the UI.
     pub(crate) fn catalog(&mut self, cx: &mut Cx) -> Arc<FontCatalog> {
         if let Some(catalog) = &self.catalog { return catalog.clone(); }
         let fonts = WebFonts::new(cx);
         let catalog = FontCatalog::from_web_fonts(cx, &fonts);
         catalog.set_lookup_hook(Arc::new(|_, _, _| SignalToUI::set_ui_signal()));
-        self.catalog_generation = catalog.generation();
+        self.catalog_generation = catalog.shaper().face_generation();
         self.catalog = Some(catalog.clone());
         catalog
     }
 
-    /// Takes up system fonts the sites asked for; every site lays out again when the catalog
-    /// changed. True when it did.
+    /// Collects system lookups. A new face requires layout, an unavailable
+    /// family leaves every site on the fallback it already measured.
     pub fn check_fonts(&mut self, cx: &mut Cx) -> bool {
         let Some(catalog) = self.catalog.clone() else { return false };
         catalog.sync_from_cx(cx);
-        let generation = catalog.generation();
+        let generation = catalog.shaper().face_generation();
         if generation != self.catalog_generation {
             self.catalog_generation = generation;
             self.send_pending_fonts();
@@ -107,32 +116,72 @@ impl NativeBackend {
             if entry.sent_catalog_gen == generation { continue; }
             match entry.transport.send(SiteCommand::FontsChanged { generation }) {
                 Ok(()) => entry.sent_catalog_gen = generation,
-                Err(SiteError::Busy) => SignalToUI::set_ui_signal(),
+                Err(SiteError::Busy) => {}
                 Err(err) => log!("browser: a site missed a font change: {err}"),
             }
         }
     }
 
-    fn services(&self) -> BrowserServicesHandle {
-        let config = RuntimeConfig {
-            allow_file_urls: true, fetch_favicons: true, shared_storage: Some(self.storage.clone()),
+    /// Turns the JIT on or off for every site: each live site thread switches its tabs at once
+    /// (off, they drop their compiled code), and a site started later begins that way.
+    pub fn set_jit_enabled(&mut self, enabled: bool) {
+        self.jit_enabled = enabled;
+        self.jit_gate.store(enabled, std::sync::atomic::Ordering::Release);
+        self.sw.1.set_jit_enabled(enabled);
+        self.send_pending_jit();
+    }
+
+    /// Tells each site thread the JIT switch it has not heard; a busy one hears it on a retry, a
+    /// dead one never runs again (its replacement starts with the switch).
+    fn send_pending_jit(&mut self) {
+        let enabled = self.jit_enabled;
+        for (key, entry) in self.transports.iter_mut().filter(|(_, e)| e.sent_jit != enabled) {
+            match entry.transport.send(SiteCommand::SetJitEnabled(enabled)) {
+                Ok(()) => entry.sent_jit = enabled,
+                Err(SiteError::Busy) => {}
+                Err(err) => { entry.sent_jit = enabled; log!("browser: {} missed the JIT switch: {err}", key.0); }
+            }
+        }
+    }
+
+    pub(super) fn services(&self) -> BrowserServicesHandle {
+        let init = RendererInitConfig {
+            fetch_favicons: true,
+            #[cfg(makepad_os)]
+            max_js_heap_bytes: 256 << 20,
+            web_gpu_policy: self.web3d.policy,
+            web_audio_policy: self.web_audio.0,
+            clipboard_read_policy: wt::ClipboardReadPolicy::PromptPerOrigin,
+            media_device_policy: wt::rtc::MediaDevicePolicy::DenyByDefault,
+            rtc_config: self.rtc.0.rtc_config(),
+            jit_enabled: self.jit_enabled,
+            ..Default::default()
+        };
+        let services = HostServiceBundle {
+            allow_file_urls: names_local_file(&crate::launch::initial_urls()),
+            download_sink: self.download_sink.clone(),
             shared_idb: self.idb.clone(),
             shared_cache_storage: self.sw.0.clone(), shared_sw_registry: self.sw.1.clone(),
             shared_cookies: Some(self.cookies.clone()),
+            script_cache: Some(self.script_cache.clone()),
+            worker_quota: Some(self.worker_quota.clone()),
             broadcast_hub: Some(self.hubs.0.clone()), port_hub: Some(self.hubs.1.clone()),
-            random_bytes: makepad_platform::makepad_network::os_random,
             media_backend: Some(self.media_host.clone()),
-            max_js_heap_bytes: 256 << 20,
-            web_gpu_policy: self.web3d.policy,
             web_3d_permissions: Some(self.web3d.store.clone()),
             gpu_backend: self.web3d.backend.clone(),
-            web_audio_policy: self.web_audio.0, web_audio_permissions: Some(self.web_audio.1.clone()),
-            clipboard_host: Some(self.clipboard.clone()), clipboard_read_policy: wt::ClipboardReadPolicy::PromptPerOrigin,
-            media_device_policy: wt::rtc::MediaDevicePolicy::DenyByDefault,
-            media_device_host: self.media_device_host(), rtc_config: self.rtc.0.rtc_config(),
-            ..RuntimeConfig::default()
+            web_audio_permissions: Some(self.web_audio.1.clone()),
+            clipboard_host: Some(self.clipboard.clone()),
+            media_device_host: self.media_device_host(),
+            ..Default::default()
         };
-        BrowserServicesHandle::from_config(config).with_timezone(self.timezone.clone())
+        // Only the trusted thread backend installs the browser's services.
+        let mut config = services.in_process(init);
+        config.profile_id = self.profile_id.clone();
+        config.random_bytes = makepad_platform::makepad_network::os_random;
+        config.jit_gate = Some(self.jit_gate.clone());
+        let mut services = BrowserServicesHandle::from_config(config).with_timezone(self.timezone.clone());
+        services.cache_budget = self.cache_budget.clone();
+        services
     }
 
     /// The live thread of `key`, started if there is none.
@@ -150,36 +199,71 @@ impl NativeBackend {
             }
             self.site_gone(cx, surface, key, reason);
         }
-        let measurer = Box::new(CatalogMeasurer(SiteTextMeasurer::new(self.catalog(cx))));
-        let mut config = SiteTransportConfig::new(key.clone(), self.services());
-        let wake: WakeFn = Arc::new(SignalToUI::set_ui_signal);
-        config.ui_wake = Some(wake);
-        config.unresponsive_threshold = self.unresponsive_threshold;
-        let transport = ThreadSiteTransport::spawn(config, measurer)?;
+        let services = self.services();
+        let placements = services.frame_placements.clone();
+        let transport = self.spawn_transport(cx, key, services)?;
         self.transports.insert(key.clone(), SiteEntry {
-            transport: Box::new(transport),
-            tabs: HashSet::new(),
+            transport,
+            tabs: HashSet::new(), parked_wires: HashSet::new(), placements,
             unresponsive: false,
             sent_catalog_gen: self.catalog_generation,
+            sent_jit: self.jit_enabled,
         });
         Ok(())
     }
 
+    pub(super) fn spawn_transport(&mut self, cx: &mut Cx, key: &SiteKey, services: BrowserServicesHandle)
+        -> Result<Box<dyn SiteTransport>, SiteError> {
+        let embedded = services.config.embedded_document;
+        let mut config = SiteTransportConfig::new(key.clone(), services);
+        #[cfg(test)]
+        { config.create_session = self.create_session; }
+        let wake: WakeFn = Arc::new(SignalToUI::set_ui_signal);
+        config.ui_wake = Some(wake);
+        config.release_heap = Some(makepad_platform::release_unused_heap_pages);
+        config.unresponsive_threshold = self.unresponsive_threshold;
+        // Keep desktop sites in-process until out-of-process workers broker media decode,
+        // font metrics, GPU, downloads, clipboard, media devices, and local AI.
+        let mode = if std::env::var_os("MAKEPAD_WEB_ISOLATION").is_none() {
+            makepad_web_runtime::IsolationMode::InProcess
+        } else {
+            makepad_web_runtime::IsolationMode::from_env()?
+        };
+        if mode != makepad_web_runtime::IsolationMode::InProcess {
+            let catalog = self.catalog(cx);
+            let host = HostTransportServices::new(config.services.config.host_services(),
+                Some(Arc::new(move |family, weight, italic| {
+                    let _ = catalog.lookup_system_family(family, weight, italic);
+                })));
+            let peer = site_peer(BrowserContextId(self.webview_uid.0));
+            let browser = cx.global::<IsolatedBrowserHost>();
+            return Ok(mode.spawn_with_host(config, peer, browser.capability_broker(), browser.gpu_surface_broker(), host)?);
+        }
+        config.scenes = self.scenes && !embedded;
+        let measurer = Box::new(CatalogMeasurer(SiteTextMeasurer::new(self.catalog(cx))));
+        let thread = ThreadSiteTransport::spawn(config, measurer)?;
+        Ok(if embedded { Box::new(SerializingSiteTransport::new(thread)) } else { Box::new(thread) })
+    }
+
     /// Ends a site's thread without waiting for it here: its JavaScript is interrupted at once and
-    /// a pool thread (or dedicated reaper thread) waits for the exit.
+    /// a pool thread (or dedicated reaper thread) waits for the exit, then gives the freed heap
+    /// pages back to the system. With neither, the threads are left to end on their own.
     pub(crate) fn retire(cx: &mut Cx, entry: SiteEntry) {
         entry.transport.terminate();
         let slot = Arc::new(std::sync::Mutex::new(Some(entry.transport)));
-        let worker_slot = Arc::clone(&slot);
-        match cx.task_pool().submit(Class::Background, move || {
-            let transport = worker_slot.lock().unwrap_or_else(|e| e.into_inner()).take();
+        // The transport stays in `slot` until a reaper runs: a reaper that never starts leaves it here.
+        let reap = |slot: Arc<std::sync::Mutex<Option<Box<dyn SiteTransport>>>>| move || {
+            let transport = slot.lock().unwrap_or_else(|e| e.into_inner()).take();
             drop(transport);
-        }) {
+            makepad_platform::release_unused_heap_pages();
+        };
+        match cx.task_pool().submit(Class::Background, reap(Arc::clone(&slot))) {
             Ok(task) => task.detach(),
             Err(_err) => {
-                if let Some(transport) = slot.lock().unwrap_or_else(|e| e.into_inner()).take() {
-                    if let Err(err) = std::thread::Builder::new().name("site-reap".into()).spawn(move || drop(transport)) {
-                        log!("browser: a site thread is left to end on its own: {err}");
+                if let Err(err) = std::thread::Builder::new().name("site-reap".into()).spawn(reap(Arc::clone(&slot))) {
+                    log!("browser: a site thread is left to end on its own: {err}");
+                    if let Some(mut transport) = slot.lock().unwrap_or_else(|e| e.into_inner()).take() {
+                        transport.terminate_detached();
                     }
                 }
             }
@@ -187,24 +271,32 @@ impl NativeBackend {
     }
 
     /// Takes the tab's page off its site's thread; the thread ends with its last tab.
-    pub(crate) fn unplace(&mut self, cx: &mut Cx, id: TabId) {
-        self.replies.retain(|_, t| *t != id);
+    pub(crate) fn unplace(&mut self, cx: &mut Cx, surface: &mut WebSurface, id: TabId) {
+        self.unanswered(id, SiteError::Disconnected);
         let Some(tab) = self.tabs.get_mut(&id) else { return };
         let (key, wire) = (tab.site_key.clone(), std::mem::take(&mut tab.wire_id));
+        tab.retire_placements((self.active == Some(id)).then_some(surface), &mut self.trace);
+        if let Some(entry) = self.transports.get(&key) { entry.placements.remove(wire); }
         self.wire_to_tab.remove(&wire);
         let Some(entry) = self.transports.get_mut(&key) else { return };
         // A close is never refused for a full inbox.
         let _ = entry.transport.send(SiteCommand::CloseTab { tab_id: wire });
         entry.tabs.remove(&id);
-        if entry.tabs.is_empty() {
+        if entry.tabs.is_empty() && entry.parked_wires.is_empty() {
             if let Some(entry) = self.transports.remove(&key) { Self::retire(cx, entry); }
         }
     }
 
-    /// Starts the tab's page on the thread of `key`, closing the page it had: a fresh document
-    /// with a fresh wire id, so nothing the old page still sends can reach the tab.
+    /// Starts the tab's page on the thread of `key`, leaving the page it had (parked for Back
+    /// and Forward, or closed): a fresh document with a fresh wire id, so nothing the old page
+    /// still sends can reach the tab. Going to an entry whose page is parked thaws it instead.
     pub(crate) fn place(&mut self, cx: &mut Cx, surface: &mut WebSurface, id: TabId, key: SiteKey, start: Start) {
-        self.unplace(cx, id);
+        if let Start::Traverse(index) = start {
+            if self.thaw(cx, surface, id, index) { return; }
+        }
+        self.leave_placement(cx, surface, id, &start);
+        let site = key;
+        let key = self.pool_key(id, &site);
         let shown = self.active == Some(id);
         let Some(tab) = self.tabs.get_mut(&id) else { return };
         if shown {
@@ -218,10 +310,7 @@ impl NativeBackend {
             tab.resources.clear_with_cx(cx);
         }
         tab.reset_document();
-        tab.intended_url = match &start {
-            Start::Url(url) => (*url).to_string(),
-            Start::Html { base_url, .. } => base_url.clone(),
-        };
+        tab.intended_url = start.url(&tab.history).unwrap_or_default();
         tab.site_key = key.clone();
         if let Err(err) = self.ensure_site(cx, surface, &key) {
             log!("browser: no thread for {}: {err}", key.0);
@@ -233,22 +322,36 @@ impl NativeBackend {
         let wire = self.next_wire;
         self.wire_to_tab.insert(wire, id);
         if let Some(entry) = self.transports.get_mut(&key) { entry.tabs.insert(id); }
-        let monitoring = shown && self.perf_monitoring_active();
+        let (monitoring, network) = (shown && self.perf_monitoring_active(), shown && self.network_tools_open());
         let raw = self.viewport;
         let Some(tab) = self.tabs.get_mut(&id) else { return };
+        let url = makepad_web_net::Url::parse(&tab.intended_url).ok();
+        tab.storage_grant = url.as_ref().and_then(|u| makepad_web_runtime::StorageGrant::for_document(u, u,
+            self.storage.clone(), tab.session_storage.clone(), RuntimeConfig::DEFAULT_STORAGE_QUOTA_BYTES));
+        if let (Some(grant), Some(url)) = (&tab.storage_grant, &url) {
+            grant.observe(wire, url, self.storage_events.0.clone(), Arc::new(SignalToUI::set_ui_signal));
+            if let Err(err) = grant.bind_idb(self.idb.clone()) { log!("browser: IDB grant failed: {err:?}"); }
+        }
+        tab.frame_responses = Some(self.transports[&key].placements.register(wire, tab.storage_grant.as_ref().map(|g| g.client())));
         tab.wire_id = wire;
-        let (width, height, dpi) = raw.map(|raw| crate::zoom::page_viewport(raw, tab.zoom))
-            .unwrap_or((FIRST_VIEWPORT.0, FIRST_VIEWPORT.1, 1.0));
-        tab.viewport = raw.is_some().then_some((width, height, dpi));
+        tab.viewport = raw.map(|raw| crate::zoom::page_viewport(raw, tab.zoom));
+        let (width, height, dpi) = tab.viewport.unwrap_or(FALLBACK_VIEWPORT);
         let (muted, dark) = (tab.muted, self.dark);
-        let url = match &start { Start::Url(url) => url.to_string(), Start::Html { .. } => "about:blank".to_string() };
         let viewport = wt::Size::new(width, height);
-        self.send_tab(cx, surface, id, |tab_id| SiteCommand::OpenTab { tab_id, url, viewport, dpi, dark });
+        let history = Arc::new(tab.history.for_site(|u| site.owns(u) && tab.storage_grant.as_ref().is_none_or(|g|
+            makepad_web_net::Url::parse(u).is_ok_and(|url| g.origin() == &url.origin()))));
+        let documents = tab.documents;
+        tab.trace_nav_epoch = documents;
+        // The view counts the placement's resource batches from its first.
+        if self.scenes { self.start_scenes(cx, id, wire); }
+        self.send_tab(cx, surface, id, |tab_id| SiteCommand::PlaceTab {
+            tab_id, site, history, documents, load: start, viewport, dpi, dark, network_tools_open: network,
+        });
         if !shown { self.send_tab(cx, surface, id, |tab_id| SiteCommand::SetVisible { tab_id, visible: false }); }
         if muted { self.send_tab(cx, surface, id, |tab_id| SiteCommand::Page { tab_id, cmd: wt::PageCommand::SetMuted(true) }); }
         if monitoring { self.send_tab(cx, surface, id, |tab_id| SiteCommand::SetPerfMonitoring { tab_id, enabled: true }); }
-        if let Start::Html { base_url, html } = start {
-            self.send_tab(cx, surface, id, |tab_id| SiteCommand::Page { tab_id, cmd: wt::PageCommand::LoadHtml { base_url, html } });
+        if self.scenes && !self.transports.get(&key).is_some_and(|entry| entry.transport.starts_scenes()) {
+            self.send_tab(cx, surface, id, |tab_id| SiteCommand::RequestFullScene { tab_id });
         }
     }
 
@@ -261,27 +364,54 @@ impl NativeBackend {
     }
 
     /// Whether a page for `url` has to move: another site, or no live thread behind the tab.
-    pub(crate) fn needs_placement(&self, id: TabId, key: &SiteKey) -> bool {
-        self.tabs.get(&id).is_none_or(|tab| tab.site_key != *key || !self.has_live_placement(id))
+    pub(crate) fn needs_placement(&self, id: TabId, key: &SiteKey, url: &str) -> bool {
+        self.tabs.get(&id).is_none_or(|tab| tab.site_key != self.pool_key(id, key) || !self.has_live_placement(id)
+            || tab.storage_grant.as_ref().is_some_and(|g| makepad_web_net::Url::parse(url).is_ok_and(|url| g.origin() != &url.origin())))
     }
 
     /// Sends one of the tab's commands without waiting. A full inbox keeps it (and every later
-    /// command, in order) for the next beat.
+    /// command, in order) until the transport wakes the UI on making room.
     pub(crate) fn send_tab(&mut self, cx: &mut Cx, surface: &mut WebSurface, id: TabId, cmd: impl FnOnce(u64) -> SiteCommand) -> bool {
         let Some(tab) = self.tabs.get_mut(&id) else { return false };
-        let Some(entry) = self.transports.get(&tab.site_key).filter(|_| tab.crashed.is_none() && tab.wire_id != 0) else { return false };
+        let Some(entry) = self.transports.get_mut(&tab.site_key).filter(|_| tab.crashed.is_none() && tab.wire_id != 0) else { return false };
         let cmd = cmd(tab.wire_id);
-        if !tab.retry.is_empty() {
-            queue_retry(&mut tab.retry, cmd);
+        if cmd.supersedes_navigation() {
+            tab.navigation_command_seq += 1;
+            tab.traversal_target = match &cmd {
+                SiteCommand::TraverseTo { index, .. } | SiteCommand::PlaceTab { load: Start::Traverse(index), .. }
+                | SiteCommand::ThawTab { index, .. } => Some(*index),
+                _ => None,
+            };
+        }
+        if entry.sent_jit != self.jit_enabled {
+            match entry.transport.send(SiteCommand::SetJitEnabled(self.jit_enabled)) {
+                Ok(()) => entry.sent_jit = self.jit_enabled,
+                Err(SiteError::Busy) => {
+                    self.trace.record_command(&cmd);
+                    cmd.queue_for_retry(&mut tab.retry);
+                    return true;
+                }
+                Err(err) => {
+                    entry.sent_jit = self.jit_enabled;
+                    log!("browser: {} missed the JIT switch: {err}", tab.site_key.0);
+                    return false;
+                }
+            }
+        }
+        if self.viewport.is_none() || !tab.retry.is_empty() {
+            self.trace.record_command(&cmd);
+            cmd.queue_for_retry(&mut tab.retry);
             return true;
         }
         match entry.transport.send(cmd.clone()) {
-            Ok(()) => {}
+            Ok(()) => {
+                self.trace.record_command(&cmd);
+            }
             Err(SiteError::Busy) => {
-                // A scroll or a render opportunity waits quietly: the newest one stands for all.
-                if !is_latest_wins(&cmd) { log!("browser: {} is busy; its commands wait for the next frame", tab.site_key.0); }
-                queue_retry(&mut tab.retry, cmd);
-                SignalToUI::set_ui_signal();
+                // Repeated input and render requests compact while the site is busy.
+                if !cmd.can_coalesce() { log!("browser: {} is busy; its commands wait for the next frame", tab.site_key.0); }
+                self.trace.record_command(&cmd);
+                cmd.queue_for_retry(&mut tab.retry);
                 return true;
             }
             Err(err) => {
@@ -296,24 +426,48 @@ impl NativeBackend {
     }
 
     /// Commands the sites refused while busy, in order, until one is refused again.
-    pub(crate) fn retry_sends(&mut self) {
+    pub(crate) fn retry_sends(&mut self, surface: &mut WebSurface) {
+        if self.viewport.is_none() { return; }
         self.send_pending_fonts();
-        for tab in self.tabs.values_mut().filter(|tab| !tab.retry.is_empty()) {
-            let Some(entry) = self.transports.get(&tab.site_key) else { tab.retry.clear(); continue };
+        self.send_pending_jit();
+        let enabled = self.jit_enabled;
+        let mut dropped = Vec::new();
+        for (id, tab) in self.tabs.iter_mut().filter(|(_, tab)| !tab.retry.is_empty()) {
+            let entry = self.transports.get(&tab.site_key);
+            if entry.is_some_and(|e| e.sent_jit != enabled) { continue; }
             while let Some(cmd) = tab.retry.front() {
-                match entry.transport.send(cmd.clone()) {
-                    Ok(()) => { tab.retry.pop_front(); }
-                    Err(SiteError::Busy) => { SignalToUI::set_ui_signal(); break; }
-                    Err(_) => { tab.retry.clear(); break; }
+                let sent = entry.ok_or(SiteError::Disconnected).and_then(|e| e.transport.send(cmd.clone()));
+                if matches!(sent, Err(SiteError::Busy)) { break; }
+                let cmd = tab.retry.pop_front().unwrap();
+                // A rejected message does not invalidate later commands. In
+                // particular, a queued render must still run or retire its cycle.
+                if let Err(err) = sent {
+                    match cmd {
+                        SiteCommand::Query { req_id, .. } => dropped.push((req_id, err)),
+                        SiteCommand::RenderOpportunity { cycle_id, .. } => {
+                            let c = if self.active == Some(*id) { surface.compositor_mut() } else { &mut tab.compositor };
+                            c.on_render_ack(c.current_nav_epoch, cycle_id);
+                            log!("browser: render request failed: {err}");
+                        }
+                        _ => log!("browser: a queued command did not reach {}: {err}", tab.site_key.0),
+                    }
                 }
             }
+        }
+        if !dropped.is_empty() {
+            for (req_id, err) in dropped {
+                if let Some(then) = self.replies.remove(&req_id).and_then(|asked| asked.then) {
+                    self.answered.push_back((then, Err(err)));
+                }
+            }
+            SignalToUI::set_ui_signal();
         }
     }
 
     /// A request id whose reply, arriving with the site's news, belongs to tab `id`.
     pub(crate) fn alloc_req(&mut self, id: TabId) -> u64 {
         self.next_req += 1;
-        self.replies.insert(self.next_req, id);
+        self.replies.insert(self.next_req, Asked { tab: id, then: None });
         self.next_req
     }
 
@@ -324,34 +478,30 @@ impl NativeBackend {
         sent
     }
 
-    /// Asks the tab's site and waits at most `timeout`. A busy, unresponsive or crashed site
-    /// backs off briefly after a timeout/busy response, clearing immediately when news arrives.
-    pub(crate) fn query_tab(&self, id: TabId, query: SiteQuery, timeout: Duration) -> Result<SiteReply, SiteError> {
-        let tab = self.tabs.get(&id).ok_or(SiteError::TabNotFound(id.0))?;
-        if let Some(reason) = &tab.crashed { return Err(SiteError::Crashed(reason.clone())); }
-        if !tab.retry.is_empty() || tab.unresponsive_ms.is_some()
-            || tab.query_backoff_until.get().is_some_and(|until| Instant::now() < until)
-        {
-            return Err(SiteError::Busy);
-        }
-        let entry = self.transports.get(&tab.site_key).filter(|e| e.tabs.contains(&id)).ok_or(SiteError::Disconnected)?;
-        let reply = entry.transport.query_sync(tab.wire_id, query, timeout);
-        match &reply {
-            Ok(_) => tab.query_backoff_until.set(None),
-            Err(SiteError::Timeout | SiteError::Busy) => {
-                tab.query_backoff_until.set(Some(Instant::now() + Duration::from_millis(500)));
+    /// Asks the tab's page; `then` gets the answer with the site's news, or the reason there
+    /// will be none. Nothing waits: a busy page answers when it is free.
+    pub(crate) fn ask(&mut self, cx: &mut Cx, surface: &mut WebSurface, id: TabId, query: SiteQuery, then: Then) {
+        let req = self.alloc_req(id);
+        if let Some(asked) = self.replies.get_mut(&req) { asked.then = Some(then); }
+        if !self.send_tab(cx, surface, id, |tab_id| SiteCommand::Query { req_id: req, tab_id, query }) {
+            let error = self.tabs.get(&id).map_or(SiteError::TabNotFound(id.0), |tab|
+                tab.crashed.clone().map_or(SiteError::Disconnected, SiteError::Crashed));
+            if let Some(then) = self.replies.remove(&req).and_then(|asked| asked.then) {
+                self.answered.push_back((then, Err(error)));
             }
-            Err(_) => {}
         }
-        reply
     }
 
-    /// A query that changes the page: its answer, with the news it caused already taken.
-    pub(crate) fn query_tab_now(&mut self, cx: &mut Cx, surface: &mut WebSurface, id: TabId, query: SiteQuery,
-        timeout: Duration) -> Result<SiteReply, SiteError> {
-        let reply = self.query_tab(id, query, timeout);
-        self.drain_events(cx, surface);
-        reply
+    /// The tab's page is gone: whoever waits for an answer of it hears so, in the order they asked.
+    pub(super) fn unanswered(&mut self, id: TabId, error: SiteError) {
+        let mut gone: Vec<u64> = self.replies.iter().filter(|(_, asked)| asked.tab == id).map(|(req, _)| *req).collect();
+        gone.sort_unstable();
+        for req in gone {
+            if let Some(then) = self.replies.remove(&req).and_then(|asked| asked.then) {
+                self.answered.push_back((then, Err(error.clone())));
+                SignalToUI::set_ui_signal();
+            }
+        }
     }
 
     /// Stop on an unresponsive page: its site's thread is ended (every tab on it shows why) and
@@ -366,10 +516,12 @@ impl NativeBackend {
         let Some(entry) = self.transports.remove(key) else { return };
         let mut active_gone = false;
         for id in &entry.tabs {
-            self.replies.retain(|_, t| *t != *id);
+            self.unanswered(*id, SiteError::Crashed(reason.clone()));
             let Some(tab) = self.tabs.get_mut(id) else { continue };
             self.wire_to_tab.remove(&tab.wire_id);
+            tab.retire_placements((self.active == Some(*id)).then_some(&mut *surface), &mut self.trace);
             tab.wire_id = 0;
+            tab.video_sources.clear();
             tab.crashed = Some(reason.clone());
             tab.unresponsive_ms = None;
             tab.needs_raf = false;
@@ -394,14 +546,47 @@ impl NativeBackend {
             cx.a11y.retire_parts(self.webview_uid.0);
         }
         log!("browser: site {} ended: {reason}", key.0);
+        self.forget_parked_site(cx, key);
         Self::retire(cx, entry);
         self.changed = true;
         surface.redraw(cx);
     }
 }
 
+impl WebView {
+    /// Asks tab `id`'s page without waiting; `then` runs once the answer is in (with a page that
+    /// is already gone, before this returns).
+    pub(crate) fn ask(&mut self, cx: &mut Cx, id: TabId, query: SiteQuery,
+        then: impl FnOnce(&mut WebView, &mut Cx, Result<SiteReply, SiteError>) + 'static) {
+        let Some(native) = &mut self.native else { return then(self, cx, Err(SiteError::Disconnected)) };
+        native.ask(cx, &mut self.native_surface, id, query, Box::new(then));
+        self.take_answers(cx);
+    }
+
+    /// Hands the answers that came with the sites' news to whoever asked.
+    pub(crate) fn take_answers(&mut self, cx: &mut Cx) {
+        while let Some((then, reply)) = self.native.as_mut().and_then(|native| native.answered.pop_front()) {
+            then(self, cx, reply);
+        }
+    }
+}
+
 #[cfg(test)]
 impl NativeBackend {
+    /// Asks the tab's site and waits for it, as a test may.
+    pub(crate) fn query_tab(&self, id: TabId, query: SiteQuery, timeout: Duration) -> Result<SiteReply, SiteError> {
+        let tab = self.tabs.get(&id).ok_or(SiteError::TabNotFound(id.0))?;
+        if let Some(reason) = &tab.crashed { return Err(SiteError::Crashed(reason.clone())); }
+        let entry = self.transports.get(&tab.site_key).filter(|e| e.tabs.contains(&id)).ok_or(SiteError::Disconnected)?;
+        entry.transport.query_sync(tab.wire_id, query, timeout)
+    }
+
+    /// The shown page's OS snapshot, waited for.
+    pub(crate) fn prepare_parts_now(&mut self, cx: &mut Cx, surface: &mut WebSurface) {
+        self.prepare_parts(cx, surface);
+        if let Some(id) = self.active { self.settle_tab(cx, surface, id); }
+    }
+
     /// Waits until the tab's site has run every command sent to it so far, then takes the news.
     pub(crate) fn settle_tab(&mut self, cx: &mut Cx, surface: &mut WebSurface, id: TabId) {
         let barrier = SiteQuery::Custom { kind: "settle".into(), payload: String::new() };
@@ -427,21 +612,23 @@ impl NativeBackend {
     }
 }
 
-/// Commands of which only the newest counts: the site takes the last scroll and render cycle.
-fn is_latest_wins(cmd: &SiteCommand) -> bool {
-    matches!(cmd, SiteCommand::SyncScroll { .. } | SiteCommand::RenderOpportunity { .. })
+/// Whether the user named a local file to open. Only then do tabs show local files at all, and
+/// even then none of them reads another.
+fn names_local_file(urls: &[String]) -> bool {
+    urls.iter().any(|url| url.get(..5).is_some_and(|scheme| scheme.eq_ignore_ascii_case("file:")))
 }
 
-/// Queues a refused command at the tail. A scroll or render opportunity takes out the one of
-/// its kind it supersedes (the last after any other command, which is a barrier): a busy site
-/// gets one of each, the newest, in the order the site's own inbox keeps (`Render1, Scroll1,
-/// Render2` keeps `Scroll1, Render2`).
-fn queue_retry(retry: &mut std::collections::VecDeque<SiteCommand>, cmd: SiteCommand) {
-    if is_latest_wins(&cmd) {
-        let kind = std::mem::discriminant(&cmd);
-        let superseded = retry.iter().rposition(|c| !is_latest_wins(c) || std::mem::discriminant(c) == kind)
-            .filter(|&i| is_latest_wins(&retry[i]));
-        if let Some(i) = superseded { retry.remove(i); }
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tabs_show_local_files_only_when_the_user_names_one() {
+        let backend = NativeBackend::new(WidgetUid(1), false, Default::default());
+        let config = backend.services().config;
+        assert!(!config.allow_file_urls && !config.allow_local_network, "what the browser ships with");
+        let named = |url: &str| names_local_file(&["https://home.test/file:".into(), url.into()]);
+        assert!(named("file:///page.html") && named("FILE:///page.html"));
+        assert!(!named("https://home.test/?file:///page.html") && !names_local_file(&[]));
     }
-    retry.push_back(cmd);
 }

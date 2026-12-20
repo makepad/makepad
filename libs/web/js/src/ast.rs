@@ -3,6 +3,7 @@
 
 use crate::atom::Atom;
 use crate::bytecode::FuncKind;
+use crate::lazy::PreFunc;
 use std::rc::Rc;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -13,6 +14,41 @@ pub struct StmtId(pub u32);
 pub struct FuncNodeId(pub u32);
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ClassNodeId(pub u32);
+
+/// One bit per expression, grown only as far as the last marked id.
+#[derive(Default)]
+pub struct ExprSet(crate::gc::BitSet);
+
+impl ExprSet {
+    pub fn insert(&mut self, id: ExprId) {
+        self.0.set_grow(id.0 as usize);
+    }
+
+    pub(crate) fn truncate(&mut self, len: usize) {
+        let words = &mut self.0.words;
+        words.truncate(len.div_ceil(64));
+        if let Some(word) = words.get_mut(len / 64) {
+            *word &= (1u64 << (len % 64)) - 1;
+        }
+    }
+
+    pub fn contains(&self, id: ExprId) -> bool {
+        self.0.get(id.0 as usize)
+    }
+}
+
+/// Byte offsets in the current source, excluding trailing trivia.
+#[derive(Clone, Copy, Debug)]
+pub struct Span {
+    pub start: u32,
+    pub end: u32,
+}
+
+impl Span {
+    pub fn new(start: usize, end: usize) -> Self {
+        Self { start: start as u32, end: end as u32 }
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum UnOp {
@@ -99,7 +135,15 @@ pub struct PropDef {
 
 #[derive(Clone, Debug)]
 pub enum ChainPart {
-    Member(Atom), Index(ExprId), Call(Vec<ExprId>),
+    Member(Atom), Index(ExprId), Call(Vec<ExprId>, Span),
+}
+
+#[derive(Clone, Debug)]
+pub struct TemplateLit {
+    pub tag: Option<(ExprId, Span)>,
+    pub cooked: Vec<Option<crate::wtf16::LiteralStr>>,
+    pub raw: Vec<Rc<str>>,
+    pub values: Vec<ExprId>,
 }
 
 #[derive(Clone, Debug)]
@@ -113,7 +157,7 @@ pub enum Expr {
     HasPrivate(Atom, ExprId),
     ClassInit(ClassInit),
     Spread(ExprId),
-    Template { tag: Option<ExprId>, cooked: Vec<Option<crate::wtf16::LiteralStr>>, raw: Vec<Rc<str>>, values: Vec<ExprId> },
+    Template(Box<TemplateLit>),
     OptionalChain { base: ExprId, parts: Vec<(bool, ChainPart)> },
     PatternAssign(Box<Pattern>, ExprId),
     LogicalAssign(LogOp, ExprId, ExprId),
@@ -141,8 +185,8 @@ pub enum Expr {
     /// `target = value`, or `target op= value`.
     Assign(Option<BinOp>, ExprId, ExprId),
     Cond(ExprId, ExprId, ExprId),
-    Call(ExprId, Vec<ExprId>),
-    New(ExprId, Vec<ExprId>),
+    Call(ExprId, Vec<ExprId>, Span),
+    New(ExprId, Vec<ExprId>, Span),
     Member(ExprId, Atom),
     Index(ExprId, ExprId),
     SuperMember(Atom),
@@ -150,6 +194,8 @@ pub enum Expr {
     SuperCall(Vec<ExprId>),
     Seq(Vec<ExprId>),
 }
+
+const _: () = assert!(std::mem::size_of::<Expr>() <= 40);
 
 #[derive(Clone, Debug)]
 pub enum ForInit {
@@ -168,6 +214,16 @@ pub enum Pattern {
 }
 
 impl Pattern {
+    /// Plain bindings borrow their one name. Destructuring reuses the caller's buffer.
+    pub(crate) fn bound_names<'a>(&'a self, scratch: &'a mut Vec<Atom>) -> &'a [Atom] {
+        if let Self::Name(name) = self {
+            return std::slice::from_ref(name);
+        }
+        scratch.clear();
+        self.names(scratch);
+        scratch
+    }
+
     pub fn names(&self, out: &mut Vec<Atom>) {
         match self {
             Pattern::Name(n) => out.push(*n),
@@ -232,15 +288,14 @@ pub struct FuncNode {
     pub is_async: bool,
     pub is_generator: bool,
     pub name: Option<Atom>,
-    pub params: Vec<Pattern>,
-    pub body: Vec<StmtId>,
+    pub code: FuncCode,
+    pub source: Option<FnSource>,
     pub kind: FuncKind,
     pub strict: bool,
-    /// Every `var` name declared anywhere in the body, nested blocks
-    /// included, nested functions excluded.
-    pub var_names: Vec<Atom>,
     /// The body, or an arrow function inside it, names `arguments`.
     pub uses_arguments: bool,
+    /// Only as the list of calls `f.apply(this, arguments)`.
+    pub forwards_arguments: bool,
     pub param_has_direct_eval: bool,
     pub body_has_direct_eval: bool,
     pub captures_receiver: bool,
@@ -248,6 +303,24 @@ pub struct FuncNode {
     /// parent constructor.
     pub implicit_super: bool,
     pub line: u32,
+}
+
+#[derive(Clone, Debug)]
+pub enum FuncCode {
+    Parsed {
+        params: Vec<Pattern>,
+        body: Vec<StmtId>,
+        /// Hoisted `var` names, including nested blocks but excluding functions.
+        var_names: Vec<Atom>,
+        free: Box<[Atom]>,
+    },
+    Skipped(Rc<PreFunc>),
+}
+
+impl FuncCode {
+    pub(crate) fn new(params: Vec<Pattern>, body: Vec<StmtId>, var_names: Vec<Atom>) -> Self {
+        Self::Parsed { params, body, var_names, free: Box::new([]) }
+    }
 }
 
 /// Where a function's source text lives: a span of one of the parse's
@@ -259,6 +332,38 @@ pub enum FnSource {
 }
 
 impl FuncNode {
+    pub fn parsed(&self) -> (&[Pattern], &[StmtId], &[Atom]) {
+        let FuncCode::Parsed { params, body, var_names, .. } = &self.code else {
+            panic!("expected a parsed function");
+        };
+        (params, body, var_names)
+    }
+
+    pub fn free(&self) -> &[Atom] {
+        match &self.code {
+            FuncCode::Parsed { free, .. } => free,
+            FuncCode::Skipped(pre) => &pre.free,
+        }
+    }
+
+    pub(crate) fn valid_accessor(&self, getter: bool) -> bool {
+        let (count, rest) = match &self.code {
+            FuncCode::Parsed { params, .. } => (params.len(), matches!(params.last(), Some(Pattern::Rest(_)))),
+            FuncCode::Skipped(pre) => (pre.param_count as usize, pre.has_rest),
+        };
+        count == usize::from(!getter) && !rest
+    }
+
+    pub(crate) fn bytecode_flags(&self, has_rest: bool) -> u8 {
+        use crate::bytecode::{FN_ARROW, FN_ASYNC, FN_GENERATOR, FN_STRICT, FN_USES_ARGUMENTS};
+        let arguments = self.uses_arguments && !matches!(self.kind, FuncKind::Module | FuncKind::Arrow);
+        u8::from(self.is_generator) * FN_GENERATOR
+            | u8::from(self.is_async) * FN_ASYNC
+            | u8::from(self.strict) * FN_STRICT
+            | u8::from(self.kind == FuncKind::Arrow) * FN_ARROW
+            | u8::from(arguments || has_rest) * FN_USES_ARGUMENTS
+    }
+
     pub fn has_direct_eval(&self) -> bool {
         self.param_has_direct_eval || self.body_has_direct_eval
     }
@@ -282,6 +387,8 @@ pub enum ClassInit {
 
 #[derive(Clone, Debug)]
 pub struct ClassMember {
+    /// Field expression, in source order before initializer synthesis.
+    pub value: Option<ExprId>,
     pub private: bool,
     pub saved: Option<Atom>,
     pub saved_set: Option<Atom>,
@@ -301,6 +408,7 @@ pub struct ClassNode {
     pub name: Option<Atom>,
     pub superclass: Option<ExprId>,
     pub ctor: FuncNodeId,
+    pub ctor_index: usize,
     pub initializers: [Option<FuncNodeId>; 2],
     pub brands: [Option<Atom>; 2],
     pub members: Vec<ClassMember>,
@@ -346,28 +454,42 @@ pub struct Ast {
     /// The texts this AST was parsed from: one for a script, the parameter
     /// list and the body for a `Function` constructor call.
     pub sources: Vec<Rc<str>>,
-    /// The source span of each function that has one, by function index.
-    pub func_spans: Vec<Option<FnSource>>,
-    /// How to parse each function again for a deferred compile, by function
-    /// index (`lazy.rs`); `None` for one that cannot be.
-    pub lazy_parse: Vec<Option<crate::lazy::LazyParse>>,
+    /// False for eval text whose UTF-8 copy lost unpaired surrogates.
+    pub can_reparse: bool,
+    pub(crate) peak_nodes: usize,
+    pub(crate) hidden_source: bool,
     /// Expression indices wrapped in parentheses (suppresses `IsIdentifierRef`
     /// and destructuring-literal reinterpretation).
-    pub parenthesized: std::collections::HashSet<u32>,
-    /// Byte span `start..end`, in the text being parsed, of each callee of a
-    /// call, `new` or tagged template, by callee expression index; a call
-    /// inside an optional chain is keyed by `chain_callee_key`. A compiled
-    /// function names a callee by its span when the text reads as the
-    /// "not a function" message would (`compiler/diag.rs`).
-    pub callee_spans: crate::fast_hash::FastHashMap<u64, (u32, u32)>,
+    pub parenthesized: ExprSet,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct AstMark {
+    pub exprs: usize,
+    stmts: usize,
+    pub funcs: usize,
+    classes: usize,
 }
 
 impl Ast {
-    /// The `callee_spans` key of the call that is part `part` of the optional
-    /// chain over `base` (callee keys stay below `1 << 32`).
-    #[inline]
-    pub fn chain_callee_key(base: ExprId, part: usize) -> u64 {
-        ((base.0 as u64 + 1) << 32) | (part as u64 + 1)
+    pub(crate) fn mark(&self) -> AstMark {
+        AstMark { exprs: self.exprs.len(), stmts: self.stmts.len(), funcs: self.funcs.len(), classes: self.classes.len() }
+    }
+
+    /// Maximum number of live arena entries over this parse.
+    pub(crate) fn peak_nodes(&self) -> usize {
+        self.peak_nodes.max(self.exprs.len() + self.stmts.len() + self.funcs.len() + self.classes.len())
+    }
+
+    pub(crate) fn truncate(&mut self, mark: AstMark) {
+        self.peak_nodes = self.peak_nodes();
+        self.exprs.truncate(mark.exprs);
+        self.expr_lines.truncate(mark.exprs);
+        self.parenthesized.truncate(mark.exprs);
+        self.stmts.truncate(mark.stmts);
+        self.stmt_lines.truncate(mark.stmts);
+        self.funcs.truncate(mark.funcs);
+        self.classes.truncate(mark.classes);
     }
 
     pub fn add_expr(&mut self, e: Expr, line: u32) -> ExprId {
@@ -389,28 +511,14 @@ impl Ast {
 
     /// Records that function `id` is bytes `start..end` of source `source`.
     pub fn set_func_span(&mut self, id: FuncNodeId, source: u8, start: usize, end: usize) {
-        let at = id.0 as usize;
-        if self.func_spans.len() <= at {
-            self.func_spans.resize(at + 1, None);
-        }
-        self.func_spans[at] = Some(FnSource::Span { source, start: start as u32, end: end as u32 });
+        self.funcs[id.0 as usize].source = Some(FnSource::Span { source, start: start as u32, end: end as u32 });
     }
 
-    pub fn set_lazy_parse(&mut self, id: FuncNodeId, info: crate::lazy::LazyParse) {
-        let at = id.0 as usize;
-        if self.lazy_parse.len() <= at {
-            self.lazy_parse.resize(at + 1, None);
-        }
-        self.lazy_parse[at] = Some(info);
-    }
-
-    pub fn lazy_parse(&self, id: FuncNodeId) -> Option<crate::lazy::LazyParse> {
-        self.lazy_parse.get(id.0 as usize).copied().flatten()
-    }
-
-    /// Where `Function.prototype.toString` finds the text of function `id`.
+    /// A deferred builtin needs its span only until the VM compiles it.
     pub fn func_source(&self, id: FuncNodeId) -> Option<FnSource> {
-        self.func_spans.get(id.0 as usize).cloned().flatten()
+        let f = self.func(id);
+        if self.hidden_source && matches!(f.code, FuncCode::Parsed { .. }) { return None; }
+        f.source.clone()
     }
 
     pub fn add_class(&mut self, c: ClassNode) -> ClassNodeId {

@@ -6,8 +6,8 @@
 //! `ObjectKind` patterns, so the variants' layout can change without
 //! touching the embedders. Every method is O(1) unless it says otherwise.
 
-use crate::object::{ArrayData, ClosureId, HostClassId, HostSlotsData, ObjectKind, TypedArrayKind};
-use crate::object_data::PROXY_CONSTRUCTABLE;
+use crate::object::{ClosureId, HostClassDef, HostClassId, HostSlotsData, ObjectKind, TypedArrayKind};
+use crate::object_data::{PROXY_CONSTRUCTABLE, PROXY_PLATFORM};
 use crate::value::{FuncId, JsValue, ObjId, StrId};
 use crate::vm::Vm;
 use std::mem::size_of;
@@ -55,6 +55,18 @@ impl Vm {
         self.heap.str_rc(id)
     }
 
+    /// Each registration gets a distinct id, even for classes with the same name.
+    pub fn register_host_class(&mut self, class: impl Into<HostClassDef>) -> HostClassId {
+        let id = HostClassId(self.host_classes.len() as u32);
+        self.host_classes.push(class.into());
+        id
+    }
+
+    /// The first class registered with this name. Linear in the class count.
+    pub fn find_host_class(&self, name: &str) -> Option<HostClassId> {
+        self.host_classes.iter().position(|c| c.name == name).map(|i| HostClassId(i as u32))
+    }
+
     /// A host wrapper; its internal slots count towards the heap (slots
     /// pushed later count from the next collection on). Without slots it
     /// is inline in its object (`ObjectKind::Host`), with some it boxes
@@ -88,6 +100,7 @@ impl Vm {
 
     /// A host wrapper's internal slots (traced by the collector); empty
     /// for one that has none yet.
+    #[inline]
     pub fn host_internal(&self, obj: ObjId) -> Option<&[JsValue]> {
         match &self.heap.obj(obj).kind {
             ObjectKind::Host { .. } => Some(&[]),
@@ -98,10 +111,10 @@ impl Vm {
 
     /// A host wrapper's internal slots to change. A wrapper without any
     /// gets its box here, in place (one allocation, once).
+    #[inline]
     pub fn host_internal_mut(&mut self, obj: ObjId) -> Option<&mut Vec<JsValue>> {
-        let o = self.heap.obj_mut(obj);
-        if let ObjectKind::Host { class_id, data_id } = o.kind {
-            o.kind = ObjectKind::HostWithSlots(Box::new(HostSlotsData { class_id, data_id, internal: Vec::new() }));
+        if let ObjectKind::Host { class_id, data_id } = self.heap.obj(obj).kind {
+            self.heap.obj_mut(obj).kind = ObjectKind::HostWithSlots(Box::new(HostSlotsData { class_id, data_id, internal: Vec::new() }));
             self.heap.note_alloc(size_of::<HostSlotsData>());
         }
         match &mut self.heap.obj_mut(obj).kind {
@@ -180,9 +193,10 @@ impl Vm {
         if (byte_offset % width) != 0 || !self.view_fits(buffer, byte_offset, width, len) {
             return None;
         }
-        let (byte_offset, len) = (u32::try_from(byte_offset).ok()?, u32::try_from(len).ok()?);
+        u32::try_from(byte_offset).ok()?;
+        u32::try_from(len).ok()?;
         let proto = self.realm.typed_protos[kind as usize];
-        Some(self.alloc_object(Some(proto), ObjectKind::TypedArray { kind, buffer, byte_offset, len }))
+        Some(self.alloc_view(proto, Some(kind), buffer, byte_offset, len, false))
     }
 
     /// Fallibly allocates a `DataView` over `buffer` only when `buffer` is
@@ -191,9 +205,10 @@ impl Vm {
         if !self.view_fits(buffer, byte_offset, 1, byte_len) {
             return None;
         }
-        let (byte_offset, byte_len) = (u32::try_from(byte_offset).ok()?, u32::try_from(byte_len).ok()?);
+        u32::try_from(byte_offset).ok()?;
+        u32::try_from(byte_len).ok()?;
         let proto = self.realm.data_view_proto;
-        Some(self.alloc_object(Some(proto), ObjectKind::DataView { buffer, byte_offset, byte_len }))
+        Some(self.alloc_view(proto, None, buffer, byte_offset, byte_len, false))
     }
 
     /// Checks that a view's backing buffer is currently attached and its
@@ -247,6 +262,38 @@ impl Vm {
         matches!(self.heap.obj(obj).kind, ObjectKind::ArrayBuffer { .. } | ObjectKind::TypedArray { .. } | ObjectKind::DataView { .. })
     }
 
+    /// Whether `obj` is, or views, a resizable `ArrayBuffer` or a growable
+    /// `SharedArrayBuffer`: what WebIDL refuses without `[AllowResizable]`.
+    pub fn is_resizable_buffer_source(&self, obj: ObjId) -> bool {
+        let buffer = match self.heap.obj(obj).kind {
+            ObjectKind::ArrayBuffer { .. } => obj,
+            ObjectKind::TypedArray { buffer, .. } | ObjectKind::DataView { buffer, .. } => buffer,
+            _ => return false,
+        };
+        self.heap.max_byte_length(buffer).is_some()
+    }
+
+    /// The `maxByteLength` of a resizable `ArrayBuffer` or growable
+    /// `SharedArrayBuffer`; `None` for a fixed-length buffer or another object.
+    pub fn array_buffer_max_byte_length(&self, buffer: ObjId) -> Option<usize> {
+        if !matches!(self.heap.obj(buffer).kind, ObjectKind::ArrayBuffer(_)) { return None; }
+        self.heap.max_byte_length(buffer)
+    }
+
+    /// Makes a new attached `ArrayBuffer` without views resizable up to
+    /// `max_len` bytes, as `new ArrayBuffer(len, { maxByteLength })` would.
+    /// False, and no change, for a buffer longer than `max_len`, a shared,
+    /// immutable or already resizable one, or a `max_len` beyond any block.
+    pub fn make_array_buffer_resizable(&mut self, buffer: ObjId, max_len: usize) -> bool {
+        let Some(len) = self.heap.obj(buffer).kind.attached_bytes().map(Vec::len) else { return false };
+        if len > max_len || max_len > crate::error::MAX_BUFFER_BYTES || self.heap.is_shared(buffer)
+            || self.heap.is_immutable(buffer) || self.heap.max_byte_length(buffer).is_some() {
+            return false;
+        }
+        self.heap.make_resizable(buffer, max_len);
+        true
+    }
+
     /// An `ArrayBuffer`'s bytes and whether it is detached (a detached
     /// buffer has no bytes). `None` for a `SharedArrayBuffer`: read its
     /// `shared_block`.
@@ -286,11 +333,10 @@ impl Vm {
     }
 
     /// `array_buffer_vec_mut` of an attached buffer.
+    #[inline]
     pub fn attached_buffer_vec_mut(&mut self, obj: ObjId) -> Option<&mut Vec<u8>> {
-        match self.array_buffer_raw(obj) {
-            Some((_, false)) => self.array_buffer_vec_mut(obj),
-            _ => None,
-        }
+        let b = self.heap.obj_mut(obj).kind.buffer_mut()?;
+        (!b.detached && !b.specialized).then_some(&mut b.data)
     }
 
     /// A `SharedArrayBuffer`'s placeholder byte vector (unused by views;
@@ -321,7 +367,7 @@ impl Vm {
 
     /// `new Array(len)`: `len` holes, no elements stored.
     pub fn new_array_with_len(&mut self, len: u32) -> ObjId {
-        self.alloc_array(Some(self.realm.array_proto), ArrayData { elements: Vec::new(), len, length_writable: true })
+        self.alloc_array(Vec::new(), len)
     }
 
     pub fn array_len(&self, obj: ObjId) -> Option<u32> {
@@ -334,34 +380,62 @@ impl Vm {
         self.heap.array(obj).map(|a| &a.elements[..])
     }
 
-    /// Whether a write at index `len` of array `obj` may append to its
-    /// dense prefix without ordinary property handling: no proxy and no
-    /// read-only or accessor index anywhere (`index_guards`, so no setter
-    /// on a prototype), and `obj` extensible, no prototype (whose caches a
-    /// new element would bypass) and no dictionary (whose elements are
-    /// properties). The indexed-write fast path shares it.
+    /// A prototype needs cache invalidation and a dictionary stores indices in slots.
+    #[inline]
+    pub(crate) fn dense_append_target(&self, obj: ObjId) -> bool {
+        let o = self.heap.obj(obj);
+        o.extensible() && !o.is_proto() && !self.heap.shapes.is_dictionary(o.shape())
+    }
+
+    /// The VM-wide proof applies to any prototype chain.
     #[inline(always)]
     pub(crate) fn dense_append_ok(&self, obj: ObjId) -> bool {
-        let o = self.heap.obj(obj);
-        !self.has_proxies && !self.index_guards && o.extensible() && !o.is_proto() && !self.heap.shapes.is_dictionary(o.shape())
+        !self.has_proxy_proto && !self.index_guards && self.dense_append_target(obj)
+    }
+
+    /// A proxy or indexed setter elsewhere need not disable ordinary arrays.
+    #[inline]
+    pub(crate) fn can_extend_dense(&mut self, obj: ObjId) -> bool {
+        if self.dense_append_ok(obj) { return true; }
+        if self.heap.obj(obj).proto() != Some(self.realm.array_proto) || !self.dense_append_target(obj) { return false; }
+        if let Some((realm, clean)) = self.array_proto_writes {
+            if realm == self.current_realm { return clean; }
+        }
+        self.check_array_proto_writes()
+    }
+
+    // At most once per prototype epoch in the current realm. Dense prototype
+    // elements are writable data. Only an indexed descriptor can intercept.
+    fn check_array_proto_writes(&mut self) -> bool {
+        let (array, object) = (self.realm.array_proto, self.realm.object_proto);
+        self.mark_proto(array);
+        self.mark_proto(object);
+        let clean = self.object_proto(array) == Some(object) && self.object_proto(object).is_none()
+            && [array, object].into_iter().all(|id| {
+                let shape = self.heap.shapes.get(self.heap.obj(id).shape());
+                !shape.props.iter().any(|p| (!p.flags.writable() || p.flags.accessor()) && self.atoms.array_index(p.atom).is_some())
+            });
+        self.array_proto_writes = Some((self.current_realm, clean));
+        clean
     }
 
     /// Appends `val` to a dense array with a writable length where script's
-    /// `a[a.length] = val` would just store it (`dense_append_ok`); false
+    /// `a[a.length] = val` would just store it; false
     /// (and no change) otherwise, where the caller takes `set_prop`.
     pub fn array_push_dense(&mut self, obj: ObjId, val: JsValue) -> bool {
-        if !self.dense_append_ok(obj) {
-            return false;
-        }
-        match self.heap.array_mut(obj) {
-            Some(a) if a.length_writable && a.elements.len() == a.len as usize && a.len < u32::MAX => {
-                a.elements.push(val);
-                a.len += 1;
-            }
-            _ => return false,
-        }
-        self.heap.note_alloc(size_of::<JsValue>());
-        true
+        self.can_extend_dense(obj) && self.extend_dense_elements(obj, &[val]).is_some()
+    }
+
+    /// Append after checking that indexed writes cannot be intercepted.
+    #[inline]
+    pub(crate) fn extend_dense_elements(&mut self, obj: ObjId, values: &[JsValue]) -> Option<u32> {
+        let a = self.heap.array_mut_for_values(obj, values)?;
+        if !a.length_writable || a.elements.len() != a.len as usize { return None; }
+        let len = a.len.checked_add(u32::try_from(values.len()).ok()?)?;
+        a.elements.extend_from_slice(values);
+        a.len = len;
+        self.heap.note_alloc(std::mem::size_of_val(values));
+        Some(len)
     }
 
     /// Makes an array's `length` read-only, or keeps it as it is; false
@@ -389,6 +463,23 @@ impl Vm {
         self.alloc_object(None, ObjectKind::new_proxy(target, handler, callable, constructable))
     }
 
+    /// An exotic platform object made of its backing `target` and the `handler` that
+    /// implements its internal methods.
+    pub fn alloc_platform_proxy(&mut self, target: ObjId, handler: ObjId) -> ObjId {
+        self.has_proxies = true;
+        self.alloc_object(None, ObjectKind::new_platform_proxy(target, handler))
+    }
+
+    /// A callable proxy carrying Annex B `[[IsHTMLDDA]]` semantics (`document.all`).
+    pub fn alloc_html_dda_proxy(&mut self, target: Option<ObjId>, handler: Option<ObjId>) -> ObjId {
+        self.has_proxies = true;
+        self.alloc_object(None, ObjectKind::new_html_dda_proxy(target, handler))
+    }
+
+    pub(crate) fn is_platform_proxy(&self, obj: ObjId) -> bool {
+        matches!(self.heap.obj(obj).kind, ObjectKind::Proxy { flags, .. } if flags & PROXY_PLATFORM != 0)
+    }
+
     pub fn proxy_info(&self, obj: ObjId) -> Option<ProxyInfo> {
         self.heap.obj(obj).kind.proxy()
     }
@@ -396,7 +487,7 @@ impl Vm {
     /// A plain closure over compiled script `func`: no upvalues, home
     /// object or field initialiser.
     pub fn alloc_script_closure(&mut self, func: FuncId) -> ObjId {
-        let kind = ObjectKind::Closure { func, extra: ClosureId::NONE, is_arrow: false };
+        let kind = ObjectKind::closure(func, ClosureId::NONE, ObjId::NONE);
         self.alloc_object(Some(self.realm.function_proto), kind)
     }
 

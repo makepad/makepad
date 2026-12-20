@@ -2,6 +2,7 @@
 //! colour interpolation and the resolution of one period of stops.
 #![forbid(unsafe_code)]
 
+use crate::color_mix::InterpMethod;
 use crate::bg_parse::{parse_position, BackgroundPosition};
 use crate::shorthand::{ident_in, kw};
 use crate::tokenizer::Token;
@@ -142,8 +143,16 @@ impl Gradient {
     pub fn resolve(&self, tile: Size) -> GradientFill {
         let (w, h) = (tile.width, tile.height);
         let linear = |angle_deg: f32| {
-            let a = angle_deg.to_radians();
-            (GradientKind::Linear { angle_deg }, (w * a.sin()).abs() + (h * a.cos()).abs())
+            // Cardinal directions must not move a hard stop off a line boundary.
+            let len = match angle_deg.rem_euclid(180.) {
+                0. => h,
+                90. => w,
+                _ => {
+                    let a = angle_deg.to_radians();
+                    (w * a.sin()).abs() + (h * a.cos()).abs()
+                }
+            };
+            (GradientKind::Linear { angle_deg }, len)
         };
         let (kind, line_len) = match &self.shape {
             GradientShape::Linear { angle_deg } => linear(*angle_deg),
@@ -234,152 +243,155 @@ struct RawStop {
     hint: Option<LengthPercentage>,
 }
 
-/// A `<color-stop-list>`: a stop has 0, 1 or 2 positions; a lone position
-/// between stops is a hint. `pos` reads one position.
-fn parse_stops(parts: &[&[Token]], cc: ColorCtx, pos: &dyn Fn(&[Token]) -> Option<LengthPercentage>) -> Option<Vec<RawStop>> {
-    let mut stops: Vec<RawStop> = Vec::new();
-    let mut pending_hint = false;
+/// A stop can have two positions. A lone position is a hint between stops.
+pub(crate) enum Stop<C, P> {
+    Color(C, Option<P>, Option<P>),
+    Hint(P),
+}
+
+pub(crate) fn visit_stops<C, P>(
+    parts: &[&[Token]],
+    mut color: impl FnMut(&[Token]) -> Option<C>,
+    pos: impl Fn(&[Token]) -> Option<P>,
+    mut visit: impl FnMut(Stop<C, P>),
+) -> Option<()> {
+    let mut after_color = false;
     for part in parts {
-        let comps = split_components(part);
-        if let [h] = comps.as_slice() {
-            if let Some(lp) = pos(h) {
-                // A hint sits between two colour stops, never two in a row.
-                let last = stops.last_mut()?;
-                if pending_hint || last.hint.is_some() {
-                    return None;
-                }
-                last.hint = Some(lp);
-                pending_hint = true;
+        let mut comps = components(part);
+        let first = comps.next()?;
+        let second = comps.next();
+        if second.is_none() {
+            if let Some(hint) = pos(first) {
+                if !after_color { return None; }
+                visit(Stop::Hint(hint));
+                after_color = false;
                 continue;
             }
         }
-        let (color, positions) = match comps.as_slice() {
-            [c, rest @ ..] if rest.len() <= 2 => (crate::color_rcs::parse_parsed_color(c, cc)?, rest),
-            _ => return None,
+        let third = comps.next();
+        if comps.next().is_some() { return None; }
+        let color = color(first)?;
+        let position = |tok: Option<&[Token]>| match tok {
+            Some(tok) => Some(Some(pos(tok)?)),
+            None => Some(None),
         };
-        let mut lps = Vec::new();
-        for p in positions {
-            lps.push(pos(p)?);
-        }
-        pending_hint = false;
-        if lps.is_empty() {
-            stops.push(RawStop { color, pos: None, hint: None });
-        }
-        for lp in lps {
-            stops.push(RawStop { color, pos: Some(lp), hint: None });
-        }
+        visit(Stop::Color(color, position(second)?, position(third)?));
+        after_color = true;
     }
-    (!stops.is_empty() && !pending_hint).then_some(stops)
+    after_color.then_some(())
 }
 
-pub(crate) type InterpMethod = (String, Option<String>);
-
-/// Strips an optional CSS Color 4 `<color-interpolation-method>` (`in <space> [<hue-method> hue]`)
-/// from a gradient prelude. Returns `None` if an `in` clause is malformed or duplicated; otherwise
-/// returns `(remaining_components, optional_interpolation_method)`.
-pub(crate) fn strip_interp<'a>(comps: &[&'a [Token]]) -> Option<(Vec<&'a [Token]>, Option<InterpMethod>)> {
-    const RECT: &[&str] = &[
-        "srgb", "srgb-linear", "display-p3", "display-p3-linear", "a98-rgb", "prophoto-rgb", "rec2020",
-        "lab", "oklab", "xyz", "xyz-d50", "xyz-d65",
-    ];
-    const POLAR: &[&str] = &["hsl", "hwb", "lch", "oklch"];
-    const HUE: &[&str] = &["shorter", "longer", "increasing", "decreasing"];
+/// Strips an optional color interpolation method from a gradient prelude.
+/// Reject a malformed or duplicate "in" clause.
+pub(crate) fn strip_interp(first: &[Token]) -> Option<(Vec<&[Token]>, Option<InterpMethod>)> {
+    let mut comps = split_components(first);
     let Some(pos) = comps.iter().position(|c| ident_in(c, &["in"])) else {
-        return Some((comps.to_vec(), None));
+        return Some((comps, None));
     };
-    let space = comp_ident(comps.get(pos + 1)?)?.to_ascii_lowercase();
-    let mut end = pos + 2;
-    let mut hue = None;
-    if POLAR.contains(&space.as_str()) {
-        if let Some(h) = comps.get(end).and_then(|c| comp_ident(c)).map(str::to_ascii_lowercase).filter(|w| HUE.contains(&w.as_str())) {
-            if !comps.get(end + 1).is_some_and(|c| ident_in(c, &["hue"])) {
-                return None;
-            }
-            hue = Some(h);
-            end += 2;
-        }
-    } else if !RECT.contains(&space.as_str()) {
+    let (method, len) = InterpMethod::parse(&comps[pos + 1..])?;
+    comps.drain(pos..=pos + len);
+    if comps.iter().any(|c| ident_in(c, &["in"])) {
         return None;
     }
-    let mut rest = Vec::with_capacity(comps.len() - (end - pos));
-    rest.extend_from_slice(&comps[..pos]);
-    rest.extend_from_slice(&comps[end..]);
-    if rest.iter().any(|c| ident_in(c, &["in"])) {
-        return None;
-    }
-    Some((rest, Some((space, hue))))
+    Some((comps, Some(method)))
 }
 
-/// `[<angle> | to <side-or-corner>] || <color-interpolation-method> , <color-stop-list>`.
-fn parse_linear(parts: &[&[Token]], ctx: &LengthCtx) -> Option<(GradientShape, usize, Option<InterpMethod>)> {
-    let first = split_components(parts.first()?);
-    let (rest, interp) = strip_interp(&first)?;
-    let had_interp = interp.is_some();
-    let mut angle_deg = 180.0;
-    let mut start = usize::from(had_interp);
-    if let [a] = rest.as_slice() {
-        if let Some(deg) = parse_angle_ctx(a, ctx).filter(|_| !matches!(a, [Token::Number { .. }]) || parts.len() > 1) {
-            angle_deg = deg;
-            start = 1;
-        } else if had_interp {
-            return None;
+/// Angles keep their authored unit for specified values. Only a corner needs
+/// the gradient box to resolve its direction.
+pub(crate) enum LinearDirection<'a> {
+    Angle(&'a [Token], f32),
+    Side(&'static str, f32),
+    Corner(LinearCorner),
+}
+
+pub(crate) fn linear_direction<'a>(
+    rest: &[&'a [Token]],
+    interp: Option<InterpMethod>,
+    parts: usize,
+    ctx: &LengthCtx,
+) -> Option<(LinearDirection<'a>, usize)> {
+    use LinearDirection::*;
+    if let [a] = rest {
+        if let Some(deg) = parse_angle_ctx(a, ctx).filter(|_| !matches!(a, [Token::Number { .. }]) || parts > 1) {
+            return Some((Angle(a, deg), 1));
         }
     } else if rest.first().is_some_and(|c| ident_in(c, &["to"])) {
-        let (mut x, mut y) = (0.0f32, 0.0f32);
-        if !(2..=3).contains(&rest.len()) {
-            return None;
-        }
+        let (mut right, mut bottom) = (None, None);
         for c in &rest[1..] {
-            match comp_ident(c)?.to_ascii_lowercase().as_str() {
-                "left" if x == 0.0 => x = -1.0,
-                "right" if x == 0.0 => x = 1.0,
-                "top" if y == 0.0 => y = 1.0,
-                "bottom" if y == 0.0 => y = -1.0,
-                _ => return None,
+            if let Some(x) = kw(c, &[("left", false), ("right", true)]) {
+                if right.replace(x).is_some() { return None; }
+            } else {
+                let y = kw(c, &[("top", false), ("bottom", true)])?;
+                if bottom.replace(y).is_some() { return None; }
             }
         }
-        let corner = match (x > 0.0, x < 0.0, y > 0.0, y < 0.0) {
-            (true, _, true, _) => Some(LinearCorner::TopRight),
-            (true, _, _, true) => Some(LinearCorner::BottomRight),
-            (_, true, _, true) => Some(LinearCorner::BottomLeft),
-            (_, true, true, _) => Some(LinearCorner::TopLeft),
-            _ => None,
+        let side = match (right, bottom) {
+            (Some(false), None) => Side("to left", 270.0),
+            (Some(true), None) => Side("to right", 90.0),
+            (None, Some(false)) => Side("to top", 0.0),
+            (None, Some(true)) => Side("", 180.0),
+            (Some(false), Some(false)) => Corner(LinearCorner::TopLeft),
+            (Some(true), Some(false)) => Corner(LinearCorner::TopRight),
+            (Some(false), Some(true)) => Corner(LinearCorner::BottomLeft),
+            (Some(true), Some(true)) => Corner(LinearCorner::BottomRight),
+            (None, None) => return None,
         };
-        if let Some(corner) = corner {
-            return Some((GradientShape::LinearCorner(corner), 1, interp));
-        }
-        angle_deg = x.atan2(y).to_degrees().rem_euclid(360.0);
-        start = 1;
-    } else if had_interp && !rest.is_empty() {
-        return None;
+        return Some((side, 1));
     }
-    Some((GradientShape::Linear { angle_deg }, start, interp))
+    if interp.is_some() && !rest.is_empty() { return None; }
+    Some((Side("", 180.0), usize::from(interp.is_some())))
 }
 
 const CENTER: BackgroundPosition = BackgroundPosition { x: LengthPercentage::Percent(50.0), y: LengthPercentage::Percent(50.0) };
 
-/// The components before an `at` keyword and the `<position>` after it.
-fn split_at<'a, 'b>(comps: &'b [&'a [Token]], ctx: &LengthCtx) -> Option<(&'b [&'a [Token]], BackgroundPosition)> {
-    match comps.iter().position(|c| ident_in(c, &["at"])) {
-        Some(i) => Some((&comps[..i], parse_position(&comps[i + 1..], ctx, false)?)),
-        None => Some((comps, CENTER)),
+type Components<'a> = &'a [&'a [Token]];
+
+/// Radial and conic gradients have an optional center after the size or angle.
+/// A missing prelude leaves the entire first comma item for the color stops.
+pub(crate) fn centered_prelude<'a>(
+    rest: Components<'a>,
+    conic: bool,
+    interp: Option<InterpMethod>,
+    cc: ColorCtx,
+) -> Option<(Components<'a>, Option<Components<'a>>, usize)> {
+    if interp.is_none() {
+        let starts_color = if conic {
+            !rest.first().is_some_and(|c| ident_in(c, &["from", "at"]))
+        } else {
+            rest.first().is_some_and(|c| crate::color_rcs::parse_parsed_color(c, cc).is_some())
+        };
+        if starts_color { return Some((&[], None, 0)); }
+        if rest.is_empty() { return None; }
+    }
+    match rest.iter().position(|c| ident_in(c, &["at"])) {
+        Some(i) => Some((&rest[..i], Some(&rest[i + 1..]), 1)),
+        None => Some((rest, None, 1)),
     }
 }
 
-/// `[<ending-shape> || <size>]? [at <position>]? || <color-interpolation-method> ,` before the stops.
-fn parse_radial(parts: &[&[Token]], ctx: &LengthCtx, cc: ColorCtx) -> Option<(GradientShape, usize, Option<InterpMethod>)> {
-    let first = split_components(parts.first()?);
-    let default = GradientShape::Radial { circle: false, extent: RadialExtent::FarthestCorner, center: CENTER };
-    let (rest, interp) = strip_interp(&first)?;
-    let had_interp = interp.is_some();
-    if !had_interp && rest.first().is_some_and(|c| parse_color_ctx(c, cc).is_some()) {
-        return Some((default, 0, None));
+pub(crate) fn conic_angle<'a>(config: &[&'a [Token]], ctx: &LengthCtx) -> Option<Option<(&'a [Token], f32)>> {
+    match config {
+        [] => Some(None),
+        [from, angle] if ident_in(from, &["from"]) => Some(Some((angle, parse_angle_ctx(angle, ctx)?))),
+        _ => None,
     }
-    if had_interp && rest.is_empty() {
-        return Some((default, 1, interp));
-    }
-    let (config, center) = split_at(&rest, ctx)?;
-    let (mut circle, mut keyword, mut lengths) = (None, None, Vec::new());
+}
+
+/// Radius values remain in the caller's representation. A single computed
+/// radius must be a length, while the serializer can retain a math expression.
+pub(crate) enum RadialSize<T> {
+    Extent { circle: bool, keyword: RadialExtent },
+    Circle(T),
+    Ellipse(T, T),
+}
+
+pub(crate) fn radial_size<T>(
+    config: &[&[Token]],
+    ctx: &LengthCtx,
+    length: impl Fn(&[Token], LengthPercentage) -> Option<T>,
+) -> Option<RadialSize<T>> {
+    let (mut circle, mut keyword) = (None, None);
+    let (mut x, mut y) = (None, None);
     for c in config {
         let extent = match comp_ident(c).map(str::to_ascii_lowercase).as_deref() {
             Some("closest-side") => Some(RadialExtent::ClosestSide),
@@ -390,57 +402,31 @@ fn parse_radial(parts: &[&[Token]], ctx: &LengthCtx, cc: ColorCtx) -> Option<(Gr
         };
         if let Some(is_circle) = kw(c, &[("circle", true), ("ellipse", false)]).filter(|_| circle.is_none()) {
             circle = Some(is_circle);
-        } else if let Some(e) = extent.filter(|_| keyword.is_none() && lengths.is_empty()) {
+        } else if let Some(e) = extent.filter(|_| keyword.is_none() && x.is_none()) {
             keyword = Some(e);
-        } else if keyword.is_none() {
-            if matches!(c, [Token::Dimension { value, .. } | Token::Percentage(value)] if *value < 0.0) {
+        } else if keyword.is_none() && y.is_none() {
+            if crate::values::negative_literal(c) {
                 return None;
             }
-            let lp = parse_length_percentage(c, ctx)?;
-            let lp = match lp {
-                LengthPercentage::Px(v) => LengthPercentage::Px(v.max(0.0)),
-                LengthPercentage::Percent(v) => LengthPercentage::Percent(v.max(0.0)),
-                LengthPercentage::Calc(n) => LengthPercentage::Calc(std::sync::Arc::new(CalcNode::Max(vec![
-                    (*n).clone(),
-                    CalcNode::Value { px: 0.0, percent: 0.0 },
-                ]))),
-            };
-            lengths.push(lp);
+            let radius = length(c, parse_length_percentage(c, ctx)?)?;
+            if x.is_none() {
+                x = Some(radius);
+            } else {
+                y = Some(radius);
+            }
         } else {
             return None;
         }
     }
-    if config.is_empty() && !rest.iter().any(|c| ident_in(c, &["at"])) {
-        return None;
-    }
-    let (circle, extent) = match (circle, lengths.as_slice()) {
-        (c, []) => (c.unwrap_or(false), keyword.unwrap_or(RadialExtent::FarthestCorner)),
-        (None | Some(true), [LengthPercentage::Px(r)]) => (true, RadialExtent::Circle(*r)),
-        (None | Some(false), [rx, ry]) => (false, RadialExtent::Ellipse(rx.clone(), ry.clone())),
+    Some(match (circle, x, y) {
+        (shape, None, None) => RadialSize::Extent {
+            circle: shape.unwrap_or(false),
+            keyword: keyword.unwrap_or(RadialExtent::FarthestCorner),
+        },
+        (None | Some(true), Some(r), None) => RadialSize::Circle(r),
+        (None | Some(false), Some(x), Some(y)) => RadialSize::Ellipse(x, y),
         _ => return None,
-    };
-    Some((GradientShape::Radial { circle, extent, center }, 1, interp))
-}
-
-/// `[from <angle>]? [at <position>]? || <color-interpolation-method> ,` before the stops.
-fn parse_conic(parts: &[&[Token]], ctx: &LengthCtx) -> Option<(GradientShape, usize, Option<InterpMethod>)> {
-    let first = split_components(parts.first()?);
-    let (rest, interp) = strip_interp(&first)?;
-    let had_interp = interp.is_some();
-    let starts = |w: &str| rest.first().is_some_and(|c| ident_in(c, &[w]));
-    if !had_interp && !starts("from") && !starts("at") {
-        return Some((GradientShape::Conic { from_deg: 0.0, center: CENTER }, 0, None));
-    }
-    if had_interp && rest.is_empty() {
-        return Some((GradientShape::Conic { from_deg: 0.0, center: CENTER }, 1, interp));
-    }
-    let (config, center) = split_at(&rest, ctx)?;
-    let from_deg = match config {
-        [] => 0.0,
-        [from, angle] if ident_in(from, &["from"]) => parse_angle_ctx(angle, ctx)?,
-        _ => return None,
-    };
-    Some((GradientShape::Conic { from_deg, center }, 1, interp))
+    })
 }
 
 fn lerp_lp(a: &LengthPercentage, b: &LengthPercentage, t: f32) -> LengthPercentage {
@@ -463,11 +449,16 @@ fn lerp_lp(a: &LengthPercentage, b: &LengthPercentage, t: f32) -> LengthPercenta
 
 /// Samples intermediate stops in a non-sRGB interpolation space so the
 /// premultiplied-sRGB rasterizer renders polar hue paths and perceptual spaces accurately.
-fn sample_interp_stops(stops: Vec<RawStop>, space: &str, hue: Option<&str>) -> Vec<GradientStopSpec> {
-    if stops.len() < 2 || space == "srgb" {
+fn sample_interp_stops(stops: Vec<RawStop>, method: InterpMethod) -> Vec<GradientStopSpec> {
+    // A missing (`none`) component takes the neighbouring stop's value, on each side
+    // separately (CSS Color 4 §12.2), so such a stop can differ left and right of itself.
+    let missing = |c: &crate::color_rcs::ParsedColor| {
+        c.value.alpha.is_nan() || c.value.channels.iter().any(|v| v.is_nan()) || c.serial_missing.contains(&true)
+    };
+    if stops.len() < 2 || (method.is_srgb() && !stops.iter().any(|s| missing(&s.color))) {
         return stops.into_iter().map(|s| GradientStopSpec { color: s.color.rgba(), pos: s.pos, hint: s.hint }).collect();
     }
-    let base_steps: usize = if matches!(space, "hsl" | "hwb" | "lch" | "oklch") { 128 } else { 32 };
+    let base_steps: usize = if method.is_polar() { 128 } else { 32 };
     let mut filled = stops;
     let n = filled.len();
     if filled[0].pos.is_none() {
@@ -494,27 +485,32 @@ fn sample_interp_stops(stops: Vec<RawStop>, space: &str, hue: Option<&str>) -> V
     for k in 0..n - 1 {
         let a = &filled[k];
         let b = &filled[k + 1];
-        out.push(GradientStopSpec { color: a.color.rgba(), pos: a.pos.clone(), hint: None });
-        if let (Some(pa), Some(pb)) = (&a.pos, &b.pos) {
-            if a.hint.is_none() {
-                let steps = if crate::color_rcs::polar_arc_gt_180(a.color, b.color, space, hue) { 256 } else { base_steps };
-                for step in 1..steps {
-                    let t = step as f64 / steps as f64;
-                    if let Some(c) = crate::color_rcs::mix_parsed_in_space(a.color, b.color, space, hue, t) {
-                        out.push(GradientStopSpec { color: c.rgba(), pos: Some(lerp_lp(pa, pb, t as f32)), hint: None });
-                    }
-                }
+        let (missing_a, missing_b) = (missing(&a.color), missing(&b.color));
+        let sample = !method.is_srgb() && a.hint.is_none();
+        if !sample && !missing_a && !missing_b {
+            out.push(GradientStopSpec { color: a.color.rgba(), pos: a.pos.clone(), hint: a.hint.clone() });
+            continue;
+        }
+        let pair = method.pair(a.color, b.color);
+        let start = if missing_a { pair.sample(0.0) } else { a.color };
+        out.push(GradientStopSpec { color: start.rgba(), pos: a.pos.clone(), hint: a.hint.clone() });
+        if let (true, Some(pa), Some(pb)) = (sample, &a.pos, &b.pos) {
+            let steps = if pair.long_arc() { 256 } else { base_steps };
+            for step in 1..steps {
+                let t = step as f64 / steps as f64;
+                let pos = Some(lerp_lp(pa, pb, t as f32));
+                out.push(GradientStopSpec { color: pair.sample(t).rgba(), pos, hint: None });
             }
+        }
+        if missing_b {
+            out.push(GradientStopSpec { color: pair.sample(1.0).rgba(), pos: b.pos.clone(), hint: None });
         }
     }
     let last = filled.pop().unwrap();
-    out.push(GradientStopSpec { color: last.color.rgba(), pos: last.pos, hint: last.hint });
+    if !missing(&last.color) {
+        out.push(GradientStopSpec { color: last.color.rgba(), pos: last.pos, hint: last.hint });
+    }
     out
-}
-
-/// A stop position of a conic gradient, as a percentage of a turn.
-fn conic_pos(c: &[Token], ctx: &LengthCtx) -> Option<LengthPercentage> {
-    crate::calc::parse_angle_percentage(c, ctx)
 }
 
 /// A gradient function by name (`linear-gradient`, `repeating-conic-gradient`, ...).
@@ -525,26 +521,63 @@ pub(crate) fn parse_gradient(name: &str, args: &[Token], ctx: &LengthCtx, cc: Co
         None => (false, lower.as_str()),
     };
     let parts = split_commas(args);
-    let length_pos = |c: &[Token]| parse_length_percentage(c, ctx);
-    let conic_p = |c: &[Token]| conic_pos(c, ctx);
-    let (shape, start, interp) = match kind {
-        "linear-gradient" => parse_linear(&parts, ctx)?,
-        "radial-gradient" => parse_radial(&parts, ctx, cc)?,
-        "conic-gradient" => parse_conic(&parts, ctx)?,
+    let (rest, interp) = strip_interp(parts.first()?)?;
+    let conic = kind == "conic-gradient";
+    let (shape, start) = match kind {
+        "linear-gradient" => {
+            let (direction, start) = linear_direction(&rest, interp, parts.len(), ctx)?;
+            let shape = match direction {
+                LinearDirection::Angle(_, angle_deg) | LinearDirection::Side(_, angle_deg) => {
+                    GradientShape::Linear { angle_deg }
+                }
+                LinearDirection::Corner(corner) => GradientShape::LinearCorner(corner),
+            };
+            (shape, start)
+        }
+        "radial-gradient" | "conic-gradient" => {
+            let (config, position, start) = centered_prelude(&rest, conic, interp, cc)?;
+            let center = match position {
+                Some(pos) => parse_position(pos, ctx, false)?,
+                None => CENTER,
+            };
+            let shape = if conic {
+                let from_deg = conic_angle(config, ctx)?.map_or(0.0, |(_, degrees)| degrees);
+                GradientShape::Conic { from_deg, center }
+            } else {
+                let size = radial_size(config, ctx, |_, lp| Some(crate::cascade::non_negative(lp)))?;
+                let (circle, extent) = match size {
+                    RadialSize::Extent { circle, keyword } => (circle, keyword),
+                    RadialSize::Circle(LengthPercentage::Px(r)) => (true, RadialExtent::Circle(r)),
+                    RadialSize::Circle(_) => return None,
+                    RadialSize::Ellipse(x, y) => (false, RadialExtent::Ellipse(x, y)),
+                };
+                GradientShape::Radial { circle, extent, center }
+            };
+            (shape, start)
+        }
         _ => return None,
     };
-    let stops = if kind == "conic-gradient" {
-        parse_stops(&parts[start..], cc, &conic_p)?
-    } else {
-        parse_stops(&parts[start..], cc, &length_pos)?
+    let mut stops = Vec::new();
+    let position = |c: &[Token]| {
+        if conic { crate::calc::parse_angle_percentage(c, ctx) } else { parse_length_percentage(c, ctx) }
     };
+    let color = |c: &[Token]| crate::color_rcs::parse_parsed_color(c, cc);
+    visit_stops(&parts[start..], color, position, |stop| match stop {
+        Stop::Color(color, pos, second) => {
+            stops.push(RawStop { color, pos, hint: None });
+            if second.is_some() {
+                stops.push(RawStop { color, pos: second, hint: None });
+            }
+        }
+        Stop::Hint(hint) => stops.last_mut().expect("hint follows a color stop").hint = Some(hint),
+    })?;
     // CSS Images 4 §3.1: when no `<color-interpolation-method>` is specified and any stop
     // is a non-legacy color (e.g. `oklab()`, `color()`, relative color, `color-mix()`),
     // interpolation defaults to `oklab`.
     let default_oklab = interp.is_none() && stops.iter().any(|s| !s.color.is_legacy);
     let stops = match interp {
-        Some((ref space, ref hue)) => sample_interp_stops(stops, space, hue.as_deref()),
-        None if default_oklab => sample_interp_stops(stops, "oklab", None),
+        Some(method) => sample_interp_stops(stops, method),
+        None if default_oklab => sample_interp_stops(stops, InterpMethod::OKLAB),
         None => stops.into_iter().map(|s| GradientStopSpec { color: s.color.rgba(), pos: s.pos, hint: s.hint }).collect(),
     };
     Some(Gradient { shape, repeating, stops })
@@ -557,11 +590,56 @@ mod tests {
     use crate::{parse_inline_style, BackgroundImage, StyleEngine};
 
     #[test]
+    fn gradient_stop_lists_agree_for_rendering_and_serialization() {
+        let css = crate::gradient_serialize::ImageCss::specified();
+        use crate::tokenizer::tokenize;
+        let cc = ColorCtx { current: Color::BLACK, dark_mode: false };
+        let args = tokenize("to top right, red 10% 20%, 55%, blue");
+        let g = parse_gradient("linear-gradient", &args, &LengthCtx::default(), cc).unwrap();
+        assert_eq!(g.shape, GradientShape::LinearCorner(LinearCorner::TopRight));
+        assert_eq!(g.stops.len(), 3);
+        assert_eq!(g.stops[0].pos, Some(LengthPercentage::Percent(10.0)));
+        assert_eq!(g.stops[1].hint, Some(LengthPercentage::Percent(55.0)));
+        assert_eq!(css.function("linear-gradient", &args, 0).unwrap(),
+            "linear-gradient(to right top, red 10% 20%, 55%, blue)");
+        for (name, args) in [
+            ("linear-gradient", "10%, red"),
+            ("linear-gradient", "red, 20%, 30%, blue"),
+            ("conic-gradient", "red, 30deg"),
+            ("radial-gradient", "circle 10px 20px, red, blue"),
+            ("radial-gradient", "ellipse -1px 5%, red, blue"),
+        ] {
+            let tokens = tokenize(args);
+            assert!(parse_gradient(name, &tokens, &LengthCtx::default(), cc).is_none());
+            assert!(css.function(name, &tokens, 0).is_none());
+        }
+    }
+
+    #[test]
+    fn gradient_and_color_mix_share_interpolation_and_hue_paths() {
+        let parse = |method: &str| {
+            let args = crate::tokenizer::tokenize(&format!("in {method}, red, blue"));
+            let cc = ColorCtx { current: Color::BLACK, dark_mode: false };
+            parse_gradient("linear-gradient", &args, &LengthCtx::default(), cc)
+        };
+        for (method, samples) in [
+            ("hsl longer hue", 129), ("oklch longer hue", 257), ("xyz", 33), ("display-p3", 33),
+        ] {
+            let gradient = parse(method).unwrap();
+            let css = format!("color-mix(in {method}, 50% red, blue)");
+            assert_eq!(gradient.stops.len(), samples, "{method}");
+            assert_eq!(gradient.stops[samples / 2].color, crate::color::parse_color_str(&css).unwrap(), "{method}");
+        }
+        assert!(parse("srgb longer hue").is_none());
+        assert!(parse("hsl decreasing").is_none());
+    }
+
+    #[test]
     fn linear_gradient_corner_direction_preserves_non_square_geometry() {
         let engine = StyleEngine::new();
         let gradient = |css: &str| {
             let s = engine.compute_style(El("div"), None, &parse_inline_style(css), Default::default());
-            let BackgroundImage::Gradient(g) = s.box_style.background_images[0].clone() else { panic!("{css} is a gradient") };
+            let BackgroundImage::Gradient(g) = s.box_style.paint.background_images[0].clone() else { panic!("{css} is a gradient") };
             (g, read(&s, "background-image"))
         };
         let (g, css) = gradient("background-image: linear-gradient(to top right, red, blue)");

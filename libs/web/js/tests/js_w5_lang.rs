@@ -356,6 +356,9 @@ fn wave3_lone_surrogates_and_utf16_semantics() {
         // String iteration, relational order, Map keys, and property keys distinguish lone surrogates.
         ("var a = '\\uD800', b = '\\uD801', m = new Map([[a, 1], [b, 2], ['\\uFFFD', 3]]), o = {}; o[a] = 10; o[b] = 20; [[...'\\uD800💩\\uDC00'].map(s => s.codePointAt(0)).join(','), a < b, b < '\\uFFFD', a === '\\uFFFD', m.get(a), m.get(b), m.get('\\uFFFD'), o[a], o[b]].join('|')",
          "55296,128169,56320|true|true|false|1|2|3|10|20"),
+        // A template substitution is the string value itself.
+        ("var a = '\\uD800', b = { toString() { return '\\uDFFF'; } }; var s = `x${a}${b}`; [s.length, s.charCodeAt(1), s.charCodeAt(2)].join()",
+         "3,55296,57343"),
         // JSON, URI, RegExp.escape, and eval regexp literals.
         ("var s = '\\uD800', err = []; for (var fn of [encodeURI, encodeURIComponent]) { try { fn(s); } catch (e) { err.push(e.name); } } [JSON.stringify(s), JSON.parse('\"\\\\ud800\"') === s, err.join(','), decodeURI(s) === s, decodeURIComponent(s) === s, RegExp.escape(s), eval('/' + s + '/').source === s].join('|')",
          "\"\\ud800\"|true|URIError,URIError|true|true|\\ud800|true"),

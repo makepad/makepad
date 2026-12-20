@@ -2,21 +2,21 @@
 
 //! A WPT origin is virtual. Its host is never resolved, and all four listeners and
 //! client connections use IPv4 localhost. Each fetch worker reuses its HTTP connection.
-use crate::http_pipes::{self, Trickle};
-use crate::http_sub::{set, Context, Sidecars};
+use crate::http_pipes::{self, Stash, Trickle};
+use crate::http_sub::{set, Context, Hosts, Sidecars};
 use crate::runner::percent_decode;
 use crate::WptFsTransport;
 use makepad_web_net::{
     is_valid_header_name, is_valid_header_value, parse_content_length, Headers, NetError, NetLimits,
-    NetTransport, RawHttpRequest, RawHttpResponse, Url,
+    NetTransport, RawHttpRequest, RawHttpResponse, SocketWsTransport, Url, WsError, WsStream, WsTransport,
 };
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{Ipv4Addr, Shutdown, TcpListener, TcpStream};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Weak};
+use std::sync::{Arc, Mutex, Weak};
 use std::thread::{self, JoinHandle};
 
 type Files = HashMap<String, (Vec<u8>, &'static str)>;
@@ -25,22 +25,47 @@ type Files = HashMap<String, (Vec<u8>, &'static str)>;
 pub struct LoopbackPorts {
     pub http_0: u16,
     pub http_1: u16,
+    /// The two HTTPS origins use separate port names over the same cleartext loopback transport.
     pub alt_0: u16,
     pub alt_1: u16,
+    /// The HTTPS origin answering as HTTP/2 does, in a server that has one.
+    pub h2: Option<u16>,
+    /// `http-local`, `http-public`, `https-local` and `https-public`, the origins upstream gives
+    /// to other IP address spaces, in a server that has them. Here all are loopback.
+    pub spaces: Option<[u16; 4]>,
 }
 
 impl LoopbackPorts {
+    /// Port `index` of `{{ports[scheme][index]}}`.
+    pub(crate) fn named(self, scheme: &str, index: usize) -> Option<u16> {
+        match scheme {
+            "h2" => self.h2.filter(|_| index == 0),
+            "ws" => self.named("http", index),
+            "wss" => self.named("https", index),
+            "http-local" | "http-public" | "https-local" | "https-public" if index == 0 => {
+                let space = usize::from(scheme.ends_with("public")) + if scheme.starts_with("https") { 2 } else { 0 };
+                self.spaces.map(|ports| ports[space])
+            }
+            _ => self.for_scheme(scheme)?.get(index).copied(),
+        }
+    }
+
+    fn for_scheme(self, scheme: &str) -> Option<[u16; 2]> {
+        match scheme {
+            "http" => Some([self.http_0, self.http_1]),
+            "https" => Some([self.alt_0, self.alt_1]),
+            _ => None,
+        }
+    }
+
     fn route(&self, url: &Url) -> Result<u16, NetError> {
         let host = url.host().ok_or(NetError::NoMockRoute)?.to_string();
-        if !matches!(url.scheme(), "http" | "https") || !matches!(host.as_str(),
-            "wpt.test" | "www.wpt.test" | "www1.wpt.test" | "www2.wpt.test" |
-            "not-wpt.test" | "www.not-wpt.test" | "www1.not-wpt.test" | "www2.not-wpt.test" |
-            "web-platform.test" | "127.0.0.1" | "localhost") {
+        if !Hosts::WPT.serves(&host) && !matches!(host.as_str(), "web-platform.test" | "127.0.0.1" | "localhost") {
             return Err(NetError::NoMockRoute);
         }
-        let port = url.effective_port().ok_or(NetError::NoMockRoute)?;
-        if matches!(port, 80 | 443) { return Ok(self.http_0) }
-        [self.http_0, self.http_1, self.alt_0, self.alt_1].contains(&port).then_some(port).ok_or(NetError::NoMockRoute)
+        let ports = self.for_scheme(url.scheme()).ok_or(NetError::NoMockRoute)?;
+        let port = url.port().unwrap_or(ports[0]);
+        ports.contains(&port).then_some(port).ok_or(NetError::NoMockRoute)
     }
 }
 
@@ -48,33 +73,56 @@ struct Handler {
     fs: WptFsTransport,
     ports: LoopbackPorts,
     sidecars: Sidecars,
+    stash: Stash,
+    /// Helper scripts already reported as missing from the served tree.
+    missing_scripts: Mutex<HashSet<String>>,
 }
 
 impl Handler {
+    /// A test that loads a script the tree lacks fails for that reason alone; say so once.
+    fn report_missing_script(&self, path: &str) {
+        if !path.ends_with(".js") { return }
+        if self.missing_scripts.lock().unwrap_or_else(|e| e.into_inner()).insert(path.into()) {
+            eprintln!("wpt: helper script {path} is missing from the served tree; a corpus cut down to css/ must also carry the helpers its tests load from other directories");
+        }
+    }
+
     fn handle(&self, req: &RawHttpRequest, trickle: &mut Trickle) -> RawHttpResponse {
         let path = percent_decode(req.url.path());
         if path.contains(['\\', '\0', '?', '#']) || path.split('/').any(|p| p == "..") {
             return RawHttpResponse::new(404, []);
         }
-        let ctx = Context { req, path: &path, ports: self.ports, query: req.url.search_params() };
+        let ctx = Context { req, path: &path, hosts: Hosts::WPT, ports: self.ports, query: req.url.search_params() };
         let mut res = match req.method.as_str() {
             "OPTIONS" => RawHttpResponse::new(204, []),
             "GET" | "HEAD" if path.ends_with(".py") => {
                 if self.fs.resolve(&path).is_none() { return RawHttpResponse::new(404, []) }
-                http_pipes::fixture(&ctx, &self.fs)
+                http_pipes::fixture(&ctx, &self.fs, &self.stash)
             }
             "GET" | "HEAD" => match self.fs.resolve(&path) {
                 Some((mut bytes, ty)) => {
                     if path.rsplit('/').next().is_some_and(|s| s.contains(".sub.")) { bytes = ctx.substitute(&bytes); }
                     let mut r = RawHttpResponse::new(200, bytes);
+                    // Top-level image navigation wraps SVG in <img>, disabling its
+                    // scripts. Select the XML document parser only for CSS documents.
+                    let document = ctx.header("Sec-Fetch-Dest").map_or_else(
+                        || ctx.header("Accept").is_some_and(|a| a.starts_with("text/html")),
+                        |dest| dest == "document",
+                    );
+                    let ty = if ty == "image/svg+xml" && path.starts_with("/css/") && document {
+                        "application/xhtml+xml"
+                    } else { ty };
                     set(&mut r.headers, "Content-Type", ty);
                     r
                 }
-                None => RawHttpResponse::new(404, b"not found"),
+                None => {
+                    self.report_missing_script(&path);
+                    RawHttpResponse::new(404, b"not found")
+                }
             },
             _ => RawHttpResponse::new(405, []),
         };
-        self.sidecars.apply(&self.fs, &ctx, &mut res.headers);
+        self.sidecars.apply(|p| self.fs.resolve(p).map(|(bytes, _)| bytes), &ctx, &mut res.headers);
         http_pipes::apply(&ctx, &mut res, trickle);
         if req.method == "OPTIONS" { res.status = 204; }
         if matches!(res.status, 204 | 304) { res.body.clear(); }
@@ -111,9 +159,9 @@ impl WptLoopbackServer {
             }
         }
         let [http_0, http_1, alt_0, alt_1] = numbers;
-        let ports = LoopbackPorts { http_0, http_1, alt_0, alt_1 };
+        let ports = LoopbackPorts { http_0, http_1, alt_0, alt_1, h2: None, spaces: None };
         let fs = WptFsTransport::new(root, files, fast_shims).with_body_onload_stand_in(body_onload);
-        let handler = Arc::new(Handler { fs, ports, sidecars: Sidecars::default() });
+        let handler = Arc::new(Handler { fs, ports, sidecars: Sidecars::default(), stash: Stash::default(), missing_scripts: Mutex::default() });
         let shutdown = Arc::new(AtomicBool::new(false));
         let transport = WptLoopbackTransport { handler: handler.clone(), tcp: !listeners.is_empty(), shutdown: shutdown.clone() };
         let acceptors = listeners.into_iter().zip(numbers).map(|(listener, port)| {
@@ -144,6 +192,7 @@ impl WptLoopbackServer {
 
     pub fn ports(&self) -> LoopbackPorts { self.transport.handler.ports }
     pub fn origin(&self) -> String { format!("http://wpt.test:{}", self.ports().http_0) }
+    pub fn secure_origin(&self) -> String { format!("https://wpt.test:{}", self.ports().alt_0) }
     pub fn transport(&self) -> WptLoopbackTransport { self.transport.clone() }
     pub(crate) fn resolve(&self, path: &str) -> Option<(Vec<u8>, &'static str)> { self.transport.handler.fs.resolve(path) }
 }
@@ -211,8 +260,28 @@ impl NetTransport for WptLoopbackTransport {
             let body = if req.method == "HEAD" || matches!(status, 204 | 304) { Vec::new() }
                 else { read_body(&mut conn, &headers, limits)? };
             pool.insert(port, (owner, conn));
-            Ok(RawHttpResponse { status, headers, body })
+            Ok(RawHttpResponse { status, status_text: None, headers, body })
         })
+    }
+}
+
+/// A page's WebSocket dials the same loopback listeners as its fetches. They answer plain
+/// HTTP, so no handshake completes and no connection leaves the machine.
+impl WsTransport for WptLoopbackTransport {
+    fn connect(&self, url: &Url, timeout: std::time::Duration) -> Result<Box<dyn WsStream>, WsError> {
+        let scheme = match url.scheme() {
+            "ws" => "http",
+            "wss" => "https",
+            _ => return Err(WsError::InvalidUrl("expected a WebSocket URL")),
+        };
+        let host = url.host().ok_or(WsError::InvalidUrl("missing host"))?;
+        let authority = url.port().map_or_else(|| host.to_string(), |p| format!("{host}:{p}"));
+        let routed = Url::parse(&format!("{scheme}://{authority}/")).ok()
+            .and_then(|u| self.handler.ports.route(&u).ok())
+            .filter(|_| self.tcp && !self.shutdown.load(Ordering::Acquire));
+        let Some(port) = routed else { return Err(WsError::InvalidUrl("outside the running WPT server")) };
+        let local = Url::parse(&format!("ws://127.0.0.1:{port}/")).expect("loopback URL");
+        SocketWsTransport.connect(&local, timeout)
     }
 }
 
@@ -221,7 +290,8 @@ fn validate(fields: &Headers, limits: &NetLimits) -> Result<(), NetError> {
         return Err(NetError::HeadersTooLarge);
     }
     for (name, value) in fields {
-        if !is_valid_header_name(name) || !is_valid_header_value(value) || name.eq_ignore_ascii_case("transfer-encoding") {
+        // A fixture may send a NUL, as `wptserve` does, for the client to refuse.
+        if !is_valid_header_name(name) || !is_valid_header_value(&value.replace('\0', "")) || name.eq_ignore_ascii_case("transfer-encoding") {
             return Err(NetError::InvalidHttp("invalid fixture header"));
         }
     }
@@ -293,7 +363,10 @@ fn serve(stream: TcpStream, handler: &Handler, port: u16) -> Result<(), NetError
         let method = parts.next().ok_or(NetError::InvalidHttp("method"))?;
         let target = parts.next().ok_or(NetError::InvalidHttp("target"))?;
         let host = headers.iter().find(|(k,_)| k.eq_ignore_ascii_case("host")).ok_or(NetError::InvalidHttp("host"))?;
-        let url = if target.starts_with('/') { Url::parse(&format!("http://{}{target}", host.1))? } else { Url::parse(target)? };
+        let url = if target.starts_with('/') {
+            let scheme = if [handler.ports.alt_0, handler.ports.alt_1].contains(&port) { "https" } else { "http" };
+            Url::parse(&format!("{scheme}://{}{target}", host.1))?
+        } else { Url::parse(target)? };
         if handler.ports.route(&url)? != port { return Err(NetError::NoMockRoute); }
         let body = read_body(&mut conn, &headers, &limits)?;
         let mut trickle = Trickle::default();

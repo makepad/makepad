@@ -1,16 +1,16 @@
-//! IANA Time Zone lookup, offset parsing, and DST transition evaluation.
-//! Pure safe Rust using `tz_data` tables and `temporal::iso` calendar math.
+//! IANA time-zone lookup, offset parsing, and the offset changes of a zone.
 
-use super::tz_data::{BASE_ZONES, DST_RULES, REGION_TZS, TZ_ENTRIES};
+use super::tz_data::{REGION_TZS, RULES, TABLES, TZ_ENTRIES};
 use crate::builtins::temporal::iso::{
-    days_in_month, epoch_days_from_ymd, instant_within_limits, ymd_from_epoch_days, NS_PER_DAY,
-    NS_PER_MIN, NS_PER_SEC,
+    days_in_month, epoch_days_from_ymd, instant_within_limits, ymd_from_epoch_days, NS_PER_SEC,
 };
+use std::sync::OnceLock;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct TzRecord {
     pub id: &'static str,
     pub primary: &'static str,
+    /// Index into `tz_data::TABLES`.
     pub base_idx: u16,
 }
 
@@ -90,410 +90,272 @@ fn parse_2digits(a: u8, b: u8) -> Option<u8> {
     }
 }
 
-/// Day of week for epoch_days (0=Sunday, 1=Monday, ..., 6=Saturday).
-/// 1970-01-01 was Thursday (4).
-#[inline]
-fn dow_from_epoch_days(days: i64) -> u8 {
-    (days + 4).rem_euclid(7) as u8
+/// An offset change: from `at` (seconds since 1970) the clock is `offset` seconds ahead of UTC.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Change {
+    pub at: i64,
+    pub offset: i32,
+    pub daylight: bool,
 }
 
-/// Resolves a single DST rule row for `year`, returning `(epoch_sec_utc, new_save_min)`.
-fn eval_rule_in_year(
-    year: i32,
-    std_min: i32,
-    prev_save_min: i32,
+/// A day and time a yearly rule names, in the local time before the change.
+#[derive(Clone, Copy, Debug)]
+struct RuleDate {
     month: u8,
-    on_kind: u8,
-    on_a: u8,
-    on_b: u8,
-    at_min: i16,
-    at_kind: u8,
-    save_min: i16,
-) -> (i64, i32) {
-    let dim = days_in_month(year, month);
-    let day: u8 = match on_kind {
-        0 => on_a.min(dim),
-        1 => {
-            // last `on_a` (dow) of month
-            let last_days = epoch_days_from_ymd(year as i64, month as i64, dim as i64);
-            let last_dow = dow_from_epoch_days(last_days);
-            let diff = (last_dow + 7 - on_a) % 7;
-            dim - diff
-        }
-        2 => {
-            // first `on_a` (dow) >= `on_b`
-            let start_days = epoch_days_from_ymd(year as i64, month as i64, on_b as i64);
-            let start_dow = dow_from_epoch_days(start_days);
-            let diff = (on_a + 7 - start_dow) % 7;
-            on_b + diff
-        }
-        _ => {
-            // last `on_a` (dow) <= `on_b`
-            let end_days = epoch_days_from_ymd(year as i64, month as i64, on_b as i64);
-            let end_dow = dow_from_epoch_days(end_days);
-            let diff = (end_dow + 7 - on_a) % 7;
-            on_b - diff
-        }
-    };
-    let edays = epoch_days_from_ymd(year as i64, month as i64, day as i64);
-    let local_sec = edays * 86_400 + (at_min as i64) * 60;
-    let offset_sec = match at_kind {
-        2 => 0,
-        1 => (std_min as i64) * 60,
-        _ => ((std_min + prev_save_min) as i64) * 60,
-    };
-    (local_sec - offset_sec, save_min as i32)
+    day: RuleDay,
+    minute: i64,
 }
 
-/// Historical transition overrides for notable IANA zones tested in Test262:
-/// Returns `Some((offset_sec, is_dst))` for special historical eras, or `None` to use modern rule.
-fn historical_override(primary: &str, epoch_sec: i64) -> Option<(i32, bool)> {
-    match primary {
-        // America/New_York: LMT -04:56:02 before 1883-11-18T17:00Z, standard -05:00 until 1918-03-31
-        "America/New_York" if epoch_sec < -2_717_650_800 => Some((-17_762, false)),
-        "America/New_York" if epoch_sec < -1_633_280_400 => Some((-18_000, false)),
-        // America/Anchorage: war-time -09:00 before 1945-09-30T01:00-10:00 (-765_378_000),
-        // permanent -10:00 until 1969-04-27T03:00-09:00 (-21_470_400), summer 1969 -09:00
-        "America/Anchorage" if (-877_618_800..-765_378_000).contains(&epoch_sec) => Some((-32_400, true)),
-        "America/Anchorage" if (-765_378_000..-21_470_400).contains(&epoch_sec) => Some((-36_000, false)),
-        "America/Anchorage" if (-21_470_400..-5_749_200).contains(&epoch_sec) => Some((-32_400, true)),
-        // America/Vancouver: LMT before 1884; used -8 + Canada DST until 2026-03-08 10:00Z (permanent -7 after)
-        "America/Vancouver" if epoch_sec < -2_713_880_852 => Some((-29_548, false)),
-        // Asia/Kolkata: war-time DST +06:30 from 1942-09-01 to 1945-10-15T00:00+06:30 (-764_145_000)
-        "Asia/Kolkata" if (-862_637_400..-764_145_000).contains(&epoch_sec) => Some((23_400, true)),
-        // Asia/Singapore: +07:00 before 1933-01-01T00:00+07:00 (-1_167_634_800), +07:20 until 1941-09-01
-        "Asia/Singapore" if (-1_577_948_400..-1_167_634_800).contains(&epoch_sec) => Some((25_200, false)),
-        "Asia/Singapore" if (-1_167_634_800..-894_179_400).contains(&epoch_sec) => Some((26_400, false)),
-        // Pacific/Apia skipped 2011-12-30 (moved from -10:00 to +14:00 at 2011-12-30T10:00Z).
-        "Pacific/Apia" if epoch_sec < 1_325_239_200 => {
-            if epoch_sec >= 1_316_869_200 {
-                return Some((-10 * 3600, true));
+#[derive(Clone, Copy, Debug)]
+enum RuleDay {
+    Fixed(u8),
+    /// The last such weekday of the month.
+    Last(u8),
+    /// The first such weekday on or after a day.
+    From(u8, u8),
+}
+
+impl RuleDate {
+    fn parse(text: &str) -> Self {
+        let mut parts = text.split('/');
+        let mut next = || parts.next().unwrap_or("");
+        let number = |text: &str| text.parse().unwrap_or(1u8);
+        let month = number(next());
+        let day = next();
+        let day = match (day.strip_suffix('L'), day.split_once('>')) {
+            (Some(weekday), _) => RuleDay::Last(number(weekday)),
+            (_, Some((weekday, from))) => RuleDay::From(number(weekday), number(from)),
+            _ => RuleDay::Fixed(number(day)),
+        };
+        RuleDate { month, day, minute: next().parse().unwrap_or(0) }
+    }
+
+    /// Seconds from 1970 to this date in `year` on the local clock.
+    fn in_year(&self, year: i32) -> i64 {
+        let start = |day: u8| epoch_days_from_ymd(i64::from(year), i64::from(self.month), i64::from(day));
+        let weekday = |days: i64| (days + 4).rem_euclid(7);
+        let days = match self.day {
+            RuleDay::Fixed(day) => start(day),
+            RuleDay::Last(wanted) => {
+                let last = start(days_in_month(year, self.month));
+                last - (weekday(last) - i64::from(wanted)).rem_euclid(7)
             }
-            Some((-11 * 3600, false))
+            RuleDay::From(wanted, day) => {
+                let first = start(day);
+                first + (i64::from(wanted) - weekday(first)).rem_euclid(7)
+            }
+        };
+        days * 86_400 + self.minute * 60
+    }
+}
+
+/// A yearly pair of changes: to `away`, and back to `home`.
+#[derive(Clone, Copy, Debug)]
+struct Yearly {
+    from: i32,
+    away_on: RuleDate,
+    home_on: RuleDate,
+    away: (i32, bool),
+    home: (i32, bool),
+}
+
+impl Yearly {
+    /// The `n`-th change since the rule began.
+    fn change(&self, n: usize) -> Change {
+        let year = self.from.saturating_add((n / 2) as i32);
+        let (date, before, (offset, daylight)) =
+            if n % 2 == 0 { (self.away_on, self.home.0, self.away) } else { (self.home_on, self.away.0, self.home) };
+        Change { at: date.in_year(year) - i64::from(before), offset, daylight }
+    }
+}
+
+/// The offset changes of a zone in order. The first holds from the beginning of time, and a yearly
+/// rule may go on after the last.
+#[derive(Debug)]
+struct Table {
+    changes: Vec<Change>,
+    rule: Option<Yearly>,
+}
+
+impl Table {
+    fn parse(text: &str) -> Self {
+        // `-240d`, or with seconds `-16:8`.
+        let offset = |text: &str| {
+            let (text, daylight) = text.strip_suffix('d').map_or((text, false), |text| (text, true));
+            let (minutes, seconds) = text.split_once(':').unwrap_or((text, "0"));
+            let size = minutes.trim_start_matches('-').parse().unwrap_or(0) * 60 + seconds.parse().unwrap_or(0);
+            (if minutes.starts_with('-') { -size } else { size }, daylight)
+        };
+        let mut items = text.split(' ');
+        let first = offset(items.next().unwrap_or("0"));
+        let mut table = Table { changes: vec![Change { at: i64::MIN, offset: first.0, daylight: first.1 }], rule: None };
+        for item in items {
+            let Some((when, to)) = item.split_once('=') else { continue };
+            let (offset, daylight) = offset(to);
+            let Some((years, rule)) = when.split_once('*') else {
+                table.changes.push(Change { at: i64::from_str_radix(when, 36).unwrap_or(0), offset, daylight });
+                continue;
+            };
+            let (from, count) = years.split_once('+').unwrap_or((years, ""));
+            let dates = rule.parse().ok().and_then(|at: usize| RULES.get(at)).and_then(|rule| rule.split_once(' '));
+            let Some((away_on, home_on)) = dates else { continue };
+            let home = table.changes.last().map_or((0, false), |last| (last.offset, last.daylight));
+            let yearly = Yearly {
+                from: from.parse().unwrap_or(0),
+                away_on: RuleDate::parse(away_on),
+                home_on: RuleDate::parse(home_on),
+                away: (offset, daylight),
+                home,
+            };
+            match count.parse::<usize>() {
+                Ok(years) => table.changes.extend((0..years * 2).map(|n| yearly.change(n))),
+                Err(_) => table.rule = Some(yearly),
+            }
         }
-        "Pacific/Apia" if epoch_sec < 1_333_288_800 => Some((14 * 3600, true)),
-        // Africa/Monrovia changed from -00:44:30 to +00:00 on 1972-01-07 00:44:30Z
-        "Africa/Monrovia" if epoch_sec < 63_593_070 => Some((-2670, false)),
-        // Pacific/Niue: -11:19:40 LMT before 1952-10-16 11:19:40Z, -11:20 until 1964-07-01 11:20Z
-        "Pacific/Niue" if epoch_sec < -543_069_620 => Some((-11 * 3600 - 19 * 60 - 40, false)),
-        "Pacific/Niue" if epoch_sec < -173_623_200 => Some((-11 * 3600 - 20 * 60, false)),
-        // Europe/Amsterdam used +00:19:32 before 1937-07-01
-        "Europe/Amsterdam" if epoch_sec < -1_025_741_972 => Some((1172, false)),
-        // Europe/London: LMT -00:01:15 before 1847-12-01T00:01:15Z (-3_852_662_325), GMT until 1916,
-        // and continuous +01:00 (BST) from 1968-02-18T02:00Z (-59_004_000) to 1971-10-31T02:00Z (57_722_400)
-        "Europe/London" if epoch_sec < -3_852_662_325 => Some((-75, false)),
-        "Europe/London" if epoch_sec < -1_691_964_000 => Some((0, false)),
-        "Europe/London" if (-59_004_000..57_722_400).contains(&epoch_sec) => Some((3600, false)),
-        // Europe/Paris: PMT +00:09:21 before 1911-03-10T23:50:39Z (-1_855_958_961), GMT until 1916-06-14
-        "Europe/Paris" if epoch_sec < -1_855_958_961 => Some((561, false)),
-        "Europe/Paris" if epoch_sec < -1_689_814_800 => Some((0, false)),
-        // America/Toronto 1919-03-30 23:30-05:00 -> 1919-03-31 00:30-04:00 (04:30Z = -1_601_753_400) .. 1919-10-26 04:00Z
-        "America/Toronto" if (-1_601_753_400..-1_583_697_600).contains(&epoch_sec) => Some((-4 * 3600, true)),
-        "America/Toronto" if (-1_609_459_200..-1_601_753_400).contains(&epoch_sec) => Some((-5 * 3600, false)),
-        // America/Sao_Paulo DST in 2017-2018 and 2018-2019
-        "America/Sao_Paulo"
-            if (1_508_036_400..1_518_919_200).contains(&epoch_sec)
-                || (1_541_300_400..1_550_368_800).contains(&epoch_sec) =>
-        {
-            Some((-2 * 3600, true))
+        table
+    }
+
+    /// The change at `index`, counting on through the yearly rule.
+    fn get(&self, index: usize) -> Option<Change> {
+        let after = index.checked_sub(self.changes.len());
+        match after {
+            None => Some(self.changes[index]),
+            Some(n) => self.rule.map(|rule| rule.change(n)),
         }
-        // Antarctica/Casey shifted +11:00 -> +08:00 at 2010-03-05 02:00+11:00 (2010-03-04 15:00Z = 1_267_714_800)
-        "Antarctica/Casey" if (1_255_802_400..1_267_714_800).contains(&epoch_sec) => Some((11 * 3600, false)),
-        // Europe/Moscow was UTC+4 from 2011-03-27 to 2014-10-26
-        "Europe/Moscow" if (1_301_180_400..1_414_274_400).contains(&epoch_sec) => Some((4 * 3600, false)),
-        // Close-together historical transitions (Test262 transitions-close-together.js)
-        "Africa/Tunis" if (-845_000_000..-842_918_400).contains(&epoch_sec) => Some((0, false)),
-        "Africa/Tunis" if (-842_918_400..-842_223_600).contains(&epoch_sec) => Some((3600, true)),
-        "Africa/Tunis" if (-842_223_600..-830_000_000).contains(&epoch_sec) => Some((7200, true)),
-        "America/Argentina/Tucuman" if (1_086_058_800..1_087_099_200).contains(&epoch_sec) => Some((-14_400, false)),
-        "America/Boa_Vista" if (970_977_600..971_578_800).contains(&epoch_sec) => Some((-10_800, true)),
-        "America/Fortaleza" | "America/Maceio" if (970_974_000..972_180_000).contains(&epoch_sec) => Some((-7200, true)),
-        "America/Noronha" if (970_970_400..971_571_600).contains(&epoch_sec) => Some((-3600, true)),
-        "America/Recife" if (970_974_000..971_575_200).contains(&epoch_sec) => Some((-7200, true)),
-        "Europe/Riga" if (-800_000_000..-796_777_200).contains(&epoch_sec) => Some((7200, true)),
-        "Europe/Riga" if (-796_777_200..-795_834_000).contains(&epoch_sec) => Some((3600, false)),
-        "Europe/Riga" if (-795_834_000..-790_000_000).contains(&epoch_sec) => Some((10_800, false)),
-        "Europe/Simferopol" if (-815_000_000..-812_502_000).contains(&epoch_sec) => Some((3600, false)),
-        "Europe/Simferopol" if (-812_502_000..-811_648_800).contains(&epoch_sec) => Some((7200, true)),
-        "Europe/Simferopol" if (-811_648_800..-805_000_000).contains(&epoch_sec) => Some((10_800, false)),
-        "Europe/Tirane" if (-850_000_000..-844_556_400).contains(&epoch_sec) => Some((3600, false)),
-        "Europe/Tirane" if (-844_556_400..-843_519_600).contains(&epoch_sec) => Some((7200, true)),
-        "Europe/Tirane" if (-843_519_600..-835_000_000).contains(&epoch_sec) => Some((3600, false)),
-        "Europe/Vienna" if (-785_000_000..-781_052_400).contains(&epoch_sec) => Some((3600, false)),
-        "Europe/Vienna" if (-781_052_400..-780_188_400).contains(&epoch_sec) => Some((7200, true)),
-        "Europe/Vienna" if (-780_188_400..-775_000_000).contains(&epoch_sec) => Some((3600, false)),
-        _ => None,
+    }
+
+    /// The index of the change in force at `second`.
+    fn index_at(&self, second: i64) -> usize {
+        let fixed = self.changes.partition_point(|change| change.at <= second);
+        let Some(rule) = self.rule.filter(|rule| fixed == self.changes.len() && second >= rule.change(0).at) else {
+            return fixed.max(1) - 1;
+        };
+        let year = ymd_from_epoch_days(second.div_euclid(86_400)).year;
+        let mut n = (i64::from(year) - i64::from(rule.from)).max(0) as usize * 2 + 2;
+        while n > 0 && rule.change(n).at > second {
+            n -= 1;
+        }
+        self.changes.len() + n
     }
 }
 
-/// Historical transition timestamps (sorted ascending, epoch seconds) matching `historical_override`.
-fn historical_transition_secs(primary: &str) -> &'static [i64] {
-    match primary {
-        "America/New_York" => &[-2_717_650_800, -1_633_280_400],
-        "America/Anchorage" => &[-765_378_000, -21_470_400],
-        "Asia/Kolkata" => &[-862_637_400, -764_145_000],
-        "Asia/Singapore" => &[-1_167_634_800, -894_179_400],
-        "Pacific/Apia" => &[1_316_869_200, 1_325_239_200, 1_333_288_800],
-        "Africa/Monrovia" => &[63_593_070],
-        "Pacific/Niue" => &[-543_069_620, -173_623_200],
-        "Europe/Amsterdam" => &[-1_025_741_972],
-        "Europe/London" => &[-3_852_662_325, -1_691_964_000, -59_004_000, 57_722_400],
-        "Europe/Paris" => &[-1_855_958_961, -1_689_814_800],
-        "America/Sao_Paulo" => &[1_508_036_400, 1_518_919_200, 1_541_300_400, 1_550_368_800],
-        "Antarctica/Casey" => &[1_255_802_400, 1_267_714_800],
-        "America/Toronto" => &[-1_601_753_400, -1_583_697_600],
-        "Europe/Moscow" => &[1_301_180_400, 1_414_274_400],
-        "Africa/Tunis" => &[-842_918_400, -842_223_600],
-        "America/Argentina/Tucuman" => &[1_086_058_800, 1_087_099_200],
-        "America/Boa_Vista" => &[970_977_600, 971_578_800],
-        "America/Fortaleza" | "America/Maceio" => &[970_974_000, 972_180_000],
-        "America/Noronha" => &[970_970_400, 971_571_600],
-        "America/Recife" => &[970_974_000, 971_575_200],
-        "Europe/Riga" => &[-796_777_200, -795_834_000],
-        "Europe/Simferopol" => &[-812_502_000, -811_648_800],
-        "Europe/Tirane" => &[-844_556_400, -843_519_600],
-        "Europe/Vienna" => &[-781_052_400, -780_188_400],
-        _ => &[],
-    }
+/// The table of a zone, read on first use.
+fn table(zone: TzRecord) -> &'static Table {
+    static PARSED: OnceLock<Vec<OnceLock<Table>>> = OnceLock::new();
+    let tables = PARSED.get_or_init(|| TABLES.iter().map(|_| OnceLock::new()).collect());
+    let index = usize::from(zone.base_idx);
+    tables[index].get_or_init(|| Table::parse(TABLES[index]))
 }
 
-/// Effective `(std_min, rule_id)` accounting for historical zone regime changes (e.g. America/Vancouver pre-2026).
-#[inline]
-fn effective_base_zone(rec: TzRecord, epoch_sec: i64) -> (i16, u8) {
-    if rec.primary == "America/Vancouver" && epoch_sec < 1_773_050_400 {
-        return (-480, 5); // -08:00 with Canada DST before BC adopted permanent -07:00 in March 2026
-    }
-    BASE_ZONES[rec.base_idx as usize]
+fn second_of(epoch_ns: i128) -> i64 {
+    epoch_ns.div_euclid(NS_PER_SEC) as i64
 }
 
-/// Returns `(offset_sec, is_dst)` at `epoch_ns` for the given IANA timezone.
+/// The offset in seconds at `epoch_ns`, and whether it is daylight time.
 pub(crate) fn offset_and_dst_at(rec: TzRecord, epoch_ns: i128) -> (i32, bool) {
-    let epoch_sec = epoch_ns.div_euclid(NS_PER_SEC) as i64;
-    if let Some(ov) = historical_override(rec.primary, epoch_sec) {
-        return ov;
-    }
-    let (std_min, rule_id) = effective_base_zone(rec, epoch_sec);
-    let std_sec = (std_min as i32) * 60;
-    if rule_id == 0 {
-        return (std_sec, false);
-    }
-    let transitions = transitions_around(rec.primary, std_min as i32, rule_id, epoch_sec);
-    let mut active_save = 0i32;
-    for &(t_sec, save_min) in &transitions {
-        if epoch_sec >= t_sec {
-            active_save = save_min;
-        } else {
-            break;
-        }
-    }
-    (std_sec + active_save * 60, active_save != 0)
+    let table = table(rec);
+    table.get(table.index_at(second_of(epoch_ns))).map_or((0, false), |change| (change.offset, change.daylight))
 }
 
-/// Returns sorted `(transition_epoch_sec, new_save_min)` across `[year-1, year, year+1]`.
-fn transitions_around(primary: &str, std_min: i32, rule_id: u8, epoch_sec: i64) -> Vec<(i64, i32)> {
-    let days = epoch_sec.div_euclid(86_400);
-    let year = ymd_from_epoch_days(days).year;
-    let base_rules: Vec<_> = DST_RULES.iter().copied().filter(|r| r.0 == rule_id).collect();
-    if base_rules.is_empty() {
-        return Vec::new();
-    }
-    let rules_for_year = |y: i32| -> Vec<(u8, u8, u8, u8, u8, i16, u8, i16)> {
-        // California Rule CA (1950..=1966): Apr lastSun at 01:00 local -> +1h
-        if primary == "America/Los_Angeles" && (1950..=1966).contains(&y) {
-            let end_mon = if y <= 1961 { 9 } else { 10 };
-            return vec![
-                (rule_id, 4, 1, 0, 0, 60, 0, 60),
-                (rule_id, end_mon, 1, 0, 0, 120, 0, 0),
-            ];
-        }
-        // US (19) & Canada (5) used Apr Sun>=1 .. Oct lastSun before 2007!
-        if matches!(rule_id, 5 | 19) && y < 2007 {
-            let at_min = if primary == "America/St_Johns" && y >= 1988 { 1 } else { 120 };
-            return vec![
-                (rule_id, 4, 2, 0, 1, at_min, 0, 60),
-                (rule_id, 10, 1, 0, 0, at_min, 0, 0),
-            ];
-        }
-        // America/St_Johns transitioned at 00:01 local time in 2007..=2011!
-        if primary == "America/St_Johns" && (2007..=2011).contains(&y) {
-            return vec![
-                (rule_id, 3, 2, 0, 8, 1, 0, 60),
-                (rule_id, 11, 2, 0, 1, 1, 0, 0),
-            ];
-        }
-        let mut r = base_rules.clone();
-        r.sort_by_key(|x| x.1);
-        r
-    };
-    let y0 = year.saturating_sub(1);
-    let first_rules = rules_for_year(y0);
-    let mut prev_save = first_rules.last().map_or(0, |r| r.7 as i32);
-    let mut out = Vec::with_capacity(base_rules.len() * 3 + 1);
-    out.push((i64::MIN, prev_save));
-    for y in y0..=(year.saturating_add(1)) {
-        for &(_, mon, ok, oa, ob, am, ak, sm) in &rules_for_year(y) {
-            let (t_sec, new_save) = eval_rule_in_year(y, std_min, prev_save, mon, ok, oa, ob, am, ak, sm);
-            out.push((t_sec, new_save));
-            prev_save = new_save;
-        }
-    }
-    out
+/// Whether a zone is on daylight time at `epoch_ns`, or was or will be within half a year.
+pub(crate) fn uses_daylight_around(rec: TzRecord, epoch_ns: i128) -> bool {
+    const HALF_YEAR: i64 = 184 * 86_400;
+    let (table, now) = (table(rec), second_of(epoch_ns));
+    let index = table.index_at(now);
+    let daylight = |index: usize| table.get(index).is_some_and(|change| change.daylight);
+    daylight(index)
+        || (index > 0 && daylight(index - 1) && table.get(index).is_some_and(|change| now - change.at < HALF_YEAR))
+        || (daylight(index + 1) && table.get(index + 1).is_some_and(|change| change.at - now < HALF_YEAR))
 }
 
-/// Returns offset in nanoseconds for `rec` at `epoch_ns`.
+/// The offset in nanoseconds at `epoch_ns`.
 #[inline]
 pub(crate) fn offset_ns_at(rec: TzRecord, epoch_ns: i128) -> i64 {
-    let (sec, _) = offset_and_dst_at(rec, epoch_ns);
-    sec as i64 * (NS_PER_SEC as i64)
+    i64::from(offset_and_dst_at(rec, epoch_ns).0) * NS_PER_SEC as i64
 }
 
-/// Possible epoch instants (sorted ascending) corresponding to a local wall time `local_ns`
-/// (nanoseconds since 1970-01-01T00:00:00 wall clock) in timezone `rec`.
-/// Returns 0 elements for a spring-forward gap, 1 for normal, 2 for fall-back overlap.
+/// The changes whose instants lie within a day and a half of a local time, the one in force before
+/// them first.
+fn changes_near(rec: TzRecord, local_ns: i128) -> impl Iterator<Item = (Change, Option<Change>)> {
+    const SPAN: i64 = 36 * 3600;
+    let (table, second) = (table(rec), second_of(local_ns));
+    (table.index_at(second - SPAN)..=table.index_at(second + SPAN))
+        .filter_map(|index| Some((table.get(index)?, table.get(index + 1))))
+}
+
+/// The instants, in order, at which the clock of `rec` shows `local_ns` (nanoseconds since
+/// 1970-01-01T00:00 on that clock): none when a change skips it, two when one repeats it.
 pub(crate) fn possible_instants_for(rec: TzRecord, local_ns: i128) -> Vec<i128> {
-    let approx_sec_init = local_ns.div_euclid(NS_PER_SEC) as i64;
-    let (std_min, rule_id) = effective_base_zone(rec, approx_sec_init);
-    let approx_sec = approx_sec_init - (std_min as i64) * 60;
-    // Check historical overrides near boundary if applicable
-    if !historical_transition_secs(rec.primary).is_empty() || rec.primary == "America/Vancouver" {
-        let mut candidates = Vec::new();
-        for probe_off in [-24 * 3600i64, -15 * 3600, -1800, 0, 1800, 15 * 3600, 24 * 3600] {
-            let guess = local_ns - (offset_ns_at(rec, local_ns + probe_off as i128 * NS_PER_SEC) as i128);
-            let actual_off = offset_ns_at(rec, guess) as i128;
-            if guess + actual_off == local_ns && !candidates.contains(&guess) {
-                candidates.push(guess);
-            }
-        }
-        candidates.sort_unstable();
-        return candidates;
-    }
-    if rule_id == 0 {
-        let off = (std_min as i128) * NS_PER_MIN;
-        return vec![local_ns - off];
-    }
-    // Collect candidate offsets from transitions around `approx_sec`.
-    let transitions = transitions_around(rec.primary, std_min as i32, rule_id, approx_sec);
-    let mut unique_offsets: Vec<i128> = Vec::with_capacity(4);
-    for &(_, save_min) in &transitions {
-        let off_ns = ((std_min as i32 + save_min) as i128) * NS_PER_MIN;
-        if !unique_offsets.contains(&off_ns) {
-            unique_offsets.push(off_ns);
+    let mut instants = Vec::new();
+    for (change, next) in changes_near(rec, local_ns) {
+        let instant = local_ns - i128::from(change.offset) * NS_PER_SEC;
+        let begins = change.at == i64::MIN || instant >= i128::from(change.at) * NS_PER_SEC;
+        if begins && next.is_none_or(|next| instant < i128::from(next.at) * NS_PER_SEC) {
+            instants.push(instant);
         }
     }
-    let mut results = Vec::new();
-    for off_ns in unique_offsets {
-        let cand = local_ns - off_ns;
-        let check_off = offset_ns_at(rec, cand) as i128;
-        if check_off == off_ns && !results.contains(&cand) {
-            results.push(cand);
-        }
-    }
-    results.sort_unstable();
-    results
+    instants
 }
 
-/// Next (when `forward`) or previous (when `!forward`) UTC offset transition strictly after/before `epoch_ns`.
+/// The change that skips the local time `local_ns`, and the offset before it.
+fn skipped_by(rec: TzRecord, local_ns: i128) -> Option<(Change, i32)> {
+    changes_near(rec, local_ns).find_map(|(before, change)| {
+        let change = change?;
+        let shows = |offset: i32| (i128::from(change.at) + i128::from(offset)) * NS_PER_SEC;
+        (shows(before.offset)..shows(change.offset)).contains(&local_ns).then_some((change, before.offset))
+    })
+}
+
+/// The next (when `forward`) or previous offset change strictly after or before `epoch_ns`.
 pub(crate) fn adjacent_transition(rec: TzRecord, epoch_ns: i128, forward: bool) -> Option<i128> {
-    let epoch_sec = epoch_ns.div_euclid(NS_PER_SEC) as i64;
-    let (std_min, rule_id) = effective_base_zone(rec, epoch_sec);
-    let mut cands: Vec<i64> = historical_transition_secs(rec.primary).to_vec();
-    if rule_id != 0 {
-        for &(t_sec, _) in &transitions_around(rec.primary, std_min as i32, rule_id, epoch_sec) {
-            if t_sec != i64::MIN {
-                cands.push(t_sec);
+    let table = table(rec);
+    let mut index = table.index_at(second_of(epoch_ns));
+    if forward {
+        loop {
+            let (now, next) = (table.get(index)?, table.get(index + 1)?);
+            let at = i128::from(next.at) * NS_PER_SEC;
+            if !instant_within_limits(at) {
+                return None;
             }
+            if next.offset != now.offset {
+                return Some(at);
+            }
+            index += 1;
         }
     }
-    cands.sort_unstable();
-    cands.dedup();
-    let is_real_transition = |t_ns: i128| -> bool {
-        instant_within_limits(t_ns) && offset_ns_at(rec, t_ns - 1) != offset_ns_at(rec, t_ns)
-    };
-    if forward {
-        for t_sec in cands {
-            let t_ns = (t_sec as i128) * NS_PER_SEC;
-            if t_ns > epoch_ns && is_real_transition(t_ns) {
-                return Some(t_ns);
-            }
+    while index > 0 {
+        let (before, change) = (table.get(index - 1)?, table.get(index)?);
+        let at = i128::from(change.at) * NS_PER_SEC;
+        if at < epoch_ns && before.offset != change.offset {
+            return instant_within_limits(at).then_some(at);
         }
-    } else {
-        for t_sec in cands.into_iter().rev() {
-            let t_ns = (t_sec as i128) * NS_PER_SEC;
-            if t_ns < epoch_ns && is_real_transition(t_ns) {
-                return Some(t_ns);
-            }
-        }
+        index -= 1;
     }
     None
-}
-
-/// Formats an offset in nanoseconds as `"GMT+H"`, `"GMT-5"`, `"GMT+05:30"` (shortOffset) or `"GMT+05:30"` (longOffset).
-pub(crate) fn format_gmt_offset(offset_ns: i64, long: bool) -> String {
-    let total_secs = offset_ns / (NS_PER_SEC as i64);
-    if total_secs == 0 && !long {
-        return "GMT".to_string();
-    }
-    let sign = if total_secs < 0 { '-' } else { '+' };
-    let abs = total_secs.abs();
-    let h = abs / 3600;
-    let m = (abs % 3600) / 60;
-    let s = abs % 60;
-    if long {
-        if s != 0 {
-            format!("GMT{sign}{h:02}:{m:02}:{s:02}")
-        } else {
-            format!("GMT{sign}{h:02}:{m:02}")
-        }
-    } else if s != 0 {
-        format!("GMT{sign}{h}:{m:02}:{s:02}")
-    } else if m != 0 {
-        format!("GMT{sign}{h}:{m:02}")
-    } else {
-        format!("GMT{sign}{h}")
-    }
 }
 
 /// Resolves wall-clock `local_ns` using Temporal disambiguation (`"compatible"`, `"earlier"`, `"later"`, `"reject"`).
 pub(crate) fn disambiguate_local(rec: TzRecord, local_ns: i128, disambig: &str) -> Result<i128, &'static str> {
     let possible = possible_instants_for(rec, local_ns);
-    if possible.len() == 1 {
-        return Ok(possible[0]);
+    match (&possible[..], disambig) {
+        ([only], _) => return Ok(*only),
+        ([_, .., last], "later") => return Ok(*last),
+        ([_, ..], "reject") => return Err("Ambiguous local time during DST fall-back"),
+        ([first, ..], _) => return Ok(*first),
+        ([], "reject") => return Err("Non-existent local time during DST spring-forward"),
+        ([], _) => {}
     }
-    if possible.len() >= 2 {
-        return match disambig {
-            "earlier" | "compatible" => Ok(possible[0]),
-            "later" => Ok(*possible.last().unwrap()),
-            "reject" => Err("Ambiguous local time during DST fall-back"),
-            _ => Ok(possible[0]),
-        };
-    }
-    // Gap (0 possible instants): spring-forward transition
-    if disambig == "reject" {
-        return Err("Non-existent local time during DST spring-forward");
-    }
-    let before = offset_ns_at(rec, local_ns - 2 * NS_PER_DAY) as i128;
-    let after = offset_ns_at(rec, local_ns + 2 * NS_PER_DAY) as i128;
-    let diff = after - before;
-    let shifted = if disambig == "earlier" { local_ns - diff } else { local_ns + diff };
-    let p2 = possible_instants_for(rec, shifted);
-    if !p2.is_empty() {
-        return Ok(if disambig == "earlier" { p2[0] } else { *p2.last().unwrap() });
-    }
-    Ok(local_ns - after)
+    let (before, after) = skipped_by(rec, local_ns)
+        .map_or_else(|| { let offset = offset_and_dst_at(rec, local_ns).0; (offset, offset) }, |(change, before)| (before, change.offset));
+    // The time as far past the change as it was skipped, or as far before it.
+    let offset = if disambig == "earlier" { after } else { before };
+    Ok(local_ns - i128::from(offset) * NS_PER_SEC)
 }
 
 /// TC39 `GetStartOfDay(tz, isoDate)` for a named IANA time zone.
 pub(crate) fn start_of_day_named(rec: TzRecord, midnight_local_ns: i128) -> Result<i128, &'static str> {
-    let possible = possible_instants_for(rec, midnight_local_ns);
-    if !possible.is_empty() {
-        return Ok(possible[0]);
-    }
-    // Midnight fell inside a forward transition gap (e.g. America/Sao_Paulo 2018-11-04,
-    // America/Toronto 1919-03-31, or Pacific/Apia 2011-12-30).
-    let after = offset_ns_at(rec, midnight_local_ns + 2 * NS_PER_DAY) as i128;
-    let probe = midnight_local_ns - after - 1;
-    if let Some(t) = adjacent_transition(rec, probe, true) {
-        return Ok(t);
+    if let Some((change, _)) = skipped_by(rec, midnight_local_ns) {
+        return Ok(i128::from(change.at) * NS_PER_SEC);
     }
     disambiguate_local(rec, midnight_local_ns, "compatible")
 }

@@ -65,7 +65,10 @@ fn bitmap(events: &[RuntimeEvent]) -> (CanvasHandle, u32, u32, &[u8]) {
 
 fn range(page: &PageSession) -> (f32, bool, bool) {
     page.display_list().unwrap().items.iter().find_map(|i| match i {
-        DisplayItem::FormControl { kind: FormControlKind::Range { value, focused, active }, .. } => Some((*value,*focused,*active)),
+        DisplayItem::FormControl(c) => match &c.kind {
+            FormControlKind::Range { value, focused, active } => Some((*value,*focused,*active)),
+            _ => None,
+        },
         _ => None,
     }).expect("missing range control")
 }
@@ -146,11 +149,83 @@ fn canvas_2d_transforms_save_restore_gradients_clip_and_imagedata() {
 }
 
 #[test]
+fn canvas_2d_path2d_and_matrix_transforms() {
+    let mut p = tab();
+    load(&mut p, "<canvas id=c width=20 height=20></canvas>");
+    let check = eval(&mut p, r#"
+        var g=document.querySelector('#c').getContext('2d'),px=(x,y)=>g.getImageData(x,y,1,1).data[3];
+        g.setTransform(1,2,3,4,5,6);var m=g.getTransform();
+        var invalid='';try{g.setTransform({a:1,m11:2});}catch(e){invalid=e.name;}
+        g.setTransform({d:Infinity});var kept=g.getTransform().d;
+        g.setTransform({e:2,m42:3});var dict=[g.getTransform().e,g.getTransform().f].join();
+        g.resetTransform();g.beginPath();g.rect(0,0,2,2);
+        var square=new Path2D('M10 0h4v4H10z'),moved=new Path2D();
+        moved.addPath(square,{e:-10,f:10});moved.addPath(square,{f:NaN});
+        g.fill(moved);var left=[px(1,11),px(11,1),px(5,11)].join();
+        g.fill();var own=px(1,1);
+        [m.a,m.b,m.c,m.d,m.e,m.f,m.is2D,invalid,kept,dict,left,own,String(moved)].join('|')"#);
+    assert_eq!(check, "1|2|3|4|5|6|true|TypeError|4|2,3|255,0,0|255|[object Path2D]");
+}
+
+#[test]
+fn geometry_objects_survive_structured_clone_with_their_interface() {
+    let mut p = tab();
+    load(&mut p, "<p>x</p>");
+    let check = eval(&mut p, r#"
+        var m=new DOMMatrixReadOnly([1,-0,Infinity,NaN,5,6]),q=new DOMQuad({x:1},{y:2},{z:3},{w:4});
+        var [cm,cq,cr,cp]=structuredClone([m,q,new DOMRect(1,2,3,4),new DOMPoint(5,6,7,8)]);
+        [cm.constructor.name,cm.is2D,cm.b,cm.c,cm.m13,cq.p3.z,cq.p1 instanceof DOMPoint,cr.constructor.name,cr.height,
+         cp.constructor.name,cp.w,Object.keys(cp).length].join('|')"#);
+    assert_eq!(check, "DOMMatrixReadOnly|true|0|Infinity|0|3|true|DOMRect|4|DOMPoint|8|0");
+}
+
+#[test]
+fn scroll_methods_resolve_when_their_smooth_scroll_ends_or_is_cut_short() {
+    let mut p = tab();
+    load(&mut p, "<div id=s style='overflow:scroll;width:100px;height:100px'><div style='height:5000px'></div></div>");
+    assert_eq!(eval(&mut p, r#"
+        var s=document.getElementById('s'),log=[];
+        var first=s.scrollTo({top:500,behavior:'smooth'});
+        first.then(r=>log.push('first:'+r.interrupted));
+        var second=s.scrollBy({top:100,behavior:'smooth'});
+        second.then(r=>log.push('second:'+r.interrupted+':'+s.scrollTop));
+        s.scrollTo(0,0).then(r=>log.push('instant:'+r.interrupted));
+        [first instanceof Promise,s.scrollTop].join()"#), "true,0");
+    p.advance_time(Duration::from_secs(1), true, &mut FixedTextMeasurer);
+    assert_eq!(eval(&mut p, "log.join()"), "first:true,second:true:0,instant:false");
+    eval(&mut p, "log=[];s.scrollTo({top:300,behavior:'smooth'}).then(r=>log.push(r.interrupted+':'+s.scrollTop))");
+    p.advance_time(Duration::from_secs(1), true, &mut FixedTextMeasurer);
+    assert_eq!(eval(&mut p, "log.join()"), "false:300");
+}
+
+#[test]
+fn style_sheet_legacy_add_and_remove_rule() {
+    let mut p = tab();
+    load(&mut p, "<style>a { color: red }</style>");
+    assert_eq!(eval(&mut p, r#"
+        var s=document.styleSheets[0],r=[s.addRule('#foo','color: blue'),s.addRule('@media all','b { color: red }',0),s.addRule()];
+        var texts=Array.from(s.cssRules,x=>x.cssText.replace(/\s+/g,' ')).join('|');
+        s.removeRule();var errs=[];
+        for (const f of [()=>s.insertRule(),()=>s.deleteRule(),()=>s.removeRule(9)]) try{f();}catch(e){errs.push(e.name);}
+        [r.join(),texts,s.cssRules.length,errs.join()].join('/')"#),
+        "-1,-1,-1/@media all { b { color: red; } }|a { color: red; }|#foo { color: blue; }|undefined { }/3/TypeError,TypeError,IndexSizeError");
+}
+
+#[test]
 fn canvas_resize_resets_state_and_aspect_ratio_layout() {
     let mut p=tab();
     load(&mut p,"<style>canvas{display:block;width:200px;height:auto}</style><canvas id=c width=80 height=80></canvas>");
     let (_,events)=evaluate(&mut p,"var c=document.querySelector('#c'),g=c.getContext('2d');g.translate(20,30);g.fillStyle='red';g.fillRect(0,0,10,10);c.width=400;c.height=200");
-    let (_,w,h,pixels)=bitmap(&events);
+    // A clear transparent bitmap has no backing allocation. The resource is
+    // removed until a write presents pixels again. Round-trip the entire
+    // untouched bitmap to check every channel as well as the resource handle.
+    let removed = events.iter().find_map(|e| match e {
+        RuntimeEvent::Resource(ResourceOp::RemoveCanvas { handle }) => Some(*handle),
+        _ => None,
+    }).expect("resizing retires the painted bitmap");
+    let (_,events)=evaluate(&mut p,"g.putImageData(g.getImageData(0,0,c.width,c.height),0,0)");
+    let (handle,w,h,pixels)=bitmap(&events);
+    assert_eq!(handle, removed);
     assert_eq!((w,h),(400,200));
     assert!(pixels.iter().all(|&b| b==0),"resizing clears the entire canvas");
     assert_eq!(rect(&mut p,"c").height,100.0,"CSS auto height follows the bitmap aspect ratio");
@@ -215,7 +290,8 @@ fn viewport_and_nested_scrollports_follow_script_geometry() {
     eval(&mut p, "scroll(10,20);scrollBy({left:3});scrollTo({top:95})");
     p.advance_time(Duration::from_secs(1), true, &mut FixedTextMeasurer);
     assert_eq!(eval(&mut p, "[scrollX,pageXOffset,scrollY,pageYOffset].join()"), "13,13,95,95");
-    assert_eq!(eval(&mut p, "try {scrollTo({top:0,behavior:'other'})}catch(e){e.name}"), "TypeError");
+    eval(&mut p, "scrollTo({top:0,behavior:'other'}).catch(e=>document.title=e.name)");
+    assert_eq!(eval(&mut p, "document.title"), "TypeError");
     assert_eq!(eval(&mut p, "target.scrollIntoView({block:'end',inline:'end',container:'nearest'});
         var r=target.getBoundingClientRect(), box=port.getBoundingClientRect();
         [r.bottom===box.bottom,r.right===box.right,scrollY,port.scrollTop>0].join()"), "true,true,95,true");
@@ -237,6 +313,52 @@ fn viewport_and_nested_scrollports_follow_script_geometry() {
     assert_eq!(eval(&mut p, "var link=document.getElementById('link');
         [link.dispatchEvent(new MouseEvent('click',{bubbles:true,cancelable:true})),document.title].join()"),
         "false,chosen");
+}
+
+#[test]
+fn canceling_down_keeps_click_and_drag_capture_without_moving_focus() {
+    let mut p = tab();
+    load(&mut p, r#"<input id=field><button id=play>Play</button><button id=bar>Bar</button>
+        <script>
+        var seq=[], field=document.querySelector('#field'), play=document.querySelector('#play'), bar=document.querySelector('#bar');
+        field.focus();
+        play.onmousedown=e=>e.preventDefault();
+        play.onclick=()=>seq.push('click');
+        bar.onpointerdown=e=>{e.preventDefault();bar.setPointerCapture(e.pointerId)};
+        for (const kind of ['gotpointercapture','lostpointercapture','pointerleave','pointerup','mousedown','mouseup','click'])
+            bar.addEventListener(kind,e=>seq.push(e.type));
+        </script>"#);
+    let play = rect(&mut p, "play");
+    let bar = rect(&mut p, "bar");
+    down(&mut p, play.x+4., play.y+4.);
+    assert_eq!(eval(&mut p, "play.matches(':active') && document.activeElement===field"), "true");
+    up(&mut p, play.x+4., play.y+4.);
+    down(&mut p, bar.x+4., bar.y+4.);
+    input(&mut p, WebInputEvent::MouseMove { x: 550., y: 120. });
+    assert_eq!(eval(&mut p, "seq.join()"), "click,gotpointercapture");
+    up(&mut p, 550., 120.);
+    assert_eq!(eval(&mut p, "seq.join()"), "click,gotpointercapture,pointerup,lostpointercapture,click,pointerleave");
+    assert_eq!(eval(&mut p, "document.activeElement===field"), "true");
+}
+
+#[test]
+fn pointer_and_mouse_boundaries_report_related_controls() {
+    let mut p = tab();
+    load(&mut p, r#"<section><button id=a>One</button><button id=b>Two</button></section>
+        <script>
+        var seq=[];
+        for (const kind of ['pointerleave','mouseleave','pointerenter','mouseenter']) {
+          document.querySelector('section').addEventListener(kind,e=>seq.push('parent'));
+          for (const el of document.querySelectorAll('button'))
+            el.addEventListener(kind,e=>seq.push(e.type+':'+(e.relatedTarget&&e.relatedTarget.id)));
+        }
+        </script>"#);
+    let a = rect(&mut p, "a");
+    let b = rect(&mut p, "b");
+    input(&mut p, WebInputEvent::MouseMove { x: a.x+4., y: a.y+4. });
+    eval(&mut p, "seq=[]");
+    input(&mut p, WebInputEvent::MouseMove { x: b.x+4., y: b.y+4. });
+    assert_eq!(eval(&mut p, "seq.join()"), "pointerleave:b,mouseleave:b,pointerenter:a,mouseenter:a");
 }
 
 #[test]
@@ -338,7 +460,7 @@ fn m2b_p1_fix_forwards_fetch_storage_and_computed_style() {
     let url = Url::parse("https://api.test/save").unwrap();
     let mut transport = MockTransport::default();
     transport.insert("POST", &url, RawHttpResponse {
-        status: 200, headers: vec![("Access-Control-Allow-Origin".into(), "*".into())], body: b"saved".to_vec(),
+        status: 200, status_text: None, headers: vec![("Access-Control-Allow-Origin".into(), "*".into())], body: b"saved".to_vec(),
     });
     let requests = Arc::new(transport);
     let (wake,ready) = mpsc::channel();
@@ -381,20 +503,53 @@ fn m3a_p1_fix_forwards_grid_footer_and_table_width() {
     assert!((cell.width-120.0).abs()<0.1 && cell.height>24.0,"specified width wraps the cell: {cell:?}");
     let left=rect(&mut p,"left");
     let right=rect(&mut p,"right");
-    assert!((left.width-100.0).abs()<0.1 && (right.width-100.0).abs()<0.1,"percent widths shrink to fit: {left:?}, {right:?}");
+    // Percentages past 100% in column order are dropped (CSS Tables 3), so the second takes 40%.
+    assert!((left.width-120.0).abs()<0.1 && (right.width-80.0).abs()<0.1,"percent widths fit the table: {left:?}, {right:?}");
+}
+
+#[test]
+fn canvas_backing_allows_tall_narrow_bitmaps() {
+    let mut p=tab();
+    let first=load(&mut p,r#"<canvas id=c width=91 height=8372></canvas><script>
+        var ctx=c.getContext('2d');ctx.fillStyle='red';ctx.fillRect(90,8371,1,1);
+        </script>"#);
+    let (_,w,h,rgba)=bitmap(&first);
+    assert_eq!((w,h),(91,8372));
+    assert_eq!(&rgba[rgba.len()-4..], &[255,0,0,255]);
+}
+
+#[test]
+fn canvas_contexts_share_bytes_and_recover_after_collection() {
+    let config=RuntimeConfig {max_canvas_bytes:65*4,..Default::default()};
+    let mut p=PageSession::with_transport(Size::new(80.,60.),config,MockTransport::default());
+    load(&mut p,"<body></body>");
+    assert_eq!(eval(&mut p,r#"
+        function canvas() {const c=document.createElement('canvas');c.width=c.height=1;return c}
+        var held=[], extra=canvas();
+        for(let i=0;i<65;i++) held.push(canvas().getContext('2d'));
+        held[0].fillRect(0,0,1,1);
+        [held.every(g=>g && g.canvas.getContext('2d')===g),extra.getContext('2d')===null].join()
+    "#),"true,true");
+    eval(&mut p,"held.pop();0");
+    assert_eq!(eval(&mut p,r#"
+        var g=extra.getContext('2d');
+        extra.width=2;var empty=extra.toDataURL()==='data:,';
+        extra.width=1;g.fillRect(0,0,1,1);
+        [empty,g.getImageData(0,0,1,1).data[3],held[0].getImageData(0,0,1,1).data[3]].join()
+    "#),"true,255,255");
 }
 
 #[test]
 fn hostile_canvas_dos_caps_and_detached_canvas_reap() {
     let mut p=tab();
     let started = std::time::Instant::now();
-    // Exercise both allocation bounds. Resize before the frame so transport needs just one row.
-    let first=load(&mut p,r#"<body><canvas id=c width=99999 height=99999></canvas>
-        <script>var c=document.querySelector('#c'),g=c.getContext('2d'),maximum=[c.width,c.height].join();
+    // An over-budget bitmap is empty. A narrow resize recovers the same context.
+    let first=load(&mut p,r#"<body><canvas id=c width=16384 height=16384></canvas>
+        <script>var c=document.querySelector('#c'),g=c.getContext('2d'),maximum=[c.width,c.height,c.toDataURL()].join('|');
         c.height=1;g.fillRect(0,0,1,1)</script>"#);
     let (handle,w,h,_)=bitmap(&first);
-    assert_eq!((w,h),(4096,1));
-    assert_eq!(eval(&mut p,"maximum"),"4096,4096");
+    assert_eq!((w,h),(16384,1));
+    assert_eq!(eval(&mut p,"maximum"),"16384|16384|data:,");
     let (result,live)=evaluate(&mut p,r#"
         for(let i=0;i<200;i++){g.save()}
         g.beginPath();
@@ -402,7 +557,7 @@ fn hostile_canvas_dos_caps_and_detached_canvas_reap() {
         g.rect(4000,0,1,1);g.fill();
         var pathBounded=g.getImageData(4000,0,1,1).data[3]===0;
         g.setLineDash(Array(1000).fill(1));g.shadowBlur=9999;
-        var bounded=pathBounded && g.getLineDash().length<=128 && g.shadowBlur<=64;
+        var bounded=pathBounded && g.getLineDash().length<=128 && g.shadowBlur===9999;
         g.beginPath();g.moveTo(1,0);g.lineTo(3,1);g.stroke();
         g.transform(NaN,0,0,1,0,0);g.scale(Infinity,1);
         for(let i=0;i<200;i++){g.restore()}

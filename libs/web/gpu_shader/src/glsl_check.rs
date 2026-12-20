@@ -6,7 +6,7 @@
 
 use std::collections::{BTreeMap, HashMap};
 
-use makepad_shader::shader_ir::{round_up, IrInterp};
+use makepad_shader::shader_ir::{round_up, IrInterp, IrScalar};
 use makepad_shader::shader_output::TextureType;
 use makepad_web_types::{
     GpuError, GpuShaderVarType, WebGlActiveAttrib, WebGlActiveUniform, WebGlActiveUniformBlock,
@@ -14,41 +14,98 @@ use makepad_web_types::{
 };
 
 use crate::glsl_ast::*;
+pub use crate::glsl_check_reflect::{eval_const_i64, resolve_type_spec, std140_layout};
+use crate::glsl_check_reflect::{
+    collect_consts, collect_structs, collect_unit_idents, find_free_slots, reflect_uniform_members,
+    std140_layout_checked, validate_function_memory,
+};
+use crate::emit::Sampling;
+use crate::glsl_keywords::MAX_DRAW_BUFFERS;
+use crate::glsl_raster::{RasterUse, CLIP_DISTANCE};
 use crate::ShaderCompileLimits;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum GlslSamplerKind {
-    S2d, SCube, S3d, S2dArray, S2dShadow, SCubeShadow, S2dArrayShadow,
-    IS2d, US2d, IS3d, US3d, IS2dArray, US2dArray,
+// Keep the lexer, the checked type and the reflected GPU type in agreement.
+// The exhaustive resolution match also checks that no AST variant was omitted.
+macro_rules! sampler_kinds {
+    ($($kind:ident => $base:ident($name:literal, $version:literal, $texture:ident, $scalar:ident, $shadow:literal),)+) => {
+        #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+        pub enum GlslSamplerKind { $($kind,)+ }
+
+        impl GlslSamplerKind {
+            pub fn texture_type(self) -> TextureType {
+                match self { $(Self::$kind => TextureType::$texture,)+ }
+            }
+
+            pub fn is_shadow(self) -> bool {
+                match self { $(Self::$kind => $shadow,)+ }
+            }
+
+            pub fn sample_scalar(self) -> IrScalar {
+                match self { $(Self::$kind => IrScalar::$scalar,)+ }
+            }
+
+            pub fn var_type(self) -> GpuShaderVarType {
+                match self { $(Self::$kind => GpuShaderVarType::$base,)+ }
+            }
+        }
+
+        impl GlslBaseType {
+            pub(crate) fn sampler_constructor(name: &str, es3: bool) -> Option<Self> {
+                match name {
+                    $($name if es3 || $version == 100 => Some(Self::$base),)+
+                    _ => None,
+                }
+            }
+
+            pub(crate) fn sampler_kind(&self) -> Option<GlslSamplerKind> {
+                match self {
+                    $(Self::$base => Some(GlslSamplerKind::$kind),)+
+                    _ => None,
+                }
+            }
+        }
+
+        pub fn resolve_base_type(base: &GlslBaseType, struct_map: &HashMap<String, usize>) -> Result<GlslType, GpuError> {
+            Ok(match base {
+                GlslBaseType::Void => GlslType::Void,
+                GlslBaseType::Bool => GlslType::Bool,
+                GlslBaseType::Int => GlslType::Int,
+                GlslBaseType::Uint => GlslType::Uint,
+                GlslBaseType::Float => GlslType::Float,
+                GlslBaseType::Vec(n) => GlslType::Vec(*n),
+                GlslBaseType::IVec(n) => GlslType::IVec(*n),
+                GlslBaseType::UVec(n) => GlslType::UVec(*n),
+                GlslBaseType::BVec(n) => GlslType::BVec(*n),
+                GlslBaseType::Mat(c, r) => GlslType::Mat(*c, *r),
+                $(GlslBaseType::$base => GlslType::Sampler(GlslSamplerKind::$kind),)+
+                GlslBaseType::Struct(name) => {
+                    let idx = *struct_map
+                        .get(name)
+                        .ok_or_else(|| GpuError::ShaderCompile(format!("unknown struct type '{name}'")))?;
+                    GlslType::Struct(idx)
+                }
+            })
+        }
+    };
 }
 
-impl GlslSamplerKind {
-    pub fn texture_type(self) -> TextureType {
-        match self {
-            Self::S2d | Self::IS2d | Self::US2d => TextureType::Texture2d,
-            Self::SCube | Self::SCubeShadow => TextureType::TextureCube,
-            Self::S3d | Self::IS3d | Self::US3d => TextureType::Texture3d,
-            Self::S2dArray | Self::IS2dArray | Self::US2dArray => TextureType::Texture2dArray,
-            Self::S2dShadow => TextureType::TextureDepth,
-            Self::S2dArrayShadow => TextureType::TextureDepthArray,
-        }
-    }
-
-    pub fn is_shadow(self) -> bool {
-        matches!(self, Self::S2dShadow | Self::SCubeShadow | Self::S2dArrayShadow)
-    }
-
-    pub fn var_type(self) -> GpuShaderVarType {
-        match self {
-            Self::S2d => GpuShaderVarType::Sampler2d, Self::SCube => GpuShaderVarType::SamplerCube,
-            Self::S3d => GpuShaderVarType::Sampler3d, Self::S2dArray => GpuShaderVarType::Sampler2dArray,
-            Self::S2dShadow => GpuShaderVarType::Sampler2dShadow, Self::SCubeShadow => GpuShaderVarType::SamplerCubeShadow,
-            Self::S2dArrayShadow => GpuShaderVarType::Sampler2dArrayShadow, Self::IS2d => GpuShaderVarType::ISampler2d,
-            Self::US2d => GpuShaderVarType::USampler2d, Self::IS3d => GpuShaderVarType::ISampler3d,
-            Self::US3d => GpuShaderVarType::USampler3d, Self::IS2dArray => GpuShaderVarType::ISampler2dArray,
-            Self::US2dArray => GpuShaderVarType::USampler2dArray,
-        }
-    }
+sampler_kinds! {
+    // Constructor name, first ES version, texture type, sample scalar, depth comparison.
+    S2d => Sampler2d("sampler2D", 100, Texture2d, F32, false),
+    SCube => SamplerCube("samplerCube", 100, TextureCube, F32, false),
+    S3d => Sampler3d("sampler3D", 100, Texture3d, F32, false),
+    S2dArray => Sampler2dArray("sampler2DArray", 300, Texture2dArray, F32, false),
+    S2dShadow => Sampler2dShadow("sampler2DShadow", 100, TextureDepth, F32, true),
+    SCubeShadow => SamplerCubeShadow("samplerCubeShadow", 300, TextureCube, F32, true),
+    S2dArrayShadow => Sampler2dArrayShadow("sampler2DArrayShadow", 300, TextureDepthArray, F32, true),
+    IS2d => ISampler2d("isampler2D", 300, Texture2d, I32, false),
+    US2d => USampler2d("usampler2D", 300, Texture2d, U32, false),
+    IS3d => ISampler3d("isampler3D", 300, Texture3d, I32, false),
+    US3d => USampler3d("usampler3D", 300, Texture3d, U32, false),
+    IS2dArray => ISampler2dArray("isampler2DArray", 300, Texture2dArray, I32, false),
+    US2dArray => USampler2dArray("usampler2DArray", 300, Texture2dArray, U32, false),
+    ISCube => ISamplerCube("isamplerCube", 300, TextureCube, I32, false),
+    USCube => USamplerCube("usamplerCube", 300, TextureCube, U32, false),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -102,9 +159,11 @@ pub struct CheckedStruct { pub name: String, pub fields: Vec<(String, GlslType)>
 #[derive(Clone, Debug)]
 pub struct CheckedAttrib { pub name: String, pub location: u32, pub ty: GlslType }
 #[derive(Clone, Debug)]
-pub struct CheckedVarying { pub name: String, pub location: u32, pub ty: GlslType, pub interp: IrInterp }
+pub struct CheckedVarying { pub name: String, pub location: u32, pub ty: GlslType, pub interp: IrInterp, pub sampling: Sampling }
 #[derive(Clone, Debug)]
 pub struct CheckedFragOutput { pub name: String, pub location: u32, pub ty: GlslType }
+/// A uniform in `MpWebGlUniforms`. `ty` is its type in the first stage declaring it: a struct
+/// uniform both stages declare has a struct of each stage's own, matched by name and fields.
 #[derive(Clone, Debug)]
 pub struct CheckedLooseUniform { pub name: String, pub field_idx: u32, pub ty: GlslType, pub byte_offset: u32 }
 #[derive(Clone, Debug)]
@@ -112,8 +171,10 @@ pub struct CheckedSampler { pub name: String, pub slot: u32, pub kind: GlslSampl
 #[derive(Clone, Debug)]
 pub struct CheckedUbo {
     pub block_name: String, pub instance_name: Option<String>, pub ubo_slot: u32,
-    pub struct_idx: usize, pub fields: Vec<(String, GlslType, u32)>, pub byte_size: u32,
+    pub struct_idx: usize, pub fields: Vec<(String, GlslType, u32, bool)>, pub byte_size: u32,
     pub referenced_by_vertex: bool, pub referenced_by_fragment: bool,
+    /// For an element of a block instance array: its index and the array's length.
+    pub array_elem: Option<(u32, u32)>,
 }
 
 #[derive(Clone, Debug)]
@@ -121,18 +182,24 @@ pub struct CheckedGlslProgram {
     pub version: WebGlShaderVersion,
     pub structs: Vec<CheckedStruct>,
     pub struct_map: HashMap<String, usize>,
+    pub fs_struct_map: HashMap<String, usize>,
     pub attributes: Vec<CheckedAttrib>,
     pub varyings: Vec<CheckedVarying>,
     pub frag_outputs: Vec<CheckedFragOutput>,
     pub uses_frag_color: bool,
     pub uses_frag_data: bool,
     pub uses_frag_depth: bool,
+    pub depth_layout: Option<GlslDepthQual>,
+    /// The fragment shader enabled `GL_EXT_draw_buffers`.
+    pub fs_draw_buffers_ext: bool,
     pub uses_front_facing: bool,
     pub uses_point_size: bool,
     pub uses_point_coord: bool,
     pub uses_vertex_id: bool,
     pub uses_instance_id: bool,
+    pub raster: RasterUse,
     pub loose_uniforms: Vec<CheckedLooseUniform>,
+    pub texture_query_slots: u32,
     pub rt_field_idx: u32,
     pub frag_y_field_idx: u32,
     pub samplers: Vec<CheckedSampler>,
@@ -144,44 +211,112 @@ pub struct CheckedGlslProgram {
     pub reflection: WebGlProgramReflection,
 }
 
+fn struct_types_eq(a: &GlslType, b: &GlslType, structs: &[CheckedStruct]) -> bool {
+    match (a, b) {
+        (GlslType::Struct(ia), GlslType::Struct(ib)) => {
+            if ia == ib { return true; }
+            let (sa, sb) = (&structs[*ia], &structs[*ib]);
+            sa.name == sb.name
+                && sa.fields.len() == sb.fields.len()
+                && sa.fields.iter().zip(&sb.fields).all(|((na, ta), (nb, tb))| na == nb && struct_types_eq(ta, tb, structs))
+        }
+        (GlslType::Array(ea, la), GlslType::Array(eb, lb)) => la == lb && struct_types_eq(ea, eb, structs),
+        _ => a == b,
+    }
+}
+
 pub fn check_glsl_program(
     version: WebGlShaderVersion,
     vertex: GlslUnit,
     fragment: GlslUnit,
     explicit_attribs: &[(String, u32)],
+    vs_pragma_invariant_all: bool,
     limits: &ShaderCompileLimits,
 ) -> Result<CheckedGlslProgram, GpuError> {
-    let mut structs: Vec<CheckedStruct> = Vec::new();
-    let mut struct_map: HashMap<String, usize> = HashMap::new();
+    let mut structs: Vec<CheckedStruct> = vec![CheckedStruct {
+        name: "gl_DepthRangeParameters".to_string(),
+        fields: vec![
+            ("near".to_string(), GlslType::Float),
+            ("far".to_string(), GlslType::Float),
+            ("diff".to_string(), GlslType::Float),
+        ],
+    }];
+    let mut struct_map: HashMap<String, usize> = HashMap::from([("gl_DepthRangeParameters".to_string(), 0)]);
     let mut vs_consts: HashMap<String, i64> = HashMap::new();
     let mut fs_consts: HashMap<String, i64> = HashMap::new();
+
+    let has_main = |u: &GlslUnit| u.decls.iter().any(|d| matches!(d, GlslDecl::Function(f) if f.name == "main" && f.body.is_some()));
+    if !has_main(&vertex) || !has_main(&fragment) {
+        return Err(GpuError::ShaderCompile("shader program must define main() in both stages".into()));
+    }
+    let mut vs_invariants: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut fs_invariants: std::collections::HashSet<String> = std::collections::HashSet::new();
+    for d in &vertex.decls {
+        match d {
+            GlslDecl::GlobalVar(v) if v.qualifiers.is_invariant => { vs_invariants.insert(v.name.clone()); }
+            GlslDecl::Invariant(n) => { vs_invariants.insert(n.clone()); }
+            _ => {}
+        }
+    }
+    for d in &fragment.decls {
+        match d {
+            GlslDecl::GlobalVar(v) if v.qualifiers.is_invariant => { fs_invariants.insert(v.name.clone()); }
+            GlslDecl::Invariant(n) => { fs_invariants.insert(n.clone()); }
+            _ => {}
+        }
+    }
 
     collect_consts(&vertex, &mut vs_consts);
     collect_consts(&fragment, &mut fs_consts);
 
+    let mut fs_struct_map: HashMap<String, usize> = HashMap::from([("gl_DepthRangeParameters".to_string(), 0)]);
     collect_structs(&vertex, &vs_consts, &mut structs, &mut struct_map, limits)?;
-    collect_structs(&fragment, &fs_consts, &mut structs, &mut struct_map, limits)?;
+    collect_structs(&fragment, &fs_consts, &mut structs, &mut fs_struct_map, limits)?;
 
-    // Attributes (vertex `attribute` or `in`)
+    let vs_idents = collect_unit_idents(&vertex);
+    let fs_idents = collect_unit_idents(&fragment);
+    crate::glsl_check_link::check_uniform_precisions(&vertex, &fragment)?;
+    if version == WebGlShaderVersion::Es100 {
+        crate::glsl_check_link::check_builtin_invariance(
+            &|n| vs_pragma_invariant_all || vs_invariants.contains(n),
+            &|n| fs_invariants.contains(n),
+        )?;
+    }
+
+    // Attributes (vertex `attribute` or `in`, active only; still check explicit aliasing across all)
     let mut explicit_map: HashMap<&str, u32> = HashMap::new();
     for (n, loc) in explicit_attribs {
         explicit_map.insert(n.as_str(), *loc);
     }
     let mut used_attrib_locs = [false; 32];
+    let mut explicit_used = [false; 32];
     let mut raw_attribs: Vec<(String, Option<u32>, GlslType)> = Vec::new();
     for d in &vertex.decls {
         if let GlslDecl::GlobalVar(v) = d {
             if matches!(v.qualifiers.storage, GlslStorage::Attribute | GlslStorage::In) {
                 let ty = resolve_type_spec(&v.ty, &struct_map, &vs_consts)?;
                 let explicit = v.qualifiers.location.or_else(|| explicit_map.get(v.name.as_str()).copied());
+                let active = vs_idents.contains(&v.name.as_str());
                 if let Some(loc) = explicit {
                     for s in 0..ty.attrib_slots() {
-                        if ((loc + s) as usize) < used_attrib_locs.len() {
-                            used_attrib_locs[(loc + s) as usize] = true;
+                        let idx = (loc + s) as usize;
+                        if idx >= 16 {
+                            return Err(GpuError::ShaderCompile(format!(
+                                "attribute '{}' location {loc} exceeds limit", v.name
+                            )));
                         }
+                        if explicit_used[idx] {
+                            return Err(GpuError::ShaderCompile(format!(
+                                "attribute '{}' aliases another attribute at location {}", v.name, loc + s
+                            )));
+                        }
+                        explicit_used[idx] = true;
+                        if active { used_attrib_locs[idx] = true; }
                     }
                 }
-                raw_attribs.push((v.name.clone(), explicit, ty));
+                if active {
+                    raw_attribs.push((v.name.clone(), explicit, ty));
+                }
             }
         }
     }
@@ -199,30 +334,37 @@ pub fn check_glsl_program(
     }
 
     // Varyings (vertex `varying`/`out` matched with fragment `varying`/`in`)
+    let interpolation = |qual, ty: &GlslType| match qual {
+        GlslInterpQual::Flat => IrInterp::Flat,
+        GlslInterpQual::NoPerspective => IrInterp::Linear,
+        GlslInterpQual::Smooth if ty.is_int_or_uint() => IrInterp::Flat,
+        GlslInterpQual::Smooth => IrInterp::Perspective,
+    };
     let mut vs_outs: Vec<(String, GlslType, IrInterp, Option<u32>)> = Vec::new();
+    let mut refl_vs_outputs: Vec<(String, GpuShaderVarType, u32)> = Vec::new();
     for d in &vertex.decls {
         if let GlslDecl::GlobalVar(v) = d {
-            if matches!(v.qualifiers.storage, GlslStorage::Varying | GlslStorage::Out) {
+            if matches!(v.qualifiers.storage, GlslStorage::Varying | GlslStorage::Out) && v.name != CLIP_DISTANCE {
                 let ty = resolve_type_spec(&v.ty, &struct_map, &vs_consts)?;
-                let interp = if v.qualifiers.interp == GlslInterpQual::Flat || ty.is_int_or_uint() {
-                    IrInterp::Flat
-                } else {
-                    IrInterp::Perspective
+                let (vt, sz) = match &ty {
+                    GlslType::Array(elem, n) => (elem.to_var_type().unwrap_or(GpuShaderVarType::Vec4), (*n).max(1)),
+                    _ => (ty.to_var_type().unwrap_or(GpuShaderVarType::Vec4), 1),
                 };
+                refl_vs_outputs.push((v.name.clone(), vt, sz));
+                let interp = interpolation(v.qualifiers.interp, &ty);
                 vs_outs.push((v.name.clone(), ty, interp, v.qualifiers.location));
             }
         }
     }
+    let mut raster = RasterUse::new(&vertex, &fragment, &vs_consts, &fs_consts);
+    let mut fs_sampling: HashMap<String, Sampling> = HashMap::new();
     let mut fs_ins: HashMap<String, (GlslType, IrInterp, Option<u32>)> = HashMap::new();
     for d in &fragment.decls {
         if let GlslDecl::GlobalVar(v) = d {
-            if matches!(v.qualifiers.storage, GlslStorage::Varying | GlslStorage::In) {
-                let ty = resolve_type_spec(&v.ty, &struct_map, &fs_consts)?;
-                let interp = if v.qualifiers.interp == GlslInterpQual::Flat || ty.is_int_or_uint() {
-                    IrInterp::Flat
-                } else {
-                    IrInterp::Perspective
-                };
+            if matches!(v.qualifiers.storage, GlslStorage::Varying | GlslStorage::In) && v.name != CLIP_DISTANCE {
+                let ty = resolve_type_spec(&v.ty, &fs_struct_map, &fs_consts)?;
+                let interp = interpolation(v.qualifiers.interp, &ty);
+                fs_sampling.insert(v.name.clone(), raster.sampling(v));
                 fs_ins.insert(v.name.clone(), (ty, interp, v.qualifiers.location));
             }
         }
@@ -230,6 +372,18 @@ pub fn check_glsl_program(
     let mut varyings = Vec::new();
     let mut used_var_locs = [false; 64];
     for (name, ty, interp, loc) in vs_outs {
+        if let Some((fty, finterp, _)) = fs_ins.get(&name) {
+            if (*finterp == IrInterp::Linear) != (interp == IrInterp::Linear) {
+                return Err(GpuError::ShaderCompile(format!("varying '{name}' noperspective qualifier mismatch")));
+            }
+            if !struct_types_eq(fty, &ty, &structs) {
+                return Err(GpuError::ShaderCompile(format!("varying '{name}' type mismatch between vertex and fragment")));
+            }
+            let vs_inv = vs_pragma_invariant_all || vs_invariants.contains(&name);
+            if version == WebGlShaderVersion::Es100 && vs_inv != fs_invariants.contains(&name) {
+                return Err(GpuError::ShaderCompile(format!("varying '{name}' invariant qualifier mismatch between vertex and fragment")));
+            }
+        }
         let f_loc = fs_ins.get(&name).and_then(|x| x.2);
         let interp = if fs_ins.get(&name).is_some_and(|x| x.1 == IrInterp::Flat) {
             IrInterp::Flat
@@ -246,32 +400,80 @@ pub fn check_glsl_program(
             }
             None => find_free_slots(&mut used_var_locs, slots)?,
         };
-        varyings.push(CheckedVarying { name, location, ty, interp });
+        let sampling = fs_sampling.get(&name).copied().unwrap_or_default();
+        varyings.push(CheckedVarying { name, location, ty, interp, sampling });
     }
+    let clip_distances = GlslType::Array(Box::new(GlslType::Vec(4)), raster.clip_slots());
+    let mut used_varyings: Vec<(&str, &GlslType)> = varyings.iter()
+        .filter(|v| fs_ins.contains_key(&v.name) && fs_idents.contains(&v.name.as_str()))
+        .map(|v| (v.name.as_str(), &v.ty))
+        .collect();
+    if raster.clip_slots() != 0 { used_varyings.push((CLIP_DISTANCE, &clip_distances)); }
+    crate::glsl_check_link::check_packing("varyings", &used_varyings, &structs, crate::glsl_check_link::WEBGL_MAX_VARYING_VECTORS)?;
     for (name, (ty, interp, loc)) in fs_ins {
         if !varyings.iter().any(|v| v.name == name) {
+            if fs_idents.contains(&name.as_str()) {
+                return Err(GpuError::ShaderCompile(format!(
+                    "fragment shader reads varying '{name}' not declared by vertex shader"
+                )));
+            }
             let slots = ty.attrib_slots();
             let location = match loc {
                 Some(l) => l,
                 None => find_free_slots(&mut used_var_locs, slots)?,
             };
-            varyings.push(CheckedVarying { name, location, ty, interp });
+            varyings.push(CheckedVarying { name, location, ty, interp, sampling: Sampling::Center });
         }
+    }
+    if raster.clip_slots() != 0 {
+        raster.clip_location = find_free_slots(&mut used_var_locs, raster.clip_slots())?;
     }
 
     // Fragment outputs & builtin usage scan
     let mut frag_outputs = Vec::new();
+    let mut depth_layout = None;
+    let mut refl_frag_outputs: Vec<(String, u32)> = Vec::new();
+    let mut frag_output_mask = 0u32;
+    let mut frag_output_kinds = 0u32;
+    let frag_kind_code = |t: &GlslType| -> u32 {
+        let base = match t { GlslType::Array(e, _) => e.as_ref(), _ => t };
+        match base {
+            GlslType::Int | GlslType::IVec(_) => 2,
+            GlslType::Uint | GlslType::UVec(_) => 3,
+            _ => 1,
+        }
+    };
     for d in &fragment.decls {
         if let GlslDecl::GlobalVar(v) = d {
             if v.qualifiers.storage == GlslStorage::Out {
-                let ty = resolve_type_spec(&v.ty, &struct_map, &fs_consts)?;
+                if v.qualifiers.depth.is_some() {
+                    depth_layout = v.qualifiers.depth;
+                    continue;
+                }
+                let ty = resolve_type_spec(&v.ty, &fs_struct_map, &fs_consts)?;
                 let loc = v.qualifiers.location.unwrap_or(frag_outputs.len() as u32);
+                let kc = frag_kind_code(&ty);
+                if version == WebGlShaderVersion::Es300 {
+                    refl_frag_outputs.push((v.name.clone(), loc));
+                    if let GlslType::Array(_, count) = ty {
+                        for k in 0..count {
+                            refl_frag_outputs.push((format!("{}[{k}]", v.name), loc + k));
+                            if loc + k < 32 { frag_output_mask |= 1 << (loc + k); }
+                            if loc + k < 16 { frag_output_kinds |= kc << ((loc + k) * 2); }
+                        }
+                    } else {
+                        if loc < 32 { frag_output_mask |= 1 << loc; }
+                        if loc < 16 { frag_output_kinds |= kc << (loc * 2); }
+                    }
+                }
                 frag_outputs.push(CheckedFragOutput { name: v.name.clone(), location: loc, ty });
             }
         }
     }
-    let vs_idents = collect_unit_idents(&vertex);
-    let fs_idents = collect_unit_idents(&fragment);
+    let located = |d: &GlslDecl| matches!(d, GlslDecl::GlobalVar(v) if v.qualifiers.storage == GlslStorage::Out && v.qualifiers.location.is_some());
+    if frag_outputs.len() > 1 && fragment.decls.iter().filter(|d| located(d)).count() != frag_outputs.len() {
+        return Err(GpuError::ShaderCompile("a fragment shader with several outputs must give each a layout location".into()));
+    }
     let uses_frag_color = fs_idents.contains(&"gl_FragColor");
     let uses_frag_data = fs_idents.contains(&"gl_FragData");
     let uses_frag_depth = fs_idents.contains(&"gl_FragDepth") || fs_idents.contains(&"gl_FragDepthEXT");
@@ -280,10 +482,37 @@ pub fn check_glsl_program(
     let uses_point_coord = fs_idents.contains(&"gl_PointCoord");
     let uses_vertex_id = vs_idents.contains(&"gl_VertexID");
     let uses_instance_id = vs_idents.contains(&"gl_InstanceID");
+    if frag_outputs.is_empty() {
+        (frag_output_mask, frag_output_kinds) = if uses_frag_data {
+            ((0..MAX_DRAW_BUFFERS).fold(0, |m, i| m | 1 << i), (0..MAX_DRAW_BUFFERS).fold(0, |m, i| m | 1 << (2 * i)))
+        } else if uses_frag_color || version == WebGlShaderVersion::Es100 {
+            (0b0001, 0b01)
+        } else {
+            (0, 0)
+        };
+    }
+    if version == WebGlShaderVersion::Es300 {
+        if uses_vertex_id {
+            refl_attribs.push(WebGlActiveAttrib {
+                name: "gl_VertexID".to_string(),
+                location: u32::MAX,
+                var_type: GpuShaderVarType::Int,
+                size: 1,
+            });
+        }
+        if uses_instance_id {
+            refl_attribs.push(WebGlActiveAttrib {
+                name: "gl_InstanceID".to_string(),
+                location: u32::MAX,
+                var_type: GpuShaderVarType::Int,
+                size: 1,
+            });
+        }
+    }
 
     if frag_outputs.is_empty() {
         if uses_frag_data {
-            for i in 0..4u32 {
+            for i in 0..MAX_DRAW_BUFFERS {
                 frag_outputs.push(CheckedFragOutput {
                     name: format!("gl_FragData_{i}"),
                     location: i,
@@ -302,13 +531,19 @@ pub fn check_glsl_program(
     // Loose uniforms & samplers merged across vertex + fragment
     let mut uniform_order: Vec<(String, GlslType)> = Vec::new();
     let mut uniform_seen: HashMap<String, GlslType> = HashMap::new();
-    for (unit, consts) in [(&vertex, &vs_consts), (&fragment, &fs_consts)] {
+    let mut vs_uniforms: std::collections::HashSet<&str> = std::collections::HashSet::new();
+    let mut fs_uniforms: std::collections::HashSet<&str> = std::collections::HashSet::new();
+    for (declared, unit, consts, smap) in [
+        (&mut vs_uniforms, &vertex, &vs_consts, &struct_map),
+        (&mut fs_uniforms, &fragment, &fs_consts, &fs_struct_map),
+    ] {
         for d in &unit.decls {
             if let GlslDecl::GlobalVar(v) = d {
                 if v.qualifiers.storage == GlslStorage::Uniform {
-                    let ty = resolve_type_spec(&v.ty, &struct_map, consts)?;
+                    let ty = resolve_type_spec(&v.ty, smap, consts)?;
+                    declared.insert(v.name.as_str());
                     if let Some(prev) = uniform_seen.get(&v.name) {
-                        if prev != &ty {
+                        if !struct_types_eq(prev, &ty, &structs) {
                             return Err(GpuError::ShaderCompile(format!(
                                 "uniform '{}' has mismatched types between vertex and fragment stages",
                                 v.name
@@ -321,6 +556,18 @@ pub fn check_glsl_program(
                 }
             }
         }
+    }
+
+    // A stage's own uniforms count against its limit; a name it uses may be its own local.
+    for (what, idents, declared) in [
+        ("vertex shader uniforms", &vs_idents, &vs_uniforms),
+        ("fragment shader uniforms", &fs_idents, &fs_uniforms),
+    ] {
+        let used: Vec<(&str, &GlslType)> = uniform_order.iter()
+            .filter(|(name, _)| declared.contains(&name.as_str()) && idents.contains(&name.as_str()))
+            .map(|(name, ty)| (name.as_str(), ty))
+            .collect();
+        crate::glsl_check_link::check_packing(what, &used, &structs, crate::glsl_check_link::WEBGL_MAX_UNIFORM_VECTORS)?;
     }
 
     let mut samplers = Vec::new();
@@ -342,7 +589,7 @@ pub fn check_glsl_program(
             };
             let slot = next_sampler_slot;
             next_sampler_slot += count;
-            let refl_name = if count > 1 { format!("{name}[0]") } else { name.clone() };
+            let refl_name = if matches!(ty, GlslType::Array(..)) { format!("{name}[0]") } else { name.clone() };
             refl_uniforms.push(WebGlActiveUniform {
                 name: refl_name,
                 location: next_loc,
@@ -357,7 +604,7 @@ pub fn check_glsl_program(
             next_loc += count as i32;
             samplers.push(CheckedSampler { name, slot, kind, array_len: count });
         } else {
-            let (sz, al) = std140_layout(&ty, &structs);
+            let (sz, al) = std140_layout_checked(&ty, &structs)?;
             ubo_cursor = round_up(ubo_cursor, al);
             let field_idx = loose_uniforms.len() as u32;
             reflect_uniform_members(
@@ -368,7 +615,7 @@ pub fn check_glsl_program(
                 &structs,
                 &mut next_loc,
                 &mut refl_uniforms,
-            );
+            )?;
             loose_uniforms.push(CheckedLooseUniform {
                 name,
                 field_idx,
@@ -400,23 +647,62 @@ pub fn check_glsl_program(
         ty: GlslType::Vec(2),
         byte_offset: frag_y_offset,
     });
-    ubo_cursor += 8;
-    let default_uniform_block_bytes = round_up(ubo_cursor, 16);
+    // Fragment Y transform (vec2), clip depth mode (int), and multi-draw index (int).
+    ubo_cursor += 16;
+    // Every sampler has a view row: signed extents for addressing and a mip count.
+    let texture_query_slots = next_sampler_slot;
+    let raster_offset = round_up(ubo_cursor, 16).checked_add(
+        texture_query_slots.checked_mul(16).ok_or_else(|| GpuError::ShaderCompile("sampler layout overflow".into()))?
+    ).ok_or_else(|| GpuError::ShaderCompile("uniform layout overflow".into()))?;
+    let raster_uniform_offset = raster.needs_row().then_some(raster_offset);
+    let default_uniform_block_bytes = raster_offset + if raster_uniform_offset.is_some() { 16 } else { 0 };
 
     // Named UBO blocks (ES 3.00)
-    let mut ubo_map: BTreeMap<String, usize> = BTreeMap::new();
+    let mut ubo_map: BTreeMap<String, (usize, Vec<(String, GlslType, Option<GlslPrec>, bool)>)> = BTreeMap::new();
     let mut ubos: Vec<CheckedUbo> = Vec::new();
     let mut refl_blocks: Vec<WebGlActiveUniformBlock> = Vec::new();
-    for (is_vs, unit, consts) in [(true, &vertex, &vs_consts), (false, &fragment, &fs_consts)] {
+    let mut ubo_snames: Vec<(String, usize)> = Vec::new();
+    for is_vs in [true, false] {
+        let (unit, consts, smap) = if is_vs { (&vertex, &vs_consts, &struct_map) } else { (&fragment, &fs_consts, &fs_struct_map) };
         for d in &unit.decls {
             if let GlslDecl::UniformBlock(ub) = d {
-                if let Some(&idx) = ubo_map.get(&ub.block_name) {
-                    if is_vs {
-                        ubos[idx].referenced_by_vertex = true;
-                        refl_blocks[idx].referenced_by_vertex = true;
-                    } else {
-                        ubos[idx].referenced_by_fragment = true;
-                        refl_blocks[idx].referenced_by_fragment = true;
+                let mut cur_sig = Vec::with_capacity(ub.fields.len());
+                for f in &ub.fields {
+                    let fty = resolve_type_spec(&f.ty, smap, consts)?;
+                    cur_sig.push((f.name.clone(), fty, f.prec, f.is_row_major));
+                }
+                let array_len = match &ub.array_len {
+                    Some(len) => Some(eval_const_i64(len, consts).filter(|n| (1..=4096).contains(n)).ok_or_else(|| {
+                        GpuError::ShaderCompile(format!("uniform block array '{}' needs a constant positive size", ub.block_name))
+                    })? as u32),
+                    None => None,
+                };
+                let elems = array_len.unwrap_or(1);
+                if let Some((idx, prev_sig)) = ubo_map.get(&ub.block_name) {
+                    let same = prev_sig.len() == cur_sig.len() && prev_sig.iter().zip(&cur_sig).all(|((na, ta, pa, ra), (nb, tb, pb, rb))| {
+                        na == nb && pa == pb && ra == rb && struct_types_eq(ta, tb, &structs)
+                    });
+                    if !same {
+                        return Err(GpuError::ShaderCompile(format!(
+                            "uniform block '{}' fields or qualifiers mismatch between vertex and fragment stages",
+                            ub.block_name
+                        )));
+                    }
+                    let idx = *idx;
+                    if ubos[idx].array_elem.map(|e| e.1) != array_len {
+                        return Err(GpuError::ShaderCompile(format!(
+                            "uniform block '{}' array size mismatch between vertex and fragment stages",
+                            ub.block_name
+                        )));
+                    }
+                    for idx in idx..idx + elems as usize {
+                        if is_vs {
+                            ubos[idx].referenced_by_vertex = true;
+                            refl_blocks[idx].referenced_by_vertex = true;
+                        } else {
+                            ubos[idx].referenced_by_fragment = true;
+                            refl_blocks[idx].referenced_by_fragment = true;
+                        }
                     }
                     continue;
                 }
@@ -431,9 +717,11 @@ pub fn check_glsl_program(
                 let mut off = 0u32;
                 let mut active_indices = Vec::new();
                 let block_idx = ubos.len() as u32;
-                for f in &ub.fields {
-                    let fty = resolve_type_spec(&f.ty, &struct_map, consts)?;
-                    let (sz, al) = std140_layout(&fty, &structs);
+                for (f, (_, fty, _, row_major)) in ub.fields.iter().zip(cur_sig.iter()) {
+                    let (sz, al) = match fty {
+                        GlslType::Mat(_, r) if *row_major => ((*r as u32) * 16, 16),
+                        _ => std140_layout_checked(fty, &structs)?,
+                    };
                     off = round_up(off, al);
                     let start_idx = refl_uniforms.len();
                     let prefix = match &ub.instance_name {
@@ -443,62 +731,95 @@ pub fn check_glsl_program(
                     let mut dummy_loc = -1;
                     reflect_uniform_members(
                         &prefix,
-                        &fty,
+                        fty,
                         off,
                         block_idx as i32,
                         &structs,
                         &mut dummy_loc,
                         &mut refl_uniforms,
-                    );
+                    )?;
                     for ui in start_idx..refl_uniforms.len() {
                         active_indices.push(ui as u32);
                     }
                     fields_ty.push((f.name.clone(), fty.clone()));
-                    fields_off.push((f.name.clone(), fty, off));
+                    fields_off.push((f.name.clone(), fty.clone(), off, *row_major));
                     off += sz;
                 }
                 let byte_size = round_up(off.max(16), 16);
                 let struct_idx = structs.len();
                 let sname = format!("_wgl_ubo_{}", ub.block_name);
                 structs.push(CheckedStruct { name: sname.clone(), fields: fields_ty });
-                struct_map.insert(sname, struct_idx);
-                let ubo_slot = ub.binding.unwrap_or(block_idx);
-                ubo_map.insert(ub.block_name.clone(), block_idx as usize);
-                ubos.push(CheckedUbo {
-                    block_name: ub.block_name.clone(),
-                    instance_name: ub.instance_name.clone(),
-                    ubo_slot,
-                    struct_idx,
-                    fields: fields_off,
-                    byte_size,
-                    referenced_by_vertex: is_vs,
-                    referenced_by_fragment: !is_vs,
-                });
-                refl_blocks.push(WebGlActiveUniformBlock {
-                    name: ub.block_name.clone(),
-                    index: block_idx,
-                    byte_size,
-                    ubo_slot,
-                    active_uniform_indices: active_indices,
-                    referenced_by_vertex: is_vs,
-                    referenced_by_fragment: !is_vs,
-                });
+                ubo_snames.push((sname, struct_idx));
+                ubo_map.insert(ub.block_name.clone(), (block_idx as usize, cur_sig));
+                for elem in 0..elems {
+                    let ubo_slot = ub.binding.unwrap_or(block_idx) + elem;
+                    let block_name = match array_len {
+                        Some(_) => format!("{}[{elem}]", ub.block_name),
+                        None => ub.block_name.clone(),
+                    };
+                    ubos.push(CheckedUbo {
+                        block_name: block_name.clone(),
+                        instance_name: ub.instance_name.clone(),
+                        ubo_slot,
+                        struct_idx,
+                        fields: fields_off.clone(),
+                        byte_size,
+                        referenced_by_vertex: is_vs,
+                        referenced_by_fragment: !is_vs,
+                        array_elem: array_len.map(|n| (elem, n)),
+                    });
+                    refl_blocks.push(WebGlActiveUniformBlock {
+                        name: block_name,
+                        index: block_idx + elem,
+                        byte_size,
+                        ubo_slot,
+                        active_uniform_indices: active_indices.clone(),
+                        referenced_by_vertex: is_vs,
+                        referenced_by_fragment: !is_vs,
+                    });
+                }
             }
         }
+    }
+    for (sname, struct_idx) in ubo_snames {
+        struct_map.insert(sname.clone(), struct_idx);
+        fs_struct_map.insert(sname, struct_idx);
     }
 
     // Validate local array & private memory caps across functions
     validate_function_memory(&vertex, &struct_map, &structs, &vs_consts, limits)?;
-    validate_function_memory(&fragment, &struct_map, &structs, &fs_consts, limits)?;
+    validate_function_memory(&fragment, &fs_struct_map, &structs, &fs_consts, limits)?;
+
+    if vs_idents.contains(&"gl_DepthRange") || fs_idents.contains(&"gl_DepthRange") {
+        for field in ["gl_DepthRange.near", "gl_DepthRange.far", "gl_DepthRange.diff"] {
+            refl_uniforms.push(WebGlActiveUniform {
+                name: field.to_string(),
+                location: -1,
+                var_type: GpuShaderVarType::Float,
+                size: 1,
+                byte_offset: 0,
+                array_stride: 0,
+                matrix_stride: 0,
+                block_index: -1,
+                sampler_slot: None,
+            });
+        }
+    }
 
     let reflection = WebGlProgramReflection {
         version,
         attributes: refl_attribs,
         uniforms: refl_uniforms,
         uniform_blocks: refl_blocks,
+        frag_outputs: refl_frag_outputs,
+        frag_output_mask,
+        frag_output_kinds,
+        vs_outputs: refl_vs_outputs,
+        has_flat_varyings: varyings.iter().any(|v| v.interp == IrInterp::Flat),
         default_uniform_block_bytes,
         rt_uniform_offset: Some(rt_offset),
         frag_y_uniform_offset: Some(frag_y_offset),
+        raster_uniform_offset,
         info_log: String::new(),
     };
 
@@ -506,18 +827,23 @@ pub fn check_glsl_program(
         version,
         structs,
         struct_map,
+        fs_struct_map,
         attributes,
         varyings,
         frag_outputs,
         uses_frag_color,
         uses_frag_data,
         uses_frag_depth,
+        depth_layout,
+        fs_draw_buffers_ext: false,
         uses_front_facing,
         uses_point_size,
         uses_point_coord,
         uses_vertex_id,
         uses_instance_id,
+        raster,
         loose_uniforms,
+        texture_query_slots,
         rt_field_idx,
         frag_y_field_idx,
         samplers,
@@ -528,419 +854,4 @@ pub fn check_glsl_program(
         fragment,
         reflection,
     })
-}
-
-fn find_free_slots(used: &mut [bool], count: u32) -> Result<u32, GpuError> {
-    let count = count.max(1) as usize;
-    'outer: for start in 0..=used.len().saturating_sub(count) {
-        for k in 0..count {
-            if used[start + k] {
-                continue 'outer;
-            }
-        }
-        for k in 0..count {
-            used[start + k] = true;
-        }
-        return Ok(start as u32);
-    }
-    Err(GpuError::ShaderCompile("shader exceeds maximum attribute/varying slots".into()))
-}
-
-fn collect_consts(unit: &GlslUnit, out: &mut HashMap<String, i64>) {
-    for d in &unit.decls {
-        if let GlslDecl::GlobalVar(v) = d {
-            if v.qualifiers.is_const {
-                if let Some(init) = &v.init {
-                    if let Some(val) = eval_const_i64(init, out) {
-                        out.insert(v.name.clone(), val);
-                    }
-                }
-            }
-        }
-    }
-}
-
-pub fn eval_const_i64(expr: &GlslExpr, consts: &HashMap<String, i64>) -> Option<i64> {
-    match &expr.kind {
-        GlslExprKind::IntLit(v) => Some(*v),
-        GlslExprKind::UintLit(v) => Some(*v as i64),
-        GlslExprKind::BoolLit(b) => Some(i64::from(*b)),
-        GlslExprKind::Ident(n) => consts.get(n).copied(),
-        GlslExprKind::Unary(op, inner) => {
-            let v = eval_const_i64(inner, consts)?;
-            match op {
-                GlslUnaryOp::Pos => Some(v),
-                GlslUnaryOp::Neg => Some(v.wrapping_neg()),
-                GlslUnaryOp::Not => Some(i64::from(v == 0)),
-                GlslUnaryOp::BitNot => Some(!v),
-                _ => None,
-            }
-        }
-        GlslExprKind::Binary(op, l, r) => {
-            let a = eval_const_i64(l, consts)?;
-            let b = eval_const_i64(r, consts)?;
-            Some(match op {
-                GlslBinOp::Add => a.wrapping_add(b),
-                GlslBinOp::Sub => a.wrapping_sub(b),
-                GlslBinOp::Mul => a.wrapping_mul(b),
-                GlslBinOp::Div if b != 0 => a.wrapping_div(b),
-                GlslBinOp::Rem if b != 0 => a.wrapping_rem(b),
-                GlslBinOp::Shl => a.wrapping_shl(b as u32),
-                GlslBinOp::Shr => a.wrapping_shr(b as u32),
-                GlslBinOp::BitAnd => a & b,
-                GlslBinOp::BitOr => a | b,
-                GlslBinOp::BitXor => a ^ b,
-                GlslBinOp::Lt => i64::from(a < b),
-                GlslBinOp::Le => i64::from(a <= b),
-                GlslBinOp::Gt => i64::from(a > b),
-                GlslBinOp::Ge => i64::from(a >= b),
-                GlslBinOp::Eq => i64::from(a == b),
-                GlslBinOp::Ne => i64::from(a != b),
-                GlslBinOp::And => i64::from(a != 0 && b != 0),
-                GlslBinOp::Or => i64::from(a != 0 || b != 0),
-                GlslBinOp::Xor => i64::from((a != 0) != (b != 0)),
-                _ => return None,
-            })
-        }
-        GlslExprKind::Ternary(c, t, f) => {
-            let cv = eval_const_i64(c, consts)?;
-            if cv != 0 { eval_const_i64(t, consts) } else { eval_const_i64(f, consts) }
-        }
-        GlslExprKind::Call { callee, args } if args.len() == 1 && matches!(callee.as_str(), "int" | "uint") => {
-            eval_const_i64(&args[0], consts)
-        }
-        _ => None,
-    }
-}
-
-fn collect_structs(
-    unit: &GlslUnit,
-    consts: &HashMap<String, i64>,
-    structs: &mut Vec<CheckedStruct>,
-    struct_map: &mut HashMap<String, usize>,
-    limits: &ShaderCompileLimits,
-) -> Result<(), GpuError> {
-    for d in &unit.decls {
-        if let GlslDecl::StructDef(sd) = d {
-            if struct_map.contains_key(&sd.name) {
-                continue;
-            }
-            if sd.fields.len() > limits.max_struct_fields {
-                return Err(GpuError::ShaderCompile(format!(
-                    "struct '{}' has {} fields, exceeding limit {}",
-                    sd.name,
-                    sd.fields.len(),
-                    limits.max_struct_fields
-                )));
-            }
-            let mut fields = Vec::with_capacity(sd.fields.len());
-            for f in &sd.fields {
-                let fty = resolve_type_spec(&f.ty, struct_map, consts)?;
-                fields.push((f.name.clone(), fty));
-            }
-            let idx = structs.len();
-            structs.push(CheckedStruct { name: sd.name.clone(), fields });
-            struct_map.insert(sd.name.clone(), idx);
-        }
-    }
-    Ok(())
-}
-
-pub fn resolve_base_type(base: &GlslBaseType, struct_map: &HashMap<String, usize>) -> Result<GlslType, GpuError> {
-    Ok(match base {
-        GlslBaseType::Void => GlslType::Void,
-        GlslBaseType::Bool => GlslType::Bool,
-        GlslBaseType::Int => GlslType::Int,
-        GlslBaseType::Uint => GlslType::Uint,
-        GlslBaseType::Float => GlslType::Float,
-        GlslBaseType::Vec(n) => GlslType::Vec(*n),
-        GlslBaseType::IVec(n) => GlslType::IVec(*n),
-        GlslBaseType::UVec(n) => GlslType::UVec(*n),
-        GlslBaseType::BVec(n) => GlslType::BVec(*n),
-        GlslBaseType::Mat(c, r) => GlslType::Mat(*c, *r),
-        GlslBaseType::Sampler2d => GlslType::Sampler(GlslSamplerKind::S2d),
-        GlslBaseType::SamplerCube => GlslType::Sampler(GlslSamplerKind::SCube),
-        GlslBaseType::Sampler3d => GlslType::Sampler(GlslSamplerKind::S3d),
-        GlslBaseType::Sampler2dArray => GlslType::Sampler(GlslSamplerKind::S2dArray),
-        GlslBaseType::Sampler2dShadow => GlslType::Sampler(GlslSamplerKind::S2dShadow),
-        GlslBaseType::SamplerCubeShadow => GlslType::Sampler(GlslSamplerKind::SCubeShadow),
-        GlslBaseType::Sampler2dArrayShadow => GlslType::Sampler(GlslSamplerKind::S2dArrayShadow),
-        GlslBaseType::ISampler2d => GlslType::Sampler(GlslSamplerKind::IS2d),
-        GlslBaseType::USampler2d => GlslType::Sampler(GlslSamplerKind::US2d),
-        GlslBaseType::ISampler3d => GlslType::Sampler(GlslSamplerKind::IS3d),
-        GlslBaseType::USampler3d => GlslType::Sampler(GlslSamplerKind::US3d),
-        GlslBaseType::ISampler2dArray => GlslType::Sampler(GlslSamplerKind::IS2dArray),
-        GlslBaseType::USampler2dArray => GlslType::Sampler(GlslSamplerKind::US2dArray),
-        GlslBaseType::Struct(name) => {
-            let idx = *struct_map
-                .get(name)
-                .ok_or_else(|| GpuError::ShaderCompile(format!("unknown struct type '{name}'")))?;
-            GlslType::Struct(idx)
-        }
-    })
-}
-
-pub fn resolve_type_spec(
-    spec: &GlslTypeSpec,
-    struct_map: &HashMap<String, usize>,
-    consts: &HashMap<String, i64>,
-) -> Result<GlslType, GpuError> {
-    let base = resolve_base_type(&spec.base, struct_map)?;
-    if let Some(len_expr) = &spec.array_len {
-        let len = eval_const_i64(len_expr, consts).ok_or_else(|| {
-            GpuError::ShaderCompile("GLSL array length must be a constant integer expression".into())
-        })?;
-        if len <= 0 || len > 4096 {
-            return Err(GpuError::ShaderCompile(format!("invalid GLSL array length {len}")));
-        }
-        Ok(GlslType::Array(Box::new(base), len as u32))
-    } else {
-        Ok(base)
-    }
-}
-
-pub fn std140_layout(ty: &GlslType, structs: &[CheckedStruct]) -> (u32, u32) {
-    match ty {
-        GlslType::Bool | GlslType::Int | GlslType::Uint | GlslType::Float => (4, 4),
-        GlslType::Vec(2) | GlslType::IVec(2) | GlslType::UVec(2) | GlslType::BVec(2) => (8, 8),
-        GlslType::Vec(3) | GlslType::IVec(3) | GlslType::UVec(3) | GlslType::BVec(3) => (12, 16),
-        GlslType::Vec(4) | GlslType::IVec(4) | GlslType::UVec(4) | GlslType::BVec(4) => (16, 16),
-        GlslType::Mat(c, _) => (*c as u32 * 16, 16),
-        GlslType::Array(elem, n) => {
-            let (es, ea) = std140_layout(elem, structs);
-            let align = ea.max(16);
-            let stride = round_up(es, align);
-            (stride * (*n).max(1), align)
-        }
-        GlslType::Struct(idx) => {
-            let mut off = 0u32;
-            let mut align = 16u32;
-            for (_, ft) in &structs[*idx].fields {
-                let (fs, fa) = std140_layout(ft, structs);
-                off = round_up(off, fa);
-                off += fs;
-                align = align.max(fa);
-            }
-            (round_up(off.max(16), align), align)
-        }
-        _ => (4, 4),
-    }
-}
-
-fn reflect_uniform_members(
-    prefix: &str,
-    ty: &GlslType,
-    base_offset: u32,
-    block_index: i32,
-    structs: &[CheckedStruct],
-    next_loc: &mut i32,
-    out: &mut Vec<WebGlActiveUniform>,
-) {
-    match ty {
-        GlslType::Struct(idx) => {
-            let mut off = base_offset;
-            for (fname, fty) in &structs[*idx].fields {
-                let (fs, fa) = std140_layout(fty, structs);
-                off = round_up(off, fa);
-                let name = format!("{prefix}.{fname}");
-                reflect_uniform_members(&name, fty, off, block_index, structs, next_loc, out);
-                off += fs;
-            }
-        }
-        GlslType::Array(elem, count) => {
-            let (es, ea) = std140_layout(elem, structs);
-            let stride = round_up(es, ea.max(16));
-            if matches!(elem.as_ref(), GlslType::Struct(_) | GlslType::Array(..)) {
-                for i in 0..*count {
-                    let elem_name = format!("{prefix}[{i}]");
-                    reflect_uniform_members(
-                        &elem_name,
-                        elem,
-                        base_offset + i * stride,
-                        block_index,
-                        structs,
-                        next_loc,
-                        out,
-                    );
-                }
-            } else if let Some(vt) = elem.to_var_type() {
-                let loc = if block_index < 0 {
-                    let l = *next_loc;
-                    *next_loc += *count as i32;
-                    l
-                } else {
-                    -1
-                };
-                let matrix_stride = if matches!(elem.as_ref(), GlslType::Mat(..)) { 16 } else { 0 };
-                out.push(WebGlActiveUniform {
-                    name: format!("{prefix}[0]"),
-                    location: loc,
-                    var_type: vt,
-                    size: *count,
-                    byte_offset: base_offset,
-                    array_stride: stride,
-                    matrix_stride,
-                    block_index,
-                    sampler_slot: None,
-                });
-            }
-        }
-        _ => {
-            if let Some(vt) = ty.to_var_type() {
-                let loc = if block_index < 0 {
-                    let l = *next_loc;
-                    *next_loc += 1;
-                    l
-                } else {
-                    -1
-                };
-                let matrix_stride = if matches!(ty, GlslType::Mat(..)) { 16 } else { 0 };
-                out.push(WebGlActiveUniform {
-                    name: prefix.to_string(),
-                    location: loc,
-                    var_type: vt,
-                    size: 1,
-                    byte_offset: base_offset,
-                    array_stride: 0,
-                    matrix_stride,
-                    block_index,
-                    sampler_slot: None,
-                });
-            }
-        }
-    }
-}
-
-fn validate_function_memory(
-    unit: &GlslUnit,
-    struct_map: &HashMap<String, usize>,
-    structs: &[CheckedStruct],
-    consts: &HashMap<String, i64>,
-    limits: &ShaderCompileLimits,
-) -> Result<(), GpuError> {
-    for d in &unit.decls {
-        if let GlslDecl::Function(func) = d {
-            if let Some(body) = &func.body {
-                let mut total = 0usize;
-                check_stmts_mem(body, struct_map, structs, consts, limits, &mut total)?;
-            }
-        }
-    }
-    Ok(())
-}
-
-fn check_stmts_mem(
-    stmts: &[GlslStmt],
-    struct_map: &HashMap<String, usize>,
-    structs: &[CheckedStruct],
-    consts: &HashMap<String, i64>,
-    limits: &ShaderCompileLimits,
-    total: &mut usize,
-) -> Result<(), GpuError> {
-    for s in stmts {
-        match s {
-            GlslStmt::VarDecl(vars) => {
-                for v in vars {
-                    if let Ok(ty) = resolve_type_spec(&v.ty, struct_map, consts) {
-                        let (sz, _) = std140_layout(&ty, structs);
-                        let sz = sz as usize;
-                        if matches!(ty, GlslType::Array(..)) && sz > limits.max_local_array_bytes {
-                            return Err(GpuError::ShaderCompile(format!(
-                                "local array '{}' size {sz} exceeds limit {}",
-                                v.name, limits.max_local_array_bytes
-                            )));
-                        }
-                        *total = total.saturating_add(sz);
-                        if *total > limits.max_private_memory_bytes {
-                            return Err(GpuError::ShaderCompile(format!(
-                                "function private memory {total} exceeds limit {}",
-                                limits.max_private_memory_bytes
-                            )));
-                        }
-                    }
-                }
-            }
-            GlslStmt::Block(b) => check_stmts_mem(b, struct_map, structs, consts, limits, total)?,
-            GlslStmt::If { then_br, else_br, .. } => {
-                check_stmts_mem(std::slice::from_ref(then_br.as_ref()), struct_map, structs, consts, limits, total)?;
-                if let Some(eb) = else_br { check_stmts_mem(std::slice::from_ref(eb.as_ref()), struct_map, structs, consts, limits, total)?; }
-            }
-            GlslStmt::For { init, body, .. } => {
-                if let Some(i) = init { check_stmts_mem(std::slice::from_ref(i.as_ref()), struct_map, structs, consts, limits, total)?; }
-                check_stmts_mem(std::slice::from_ref(body.as_ref()), struct_map, structs, consts, limits, total)?;
-            }
-            GlslStmt::While { body, .. } | GlslStmt::DoWhile { body, .. } => {
-                check_stmts_mem(std::slice::from_ref(body.as_ref()), struct_map, structs, consts, limits, total)?;
-            }
-            GlslStmt::Switch { cases, .. } => {
-                for c in cases { check_stmts_mem(&c.stmts, struct_map, structs, consts, limits, total)?; }
-            }
-            _ => {}
-        }
-    }
-    Ok(())
-}
-
-fn collect_unit_idents(unit: &GlslUnit) -> Vec<&str> {
-    let mut out = Vec::new();
-    for d in &unit.decls {
-        if let GlslDecl::Function(f) = d {
-            if let Some(body) = &f.body { collect_stmt_idents(body, &mut out); }
-        }
-    }
-    out
-}
-
-fn collect_stmt_idents<'a>(stmts: &'a [GlslStmt], out: &mut Vec<&'a str>) {
-    for s in stmts {
-        match s {
-            GlslStmt::Block(b) => collect_stmt_idents(b, out),
-            GlslStmt::VarDecl(vars) => {
-                for v in vars { if let Some(e) = &v.init { collect_expr_idents(e, out); } }
-            }
-            GlslStmt::Expr(e) | GlslStmt::Return(Some(e)) => collect_expr_idents(e, out),
-            GlslStmt::If { cond, then_br, else_br } => {
-                collect_expr_idents(cond, out);
-                collect_stmt_idents(std::slice::from_ref(then_br.as_ref()), out);
-                if let Some(eb) = else_br { collect_stmt_idents(std::slice::from_ref(eb.as_ref()), out); }
-            }
-            GlslStmt::For { init, cond, step, body } => {
-                if let Some(i) = init { collect_stmt_idents(std::slice::from_ref(i.as_ref()), out); }
-                if let Some(c) = cond { collect_expr_idents(c, out); }
-                if let Some(st) = step { collect_expr_idents(st, out); }
-                collect_stmt_idents(std::slice::from_ref(body.as_ref()), out);
-            }
-            GlslStmt::While { cond, body } | GlslStmt::DoWhile { body, cond } => {
-                collect_expr_idents(cond, out);
-                collect_stmt_idents(std::slice::from_ref(body.as_ref()), out);
-            }
-            GlslStmt::Switch { expr, cases } => {
-                collect_expr_idents(expr, out);
-                for c in cases { collect_stmt_idents(&c.stmts, out); }
-            }
-            _ => {}
-        }
-    }
-}
-
-fn collect_expr_idents<'a>(expr: &'a GlslExpr, out: &mut Vec<&'a str>) {
-    match &expr.kind {
-        GlslExprKind::Ident(s) => out.push(s.as_str()),
-        GlslExprKind::Unary(_, a) | GlslExprKind::Field(a, _) => collect_expr_idents(a, out),
-        GlslExprKind::Binary(_, a, b) | GlslExprKind::Assign(_, a, b)
-        | GlslExprKind::Comma(a, b) | GlslExprKind::Index(a, b) => {
-            collect_expr_idents(a, out); collect_expr_idents(b, out);
-        }
-        GlslExprKind::Ternary(c, t, f) => {
-            collect_expr_idents(c, out); collect_expr_idents(t, out); collect_expr_idents(f, out);
-        }
-        GlslExprKind::Call { args, .. } | GlslExprKind::ArrayCtor { args, .. } => {
-            for a in args { collect_expr_idents(a, out); }
-        }
-        GlslExprKind::MethodCall { receiver, args, .. } => {
-            collect_expr_idents(receiver, out);
-            for a in args { collect_expr_idents(a, out); }
-        }
-        _ => {}
-    }
 }

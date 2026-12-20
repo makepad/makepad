@@ -3,17 +3,18 @@
 //! the last thing painted under it.
 
 use crate::effects::{node_paint_transform, sticky_offset, transform_reference_box};
+use crate::border_shape::Shaped;
 use crate::painter::{effective_scroll_offset, line_clamp_float_clip, overflow_clip};
 use crate::spatial::{node_clips_overflow, PaintIndex, StackingEntry, FLAG_FIXED_SUBTREE, FLAG_FLOAT_SUBTREE, FLAG_STICKY};
 use crate::inline_tree::{assign_members, group_of, merge_later, own_decor, split_nested, Ancestry, Chains, Later};
 use crate::stacking::{
     build_ops, has_inline_effects, is_context, is_flex_or_grid, is_float, is_hoisted,
-    is_hoisted_inline, is_viewport_fixed, line_clamp_float_owner, z_of, Op,
+    is_hoisted_inline, is_viewport_fixed, line_clamp_float_owner, unclipped_legend, z_of, Op,
 };
 use makepad_web_css::{ComputedStyle, Cursor, PointerEvents, Visibility};
 use makepad_web_layout::{LayoutNodeId, LineItem, PaintContent, PaintNode, PaintableTree};
 use makepad_web_types::{CursorKind, DisplayItem, Point, Rect};
-use std::collections::HashMap;
+use makepad_web_css::FastMap;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct HitResult {
@@ -33,11 +34,38 @@ fn hittable(style: &ComputedStyle) -> bool {
 }
 
 /// CSS Backgrounds 3 §5.3: outside the border edge's corner curve, a box takes no pointer events.
+/// A `border-shape` replaces the corners: the box is hit inside its outer edge.
 fn border_box_hit(n: &PaintNode, p: Point) -> bool {
-    if !n.border_box.contains(p) { return false; }
-    let r = crate::background::radii(&n.style, n.border_box);
+    if let Some(shape) = Shaped::of(&n.style, n.border_box, n.content_rect()) {
+        return shape.contains(p);
+    }
+    corner_hit(&n.style, n.border_box, p)
+}
+
+// Inline decoration pieces have their own physical border rect and corner
+// styles. Only the exposed edges of a sliced box retain their curves.
+fn corner_hit(style: &ComputedStyle, rect: Rect, p: Point) -> bool {
+    if !rect.contains(p) { return false; }
+    if let Some(shape) = crate::corner_shape::Shaped::of(style, rect) {
+        return shape.contains(rect, p);
+    }
+    let r = crate::background::radii(style, rect);
     (r.tl <= 0.0 && r.tr <= 0.0 && r.br <= 0.0 && r.bl <= 0.0)
-        || crate::rounded_rect_sdf(p, n.border_box, r) <= 0.0
+        || crate::rounded_rect_sdf(p, rect, r) <= 0.0
+}
+
+fn inside_overflow_clip(n: &PaintNode, p: Point) -> bool {
+    let (rect, radii) = overflow_clip(n);
+    // As painted: a `border-shape` clips both axes to its inner edge.
+    if rect.width < 1.0e6 && rect.height < 1.0e6 {
+        if let Some(shape) = Shaped::of(&n.style, n.border_box, n.content_rect()) {
+            return shape.inner_contains(p);
+        }
+        if let Some(shape) = crate::corner_shape::Shaped::of(&n.style, n.border_box) {
+            return shape.contains(rect, p);
+        }
+    }
+    rect.contains(p) && crate::rounded_rect_sdf(p, rect, radii) <= 0.0
 }
 
 /// True when a hit at `depth` paints over one at `old`: always, unless both are planes of the
@@ -56,9 +84,33 @@ fn nearer(depth: Option<(usize, f64)>, old: Option<(usize, f64)>) -> bool {
 ///
 /// Cost: one walk of the tree per call.
 pub fn hit_test(tree: &PaintableTree, point: Point) -> Option<HitResult> {
+    hit_test_walk(tree, point, None)
+}
+
+/// Elements a hit test passes over, as if they had `pointer-events: none`.
+type Exclude<'a> = Option<&'a mut dyn FnMut(LayoutNodeId) -> bool>;
+
+/// The element a box stands for and that element's box: an anonymous box stands for the
+/// element that holds it.
+fn element_of(tree: &PaintableTree, mut index: usize) -> Option<(usize, LayoutNodeId)> {
+    loop {
+        let n = &tree.nodes[index];
+        match (n.id, n.parent) {
+            (Some(id), _) => return Some((index, id)),
+            (None, Some(parent)) => index = parent,
+            (None, None) => return None,
+        }
+    }
+}
+
+fn hit_test_walk(tree: &PaintableTree, point: Point, mut exclude: Exclude<'_>) -> Option<HitResult> {
     if !(0.0..tree.viewport.width).contains(&point.x) || !(0.0..tree.viewport.height).contains(&point.y) {
         return None;
     }
+    let mut kept = |i: usize| match exclude.as_mut() {
+        Some(exclude) => !element_of(tree, i).is_some_and(|(_, id)| exclude(id)),
+        None => true,
+    };
     // The point in the coordinates of what is being painted, and whether
     // it is inside every open clip.
     let (mut p, mut inside) = (point, true);
@@ -105,8 +157,7 @@ pub fn hit_test(tree: &PaintableTree, point: Point) -> Option<HitResult> {
             }
             Op::PushClip(i) => {
                 saved.push((p, inside, depth, scene));
-                let (rect, radii) = crate::painter::overflow_clip(&tree.nodes[i]);
-                inside &= rect.contains(p) && crate::rounded_rect_sdf(p, rect, radii) <= 0.0;
+                inside &= inside_overflow_clip(&tree.nodes[i], p);
             }
             Op::PushLineClampFloatClip(i) => {
                 saved.push((p, inside, depth, scene));
@@ -151,7 +202,7 @@ pub fn hit_test(tree: &PaintableTree, point: Point) -> Option<HitResult> {
             Op::Decor(i) | Op::Content(i) => {
                 let n = &tree.nodes[i];
                 if inside && hittable(&n.style) && border_box_hit(n, p) {
-                    if nearer(depth, hit_depth) {
+                    if nearer(depth, hit_depth) && kept(i) {
                         hit = Some((i, None, p));
                         hit_depth = depth;
                     }
@@ -159,37 +210,35 @@ pub fn hit_test(tree: &PaintableTree, point: Point) -> Option<HitResult> {
             }
             Op::InlineDecor { block, line, item } => {
                 if let LineItem::InlineBox { node, rect } = &tree.nodes[block].lines[line].items[item] {
-                    if inside && hittable(&tree.nodes[*node].style) && rect.contains(p) {
-                        if nearer(depth, hit_depth) {
+                    let style = &tree.nodes[*node].style;
+                    if inside && hittable(style) && corner_hit(style, *rect, p) && nearer(depth, hit_depth) && kept(*node) {
                         hit = Some((*node, None, p));
                         hit_depth = depth;
-                    }
                     }
                 }
             }
             Op::Text { block, line, item } => {
                 if let LineItem::Text(t) = &tree.nodes[block].lines[line].items[item] {
                     if inside && hittable(&tree.nodes[t.owner].style) && t.rect.contains(p) {
-                        if nearer(depth, hit_depth) {
+                        if nearer(depth, hit_depth) && kept(t.owner) {
                         hit = Some((t.owner, t.node, p));
                         hit_depth = depth;
                     }
                     }
                 }
             }
-            Op::Marker(_) | Op::Outline { .. } | Op::TableEdges(_) | Op::ExtendInlineMask { .. } => {}
+            Op::Marker(i) => {
+                let n = &tree.nodes[i];
+                if inside && hittable(&n.style) && n.marker_rect().is_some_and(|r| r.contains(p)) && nearer(depth, hit_depth) && kept(i) {
+                    hit = Some((i, None, p));
+                    hit_depth = depth;
+                }
+            }
+            Op::Scrollbars(_) | Op::Outline { .. } | Op::TableEdges(_) | Op::ExtendInlineMask { .. } => {}
         }
     }
-    let (mut index, text_node, at) = hit?;
-    // An anonymous box stands for the element that holds it.
-    let node = loop {
-        let n = &tree.nodes[index];
-        match (n.id, n.parent) {
-            (Some(id), _) => break id,
-            (None, Some(parent)) => index = parent,
-            (None, None) => return None,
-        }
-    };
+    let (index, text_node, at) = hit?;
+    let (index, node) = element_of(tree, index)?;
     let n = &tree.nodes[index];
     let cursor = match n.style.inherited.cursor {
         Cursor::Auto if text_node.is_some() => CursorKind::Text,
@@ -213,9 +262,25 @@ struct HitWalker<'a> {
     tree: &'a PaintableTree,
     index: &'a PaintIndex,
     hit: Option<(usize, Option<LayoutNodeId>, Point)>,
+    scene: Option<(usize, Point)>,
+    depth: Option<(usize, f64)>,
+    hit_depth: Option<(usize, f64)>,
+    exclude: Exclude<'a>,
 }
 
 impl<'a> HitWalker<'a> {
+    fn excluded(&mut self, i: usize) -> bool {
+        let tree = self.tree;
+        self.exclude.as_mut().is_some_and(|exclude| element_of(tree, i).is_some_and(|(_, id)| exclude(id)))
+    }
+
+    fn record(&mut self, i: usize, text: Option<LayoutNodeId>, p: Point) {
+        if nearer(self.depth, self.hit_depth) && !self.excluded(i) {
+            self.hit = Some((i, text, p));
+            self.hit_depth = self.depth;
+        }
+    }
+
     #[inline]
     fn may_hit_node(&self, i: usize, p: Point) -> bool {
         (self.index.flags[i] & FLAG_FIXED_SUBTREE) != 0 || self.index.subtree_bounds[i].contains_point(p)
@@ -226,8 +291,7 @@ impl<'a> HitWalker<'a> {
         if !node_clips_overflow(i, n) {
             return Some(p);
         }
-        let (rect, radii) = overflow_clip(n);
-        if !(rect.contains(p) && crate::rounded_rect_sdf(p, rect, radii) <= 0.0) {
+        if !inside_overflow_clip(n, p) {
             return None;
         }
         let max = n.max_scroll();
@@ -295,17 +359,22 @@ impl<'a> HitWalker<'a> {
         if !n.lines.is_empty() || is_flex_or_grid(n.style.box_style.display) {
             return;
         }
+        let legend = unclipped_legend(self.tree, i);
         self.visit_children(i, p, |s, c| {
             if s.tree.nodes[c].content == PaintContent::Inline
                 || is_hoisted(s.tree, c)
                 || is_float(s.tree, c)
+                || legend == Some(c)
                 || !s.may_hit_node(c, p)
             {
                 return;
             }
             let cn = &s.tree.nodes[c];
             if hittable(&cn.style) && border_box_hit(cn, p) {
-                s.hit = Some((c, None, p));
+                s.record(c, None, p);
+            }
+            if let Some(legend) = unclipped_legend(s.tree, c) {
+                s.paint(legend, false, &[], p);
             }
             if let Some(cp) = s.clip_pass(c, p) {
                 s.block_decor(c, cp);
@@ -320,8 +389,9 @@ impl<'a> HitWalker<'a> {
             return;
         }
         let has_lines = !self.tree.nodes[i].lines.is_empty();
+        let legend = unclipped_legend(self.tree, i);
         self.visit_children(i, p, |s, c| {
-            if is_hoisted(s.tree, c) || !s.may_hit_node(c, p) {
+            if is_hoisted(s.tree, c) || legend == Some(c) || !s.may_hit_node(c, p) {
                 return;
             }
             if is_float(s.tree, c) {
@@ -342,13 +412,14 @@ impl<'a> HitWalker<'a> {
     fn hit_line_item(&mut self, block: usize, line: usize, item: usize, p: Point) {
         match &self.tree.nodes[block].lines[line].items[item] {
             LineItem::InlineBox { node, rect } => {
-                if hittable(&self.tree.nodes[*node].style) && rect.contains(p) {
-                    self.hit = Some((*node, None, p));
+                let style = &self.tree.nodes[*node].style;
+                if hittable(style) && corner_hit(style, *rect, p) {
+                    self.record(*node, None, p);
                 }
             }
             LineItem::Text(t) => {
                 if hittable(&self.tree.nodes[t.owner].style) && t.rect.contains(p) {
-                    self.hit = Some((t.owner, t.node, p));
+                    self.record(t.owner, t.node, p);
                 }
             }
             LineItem::Atomic { node } => {
@@ -457,9 +528,12 @@ impl<'a> HitWalker<'a> {
 
     fn inline_content(&mut self, i: usize, p: Point) {
         let n = &self.tree.nodes[i];
+        if n.marker_rect().is_some_and(|r| r.contains(p)) && hittable(&n.style) {
+            self.record(i, None, p);
+        }
         if !matches!(n.content, PaintContent::Box | PaintContent::Inline) {
             if hittable(&n.style) && border_box_hit(n, p) {
-                self.hit = Some((i, None, p));
+                self.record(i, None, p);
             }
         }
         if !n.lines.is_empty() {
@@ -491,7 +565,7 @@ impl<'a> HitWalker<'a> {
                 let chains = self.effect_chains(i);
                 let tree = self.tree;
                 let mut item_group: Vec<Vec<Option<usize>>> = Vec::with_capacity(chains.len());
-                let mut group_items: HashMap<usize, Vec<(usize, usize)>> = HashMap::new();
+                let mut group_items: FastMap<usize, Vec<(usize, usize)>> = FastMap::default();
                 for (line, l) in chains.iter().enumerate() {
                     let groups = l.iter().enumerate().map(|(item, c)| {
                         let g = group_of(tree, c);
@@ -502,7 +576,7 @@ impl<'a> HitWalker<'a> {
                     }).collect();
                     item_group.push(groups);
                 }
-                let mut emitted = HashMap::<usize, bool>::new();
+                let mut emitted = FastMap::<usize, bool>::default();
                 for (line, l) in n.lines.iter().enumerate() {
                     for item in 0..l.items.len() {
                         match item_group[line][item] {
@@ -520,10 +594,11 @@ impl<'a> HitWalker<'a> {
             }
             return;
         }
+        let legend = unclipped_legend(self.tree, i);
         if is_flex_or_grid(n.style.box_style.display) {
             if let Some(ordered) = self.index.flex_order.get(&i) {
                 for &c in ordered {
-                    if self.may_hit_node(c, p) {
+                    if legend != Some(c) && self.may_hit_node(c, p) {
                         self.paint(c, false, &[], p);
                     }
                 }
@@ -531,6 +606,7 @@ impl<'a> HitWalker<'a> {
                 self.visit_children(i, p, |s, c| {
                     if s.tree.nodes[c].content != PaintContent::Inline
                         && !is_hoisted(s.tree, c)
+                        && legend != Some(c)
                         && s.may_hit_node(c, p)
                     {
                         s.paint(c, false, &[], p);
@@ -543,6 +619,7 @@ impl<'a> HitWalker<'a> {
             if s.tree.nodes[c].content == PaintContent::Inline
                 || is_hoisted(s.tree, c)
                 || is_float(s.tree, c)
+                || legend == Some(c)
                 || !s.may_hit_node(c, p)
             {
                 return;
@@ -565,7 +642,7 @@ impl<'a> HitWalker<'a> {
                 }
                 break;
             }
-            if self.tree.nodes[child].stacking_parent == Some(root) {
+            if self.tree.nodes[child].stacking_parent() == Some(root) {
                 break;
             }
             chain.push(a);
@@ -587,7 +664,7 @@ impl<'a> HitWalker<'a> {
         }
         if is_hoisted_inline(self.tree, c) {
             self.hit_hoisted_inline(c, cp);
-        } else if self.may_hit_node(c, cp) {
+        } else if (self.scene.is_some() && self.index.plane_role(c).plane) || self.may_hit_node(c, cp) {
             self.paint(c, real, &[], cp);
         }
     }
@@ -609,7 +686,13 @@ impl<'a> HitWalker<'a> {
         if range.is_empty() {
             return;
         }
-        if let Some(bvh) = bvh {
+        // A shared scene mixes flat bounds in the parent's plane with
+        // projected bounds in scene space. Its planes must compete by depth.
+        if self.scene.is_some() {
+            for idx in range {
+                self.paint_hoisted(root, entry.hoisted[idx], shared_clip, extra_clips, p);
+            }
+        } else if let Some(bvh) = bvh {
             bvh.visit_y(p.y, p.y, |local| {
                 let idx = range.start + local;
                 if entry.hoisted_bounds[idx].contains_point(p) {
@@ -628,17 +711,32 @@ impl<'a> HitWalker<'a> {
     fn paint(&mut self, i: usize, real: bool, extra_clips: &[usize], mut p: Point) {
         let n = &self.tree.nodes[i];
         let bs = &n.style.box_style;
-        if (bs.backface_hidden && bs.backface_culled(transform_reference_box(n)))
+        let role = self.index.plane_role(i);
+        let anchored = crate::anchor_scroll::is_anchored(n);
+        if (!role.plane && bs.fx.backface_hidden && bs.backface_culled(transform_reference_box(n)))
             || crate::effects::is_singular_3d_transform(n)
+            || (anchored && crate::anchor_scroll::hidden(self.tree, i))
         {
             return;
         }
         if i != 0 && is_viewport_fixed(self.tree, i) {
             p = Point::new(p.x - self.tree.viewport_scroll.x, p.y - self.tree.viewport_scroll.y);
         }
-        if (self.index.flags[i] & FLAG_STICKY) != 0 {
+        if (self.index.flags[i] & FLAG_STICKY) != 0 || anchored {
             let s = sticky_offset(self.tree, i);
             p = Point::new(p.x - s.x, p.y - s.y);
+        }
+        if role.plane {
+            let (id, at) = if role.scene_root { (i, p) } else {
+                let Some(scene) = self.scene else { return };
+                scene
+            };
+            let Some((local, z)) = crate::software::transform_3d::hit_plane(self.tree, i, at) else { return };
+            let scene = self.scene.replace((id, at));
+            let depth = self.depth.replace((id, z));
+            self.paint_contents(i, real, extra_clips, local);
+            (self.scene, self.depth) = (scene, depth);
+            return;
         }
         if let Some(m) = node_paint_transform(n) {
             match makepad_web_css::invert_affine(m) {
@@ -646,15 +744,27 @@ impl<'a> HitWalker<'a> {
                 None => return,
             }
         }
-        if crate::software::svg_defs_bridge::has_clip(bs) {
+        self.paint_contents(i, real, extra_clips, p);
+    }
+
+    fn paint_contents(&mut self, i: usize, real: bool, extra_clips: &[usize], p: Point) {
+        let n = &self.tree.nodes[i];
+        if crate::software::svg_defs_bridge::has_clip(&n.style.box_style) {
             if !self.clip_path_contains(i, n.border_box, p) {
                 return;
             }
         }
         if let Some(dp) = self.apply_ancestor_clips(usize::MAX, extra_clips, p) {
             if hittable(&n.style) && border_box_hit(n, dp) {
-                self.hit = Some((i, None, dp));
+                self.record(i, None, dp);
             }
+        }
+        // Containment 2 §4: skipped contents do not respond to hit-testing.
+        if crate::skips_node_contents(n) {
+            return;
+        }
+        if let Some(legend) = unclipped_legend(self.tree, i) {
+            self.paint(legend, false, &[], p);
         }
         let shared_clip = (!real || !self.index.reparented.contains_key(&i)) && extra_clips.is_empty();
         let p_in = if shared_clip {
@@ -686,27 +796,34 @@ impl<'a> HitWalker<'a> {
     }
 }
 
-/// Spatial-index accelerated hit test: O(log N + depth), zero `Vec<Op>` allocation.
+/// Spatial-index accelerated hit test: O(log N + depth + planes in hit scenes),
+/// zero `Vec<Op>` allocation.
 /// Returns the exact same `HitResult` as [`hit_test`].
 pub fn hit_test_indexed(tree: &PaintableTree, index: &PaintIndex, point: Point) -> Option<HitResult> {
+    hit_test_indexed_with(tree, index, point, None)
+}
+
+/// [`hit_test_indexed`], passing over every element `exclude` names as if it had
+/// `pointer-events: none`: what lies under the things a caller has already found, with no
+/// copy of the tree made to take them out.
+pub fn hit_test_excluding<'a>(
+    tree: &'a PaintableTree, index: &'a PaintIndex, point: Point, exclude: &'a mut dyn FnMut(LayoutNodeId) -> bool,
+) -> Option<HitResult> {
+    hit_test_indexed_with(tree, index, point, Some(exclude))
+}
+
+fn hit_test_indexed_with<'a>(tree: &'a PaintableTree, index: &'a PaintIndex, point: Point, exclude: Exclude<'a>) -> Option<HitResult> {
     if !(0.0..tree.viewport.width).contains(&point.x) || !(0.0..tree.viewport.height).contains(&point.y) {
         return None;
     }
-    if tree.nodes.is_empty() || index.node_count != tree.nodes.len() || index.has_3d {
-        return hit_test(tree, point);
+    if tree.nodes.is_empty() || index.node_count != tree.nodes.len() {
+        return hit_test_walk(tree, point, exclude);
     }
     let doc_point = Point::new(point.x + tree.viewport_scroll.x, point.y + tree.viewport_scroll.y);
-    let mut walker = HitWalker { tree, index, hit: None };
+    let mut walker = HitWalker { tree, index, hit: None, scene: None, depth: None, hit_depth: None, exclude };
     walker.paint(0, true, &[], doc_point);
-    let (mut idx, text_node, at) = walker.hit?;
-    let node = loop {
-        let n = &tree.nodes[idx];
-        match (n.id, n.parent) {
-            (Some(id), _) => break id,
-            (None, Some(parent)) => idx = parent,
-            (None, None) => return None,
-        }
-    };
+    let (idx, text_node, at) = walker.hit?;
+    let (idx, node) = element_of(tree, idx)?;
     let n = &tree.nodes[idx];
     let cursor = match n.style.inherited.cursor {
         Cursor::Auto if text_node.is_some() => CursorKind::Text,
@@ -734,11 +851,53 @@ mod tests {
     use makepad_web_types::{FixedTextMeasurer, Size};
 
     #[test]
+    fn sliced_inline_hits_square_breaks_and_rounded_ends() {
+        use std::sync::Arc;
+        for mode in ["horizontal-tb", "vertical-lr", "vertical-rl", "sideways-lr"] {
+            let mut style = ComputedStyle::default();
+            let inherited = Arc::make_mut(&mut style.inherited);
+            inherited.line_height = makepad_web_css::LineHeight::Px(48.);
+            let ext = inherited.ext.get_or_insert_with(Default::default);
+            Arc::make_mut(ext).set_extra(makepad_web_css::PropId::WritingMode, Some(mode.into()));
+            let mut block = style.anonymous_block();
+            block.box_style.height = LengthOrAuto::px(120.);
+            let br = LayoutInputNode::element(4, "br", style.clone(), vec![]);
+            for side in 0..4 {
+                *style.box_style.padding.side_mut(side) = LengthPercentage::Px(8.);
+                style.box_style.paint_mut().border_radius[side] = LengthPercentage::Px(12.);
+            }
+            let span = LayoutInputNode::element(2, "span", style, vec![
+                LayoutInputNode::text(3, "abc"), br, LayoutInputNode::text(5, "xyz"),
+            ]);
+            let root = LayoutInputNode::element(1, "div", block, vec![span]);
+            let tree = compute_layout(&root, Size::new(120.,120.), &mut FixedTextMeasurer);
+            let index = PaintIndex::build(&tree);
+            let lines = &tree.root().unwrap().lines;
+            assert_eq!(lines.len(), 2);
+            for (i, line) in lines.iter().enumerate() {
+                let rect = line.items.iter().find_map(|it| match it {
+                    LineItem::InlineBox { rect, .. } => Some(*rect),
+                    _ => None,
+                }).unwrap();
+                for end in [false, true] {
+                    let p = if mode == "horizontal-tb" {
+                        Point::new(if end { rect.right() - 1. } else { rect.x + 1. }, rect.y + 1.)
+                    } else {
+                        Point::new(rect.x + 1., if end ^ (mode == "sideways-lr") { rect.bottom() - 1. } else { rect.y + 1. })
+                    };
+                    let expected = if end == (i == 1) { LayoutNodeId(1) } else { LayoutNodeId(2) };
+                    assert_eq!(hit_test(&tree, p).unwrap().node, expected, "{mode} line {i} end {end}");
+                    assert_eq!(hit_test_indexed(&tree, &index, p).unwrap().node, expected, "{mode} line {i} end {end}");
+                }
+            }
+        }
+    }
+
+    #[test]
     fn circle_clip_hits_inside_and_misses_outside() {
         let path = ClipPath::Circle { r: ShapeRadius::Length(LengthPercentage::Percent(25.)),
             at: BackgroundPosition { x: LengthPercentage::Percent(50.), y: LengthPercentage::Percent(50.) } };
-        let bs = BoxStyle { display: Display::Block, width: LengthOrAuto::px(80.),
-            height: LengthOrAuto::px(60.), clip_path: path, ..Default::default() };
+        let bs = BoxStyle { display: Display::Block, width: LengthOrAuto::px(80.), height: LengthOrAuto::px(60.), ..Default::default() }.with_fx(|g| g.clip_path = path);
         let child = LayoutInputNode::element(2, "div", ComputedStyle { box_style: bs, ..Default::default() }, vec![]);
         let root = LayoutInputNode::element(1, "div", ComputedStyle::default().anonymous_block(), vec![child]);
         let tree = compute_layout(&root, Size::new(100.,100.), &mut FixedTextMeasurer);

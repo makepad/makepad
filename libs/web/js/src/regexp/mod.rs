@@ -77,6 +77,8 @@ pub struct CharClass {
 #[derive(Clone, Copy, Debug)]
 pub enum ReOp {
     Match, Fail, Char { ch: u32, backward: bool, icase: bool }, Any { dot_all: bool, backward: bool },
+    /// Bytes in source order, including for lookbehind.
+    LitAscii { off: u32, len: u16, backward: bool, icase: bool },
     Class { idx: u32, backward: bool, icase: bool },
     /// One of the multi-character strings of class `idx`, longest first.
     Strings { idx: u32, backward: bool, icase: bool }, BackRef { group: u16, backward: bool, icase: bool },
@@ -93,6 +95,10 @@ pub enum ReOp {
     /// `max` times (`u32::MAX`: unbounded). `reg` holds the position after
     /// the first `min` matches, below which backtracking cannot give back.
     Run { reg: u16, min: u32, max: u32 },
+    /// No shorter prefix can improve this greedy run.
+    RunPossessive { min: u32, max: u32 },
+    /// A forward run whose last character is captured in `group`.
+    RunCapture { reg: u16, group: u16, min: u32, max: u32 },
 }
 
 #[derive(Clone, Debug)]
@@ -101,15 +107,23 @@ pub struct CompiledRegExp {
     pub(crate) pattern_utf16: Option<Rc<[u16]>>, pub(crate) escaped_source_utf16: Option<Rc<[u16]>>,
     pub capture_count: u16, pub named_groups: Vec<(Rc<str>, Vec<u16>)>,
     pub register_count: u16, pub ops: Vec<ReOp>, pub classes: Vec<CharClass>,
-    pub(crate) class_ascii: Vec<([u64; 2], [u64; 2])>,
+    /// Accepted initial ASCII units, also used to reject a split's first arm.
+    pub(crate) op_ascii: Vec<[u64; 2]>,
+    pub(crate) lit_pool: Box<[u8]>,
+    pub(crate) fast: scan::FastMatcher,
+    pub(crate) try_first: bool,
+    pub(crate) anchored_start: bool,
+    pub(crate) end_anchor_max_len: Option<usize>,
     pub start_hint: StartHint,
+    pub(crate) literal: Option<scan::RequiredLiteral>,
 }
 impl CompiledRegExp {
     pub fn approx_bytes(&self) -> usize {
         use std::mem::size_of;
         size_of::<Self>() + self.pattern.len() + self.escaped_source.len() + self.flags_str.len()
             + self.ops.capacity() * size_of::<ReOp>() + self.classes.capacity() * size_of::<CharClass>()
-            + self.class_ascii.capacity() * size_of::<([u64; 2], [u64; 2])>() + self.start_hint.approx_bytes()
+            + self.op_ascii.capacity() * size_of::<[u64; 2]>() + self.lit_pool.len()
+            + self.start_hint.approx_bytes() + self.literal.as_ref().map_or(0, scan::RequiredLiteral::approx_bytes)
             + self.classes.iter().map(|c| c.ranges.capacity() * 8 + c.builtins.capacity()
                 + c.props.capacity() * size_of::<(UnicodeProp,bool)>() + c.nested.capacity() * 4
                 + c.strings.iter().map(|s| size_of::<Vec<u32>>() + s.capacity() * 4).sum::<usize>()
@@ -125,6 +139,30 @@ enum Node {
     Repeat { body: Box<Node>, min: u32, max: Option<u32>, lazy: bool, caps: (u16,u16) },
     /// `(?ims-ims:body)`: flag bits switched on and off for the body.
     Modifiers { add: u8, remove: u8, body: Box<Node> },
+}
+impl Node {
+    /// A one-term sequence has the same width and effects as its term.
+    fn term(&self) -> &Self {
+        let mut node = self;
+        while let Self::Seq(nodes) = node {
+            let [only] = nodes.as_slice() else { break };
+            node = only;
+        }
+        node
+    }
+
+    fn single(&self) -> bool { matches!(self.term(), Self::Char(_) | Self::Dot | Self::Class(_)) }
+
+    fn consumes(&self) -> bool {
+        match self {
+            Self::Char(_) | Self::Dot | Self::Class(_) | Self::Strings(_) => true,
+            Self::Seq(nodes) => nodes.iter().any(Self::consumes),
+            Self::Alt(nodes) => nodes.iter().all(Self::consumes),
+            Self::Group(_,body) | Self::Modifiers { body,.. } => body.consumes(),
+            Self::Repeat { body,min,.. } => *min > 0 && body.consumes(),
+            Self::Anchor(_) | Self::Assert { .. } | Self::Ref(_) => false,
+        }
+    }
 }
 /// `Named` is `\\k<name>`: an index into the parser's names.
 enum Item { Char(u32), Builtin(CharClassBuiltin), Prop(UnicodeProp, bool), Strings(emoji::StringProp), Ref(u16), Named(usize) }
@@ -159,7 +197,7 @@ impl CharClass {
 }
 
 struct Parser {
-    input: Vec<u32>, at: usize, unicode: bool, sets: bool, total: u16, seen: u16,
+    input: Vec<u32>, at: usize, unicode: bool, sets: bool, dot_all: bool, total: u16, seen: u16,
     names: Vec<(Rc<str>, Vec<u16>)>, classes: Vec<CharClass>,
 }
 impl Parser {
@@ -312,7 +350,30 @@ impl Parser {
             branches.push(Node::Seq(seq));
             if !self.eat('|') { break; }
         }
-        Ok(if branches.len() == 1 { branches.pop().unwrap() } else { Node::Alt(branches) })
+        if branches.len() == 1 { return Ok(branches.pop().unwrap()); }
+        // All branches consume one code point and have no capture effects.
+        // Preserve negation and set operations inside the union.
+        if !branches.iter().all(Node::single) { return Ok(Node::Alt(branches)); }
+        let mut cc = CharClass::default();
+        for branch in &branches {
+            match *branch.term() {
+                Node::Dot if self.dot_all => return Ok(Node::Dot),
+                Node::Dot => cc.ranges.extend([(0,9), (11,12), (14,0x2027), (0x202a,0x10ffff)]),
+                Node::Char(c) => cc.ranges.push((c,c)),
+                Node::Class(i) => {
+                    let part = &self.classes[i as usize];
+                    if !part.strings.is_empty() { return Ok(Node::Alt(branches)); }
+                    if !part.negated && part.set_op == ClassSetOp::Union && part.nested.is_empty() {
+                        cc.ranges.extend_from_slice(&part.ranges);
+                        cc.props.extend_from_slice(&part.props);
+                        cc.builtins.extend_from_slice(&part.builtins);
+                    } else { cc.nested.push(i); }
+                }
+                _ => unreachable!(),
+            }
+        }
+        cc.normalize();
+        Ok(self.store_class(cc))
     }
     fn term(&mut self, depth: u16) -> Result<Node> {
         let start = self.seen+1;
@@ -374,7 +435,11 @@ impl Parser {
         }
         let start = self.seen+1;
         if capture { self.seen += 1; }
+        let dot_all = self.dot_all;
+        if modifiers.0 & RegExpFlags::DOT_ALL != 0 { self.dot_all = true; }
+        if modifiers.1 & RegExpFlags::DOT_ALL != 0 { self.dot_all = false; }
         let body = self.disjunction(depth+1)?;
+        self.dot_all = dot_all;
         self.expect(')')?;
         Ok(if let Some((positive,behind)) = assertion {
             Node::Assert { positive, behind, body: Box::new(body) }
@@ -498,11 +563,16 @@ impl Parser {
 
 fn pair(hi: u32, lo: u32) -> u32 { 0x10000 + ((hi-0xd800)<<10) + lo-0xdc00 }
 
-struct Emitter { ops: Vec<ReOp>, flags: RegExpFlags, used: u16, peak: u16 }
+struct Emitter {
+    ops: Vec<ReOp>, literals: Vec<u8>, cost: usize,
+    flags: RegExpFlags, used: u16, peak: u16,
+}
 impl Emitter {
     fn pc(&self) -> u32 { self.ops.len() as u32 }
     fn emit(&mut self, op: ReOp) -> Result<usize> {
-        if self.ops.len() >= MAX_REGEX_OPS { return Err(error("Regular expression program too large")); }
+        // Account for every character even when emitted in a single instruction.
+        self.cost += match op { ReOp::LitAscii { len,.. } => len as usize, _ => 1 };
+        if self.cost > MAX_REGEX_OPS { return Err(error("Regular expression program too large")); }
         self.ops.push(op);
         Ok(self.ops.len()-1)
     }
@@ -525,8 +595,23 @@ impl Emitter {
                 return emitted;
             }
             Node::Seq(nodes) => {
-                if backward { for n in nodes.iter().rev() { self.node(n,true)?; } }
-                else { for n in nodes { self.node(n,false)?; } }
+                let mut rest = &nodes[..];
+                while !rest.is_empty() {
+                    let term = |i| &rest[if backward { rest.len()-1-i } else { i }];
+                    let len = (0..rest.len()).take_while(|&i| matches!(term(i), Node::Char(0..=127))).count();
+                    if len >= 2 {
+                        let off = self.literals.len() as u32;
+                        let n = u16::try_from(len).map_err(|_| error("Regular expression program too large"))?;
+                        self.emit(LitAscii { off, len:n, backward, icase })?;
+                        let run = if backward { &rest[rest.len()-len..] } else { &rest[..len] };
+                        self.literals.extend(run.iter().map(|n| {
+                            let Node::Char(c) = n else { unreachable!() };
+                            *c as u8
+                        }));
+                    } else { self.node(term(0),backward)?; }
+                    let n = len.max(1);
+                    rest = if backward { &rest[..rest.len()-n] } else { &rest[n..] };
+                }
                 return Ok(());
             }
             Node::Alt(nodes) => {
@@ -561,6 +646,17 @@ impl Emitter {
                 return Ok(());
             }
             Node::Repeat { body, min, max, lazy, caps } => {
+                // A nonempty optional body can run at most once. Enclosing
+                // iterations clear its captures and a failed branch undoes
+                // its writes. No loop counter or progress check is needed.
+                if *min == 0 && *max == Some(1) && !body.single() && body.consumes() {
+                    let at = self.emit(Fail)?;
+                    let start = self.pc();
+                    self.node(body,backward)?;
+                    let end = self.pc();
+                    self.ops[at] = if *lazy { Split { first:end, second:start } } else { Split { first:start, second:end } };
+                    return Ok(());
+                }
                 let saved = self.used;
                 let counter = self.reg()?;
                 let position = self.reg()?;
@@ -570,8 +666,15 @@ impl Emitter {
                 };
                 // A greedy repeat of one character keeps a single backtrack
                 // entry for the whole run instead of one per character.
-                let single = matches!(&**body, Node::Char(_) | Node::Dot | Node::Class(_));
-                if single && !*lazy && *max != Some(*min) {
+                let greedy = !*lazy && *max != Some(*min);
+                let capture = match body.term() {
+                    Node::Group(g,inner) if !backward && greedy && *caps == (*g,*g) && inner.single() => Some((*g,inner)),
+                    _ => None,
+                };
+                if let Some((group,inner)) = capture {
+                    self.emit(RunCapture { reg:position, group, min:*min, max:max.unwrap_or(u32::MAX) })?;
+                    self.node(inner,false)?;
+                } else if body.single() && greedy {
                     self.emit(Run { reg: position, min: *min, max: max.unwrap_or(u32::MAX) })?;
                     self.node(body, backward)?;
                 } else if *min > 0 && *max != Some(*min) {
@@ -611,6 +714,62 @@ impl Emitter {
         };
         self.emit(op)?;
         Ok(())
+    }
+}
+
+/// What a suffix can do before it consumes a character. A forward greedy
+/// run need not give a character back if no suffix can start on that
+/// character, or if the suffix already succeeds at the greedy end.
+#[derive(Clone, Copy)]
+enum Follow {
+    Unknown, Accept, Ascii([u64; 2]), Builtin(CharClassBuiltin, bool),
+}
+
+fn promote_runs(ops: &mut [ReOp], bits: &[[u64;2]], classes: &[CharClass]) {
+    use ReOp::*;
+    use Follow::*;
+    use CharClassBuiltin::*;
+    if !ops.iter().any(|op| matches!(op, Run { .. })) { return; }
+    let builtin = |idx: u32| {
+        let c = &classes[idx as usize];
+        if !c.negated && c.set_op == ClassSetOp::Union && c.props.is_empty()
+            && c.ranges.is_empty() && c.nested.is_empty() && c.strings.is_empty() {
+            if let [b] = c.builtins[..] { return Some(b); }
+        }
+        None
+    };
+    let mut follow = vec![Unknown; ops.len()];
+    for pc in (0..ops.len()).rev() {
+        follow[pc] = match ops[pc] {
+            Match | AssertEnd => Accept,
+            LineEnd { multiline:false } => Ascii([0;2]),
+            SaveStart(_) | SaveEnd(_) | SavePos(_) | ClearCaps { .. } => follow[pc+1],
+            Jump(t) => follow[t as usize],
+            Split { first,second } => match (follow[first as usize],follow[second as usize]) {
+                (Accept,_) | (_,Accept) => Accept,
+                (Ascii(a),Ascii(b)) => Ascii([a[0]|b[0],a[1]|b[1]]),
+                _ => Unknown,
+            },
+            Char { ch:0..=127, backward:false, icase:false }
+            | LitAscii { backward:false, icase:false, .. } => Ascii(bits[pc]),
+            Class { idx, backward:false, icase } => builtin(idx).map_or(Unknown,|b| Builtin(b,icase)),
+            Run { min,max,.. } => {
+                let body = ops[pc+1];
+                let forward = matches!(body, Char { backward:false,.. } | Any { backward:false,.. } | Class { backward:false,.. });
+                let disjoint = match follow[pc+2] {
+                    Accept => true,
+                    Ascii(next) => bits[pc+1][0] & next[0] == 0 && bits[pc+1][1] & next[1] == 0,
+                    Builtin(next,fold) => matches!(body, Class { idx,icase,.. } if icase == fold &&
+                        matches!((builtin(idx),next), (Some(Digit),NotDigit) | (Some(NotDigit),Digit)
+                            | (Some(Word),NotWord) | (Some(NotWord),Word)
+                            | (Some(Space),NotSpace) | (Some(NotSpace),Space))),
+                    Unknown => false,
+                };
+                if forward && disjoint { ops[pc] = RunPossessive { min,max }; }
+                if min == 0 && matches!(follow[pc+2], Accept) { Accept } else { Unknown }
+            }
+            _ => Unknown,
+        };
     }
 }
 
@@ -680,18 +839,37 @@ pub fn compile_with_flags(pattern: &str, flags: RegExpFlags) -> Result<Rc<Compil
 fn compile_input(pattern: &str, pattern_utf16: Option<Rc<[u16]>>, input: Vec<u32>, flags: RegExpFlags) -> Result<Rc<CompiledRegExp>> {
     let unicode = flags.unicode_mode();
     let sets = flags.has(RegExpFlags::UNICODE_SETS);
-    let mut p = Parser { input, at:0, unicode, sets, total:0, seen:0, names:Vec::new(), classes:Vec::new() };
+    let mut p = Parser { input, at:0, unicode, sets, dot_all:flags.has(RegExpFlags::DOT_ALL),
+        total:0, seen:0, names:Vec::new(), classes:Vec::new() };
     p.count_groups()?;
     let tree = p.disjunction(0)?;
     if p.at != p.input.len() { return Err(error("Unmatched parenthesis")); }
-    let mut e = Emitter { ops:Vec::new(), flags, used:0, peak:0 };
+    let mut e = Emitter { ops:Vec::new(), literals:Vec::new(), cost:0, flags, used:0, peak:0 };
     e.node(&tree,false)?;
     e.emit(ReOp::Match)?;
     let escaped_source_utf16 = pattern_utf16.as_deref().map(escaped_source_utf16);
-    let class_ascii = scan::compute_class_ascii(&p.classes, unicode);
-    let start_hint = scan::compute_start_hint(&e.ops, &class_ascii, unicode);
-    Ok(Rc::new(CompiledRegExp { pattern:pattern.into(), escaped_source:escaped_source(pattern), flags,
+    let lit_pool = e.literals.into_boxed_slice();
+    let op_ascii = scan::compute_op_ascii(&e.ops, &p.classes, unicode, &lit_pool);
+    promote_runs(&mut e.ops, &op_ascii, &p.classes);
+    let start_hint = scan::compute_start_hint(&e.ops, &op_ascii, &lit_pool);
+    let (literal,anchored_start,end_anchor_max_len) = scan::required_literal(&tree, flags);
+    // Without loops the preferred path visits each instruction at most
+    // once. Even with choices and undo entries it must fit the stack.
+    const { assert!(2 * MAX_REGEX_OPS <= MAX_REGEX_BACKTRACK_STACK); }
+    let try_first = p.total > 0 && e.ops.iter().any(|op| matches!(op, ReOp::Split { .. }))
+        && e.ops.iter().enumerate().all(|(pc,op)| match *op {
+            ReOp::Split { first,second } => first as usize > pc && second as usize > pc,
+            ReOp::Jump(target) => target as usize > pc,
+            ReOp::Match | ReOp::Char { backward:false,.. } | ReOp::Any { backward:false,.. }
+            | ReOp::Class { backward:false,.. } | ReOp::LitAscii { backward:false,.. } | ReOp::Run { .. } | ReOp::RunPossessive { .. }
+            | ReOp::SaveStart(_) | ReOp::SaveEnd(_) | ReOp::LineStart { .. } | ReOp::LineEnd { .. }
+            | ReOp::WordBoundary { .. } => true,
+            _ => false,
+        });
+    let mut re = CompiledRegExp { pattern:pattern.into(), escaped_source:escaped_source(pattern), flags,
         flags_str:flags.to_canonical_string().into(), pattern_utf16, escaped_source_utf16,
         capture_count:p.total, named_groups:p.names, register_count:e.peak, ops:e.ops, classes:p.classes,
-        class_ascii, start_hint }))
+        op_ascii, lit_pool, start_hint, literal, anchored_start, end_anchor_max_len, try_first, fast:scan::FastMatcher::default() };
+    if re.capture_count == 0 { re.fast = scan::FastMatcher::compile(&re); }
+    Ok(Rc::new(re))
 }

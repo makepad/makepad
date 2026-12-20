@@ -9,8 +9,8 @@ use crate::session::PageSession;
 use crate::RuntimeEvent;
 use makepad_web_css::{Display, Visibility};
 use makepad_web_types::{
-    AiContentLimits, AiSettleOptions, AiSettleReport, AiSettleStatus, AiWaitCondition, Point,
-    TextMeasurer, WebA11yFilter,
+    AiSettleOptions, AiSettleReport, AiSettleStatus, AiWaitCondition, Point,
+    TextMeasurer,
 };
 use std::time::{Duration, Instant};
 
@@ -25,7 +25,7 @@ impl PageSession {
             inflight_subresources: self.outstanding,
             inflight_fetches: self.host.pending_fetches.len(),
             inflight_xhrs: self.host.xhrs.inflight_count(),
-            pending_raf: !self.host.raf_queue.is_empty() || self.host.animations.has_active(),
+            pending_raf: !self.host.raf_queue.is_empty() || self.has_active_animations(),
             smooth_scroll_active: self.host.smooth_scrolls.is_active(),
             dirty_pipeline: dirty.engine
                 || dirty.hints
@@ -63,37 +63,11 @@ impl PageSession {
                 !self.selector_has_visible_match(selector, measurer)
             }
             AiWaitCondition::RoleName { role, name_contains } => {
-                let filter = WebA11yFilter {
-                    interactive_only: false,
-                    viewport_only: false,
-                    root: None,
-                    limits: AiContentLimits {
-                        max_nodes: 2000,
-                        max_snapshot_bytes: 64 * 1024,
-                        ..Default::default()
-                    },
-                };
-                let rec = self.build_snapshot_record(&filter, false, measurer);
-                let needle = name_contains.to_ascii_lowercase();
-                rec.snapshot.nodes.iter().any(|n| {
-                    role.is_none_or(|r| n.role == r)
-                        && n.name.to_ascii_lowercase().contains(&needle)
-                })
+                self.a11y_find_aria(*role, None, Some(name_contains), 0, measurer).is_some()
             }
             AiWaitCondition::TextPresent { text } => {
-                let filter = WebA11yFilter {
-                    interactive_only: false,
-                    viewport_only: false,
-                    root: None,
-                    limits: AiContentLimits {
-                        max_nodes: 2000,
-                        max_snapshot_bytes: 64 * 1024,
-                        ..Default::default()
-                    },
-                };
-                let rec = self.build_snapshot_record(&filter, false, measurer);
                 let needle = text.to_ascii_lowercase();
-                rec.snapshot.nodes.iter().any(|n| {
+                self.a11y_query_nodes(measurer).iter().any(|n| {
                     n.name.to_ascii_lowercase().contains(&needle)
                         || n.value.to_ascii_lowercase().contains(&needle)
                         || n.description.to_ascii_lowercase().contains(&needle)
@@ -137,69 +111,34 @@ impl PageSession {
 
             let status = self.a11y_settle_status();
             let settled = status.is_quiet(opts.ignore_continuous_anims);
-            let matched = self.a11y_check_condition(cond, &opts, measurer);
-
-            if matched {
-                if quiet_dur.is_zero() {
-                    return (
-                        AiSettleReport {
-                            settled,
-                            matched: true,
-                            elapsed_ms: start.elapsed().as_millis() as u64,
-                            status,
-                            blockers: Vec::new(),
-                        },
-                        events,
-                    );
-                }
-                let since = *quiet_since.get_or_insert_with(Instant::now);
-                if since.elapsed() >= quiet_dur {
-                    return (
-                        AiSettleReport {
-                            settled,
-                            matched: true,
-                            elapsed_ms: start.elapsed().as_millis() as u64,
-                            status,
-                            blockers: Vec::new(),
-                        },
-                        events,
-                    );
-                }
+            let matches_now = match cond {
+                AiWaitCondition::Settled => settled,
+                _ => self.a11y_check_condition(cond, &opts, measurer),
+            };
+            let quiet_left = if matches_now {
+                let since = quiet_since.get_or_insert_with(Instant::now);
+                Some(quiet_dur.saturating_sub(since.elapsed()))
             } else {
                 quiet_since = None;
-            }
-
+                None
+            };
+            let matched = quiet_left == Some(Duration::ZERO);
             let left = deadline.saturating_duration_since(Instant::now());
-            if left.is_zero() {
-                let blockers = self.describe_settle_blockers(cond, &opts, status);
-                return (
-                    AiSettleReport {
-                        settled,
-                        matched: false,
-                        elapsed_ms: start.elapsed().as_millis() as u64,
-                        status,
-                        blockers,
-                    },
-                    events,
-                );
+            if matched || left.is_zero() {
+                let blockers = if matched { Vec::new() } else { self.describe_settle_blockers(cond, &opts, status) };
+                let report = AiSettleReport {
+                    settled,
+                    matched,
+                    elapsed_ms: start.elapsed().as_millis() as u64,
+                    status,
+                    blockers,
+                };
+                return (report, events);
             }
 
-            let mut wait_dur = left;
-            if let Some(wake) = self.next_wakeup() {
-                if wake.is_zero() {
-                    continue;
-                }
-                wait_dur = wait_dur.min(wake);
-            }
-            if let Some(since) = quiet_since {
-                let rem = quiet_dur.saturating_sub(since.elapsed());
-                if rem.is_zero() {
-                    continue;
-                }
-                wait_dur = wait_dur.min(rem);
-            }
-
-            if let Some(done) = self.worker.recv_timeout(wait_dur) {
+            let wait = self.next_wakeup().unwrap_or(left).min(quiet_left.unwrap_or(left)).min(left);
+            if wait.is_zero() { continue; }
+            if let Some(done) = self.worker.recv_timeout(wait) {
                 quiet_since = None;
                 raf_ticks = 0;
                 events.extend(self.turn(Some(done), false, measurer));
@@ -283,10 +222,8 @@ impl PageSession {
         }
         let doc = self.host.page.doc;
         let dom = &self.host.page.dom;
-        for n in dom.descendants(doc) {
-            if dom.element_data(n).is_none() || !query.matches_node(&self.host, None, doc, None, n) {
-                continue;
-            }
+        let matches = query.matcher(&self.host, None, doc, None);
+        for n in dom.descendants(doc).filter(|&n| matches(n)) {
             if let Some(st) = self.host.styles.elements.get(&n) {
                 if st.box_style.display == Display::None
                     || st.inherited.visibility != Visibility::Visible

@@ -174,10 +174,55 @@ fn w4_regexp_escape_legacy_statics_compile() {
 }
 
 #[test]
+fn species_lookup_order_and_diagnostics() {
+    check(&[
+        (
+            "let log = '';
+             function probe(C) {
+                 let b = new C(4);
+                 Object.defineProperty(b, 'constructor', { get() {
+                     log += 'c';
+                     return { get [Symbol.species]() { log += 's'; return class extends C {
+                         constructor(n) { log += n; super(n) }
+                     } } };
+                 } });
+                 return b.slice({ valueOf() { log += 'a'; return -3 } },
+                                { valueOf() { log += 'b'; return 3 } }).byteLength;
+             }
+             [probe(ArrayBuffer), probe(SharedArrayBuffer), probe(Uint8Array), log].join()",
+            "2,2,2,abcs2abcs2abcs2",
+        ),
+        (
+            "function messages(o, use) {
+                 return [1, { [Symbol.species]: 1 }].map(c => {
+                     o.constructor = c;
+                     try { use(o) } catch (e) { return e.message }
+                 }).join('|');
+             }
+             [messages(Promise.resolve(), p => p.then()), messages(/a/g, r => r[Symbol.matchAll]('a')),
+              messages(new ArrayBuffer(4), b => b.slice())].join('/')",
+            "Invalid promise constructor|Invalid promise species/RegExp method requires an object|Invalid RegExp species/object.constructor is not an object|object.constructor[Symbol.species] is not a constructor",
+        ),
+    ]);
+}
+
+#[test]
 fn w4_typed_species_and_buffer_slice_species() {
     const SUB: &str = "var log = []; class Sub extends Int16Array { constructor(...args) { super(...args); log.push(args.length + ':' + typeof args[0]); } }
         var s = new Sub([1, 2, 3, 4]); log = [];";
     check(&[
+        // A shrinking view keeps its original callback count for typed methods.
+        ("function visit(typed) {
+             let buffer = new ArrayBuffer(4, {maxByteLength: 4});
+             let view = new Uint8Array(buffer);
+             view.set([1, 2, 3, 4]);
+             let reduce = typed ? view.reduceRight : Array.prototype.reduceRight;
+             return reduce.call(view, (log, value, i) => {
+                 if (i === 3) buffer.resize(1);
+                 return log + value;
+             }, '');
+          }
+          [visit(true), visit(false)].join('|')", "4undefinedundefined1|41"),
         (&format!("{SUB} var r = [s.map(function (x) {{ return x * 2; }}), s.filter(function (x) {{ return x > 2; }}), s.slice(1, 3), s.subarray(1, 3)];
             [r.every(function (v) {{ return v instanceof Sub; }}), r.map(function (v) {{ return v.join('/'); }}).join(), log.join(), r[3].buffer === s.buffer, r[3].byteOffset].join('|')"),
          "true|2/4/6/8,3/4,2/3,2/3|1:number,1:number,1:number,3:object|true|2"),

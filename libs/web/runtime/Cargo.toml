@@ -6,7 +6,7 @@ description = "Headless static HTML+CSS page runtime, async fetch worker, DOM/CS
 license = "MIT OR Apache-2.0"
 
 [features]
-default = ["web-3d", "wasm", "audio", "rtc"]
+default = ["web-3d", "wasm", "audio", "rtc", "jit"]
 wasm = ["dep:makepad-web-wasm"]
 # WebGL 1/2 and WebGPU for page script. Built in by default; still off at run time until
 # `RuntimeConfig::web_gpu_policy` and a `gpu_backend` turn them on.
@@ -19,8 +19,14 @@ audio = ["dep:makepad-web-audio"]
 # getUserMedia, MediaStream and RTCPeerConnection. Built in by default; still off at run time until
 # `RuntimeConfig::rtc_config` and `media_device_policy` / `media_device_host` turn them on.
 rtc = ["dep:makepad-web-rtc"]
+# Relax native execution of hot WebAssembly and JavaScript. Built in by default on 64-bit Arm and
+# x86 hosts (never on wasm32); still off at run time until `RuntimeConfig::jit_enabled` turns it on,
+# and off it maps no executable page.
+jit = ["dep:makepad-web-wasm-jit", "dep:makepad-web-js-jit"]
 
 [dependencies]
+makepad-strict-json = { path = "../../strict_json" }
+makepad-lock-free = { path = "../../lock_free" }
 makepad-fast-inflate = { path = "../../fast_inflate" }
 makepad-web-wasm = { path = "../wasm", optional = true }
 makepad-web-crypto = { path = "../crypto" }
@@ -45,7 +51,14 @@ makepad-web-webgpu = { path = "../webgpu", optional = true }
 makepad-web-audio = { path = "../audio", optional = true }
 makepad-web-rtc = { path = "../rtc", optional = true }
 
+[target.'cfg(all(any(target_arch = "aarch64", target_arch = "x86_64"), any(target_os = "macos", target_os = "linux", target_os = "android", all(target_os = "windows", target_arch = "x86_64"))))'.dependencies]
+makepad-web-wasm-jit = { path = "../wasm_jit", optional = true }
+makepad-web-js-jit = { path = "../js_jit", optional = true }
+
 [dev-dependencies]
+# The page-load example runs a pinned TLS peer on loopback.
+makepad-os-net = { path = "../../../os/net" }
+makepad-network = { path = "../../../platform/network", features = ["pure-rust-tls"] }
 # The e2e tests draw through the host's real GPU service.
 makepad-web-gpu-core = { path = "../gpu_core" }
 # The scene tests compile every page shader with the real compiler in front of a recording GPU.

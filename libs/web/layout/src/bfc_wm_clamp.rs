@@ -29,11 +29,11 @@ pub(super) struct LeafCut {
 /// rectangles projected afterwards are where the ellipsis fitter left them; an atom it dropped
 /// stays hidden, and the out-of-flow boxes it hoists keep its coordinates until projection.
 pub(super) fn clamped_lines<'a>(ctx: &mut Ctx, b: &'a BoxNode<'a>, h: f32, basis: Option<f32>, limit: f32,
-    cut: Option<&LeafCut>) -> Option<VerticalLines<'a>> {
+    cut: Option<&LeafCut>, shared: Option<(&mut super::FloatContext, Point)>) -> Option<VerticalLines<'a>> {
     let own = crate::bfc::effective_clamp(&b.style.box_style);
     let enclosing_split = ctx.clamp.split_spaces;
     ctx.clamp.split_spaces = cut.is_some() || own.is_some();
-    let lines = vertical_lines(ctx, b, h, basis);
+    let lines = vertical_lines(ctx, b, h, basis, shared);
     ctx.clamp.split_spaces = enclosing_split;
     let mut lines = lines?;
     if cut.is_none() && own.is_none() { return Some(lines); }
@@ -128,7 +128,7 @@ pub(super) fn clamp_flow<'a>(ctx: &mut Ctx, b: &'a BoxNode<'a>, flow: &mut Flow<
     let mode = b.style.inherited.writing_mode();
     let rl = mode.is_block_rtl();
     let mut finder = Finder { left: line_clamp.lines.map(|n| n as usize), limit, next: 0, kept: None,
-        ellipsis: None, cut: false, mode, rl };
+        ellipsis: None, cut: false, auto: b.style.box_style.line_clamp_auto(), mode, rl };
     finder.walk(&flow.children, b, &flow.offsets, 0.0, Collapse::default(), w);
     if !finder.cut { return; }
     let mut cutter = Cutter { kept: finder.kept, ellipsis: finder.ellipsis, next: 0, clamp: line_clamp, mode, rl };
@@ -209,6 +209,8 @@ struct Finder {
     kept: Option<usize>,
     ellipsis: Option<usize>,
     cut: bool,
+    /// A count clamp that is `auto` too also ends at the last unit that fits `limit`.
+    auto: bool,
     mode: WritingMode,
     rl: bool,
 }
@@ -262,6 +264,7 @@ impl Finder {
         self.next += 1;
         let fits = match &mut self.left {
             Some(0) => false,
+            Some(_) if self.auto && end > self.limit + EPS => false,
             Some(n) => {
                 *n -= usize::from(line);
                 true
@@ -312,7 +315,7 @@ impl Cutter<'_> {
                 if keep == c.lines.len() && !ellipsized { return Cut::Kept; }
                 let cut = LeafCut { keep, ellipsis: self.clamp.ellipsis.clone().filter(|_| ellipsized) };
                 let (cb, e) = (Cb { w, h: Some(h), parallel: true }, box_edges(&n.style, h));
-                let Some(mut g) = layout_vertical(ctx, n, cb, None, Fill::Forced(c.size.height), e, false, Some(&cut))
+                let Some(mut g) = layout_vertical(ctx, n, cb, None, Fill::Forced(c.size.height), e, false, Some(&cut), None)
                 else { return Cut::Kept };
                 (g.pos, g.margin, g.trimmed_margins) = (c.pos, c.margin, c.trimmed_margins);
                 *c = g;
@@ -372,7 +375,7 @@ fn shrink(p: &mut Frag<'_>, n: &BoxNode<'_>, hidden: &[bool], rl: bool, cb: Opti
             c.pos.x + c.size.width + c.margin.right - start
         })
         .fold(0.0f32, f32::max);
-    let (lo, hi) = min_max(&bs.min_width, &bs.max_width, cb, pb_w, bs.box_sizing);
+    let (lo, hi) = min_max(&bs.limits.min_width, &bs.limits.max_width, cb, pb_w, bs.limits.box_sizing);
     let shrunk = (p.size.width - pb_w) - clamp(extent, lo, hi);
     if shrunk <= EPS { return; }
     p.size.width -= shrunk;
@@ -405,5 +408,5 @@ fn min_box_width(c: &Frag<'_>, n: &BoxNode<'_>, cb: Option<f32>) -> f32 {
     if keeps_width(c, n, cb) { return c.size.width; }
     let bs = &c.style.box_style;
     let pb = c.padding.horizontal() + c.border.horizontal();
-    min_max(&bs.min_width, &bs.max_width, cb, pb, bs.box_sizing).0 + pb
+    min_max(&bs.limits.min_width, &bs.limits.max_width, cb, pb, bs.limits.box_sizing).0 + pb
 }

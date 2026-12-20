@@ -1,0 +1,41 @@
+[package]
+name = "makepad-web-ai-host"
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+description = "Host backends for the browser's local AI and media contracts"
+
+[features]
+default = ["cpu-matrix"]
+cpu-matrix = ["dep:makepad-ai-cpu-matrix"]
+coreml = ["dep:makepad-ai-coreml"]
+metal = ["dep:makepad-ai-metal"]
+vulkan = ["dep:makepad-ai-vulkan"]
+cuda = ["dep:makepad-ai-cuda"]
+llm = ["dep:makepad-ai-llm"]
+speech = ["dep:makepad-ai-speech"]
+
+[dependencies]
+makepad-web-types = { path = "../types" }
+makepad-web-media-host = { path = "../media_host" }
+makepad-lock-free = { path = "../../lock_free" }
+makepad-ai-accel = { path = "../../ai/accel" }
+makepad-ai-cpu-matrix = { path = "../../ai/cpu_matrix", optional = true }
+makepad-ai-llm = { path = "../../ai/llm", optional = true }
+makepad-ai-speech = { path = "../../ai/models/speech", optional = true, default-features = false, features = ["whisper", "vad", "kokoro"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+makepad-ai-coreml = { path = "../../ai/coreml", optional = true }
+makepad-ai-metal = { path = "../../ai/metal", optional = true }
+
+[target.'cfg(any(target_os = "linux", target_os = "android"))'.dependencies]
+makepad-ai-vulkan = { path = "../../ai/vulkan", optional = true }
+
+[target.'cfg(any(target_os = "linux", target_os = "windows"))'.dependencies]
+makepad-ai-cuda = { path = "../../ai/cuda", optional = true }
+
+[dev-dependencies]
+makepad-web-runtime = { path = "../runtime" }
+makepad-web-net = { path = "../net" }
+makepad-webm-demux = { path = "../../webm_demux" }
+makepad-opus = { path = "../../opus" }

@@ -142,7 +142,7 @@ impl Tables {
 
 /// `s` in the form `compatibility` and `composed` name; `None` when `s` is
 /// in that form as it stands, which the code points below `stable` are.
-pub(super) fn normalized(s: &str, compatibility: bool, composed: bool) -> Option<String> {
+pub fn normalized(s: &str, compatibility: bool, composed: bool) -> Option<String> {
     let stable = if compatibility { '\u{A0}' } else if composed { '\u{300}' } else { '\u{C0}' };
     if s.chars().all(|c| c < stable) {
         return None;

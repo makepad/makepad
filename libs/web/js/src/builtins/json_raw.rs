@@ -1,7 +1,7 @@
 //! `JSON.rawJSON`, `JSON.isRawJSON`, and the source text `JSON.parse` shows a
 //! reviver (ES2026 §25.5: JSON.parse source text access).
 //!
-//! With a reviver, the parser keeps a tree of `Source` records beside the
+//! With a reviver, the parser keeps the tree of `Source` records beside the
 //! values it builds: the text span of each primitive and the identity of
 //! each array and object. A reviver call then gets `{ source }` for a
 //! primitive that is still the value its text stands for, so a number too
@@ -18,44 +18,86 @@ use crate::value::{JsValue, ObjId};
 use crate::vm::JsContext;
 use std::ops::Range;
 
-/// What `JSON.parse` read a value from.
+/// What `JSON.parse` read a value from. Children are indices in `Sources`.
 pub(super) enum Source {
     /// A primitive: where its text is.
     Leaf(Range<usize>),
-    Array(ObjId, Vec<Source>),
+    Array(ObjId, Vec<u32>),
     /// The entries are sorted by key, and a repeated key keeps its last one.
-    Object(ObjId, Vec<(Atom, Source)>),
+    Object(ObjId, Vec<(Atom, u32)>),
+}
+
+/// The records of one text, children before their parent.
+#[derive(Default)]
+pub(super) struct Sources {
+    nodes: Vec<Source>,
+    /// The values read that no closed array or object contains yet.
+    loose: Vec<u32>,
+}
+
+impl Sources {
+    pub(super) fn push(&mut self, source: Source) {
+        self.loose.push(self.nodes.len() as u32);
+        self.nodes.push(source);
+    }
+
+    /// The last `count` values read, which become one container's.
+    pub(super) fn take(&mut self, count: usize) -> Vec<u32> {
+        self.loose.split_off(self.loose.len() - count)
+    }
+
+    /// The record of the whole text.
+    pub(super) fn whole(&self) -> Option<u32> {
+        self.loose.last().copied()
+    }
+
+    pub(super) fn get(&self, id: u32) -> &Source {
+        &self.nodes[id as usize]
+    }
+
+    pub(super) fn element(&self, id: u32, index: usize) -> Option<u32> {
+        match self.get(id) {
+            Source::Array(_, items) => items.get(index).copied(),
+            _ => None,
+        }
+    }
+
+    /// O(log entries).
+    pub(super) fn entry(&self, id: u32, key: Atom) -> Option<u32> {
+        let Source::Object(_, entries) = self.get(id) else { return None };
+        entries.binary_search_by_key(&key.0, |entry| entry.0 .0).ok().map(|at| entries[at].1)
+    }
+
+    /// Roots every object and key until the calling native returns. The
+    /// reviver can drop them from the result, and an id that was reused
+    /// would pass for the parsed value.
+    pub(super) fn root(&self, cx: &mut JsContext<'_>) {
+        for node in &self.nodes {
+            match node {
+                Source::Leaf(_) => {}
+                Source::Array(o, _) => {
+                    cx.root(JsValue::from_obj(*o));
+                }
+                Source::Object(o, entries) => {
+                    cx.root(JsValue::from_obj(*o));
+                    for (key, _) in entries {
+                        cx.root_atom(*key);
+                    }
+                }
+            }
+        }
+    }
 }
 
 impl Source {
-    pub(super) fn object(obj: ObjId, keys: Vec<Atom>, values: Vec<Source>) -> Self {
-        let mut entries: Vec<(Atom, Source)> = keys.into_iter().zip(values).collect();
+    pub(super) fn object(obj: ObjId, keys: Vec<Atom>, values: Vec<u32>) -> Self {
+        let mut entries: Vec<(Atom, u32)> = keys.into_iter().zip(values).collect();
         // Stable, then reversed: the first of each run is the last one read.
         entries.sort_by_key(|entry| entry.0 .0);
         entries.reverse();
         entries.dedup_by_key(|entry| entry.0);
         entries.reverse();
         Source::Object(obj, entries)
-    }
-
-    /// Roots every object and key of the tree until the calling native
-    /// returns. The reviver can drop them from the result, and an id that
-    /// was reused would pass for the parsed value.
-    pub(super) fn root(&self, cx: &mut JsContext<'_>) {
-        match self {
-            Source::Leaf(_) => {}
-            Source::Array(o, items) => {
-                cx.root(JsValue::from_obj(*o));
-                items.iter().for_each(|item| item.root(cx));
-            }
-            Source::Object(o, entries) => {
-                cx.root(JsValue::from_obj(*o));
-                for (key, value) in entries {
-                    cx.root_atom(*key);
-                    value.root(cx);
-                }
-            }
-        }
     }
 
     /// Whether `value` is still what was parsed here: the same object, or a
@@ -66,19 +108,6 @@ impl Source {
             Source::Leaf(_) if value.is_object() => false,
             Source::Leaf(span) => parse_whole(cx, &text[span.clone()]).is_ok_and(|parsed| cx.vm.same_value(parsed, value)),
         }
-    }
-
-    pub(super) fn element(&self, index: usize) -> Option<&Source> {
-        match self {
-            Source::Array(_, items) => items.get(index),
-            _ => None,
-        }
-    }
-
-    /// O(log entries).
-    pub(super) fn entry(&self, key: Atom) -> Option<&Source> {
-        let Source::Object(_, entries) = self else { return None };
-        entries.binary_search_by_key(&key.0, |entry| entry.0 .0).ok().map(|at| &entries[at].1)
     }
 }
 

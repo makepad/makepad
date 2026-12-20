@@ -37,7 +37,7 @@ fn s1_border_width_inherits_computed_not_used() {
     assert_eq!(read(&parent, "border-top-width"), "0px");
     assert_eq!(child.box_style.border_width.top, 20.0);
     assert_eq!(grandchild.box_style.border_width.top, 0.0);
-    assert_eq!(grandchild.box_style.border_width_computed.top, 20.0);
+    assert_eq!(grandchild.box_style.paint.border_width_computed.top, 20.0);
 
     let (frame, _) = e.compute_keyframe_style(&parent, None, &parse_inline_style("border-top-width: 10px"), ViewportCtx::default());
     let mut mid = parent.clone();
@@ -48,8 +48,8 @@ fn s1_border_width_inherits_computed_not_used() {
         let p = style(&e, None, &format!("border: {declaration}"));
         let c = style(&e, Some(&p), "border: inherit");
         assert_eq!(c.box_style.border_width, p.box_style.border_width);
-        assert_eq!(c.box_style.border_style, p.box_style.border_style);
-        assert_eq!(c.box_style.border_color, p.box_style.border_color);
+        assert_eq!(c.box_style.paint.border_style, p.box_style.paint.border_style);
+        assert_eq!(c.box_style.paint.border_color, p.box_style.paint.border_color);
     }
 }
 
@@ -59,13 +59,13 @@ fn s1_outline_width_inherits_computed_not_used() {
     let parent = style(&e, None, "outline-width: 20px");
     let child = style(&e, Some(&parent), "outline: solid; outline-width: inherit");
     assert_eq!(read(&parent, "outline-width"), "0px");
-    assert_eq!(child.box_style.outline_width, 20.0);
+    assert_eq!(child.box_style.paint.outline_width, 20.0);
     for declaration in ["dotted", "green dotted 10px", "green 15px dotted"] {
         let p = style(&e, None, &format!("outline: {declaration}"));
         let c = style(&e, Some(&p), "outline: red solid 15px; outline: inherit");
-        assert_eq!(c.box_style.outline_width, p.box_style.outline_width);
-        assert_eq!(c.box_style.outline_style, p.box_style.outline_style);
-        assert_eq!(c.box_style.outline_color, p.box_style.outline_color);
+        assert_eq!(c.box_style.paint.outline_width, p.box_style.paint.outline_width);
+        assert_eq!(c.box_style.paint.outline_style, p.box_style.paint.outline_style);
+        assert_eq!(c.box_style.paint.outline_color, p.box_style.paint.outline_color);
     }
 }
 
@@ -76,18 +76,18 @@ fn s1_border_color_inherits_currentcolor_keyword() {
     let child = style(&e, Some(&parent), "color: green; border-color: inherit");
     let grandchild = style(&e, Some(&child), "all: inherit; color: orange");
     for s in [&child, &grandchild] {
-        assert_eq!(s.box_style.border_color[0], s.inherited.color, "initial currentcolor");
-        assert_eq!(s.box_style.border_color[3], s.inherited.color, "explicit currentcolor");
-        assert_eq!(s.box_style.border_color[1], makepad_web_types::Color::rgb(0, 0, 255));
+        assert_eq!(s.box_style.paint.border_color[0], s.inherited.color, "initial currentcolor");
+        assert_eq!(s.box_style.paint.border_color[3], s.inherited.color, "explicit currentcolor");
+        assert_eq!(s.box_style.paint.border_color[1], makepad_web_types::Color::rgb(0, 0, 255));
     }
 
     let (frame, _) = e.compute_keyframe_style(&parent, None, &parse_inline_style("color: orange"), ViewportCtx::default());
-    assert_eq!(frame.box_style.border_color[0], frame.inherited.color, "keyframe preserves computed currentcolor");
+    assert_eq!(frame.box_style.paint.border_color[0], frame.inherited.color, "keyframe preserves computed currentcolor");
     let end = style(&e, None, "border-left-color: blue");
     let mut mid = parent.clone();
     makepad_web_css::anim::interpolate_property(PropId::BorderLeftColor, &parent, &end, 0.5, &mut mid);
     let inherited = style(&e, Some(&mid), "color: lime; border-left-color: inherit");
-    assert_eq!(inherited.box_style.border_color[3], makepad_web_types::Color::rgb(128, 0, 128), "animated color inherits as a color");
+    assert_eq!(inherited.box_style.paint.border_color[3], makepad_web_types::Color::rgb(128, 0, 128), "animated color inherits as a color");
 }
 
 #[test]

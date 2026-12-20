@@ -147,7 +147,7 @@ fn custom_properties_stylo_chaining_merges_small_layers_and_flattens_deep_large_
     }
     assert!(layer.has_sibling_fn_value());
     // Removing every sibling-function value (one tombstone, the rest back to plain) clears it.
-    let sib: Vec<String> = layer.iter().filter(|(_, v)| crate::shorthand::has_sibling_fn(v)).map(|(k, _)| k.to_string()).collect();
+    let sib: Vec<String> = layer.iter().filter(|(_, v)| crate::tree_count::needs_element(v)).map(|(k, _)| k.to_string()).collect();
     assert!(!sib.is_empty());
     let mut delta = Vec::new();
     for (n, name) in sib.iter().enumerate() {
@@ -395,6 +395,29 @@ fn ancestor_bloom_1024_low_false_positive_at_100_keys() {
 }
 
 #[test]
+fn viewport_subjects_keep_active_container_and_generated_rules_between_breakpoints() {
+    let mut engine = StyleEngine::new();
+    engine.add_author_stylesheet(crate::parse_stylesheet("
+        .static::before { content:'caption' }
+        .variable::before { content:var(--label) }
+        @container (width > 100px) { .child { display:block } }
+        @media (min-width: 700px) { .wide { display:flex } .badge::after { width:5vw } }
+    "));
+    for (width, expected) in [(620., [false, true, true, false, false]),
+        (710., [false, true, true, true, true]), (740., [false, true, true, false, true])]
+    {
+        let mut subjects = crate::ViewportInvalidation::default();
+        let vp = |width| ViewportCtx { width, ..Default::default() };
+        subjects.include(&engine, vp(width - 20.), vp(width));
+        let mut scratch = StyleScratch::new();
+        for (class, affected) in ["static", "variable", "child", "wide", "badge"].into_iter().zip(expected) {
+            let rows = [("div", "", class, None)];
+            assert_eq!(subjects.affects(El(&rows, 0), &mut scratch), affected, "{class} at {width}");
+        }
+    }
+}
+
+#[test]
 fn rule_hot_is_16_bytes_and_bucket_match_is_exact_for_elements_and_featureless_hosts() {
     const _: () = assert!(std::mem::size_of::<RuleHot>() == 16);
     assert_eq!(std::mem::size_of::<RuleHot>(), 16, "four rules to a cache line");
@@ -414,7 +437,7 @@ fn rule_hot_is_16_bytes_and_bucket_match_is_exact_for_elements_and_featureless_h
     let set = &engine.rules;
     assert_eq!(set.rules.len(), set.rules_hot.len(), "one RuleHot per rule");
     for (i, (r, h)) in set.rules.iter().zip(&set.rules_hot).enumerate() {
-        assert_eq!(r.order as usize, i, "rule {i}: order");
+        assert_eq!(r.order, (i as u32, 0), "rule {i}: order");
         assert_eq!(h.meta & 0b11, r.origin as u32, "rule {i}: origin");
         assert_eq!(h.hashes, AncestorBloom::pack_selector_hashes(&r.selector), "rule {i}: hashes");
         assert_eq!(h.has_hashes(), !AncestorBloom::for_selector(&r.selector).is_empty(), "rule {i}: hashes iff ancestor keys");
@@ -455,8 +478,8 @@ fn rule_hot_is_16_bytes_and_bucket_match_is_exact_for_elements_and_featureless_h
     ];
     let mut scratch = StyleScratch::new();
     let mut matched_by = |el: Host<'_>, events: &mut Vec<(u32, SelectorEvent)>| -> Vec<&'static str> {
-        engine.collect_cascade_into(el, None, ViewportCtx::default(), None, None, &ShadowStyleCtx::default(),
-            ContainerScope::EMPTY, None, &mut scratch, events);
+        engine.collect_cascade_into(el, None, ContainerScope::EMPTY.queries(ViewportCtx::default(), None, None),
+            None, None, &ShadowStyleCtx::default(), None, &mut scratch, events);
         let mut matched: Vec<&str> = scratch.matched.iter().filter(|&&i| i as usize >= first)
             .map(|&i| expect[i as usize - first].0).collect();
         // Every matched rule agrees with the full matcher, and so does every unmatched one.

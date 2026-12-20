@@ -5,30 +5,33 @@
 //! A registration is a scope URL (same origin, matched by longest prefix) with up to three
 //! versions: `installing`, `waiting` and `active`. Each version runs on its own thread
 //! (`sw_thread.rs`) while it has work, and sleeps (its thread ends) after 30 s idle; the next
-//! event wakes it from the source kept here, with no network. At most `MAX_SW_THREADS` threads
-//! live per profile: a new one first stops the least recently used active thread.
+//! event wakes it from the source kept here, with no network. Above the resident
+//! thread target, evict idle agents without dropping a pending event.
 //!
 //! Window realms are clients, each with an inbox (job answers, messages, state changes) and a
-//! wake. Registrations with an active version persist in `<profile>/sw_registrations.json`.
+//! wake. Active registrations persist in a small index and immutable per-script files.
 //! Fetch interception runs on a fetch pool thread: an atomic count skips every lock while no
 //! registration is active; else one lock queues the `FetchEvent`, and the pool thread waits for
 //! its answer (10 s deadline).
 use crate::fetch_worker::{DecodedPayload, FetchJob, WorkerFetchClient};
+use crate::origin_storage::{atomic_write, quote, read_bounded, DebouncedWriter, Reader};
 use crate::structured_wire::WirePayload;
 use crate::sw_thread::{self, SwMailbox, SwSpawn, SwTask};
 use crate::{RuntimeConfig, WakeFn};
 use makepad_web_net::{CredentialsMode, FetchMetadata, Origin, RequestDestination, RequestMode, Url};
 use std::collections::{HashMap, VecDeque};
-use std::path::PathBuf;
+use std::io;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{channel, RecvTimeoutError};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
-/// Live service worker threads per profile.
+/// Target resident service worker threads per profile. In-flight events may temporarily exceed it.
 pub const MAX_SW_THREADS: usize = 8;
 /// How long a fetch waits for a service worker's answer.
 pub const SW_FETCH_DEADLINE: Duration = Duration::from_secs(10);
+const MAX_INDEX_BYTES: usize = 64 * 1024 * 1024;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SwState { Parsed, Installing, Installed, Activating, Activated, Redundant }
@@ -70,17 +73,59 @@ pub trait ServiceWorkerFetchHook: Send + Sync {
 #[derive(Default)]
 pub struct ServiceWorkerRegistry {
     pub(crate) shared: Arc<RegShared>,
+    /// Separate even for two tabs at exactly the same URL.
+    client: Mutex<Option<String>>,
 }
 
 impl ServiceWorkerRegistry {
+    pub(crate) fn for_pool(mut config: RuntimeConfig) -> RuntimeConfig {
+        let shared = &config.shared_sw_registry.shared;
+        let namespace = config.profile_id.0;
+        let shared = if *shared.namespace.get_or_init(|| namespace) == namespace {
+            shared.clone()
+        } else {
+            // A new namespace cannot inherit registrations or running agents.
+            Arc::default()
+        };
+        config.shared_sw_registry = Arc::new(Self { shared, client: Mutex::default() });
+        config
+    }
+
+    pub(crate) fn prepare_navigation(&self, pool: &crate::FetchPool) {
+        if self.shared.active.load(Ordering::Acquire) > 0 {
+            self.shared.lock().spawner.get_or_insert_with(|| pool.worker_client().for_service_worker());
+        }
+    }
+
+    pub(crate) fn bind(&self, id: Option<String>) {
+        *self.client.lock().unwrap_or_else(|e| e.into_inner()) = id;
+    }
+
     pub fn set_timezone(&self, timezone: Option<String>) { self.shared.lock().timezone = timezone; }
+
+    /// Updates the JIT switch for every running service worker thread and any thread started next.
+    pub fn set_jit_enabled(&self, enabled: bool) {
+        let mut st = self.shared.lock();
+        st.jit_enabled = Some(enabled);
+        for reg in &st.regs {
+            for v in reg.installing.iter().chain(&reg.waiting).chain(&reg.active) {
+                if let Some(m) = &v.thread { m.tasks.push(SwTask::SetJitEnabled(enabled)); }
+            }
+        }
+    }
 
     pub fn memory() -> Self { Self::default() }
 
     /// Registrations persisted in `<profile_dir>/sw_registrations.json`.
     pub fn profile(profile_dir: PathBuf) -> Self {
-        let shared = RegShared { file: Some(profile_dir.join("sw_registrations.json")), ..Default::default() };
-        Self { shared: Arc::new(shared) }
+        let file = profile_dir.join("sw_registrations.json");
+        let state = RegShared::load(&file);
+        let active = AtomicUsize::new(state.regs.len());
+        let st = Arc::new(Mutex::new(state));
+        let snapshot = st.clone();
+        let writer = DebouncedWriter::new("web-sw-registry", move || RegShared::save(&file, &snapshot));
+        let shared = RegShared { st, active, writer: Some(writer), broadcasts: Default::default(), worker_quota: Arc::default(), namespace: Default::default() };
+        Self { shared: Arc::new(shared), client: Mutex::default() }
     }
 }
 
@@ -91,24 +136,32 @@ impl ServiceWorkerFetchHook for ServiceWorkerRegistry {
 }
 
 /// `SharedFetchClient::execute`'s hook: the service worker's response to an http(s) `job`, or
-/// `None` to go to the network. Skipped for a service worker's own fetches and for requests a
-/// document makes to another origin (that origin's worker never sees them).
+/// `None` to go to the network. A navigation chooses a registration by URL.
+/// A subresource goes only to the requesting client's active controller,
+/// including for cross-origin URLs. A service worker bypasses this hook.
 pub(crate) fn intercept_job(job: &FetchJob, meta: &FetchMetadata, config: &RuntimeConfig) -> Result<Option<DecodedPayload>, String> {
     let shared = &config.shared_sw_registry.shared;
     if config.skip_service_worker || shared.active.load(Ordering::Acquire) == 0 || !matches!(job.url.scheme(), "http" | "https")
-        || job.origin.as_ref().is_some_and(|o| !o.same_origin(&job.url.origin())) {
+        || (job.mode == RequestMode::SameOrigin && job.origin.as_ref().is_some_and(|o| !o.same_origin(&job.url.origin()))) {
         return Ok(None);
     }
+    let (origin, client_id) = if job.mode == RequestMode::Navigate {
+        (job.url.origin(), String::new())
+    } else {
+        let Some(origin) = job.origin.clone() else { return Ok(None) };
+        let Some(client) = config.shared_sw_registry.client.lock().unwrap_or_else(|e| e.into_inner()).clone() else { return Ok(None) };
+        (origin, client)
+    };
     let req = SwFetchInterceptRequest {
         url: job.url.clone(), method: job.method.clone(), headers: job.headers.clone(), body: job.body.clone(),
-        mode: job.mode, credentials: job.credentials, destination: meta.destination, client_id: String::new(),
+        mode: job.mode, credentials: job.credentials, destination: meta.destination, client_id,
     };
-    match config.shared_sw_registry.intercept(&job.url.origin(), req, SW_FETCH_DEADLINE) {
+    match config.shared_sw_registry.intercept(&origin, req, SW_FETCH_DEADLINE) {
         SwFetchInterceptResult::Fallthrough => Ok(None),
         SwFetchInterceptResult::NetworkError(e) => Err(e),
         SwFetchInterceptResult::Responded { status, headers, body, final_url } => {
             let content_type = headers.iter().find(|(k, _)| k.eq_ignore_ascii_case("content-type")).map(|(_, v)| v.clone());
-            Ok(Some(DecodedPayload::Bytes { bytes: body, headers, content_type, final_url, status, redirected: false, manual_redirect: false, same_origin_chain: true }))
+            Ok(Some(DecodedPayload::Bytes { bytes: body, headers, content_type, final_url, status, status_text: None, redirected: false, manual_redirect: false, same_origin_chain: true }))
         }
     }
 }
@@ -149,7 +202,7 @@ pub(crate) struct RegInfo { pub scope: String, pub installing: Option<VerInfo>, 
 #[derive(Default)]
 pub(crate) struct RegState {
     timezone: Option<String>,
-    loaded: bool,
+    jit_enabled: Option<bool>,
     regs: Vec<Reg>,
     next_id: u64,
     clients: HashMap<String, ClientRec>,
@@ -157,14 +210,34 @@ pub(crate) struct RegState {
     spawner: Option<WorkerFetchClient>,
     /// Threads still fetching a script, before they have a version.
     fetching: usize,
+    /// One running update per scope. The entry stays present through
+    /// install.waitUntil, even when no further job has arrived yet.
+    updates: HashMap<String, VecDeque<SwSpawn>>,
 }
 
 #[derive(Default)]
 pub(crate) struct RegShared {
-    file: Option<PathBuf>,
-    st: Mutex<RegState>,
+    pub(crate) worker_quota: Arc<crate::OriginWorkerQuota>,
+    namespace: std::sync::OnceLock<crate::StorageNamespace>,
+    // When the embedder supplies no hub, a worker spawned from the fetch client's
+    // earlier configuration still needs to reach the registering document.
+    broadcasts: std::sync::OnceLock<Arc<crate::BroadcastHub>>,
+    writer: Option<DebouncedWriter>,
+    st: Arc<Mutex<RegState>>,
     /// Registrations with an active version: zero lets every fetch skip the lock.
     active: AtomicUsize,
+}
+
+impl Drop for RegShared {
+    fn drop(&mut self) {
+        // A context teardown must interrupt running JS and wake idle agents.
+        // Keep registrations intact for the final background writer snapshot.
+        for reg in &mut self.lock().regs {
+            for version in reg.versions_mut() {
+                if let Some(mailbox) = version.thread.take() { mailbox.stop(); }
+            }
+        }
+    }
 }
 
 fn info(v: &Ver) -> VerInfo { VerInfo { id: v.id, script_url: v.script_url.to_string(), state: v.state } }
@@ -181,10 +254,14 @@ fn retire(v: &mut Ver) {
 }
 
 impl RegShared {
+    pub(crate) fn broadcasts(&self) -> Arc<crate::BroadcastHub> {
+        self.broadcasts.get_or_init(crate::BroadcastHub::new).clone()
+    }
+
+    pub(crate) fn jit_enabled(&self) -> Option<bool> { self.lock().jit_enabled }
+
     fn lock(&self) -> MutexGuard<'_, RegState> {
-        let mut st = self.st.lock().unwrap_or_else(|e| e.into_inner());
-        if !st.loaded { st.loaded = true; self.load(&mut st); }
-        st
+        self.st.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     fn notify_origin(st: &mut RegState, origin: &Origin, note: impl Fn() -> ClientNote) {
@@ -219,10 +296,11 @@ impl RegShared {
             .filter(|v| v.as_ref().is_some_and(|v| v.thread.is_some())).count()).sum::<usize>()
     }
 
-    /// Stops the least recently used active threads until a new one fits.
+    /// Stops the least recently used idle threads until a new one fits.
     fn make_room(st: &mut RegState) {
         while Self::live_threads(st) >= MAX_SW_THREADS {
-            let lru = st.regs.iter_mut().filter_map(|r| r.active.as_mut()).filter(|v| v.thread.is_some())
+            let lru = st.regs.iter_mut().filter_map(|r| r.active.as_mut())
+                .filter(|v| v.thread.as_ref().is_some_and(|m| m.can_sleep()))
                 .min_by_key(|v| v.last_used);
             let Some(v) = lru else { break };
             if let Some(m) = v.thread.take() { m.stop(); }
@@ -248,8 +326,13 @@ impl RegShared {
 
     fn intercept(self: &Arc<Self>, origin: &Origin, req: SwFetchInterceptRequest, timeout: Duration) -> SwFetchInterceptResult {
         let mut st = self.lock();
-        let reg = Self::matching(&st, &req.url).filter(|&i| st.regs[i].origin.same_origin(origin));
-        let Some(ver) = reg.and_then(|i| st.regs[i].active.as_ref()).map(|v| v.id)
+        let reg = if req.client_id.is_empty() {
+            Self::matching(&st, &req.url).map(|i| &st.regs[i])
+        } else {
+            st.clients.get(&req.client_id).filter(|c| c.origin.same_origin(origin))
+                .and_then(|c| c.controller).and_then(|id| st.regs.iter().find(|r| r.id == id))
+        };
+        let Some(ver) = reg.filter(|r| r.origin.same_origin(origin)).and_then(|r| r.active.as_ref()).map(|v| v.id)
             else { return SwFetchInterceptResult::Fallthrough };
         let Some(mailbox) = self.ensure_thread(&mut st, ver) else { return SwFetchInterceptResult::Fallthrough };
         let (tx, rx) = channel();
@@ -263,11 +346,20 @@ impl RegShared {
         }
     }
 
-    pub(crate) fn add_client(&self, id: &str, url: &Url, wake: Option<WakeFn>, spawner: WorkerFetchClient) {
+    pub(crate) fn add_client(&self, id: [u8; 16], url: &Url, wake: Option<WakeFn>, spawner: WorkerFetchClient) -> String {
         let mut st = self.lock();
+        // A deterministic or unavailable entropy source must never let a tab
+        // replace another client's controller or receive its port transfers.
+        let mut token = u128::from_be_bytes(id);
+        let mut id = format!("{token:032x}");
+        while st.clients.contains_key(&id) {
+            token = token.wrapping_add(1);
+            id = format!("{token:032x}");
+        }
         let controller = Self::matching(&st, url).filter(|&i| st.regs[i].active.is_some()).map(|i| st.regs[i].id);
         st.spawner = Some(spawner);
-        st.clients.insert(id.into(), ClientRec { origin: url.origin(), url: url.clone(), controller, inbox: VecDeque::new(), wake });
+        st.clients.insert(id.clone(), ClientRec { origin: url.origin(), url: url.clone(), controller, inbox: VecDeque::new(), wake });
+        id
     }
 
     pub(crate) fn remove_client(self: &Arc<Self>, id: &str) {
@@ -307,7 +399,8 @@ impl RegShared {
     pub(crate) fn lookup(&self, origin: &Origin, url: Option<&Url>) -> Vec<u64> {
         let st = self.lock();
         match url {
-            Some(url) => Self::matching(&st, url).map(|i| st.regs[i].id).into_iter().collect(),
+            Some(url) => Self::matching(&st, url).filter(|&i| st.regs[i].origin.same_origin(origin))
+                .map(|i| st.regs[i].id).into_iter().collect(),
             None => st.regs.iter().filter(|r| r.origin.same_origin(origin)).map(|r| r.id).collect(),
         }
     }
@@ -316,17 +409,27 @@ impl RegShared {
     /// `client`'s `job` with the registration or an error.
     pub(crate) fn register(self: &Arc<Self>, client: &str, job: u64, script_url: Url, scope: Url, spawner: WorkerFetchClient) {
         let mut st = self.lock();
-        Self::make_room(&mut st);
         st.next_id += 1;
         let ver_id = st.next_id;
         let mailbox = Arc::new(SwMailbox::default());
+        let key = scope.to_string();
         let spec = SwSpawn { timezone: st.timezone.clone(), shared: Arc::downgrade(self), ver_id, script_url, scope, source: None,
             job: Some((job, client.into())), client: spawner, mailbox };
-        st.fetching += 1;
-        if let Err(e) = sw_thread::spawn(spec) {
-            st.fetching -= 1;
-            Self::notify(&mut st, client, ClientNote::Job { job, result: Err(("AbortError".into(), e.to_string())) });
+        if let Some(q) = st.updates.get_mut(&key) { q.push_back(spec); return; }
+        st.updates.insert(key.clone(), VecDeque::from([spec]));
+        Self::next_update(&mut st, &key);
+    }
+
+    fn next_update(st: &mut RegState, key: &str) {
+        while let Some(spec) = st.updates.get_mut(key).and_then(VecDeque::pop_front) {
+            let (job, client) = spec.job.clone().expect("only registration jobs are queued");
+            Self::make_room(st);
+            match sw_thread::spawn(spec) {
+                Ok(()) => { st.fetching += 1; return; }
+                Err(e) => Self::notify(st, &client, ClientNote::Job { job, result: Err(("AbortError".into(), e.to_string())) }),
+            }
         }
+        st.updates.remove(key);
     }
 
     /// The scope and newest script of `reg`, for `update()`.
@@ -341,27 +444,30 @@ impl RegShared {
         let Some(i) = st.regs.iter().position(|r| r.id == reg) else { return false };
         let mut r = st.regs.remove(i);
         r.versions_mut().for_each(retire);
+        if r.installing.is_some() { Self::next_update(&mut st, &r.scope.to_string()); }
         self.recount(&st);
         Self::notify_origin(&mut st, &r.origin, || ClientNote::Changed);
-        self.save(&st);
+        self.schedule_save();
         true
     }
 
-    pub(crate) fn job_failed(&self, job: (u64, String), name: &str, message: String) {
+    pub(crate) fn job_failed(&self, scope: &Url, job: (u64, String), name: &str, message: String) {
         let mut st = self.lock();
         st.fetching = st.fetching.saturating_sub(1);
         Self::notify(&mut st, &job.1, ClientNote::Job { job: job.0, result: Err((name.into(), message)) });
+        Self::next_update(&mut st, &scope.to_string());
     }
 
     /// The script fetched for `job` is byte-identical to the registration's newest: the job
     /// resolves with the registration and the thread ends (`true`).
     pub(crate) fn unchanged(&self, job: &(u64, String), scope: &Url, script_url: &Url, source: &str) -> bool {
         let mut st = self.lock();
-        let same = st.regs.iter().find(|r| r.scope.to_string() == scope.to_string())
-            .filter(|r| r.newest().is_some_and(|v| v.script_url.to_string() == script_url.to_string() && &*v.source == source)).map(|r| r.id);
+        let same = st.regs.iter().find(|r| &r.scope == scope)
+            .filter(|r| r.newest().is_some_and(|v| &v.script_url == script_url && &*v.source == source)).map(|r| r.id);
         if let Some(id) = same {
             st.fetching = st.fetching.saturating_sub(1);
             Self::notify(&mut st, &job.1, ClientNote::Job { job: job.0, result: Ok(id) });
+            Self::next_update(&mut st, &scope.to_string());
         }
         same.is_some()
     }
@@ -371,7 +477,7 @@ impl RegShared {
     pub(crate) fn begin_install(&self, job: &(u64, String), ver_id: u64, scope: &Url, script_url: &Url, source: Arc<str>, mailbox: Arc<SwMailbox>) {
         let mut st = self.lock();
         st.fetching = st.fetching.saturating_sub(1);
-        let i = st.regs.iter().position(|r| r.scope.to_string() == scope.to_string()).unwrap_or_else(|| {
+        let i = st.regs.iter().position(|r| &r.scope == scope).unwrap_or_else(|| {
             st.next_id += 1;
             let id = st.next_id;
             st.regs.push(Reg { id, origin: scope.origin(), scope: scope.clone(), installing: None, waiting: None, active: None });
@@ -393,8 +499,10 @@ impl RegShared {
         v.state = SwState::Installed;
         if !ok { retire(&mut v); } else if let Some(mut old) = st.regs[i].waiting.replace(v) { retire(&mut old); }
         let origin = st.regs[i].origin.clone();
+        let scope = st.regs[i].scope.to_string();
         if st.regs[i].newest().is_none() { st.regs.remove(i); } else { self.try_activate(&mut st, i); }
         Self::notify_origin(&mut st, &origin, || ClientNote::Changed);
+        Self::next_update(&mut st, &scope);
     }
 
     /// Promotes the waiting version when nothing holds it back: no active version, `skipWaiting()`,
@@ -420,7 +528,7 @@ impl RegShared {
         v.state = SwState::Activated;
         let origin = st.regs[i].origin.clone();
         self.recount(&st);
-        self.save(&st);
+        self.schedule_save();
         Self::notify_origin(&mut st, &origin, || ClientNote::Changed);
     }
 
@@ -461,14 +569,27 @@ impl RegShared {
         out
     }
 
-    pub(crate) fn post_to_client(&self, client: &str, payload: WirePayload) {
-        Self::notify(&mut self.lock(), client, ClientNote::Message { payload });
+    fn message_client<'a>(st: &'a mut RegState, ver: u64, client: &str) -> Option<&'a mut ClientRec> {
+        let (i, _) = Self::find_ver(st, ver)?;
+        let c = st.clients.get_mut(client)?;
+        c.origin.same_origin(&st.regs[i].origin).then_some(c)
+    }
+
+    pub(crate) fn post_to_client(&self, ver: u64, client: &str, payload: WirePayload) {
+        let wake = {
+            let mut st = self.lock();
+            let Some(c) = Self::message_client(&mut st, ver, client) else { return };
+            c.inbox.push_back(ClientNote::Message { payload });
+            c.wake.clone()
+        };
+        if let Some(w) = wake { w(); }
     }
 
     /// A page's `ServiceWorker.postMessage`: a `message` event in version `ver`, waking it.
     pub(crate) fn post_to_worker(self: &Arc<Self>, ver: u64, client: &str, payload: WirePayload) -> bool {
         let mut st = self.lock();
-        let url = st.clients.get(client).map(|c| c.url.to_string()).unwrap_or_default();
+        let Some(c) = Self::message_client(&mut st, ver, client) else { return false };
+        let url = c.url.to_string();
         let Some(m) = self.ensure_thread(&mut st, ver) else { return false };
         m.tasks.push(SwTask::Message { payload, client_id: client.into(), client_url: url });
         true
@@ -485,69 +606,151 @@ impl RegShared {
 
     // ----- persistence -----
 
-    fn load(&self, st: &mut RegState) {
-        let Some(file) = &self.file else { return };
-        let Ok(text) = std::fs::read_to_string(file) else { return };
-        let Some(strings) = json_strings(&text) else { eprintln!("ServiceWorker: ignoring a corrupt registration index"); return };
-        for rec in strings.chunks_exact(6) {
-            let [_, scope, _, script, _, source] = rec else { continue };
-            let (Ok(scope), Ok(script_url)) = (Url::parse(scope), Url::parse(script)) else { continue };
-            st.next_id += 2;
-            let ver = Ver { id: st.next_id, script_url, source: source.as_str().into(), state: SwState::Activated, thread: None, skip_waiting: false, last_used: Instant::now() };
-            st.regs.push(Reg { id: st.next_id - 1, origin: scope.origin(), scope, installing: None, waiting: None, active: Some(ver) });
-        }
-        self.recount(st);
+    fn load(file: &Path) -> RegState {
+        let text = match read_bounded(file, MAX_INDEX_BYTES) {
+            Ok(text) => text,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return RegState::default(),
+            Err(e) => { eprintln!("ServiceWorker: could not read registration index: {e}"); return RegState::default(); }
+        };
+        Self::decode(file, &text).unwrap_or_else(|| {
+            eprintln!("ServiceWorker: ignoring a corrupt registration index");
+            RegState::default()
+        })
     }
 
-    fn save(&self, st: &RegState) {
-        let Some(file) = &self.file else { return };
-        let mut out = String::from("[");
-        for (r, v) in st.regs.iter().filter_map(|r| r.active.as_ref().map(|v| (r, v))) {
-            if out.len() > 1 { out.push(','); }
-            out.push_str(&format!("\n{{\"scope\":{},\"script\":{},\"source\":{}}}",
-                json_quote(&r.scope.to_string()), json_quote(&v.script_url.to_string()), json_quote(&v.source)));
-        }
-        out.push_str("\n]\n");
-        let tmp = file.with_extension("json.tmp");
-        let written = file.parent().map_or(Ok(()), std::fs::create_dir_all)
-            .and_then(|_| std::fs::write(&tmp, out)).and_then(|_| std::fs::rename(&tmp, file));
-        if let Err(e) = written { eprintln!("ServiceWorker: could not save registrations: {e}"); }
+    fn digest(source: &str) -> String {
+        makepad_web_crypto::digest(makepad_web_crypto::HashAlg::Sha256, source.as_bytes())
+            .iter().map(|b| format!("{b:02x}")).collect()
     }
-}
 
-/// A JSON string literal: quotes and backslashes escaped, control characters as `\\uXXXX`.
-fn json_quote(s: &str) -> String {
-    let mut out = String::from('"');
-    for c in s.chars() {
-        match c {
-            '"' | '\\' => { out.push('\\'); out.push(c); }
-            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
-            c => out.push(c),
-        }
+    fn script_file(file: &Path, digest: &str) -> Option<PathBuf> {
+        (digest.len() == 64 && digest.bytes().all(|b| b.is_ascii_hexdigit()))
+            .then(|| file.with_file_name("sw").join(digest))
     }
-    out.push('"');
-    out
-}
 
-/// Every string literal of a JSON text, in order (the index holds only string fields).
-fn json_strings(text: &str) -> Option<Vec<String>> {
-    let mut out = Vec::new();
-    let mut chars = text.chars();
-    while let Some(c) = chars.next() {
-        if c != '"' { continue; }
-        let mut s = String::new();
-        loop {
-            match chars.next()? {
-                '"' => break,
-                '\\' => match chars.next()? {
-                    'u' => { let hex: String = chars.by_ref().take(4).collect(); s.push(char::from_u32(u32::from_str_radix(&hex, 16).ok()?)?); }
-                    'n' => s.push('\n'), 'r' => s.push('\r'), 't' => s.push('\t'),
-                    other => s.push(other),
-                },
-                c => s.push(c),
+    fn decode(file: &Path, text: &str) -> Option<RegState> {
+        let mut st = RegState::default();
+        let mut r = Reader(text);
+        if !r.token('[') { return None; }
+        if !r.token(']') {
+            loop {
+                let (mut scope, mut script, mut source, mut digest) = (None, None, None, None);
+                r.object(|r, key| {
+                    let slot = match key.as_str() {
+                        "scope" => &mut scope, "script" => &mut script, "source" => &mut source, "sha256" => &mut digest,
+                        _ => return None,
+                    };
+                    if slot.replace(r.string()?).is_some() { return None; }
+                    Some(())
+                })?;
+                let (scope, script_url) = (Url::parse(&scope?).ok()?, Url::parse(&script?).ok()?);
+                // Legacy inline scripts move to individual files at the next save.
+                // A missing or corrupt script invalidates just its own registration.
+                let source = match (source, digest) {
+                    (Some(source), None) => Some(source),
+                    (None, Some(digest)) => Self::script_file(file, &digest)
+                        .and_then(|path| read_bounded(&path, MAX_INDEX_BYTES).ok())
+                        .filter(|text| Self::digest(text) == digest),
+                    _ => return None,
+                };
+                if let Some(source) = source.filter(|_| scope.origin().same_origin(&script_url.origin())) {
+                    st.next_id += 2;
+                    let ver = Ver { id: st.next_id, script_url, source: source.into(), state: SwState::Activated, thread: None,
+                        skip_waiting: false, last_used: Instant::now() };
+                    st.regs.push(Reg { id: st.next_id - 1, origin: scope.origin(), scope, installing: None, waiting: None, active: Some(ver) });
+                }
+                if r.token(']') { break; }
+                if !r.token(',') { return None; }
             }
         }
-        out.push(s);
+        r.0.trim().is_empty().then_some(st)
     }
-    Some(out)
+
+    fn schedule_save(&self) {
+        let Some(writer) = &self.writer else { return };
+        if let Err(e) = writer.schedule() { eprintln!("ServiceWorker: could not queue registrations: {e}"); }
+    }
+
+    fn save(file: &Path, st: &Mutex<RegState>) -> io::Result<()> {
+        let active: Vec<_> = st.lock().unwrap_or_else(|e| e.into_inner()).regs.iter().filter_map(|r| {
+            let v = r.active.as_ref()?;
+            Some((r.scope.clone(), v.script_url.clone(), v.source.clone()))
+        }).collect();
+        let mut out = String::from("[");
+        let mut live = std::collections::HashSet::new();
+        for (scope, script, source) in active {
+            if out.len() > 1 { out.push(','); }
+            out.push_str("\n{\"scope\":");
+            quote(&mut out, &scope.to_string(), MAX_INDEX_BYTES)?;
+            out.push_str(",\"script\":");
+            quote(&mut out, &script.to_string(), MAX_INDEX_BYTES)?;
+            let digest = Self::digest(&source);
+            let path = Self::script_file(file, &digest).unwrap();
+            if !path.try_exists()? { atomic_write(&path, source.as_bytes())?; }
+            out.push_str(",\"sha256\":");
+            quote(&mut out, &digest, MAX_INDEX_BYTES)?;
+            live.insert(digest);
+            out.push('}');
+            if out.len() > MAX_INDEX_BYTES - 3 {
+                return Err(io::Error::new(io::ErrorKind::InvalidData, "service worker registration index too large"));
+            }
+        }
+        out.push_str("\n]\n");
+        atomic_write(file, out.as_bytes())?;
+        // Never retire the previous revision's bodies before committing the index.
+        if let Ok(files) = std::fs::read_dir(file.with_file_name("sw")) {
+            for entry in files.flatten() {
+                let Ok(name) = entry.file_name().into_string() else { continue };
+                if !live.contains(&name) && Self::script_file(file, &name).is_some() {
+                    let _ = std::fs::remove_file(entry.path());
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    #[test]
+    fn registry_loads_before_first_fetch_and_drains_unregister_on_shutdown() {
+        let nonce = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+        let dir = std::env::temp_dir().join(format!("makepad-sw-{}-{nonce}", std::process::id()));
+        let path = dir.join("sw_registrations.json");
+        let text = br#"[{"scope":"https://a.test/","script":"https://a.test/sw.js","source":"call(\"ok\");\n"},
+            {"scope":"https://a.test/private/","script":"https://b.test/sw.js","source":"rejected"}]"#;
+        atomic_write(&path, text).unwrap();
+        let registry = ServiceWorkerRegistry::profile(dir.clone());
+        assert_eq!(registry.shared.active.load(Ordering::Acquire), 1);
+        {
+            let mut st = registry.shared.lock();
+            assert_eq!(st.regs.len(), 1);
+            let worker = st.regs[0].active.as_ref().unwrap();
+            assert_eq!(&*worker.source, "call(\"ok\");\n");
+            let ver = worker.id;
+            for (id, host) in [("local", "a"), ("remote", "b")] {
+                let url = Url::parse(&format!("https://{host}.test/")).unwrap();
+                st.clients.insert(id.into(), ClientRec { origin: url.origin(), url, controller: None,
+                    inbox: VecDeque::new(), wake: None });
+            }
+            assert!(RegShared::message_client(&mut st, ver, "local").is_some());
+            assert!(RegShared::message_client(&mut st, ver, "remote").is_none());
+            assert!(RegShared::message_client(&mut st, ver + 1, "local").is_none());
+        }
+        RegShared::save(&path, &registry.shared.st).unwrap();
+        let index = read_bounded(&path, MAX_INDEX_BYTES).unwrap();
+        assert!(index.contains("sha256") && !index.contains("call("));
+        assert_eq!(&*RegShared::load(&path).regs[0].active.as_ref().unwrap().source, "call(\"ok\");\n");
+        let reg = registry.shared.lock().regs[0].id;
+        assert!(registry.shared.unregister(reg));
+        drop(registry);
+        assert!(RegShared::load(&path).regs.is_empty());
+        assert_eq!(read_bounded(&path, MAX_INDEX_BYTES).unwrap(), "[\n]\n");
+        assert!(read_bounded(&path, 3).is_err());
+        fs::remove_dir_all(dir).unwrap();
+    }
 }

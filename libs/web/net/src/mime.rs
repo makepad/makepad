@@ -19,6 +19,97 @@ fn is_quoted_string_token_char(c: char) -> bool {
     matches!(c as u32, 0x09 | 0x20..=0x7E | 0x80..=0xFF)
 }
 
+/// MIME Sniffing and form-data both use HTTP quoted strings. Disposition
+/// accepts padding around '=' and empty unquoted values.
+#[derive(Clone, Copy)]
+pub(crate) enum ParameterSyntax { Mime, Disposition }
+
+impl ParameterSyntax {
+    /// Collect a quoted value after its opening quote and return the remaining header.
+    fn quoted(self, value: &str) -> (String, &str) {
+        let mut out = String::new();
+        let mut chars = value.chars();
+        while let Some(c) = chars.next() {
+            match c {
+                '"' => break,
+                '\\' => match chars.next() {
+                    Some(escaped) => out.push(escaped),
+                    None if matches!(self, Self::Mime) => out.push('\\'),
+                    None => break,
+                },
+                c => out.push(c),
+            }
+        }
+        (out, chars.as_str())
+    }
+
+    pub(crate) fn parameters(self, mut rest: &str) -> impl Iterator<Item = (&str, String)> {
+        std::iter::from_fn(move || loop {
+            let (_, after) = rest.split_once(';')?;
+            let parameter = match self {
+                Self::Mime => after.trim_start_matches(is_http_ws),
+                Self::Disposition => after.trim_start_matches([' ', '\t']),
+            };
+            let (name, tail) = parameter.split_at(parameter.find([';', '='])?);
+            let Some(value) = tail.strip_prefix('=') else {
+                rest = tail;
+                continue;
+            };
+            let (name, value) = match self {
+                Self::Mime => (name, value),
+                Self::Disposition => (name.trim_end_matches([' ', '\t']), value.trim_start_matches([' ', '\t'])),
+            };
+            if let Some(quoted) = value.strip_prefix('"') {
+                let (decoded, tail) = self.quoted(quoted);
+                rest = tail;
+                return Some((name, decoded));
+            }
+            let (raw, tail) = value.split_at(value.find(';').unwrap_or(value.len()));
+            rest = tail;
+            let raw = match self {
+                Self::Mime => raw.trim_end_matches(is_http_ws),
+                Self::Disposition => raw.trim_end_matches([' ', '\t']),
+            };
+            if raw.is_empty() && matches!(self, Self::Mime) { continue; }
+            return Some((name, raw.to_owned()));
+        })
+    }
+}
+
+/// The `filename*` (RFC 8187 `charset'lang'%xx`) or else `filename` parameter of a
+/// `Content-Disposition` value (RFC 6266 §4.3).
+pub fn disposition_filename(value: &str) -> Option<String> {
+    let (mut plain, mut extended) = (None, None);
+    let mut rest = value.split_once(';')?.1;
+    while !rest.is_empty() {
+        let (key, after) = rest.split_once('=')?;
+        let after = after.trim_start();
+        let (raw, next) = if let Some(quoted) = after.strip_prefix('"') {
+            let (value, rest) = ParameterSyntax::Disposition.quoted(quoted);
+            (value, rest.split_once(';').map_or("", |(_, r)| r))
+        } else {
+            let (v, r) = after.split_once(';').unwrap_or((after, ""));
+            (v.trim().to_string(), r)
+        };
+        match key.trim().to_ascii_lowercase().as_str() {
+            "filename" => plain = Some(raw),
+            "filename*" => {
+                let mut parts = raw.splitn(3, '\'');
+                let (charset, _, encoded) = (parts.next().unwrap_or(""), parts.next(), parts.next().unwrap_or(""));
+                let bytes = crate::url::percent_decode_bytes(encoded);
+                extended = if charset.eq_ignore_ascii_case("utf-8") {
+                    String::from_utf8(bytes).ok()
+                } else if charset.eq_ignore_ascii_case("iso-8859-1") {
+                    Some(bytes.into_iter().map(char::from).collect())
+                } else { None };
+            }
+            _ => {}
+        }
+        rest = next;
+    }
+    extended.or(plain)
+}
+
 impl MimeType {
     /// Parses a MIME type string per WHATWG MIME Sniffing §4.4.
     pub fn parse(input: &str) -> Option<Self> {
@@ -40,74 +131,8 @@ impl MimeType {
             subtype: raw_subtype.to_ascii_lowercase(),
             parameters: Vec::new(),
         };
-        let bytes = params_part.as_bytes();
-        let mut pos = 0;
-        while pos < bytes.len() {
-            // Advance past ';'.
-            if bytes[pos] == b';' {
-                pos += 1;
-            }
-            // Skip leading HTTP whitespace.
-            while pos < bytes.len() && is_http_ws(bytes[pos] as char) {
-                pos += 1;
-            }
-            let name_start = pos;
-            while pos < bytes.len() && bytes[pos] != b';' && bytes[pos] != b'=' {
-                pos += 1;
-            }
-            let param_name = params_part[name_start..pos].to_ascii_lowercase();
-            if pos >= bytes.len() {
-                break;
-            }
-            if bytes[pos] == b';' {
-                continue;
-            }
-            // Advance past '='.
-            pos += 1;
-            if pos >= bytes.len() {
-                break;
-            }
-            let param_value = if bytes[pos] == b'"' {
-                // Collect an HTTP quoted string (WHATWG Fetch §2.1).
-                pos += 1;
-                let mut val = String::new();
-                let mut chars = params_part[pos..].char_indices();
-                while let Some((off, ch)) = chars.next() {
-                    if ch == '\\' {
-                        match chars.next() {
-                            Some((_, escaped)) => val.push(escaped),
-                            None => {
-                                val.push('\\');
-                                pos = bytes.len();
-                                break;
-                            }
-                        }
-                    } else if ch == '"' {
-                        pos += off + 1;
-                        break;
-                    } else {
-                        val.push(ch);
-                    }
-                    if chars.as_str().is_empty() {
-                        pos = bytes.len();
-                    }
-                }
-                // Ignore any trailing characters until the next ';'.
-                while pos < bytes.len() && bytes[pos] != b';' {
-                    pos += 1;
-                }
-                val
-            } else {
-                let val_start = pos;
-                while pos < bytes.len() && bytes[pos] != b';' {
-                    pos += 1;
-                }
-                let raw_val = params_part[val_start..pos].trim_end_matches(is_http_ws);
-                if raw_val.is_empty() {
-                    continue;
-                }
-                raw_val.to_owned()
-            };
+        for (name, param_value) in ParameterSyntax::Mime.parameters(params_part) {
+            let param_name = name.to_ascii_lowercase();
             if token(&param_name)
                 && param_value.chars().all(is_quoted_string_token_char)
                 && !mime.parameters.iter().any(|(k, _)| k == &param_name)

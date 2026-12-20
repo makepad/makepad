@@ -232,7 +232,7 @@ pub(crate) fn resolve_run_ins<'a>(
     out
 }
 
-/// Strips horizontal border, padding and margin on the broken side(s) of an
+/// Strips inline-axis border, padding and margin on the broken side(s) of an
 /// inline box split around a block-level child (CSS 2.1 §9.2.1.1).
 pub(crate) fn split_inline_style(
     style: &Arc<ComputedStyle>,
@@ -242,32 +242,22 @@ pub(crate) fn split_inline_style(
     if keep_start && keep_end {
         return style.clone();
     }
-    let rtl = style.inherited.direction == makepad_web_css::Direction::Rtl;
-    let keep_left = if rtl { keep_end } else { keep_start };
-    let keep_right = if rtl { keep_start } else { keep_end };
-    let mut s = (**style).clone();
-    if !keep_left {
-        s.box_style.border_width.left = 0.0;
-        s.box_style.border_style[3] = makepad_web_types::BorderStyle::None;
-        s.box_style.padding.left = makepad_web_css::LengthPercentage::ZERO;
-        s.box_style.margin.left = makepad_web_css::LengthOrAuto::px(0.0);
-    }
-    if !keep_right {
-        s.box_style.border_width.right = 0.0;
-        s.box_style.border_style[1] = makepad_web_types::BorderStyle::None;
-        s.box_style.padding.right = makepad_web_css::LengthPercentage::ZERO;
-        s.box_style.margin.right = makepad_web_css::LengthOrAuto::px(0.0);
-    }
-    Arc::new(s)
+    let [_, end, _, start] = style.inherited.writing_space().logical_to_physical_edges();
+    let mut piece = style.clone();
+    if !keep_start { crate::box_tree::drop_edge(&mut piece, start); }
+    if !keep_end { crate::box_tree::drop_edge(&mut piece, end); }
+    piece
 }
 
+/// CSS Inline 3: either nonzero inline margin prevents a phantom line,
+/// even if the two margins would cancel. Percentages resolve in the IFC.
 pub(crate) fn has_inline_edge(style: &ComputedStyle) -> bool {
-    let bs = &style.box_style;
-    let zero = makepad_web_css::LengthPercentage::ZERO;
-    bs.padding.left != zero
-        || bs.padding.right != zero
-        || bs.border_width.left != 0.0
-        || bs.border_width.right != 0.0
+    let [_, end, _, start] = style.inherited.writing_space().logical_to_physical_edges();
+    [start, end].into_iter().any(|side| {
+        let margin = style.box_style.margin.side(side);
+        crate::box_tree::edge_takes_room(style, side)
+            || !margin.is_auto() && margin.resolve_opt(None) != Some(0.0)
+    })
 }
 
 #[cfg(test)]

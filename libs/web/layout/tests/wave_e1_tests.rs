@@ -34,10 +34,10 @@ fn layout(container: &str, picture: &str, dims: Option<NaturalDims>, paint_size:
     let parent = engine.compute_style(Tag("div"), Some(&root), &parse_inline_style(container), vp);
     let child = engine.compute_style(Tag("img"), Some(&parent), &parse_inline_style(picture), vp);
     let mut img = LayoutInputNode::element(2, "img", child, vec![]);
-    if let LayoutInputNode::Element { natural, intrinsic_size, svg, .. } = &mut img {
-        *natural = dims;
-        *intrinsic_size = Some(paint_size);
-        *svg = Some(SvgHandle(1));
+    if let LayoutInputNode::Element { replaced, .. } = &mut img {
+        replaced.natural = dims;
+        replaced.intrinsic_size = Some(paint_size);
+        replaced.content = Some(makepad_web_layout::PaintContent::Svg(SvgHandle(1)));
     }
     let container = LayoutInputNode::element(1, "div", parent, vec![img]);
     let input = LayoutInputNode::element(0, "div", root, vec![container]);

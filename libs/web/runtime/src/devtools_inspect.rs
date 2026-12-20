@@ -9,14 +9,15 @@
 //! highlight is one hit test and four property reads; matched rules run one element's
 //! cascade. The readers neither restyle nor lay out: they report the last rendered frame.
 
-use crate::dom_adapter::ScopedElement;
+use crate::dom_adapter::DomElement;
 use crate::js_host::{with_host, WebHost};
 use crate::tree_build::{layout_id, list_hint, Sheets};
 use crate::{PageSession, RuntimeEvent};
 use makepad_js::vm::Vm;
 use makepad_js::{JsValue, PropFlags};
+use crate::paint_worklet_css::{parse_inline_style, unspell, unspell_computed};
 use makepad_web_css::{
-    parse_inline_style, serialize_computed_property_with_grid, ComputedStyle, ContainerEntry, ContainerScope,
+    serialize_computed_property_with_grid, ComputedStyle, ContainerScope,
     RuleOriginKind, ShadowStyleCtx, StyleEngine, ViewportCtx,
 };
 use makepad_web_dom::{Dom, NodeData, NodeId};
@@ -98,7 +99,7 @@ pub struct DevToolsDomSnapshot {
 }
 
 /// The properties the Computed pane lists, in the order it shows them.
-const STYLE_PROPERTIES: [&str; 40] = [
+pub(crate) const STYLE_PROPERTIES: [&str; 40] = [
     "display", "position", "box-sizing", "width", "height", "top", "right", "bottom", "left",
     "margin-top", "margin-right", "margin-bottom", "margin-left",
     "padding-top", "padding-right", "padding-bottom", "padding-left",
@@ -110,21 +111,23 @@ const STYLE_PROPERTIES: [&str; 40] = [
 
 const PREVIEW_CHARS: usize = 80;
 
-fn preview(dom: &makepad_web_dom::Dom, node: NodeId) -> String {
+fn preview(dom: &Dom, node: NodeId) -> String {
     let mut text = String::new();
+    let mut remaining = PREVIEW_CHARS;
     for child in dom.children(node) {
-        if let Some(NodeData::Text(t)) = dom.node(child).map(|n| &n.data) {
-            for word in t.split_ascii_whitespace() {
-                if !text.is_empty() { text.push(' '); }
-                text.push_str(word);
+        let Some(NodeData::Text(t)) = dom.node(child).map(|n| &n.data) else { continue };
+        let mut space = !text.is_empty();
+        for ch in t.chars() {
+            if ch.is_ascii_whitespace() { space = !text.is_empty(); continue; }
+            for c in space.then_some(' ').into_iter().chain([ch]) {
+                if remaining == 0 { text.push('…'); return text; }
+                text.push(c);
+                remaining -= 1;
             }
+            space = false;
         }
-        if text.chars().count() > PREVIEW_CHARS { break; }
     }
-    match text.char_indices().nth(PREVIEW_CHARS) {
-        Some((cut, _)) => { text.truncate(cut); text.push('…'); text }
-        None => text,
-    }
+    text
 }
 
 fn px(value: &str) -> f32 {
@@ -137,10 +140,9 @@ fn inset(rect: Rect, edges: EdgeSizes, sign: f32) -> Rect {
     Rect::new(rect.x + left, rect.y + top, (rect.width - left - right).max(0.0), (rect.height - top - bottom).max(0.0))
 }
 
-/// The source of each author sheet of an engine made from `sheets`, in the order
-/// `Sheets::engine` adds them: the presentational hints, then every root with its imports
-/// ahead of it. `<style>` elements count from one.
-fn sheet_origins(sheets: &Sheets, dom: &Dom) -> Vec<RuleOriginKind> {
+/// Name just the roots added since `first`, including their imports. Synthetic font
+/// rules may already follow the old roots. `<style>` elements count from one.
+pub(crate) fn label_sheet_tail(engine: &mut StyleEngine, sheets: &Sheets, dom: &Dom, first: usize) {
     fn visit(sheets: &Sheets, index: usize, own: Option<RuleOriginKind>, out: &mut Vec<RuleOriginKind>) {
         let slot = &sheets.slots[index];
         for &import in &slot.imports { visit(sheets, import, None, out); }
@@ -148,20 +150,16 @@ fn sheet_origins(sheets: &Sheets, dom: &Dom) -> Vec<RuleOriginKind> {
             out.push(own.unwrap_or_else(|| RuleOriginKind::ExternalStylesheet(slot.base.to_string())));
         }
     }
-    let mut out = vec![RuleOriginKind::PresentationalHint];
+    let mut out = Vec::new();
     let mut tags = 0;
-    for &root in &sheets.roots {
+    for (i, &root) in sheets.roots.iter().enumerate() {
         let tag = sheets.slots[root].origin.is_some_and(|n| dom.element_data(n).is_some_and(|e| e.tag == "style"));
         tags += usize::from(tag);
-        visit(sheets, root, tag.then_some(RuleOriginKind::InlineStyleTag(tags)), &mut out);
+        if i >= first { visit(sheets, root, tag.then_some(RuleOriginKind::InlineStyleTag(tags)), &mut out); }
     }
-    out
-}
-
-/// Names the sheets of `engine`, just made from `sheets`. O(sheets).
-pub(crate) fn label_sheets(engine: &mut StyleEngine, sheets: &Sheets, dom: &Dom) {
-    for (ordinal, origin) in sheet_origins(sheets, dom).into_iter().enumerate() {
-        engine.set_sheet_source(ordinal, origin);
+    let start = engine.author_sheet_count() - out.len();
+    for (i, origin) in out.into_iter().enumerate() {
+        engine.set_sheet_source(start + i, origin);
     }
 }
 
@@ -174,39 +172,128 @@ pub(crate) fn bind_console_var(vm: &mut Vm, h: &mut WebHost, which: usize, value
     h.sub.devtools.console_vars[which] = true;
 }
 
+impl DevToolsDomSnapshot {
+    /// The snapshot wire field is a usize. All ordinary bounds through u32::MAX
+    /// cover the entire NodeId space. Reserve higher words for branch reads,
+    /// leaving usize::MAX as the unbounded snapshot on every target.
+    pub fn children_of(parent: u32) -> usize {
+        usize::try_from((1u64 << 32) | u64::from(parent)).unwrap_or(usize::MAX)
+    }
+
+    pub fn path_to(node: u32) -> usize {
+        usize::try_from((2u64 << 32) | u64::from(node)).unwrap_or(usize::MAX)
+    }
+
+    /// A page of elements in document order, for an explicit text search.
+    /// Start with zero and continue after the last result until an empty page.
+    pub fn page_after(node: u32) -> usize {
+        usize::try_from((3u64 << 32) | u64::from(node)).unwrap_or(usize::MAX)
+    }
+}
+
 impl PageSession {
-    /// The document's elements in tree order, at most `max_nodes` of them. The children
-    /// of an active `<iframe>` are its document's elements, one level deeper.
+    /// An iframe's active document replaces its fallback content. Include shadow
+    /// descendants under their host so the inspector can also reveal a shadow hit.
+    fn inspect_children(&self, node: NodeId) -> impl Iterator<Item = NodeId> + '_ {
+        let dom = &self.host.page.dom;
+        let frame = self.host.frames.by_iframe.get(&node).filter(|f| f.active);
+        let source = frame.map_or(node, |f| f.doc);
+        dom.children(source).chain(dom.shadow_root(node).into_iter().flat_map(|sr| dom.children(sr)))
+            .filter(|&child| dom.element_data(child).is_some())
+    }
+
+    fn inspect_parent(&self, node: NodeId) -> Option<NodeId> {
+        let dom = &self.host.page.dom;
+        let parent = dom.parent(node)?;
+        dom.element_data(parent).map(|_| parent)
+            .or_else(|| dom.shadow_host(parent))
+            .or_else(|| self.host.frames.frame_of_doc(parent))
+    }
+
+    /// Successor for the inspector's document order, including shadow
+    /// children after light children. A cursor resumes without a prefix scan.
+    fn inspect_next(&self, mut node: NodeId, mut depth: usize) -> Option<(NodeId, usize)> {
+        if let Some(first) = self.inspect_children(node).next() { return Some((first, depth + 1)); }
+        let dom = &self.host.page.dom;
+        loop {
+            let parent = self.inspect_parent(node)?;
+            let mut next = dom.next_sibling(node);
+            while let Some(sibling) = next {
+                if dom.element_data(sibling).is_some() { return Some((sibling, depth)); }
+                next = dom.next_sibling(sibling);
+            }
+            if dom.parent(node) == Some(parent) {
+                if let Some(shadow) = dom.shadow_root(parent) {
+                    if let Some(first) = dom.children(shadow).find(|&n| dom.element_data(n).is_some()) {
+                        return Some((first, depth));
+                    }
+                }
+            }
+            node = parent;
+            depth = depth.saturating_sub(1);
+        }
+    }
+
+    fn inspect_row(&self, node: NodeId, parent_id: Option<u32>, depth: u16) -> DevToolsDomNode {
+        let dom = &self.host.page.dom;
+        let el = dom.element_data(node).expect("element walk");
+        DevToolsDomNode {
+            node_id: node.0.get(), parent_id, depth,
+            tag: el.tag.clone(),
+            id_attr: el.id().unwrap_or("").to_string(),
+            classes: el.classes.join(" "),
+            attrs: el.attrs.iter().take(12)
+                .map(|attr| (attr.name.clone(), attr.value.chars().take(96).collect())).collect(),
+            text_preview: preview(dom, node),
+            child_count: self.inspect_children(node).count() as u32,
+            is_iframe: el.tag == "iframe",
+            has_shadow_root: el.shadow_root.is_some(),
+        }
+    }
+
+    /// The document's elements in tree order. A branch query serializes only the
+    /// immediate children. A reveal query walks up, never through unrelated subtrees.
     pub fn devtools_dom_snapshot(&self, max_nodes: usize) -> DevToolsDomSnapshot {
-        let h = &self.host;
-        let dom = &h.page.dom;
+        let dom = &self.host.page.dom;
         let mut snapshot = DevToolsDomSnapshot { doc_id: self.nav_id.0, dom_generation: dom.generation(), nodes: Vec::new() };
-        // Reverse-order stack so pops come out in tree order.
-        let mut stack: Vec<_> = dom.document_element(h.page.doc).map(|root| (root, None, 0u16)).into_iter().collect();
-        while let Some((node, parent_id, depth)) = stack.pop() {
+        if max_nodes == 0 { return snapshot; }
+        let Some(root) = dom.document_element(self.host.page.doc) else { return snapshot };
+        let mode = (max_nodes as u64) >> 32;
+        if matches!(mode, 1..=3) {
+            let node = NonZeroU32::new(max_nodes as u32).map_or(root, NodeId);
+            if dom.element_data(node).is_none() || !self.host.is_in_active_doc(node) { return snapshot; }
+            let mut path = std::iter::successors(Some(node), |&n| self.inspect_parent(n)).collect::<Vec<_>>();
+            if path.last() != Some(&root) { return snapshot; }
+            if mode == 3 {
+                let mut next = if max_nodes as u32 == 0 { Some((root, 0)) } else { self.inspect_next(node, path.len() - 1) };
+                // Yield between batches to serve edits and page work.
+                while let Some((id, depth)) = next {
+                    let parent = self.inspect_parent(id).map(|p| p.0.get());
+                    snapshot.nodes.push(self.inspect_row(id, parent, u16::try_from(depth).unwrap_or(u16::MAX)));
+                    if snapshot.nodes.len() == 256 { break; }
+                    next = self.inspect_next(id, depth);
+                }
+            } else if mode == 2 {
+                path.reverse();
+                for (i, &id) in path.iter().enumerate() {
+                    let parent = i.checked_sub(1).map(|p| path[p].0.get());
+                    snapshot.nodes.push(self.inspect_row(id, parent, u16::try_from(i).unwrap_or(u16::MAX)));
+                }
+            } else {
+                if node == root { snapshot.nodes.push(self.inspect_row(root, None, 0)); }
+                let depth = u16::try_from(path.len()).unwrap_or(u16::MAX);
+                snapshot.nodes.extend(self.inspect_children(node).map(|child| self.inspect_row(child, Some(node.0.get()), depth)));
+            }
+            return snapshot;
+        }
+        let mut stack = vec![(root, None, 0u16)];
+        while let Some((node, parent, depth)) = stack.pop() {
+            snapshot.nodes.push(self.inspect_row(node, parent, depth));
             if snapshot.nodes.len() >= max_nodes { break; }
-            let Some(el) = dom.element_data(node) else { continue };
-            let child_doc = h.frames.by_iframe.get(&node).filter(|f| f.active).map(|f| f.doc);
-            let children: Vec<NodeId> = match child_doc {
-                Some(doc) => dom.document_element(doc).into_iter().collect(),
-                None => dom.children(node).filter(|&c| dom.element_data(c).is_some()).collect(),
-            };
-            snapshot.nodes.push(DevToolsDomNode {
-                node_id: node.0.get(),
-                parent_id,
-                depth,
-                tag: el.tag.clone(),
-                id_attr: el.id().unwrap_or("").to_string(),
-                classes: el.classes.join(" "),
-                attrs: el.attrs.iter().take(12)
-                    .map(|attr| (attr.name.clone(), attr.value.chars().take(96).collect()))
-                    .collect(),
-                text_preview: preview(dom, node),
-                child_count: children.len() as u32,
-                is_iframe: el.tag == "iframe",
-                has_shadow_root: el.shadow_root.is_some(),
-            });
-            stack.extend(children.into_iter().rev().map(|c| (c, Some(node.0.get()), depth.saturating_add(1))));
+            let first = stack.len();
+            stack.extend(self.inspect_children(node).take(max_nodes - snapshot.nodes.len())
+                .map(|child| (child, Some(node.0.get()), depth.saturating_add(1))));
+            stack[first..].reverse();
         }
         snapshot
     }
@@ -220,10 +307,10 @@ impl PageSession {
         let cb = layout
             .and_then(|l| l.parent)
             .map_or(viewport, |p| Size::new(tree.nodes[p].content_box.width, tree.nodes[p].content_box.height));
-        let grid = layout.and_then(|l| l.grid_tracks.as_ref().map(|(c, r)| (c.as_slice(), r.as_slice())));
+        let grid = layout.and_then(|l| l.grid_tracks().map(|(c, r)| (c.as_slice(), r.as_slice())));
         let entries: Vec<DevToolsStyleEntry> = STYLE_PROPERTIES.iter().map(|&name| DevToolsStyleEntry {
             name,
-            value: serialize_computed_property_with_grid(style, layout.map(|l| l.border_box), layout.map(|l| l.content_box), cb, grid, name),
+            value: unspell_computed(serialize_computed_property_with_grid(style, layout.map(|l| l.border_box), layout.map(|l| l.content_box), cb, grid, name), style),
         }).collect();
         let value = |name: &str| entries.iter().find(|e| e.name == name).map_or(0.0, |e| px(&e.value));
         let boxes = layout.map(|l| DevToolsBoxModel {
@@ -275,7 +362,7 @@ impl PageSession {
             border_box.y += outer.y + boxed.content_box.y - boxed.border_box.y;
         }
         let cb = layout.parent.map_or(viewport, |p| Size::new(tree.nodes[p].content_box.width, tree.nodes[p].content_box.height));
-        let grid = layout.grid_tracks.as_ref().map(|(c, r)| (c.as_slice(), r.as_slice()));
+        let grid = layout.grid_tracks().map(|(c, r)| (c.as_slice(), r.as_slice()));
         let side = |name: &str| px(&serialize_computed_property_with_grid(style, Some(layout.border_box), Some(layout.content_box), cb, grid, name));
         let margin = EdgeSizes { top: side("margin-top"), right: side("margin-right"), bottom: side("margin-bottom"), left: side("margin-left") };
         let (b, p, c) = (layout.border_box, layout.padding_box, layout.content_box);
@@ -314,7 +401,7 @@ impl PageSession {
         let (doc_engine, styles, vp) = match frame {
             Some(f) => {
                 let size = f.render.paint_tree.viewport;
-                (&f.render.style_engine, &f.render.styles, ViewportCtx { width: size.width, height: size.height, ..h.media_ctx() })
+                (&f.render.style_engine, &f.render.styles, ViewportCtx { width: size.width, height: size.height, dark_mode: f.render.dark, ..h.media_ctx() })
             }
             None => (&h.engine, &h.styles, h.media_ctx()),
         };
@@ -324,35 +411,36 @@ impl PageSession {
         let bare = StyleEngine::new();
         let engine = if in_shadow { h.shadow.shadow_engines.get(&root).unwrap_or(&bare) } else { doc_engine };
         let host_engine = data.shadow_root.and_then(|sr| h.shadow.shadow_engines.get(&sr));
-        let manual = dom.parent(node).and_then(|p| dom.shadow_root(p)).is_some_and(|sr| h.shadow.manual_roots.contains(&sr));
-        let slot = if manual { h.shadow.manual_assigned_slot(dom, node) } else { dom.assigned_slot(node) };
-        let slot_engine = slot.and_then(|slot| h.shadow.shadow_engines.get(&dom.subtree_root(slot)).zip(Some(slot)));
+        let slot_engine = dom.assigned_slot(node).and_then(|slot| h.shadow.shadow_engines.get(&dom.subtree_root(slot)).zip(Some(slot)));
         let top_layer = h.media.top_layer_set();
         let ctx = ShadowStyleCtx {
             parts: &[],
-            host_engine: host_engine.map(|e| (e, ScopedElement::shadow_host(dom, node).with_top_layer(top_layer))),
-            slotted_engine: slot_engine.map(|(e, slot)| (e, ScopedElement::new(dom, slot).with_top_layer(top_layer))),
+            host_engine: host_engine.map(|e| (e, DomElement::shadow_host(dom, node).with_top_layer(top_layer))),
+            slotted_engine: slot_engine.map(|(e, slot)| (e, DomElement::scoped(dom, slot).with_top_layer(top_layer))),
         };
         // The query containers around the element, nearest last, at their last laid-out size.
         let mut ancestors = Vec::new();
         let mut at = dom.parent(node);
         let need_tree = engine.has_dynamic_container_queries();
         while let Some(n) = at {
-            if let (Some(&size), Some(style)) = (styles.containers.get(&n), styles.elements.get(&n)) {
-                ancestors.push(ContainerEntry { names: style.box_style.container_names.clone(), kind: style.box_style.container_type, size,
-                    tree: need_tree.then(|| makepad_web_css::TreeCountCtx::for_element(ScopedElement::new(dom, n))) });
+            if let (Some(container), Some(style)) = (styles.containers.get(&n), styles.elements.get(&n)) {
+                ancestors.push(container.entry(style,
+                    need_tree.then(|| makepad_web_css::TreeCountCtx::for_element(DomElement::scoped(dom, n)))));
             }
             at = dom.parent(n).or_else(|| dom.shadow_host(n));
         }
         ancestors.reverse();
         let list = list_hint(data);
-        let hints = list.as_ref().or(if frame.is_none() { h.page.table_hints.as_ref() } else { None });
-        let (inline_decls, mut rules) = engine.inspect_matched_rules(
-            ScopedElement::new(dom, node).with_top_layer(top_layer), &inline, vp, hints, ctx, ContainerScope { ancestors: &ancestors });
+        let hints = list.as_ref().or(if frame.is_none() { h.page.table_hints.as_ref().map(|t| &t.rules) } else { None });
+        let (mut inline_decls, mut rules) = engine.inspect_matched_rules(
+            DomElement::scoped(dom, node).with_top_layer(top_layer), &inline, vp, hints, ctx, ContainerScope { ancestors: &ancestors });
+        for d in inline_decls.iter_mut().chain(rules.iter_mut().flat_map(|r| &mut r.declarations)) {
+            d.value = unspell(std::mem::take(&mut d.value));
+        }
         // A frame's engine was made without sheet names: its sheets are numbered in order.
         if let Some(f) = frame.filter(|_| !in_shadow) {
             use crate::frame_render::FrameSheetSource;
-            let mut origins = vec![RuleOriginKind::PresentationalHint];
+            let mut origins = vec![RuleOriginKind::PresentationalHint; crate::tree_build::BASE_SHEETS];
             let mut tags = 0;
             for (spec, slot) in f.render.sheet_specs.iter().zip(&f.render.sheets.slots) {
                 let origin = match &spec.source {

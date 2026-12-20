@@ -43,6 +43,7 @@ pub(crate) struct ShapingSource {
 
 /// A line's shaping units, sorted by their line-local logical id, and the logical text of each
 /// custom `text-overflow` marker on it, by the visual text it shows.
+#[derive(Clone)]
 pub(crate) struct LineShaping {
     pub(crate) runs: Vec<(u32, ShapingSource)>,
     pub(crate) markers: Vec<(String, ShapingSource)>,
@@ -297,12 +298,15 @@ pub(super) fn text_fragment(t: FragText, owner: usize, by: Point, projection: Op
         node: t.node,
         owner,
         rect: shift(t.rect, by),
+        local_y: t.rect.y,
         text: t.text,
         font_id: t.font_id,
         color: t.color,
         decoration: t.decoration,
         shaping_text: None,
         projected_mode: projection.map(|p| p.mode),
+        combined: t.combined,
+        trimmed: t.trimmed,
         baseline_from_over: projection.map_or(0.0, |p| p.baseline_from_over),
         natural_horizontal_advance: natural,
         shaping_offset: 0.0,
@@ -519,8 +523,8 @@ mod tests {
         // moved tell which two.
         let word = "\u{0628}".repeat(6);
         let mut measurer = makepad_web_types::FixedTextMeasurer;
-        let mut ctx = Ctx { measurer: &mut measurer, viewport: Size::ZERO, clamp: Default::default(), fonts: Default::default() };
-        let font_id = ctx.fonts.intern(&makepad_web_types::FontSpec { families: Vec::new(), size_px: 10.0, weight: 400, italic: false,
+        let mut ctx = Ctx { measurer: &mut measurer, viewport: Size::ZERO, clamp: Default::default(), orthogonal_limit: None, frame: None, counter: Default::default(), fonts: Default::default(), named_scopes: Default::default() };
+        let font_id = ctx.fonts.intern(&makepad_web_types::FontSpec { families: makepad_web_types::FontSpec::families_from_strs(&[]), size_px: 10.0, weight: 400, italic: false,
             letter_spacing: 0.0, word_spacing: 0.0 });
         let style = makepad_web_css::ComputedStyle::default();
         let kept = |ctx: &mut Ctx, x: f32| {
@@ -528,7 +532,7 @@ mod tests {
             let mut shaping = LineShaping::new(vec![(0, source)]);
             let before = vec![(0, word.clone(), Rect::new(0.0, 0.0, 36.0, 10.0))];
             let items = [FragItem::Text(FragText { node: None, owner: None, rect: Rect::new(x, 0.0, 12.0, 10.0), text: "\u{0628}".repeat(2),
-                font_id, color: Color::default(), decoration: Default::default(), logical_idx: PARA_RTL_BIT, rtl_visual: true })];
+                font_id, color: Color::default(), decoration: Default::default(), logical_idx: PARA_RTL_BIT, rtl_visual: true, combined: false, trimmed: false })];
             rerecord_cuts(ctx, &mut shaping, &before, &items, &style, true);
             let s = &shaping.unwrap().runs[0].1;
             (s.logical.len(), s.before, s.after)

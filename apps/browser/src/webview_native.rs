@@ -2,19 +2,66 @@
 //! The page area's native-engine controls: zoom, site permissions, media, 3D,
 //! the console, and the cached per-site numbers the chrome reads.
 
-use super::WebView;
+use super::{WebView, WebViewAction};
+use crate::print::PrintRequest;
 use crate::tabs::TabId;
+use std::sync::Arc;
 use makepad_web_runtime::PerfFrameSample;
 use makepad_widgets::*;
 
 impl WebView {
     /// Zooms the active tab in, out or back to 100% (native engine).
     pub fn zoom_step(&mut self, cx: &mut Cx, step: crate::zoom::ZoomStep) {
+        // Deliver input collected in the previous CSS coordinate system.
+        self.flush_pending_mouse_move(cx);
+        self.cancel_wheel(cx);
         let (Some(native), Some(id)) = (&mut self.native, self.tabs.active_id()) else { return };
         let zoom = crate::zoom::step(native.zoom(id).unwrap_or(1.0), step);
+        self.native_surface.reset_pinch(cx);
         native.set_zoom(cx, &mut self.native_surface, id, zoom);
         self.after_native(cx);
         self.redraw(cx);
+    }
+
+    /// Reads the active page for printing; [`WebViewAction::Print`] carries it, at once when
+    /// there is no native page to read. Never waits.
+    pub fn print_page(&mut self, cx: &mut Cx) {
+        let info = self.active_info();
+        let Some(id) = info.id else {
+            return cx.widget_action(self.uid, WebViewAction::PrintFailed("No page to print"));
+        };
+        if crate::history_store::private_url(&info.url) || crate::history_store::private_text(&info.title) {
+            return cx.widget_action(self.uid, WebViewAction::PrintFailed("Private sign-in pages are not printed"));
+        }
+        // A built-in or inline page's address is its whole document: its title stands for it.
+        let url = if info.url.starts_with("data:") { String::new() } else { info.url };
+        let unread = if self.native.is_none() {
+            Some("The text of a Chromium page is not available to the PDF export.")
+        } else if url == "about:blank" {
+            Some("This page is blank.")
+        } else { None };
+        if let Some(why) = unread {
+            let request = PrintRequest { title: info.title, url, content: Err(why) };
+            return cx.widget_action(self.uid, WebViewAction::Print(Arc::new(request)));
+        }
+        let Some(native) = &mut self.native else { return };
+        match native.request_print(cx, &mut self.native_surface, id) {
+            Ok(()) => {
+                self.printing = Some((info.title, url));
+                self.after_native(cx);
+            }
+            Err(why) => cx.widget_action(self.uid, WebViewAction::PrintFailed(why)),
+        }
+    }
+
+    pub(super) fn take_print(&mut self, cx: &mut Cx) {
+        if self.printing.is_none() { return; }
+        let Some(answer) = self.native.as_mut().and_then(|native| native.take_print()) else { return };
+        let Some((title, url)) = self.printing.take() else { return };
+        cx.widget_action(self.uid, match answer {
+            Ok(text) => WebViewAction::Print(Arc::new(PrintRequest { title, url, content: Ok(text.into()) })),
+            Err(why) => WebViewAction::PrintFailed(why),
+        });
     }
 
     /// The active tab's site permissions (native engine, a page with a real origin).
@@ -88,22 +135,22 @@ impl WebView {
         self.native.as_ref()?.active_perf()
     }
 
-    /// The shown page's compositor numbers (commit rate, scrolls it took by itself or left to
+    /// The shown page's compositor numbers (its frame rate, scrolls it took by itself or left to
     /// the page); read from the surface, never from the page.
     pub(crate) fn page_telemetry(&self) -> Option<crate::fps_hud::PageTelemetry> {
         self.native.as_ref()?;
         let c = self.native_surface.compositor();
-        c.last_commit_at?;
+        if c.commit_count == 0 { return None; }
         Some(crate::fps_hud::PageTelemetry {
-            commit_hz: c.commit_hz(std::time::Instant::now()), commit_ms: c.last_commit_interval_ms,
+            frames: c.page_frames.stats(std::time::Instant::now()),
             commit_count: c.commit_count, async_hits: c.async_scroll_hits, fallback_hits: c.fallback_scroll_hits,
         })
     }
 
-    /// The shown tab's news revision (frames, logs, chrome), for panes that refresh on change.
-    pub fn active_news_revision(&self) -> Option<u64> {
-        let id = self.tabs.active_id()?;
-        Some(self.native.as_ref()?.tabs.get(&id)?.revision)
+    /// The shown tab's page frames, as its compositor timed them; never asks the page.
+    pub(crate) fn active_page_frames(&self) -> Option<(TabId, &makepad_web_renderer::PageFrameClock)> {
+        self.native.as_ref()?;
+        Some((self.tabs.active_id()?, &self.native_surface.compositor().page_frames))
     }
 
     /// The shown tab's current placement token (`wire_id`), unique across re-homes and crashes.

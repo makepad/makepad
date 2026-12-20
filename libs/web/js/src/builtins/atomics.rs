@@ -8,7 +8,6 @@
 use super::shared_buffer::{PendingAsyncWaiter, WaitAsyncInit, WaitSyncOutcome, ASYNC_PENDING, ASYNC_WOKEN_OK};
 use super::typed_array::{index, TypedArrayKind};
 use super::{arg, immutable, methods};
-use crate::atom::Atom;
 use crate::bigint::JsBigInt;
 use crate::error::JsResult;
 use crate::object::{PropFlags, TypedArrayInfo};
@@ -113,9 +112,6 @@ fn atomics_load(cx: &mut JsContext, _: JsValue, a: &[JsValue]) -> JsResult<JsVal
     let (idx, _) = validate_atomic_access(cx, ta, arg(a, 1))?;
     let (kind, buffer, byte_pos) = recheck_in_bounds(cx, ta, idx)?;
     let bits = load_bits(cx.vm, buffer, byte_pos, kind);
-    if cx.vm.wait_cancel.is_some() && cx.vm.heap.is_shared(buffer) {
-        std::thread::yield_now();
-    }
     Ok(cx.vm.typed_value(kind, bits))
 }
 
@@ -377,8 +373,7 @@ pub(super) fn install(vm: &mut Vm) {
             ("xor", 3, atomics_xor),
         ],
     );
-    let tag = vm.new_string("Atomics");
-    vm.define_value(atomics, Atom::SYM_TO_STRING_TAG, tag, PropFlags(PropFlags::CONFIGURABLE));
+    vm.define_tag(atomics, "Atomics");
     let key = vm.atoms.intern("Atomics");
     vm.define_value(vm.global, key, JsValue::from_obj(atomics), PropFlags::HIDDEN);
 }

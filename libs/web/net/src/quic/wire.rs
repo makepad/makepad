@@ -5,9 +5,7 @@ use super::{invalid, Result};
 pub const MAX_VARINT: u64 = (1 << 62) - 1;
 
 pub fn take<'a>(input: &mut &'a [u8], n: usize) -> Result<&'a [u8]> {
-    let (a, b) = input.split_at_checked(n).ok_or_else(|| invalid("truncated QUIC input"))?;
-    *input = b;
-    Ok(a)
+    input.split_off(..n).ok_or_else(|| invalid("truncated QUIC input"))
 }
 pub fn varint(input: &mut &[u8]) -> Result<u64> {
     let n = 1 << (input.first().ok_or_else(|| invalid("missing varint"))? >> 6);

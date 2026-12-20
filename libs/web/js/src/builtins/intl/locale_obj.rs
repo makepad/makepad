@@ -9,13 +9,9 @@ use super::locale_tag::{
     is_script_subtag, is_valid_unicode_type, parse_variants_str, ParsedLocale,
 };
 use super::tz_rules::time_zones_for_region;
-use super::{
-    get_option, option_value, options_object, record, this_data, IntlData, IntlObject, LOCALE_KIND,
-};
-use crate::atom::Atom;
+use super::{alloc_intl, get_option, option_value, options_object, record, strings, IntlData, LOCALE_KIND};
 use crate::builtins::{arg, getter, methods};
 use crate::error::JsResult;
-use crate::object::{ObjectKind, PropFlags};
 use crate::value::{JsValue, ObjId};
 use crate::vm::{JsContext, Vm};
 
@@ -23,57 +19,25 @@ use crate::vm::{JsContext, Vm};
 pub struct IntlLocale {
     pub tag: String,
     pub(crate) parsed: ParsedLocale,
-    pub calendar: Option<String>,
-    pub collation: Option<String>,
-    pub first_day_of_week: Option<String>,
-    pub hour_cycle: Option<String>,
-    pub case_first: Option<String>,
-    pub numeric: bool,
-    pub numbering_system: Option<String>,
 }
 
 impl IntlLocale {
     fn from_parsed(mut parsed: ParsedLocale) -> Self {
         parsed.canonicalize();
-        let tag = parsed.format_tag();
-        let calendar = parsed.u_keyword("ca").map(str::to_string);
-        let collation = parsed.u_keyword("co").map(str::to_string);
-        let first_day_of_week = parsed.u_keyword("fw").map(str::to_string);
-        let hour_cycle = parsed.u_keyword("hc").map(str::to_string);
-        let case_first = parsed.u_keyword("kf").map(str::to_string);
-        let numeric = parsed.u_keyword("kn").is_some_and(|v| v.is_empty() || v == "true");
-        let numbering_system = parsed.u_keyword("nu").map(str::to_string);
-        IntlLocale {
-            tag,
-            parsed,
-            calendar,
-            collation,
-            first_day_of_week,
-            hour_cycle,
-            case_first,
-            numeric,
-            numbering_system,
-        }
+        Self { tag: parsed.format_tag(), parsed }
     }
 }
 
 pub(super) fn install(vm: &mut Vm, intl: ObjId) {
-    let proto = vm.new_object();
-    vm.realm.intl_protos[LOCALE_KIND] = proto;
-    let ctor = vm.new_native_fn("Locale", 1, construct, true);
-    vm.define_value(ctor, Atom::PROTOTYPE, JsValue::from_obj(proto), PropFlags::NONE);
-    vm.define_value(proto, Atom::CONSTRUCTOR, JsValue::from_obj(ctor), PropFlags::HIDDEN);
-    let key = vm.atoms.intern("Locale");
-    vm.define_value(intl, key, JsValue::from_obj(ctor), PropFlags::HIDDEN);
-    let tag = vm.new_string("Intl.Locale");
-    vm.define_value(proto, Atom::SYM_TO_STRING_TAG, tag, PropFlags(PropFlags::CONFIGURABLE));
+    let proto = super::install_ctor::<LOCALE_KIND>(vm, intl, 1);
+    vm.define_tag(proto, "Intl.Locale");
 
     methods(
         vm,
         proto,
         &[
-            ("maximize", 0, maximize),
-            ("minimize", 0, minimize),
+            ("maximize", 0, transform::<true>),
+            ("minimize", 0, transform::<false>),
             ("toString", 0, to_string),
             ("getCalendars", 0, get_calendars),
             ("getCollations", 0, get_collations),
@@ -87,16 +51,16 @@ pub(super) fn install(vm: &mut Vm, intl: ObjId) {
 
     let getters: &[(&str, crate::vm::NativeCallback)] = &[
         ("baseName", get_base_name),
-        ("calendar", get_calendar),
-        ("caseFirst", get_case_first),
-        ("collation", get_collation),
-        ("firstDayOfWeek", get_first_day_of_week),
-        ("hourCycle", get_hour_cycle),
-        ("language", get_language),
-        ("numberingSystem", get_numbering_system),
+        ("calendar", |cx, t, _| text(cx, t, |l| l.u_keyword("ca"))),
+        ("caseFirst", |cx, t, _| text(cx, t, |l| l.u_keyword("kf"))),
+        ("collation", |cx, t, _| text(cx, t, |l| l.u_keyword("co"))),
+        ("firstDayOfWeek", |cx, t, _| text(cx, t, |l| l.u_keyword("fw"))),
+        ("hourCycle", |cx, t, _| text(cx, t, |l| l.u_keyword("hc"))),
+        ("language", |cx, t, _| text(cx, t, |l| Some(&l.language))),
+        ("numberingSystem", |cx, t, _| text(cx, t, |l| l.u_keyword("nu"))),
         ("numeric", get_numeric),
-        ("region", get_region),
-        ("script", get_script),
+        ("region", |cx, t, _| text(cx, t, |l| l.region.as_deref())),
+        ("script", |cx, t, _| text(cx, t, |l| l.script.as_deref())),
         ("variants", get_variants),
     ];
     for &(name, f) in getters {
@@ -126,15 +90,22 @@ fn weekday_to_u_value(s: &str) -> &str {
     }
 }
 
-fn construct(cx: &mut JsContext<'_>, _: JsValue, args: &[JsValue]) -> JsResult<JsValue> {
-    let nt = cx.vm.native_new_target;
-    if nt.is_undefined() {
-        return Err(cx.vm.type_error("Intl.Locale requires new"));
+fn unicode_option(
+    cx: &mut JsContext<'_>, o: Option<ObjId>, parsed: &mut ParsedLocale, name: &str, key: &str,
+) -> JsResult<()> {
+    let Some(mut value) = opt_string(cx, o, name)? else { return Ok(()) };
+    if key == "fw" {
+        value = weekday_to_u_value(&value).to_string();
     }
-    let default = cx.vm.realm.intl_protos[LOCALE_KIND];
-    let proto = cx.prototype_for_new(nt, default)?;
-    cx.root(JsValue::from_obj(proto));
+    if !is_valid_unicode_type(&value) {
+        return Err(cx.vm.range_error(&format!("Invalid {name} option")));
+    }
+    value.make_ascii_lowercase();
+    parsed.set_u_keyword(key, value);
+    Ok(())
+}
 
+pub(super) fn options(cx: &mut JsContext<'_>, args: &[JsValue]) -> JsResult<IntlLocale> {
     let tag_arg = arg(args, 0);
     if !tag_arg.is_string() && !tag_arg.is_object() {
         return Err(cx.vm.type_error("First argument to Intl.Locale must be a string or object"));
@@ -183,153 +154,56 @@ fn construct(cx: &mut JsContext<'_>, _: JsValue, args: &[JsValue]) -> JsResult<J
     // Re-canonicalize base tag after language-id updates
     parsed.canonicalize();
 
-    // Extension options in exact ECMA-402 order:
-    // calendar, collation, firstDayOfWeek, hourCycle, caseFirst, numeric, numberingSystem
-    let ca = opt_string(cx, o, "calendar")?;
-    if let Some(ref c) = ca {
-        if !is_valid_unicode_type(c) {
-            return Err(cx.vm.range_error("Invalid calendar option"));
-        }
+    // Read and validate each extension before looking up the next option.
+    unicode_option(cx, o, &mut parsed, "calendar", "ca")?;
+    unicode_option(cx, o, &mut parsed, "collation", "co")?;
+    unicode_option(cx, o, &mut parsed, "firstDayOfWeek", "fw")?;
+    if let Some(hc) = get_option(cx, o, "hourCycle", &["h11", "h12", "h23", "h24"], None)? {
+        parsed.set_u_keyword("hc", hc.to_string());
     }
-    let co = opt_string(cx, o, "collation")?;
-    if let Some(ref c) = co {
-        if !is_valid_unicode_type(c) {
-            return Err(cx.vm.range_error("Invalid collation option"));
-        }
+    if let Some(kf) = get_option(cx, o, "caseFirst", &["upper", "lower", "false"], None)? {
+        parsed.set_u_keyword("kf", kf.to_string());
     }
-    let fw = opt_string(cx, o, "firstDayOfWeek")?;
-    let fw_norm = if let Some(ref f) = fw {
-        let mapped = weekday_to_u_value(f).to_ascii_lowercase();
-        if !is_valid_unicode_type(&mapped) {
-            return Err(cx.vm.range_error("Invalid firstDayOfWeek option"));
-        }
-        Some(mapped)
-    } else {
-        None
-    };
-    let hc = get_option(cx, o, "hourCycle", &["h11", "h12", "h23", "h24"], None)?;
-    let kf = get_option(cx, o, "caseFirst", &["upper", "lower", "false"], None)?;
-    let kn_val = option_value(cx, o, "numeric")?;
-    let kn = if kn_val.is_undefined() { None } else { Some(cx.vm.truthy(kn_val)) };
-    let nu = opt_string(cx, o, "numberingSystem")?;
-    if let Some(ref n) = nu {
-        if !is_valid_unicode_type(n) {
-            return Err(cx.vm.range_error("Invalid numberingSystem option"));
-        }
+    let numeric = option_value(cx, o, "numeric")?;
+    if !numeric.is_undefined() {
+        parsed.set_u_keyword("kn", if cx.vm.truthy(numeric) { "true" } else { "false" }.to_string());
     }
-
-    if let Some(c) = ca {
-        parsed.set_u_keyword("ca", c.to_ascii_lowercase());
-    }
-    if let Some(c) = co {
-        parsed.set_u_keyword("co", c.to_ascii_lowercase());
-    }
-    if let Some(f) = fw_norm {
-        parsed.set_u_keyword("fw", f);
-    }
-    if let Some(h) = hc {
-        parsed.set_u_keyword("hc", h.to_string());
-    }
-    if let Some(k) = kf {
-        parsed.set_u_keyword("kf", k.to_string());
-    }
-    if let Some(n) = kn {
-        parsed.set_u_keyword("kn", if n { "true" } else { "false" }.to_string());
-    }
-    if let Some(n) = nu {
-        parsed.set_u_keyword("nu", n.to_ascii_lowercase());
-    }
-
-    let loc = IntlLocale::from_parsed(parsed);
-    Ok(alloc_locale(cx, proto, loc))
+    unicode_option(cx, o, &mut parsed, "numberingSystem", "nu")?;
+    Ok(IntlLocale::from_parsed(parsed))
 }
 
-fn alloc_locale(cx: &mut JsContext<'_>, proto: ObjId, loc: IntlLocale) -> JsValue {
-    cx.vm.heap.note_alloc(std::mem::size_of::<IntlObject>());
-    JsValue::from_obj(cx.vm.alloc_object(
-        Some(proto),
-        ObjectKind::Intl(Box::new(IntlObject { data: IntlData::Locale(loc), bound: None })),
-    ))
-}
-
-fn this_locale(cx: &mut JsContext<'_>, this: JsValue) -> JsResult<IntlLocale> {
-    let (_, data) = this_data(cx, this, LOCALE_KIND)?;
-    let IntlData::Locale(loc) = data else { unreachable!() };
+fn this_locale<'a>(cx: &'a mut JsContext, this: JsValue) -> JsResult<&'a IntlLocale> {
+    let id = super::this_id(cx, this, LOCALE_KIND)?;
+    let IntlData::Locale(loc) = super::intl_data(cx.vm, id) else { unreachable!() };
     Ok(loc)
 }
 
-fn maximize(cx: &mut JsContext<'_>, this: JsValue, _: &[JsValue]) -> JsResult<JsValue> {
-    let loc = this_locale(cx, this)?;
-    let max = IntlLocale::from_parsed(loc.parsed.maximize());
+fn transform<const MAXIMIZE: bool>(cx: &mut JsContext, this: JsValue, _: &[JsValue]) -> JsResult<JsValue> {
+    let parsed = &this_locale(cx, this)?.parsed;
+    let adjusted = if MAXIMIZE { parsed.maximize() } else { parsed.minimize() };
     let proto = cx.vm.realm.intl_protos[LOCALE_KIND];
-    Ok(alloc_locale(cx, proto, max))
-}
-
-fn minimize(cx: &mut JsContext<'_>, this: JsValue, _: &[JsValue]) -> JsResult<JsValue> {
-    let loc = this_locale(cx, this)?;
-    let min = IntlLocale::from_parsed(loc.parsed.minimize());
-    let proto = cx.vm.realm.intl_protos[LOCALE_KIND];
-    Ok(alloc_locale(cx, proto, min))
+    let locale = IntlLocale::from_parsed(adjusted);
+    Ok(JsValue::from_obj(alloc_intl(cx.vm, proto, IntlData::Locale(locale))))
 }
 
 fn to_string(cx: &mut JsContext<'_>, this: JsValue, _: &[JsValue]) -> JsResult<JsValue> {
-    let loc = this_locale(cx, this)?;
-    Ok(cx.vm.new_string(&loc.tag))
+    let tag = this_locale(cx, this)?.tag.as_str().into();
+    Ok(cx.vm.new_string_rc(tag))
 }
 
 fn get_base_name(cx: &mut JsContext<'_>, this: JsValue, _: &[JsValue]) -> JsResult<JsValue> {
-    let loc = this_locale(cx, this)?;
-    Ok(cx.vm.new_string(&loc.parsed.base_name()))
+    let name = this_locale(cx, this)?.parsed.base_name();
+    Ok(cx.vm.new_string(&name))
 }
 
-fn get_calendar(cx: &mut JsContext<'_>, this: JsValue, _: &[JsValue]) -> JsResult<JsValue> {
-    let loc = this_locale(cx, this)?;
-    Ok(loc.calendar.as_deref().map_or(JsValue::UNDEFINED, |s| cx.vm.new_string(s)))
-}
-
-fn get_case_first(cx: &mut JsContext<'_>, this: JsValue, _: &[JsValue]) -> JsResult<JsValue> {
-    let loc = this_locale(cx, this)?;
-    Ok(loc.case_first.as_deref().map_or(JsValue::UNDEFINED, |s| cx.vm.new_string(s)))
-}
-
-fn get_collation(cx: &mut JsContext<'_>, this: JsValue, _: &[JsValue]) -> JsResult<JsValue> {
-    let loc = this_locale(cx, this)?;
-    Ok(loc.collation.as_deref().map_or(JsValue::UNDEFINED, |s| cx.vm.new_string(s)))
-}
-
-fn get_first_day_of_week(cx: &mut JsContext<'_>, this: JsValue, _: &[JsValue]) -> JsResult<JsValue> {
-    let loc = this_locale(cx, this)?;
-    Ok(loc.first_day_of_week.as_deref().map_or(JsValue::UNDEFINED, |s| cx.vm.new_string(s)))
-}
-
-fn get_hour_cycle(cx: &mut JsContext<'_>, this: JsValue, _: &[JsValue]) -> JsResult<JsValue> {
-    let loc = this_locale(cx, this)?;
-    Ok(loc.hour_cycle.as_deref().map_or(JsValue::UNDEFINED, |s| cx.vm.new_string(s)))
-}
-
-fn get_language(cx: &mut JsContext<'_>, this: JsValue, _: &[JsValue]) -> JsResult<JsValue> {
-    let loc = this_locale(cx, this)?;
-    Ok(cx.vm.new_string(&loc.parsed.language))
-}
-
-fn get_numbering_system(cx: &mut JsContext<'_>, this: JsValue, _: &[JsValue]) -> JsResult<JsValue> {
-    let loc = this_locale(cx, this)?;
-    Ok(loc.numbering_system.as_deref().map_or(JsValue::UNDEFINED, |s| cx.vm.new_string(s)))
+fn text(cx: &mut JsContext<'_>, this: JsValue, select: impl FnOnce(&ParsedLocale) -> Option<&str>) -> JsResult<JsValue> {
+    let value = select(&this_locale(cx, this)?.parsed).map(std::rc::Rc::from);
+    Ok(value.map_or(JsValue::UNDEFINED, |s| cx.vm.new_string_rc(s)))
 }
 
 fn get_numeric(cx: &mut JsContext<'_>, this: JsValue, _: &[JsValue]) -> JsResult<JsValue> {
     let loc = this_locale(cx, this)?;
-    Ok(JsValue::from_bool(loc.numeric))
-}
-
-fn get_region(cx: &mut JsContext<'_>, this: JsValue, _: &[JsValue]) -> JsResult<JsValue> {
-    let loc = this_locale(cx, this)?;
-    Ok(loc.parsed.region.as_deref().map_or(JsValue::UNDEFINED, |s| cx.vm.new_string(s)))
-}
-
-fn get_script(cx: &mut JsContext<'_>, this: JsValue, _: &[JsValue]) -> JsResult<JsValue> {
-    let loc = this_locale(cx, this)?;
-    Ok(loc.parsed.script.as_deref().map_or(JsValue::UNDEFINED, |s| cx.vm.new_string(s)))
+    Ok(JsValue::from_bool(matches!(loc.parsed.u_keyword("kn"), Some("" | "true"))))
 }
 
 fn get_variants(cx: &mut JsContext<'_>, this: JsValue, _: &[JsValue]) -> JsResult<JsValue> {
@@ -337,7 +211,8 @@ fn get_variants(cx: &mut JsContext<'_>, this: JsValue, _: &[JsValue]) -> JsResul
     if loc.parsed.variants.is_empty() {
         Ok(JsValue::UNDEFINED)
     } else {
-        Ok(cx.vm.new_string(&loc.parsed.variants.join("-")))
+        let variants = loc.parsed.variants.join("-");
+        Ok(cx.vm.new_string(&variants))
     }
 }
 
@@ -369,26 +244,21 @@ fn effective_region(loc: &IntlLocale) -> String {
     max.region.unwrap_or_else(|| "US".to_string())
 }
 
-fn string_array(vm: &mut Vm, items: &[&str]) -> JsValue {
-    let vals = items.iter().map(|s| vm.new_string(s)).collect();
-    JsValue::from_obj(vm.new_array(vals))
-}
-
 fn get_calendars(cx: &mut JsContext<'_>, this: JsValue, _: &[JsValue]) -> JsResult<JsValue> {
     let loc = this_locale(cx, this)?;
-    if let Some(ref ca) = loc.calendar {
-        if !ca.is_empty() {
-            return Ok(string_array(cx.vm, &[ca.as_str()]));
-        }
+    if let Some(ca) = loc.parsed.u_keyword("ca").filter(|s| !s.is_empty()) {
+        let ca = ca.to_owned();
+        return Ok(strings(cx.vm, &[ca]));
     }
-    let reg = effective_region(&loc);
-    Ok(string_array(cx.vm, default_calendars_for_region(&reg)))
+    let reg = effective_region(loc);
+    Ok(strings(cx.vm, default_calendars_for_region(&reg)))
 }
 
 fn get_collations(cx: &mut JsContext<'_>, this: JsValue, _: &[JsValue]) -> JsResult<JsValue> {
     let loc = this_locale(cx, this)?;
-    if let Some(ref co) = loc.collation {
-        return Ok(string_array(cx.vm, &[co.as_str()]));
+    if let Some(co) = loc.parsed.u_keyword("co") {
+        let co = co.to_owned();
+        return Ok(strings(cx.vm, &[co]));
     }
     let list: &[&str] = match loc.parsed.language.as_str() {
         "zh" => &["emoji", "eor", "pinyin", "stroke", "zhuyin"],
@@ -397,27 +267,28 @@ fn get_collations(cx: &mut JsContext<'_>, this: JsValue, _: &[JsValue]) -> JsRes
         "ko" => &["emoji", "eor", "searchjl"],
         _ => &["emoji", "eor"],
     };
-    Ok(string_array(cx.vm, list))
+    Ok(strings(cx.vm, list))
 }
 
 fn get_hour_cycles(cx: &mut JsContext<'_>, this: JsValue, _: &[JsValue]) -> JsResult<JsValue> {
     let loc = this_locale(cx, this)?;
-    if let Some(ref hc) = loc.hour_cycle {
-        if !hc.is_empty() {
-            return Ok(string_array(cx.vm, &[hc.as_str()]));
-        }
+    if let Some(hc) = loc.parsed.u_keyword("hc").filter(|s| !s.is_empty()) {
+        let hc = hc.to_owned();
+        return Ok(strings(cx.vm, &[hc]));
     }
-    let reg = effective_region(&loc);
-    Ok(string_array(cx.vm, default_hour_cycles(&loc.parsed.language, &reg)))
+    let reg = effective_region(loc);
+    let cycles = default_hour_cycles(&loc.parsed.language, &reg);
+    Ok(strings(cx.vm, cycles))
 }
 
 fn get_numbering_systems(cx: &mut JsContext<'_>, this: JsValue, _: &[JsValue]) -> JsResult<JsValue> {
     let loc = this_locale(cx, this)?;
-    if let Some(ref nu) = loc.numbering_system {
-        return Ok(string_array(cx.vm, &[nu.as_str()]));
+    if let Some(nu) = loc.parsed.u_keyword("nu") {
+        let nu = nu.to_owned();
+        return Ok(strings(cx.vm, &[nu]));
     }
     let Some(matched) = best_available_locale(&loc.tag) else {
-        return Ok(string_array(cx.vm, &["latn"]));
+        return Ok(strings(cx.vm, &["latn"]));
     };
     let list: &[&str] = match matched {
         "ar" => &["latn", "arab"],
@@ -429,7 +300,7 @@ fn get_numbering_systems(cx: &mut JsContext<'_>, this: JsValue, _: &[JsValue]) -
         "my" => &["mymr"],
         _ => &["latn"],
     };
-    Ok(string_array(cx.vm, list))
+    Ok(strings(cx.vm, list))
 }
 
 fn get_text_info(cx: &mut JsContext<'_>, this: JsValue, _: &[JsValue]) -> JsResult<JsValue> {
@@ -453,15 +324,15 @@ fn get_time_zones(cx: &mut JsContext<'_>, this: JsValue, _: &[JsValue]) -> JsRes
         return Ok(JsValue::UNDEFINED);
     };
     let zones = time_zones_for_region(reg).unwrap_or(&[]);
-    Ok(string_array(cx.vm, zones))
+    Ok(strings(cx.vm, zones))
 }
 
 fn get_week_info(cx: &mut JsContext<'_>, this: JsValue, _: &[JsValue]) -> JsResult<JsValue> {
     let loc = this_locale(cx, this)?;
-    let reg = effective_region(&loc);
+    let reg = effective_region(loc);
     let (mut first_day, weekend_days) = week_info_for_region(&reg);
-    if let Some(ref fw) = loc.first_day_of_week {
-        match fw.as_str() {
+    if let Some(fw) = loc.parsed.u_keyword("fw") {
+        match fw {
             "mon" => first_day = 1,
             "tue" => first_day = 2,
             "wed" => first_day = 3,

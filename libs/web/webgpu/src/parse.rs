@@ -8,364 +8,339 @@ use makepad_web_types::{
     GpuAddressMode, GpuBlendComponent, GpuBlendFactor, GpuBlendOperation, GpuBlendState,
     GpuCompareFunction, GpuCullMode, GpuFilterMode, GpuFrontFace, GpuIndexFormat,
     GpuPrimitiveTopology, GpuStencilFaceState, GpuStencilOperation, GpuStoreOp, GpuTextureAspect,
-    GpuTextureDimension, GpuTextureFormat, GpuTextureViewDimension, GpuVertexFormat,
+    GpuTextureDimension, GpuTextureFormat, GpuTextureSampleType, GpuTextureViewDimension, GpuVertexFormat,
     GpuVertexStepMode,
 };
 
-use crate::helpers::{collect_sequence, opt_f64, opt_str, opt_u32, prop};
+use crate::helpers::{collect_sequence, opt_f64, opt_u32, optional_member, prop};
+use crate::layout_compat::TextureAccess;
 
-pub(crate) fn parse_texture_format(s: &str) -> Option<GpuTextureFormat> {
-    use GpuTextureFormat::*;
-    Some(match s {
-        "r8unorm" => R8Unorm,
-        "r8snorm" => R8Snorm,
-        "r8uint" => R8Uint,
-        "r8sint" => R8Sint,
-        "r16uint" => R16Uint,
-        "r16sint" => R16Sint,
-        "r16float" => R16Float,
-        "rg8unorm" => Rg8Unorm,
-        "rg8snorm" => Rg8Snorm,
-        "rg8uint" => Rg8Uint,
-        "rg8sint" => Rg8Sint,
-        "r32uint" => R32Uint,
-        "r32sint" => R32Sint,
-        "r32float" => R32Float,
-        "rg16uint" => Rg16Uint,
-        "rg16sint" => Rg16Sint,
-        "rg16float" => Rg16Float,
-        "rgba8unorm" => Rgba8Unorm,
-        "rgba8unorm-srgb" => Rgba8UnormSrgb,
-        "rgba8snorm" => Rgba8Snorm,
-        "rgba8uint" => Rgba8Uint,
-        "rgba8sint" => Rgba8Sint,
-        "bgra8unorm" => Bgra8Unorm,
-        "bgra8unorm-srgb" => Bgra8UnormSrgb,
-        "rgb10a2unorm" => Rgb10a2Unorm,
-        "rg11b10ufloat" => Rg11b10Ufloat,
-        "rg32uint" => Rg32Uint,
-        "rg32sint" => Rg32Sint,
-        "rg32float" => Rg32Float,
-        "rgba16uint" => Rgba16Uint,
-        "rgba16sint" => Rgba16Sint,
-        "rgba16float" => Rgba16Float,
-        "rgba32uint" => Rgba32Uint,
-        "rgba32sint" => Rgba32Sint,
-        "rgba32float" => Rgba32Float,
-        "depth16unorm" => Depth16Unorm,
-        "depth24plus" => Depth24Plus,
-        "depth24plus-stencil8" => Depth24PlusStencil8,
-        "depth32float" => Depth32Float,
-        "depth32float-stencil8" => Depth32FloatStencil8,
-        "stencil8" => Stencil8,
-        "bc1-rgba-unorm" => Bc1RgbaUnorm,
-        "bc1-rgba-unorm-srgb" => Bc1RgbaUnormSrgb,
-        "bc3-rgba-unorm" => Bc3RgbaUnorm,
-        "bc3-rgba-unorm-srgb" => Bc3RgbaUnormSrgb,
-        "bc5-rg-unorm" => Bc5RgUnorm,
-        "bc7-rgba-unorm" => Bc7RgbaUnorm,
-        "bc7-rgba-unorm-srgb" => Bc7RgbaUnormSrgb,
-        "astc-4x4-unorm" => Astc4x4Unorm,
-        "astc-4x4-unorm-srgb" => Astc4x4UnormSrgb,
-        _ => return None,
-    })
-}
+/// A WebIDL enum converted at the point its dictionary member is read.
+pub(crate) trait DescriptorEnum: Sized {
+    fn parse(name: &str) -> Option<Self>;
 
-pub(crate) fn texture_format_name(f: GpuTextureFormat) -> &'static str {
-    use GpuTextureFormat::*;
-    match f {
-        R8Unorm => "r8unorm",
-        R8Snorm => "r8snorm",
-        R8Uint => "r8uint",
-        R8Sint => "r8sint",
-        R16Uint => "r16uint",
-        R16Sint => "r16sint",
-        R16Float => "r16float",
-        Rg8Unorm => "rg8unorm",
-        Rg8Snorm => "rg8snorm",
-        Rg8Uint => "rg8uint",
-        Rg8Sint => "rg8sint",
-        R32Uint => "r32uint",
-        R32Sint => "r32sint",
-        R32Float => "r32float",
-        Rg16Uint => "rg16uint",
-        Rg16Sint => "rg16sint",
-        Rg16Float => "rg16float",
-        Rgba8Unorm => "rgba8unorm",
-        Rgba8UnormSrgb => "rgba8unorm-srgb",
-        Rgba8Snorm => "rgba8snorm",
-        Rgba8Uint => "rgba8uint",
-        Rgba8Sint => "rgba8sint",
-        Bgra8Unorm => "bgra8unorm",
-        Bgra8UnormSrgb => "bgra8unorm-srgb",
-        Rgb10a2Unorm => "rgb10a2unorm",
-        Rg11b10Ufloat => "rg11b10ufloat",
-        Rg32Uint => "rg32uint",
-        Rg32Sint => "rg32sint",
-        Rg32Float => "rg32float",
-        Rgba16Uint => "rgba16uint",
-        Rgba16Sint => "rgba16sint",
-        Rgba16Float => "rgba16float",
-        Rgba32Uint => "rgba32uint",
-        Rgba32Sint => "rgba32sint",
-        Rgba32Float => "rgba32float",
-        Depth16Unorm => "depth16unorm",
-        Depth24Plus => "depth24plus",
-        Depth24PlusStencil8 => "depth24plus-stencil8",
-        Depth32Float => "depth32float",
-        Depth32FloatStencil8 => "depth32float-stencil8",
-        Stencil8 => "stencil8",
-        Bc1RgbaUnorm => "bc1-rgba-unorm",
-        Bc1RgbaUnormSrgb => "bc1-rgba-unorm-srgb",
-        Bc3RgbaUnorm => "bc3-rgba-unorm",
-        Bc3RgbaUnormSrgb => "bc3-rgba-unorm-srgb",
-        Bc5RgUnorm => "bc5-rg-unorm",
-        Bc7RgbaUnorm => "bc7-rgba-unorm",
-        Bc7RgbaUnormSrgb => "bc7-rgba-unorm-srgb",
-        Astc4x4Unorm => "astc-4x4-unorm",
-        Astc4x4UnormSrgb => "astc-4x4-unorm-srgb",
+    fn checked(cx: &mut JsContext<'_>, name: &str, label: &str) -> JsResult<Self> {
+        Self::parse(name).ok_or_else(|| cx.vm.type_error(&format!("Invalid {label}: {name}")))
+    }
+
+    fn member(cx: &mut JsContext<'_>, obj: JsValue, key: &str) -> JsResult<Option<Self>> {
+        Self::named_member(cx, obj, key, key)
+    }
+
+    fn named_member(cx: &mut JsContext<'_>, obj: JsValue, key: &str, label: &str) -> JsResult<Option<Self>> {
+        optional_member(cx, obj, key, |cx, v| {
+            let name = cx.to_string(v)?;
+            Self::checked(cx, &name, label)
+        })
+    }
+
+    // Some descriptors report only the key, omitting the invalid value.
+    fn key_only_member(cx: &mut JsContext<'_>, obj: JsValue, key: &str) -> JsResult<Option<Self>> {
+        optional_member(cx, obj, key, |cx, v| {
+            Self::parse(&cx.to_string(v)?).ok_or_else(|| cx.vm.type_error(&format!("Invalid {key}")))
+        })
+    }
+
+    fn update(&mut self, cx: &mut JsContext<'_>, obj: JsValue, key: &str) -> JsResult<()> {
+        if let Some(value) = Self::key_only_member(cx, obj, key)? {
+            *self = value;
+        }
+        Ok(())
     }
 }
 
-pub(crate) fn parse_texture_dimension(s: &str) -> Option<GpuTextureDimension> {
-    Some(match s {
-        "1d" => GpuTextureDimension::D1,
-        "2d" => GpuTextureDimension::D2,
-        "3d" => GpuTextureDimension::D3,
-        _ => return None,
-    })
+macro_rules! descriptor_enum {
+    ($ty:ident; $($key:literal => $variant:ident,)*) => {
+        impl DescriptorEnum for $ty {
+            fn parse(name: &str) -> Option<Self> {
+                match name {
+                    $($key => Some(Self::$variant),)*
+                    _ => None,
+                }
+            }
+        }
+    };
+    // GPUTexture reflects the same spelling back to JS.
+    ($ty:ident, $name:ident; $($key:literal => $variant:ident,)*) => {
+        descriptor_enum!($ty; $($key => $variant,)*);
+
+        pub(crate) fn $name(value: $ty) -> &'static str {
+            match value {
+                $($ty::$variant => $key,)*
+            }
+        }
+    };
 }
 
-pub(crate) fn texture_dimension_name(d: GpuTextureDimension) -> &'static str {
-    match d {
-        GpuTextureDimension::D1 => "1d",
-        GpuTextureDimension::D2 => "2d",
-        GpuTextureDimension::D3 => "3d",
+descriptor_enum! {
+    GpuTextureFormat, texture_format_name;
+    "r8unorm" => R8Unorm,
+    "r8snorm" => R8Snorm,
+    "r8uint" => R8Uint,
+    "r8sint" => R8Sint,
+    "r16uint" => R16Uint,
+    "r16sint" => R16Sint,
+    "r16float" => R16Float,
+    "rg8unorm" => Rg8Unorm,
+    "rg8snorm" => Rg8Snorm,
+    "rg8uint" => Rg8Uint,
+    "rg8sint" => Rg8Sint,
+    "r32uint" => R32Uint,
+    "r32sint" => R32Sint,
+    "r32float" => R32Float,
+    "rg16uint" => Rg16Uint,
+    "rg16sint" => Rg16Sint,
+    "rg16float" => Rg16Float,
+    "rgba8unorm" => Rgba8Unorm,
+    "rgba8unorm-srgb" => Rgba8UnormSrgb,
+    "rgba8snorm" => Rgba8Snorm,
+    "rgba8uint" => Rgba8Uint,
+    "rgba8sint" => Rgba8Sint,
+    "bgra8unorm" => Bgra8Unorm,
+    "bgra8unorm-srgb" => Bgra8UnormSrgb,
+    "rgb10a2unorm" => Rgb10a2Unorm,
+    "rgb10a2uint" => Rgb10a2Uint,
+    "rg11b10ufloat" => Rg11b10Ufloat,
+    "rgb9e5ufloat" => Rgb9e5Ufloat,
+    "rg32uint" => Rg32Uint,
+    "rg32sint" => Rg32Sint,
+    "rg32float" => Rg32Float,
+    "rgba16uint" => Rgba16Uint,
+    "rgba16sint" => Rgba16Sint,
+    "rgba16float" => Rgba16Float,
+    "rgba32uint" => Rgba32Uint,
+    "rgba32sint" => Rgba32Sint,
+    "rgba32float" => Rgba32Float,
+    "depth16unorm" => Depth16Unorm,
+    "depth24plus" => Depth24Plus,
+    "depth24plus-stencil8" => Depth24PlusStencil8,
+    "depth32float" => Depth32Float,
+    "depth32float-stencil8" => Depth32FloatStencil8,
+    "stencil8" => Stencil8,
+    "bc1-rgba-unorm" => Bc1RgbaUnorm,
+    "bc1-rgba-unorm-srgb" => Bc1RgbaUnormSrgb,
+    "bc3-rgba-unorm" => Bc3RgbaUnorm,
+    "bc3-rgba-unorm-srgb" => Bc3RgbaUnormSrgb,
+    "bc5-rg-unorm" => Bc5RgUnorm,
+    "bc7-rgba-unorm" => Bc7RgbaUnorm,
+    "bc7-rgba-unorm-srgb" => Bc7RgbaUnormSrgb,
+    "astc-4x4-unorm" => Astc4x4Unorm,
+    "astc-4x4-unorm-srgb" => Astc4x4UnormSrgb,
+}
+
+descriptor_enum! {
+    GpuTextureDimension, texture_dimension_name;
+    "1d" => D1,
+    "2d" => D2,
+    "3d" => D3,
+}
+
+descriptor_enum! {
+    GpuTextureViewDimension;
+    "1d" => D1,
+    "2d" => D2,
+    "2d-array" => D2Array,
+    "cube" => Cube,
+    "cube-array" => CubeArray,
+    "3d" => D3,
+}
+
+descriptor_enum! {
+    GpuTextureAspect;
+    "all" => All,
+    "stencil-only" => StencilOnly,
+    "depth-only" => DepthOnly,
+}
+
+descriptor_enum! {
+    GpuAddressMode;
+    "clamp-to-edge" => ClampToEdge,
+    "repeat" => Repeat,
+    "mirror-repeat" => MirrorRepeat,
+}
+
+descriptor_enum! {
+    GpuFilterMode;
+    "nearest" => Nearest,
+    "linear" => Linear,
+}
+
+descriptor_enum! {
+    GpuCompareFunction;
+    "never" => Never,
+    "less" => Less,
+    "equal" => Equal,
+    "less-equal" => LessEqual,
+    "greater" => Greater,
+    "not-equal" => NotEqual,
+    "greater-equal" => GreaterEqual,
+    "always" => Always,
+}
+
+descriptor_enum! {
+    GpuPrimitiveTopology;
+    "point-list" => PointList,
+    "line-list" => LineList,
+    "line-strip" => LineStrip,
+    "triangle-list" => TriangleList,
+    "triangle-strip" => TriangleStrip,
+}
+
+descriptor_enum! {
+    GpuFrontFace;
+    "ccw" => Ccw,
+    "cw" => Cw,
+}
+
+descriptor_enum! {
+    GpuCullMode;
+    "none" => None,
+    "front" => Front,
+    "back" => Back,
+}
+
+descriptor_enum! {
+    GpuIndexFormat;
+    "uint16" => Uint16,
+    "uint32" => Uint32,
+}
+
+descriptor_enum! {
+    GpuBlendFactor;
+    "zero" => Zero,
+    "one" => One,
+    "src" => Src,
+    "one-minus-src" => OneMinusSrc,
+    "src-alpha" => SrcAlpha,
+    "one-minus-src-alpha" => OneMinusSrcAlpha,
+    "dst" => Dst,
+    "one-minus-dst" => OneMinusDst,
+    "dst-alpha" => DstAlpha,
+    "one-minus-dst-alpha" => OneMinusDstAlpha,
+    "src-alpha-saturated" => SrcAlphaSaturated,
+    "constant" => Constant,
+    "one-minus-constant" => OneMinusConstant,
+}
+
+descriptor_enum! {
+    GpuBlendOperation;
+    "add" => Add,
+    "subtract" => Subtract,
+    "reverse-subtract" => ReverseSubtract,
+    "min" => Min,
+    "max" => Max,
+}
+
+descriptor_enum! {
+    GpuStencilOperation;
+    "keep" => Keep,
+    "zero" => Zero,
+    "replace" => Replace,
+    "invert" => Invert,
+    "increment-clamp" => IncrementClamp,
+    "decrement-clamp" => DecrementClamp,
+    "increment-wrap" => IncrementWrap,
+    "decrement-wrap" => DecrementWrap,
+}
+
+descriptor_enum! {
+    GpuVertexFormat;
+    "uint8" => Uint8,
+    "uint8x2" => Uint8x2,
+    "uint8x3" => Uint8x3,
+    "uint8x4" => Uint8x4,
+    "sint8" => Sint8,
+    "sint8x2" => Sint8x2,
+    "sint8x3" => Sint8x3,
+    "sint8x4" => Sint8x4,
+    "unorm8" => Unorm8,
+    "unorm8x2" => Unorm8x2,
+    "unorm8x3" => Unorm8x3,
+    "unorm8x4" => Unorm8x4,
+    "snorm8" => Snorm8,
+    "snorm8x2" => Snorm8x2,
+    "snorm8x3" => Snorm8x3,
+    "snorm8x4" => Snorm8x4,
+    "uint16" => Uint16,
+    "uint16x2" => Uint16x2,
+    "uint16x3" => Uint16x3,
+    "uint16x4" => Uint16x4,
+    "sint16" => Sint16,
+    "sint16x2" => Sint16x2,
+    "sint16x3" => Sint16x3,
+    "sint16x4" => Sint16x4,
+    "unorm16" => Unorm16,
+    "unorm16x2" => Unorm16x2,
+    "unorm16x3" => Unorm16x3,
+    "unorm16x4" => Unorm16x4,
+    "snorm16" => Snorm16,
+    "snorm16x2" => Snorm16x2,
+    "snorm16x3" => Snorm16x3,
+    "snorm16x4" => Snorm16x4,
+    "float16" => Float16,
+    "float16x2" => Float16x2,
+    "float16x3" => Float16x3,
+    "float16x4" => Float16x4,
+    "float32" => Float32,
+    "float32x2" => Float32x2,
+    "float32x3" => Float32x3,
+    "float32x4" => Float32x4,
+    "uint32" => Uint32,
+    "uint32x2" => Uint32x2,
+    "uint32x3" => Uint32x3,
+    "uint32x4" => Uint32x4,
+    "sint32" => Sint32,
+    "sint32x2" => Sint32x2,
+    "sint32x3" => Sint32x3,
+    "sint32x4" => Sint32x4,
+    "unorm10-10-10-2" => Unorm10_10_10_2,
+    "snorm10-10-10-2" => Snorm10_10_10_2,
+    "unorm8x4-bgra" => Unorm8x4Bgra,
+}
+
+impl DescriptorEnum for GpuVertexStepMode {
+    fn parse(name: &str) -> Option<Self> {
+        match name {
+            "vertex" => Some(Self::Vertex),
+            "instance" => Some(Self::Instance { divisor: 1 }),
+            _ => None,
+        }
     }
 }
 
-pub(crate) fn parse_texture_view_dimension(s: &str) -> Option<GpuTextureViewDimension> {
-    Some(match s {
-        "1d" => GpuTextureViewDimension::D1,
-        "2d" => GpuTextureViewDimension::D2,
-        "2d-array" => GpuTextureViewDimension::D2Array,
-        "cube" => GpuTextureViewDimension::Cube,
-        "cube-array" => GpuTextureViewDimension::CubeArray,
-        "3d" => GpuTextureViewDimension::D3,
-        _ => return None,
-    })
+descriptor_enum! {
+    GpuStoreOp;
+    "store" => Store,
+    "discard" => Discard,
 }
 
-pub(crate) fn parse_texture_aspect(s: &str) -> Option<GpuTextureAspect> {
-    Some(match s {
-        "all" => GpuTextureAspect::All,
-        "stencil-only" => GpuTextureAspect::StencilOnly,
-        "depth-only" => GpuTextureAspect::DepthOnly,
-        _ => return None,
-    })
+// GPUStorageTextureAccess has no spelling for the internal External variant.
+descriptor_enum! {
+    TextureAccess;
+    "read-only" => ReadOnly,
+    "write-only" => WriteOnly,
+    "read-write" => ReadWrite,
 }
 
-pub(crate) fn parse_address_mode(s: &str) -> Option<GpuAddressMode> {
-    Some(match s {
-        "clamp-to-edge" => GpuAddressMode::ClampToEdge,
-        "repeat" => GpuAddressMode::Repeat,
-        "mirror-repeat" => GpuAddressMode::MirrorRepeat,
-        _ => return None,
-    })
-}
-
-pub(crate) fn parse_filter_mode(s: &str) -> Option<GpuFilterMode> {
-    Some(match s {
-        "nearest" => GpuFilterMode::Nearest,
-        "linear" => GpuFilterMode::Linear,
-        _ => return None,
-    })
-}
-
-pub(crate) fn parse_compare_function(s: &str) -> Option<GpuCompareFunction> {
-    Some(match s {
-        "never" => GpuCompareFunction::Never,
-        "less" => GpuCompareFunction::Less,
-        "equal" => GpuCompareFunction::Equal,
-        "less-equal" => GpuCompareFunction::LessEqual,
-        "greater" => GpuCompareFunction::Greater,
-        "not-equal" => GpuCompareFunction::NotEqual,
-        "greater-equal" => GpuCompareFunction::GreaterEqual,
-        "always" => GpuCompareFunction::Always,
-        _ => return None,
-    })
-}
-
-pub(crate) fn parse_primitive_topology(s: &str) -> Option<GpuPrimitiveTopology> {
-    Some(match s {
-        "point-list" => GpuPrimitiveTopology::PointList,
-        "line-list" => GpuPrimitiveTopology::LineList,
-        "line-strip" => GpuPrimitiveTopology::LineStrip,
-        "triangle-list" => GpuPrimitiveTopology::TriangleList,
-        "triangle-strip" => GpuPrimitiveTopology::TriangleStrip,
-        _ => return None,
-    })
-}
-
-pub(crate) fn parse_front_face(s: &str) -> Option<GpuFrontFace> {
-    Some(match s {
-        "ccw" => GpuFrontFace::Ccw,
-        "cw" => GpuFrontFace::Cw,
-        _ => return None,
-    })
-}
-
-pub(crate) fn parse_cull_mode(s: &str) -> Option<GpuCullMode> {
-    Some(match s {
-        "none" => GpuCullMode::None,
-        "front" => GpuCullMode::Front,
-        "back" => GpuCullMode::Back,
-        _ => return None,
-    })
-}
-
-pub(crate) fn parse_index_format(s: &str) -> Option<GpuIndexFormat> {
-    Some(match s {
-        "uint16" => GpuIndexFormat::Uint16,
-        "uint32" => GpuIndexFormat::Uint32,
-        _ => return None,
-    })
-}
-
-pub(crate) fn parse_blend_factor(s: &str) -> Option<GpuBlendFactor> {
-    use GpuBlendFactor::*;
-    Some(match s {
-        "zero" => Zero,
-        "one" => One,
-        "src" => Src,
-        "one-minus-src" => OneMinusSrc,
-        "src-alpha" => SrcAlpha,
-        "one-minus-src-alpha" => OneMinusSrcAlpha,
-        "dst" => Dst,
-        "one-minus-dst" => OneMinusDst,
-        "dst-alpha" => DstAlpha,
-        "one-minus-dst-alpha" => OneMinusDstAlpha,
-        "src-alpha-saturated" => SrcAlphaSaturated,
-        "constant" => Constant,
-        "one-minus-constant" => OneMinusConstant,
-        _ => return None,
-    })
-}
-
-pub(crate) fn parse_blend_operation(s: &str) -> Option<GpuBlendOperation> {
-    Some(match s {
-        "add" => GpuBlendOperation::Add,
-        "subtract" => GpuBlendOperation::Subtract,
-        "reverse-subtract" => GpuBlendOperation::ReverseSubtract,
-        "min" => GpuBlendOperation::Min,
-        "max" => GpuBlendOperation::Max,
-        _ => return None,
-    })
-}
-
-pub(crate) fn parse_stencil_operation(s: &str) -> Option<GpuStencilOperation> {
-    use GpuStencilOperation::*;
-    Some(match s {
-        "keep" => Keep,
-        "zero" => Zero,
-        "replace" => Replace,
-        "invert" => Invert,
-        "increment-clamp" => IncrementClamp,
-        "decrement-clamp" => DecrementClamp,
-        "increment-wrap" => IncrementWrap,
-        "decrement-wrap" => DecrementWrap,
-        _ => return None,
-    })
-}
-
-pub(crate) fn parse_vertex_format(s: &str) -> Option<GpuVertexFormat> {
-    use GpuVertexFormat::*;
-    Some(match s {
-        "uint8" => Uint8,
-        "uint8x2" => Uint8x2,
-        "uint8x3" => Uint8x3,
-        "uint8x4" => Uint8x4,
-        "sint8" => Sint8,
-        "sint8x2" => Sint8x2,
-        "sint8x3" => Sint8x3,
-        "sint8x4" => Sint8x4,
-        "unorm8" => Unorm8,
-        "unorm8x2" => Unorm8x2,
-        "unorm8x3" => Unorm8x3,
-        "unorm8x4" => Unorm8x4,
-        "snorm8" => Snorm8,
-        "snorm8x2" => Snorm8x2,
-        "snorm8x3" => Snorm8x3,
-        "snorm8x4" => Snorm8x4,
-        "uint16" => Uint16,
-        "uint16x2" => Uint16x2,
-        "uint16x3" => Uint16x3,
-        "uint16x4" => Uint16x4,
-        "sint16" => Sint16,
-        "sint16x2" => Sint16x2,
-        "sint16x3" => Sint16x3,
-        "sint16x4" => Sint16x4,
-        "unorm16" => Unorm16,
-        "unorm16x2" => Unorm16x2,
-        "unorm16x3" => Unorm16x3,
-        "unorm16x4" => Unorm16x4,
-        "snorm16" => Snorm16,
-        "snorm16x2" => Snorm16x2,
-        "snorm16x3" => Snorm16x3,
-        "snorm16x4" => Snorm16x4,
-        "float16" => Float16,
-        "float16x2" => Float16x2,
-        "float16x3" => Float16x3,
-        "float16x4" => Float16x4,
-        "float32" => Float32,
-        "float32x2" => Float32x2,
-        "float32x3" => Float32x3,
-        "float32x4" => Float32x4,
-        "uint32" => Uint32,
-        "uint32x2" => Uint32x2,
-        "uint32x3" => Uint32x3,
-        "uint32x4" => Uint32x4,
-        "sint32" => Sint32,
-        "sint32x2" => Sint32x2,
-        "sint32x3" => Sint32x3,
-        "sint32x4" => Sint32x4,
-        "unorm10-10-10-2" => Unorm10_10_10_2,
-        _ => return None,
-    })
-}
-
-pub(crate) fn parse_vertex_step_mode(s: &str) -> Option<GpuVertexStepMode> {
-    Some(match s {
-        "vertex" => GpuVertexStepMode::Vertex,
-        "instance" => GpuVertexStepMode::Instance { divisor: 1 },
-        _ => return None,
-    })
-}
-
-pub(crate) fn parse_store_op(s: &str) -> Option<GpuStoreOp> {
-    Some(match s {
-        "store" => GpuStoreOp::Store,
-        "discard" => GpuStoreOp::Discard,
-        _ => return None,
-    })
+descriptor_enum! {
+    GpuTextureSampleType;
+    "float" => Float,
+    "unfilterable-float" => UnfilterableFloat,
+    "depth" => Depth,
+    "sint" => Sint,
+    "uint" => Uint,
 }
 
 pub(crate) fn parse_blend_component(cx: &mut JsContext<'_>, val: JsValue) -> JsResult<GpuBlendComponent> {
     if val.is_nullish() {
         return Ok(GpuBlendComponent::default());
     }
-    let src_factor = match opt_str(cx, val, "srcFactor")? {
-        Some(s) => parse_blend_factor(&s).ok_or_else(|| cx.vm.type_error(&format!("Invalid blend srcFactor: {s}")))?,
-        None => GpuBlendFactor::One,
-    };
-    let dst_factor = match opt_str(cx, val, "dstFactor")? {
-        Some(s) => parse_blend_factor(&s).ok_or_else(|| cx.vm.type_error(&format!("Invalid blend dstFactor: {s}")))?,
-        None => GpuBlendFactor::Zero,
-    };
-    let operation = match opt_str(cx, val, "operation")? {
-        Some(s) => parse_blend_operation(&s).ok_or_else(|| cx.vm.type_error(&format!("Invalid blend operation: {s}")))?,
-        None => GpuBlendOperation::Add,
-    };
+    let src_factor = GpuBlendFactor::named_member(cx, val, "srcFactor", "blend srcFactor")?
+        .unwrap_or(GpuBlendFactor::One);
+    let dst_factor = GpuBlendFactor::named_member(cx, val, "dstFactor", "blend dstFactor")?
+        .unwrap_or(GpuBlendFactor::Zero);
+    let operation = GpuBlendOperation::named_member(cx, val, "operation", "blend operation")?
+        .unwrap_or(GpuBlendOperation::Add);
     Ok(GpuBlendComponent { src_factor, dst_factor, operation })
 }
 
@@ -385,22 +360,14 @@ pub(crate) fn parse_stencil_face(cx: &mut JsContext<'_>, val: JsValue) -> JsResu
     if val.is_nullish() {
         return Ok(GpuStencilFaceState::default());
     }
-    let compare = match opt_str(cx, val, "compare")? {
-        Some(s) => parse_compare_function(&s).ok_or_else(|| cx.vm.type_error(&format!("Invalid stencil compare: {s}")))?,
-        None => GpuCompareFunction::Always,
-    };
-    let fail_op = match opt_str(cx, val, "failOp")? {
-        Some(s) => parse_stencil_operation(&s).ok_or_else(|| cx.vm.type_error(&format!("Invalid failOp: {s}")))?,
-        None => GpuStencilOperation::Keep,
-    };
-    let depth_fail_op = match opt_str(cx, val, "depthFailOp")? {
-        Some(s) => parse_stencil_operation(&s).ok_or_else(|| cx.vm.type_error(&format!("Invalid depthFailOp: {s}")))?,
-        None => GpuStencilOperation::Keep,
-    };
-    let pass_op = match opt_str(cx, val, "passOp")? {
-        Some(s) => parse_stencil_operation(&s).ok_or_else(|| cx.vm.type_error(&format!("Invalid passOp: {s}")))?,
-        None => GpuStencilOperation::Keep,
-    };
+    let compare = GpuCompareFunction::named_member(cx, val, "compare", "stencil compare")?
+        .unwrap_or(GpuCompareFunction::Always);
+    let fail_op = GpuStencilOperation::member(cx, val, "failOp")?
+        .unwrap_or(GpuStencilOperation::Keep);
+    let depth_fail_op = GpuStencilOperation::member(cx, val, "depthFailOp")?
+        .unwrap_or(GpuStencilOperation::Keep);
+    let pass_op = GpuStencilOperation::member(cx, val, "passOp")?
+        .unwrap_or(GpuStencilOperation::Keep);
     Ok(GpuStencilFaceState { compare, fail_op, depth_fail_op, pass_op })
 }
 
@@ -428,41 +395,45 @@ pub(crate) fn parse_extent_3d(cx: &mut JsContext<'_>, val: JsValue) -> JsResult<
     Ok([w, h, d])
 }
 
-pub(crate) fn parse_origin_3d(cx: &mut JsContext<'_>, val: JsValue) -> JsResult<[u32; 3]> {
+pub(crate) fn parse_origin<const N: usize>(cx: &mut JsContext<'_>, val: JsValue) -> JsResult<[u32; N]> {
+    let mut origin = [0; N];
     if val.is_nullish() {
-        return Ok([0, 0, 0]);
+        return Ok(origin);
     }
     if cx.vm.is_array(val) {
         let items = collect_sequence(cx, val)?;
-        if items.len() > 3 {
-            return Err(cx.vm.type_error("GPUOrigin3D sequence must have at most 3 elements"));
+        if items.len() > N {
+            return Err(cx.vm.type_error(&format!("GPUOrigin{N}D sequence must have at most {N} elements")));
         }
-        let x = if !items.is_empty() { cx.to_uint32(items[0])? } else { 0 };
-        let y = if items.len() >= 2 { cx.to_uint32(items[1])? } else { 0 };
-        let z = if items.len() >= 3 { cx.to_uint32(items[2])? } else { 0 };
-        return Ok([x, y, z]);
+        for (axis, item) in origin.iter_mut().zip(items) {
+            *axis = cx.to_uint32(item)?;
+        }
+    } else {
+        for (axis, name) in origin.iter_mut().zip(["x", "y", "z"]) {
+            *axis = opt_u32(cx, val, name, 0)?;
+        }
     }
-    Ok([
-        opt_u32(cx, val, "x", 0)?,
-        opt_u32(cx, val, "y", 0)?,
-        opt_u32(cx, val, "z", 0)?,
-    ])
+    Ok(origin)
 }
 
-pub(crate) fn parse_origin_2d(cx: &mut JsContext<'_>, val: JsValue) -> JsResult<[u32; 2]> {
-    if val.is_nullish() {
-        return Ok([0, 0]);
-    }
-    if cx.vm.is_array(val) {
-        let items = collect_sequence(cx, val)?;
-        if items.len() > 2 {
-            return Err(cx.vm.type_error("GPUOrigin2D sequence must have at most 2 elements"));
-        }
-        let x = if !items.is_empty() { cx.to_uint32(items[0])? } else { 0 };
-        let y = if items.len() >= 2 { cx.to_uint32(items[1])? } else { 0 };
-        return Ok([x, y]);
-    }
-    Ok([opt_u32(cx, val, "x", 0)?, opt_u32(cx, val, "y", 0)?])
+/// GPUTexelCopyTextureInfo. Encoders retain the wrapper, queue writes use the id immediately.
+pub(crate) struct TextureCopy {
+    pub texture: JsValue,
+    pub tex_id: u64,
+    pub mip_level: u32,
+    pub origin: [u32; 3],
+    pub aspect: GpuTextureAspect,
+}
+
+pub(crate) fn parse_texture_copy(cx: &mut JsContext<'_>, val: JsValue) -> JsResult<TextureCopy> {
+    let texture = prop(cx, val, "texture")?;
+    let tex_id = crate::HostClass::GpuTexture.receiver(cx, texture)?;
+    let mip_level = opt_u32(cx, val, "mipLevel", 0)?;
+    let origin_v = prop(cx, val, "origin")?;
+    let origin = parse_origin::<3>(cx, origin_v)?;
+    let aspect = GpuTextureAspect::key_only_member(cx, val, "aspect")?
+        .unwrap_or(GpuTextureAspect::All);
+    Ok(TextureCopy { texture, tex_id, mip_level, origin, aspect })
 }
 
 pub(crate) fn parse_color(cx: &mut JsContext<'_>, val: JsValue) -> JsResult<[f64; 4]> {

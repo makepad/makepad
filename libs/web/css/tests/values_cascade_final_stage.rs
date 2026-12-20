@@ -164,7 +164,7 @@ fn text_markers_and_nested_background_layers_survive_inherit() {
     let items = &blends[1].as_ref().unwrap().items;
     assert_eq!(items[0].pct, Some(25.0));
     assert_eq!(items[1].pct, None);
-    assert!(matches!(inherited.box_style.background_images[1], BackgroundImage::Url(ref u) if u == "a"));
+    assert!(matches!(inherited.box_style.paint.background_images[1], BackgroundImage::Url(ref u) if u == "a"));
     assert!(matches!(&items[1].source, CrossFadeSource::Nested(n) if n.items[0].pct == Some(60.0)));
     let reset = engine.compute_style(Element(3), Some(&parent), &parse_inline_style(
         "text-overflow:clip ellipsis;text-overflow:clip;background-image:inherit;background-image:none"), vp);

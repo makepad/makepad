@@ -1,0 +1,14 @@
+[package]
+name = "makepad-web-agent"
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+description = "Headless browser automation over the Makepad browser host"
+
+[dependencies]
+makepad-web-types = { path = "../types" }
+makepad-web-net = { path = "../net" }
+makepad-web-paint = { path = "../paint" }
+makepad-web-runtime = { path = "../runtime", default-features = false, features = ["wasm"] }
+makepad-ai-services = { path = "../../ai/services", default-features = false }
+makepad-strict-json = { path = "../../strict_json" }

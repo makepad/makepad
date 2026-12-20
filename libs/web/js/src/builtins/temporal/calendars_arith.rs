@@ -3,8 +3,8 @@
 
 use super::calendars::{cal_ymd_to_iso, iso_to_cal, resolve_month_for_year, year_layout, CalendarId};
 use super::iso::{
-    add_days_to_date_raw, add_iso_date, add_iso_date_raw, add_iso_date_time, difference_iso_date,
-    epoch_days_from_ymd, iso_date_within_limits, iso_dt_within_limits, IsoDate, IsoDateTime,
+    add_days_to_date_raw, add_iso_date, add_iso_date_raw, difference_iso_date,
+    epoch_days_from_ymd, iso_date_within_limits, iso_dt_within_limits, shift_iso_months, IsoDate, IsoDateTime,
     IsoDuration, IsoTime, Overflow, NS_PER_DAY,
 };
 
@@ -32,14 +32,18 @@ pub fn cal_date_add_raw(
         return add_iso_date_raw(iso, years, months, weeks, days, overflow);
     }
     let c = iso_to_cal(cal, iso);
-    let mut y = (c.year as i64).checked_add(years).ok_or("Date out of range")?;
+    let y = (c.year as i64).checked_add(years).ok_or("Date out of range")?;
     // Step 1: resolve month after adding `years` (preserving monthCode, constraining leap month if absent).
-    let mut ord = resolve_month_for_year(cal, y, None, Some((c.month_num, c.is_leap_month)), overflow)?;
+    let (mut layout, mut ord) = resolve_month_for_year(cal, y, None, Some((c.month_num, c.is_leap_month)), overflow)?;
     // Step 2: advance `months` ordinally across calendar years!
     if months != 0 {
-        (y, ord) = shift_cal_ym(cal, y, ord, months)?;
+        let (shifted_year, shifted_month) = shift_cal_ym(cal, y, ord, months)?;
+        if shifted_year != y {
+            layout = year_layout(cal, shifted_year);
+        }
+        ord = shifted_month;
     }
-    let mid = cal_ymd_to_iso(cal, y, ord, c.day as i64, overflow)?;
+    let mid = cal_ymd_to_iso(&layout, ord, c.day as i64, overflow)?;
     add_days_to_date_raw(mid, extra_days)
 }
 
@@ -136,7 +140,7 @@ pub fn cal_date_until(cal: CalendarId, d1: IsoDate, d2: IsoDate, largest: u8) ->
     }
     // Determine `(base_y, base_ord)` after adding `years` (constraining leap month if absent in target year).
     let base_y = c1.year as i64 + years;
-    let base_ord = resolve_month_for_year(cal, base_y, None, Some(mc1_key), Overflow::Constrain).unwrap_or(1);
+    let base_ord = resolve_month_for_year(cal, base_y, None, Some(mc1_key), Overflow::Constrain).map_or(1, |(_, ord)| ord);
     // Estimate remaining ordinal months between `(base_y, base_ord)` and `(c2.year, c2.month)`.
     let mut months = (c2.year as i64 - base_y) * 12 + (c2.month as i64 - base_ord as i64);
     let overshoots_month = |m_delta: i64| -> bool {
@@ -166,24 +170,23 @@ pub fn add_cal_date_time(
     dur: IsoDuration,
     overflow: Overflow,
 ) -> Result<IsoDateTime, &'static str> {
-    if cal.is_gregorian_like() {
-        return add_iso_date_time(dt, dur, overflow);
-    }
     let time_ns = dur.time_ns_exact().ok_or("Duration out of range")?;
     let total_ns = dt.time.total_ns() + time_ns;
     let extra_days = total_ns.div_euclid(NS_PER_DAY);
     let rem_ns = total_ns.rem_euclid(NS_PER_DAY);
     let time = IsoTime::from_ns_of_day(rem_ns);
     let total_days = (dur.days as i128) + extra_days;
-    let date = cal_date_add_raw(
-        cal,
-        dt.date,
-        dur.years as i64,
-        dur.months as i64,
-        dur.weeks as i64,
-        total_days,
-        overflow,
-    )?;
+    let years = dur.years as i64;
+    let months = dur.months as i64;
+    // Check limits after combining date and time, so that boundary instants
+    // such as -271821-04-19T00:00:00.000000001 remain valid.
+    let date = if cal.is_gregorian_like() {
+        let shifted = shift_iso_months(dt.date, years, months, overflow, "Date out of range")?;
+        add_days_to_date_raw(shifted, (dur.weeks as i128) * 7 + total_days)
+            .map_err(|_| "DateTime out of range")?
+    } else {
+        cal_date_add_raw(cal, dt.date, years, months, dur.weeks as i64, total_days, overflow)?
+    };
     let out = IsoDateTime { date, time };
     if !iso_dt_within_limits(out) {
         return Err("DateTime out of range");

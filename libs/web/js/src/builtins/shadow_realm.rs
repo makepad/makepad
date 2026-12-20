@@ -2,12 +2,11 @@
 
 use super::typed_array::{proto, require_new};
 use super::{arg, constructor, methods};
-use crate::atom::Atom;
 use crate::error::{ErrorKind, JsException, JsResult};
-use crate::object::{ObjectKind, PropFlags};
+use crate::object::ObjectKind;
 use crate::value::{JsValue, ObjId};
 use crate::vm::realm::RealmId;
-use crate::vm::{JsContext, Vm};
+use crate::vm::{JsContext, NativeCallback, Vm};
 
 fn require_shadow_realm(cx: &mut JsContext<'_>, this: JsValue) -> JsResult<RealmId> {
     if let Some(id) = this.as_obj() {
@@ -21,74 +20,43 @@ fn require_shadow_realm(cx: &mut JsContext<'_>, this: JsValue) -> JsResult<Realm
 fn shadow_realm_ctor(cx: &mut JsContext<'_>, _: JsValue, _: &[JsValue]) -> JsResult<JsValue> {
     require_new(cx)?;
     let p = proto(cx, cx.vm.realm.shadow_realm_proto)?;
+    cx.reserve_realm()?;
     let (realm_id, _) = cx.vm.create_realm_id();
     let obj = cx.vm.alloc_object(Some(p), ObjectKind::ShadowRealm(realm_id));
+    // Only this object and what escapes from the realm keep it alive.
+    cx.vm.drop_realm(realm_id);
     Ok(JsValue::from_obj(obj))
 }
 
-/// `CopyNameAndLength(F, Target)` (ShadowRealm §3.1.2).
-fn copy_name_and_length(cx: &mut JsContext<'_>, target: ObjId) -> JsResult<(f64, JsValue)> {
-    let target_val = JsValue::from_obj(target);
-    let mut len = 0.0;
-    if cx.mop_get_own_prop(target, Atom::LENGTH)?.is_some() {
-        let target_len = cx.get_prop(target, Atom::LENGTH, target_val)?;
-        if let Some(n) = target_len.as_number() {
-            len = if n.is_infinite() && n.is_sign_positive() {
-                f64::INFINITY
-            } else if n.is_nan() || n.is_infinite() {
-                0.0
-            } else {
-                let t = n.trunc().max(0.0);
-                if t == 0.0 { 0.0 } else { t }
-            };
-        }
+/// Exceptions crossing a realm boundary become local TypeErrors. Execution
+/// budget exhaustion must continue to escape both realms.
+fn boundary_error(vm: &mut Vm, error: JsException, message: &str) -> JsException {
+    match error {
+        JsException::BudgetExceeded => error,
+        _ => vm.type_error(message),
     }
-    let target_name = cx.get_prop(target, Atom::NAME, target_val)?;
-    let name = if target_name.is_string() { target_name } else { cx.vm.new_string("") };
-    Ok((len, name))
 }
 
-/// `WrappedFunctionCreate(callerRealm, Target)` (ShadowRealm §3.1.2).
-/// Errors thrown during creation are always `TypeError`s in `caller_realm`.
-fn wrapped_function_create(cx: &mut JsContext<'_>, caller_realm: RealmId, target: ObjId) -> JsResult<JsValue> {
-    let saved = cx.vm.current_realm;
-    cx.vm.switch_realm(caller_realm);
-    let copied = copy_name_and_length(cx, target);
-    cx.vm.switch_realm(caller_realm);
-    let (length, name) = match copied {
-        Ok(pair) => pair,
-        Err(JsException::BudgetExceeded) => {
-            cx.vm.switch_realm(saved);
-            return Err(JsException::BudgetExceeded);
-        }
-        Err(_) => {
-            let err = cx.vm.type_error("Cannot create wrapped function");
-            cx.vm.switch_realm(saved);
-            return Err(err);
-        }
-    };
-    cx.root(name);
-    let fn_proto = cx.vm.realm.function_proto;
-    let obj = cx.vm.alloc_object(Some(fn_proto), ObjectKind::WrappedFunction { target, realm: caller_realm });
-    let fn_shape = cx.vm.realm.fn_shape;
-    cx.vm.heap.obj_mut(obj).init_inline_2(fn_shape, JsValue::number(length), name);
-    cx.vm.switch_realm(saved);
-    Ok(JsValue::from_obj(obj))
-}
-
-/// `GetWrappedValue(callerRealm, value)` (ShadowRealm §3.2.1).
+/// `GetWrappedValue` and `WrappedFunctionCreate` (ShadowRealm §3.2.1, §3.1.2).
 pub(crate) fn get_wrapped_value(cx: &mut JsContext<'_>, caller_realm: RealmId, value: JsValue) -> JsResult<JsValue> {
-    if !value.is_object() {
-        return Ok(value);
-    }
-    if !cx.vm.is_callable(value) {
-        let saved = cx.vm.current_realm;
+    let Some(target) = value.as_obj() else { return Ok(value) };
+    let callable = cx.vm.is_callable(value);
+    cx.in_realm(caller_realm, |cx| {
+        if !callable {
+            return Err(cx.vm.type_error("Cannot wrap non-callable object across ShadowRealm boundary"));
+        }
+        let copied = super::function::name_and_length(cx, target);
         cx.vm.switch_realm(caller_realm);
-        let err = cx.vm.type_error("Cannot wrap non-callable object across ShadowRealm boundary");
-        cx.vm.switch_realm(saved);
-        return Err(err);
-    }
-    wrapped_function_create(cx, caller_realm, value.as_obj().unwrap())
+        let (name, length) = copied.map_err(|e| boundary_error(cx.vm, e, "Cannot create wrapped function"))?;
+        let length = if length > 0.0 { length } else { 0.0 };
+        let name = if name.is_string() { name } else { cx.vm.new_string("") };
+        cx.root(name);
+        let proto = cx.vm.realm.function_proto;
+        let obj = cx.vm.alloc_object(Some(proto), ObjectKind::WrappedFunction { target, realm: caller_realm });
+        let shape = cx.vm.realm.fn_shape;
+        cx.vm.heap.obj_mut(obj).init_inline_2(shape, JsValue::number(length), name);
+        Ok(JsValue::from_obj(obj))
+    })
 }
 
 /// `[[Call]]` for Wrapped Function Exotic Objects (ShadowRealm §3.1.1).
@@ -101,64 +69,28 @@ pub(crate) fn call_wrapped(
     if cx.vm.native_depth >= crate::vm::MAX_NATIVE_DEPTH {
         return Err(cx.vm.range_error("Maximum call stack size exceeded"));
     }
-    let outer_realm = cx.vm.current_realm;
-    let saved_roots = cx.vm.temp_roots.len();
-    cx.vm.native_depth += 1;
-    cx.vm.switch_realm(caller_realm);
-
-    let res = call_wrapped_inner(cx, target, caller_realm, args);
-
-    cx.vm.switch_realm(outer_realm);
-    cx.vm.native_depth -= 1;
-    cx.vm.temp_roots.truncate(saved_roots);
-    res
-}
-
-fn call_wrapped_inner(
-    cx: &mut JsContext<'_>,
-    target: ObjId,
-    caller_realm: RealmId,
-    args: &[JsValue],
-) -> JsResult<JsValue> {
-    let target_realm = match cx.get_function_realm(target) {
-        Ok(r) => r,
-        Err(JsException::BudgetExceeded) => return Err(JsException::BudgetExceeded),
-        Err(_) => {
-            cx.vm.switch_realm(caller_realm);
-            return Err(cx.vm.type_error("Cannot invoke wrapped function on revoked target"));
-        }
-    };
-    let mut wrapped_args = Vec::with_capacity(args.len());
-    for &a in args {
-        match get_wrapped_value(cx, target_realm, a) {
-            Ok(w) => {
-                cx.root(w);
-                wrapped_args.push(w);
+    cx.with_temp_roots(|cx| {
+        cx.vm.native_depth += 1;
+        let result = cx.in_realm(caller_realm, |cx| {
+            let target_realm = cx.get_function_realm(target)
+                .map_err(|e| boundary_error(cx.vm, e, "Cannot invoke wrapped function on revoked target"))?;
+            let mut wrapped_args = Vec::with_capacity(args.len());
+            for &arg in args {
+                let wrapped = get_wrapped_value(cx, target_realm, arg)
+                    .map_err(|e| boundary_error(cx.vm, e, "Cannot wrap argument across ShadowRealm boundary"))?;
+                wrapped_args.push(cx.root(wrapped));
             }
-            Err(JsException::BudgetExceeded) => return Err(JsException::BudgetExceeded),
-            Err(_) => {
-                cx.vm.switch_realm(caller_realm);
-                return Err(cx.vm.type_error("Cannot wrap argument across ShadowRealm boundary"));
-            }
-        }
-    }
-    cx.vm.switch_realm(target_realm);
-    let call_res = cx.call(JsValue::from_obj(target), JsValue::UNDEFINED, &wrapped_args);
-    cx.vm.switch_realm(caller_realm);
-    let val = match call_res {
-        Ok(v) => v,
-        Err(JsException::BudgetExceeded) => return Err(JsException::BudgetExceeded),
-        Err(_) => return Err(cx.vm.type_error("Wrapped function threw an exception")),
-    };
-    cx.root(val);
-    match get_wrapped_value(cx, caller_realm, val) {
-        Ok(w) => Ok(w),
-        Err(JsException::BudgetExceeded) => Err(JsException::BudgetExceeded),
-        Err(_) => {
-            cx.vm.switch_realm(caller_realm);
-            Err(cx.vm.type_error("Cannot wrap return value across ShadowRealm boundary"))
-        }
-    }
+            let called = cx.in_realm(target_realm, |cx| {
+                cx.call(JsValue::from_obj(target), JsValue::UNDEFINED, &wrapped_args)
+            });
+            let value = called.map_err(|e| boundary_error(cx.vm, e, "Wrapped function threw an exception"))?;
+            cx.root(value);
+            get_wrapped_value(cx, caller_realm, value)
+                .map_err(|e| boundary_error(cx.vm, e, "Cannot wrap return value across ShadowRealm boundary"))
+        });
+        cx.vm.native_depth -= 1;
+        result
+    })
 }
 
 /// `ShadowRealm.prototype.evaluate(sourceText)` (ShadowRealm §4.3.2).
@@ -169,26 +101,17 @@ fn evaluate(cx: &mut JsContext<'_>, this: JsValue, a: &[JsValue]) -> JsResult<Js
         return Err(cx.vm.type_error("ShadowRealm.prototype.evaluate requires a string argument"));
     };
     let caller_realm = cx.vm.current_realm;
-    cx.vm.switch_realm(eval_realm);
-    let compiled = cx.compile_eval_id(str_id, false, false, crate::compiler::CompileMode::IndirectEval(None));
-    let func = match compiled {
-        Ok(f) => f,
-        Err(JsException::BudgetExceeded) => {
-            cx.vm.switch_realm(caller_realm);
-            return Err(JsException::BudgetExceeded);
-        }
-        Err(_) => {
-            cx.vm.switch_realm(caller_realm);
-            return Err(cx.vm.throw_error(ErrorKind::SyntaxError, "Invalid ShadowRealm source text"));
-        }
-    };
-    let closure = cx.closure_object(func, Vec::new(), None);
-    let eval_res = cx.call(closure, JsValue::from_obj(cx.vm.global), &[]);
-    cx.vm.switch_realm(caller_realm);
-    let value = match eval_res {
-        Ok(v) => v,
+    // Keep compile and execution errors distinct until the caller's realm is active.
+    let result = cx.in_realm(eval_realm, |cx| {
+        let mode = crate::compiler::CompileMode::IndirectEval(None);
+        let func = cx.compile_eval_id(str_id, false, false, mode)?;
+        let closure = cx.closure_object(func, Vec::new(), None);
+        Ok(cx.call(closure, JsValue::from_obj(cx.vm.global), &[]))
+    });
+    let value = match result {
+        Ok(call) => call.map_err(|e| boundary_error(cx.vm, e, "ShadowRealm evaluation threw an error"))?,
         Err(JsException::BudgetExceeded) => return Err(JsException::BudgetExceeded),
-        Err(_) => return Err(cx.vm.type_error("ShadowRealm evaluation threw an error")),
+        Err(_) => return Err(cx.vm.throw_error(ErrorKind::SyntaxError, "Invalid ShadowRealm source text")),
     };
     cx.root(value);
     get_wrapped_value(cx, caller_realm, value)
@@ -202,18 +125,10 @@ fn import_value(cx: &mut JsContext<'_>, this: JsValue, a: &[JsValue]) -> JsResul
     if !export_name.is_string() {
         return Err(cx.vm.type_error("exportName must be a string"));
     }
-    let caller_realm = cx.vm.current_realm;
     let outer = cx.vm.pending_promise(cx.vm.realm.promise_proto);
-    cx.root(JsValue::from_obj(outer));
-
-    let hooks = cx.vm.module_hooks;
-    let inner_res = match hooks {
-        Some(h) => {
-            cx.vm.switch_realm(eval_realm);
-            let r = (h.dynamic_import)(cx, None, &specifier);
-            cx.vm.switch_realm(caller_realm);
-            r
-        }
+    let promise = cx.root(JsValue::from_obj(outer));
+    let inner_res = match cx.vm.module_hooks {
+        Some(h) => cx.in_realm(eval_realm, |cx| (h.dynamic_import)(cx, None, &specifier)),
         None => Err(cx.vm.type_error("No module loader available for ShadowRealm.prototype.importValue")),
     };
 
@@ -223,25 +138,21 @@ fn import_value(cx: &mut JsContext<'_>, this: JsValue, a: &[JsValue]) -> JsResul
         Err(_) => {
             let err = cx.vm.new_error(ErrorKind::TypeError, "ShadowRealm importValue failed");
             cx.vm.settle(outer, Err(JsValue::from_obj(err)));
-            return Ok(JsValue::from_obj(outer));
+            return Ok(promise);
         }
     };
     cx.root(JsValue::from_obj(inner));
 
-    let fulfill_fn = cx.vm.new_native_fn("", 1, import_value_fulfilled, false);
-    cx.vm.heap.note_alloc(2 * std::mem::size_of::<JsValue>());
-    let fulfill = cx.vm.helper(
-        ObjectKind::new_bound_fn(fulfill_fn, JsValue::UNDEFINED, vec![export_name, JsValue::from_obj(outer)]),
-        1,
-    );
-    let reject_fn = cx.vm.new_native_fn("", 1, import_value_rejected, false);
-    cx.vm.heap.note_alloc(std::mem::size_of::<JsValue>());
-    let reject = cx.vm.helper(
-        ObjectKind::new_bound_fn(reject_fn, JsValue::UNDEFINED, vec![JsValue::from_obj(outer)]),
-        1,
-    );
+    let fulfill = import_handler(cx.vm, import_value_fulfilled, &[export_name, promise]);
+    let reject = import_handler(cx.vm, import_value_rejected, &[promise]);
     cx.await_handlers(inner, fulfill, Some(reject));
-    Ok(JsValue::from_obj(outer))
+    Ok(promise)
+}
+
+fn import_handler(vm: &mut Vm, callback: NativeCallback, args: &[JsValue]) -> ObjId {
+    let target = vm.new_native_fn("", 1, callback, false);
+    vm.heap.note_alloc(std::mem::size_of_val(args));
+    vm.helper(ObjectKind::new_bound_fn(target, JsValue::UNDEFINED, args.to_vec()), 1)
 }
 
 fn import_value_fulfilled(cx: &mut JsContext<'_>, _: JsValue, a: &[JsValue]) -> JsResult<JsValue> {
@@ -285,6 +196,5 @@ pub(super) fn install(vm: &mut Vm) {
     vm.realm.shadow_realm_proto = proto;
     constructor(vm, "ShadowRealm", 0, shadow_realm_ctor, proto);
     methods(vm, proto, &[("evaluate", 1, evaluate), ("importValue", 2, import_value)]);
-    let tag = vm.new_string("ShadowRealm");
-    vm.define_value(proto, Atom::SYM_TO_STRING_TAG, tag, PropFlags(PropFlags::CONFIGURABLE));
+    vm.define_tag(proto, "ShadowRealm");
 }

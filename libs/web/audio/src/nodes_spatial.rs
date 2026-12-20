@@ -5,11 +5,70 @@
 //!   HRTF (spherical-head ITD and shadow, elevation-dependent pinna echoes), 3 distance models,
 //!   directional sound cones)
 
+use crate::detmath::DetMath;
 use crate::buffer::AudioBus;
-use crate::param::{AudioParamState, AutomationRate};
-use crate::{AudioError, MAX_SAMPLE_RATE, RENDER_QUANTUM_FRAMES};
+use crate::param::{AudioParamState, AutomationRate, CurveSink};
+use crate::{AudioError, Refusal, MAX_SAMPLE_RATE, RENDER_QUANTUM_FRAMES};
 use std::f64::consts::FRAC_PI_2;
-use std::sync::Arc;
+use std::ops::Range;
+
+/// Equal-power panning of a mono source or the far side of a stereo pair.
+#[derive(Clone, Copy)]
+enum Pan {
+    Mono(f32, f32),
+    Left(f32, f32),
+    Right(f32, f32),
+}
+
+impl Pan {
+    fn gains(x: f64) -> (f32, f32) {
+        let angle = x * FRAC_PI_2;
+        (angle.det_cos() as f32, angle.det_sin() as f32)
+    }
+
+    fn mono(x: f64) -> Self {
+        let (l, r) = Self::gains(x);
+        Self::Mono(l, r)
+    }
+
+    fn stereo(pan: f64) -> Self {
+        if pan <= 0.0 {
+            let (l, r) = Self::gains(pan + 1.0);
+            Self::Left(l, r)
+        } else {
+            let (l, r) = Self::gains(pan);
+            Self::Right(l, r)
+        }
+    }
+
+    /// Select the mixing rule once for the whole interval at this pan.
+    #[inline]
+    fn mix(self, input: &AudioBus, frames: Range<usize>, mut write: impl FnMut(usize, f32, f32)) {
+        let left = input.channel(0);
+        match self {
+            Self::Mono(gl, gr) => frames.for_each(|i| write(i, left[i] * gl, left[i] * gr)),
+            Self::Left(gl, gr) => {
+                let right = input.channel(1);
+                frames.for_each(|i| write(i, left[i] + right[i] * gl, right[i] * gr));
+            }
+            Self::Right(gl, gr) => {
+                let right = input.channel(1);
+                frames.for_each(|i| write(i, left[i] * gl, right[i] + left[i] * gr));
+            }
+        }
+    }
+}
+
+/// A fixed pan covers the full block. Automation may change it every frame.
+fn pan_ranges(n: usize, constant: bool, mut mix: impl FnMut(Range<usize>)) {
+    if constant {
+        mix(0..n);
+    } else {
+        for i in 0..n {
+            mix(i..i + 1);
+        }
+    }
+}
 
 /// W3C `StereoPannerNode` DSP state.
 #[derive(Clone, Debug)]
@@ -29,165 +88,95 @@ impl StereoPannerState {
         start_frame: u64,
         sample_rate: f32,
         input: &AudioBus,
-        pan_mod: Option<&[f32; RENDER_QUANTUM_FRAMES]>,
+        pan_mod: Option<&[f32]>,
         out: &mut AudioBus,
-        retire_curve: &mut impl FnMut(Arc<[f32]>),
+        retire_curve: &mut impl CurveSink,
     ) {
         let mut pan_buf = [0.0f32; RENDER_QUANTUM_FRAMES];
+        let n = out.frames();
         let is_const = self
             .pan
-            .compute_quantum(start_frame, sample_rate, pan_mod, &mut pan_buf, retire_curve);
+            .compute_quantum(start_frame, sample_rate, pan_mod, &mut pan_buf[..n], retire_curve);
         out.set_active_channels(2);
 
-        if input.channels() == 1 {
-            let src = input.channel(0);
-            if is_const {
-                let x = (pan_buf[0].clamp(-1.0, 1.0) as f64 + 1.0) * 0.5;
-                let gl = (x * FRAC_PI_2).cos() as f32;
-                let gr = (x * FRAC_PI_2).sin() as f32;
-                for i in 0..RENDER_QUANTUM_FRAMES {
-                    out.channel_mut(0)[i] = src[i] * gl;
-                    out.channel_mut(1)[i] = src[i] * gr;
-                }
-            } else {
-                for i in 0..RENDER_QUANTUM_FRAMES {
-                    let x = (pan_buf[i].clamp(-1.0, 1.0) as f64 + 1.0) * 0.5;
-                    let gl = (x * FRAC_PI_2).cos() as f32;
-                    let gr = (x * FRAC_PI_2).sin() as f32;
-                    out.channel_mut(0)[i] = src[i] * gl;
-                    out.channel_mut(1)[i] = src[i] * gr;
-                }
-            }
-        } else {
-            let src_l = input.channel(0);
-            let src_r = input.channel(1);
-            if is_const {
-                let pan = pan_buf[0].clamp(-1.0, 1.0) as f64;
-                if pan <= 0.0 {
-                    let x = pan + 1.0;
-                    let gl = (x * FRAC_PI_2).cos() as f32;
-                    let gr = (x * FRAC_PI_2).sin() as f32;
-                    for i in 0..RENDER_QUANTUM_FRAMES {
-                        out.channel_mut(0)[i] = src_l[i] + src_r[i] * gl;
-                        out.channel_mut(1)[i] = src_r[i] * gr;
-                    }
-                } else {
-                    let x = pan;
-                    let gl = (x * FRAC_PI_2).cos() as f32;
-                    let gr = (x * FRAC_PI_2).sin() as f32;
-                    for i in 0..RENDER_QUANTUM_FRAMES {
-                        out.channel_mut(0)[i] = src_l[i] * gl;
-                        out.channel_mut(1)[i] = src_r[i] + src_l[i] * gr;
-                    }
-                }
-            } else {
-                for i in 0..RENDER_QUANTUM_FRAMES {
-                    let pan = pan_buf[i].clamp(-1.0, 1.0) as f64;
-                    if pan <= 0.0 {
-                        let x = pan + 1.0;
-                        let gl = (x * FRAC_PI_2).cos() as f32;
-                        let gr = (x * FRAC_PI_2).sin() as f32;
-                        out.channel_mut(0)[i] = src_l[i] + src_r[i] * gl;
-                        out.channel_mut(1)[i] = src_r[i] * gr;
-                    } else {
-                        let x = pan;
-                        let gl = (x * FRAC_PI_2).cos() as f32;
-                        let gr = (x * FRAC_PI_2).sin() as f32;
-                        out.channel_mut(0)[i] = src_l[i] * gl;
-                        out.channel_mut(1)[i] = src_r[i] + src_l[i] * gr;
-                    }
-                }
-            }
-        }
+        pan_ranges(n, is_const, |frames| {
+            let value = pan_buf[frames.start].clamp(-1.0, 1.0) as f64;
+            let pan = if input.channels() == 1 { Pan::mono((value + 1.0) * 0.5) } else { Pan::stereo(value) };
+            pan.mix(input, frames, |i, l, r| {
+                out.channel_mut(0)[i] = l;
+                out.channel_mut(1)[i] = r;
+            });
+        });
     }
 }
 
-/// W3C `AudioListener` 9-parameter state evaluated once per render quantum.
-#[derive(Clone, Debug)]
-pub struct AudioListenerState {
-    pub position_x: AudioParamState,
-    pub position_y: AudioParamState,
-    pub position_z: AudioParamState,
-    pub forward_x: AudioParamState,
-    pub forward_y: AudioParamState,
-    pub forward_z: AudioParamState,
-    pub up_x: AudioParamState,
-    pub up_y: AudioParamState,
-    pub up_z: AudioParamState,
-    // Pre-evaluated per-quantum buffers:
-    pub q_pos_x: [f32; RENDER_QUANTUM_FRAMES],
-    pub q_pos_y: [f32; RENDER_QUANTUM_FRAMES],
-    pub q_pos_z: [f32; RENDER_QUANTUM_FRAMES],
-    pub q_fwd_x: [f32; RENDER_QUANTUM_FRAMES],
-    pub q_fwd_y: [f32; RENDER_QUANTUM_FRAMES],
-    pub q_fwd_z: [f32; RENDER_QUANTUM_FRAMES],
-    pub q_up_x: [f32; RENDER_QUANTUM_FRAMES],
-    pub q_up_y: [f32; RENDER_QUANTUM_FRAMES],
-    pub q_up_z: [f32; RENDER_QUANTUM_FRAMES],
-    pub q_constant: bool,
+// Keep each listener parameter's index, timeline, quantum buffer and initial value together.
+macro_rules! listener_parameters {
+    ($($index:literal => $state:ident, $buffer:ident, $default:expr),+ $(,)?) => {
+        pub(crate) const LISTENER_PARAM_COUNT: usize = [$($index),+].len();
+
+        /// W3C `AudioListener` 9-parameter state evaluated once per render quantum.
+        #[derive(Clone, Debug)]
+        pub struct AudioListenerState {
+            $(pub $state: AudioParamState,)+
+            // Pre-evaluated per-quantum buffers.
+            $(pub $buffer: [f32; RENDER_QUANTUM_FRAMES],)+
+            pub q_constant: bool,
+            /// Connected inputs of the nine params (positionX .. upZ), mixed to mono for this block.
+            pub(crate) param_mod: Box<[[f32; RENDER_QUANTUM_FRAMES]; LISTENER_PARAM_COUNT]>,
+            pub(crate) param_has_mod: [bool; LISTENER_PARAM_COUNT],
+        }
+
+        impl AudioListenerState {
+            pub fn new(max_events: usize) -> Self {
+                Self {
+                    $($state: AudioParamState::full_range($default, max_events),)+
+                    $($buffer: [$default; RENDER_QUANTUM_FRAMES],)+
+                    q_constant: true,
+                    param_mod: Box::new([[0.0; RENDER_QUANTUM_FRAMES]; LISTENER_PARAM_COUNT]),
+                    param_has_mod: [false; LISTENER_PARAM_COUNT],
+                }
+            }
+
+            pub fn param_mut(&mut self, index: u8) -> Option<&mut AudioParamState> {
+                match index {
+                    $($index => Some(&mut self.$state),)+
+                    _ => None,
+                }
+            }
+
+            pub fn evaluate_quantum(
+                &mut self, start_frame: u64, sample_rate: f32, frames: usize,
+                retire_curve: &mut impl CurveSink,
+            ) {
+                let n = frames.min(RENDER_QUANTUM_FRAMES);
+                let mut constant = true;
+                $(
+                    let modulation = self.param_has_mod[$index].then(|| &self.param_mod[$index][..n]);
+                    // Advance all timelines even after encountering a varying one.
+                    constant &= self.$state.compute_quantum(
+                        start_frame, sample_rate, modulation, &mut self.$buffer[..n], retire_curve,
+                    );
+                )+
+                self.q_constant = constant;
+            }
+        }
+    };
+}
+
+listener_parameters! {
+    0 => position_x, q_pos_x, 0.0,
+    1 => position_y, q_pos_y, 0.0,
+    2 => position_z, q_pos_z, 0.0,
+    3 => forward_x, q_fwd_x, 0.0,
+    4 => forward_y, q_fwd_y, 0.0,
+    5 => forward_z, q_fwd_z, -1.0,
+    6 => up_x, q_up_x, 0.0,
+    7 => up_y, q_up_y, 1.0,
+    8 => up_z, q_up_z, 0.0,
 }
 
 impl AudioListenerState {
-    pub fn new(max_events: usize) -> Self {
-        let p = |def: f32| {
-            AudioParamState::new(def, -f32::MAX, f32::MAX, AutomationRate::ARate, false, max_events)
-        };
-        Self {
-            position_x: p(0.0),
-            position_y: p(0.0),
-            position_z: p(0.0),
-            forward_x: p(0.0),
-            forward_y: p(0.0),
-            forward_z: p(-1.0),
-            up_x: p(0.0),
-            up_y: p(1.0),
-            up_z: p(0.0),
-            q_pos_x: [0.0; RENDER_QUANTUM_FRAMES],
-            q_pos_y: [0.0; RENDER_QUANTUM_FRAMES],
-            q_pos_z: [0.0; RENDER_QUANTUM_FRAMES],
-            q_fwd_x: [0.0; RENDER_QUANTUM_FRAMES],
-            q_fwd_y: [0.0; RENDER_QUANTUM_FRAMES],
-            q_fwd_z: [-1.0; RENDER_QUANTUM_FRAMES],
-            q_up_x: [0.0; RENDER_QUANTUM_FRAMES],
-            q_up_y: [1.0; RENDER_QUANTUM_FRAMES],
-            q_up_z: [0.0; RENDER_QUANTUM_FRAMES],
-            q_constant: true,
-        }
-    }
-
-    pub fn param_mut(&mut self, index: u8) -> Option<&mut AudioParamState> {
-        match index {
-            0 => Some(&mut self.position_x),
-            1 => Some(&mut self.position_y),
-            2 => Some(&mut self.position_z),
-            3 => Some(&mut self.forward_x),
-            4 => Some(&mut self.forward_y),
-            5 => Some(&mut self.forward_z),
-            6 => Some(&mut self.up_x),
-            7 => Some(&mut self.up_y),
-            8 => Some(&mut self.up_z),
-            _ => None,
-        }
-    }
-
-    pub fn evaluate_quantum(
-        &mut self,
-        start_frame: u64,
-        sample_rate: f32,
-        retire_curve: &mut impl FnMut(Arc<[f32]>),
-    ) {
-        let c0 = self.position_x.compute_quantum(start_frame, sample_rate, None, &mut self.q_pos_x, retire_curve);
-        let c1 = self.position_y.compute_quantum(start_frame, sample_rate, None, &mut self.q_pos_y, retire_curve);
-        let c2 = self.position_z.compute_quantum(start_frame, sample_rate, None, &mut self.q_pos_z, retire_curve);
-        let c3 = self.forward_x.compute_quantum(start_frame, sample_rate, None, &mut self.q_fwd_x, retire_curve);
-        let c4 = self.forward_y.compute_quantum(start_frame, sample_rate, None, &mut self.q_fwd_y, retire_curve);
-        let c5 = self.forward_z.compute_quantum(start_frame, sample_rate, None, &mut self.q_fwd_z, retire_curve);
-        let c6 = self.up_x.compute_quantum(start_frame, sample_rate, None, &mut self.q_up_x, retire_curve);
-        let c7 = self.up_y.compute_quantum(start_frame, sample_rate, None, &mut self.q_up_y, retire_curve);
-        let c8 = self.up_z.compute_quantum(start_frame, sample_rate, None, &mut self.q_up_z, retire_curve);
-        self.q_constant = c0 && c1 && c2 && c3 && c4 && c5 && c6 && c7 && c8;
-    }
-
     #[inline]
     fn sample_vectors(&self, i: usize) -> ([f64; 3], [f64; 3], [f64; 3]) {
         (
@@ -264,24 +253,26 @@ impl Default for PannerConfig {
 
 impl PannerConfig {
     pub fn validate(&self) -> Result<(), AudioError> {
+        Ok(self.check()?)
+    }
+
+    fn check(&self) -> Result<(), Refusal> {
         if !self.ref_distance.is_finite() || self.ref_distance < 0.0 {
-            return Err(AudioError::Range("refDistance must be >= 0".into()));
+            return Err(Refusal::Range("refDistance must be >= 0"));
         }
         if !self.max_distance.is_finite() || self.max_distance <= 0.0 {
-            return Err(AudioError::Range("maxDistance must be > 0".into()));
+            return Err(Refusal::Range("maxDistance must be > 0"));
         }
         if !self.rolloff_factor.is_finite() || self.rolloff_factor < 0.0 {
-            return Err(AudioError::Range("rolloffFactor must be >= 0".into()));
+            return Err(Refusal::Range("rolloffFactor must be >= 0"));
         }
         if !self.cone_inner_angle.is_finite() || !self.cone_outer_angle.is_finite() {
-            return Err(AudioError::Range("cone angles must be finite".into()));
+            return Err(Refusal::Range("cone angles must be finite"));
         }
         if !self.cone_outer_gain.is_finite()
             || !(0.0..=1.0).contains(&self.cone_outer_gain)
         {
-            return Err(AudioError::InvalidState(
-                "coneOuterGain must be in [0, 1]".into(),
-            ));
+            return Err(Refusal::InvalidState("coneOuterGain must be in [0, 1]"));
         }
         Ok(())
     }
@@ -326,9 +317,7 @@ pub struct PannerNodeState {
 
 impl PannerNodeState {
     pub fn new(max_events: usize) -> Self {
-        let p = |def: f32| {
-            AudioParamState::new(def, -f32::MAX, f32::MAX, AutomationRate::ARate, false, max_events)
-        };
+        let p = |def| AudioParamState::full_range(def, max_events);
         Self {
             config: PannerConfig::default(),
             position_x: p(0.0),
@@ -345,8 +334,8 @@ impl PannerNodeState {
         }
     }
 
-    pub fn set_config(&mut self, cfg: PannerConfig) -> Result<(), AudioError> {
-        cfg.validate()?;
+    pub fn set_config(&mut self, cfg: PannerConfig) -> Result<(), Refusal> {
+        cfg.check()?;
         self.config = cfg;
         Ok(())
     }
@@ -366,92 +355,32 @@ impl PannerNodeState {
         sample_rate: f32,
         listener: &AudioListenerState,
         input: &AudioBus,
-        mods: [Option<&[f32; RENDER_QUANTUM_FRAMES]>; 6],
+        mods: [Option<&[f32]>; 6],
         out: &mut AudioBus,
-        retire_curve: &mut impl FnMut(Arc<[f32]>),
+        retire_curve: &mut impl CurveSink,
     ) {
-        let mut px = [0.0f32; RENDER_QUANTUM_FRAMES];
-        let mut py = [0.0f32; RENDER_QUANTUM_FRAMES];
-        let mut pz = [0.0f32; RENDER_QUANTUM_FRAMES];
-        let mut ox = [1.0f32; RENDER_QUANTUM_FRAMES];
-        let mut oy = [0.0f32; RENDER_QUANTUM_FRAMES];
-        let mut oz = [0.0f32; RENDER_QUANTUM_FRAMES];
-        let c0 = self.position_x.compute_quantum(start_frame, sample_rate, mods[0], &mut px, retire_curve);
-        let c1 = self.position_y.compute_quantum(start_frame, sample_rate, mods[1], &mut py, retire_curve);
-        let c2 = self.position_z.compute_quantum(start_frame, sample_rate, mods[2], &mut pz, retire_curve);
-        let c3 = self.orientation_x.compute_quantum(start_frame, sample_rate, mods[3], &mut ox, retire_curve);
-        let c4 = self.orientation_y.compute_quantum(start_frame, sample_rate, mods[4], &mut oy, retire_curve);
-        let c5 = self.orientation_z.compute_quantum(start_frame, sample_rate, mods[5], &mut oz, retire_curve);
-
-        let all_const = c0 && c1 && c2 && c3 && c4 && c5 && listener.q_constant;
+        let n = out.frames();
+        let timelines = [
+            &mut self.position_x, &mut self.position_y, &mut self.position_z,
+            &mut self.orientation_x, &mut self.orientation_y, &mut self.orientation_z,
+        ];
+        let mut pose = [[0.0; RENDER_QUANTUM_FRAMES]; 6];
+        let mut all_const = listener.q_constant;
+        for ((param, values), modulation) in timelines.into_iter().zip(&mut pose).zip(mods) {
+            all_const &= param.compute_quantum(start_frame, sample_rate, modulation, &mut values[..n], retire_curve);
+        }
+        let [px, py, pz, ox, oy, oz] = &pose;
         out.set_active_channels(2);
         let is_mono = input.channels() == 1;
         let sr = sample_rate as f64;
 
-        let mut cached = if all_const {
-            let (l_pos, l_fwd, l_up) = listener.sample_vectors(0);
-            Some(compute_spatial(
-                &self.config,
-                [px[0] as f64, py[0] as f64, pz[0] as f64],
-                [ox[0] as f64, oy[0] as f64, oz[0] as f64],
-                l_pos,
-                l_fwd,
-                l_up,
-            ))
-        } else {
-            None
-        };
-
-        for i in 0..RENDER_QUANTUM_FRAMES {
-            let sp = match cached {
-                Some(s) => s,
-                None => {
-                    let (l_pos, l_fwd, l_up) = listener.sample_vectors(i);
-                    let s = compute_spatial(
-                        &self.config,
-                        [px[i] as f64, py[i] as f64, pz[i] as f64],
-                        [ox[i] as f64, oy[i] as f64, oz[i] as f64],
-                        l_pos,
-                        l_fwd,
-                        l_up,
-                    );
-                    if all_const {
-                        cached = Some(s);
-                    }
-                    s
-                }
-            };
-
-            let total_gain = (sp.distance_gain * sp.cone_gain) as f32;
-            let (mut l_sig, mut r_sig) = if is_mono {
-                let s = input.channel(0)[i];
-                let x = (sp.folded_azimuth_rad + FRAC_PI_2) / std::f64::consts::PI;
-                let gl = (x * FRAC_PI_2).cos() as f32;
-                let gr = (x * FRAC_PI_2).sin() as f32;
-                (s * gl, s * gr)
-            } else {
-                let sl = input.channel(0)[i];
-                let sr_in = input.channel(1)[i];
-                let pan = (sp.folded_azimuth_rad / FRAC_PI_2).clamp(-1.0, 1.0);
-                if pan <= 0.0 {
-                    let x = pan + 1.0;
-                    let gl = (x * FRAC_PI_2).cos() as f32;
-                    let gr = (x * FRAC_PI_2).sin() as f32;
-                    (sl + sr_in * gl, sr_in * gr)
-                } else {
-                    let x = pan;
-                    let gl = (x * FRAC_PI_2).cos() as f32;
-                    let gr = (x * FRAC_PI_2).sin() as f32;
-                    (sl * gl, sr_in + sl * gr)
-                }
-            };
-
+        let mut render = |sp: &SpatialTerms, i: usize, mut l_sig: f32, mut r_sig: f32| {
             if self.config.panning_model == PanningModel::Hrtf {
                 // Spherical-head Woodworth ITD (up to 0.66 ms), pinna echoes behind each ear's
                 // direct path, then the contralateral head-shadow LP.
                 let az = sp.folded_azimuth_rad;
                 let itd_secs =
-                    (0.00033 * (az.sin() + az)).clamp(-HRTF_MAX_ITD_SECS, HRTF_MAX_ITD_SECS);
+                    (0.00033 * (sp.azimuth_sine + az)).clamp(-HRTF_MAX_ITD_SECS, HRTF_MAX_ITD_SECS);
                 let itd_samples = itd_secs.abs() * sr;
                 let (delay_l, delay_r) = if itd_secs >= 0.0 {
                     (itd_samples, 0.0)
@@ -466,7 +395,7 @@ impl PannerNodeState {
                 r_sig = pinna_path(&self.hrtf_delay_r, wp, delay_r, &sp.pinna_delay_secs, sr);
                 self.hrtf_write_pos = (wp + 1) & (HRTF_RING_LEN - 1);
 
-                let shadow = az.sin().abs() as f32;
+                let shadow = sp.azimuth_sine.abs() as f32;
                 let coeff = 0.65 * shadow; // contralateral high-frequency attenuation
                 if az > 0.0 {
                     // Source on right -> left ear shadowed
@@ -479,19 +408,30 @@ impl PannerNodeState {
                 }
             }
 
-            out.channel_mut(0)[i] = l_sig * total_gain;
-            out.channel_mut(1)[i] = r_sig * total_gain;
-        }
+            out.channel_mut(0)[i] = l_sig * sp.gain;
+            out.channel_mut(1)[i] = r_sig * sp.gain;
+        };
+        pan_ranges(n, all_const, |frames| {
+            let i = frames.start;
+            let (l_pos, l_fwd, l_up) = listener.sample_vectors(i);
+            let sp = compute_spatial(
+                &self.config,
+                [px[i] as f64, py[i] as f64, pz[i] as f64],
+                [ox[i] as f64, oy[i] as f64, oz[i] as f64],
+                l_pos, l_fwd, l_up, is_mono,
+            );
+            sp.pan.mix(input, frames, |i, l, r| render(&sp, i, l, r));
+        });
     }
 }
 
-#[derive(Clone, Copy)]
 struct SpatialTerms {
     folded_azimuth_rad: f64,
     /// HRTF only (zero for equal-power): pinna echo delays behind the direct path.
     pinna_delay_secs: [f64; 5],
-    distance_gain: f64,
-    cone_gain: f64,
+    azimuth_sine: f64,
+    pan: Pan,
+    gain: f32,
 }
 
 fn compute_spatial(
@@ -501,6 +441,7 @@ fn compute_spatial(
     lst_pos: [f64; 3],
     lst_fwd: [f64; 3],
     lst_up: [f64; 3],
+    mono: bool,
 ) -> SpatialTerms {
     let sl = [
         src_pos[0] - lst_pos[0],
@@ -543,7 +484,7 @@ fn compute_spatial(
                 0.0
             } else {
                 let d = dist.max(ref_d);
-                (d / ref_d).powf(-cfg.rolloff_factor.max(0.0))
+                (d / ref_d).det_powf(-cfg.rolloff_factor.max(0.0))
             }
         }
     };
@@ -557,20 +498,22 @@ fn compute_spatial(
         let up = cross3(right, fwd);
         let x = dot3(sl, right);
         let z = dot3(sl, fwd);
-        let mut az = x.atan2(z); // [-PI, PI], +PI/2 = right, -PI/2 = left
+        let mut az = x.det_atan2(z); // [-PI, PI], +PI/2 = right, -PI/2 = left
         if az > FRAC_PI_2 {
             az = std::f64::consts::PI - az;
         } else if az < -FRAC_PI_2 {
             az = -std::f64::consts::PI - az;
         }
-        (az, (dot3(sl, up) / dist).clamp(-1.0, 1.0).asin())
+        (az, (dot3(sl, up) / dist).clamp(-1.0, 1.0).det_asin())
     };
     let mut pinna_delay_secs = [0.0; 5];
+    let mut azimuth_sine = 0.0;
     if cfg.panning_model == PanningModel::Hrtf {
+        azimuth_sine = folded_azimuth_rad.det_sin();
         let tilt = FRAC_PI_2 - elevation_rad;
-        let spread = (0.5 * folded_azimuth_rad).cos();
+        let spread = (0.5 * folded_azimuth_rad).det_cos();
         for (k, d) in pinna_delay_secs.iter_mut().enumerate() {
-            *d = (PINNA_A[k] * spread * (PINNA_D[k] * tilt).sin() + PINNA_B[k]) / 44_100.0;
+            *d = (PINNA_A[k] * spread * (PINNA_D[k] * tilt).det_sin() + PINNA_B[k]) / 44_100.0;
         }
     }
 
@@ -588,7 +531,7 @@ fn compute_spatial(
             src_orient[1] / orient_len,
             src_orient[2] / orient_len,
         ];
-        let angle_deg = dot3(s_to_l, o_norm).clamp(-1.0, 1.0).acos().to_degrees();
+        let angle_deg = dot3(s_to_l, o_norm).clamp(-1.0, 1.0).det_acos().to_degrees();
         let half_inner = 0.5 * cfg.cone_inner_angle.abs();
         let half_outer = 0.5 * cfg.cone_outer_angle.abs();
         if angle_deg <= half_inner {
@@ -601,11 +544,17 @@ fn compute_spatial(
         }
     };
 
+    let pan = if mono {
+        Pan::mono((folded_azimuth_rad + FRAC_PI_2) / std::f64::consts::PI)
+    } else {
+        Pan::stereo((folded_azimuth_rad / FRAC_PI_2).clamp(-1.0, 1.0))
+    };
     SpatialTerms {
         folded_azimuth_rad,
         pinna_delay_secs,
-        distance_gain,
-        cone_gain,
+        azimuth_sine,
+        pan,
+        gain: (distance_gain * cone_gain) as f32,
     }
 }
 

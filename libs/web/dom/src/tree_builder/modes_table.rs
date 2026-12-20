@@ -1,6 +1,6 @@
 //! Table, select, template, frameset, trailing and foreign-content insertion modes.
 
-use crate::node::{AttrNamespace, Namespace, NodeId};
+use crate::node::Namespace;
 use crate::tokenizer::{Tag, Token};
 use crate::tree::Dom;
 
@@ -122,7 +122,7 @@ impl HtmlParser {
                 let pending = std::mem::take(&mut self.pending_table_text);
                 let foster = pending.iter().any(|(_, non_ws)| *non_ws);
                 for (text, non_ws) in pending {
-                    if self.over_node_limit(d) {
+                    if self.over_node_limit(d) || d.try_reserve_nodes(1, None).is_err() {
                         self.node_limit_exceeded = true;
                         break;
                     }
@@ -500,6 +500,7 @@ impl HtmlParser {
                 self.reset_insertion_mode(d);
                 if let Some(template) = template {
                     self.finish_dsd_template(d, template);
+                    self.finish_patch(d, template);
                 }
                 return Step::Reprocess(token);
             }
@@ -628,25 +629,6 @@ impl HtmlParser {
         }
     }
 
-    /// Per SVG 2 §15.2 + HTML §4.12.1.1 step 26, an SVG `<script>` with an
-    /// empty `href` (or empty `xlink:href` when `href` is absent) must not run.
-    fn svg_script_has_empty_href(d: &Dom, script: NodeId) -> bool {
-        let Some(el) = d.element_data(script) else {
-            return false;
-        };
-        if let Some(href) = el
-            .attrs
-            .iter()
-            .find(|a| a.ns == AttrNamespace::None && a.name == "href")
-        {
-            return href.value.is_empty();
-        }
-        el.attrs
-            .iter()
-            .find(|a| a.ns == AttrNamespace::XLink && a.name == "xlink:href")
-            .is_some_and(|a| a.value.is_empty())
-    }
-
     /// True if popping foreign elements reaches an HTML element or integration
     /// point other than the synthetic `<html>` root of a foreign-context
     /// fragment parse (WHATWG HTML §13.2.6.5).
@@ -692,14 +674,8 @@ impl HtmlParser {
                 }
                 if tag.self_closing {
                     self.pop(d);
-                    if is_svg_script && self.context.is_none() {
-                        if self.has_inert_template(d) {
-                            d.set_script_flags(el, false, false);
-                        } else if Self::svg_script_has_empty_href(d, el) {
-                            d.set_script_flags(el, true, true);
-                        } else {
-                            return Step::Script(el);
-                        }
+                    if is_svg_script {
+                        return self.script_closed(d, el);
                     }
                 }
             }
@@ -708,16 +684,7 @@ impl HtmlParser {
                     && self.current().is_some_and(|n| d.is_element(n, Svg, "script"))
                 {
                     let script = self.pop(d).expect("current is SVG script");
-                    if self.context.is_none() {
-                        if self.has_inert_template(d) {
-                            d.set_script_flags(script, false, false);
-                        } else if Self::svg_script_has_empty_href(d, script) {
-                            d.set_script_flags(script, true, true);
-                        } else {
-                            return Step::Script(script);
-                        }
-                    }
-                    return Step::Done;
+                    return self.script_closed(d, script);
                 }
                 if (tag.name == "br" || tag.name == "p") && self.can_break_out_of_foreign(d) {
                     self.leave_foreign_content(d);

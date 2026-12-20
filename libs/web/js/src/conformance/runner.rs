@@ -127,9 +127,12 @@ fn run_mode(case: &Test262Case, strict: bool, ctx: &RunCtx<'_>, templates: &mut 
     let config = ctx.config;
     let budget = JsBudget {
         ops_remaining: config.ops_budget,
+        max_run_time: None,
         max_call_depth: config.max_call_depth,
         max_heap_bytes: config.max_heap_bytes,
         max_regex_steps: config.max_regex_steps,
+        enable_shared_array_buffer: true,
+        ..JsBudget::default()
     };
     let meta = &case.meta;
     let is_raw = meta.has_flag(Test262Flag::Raw);

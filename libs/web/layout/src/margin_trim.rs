@@ -58,7 +58,7 @@ pub(crate) fn trim_frag(f: &mut Frag<'_>, trim: BlockTrim, at_top: bool, origina
 fn open_flow(f: &Frag<'_>) -> bool {
     let bs = &f.style.box_style;
     f.lines.is_empty() && matches!(bs.display, Display::Block | Display::ListItem)
-        && !bs.is_scroll_container() && !bs.is_query_container()
+        && !bs.is_scroll_container() && !bs.is_size_container()
         && !bs.has_layout_containment() && !bs.has_paint_containment()
         && crate::bfc::effective_clamp(bs).is_none()
         && bs.ext.as_deref().and_then(|e| e.display_css).is_none_or(|d| !d.contains("flow-root"))

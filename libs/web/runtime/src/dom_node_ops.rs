@@ -3,12 +3,12 @@
 //! `isEqualNode` comparison.
 
 use crate::custom_elements_js::mutated;
-use crate::dom_bindings::{check_insert_depth, validate_insert};
+use crate::dom_bindings::{check_insert_depth, validate_change};
 use crate::js_host::{with_host, HostClass, WebHost};
 use makepad_js::error::JsResult;
 use makepad_js::vm::Vm;
 use makepad_js::{JsContext, JsValue};
-use makepad_web_dom::{NodeData, NodeId};
+use makepad_web_dom::{ChildChange, NodeData, NodeId};
 
 /// WHATWG DOM §4.2.6 `ParentNode.prototype.moveBefore(node, child)`.
 pub(crate) fn move_before(cx: &mut JsContext, t: JsValue, a: &[JsValue]) -> JsResult<JsValue> {
@@ -37,8 +37,7 @@ pub(crate) fn move_before(cx: &mut JsContext, t: JsValue, a: &[JsValue]) -> JsRe
         if child.is_some_and(|c| dom.parent(c) != Some(parent)) {
             return Err(h.dom_exception(vm, "NotFoundError", "Reference child is not a child of parent"));
         }
-        let old_self = (dom.parent(node) == Some(parent)).then_some(node);
-        validate_insert(vm, h, parent, node, child, old_self)?;
+        validate_change(vm, h, parent, ChildChange::Move { node, before: child })?;
         check_insert_depth(vm, &h.page.dom, parent, node, child)?;
         let old_parent = h.page.dom.parent(node);
         crate::html_controls::sync_select_before_move(h, old_parent, node);
@@ -46,12 +45,12 @@ pub(crate) fn move_before(cx: &mut JsContext, t: JsValue, a: &[JsValue]) -> JsRe
             crate::traversal::removing(h, node);
             crate::ranges::removing(h, node);
         }
+        crate::hover_fast::unhover_subtree(h, node);
         crate::shadow_js::signal_for(h, node);
         crate::shadow_js::signal_slots_in(h, node);
         if let Some(op) = old_parent {
             crate::shadow_js::signal_slot_if_empty(h, op);
             h.page.dom.attach_transient_observers(node, op);
-            h.transient_mutations_pending = true;
         }
         if let Err(err) = h.page.dom.move_before(parent, node, child) {
             return Err(h.dom_exception(vm, &err.to_string(), "Invalid moveBefore operation"));
@@ -78,11 +77,11 @@ pub(crate) fn equal_nodes(h: &WebHost, a: NodeId, b: NodeId) -> bool {
         if h.documents.cdata.contains(&a) != h.documents.cdata.contains(&b) || h.documents.instructions.get(&a) != h.documents.instructions.get(&b) { return false; }
         let same = match (&x.data,&y.data) {
             (NodeData::Element(p),NodeData::Element(q)) => {
-                let aa = h.attrs.snapshot(dom, a);
-                let bb = h.attrs.snapshot(dom, b);
+                let mut aa = h.attrs.iter(dom, a);
+                let bb = h.attrs.iter(dom, b);
                 h.element_namespace(a,p.ns) == h.element_namespace(b,q.ns) && p.tag == q.tag
                     && aa.len() == bb.len()
-                    && aa.iter().all(|(ns, _, loc, _, val)| bb.iter().any(|(ns2, _, loc2, _, val2)| ns == ns2 && loc == loc2 && val == val2))
+                    && aa.all(|x| bb.clone().any(|y| x.ns == y.ns && x.local == y.local && x.value == y.value))
             }
             (NodeData::Text(p),NodeData::Text(q)) | (NodeData::Comment(p),NodeData::Comment(q)) => p == q,
             (NodeData::Doctype(p),NodeData::Doctype(q)) => p.name == q.name && p.public_id == q.public_id && p.system_id == q.system_id,

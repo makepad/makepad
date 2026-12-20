@@ -3,7 +3,7 @@
 use crate::atom::Atom;
 use crate::builtins::{object::PropDesc, proxy};
 use crate::error::{ErrorKind, JsResult};
-use crate::object_slots::{INLINE_SLOTS, OBJ_FLAG_IS_PROTO};
+use crate::object_slots::{OverflowSlots, INLINE_SLOTS};
 use crate::value::{FuncId, JsValue, ObjId, ShapeId, StrId, UpvalueId};
 use crate::vm::{JsContext, Vm};
 use std::rc::Rc;
@@ -29,6 +29,10 @@ pub struct HostClassDef {
     pub name: String,
 }
 
+impl From<&str> for HostClassDef {
+    fn from(name: &str) -> Self { Self { name: name.into() } }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SlotValue {
     Data(JsValue),
@@ -41,7 +45,7 @@ pub struct JsObject {
     pub(crate) proto_raw: u32,
     pub(crate) shape_flags: u32,
     pub(crate) inline_slots: [JsValue; crate::object_slots::INLINE_SLOTS],
-    pub(crate) overflow: Option<Box<Vec<JsValue>>>,
+    pub(crate) overflow: Option<Box<OverflowSlots>>,
     // --- Bytes 48..64 ---
     pub(crate) kind: ObjectKind,
 }
@@ -68,21 +72,31 @@ pub use crate::builtins::{async_driver::AsyncState, disposable::DisposableData};
 /// What kind of object a `JsObject` is, in 16 bytes so the object is one
 /// 64-byte cache line. Payloads that do not fit live in side arenas
 /// (arrays, closures) or boxes (`object_data.rs`).
+///
+/// Native code reads the tag, the kind's first byte, and an array's id, at byte 4.
+#[repr(u8)]
 pub enum ObjectKind {
-    ModuleNamespace(Box<ModuleNamespaceData>),
+    /// Its indexed storage is `GcHeap::arrays[id]` (`ArrayData`).
+    Array(ArrayId) = ObjectKind::ARRAY_TAG,
+    /// Annex B §B.3.6 `[[IsHTMLDDA]]` callable object (e.g. `document.all`).
+    HtmlDda = ObjectKind::HTML_DDA_TAG,
     /// `ObjId::NONE` in both once revoked; `flags` holds
     /// `PROXY_CALLABLE` / `PROXY_CONSTRUCTABLE` (`ObjectKind::proxy`).
-    Proxy { target: ObjId, handler: ObjId, flags: u8 },
+    Proxy { target: ObjId, handler: ObjId, flags: u8 } = ObjectKind::PROXY_TAG,
+    /// With one or two inline cells the count fits beside the tag.
+    /// Otherwise the two words hold the side id and the `super` home.
+    Closure { inline: u8, func: FuncId, slots: [UpvalueId; 2] } = ObjectKind::CLOSURE_TAG,
+    ModuleNamespace(Box<ModuleNamespaceData>),
     ProxyRevoker(ObjId),
     Generator(Box<GeneratorData>),
     AsyncContext { promise: ObjId, frame: Option<Box<SuspendedFrame>> },
     AsyncResume {target:ObjId,is_reject:bool},
     AsyncFromSync(Box<AsyncFromSyncData>),
     Promise(Box<PromiseData>),
-    PromiseResolver { promise: ObjId, is_reject: bool, resolved: std::rc::Rc<std::cell::Cell<bool>> },
+    PromiseResolver { is_reject: bool, promise: ObjId, resolved: std::rc::Rc<std::cell::Cell<bool>> },
     PromiseAllElement(Box<PromiseAllElemData>),
     PromiseFinallyThunk { on_finally: ObjId, ctor: ObjId, is_reject: bool },
-    PromiseValueThunk { value: JsValue, is_throw: bool },
+    PromiseValueThunk { is_throw: bool, value: JsValue },
     ArrayBuffer(Box<ArrayBufferData>),
     /// Ranges are `u32`: no buffer exceeds `MAX_BUFFER_BYTES`
     /// (`ObjectKind::data_view` widens them).
@@ -113,11 +127,6 @@ pub enum ObjectKind {
     ArrayIterator(Box<ArrayIterData>),
     StringIterator { string: StrId, byte_offset: usize },
     Ordinary,
-    /// Its indexed storage is `GcHeap::arrays[id]` (`ArrayData`).
-    Array(ArrayId),
-    /// What it captured is `GcHeap::closures[extra]` (`ClosureData`), or
-    /// nothing when `extra` is `ClosureId::NONE`.
-    Closure { func: FuncId, extra: ClosureId, is_arrow: bool },
     NativeFn { func: NativeFnId, name: Atom, length: u16, is_ctor: bool },
     BoundFn(Box<BoundFnData>),
     /// `map[i]` links a mapped `arguments` index to its parameter's cell
@@ -128,8 +137,6 @@ pub enum ObjectKind {
     BoxedPrimitive(JsValue),
     /// Marks an error instance; `message` and `stack` are own properties.
     Error,
-    /// Annex B §B.3.6 `[[IsHTMLDDA]]` callable object (e.g. `document.all`).
-    HtmlDda,
     ShadowRealm(crate::vm::realm::RealmId),
     WrappedFunction { target: ObjId, realm: crate::vm::realm::RealmId },
     ModuleSource(StrId),
@@ -140,8 +147,16 @@ pub enum ObjectKind {
     HostWithSlots(Box<HostSlotsData>),
 }
 
+impl ObjectKind {
+    pub const ARRAY_TAG: u8 = 0;
+    // Only these two can be falsy.
+    pub const HTML_DDA_TAG: u8 = 1;
+    pub const PROXY_TAG: u8 = 2;
+    pub const CLOSURE_TAG: u8 = 3;
+}
+
 /// How far past the dense prefix an indexed write may land and still grow it.
-const ARRAY_GROW_GAP: usize = 1024;
+pub(crate) const ARRAY_GROW_GAP: usize = 1024;
 
 /// UTF-16 length of a string value.
 pub fn utf16_len(s: &str) -> usize {
@@ -153,11 +168,19 @@ pub fn utf16_len(s: &str) -> usize {
 }
 
 impl Vm {
+    #[inline]
     pub fn alloc_object(&mut self, proto: Option<ObjId>, kind: ObjectKind) -> ObjId {
-        if let Some(p) = proto {
-            self.heap.obj_mut(p).shape_flags |= OBJ_FLAG_IS_PROTO;
+        self.alloc_header(JsObject::new(proto, kind))
+    }
+
+    #[inline]
+    pub(crate) fn alloc_header(&mut self, object: JsObject) -> ObjId {
+        if let Some(p) = object.proto() {
+            if !self.heap.obj(p).is_proto() {
+                self.mark_proto(p);
+            }
         }
-        let id = self.heap.alloc_object(JsObject::new(proto, kind));
+        let id = self.heap.alloc_object(object);
         self.note_fn_realm(id);
         id
     }
@@ -167,10 +190,10 @@ impl Vm {
         self.alloc_object(Some(self.realm.object_proto), ObjectKind::Ordinary)
     }
 
+    #[inline]
     pub fn new_array(&mut self, elements: Vec<JsValue>) -> ObjId {
         let len = u32::try_from(elements.len()).expect("an array's length fits u32");
-        self.heap.note_alloc(elements.len() * 8);
-        self.alloc_array(Some(self.realm.array_proto), ArrayData { elements, len, length_writable: true })
+        self.alloc_array(elements, len)
     }
 
     #[inline]
@@ -190,11 +213,23 @@ impl Vm {
         }
     }
 
+    #[inline]
+    pub fn is_html_dda(&self, o: ObjId) -> bool {
+        match self.heap.obj(o).kind {
+            ObjectKind::HtmlDda => true,
+            ObjectKind::Proxy { flags, .. } => flags & crate::object_data::PROXY_HTML_DDA != 0,
+            _ => false,
+        }
+    }
+
     pub fn is_callable(&self, v: JsValue) -> bool {
         v.as_obj().is_some_and(|o| {
             matches!(
                 self.heap.obj(o).kind,
-                ObjectKind::Proxy { flags: 1 | 3, .. } | ObjectKind::ProxyRevoker(_) |
+                ObjectKind::Proxy { flags, .. } if flags & crate::object_data::PROXY_CALLABLE != 0
+            ) || matches!(
+                self.heap.obj(o).kind,
+                ObjectKind::ProxyRevoker(_) |
                 ObjectKind::Closure { .. } | ObjectKind::NativeFn { .. } | ObjectKind::BoundFn { .. } | ObjectKind::PromiseResolver { .. } | ObjectKind::PromiseAllElement { .. } | ObjectKind::PromiseFinallyThunk { .. } | ObjectKind::AsyncResume {..} | ObjectKind::PromiseValueThunk { .. } | ObjectKind::HtmlDda | ObjectKind::WrappedFunction { .. }
             )
         })
@@ -210,7 +245,7 @@ impl Vm {
     }
 
     pub fn has_proxy_in_chain(&self, id: ObjId) -> bool {
-        if !self.has_proxies && !self.has_deferred_ns { return false; }
+        if !self.has_proxy_proto && !self.has_deferred_ns { return self.is_proxy(id); }
         let mut cur = Some(id);
         for _ in 0..=512 {
             let Some(o) = cur else { return false };
@@ -229,6 +264,8 @@ impl Vm {
         let mut cur = self.heap.obj(id).proto();
         for _ in 0..=512 {
             let Some(p) = cur else { return false };
+            // These prototypes can intercept [[Set]] even without an own descriptor.
+            if matches!(self.heap.obj(p).kind, ObjectKind::TypedArray { .. } | ObjectKind::ModuleNamespace(_)) { return true; }
             for i in start..end {
                 let Some(key) = u32::try_from(i).ok().and_then(Atom::from_index) else { return true };
                 if self.own_flags(p, key).is_some_and(|flags| !flags.writable()) { return true; }
@@ -249,6 +286,7 @@ impl Vm {
     }
 
     pub fn dense_elements_mut(&mut self, id: ObjId) -> Option<&mut Vec<JsValue>> {
+        if self.heap.shapes.is_dictionary(self.heap.obj(id).shape()) { return None; }
         self.heap.array_mut(id).filter(|a| a.length_writable && a.elements.len() == a.len as usize).map(|a| &mut a.elements)
     }
 
@@ -399,6 +437,7 @@ impl Vm {
         let o = self.heap.obj_mut(id);
         let was_proto = o.is_proto();
         o.set_shape(dict);
+        o.shape_flags &= !crate::object_slots::OBJ_FLAG_DENSE_PACKED;
         let moved = match o.kind {
             ObjectKind::Array(a) => std::mem::take(&mut self.heap.arrays.get_live_mut(a.0).elements),
             _ => Vec::new(),
@@ -455,7 +494,8 @@ impl Vm {
                 self.write_mapped(id, key, value, flags);
             }
             let is_dict = self.heap.shapes.is_dictionary(self.heap.obj(id).shape());
-            if let Some(a) = self.heap.array_mut(id) {
+            if let ObjectKind::Array(array) = self.heap.obj(id).kind {
+                let a = self.heap.arrays.get_live_mut(array.0);
                 if key == Atom::LENGTH {
                     let SlotValue::Data(v) = value else { return false };
                     let n = v.as_number().unwrap_or(0.0) as u32;
@@ -475,8 +515,10 @@ impl Vm {
                     }
                     let i = i as usize;
                     if let (false, SlotValue::Data(v), true) = (is_dict, value, flags == PropFlags::DEFAULT) {
+                        if v.needs_gc_mark() { a.has_gc_refs = true; }
                         if i < a.elements.len() {
                             a.elements[i] = v;
+                            if v.is_hole() { self.heap.obj_mut(id).shape_flags &= !crate::object_slots::OBJ_FLAG_DENSE_PACKED; }
                             if is_proto { self.bump_proto_epoch(); }
                             return true;
                         }
@@ -485,6 +527,9 @@ impl Vm {
                             a.elements.resize(i, JsValue::HOLE);
                             a.elements.push(v);
                             a.len = a.len.max(i as u32 + 1);
+                            if grown > 1 || v.is_hole() {
+                                self.heap.obj_mut(id).shape_flags &= !crate::object_slots::OBJ_FLAG_DENSE_PACKED;
+                            }
                             self.heap.note_alloc(grown * 8);
                             if is_proto { self.bump_proto_epoch(); }
                             return true;
@@ -507,23 +552,18 @@ impl Vm {
                     self.heap.shapes.dict_set_flags(dict, i, flags);
                 }
                 self.write_slot_existing(id, i, value);
-                if is_proto && (flags_changed || matches!(value, SlotValue::Accessor { .. })) {
-                    self.bump_proto_epoch();
+                if flags_changed || matches!(value, SlotValue::Accessor { .. }) {
+                    self.slots_changed(id);
                 }
             }
             None => {
-                let old_len = shape.props.len();
-                let next = self.heap.shapes.add(shape_id, key, flags);
+                // An automatic transition must move an array's dense indices
+                // into slots just like an explicit descriptor change.
+                let shape_id = if exotic && shape.becomes_dictionary() && matches!(self.heap.obj(id).kind, ObjectKind::Array(_)) {
+                    self.to_dictionary(id)
+                } else { shape_id };
                 let raw = self.encode_slot_new(value);
-                let o = self.heap.obj_mut(id);
-                o.set_shape(next);
-                o.push_slot_raw(old_len, raw);
-                if old_len >= INLINE_SLOTS {
-                    self.heap.note_alloc(8);
-                }
-                if is_proto {
-                    self.bump_proto_epoch();
-                }
+                self.append_property(id, shape_id, key, flags, raw);
             }
         }
         if let Some(i) = index_key {
@@ -536,6 +576,12 @@ impl Vm {
 
     pub fn define_value(&mut self, id: ObjId, key: Atom, v: JsValue, flags: PropFlags) {
         self.define_own(id, key, SlotValue::Data(v), flags);
+    }
+
+    /// The standard configurable, read-only `Symbol.toStringTag` data property.
+    pub fn define_tag(&mut self, id: ObjId, name: &str) {
+        let tag = self.new_string(name);
+        self.define_value(id, Atom::SYM_TO_STRING_TAG, tag, PropFlags(PropFlags::CONFIGURABLE));
     }
 
     /// `array.length = n`: shrinking drops the elements past the new length.
@@ -572,6 +618,19 @@ impl Vm {
         new_len == requested
     }
 
+    /// The caller has proved that the property is new and may be added.
+    #[inline]
+    pub(crate) fn append_property(&mut self, id: ObjId, shape: ShapeId, key: Atom, flags: PropFlags, raw: JsValue) {
+        let old_len = self.heap.shapes.prop_count(shape);
+        let next = self.heap.shapes.add(shape, key, flags);
+        let o = self.heap.obj_mut(id);
+        let was_proto = o.is_proto();
+        o.set_shape(next);
+        o.push_slot_raw(old_len, raw);
+        if old_len >= INLINE_SLOTS { self.heap.note_alloc(8); }
+        if was_proto { self.bump_proto_epoch(); }
+    }
+
     /// `[[Delete]]`: false when the property is not configurable.
     pub fn delete_own(&mut self, id: ObjId, key: Atom) -> bool {
         if self.is_module_ns(id) { return crate::module::ns_delete_raw(self, id, key); }
@@ -601,7 +660,7 @@ impl Vm {
         self.heap.shapes.dict_remove(dict, i);
         self.heap.obj_mut(id).remove_slot_raw(i, old_len);
         self.unmap_argument(id, key);
-        if is_proto { self.bump_proto_epoch(); }
+        self.slots_changed(id);
         true
     }
 
@@ -836,19 +895,11 @@ impl JsContext<'_> {
         if cur.is_none() && r == obj && !self.vm.heap.obj(r).is_exotic() {
             let o = self.vm.heap.obj(r);
             if !o.extensible() { return Ok(false); }
-            let shape_id = o.shape();
-            let old_len = self.vm.heap.shapes.prop_count(shape_id);
-            let next = self.vm.heap.shapes.add(shape_id, key, PropFlags::DEFAULT);
-            let o = self.vm.heap.obj_mut(r);
-            let was_proto = o.is_proto();
-            o.set_shape(next);
-            o.push_slot_raw(old_len, val);
-            if old_len >= INLINE_SLOTS { self.vm.heap.note_alloc(8); }
-            if was_proto { self.vm.bump_proto_epoch(); }
+            self.vm.append_property(r, o.shape(), key, PropFlags::DEFAULT, val);
             return Ok(true);
         }
         if (self.vm.has_proxies && self.vm.is_proxy(r)) || self.vm.is_module_ns(r) || self.vm.typed_index(r, key).is_some() {
-            return self.with_roots(|cx| {
+            return self.with_temp_roots(|cx| {
                 cx.root(receiver);
                 cx.root(val);
                 cx.root_atom(key);

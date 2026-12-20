@@ -11,8 +11,8 @@
 //! of the rendered elements per restyle, with one cascade per element for each carousel
 //! pseudo-element the sheets have rules for, and per scroll container for its group.
 
-use super::{element_node, flat_kids, is_replaced, Builder, Replacement, Styles};
-use crate::dom_adapter::ScopedElement;
+use super::{container_ancestors_in, element_node, flat_kids, is_replaced, Builder, Replacement, Styles};
+use crate::dom_adapter::DomElement;
 use crate::interaction::carousel_active::{self, CarouselState};
 use crate::js_host::WebHost;
 use makepad_web_css::{
@@ -23,7 +23,6 @@ use makepad_web_dom::{Dom, NodeId, MAX_TREE_DEPTH};
 use makepad_web_layout::{LayoutInputNode, LayoutNodeId, PaintableTree, PaintNode};
 use makepad_web_types::Rect;
 use std::collections::HashMap;
-use std::sync::OnceLock;
 
 /// What the HTML user-agent sheet gives the carousel pseudo-elements, added as zero-specificity
 /// hints in front of the author sheets until the shared UA sheet carries them: a group is a block
@@ -176,7 +175,7 @@ impl CarouselStyles {
 /// True when a pseudo-element style generates a box: some `content` and a display.
 pub(crate) fn generates(style: &ComputedStyle) -> bool {
     style.box_style.display != Display::None
-        && (matches!(style.box_style.content, Content::Text(_) | Content::Items(_))
+        && (matches!(style.box_style.misc.content, Content::Text(_) | Content::Items(_))
             || super::build_images::content_image(&style.box_style).is_some())
 }
 
@@ -192,10 +191,10 @@ fn inherit_only(parent: &ComputedStyle) -> ComputedStyle {
 
 /// CSS Overflow 3 §3.2: the `body` whose overflow the viewport takes. Neither the root nor the
 /// `body` may apply containment (as engines rule it), which layout does not check yet.
-fn propagated_body(dom: &Dom, styles: &Styles, root: NodeId) -> Option<NodeId> {
+pub(crate) fn propagated_body(dom: &Dom, styles: &Styles, root: NodeId) -> Option<NodeId> {
     let rs = &styles.elements.get(&root)?.box_style;
     let visible = |bs: &BoxStyle| bs.overflow_x == Overflow::Visible && bs.overflow_y == Overflow::Visible;
-    let uncontained = |bs: &BoxStyle| bs.container_type == ContainerType::Normal
+    let uncontained = |bs: &BoxStyle| bs.fx.container_type == ContainerType::Normal
         && bs.ext.as_deref().and_then(|e| e.extra(makepad_web_css::PropId::Contain)).is_none_or(|c| c == "none");
     if !dom.element_data(root)?.is_html("html") || rs.display == Display::None || !visible(rs) || !uncontained(rs) {
         return None;
@@ -220,12 +219,11 @@ pub(crate) fn pseudo_containers(styles: &Styles, base: &Styles, dom: &Dom, doc: 
     if styles.containers.is_empty() {
         return Vec::new();
     }
-    let mut entries = crate::style_patch::container_ancestors_in(styles, base, dom, node, need_tree);
+    let mut entries = container_ancestors_in(styles, base, dom, node, need_tree);
     if Some(node) == dom.document_element(doc) {
-        if let (Some(&size), Some(style)) = (styles.containers.get(&node), base.elements.get(&node).or_else(|| styles.elements.get(&node))) {
-            let bs = &style.box_style;
-            entries.push(ContainerEntry { names: bs.container_names.clone(), kind: bs.container_type, size,
-                tree: need_tree.then(|| makepad_web_css::TreeCountCtx::for_element(ScopedElement::new(dom, node))) });
+        if let (Some(container), Some(style)) = (styles.containers.get(&node), base.elements.get(&node).or_else(|| styles.elements.get(&node))) {
+            entries.push(container.entry(style,
+                need_tree.then(|| makepad_web_css::TreeCountCtx::for_element(DomElement::scoped(dom, node)))));
         }
     }
     entries
@@ -233,10 +231,10 @@ pub(crate) fn pseudo_containers(styles: &Styles, base: &Styles, dom: &Dom, doc: 
 
 /// Column rectangles are in document coordinates, including those on anonymous fieldset content.
 pub(crate) fn column_boxes_of<'a>(tree: &'a PaintableTree, n: &'a PaintNode) -> &'a [Rect] {
-    if !n.column_boxes.is_empty() { return &n.column_boxes; }
+    if !n.column_boxes().is_empty() { return n.column_boxes(); }
     n.children.iter().map(|&i| &tree.nodes[i])
-        .find(|c| c.id.is_none() && !c.column_boxes.is_empty())
-        .map_or(&[], |c| c.column_boxes.as_slice())
+        .find(|c| c.id.is_none() && !c.column_boxes().is_empty())
+        .map_or(&[], |c| c.column_boxes())
 }
 
 fn specifies_columns(bs: &BoxStyle) -> bool {
@@ -255,7 +253,6 @@ struct Walk<'a> {
     tree: &'a PaintableTree,
     vp: ViewportCtx,
     state: &'a mut CarouselState,
-    ua: OnceLock<StyleEngine>,
     body: Option<NodeId>,
     markers: bool,
     columns: bool,
@@ -265,10 +262,10 @@ struct Walk<'a> {
 
 impl Walk<'_> {
     fn pseudo_style(&self, node: NodeId, style: &ComputedStyle, pe: PseudoElement, state: PseudoElemState) -> Option<ComputedStyle> {
-        let ua = self.ua.get_or_init(StyleEngine::new);
+        let ua = crate::style_parallel::ua_engine();
         let engine = crate::style_parallel::engine_for_node(self.dom, node, self.engine, &self.shadow.shadow_engines, ua);
         let cq = pseudo_containers(self.styles, self.base_styles, self.dom, self.doc, node, engine.has_dynamic_container_queries());
-        engine.compute_pseudo_style_with_state(ScopedElement::new(self.dom, node), pe, style, self.vp, state, ContainerScope { ancestors: &cq })
+        engine.compute_pseudo_style_with_state(DomElement::scoped(self.dom, node), pe, style, self.vp, state, ContainerScope { ancestors: &cq })
     }
 
     fn visit(&mut self, node: NodeId, scope: Scope, depth: usize) {
@@ -464,7 +461,7 @@ pub(crate) fn restyle_carousels(host: &mut WebHost) {
         let mut walk = Walk {
             dom: &host.page.dom, doc: host.page.doc, styles: &host.styles, base_styles: &host.base_styles,
             engine, shadow: &host.shadow, tree: &host.paint_tree,
-            vp: host.media_ctx(), state: &mut state, ua: OnceLock::new(), body: None,
+            vp: host.media_ctx(), state: &mut state, body: None,
             markers, columns, buttons, out: CarouselStyles::default(),
         };
         if let Some(root) = root {
@@ -487,7 +484,7 @@ pub(crate) fn restyle_carousels(host: &mut WebHost) {
 fn style_urls(style: &ComputedStyle, out: &mut Vec<String>) {
     use makepad_web_css::BackgroundImage;
     let bs = &style.box_style;
-    let layers = bs.background_images.iter().chain(bs.mask.iter().flat_map(|m| &m.images));
+    let layers = bs.paint.background_images.iter().chain(bs.fx.mask.iter().flat_map(|m| &m.images));
     out.extend(layers.filter_map(|i| if let BackgroundImage::Url(raw) = i { Some(raw.clone()) } else { None }));
     out.extend(super::build_images::content_image(bs).map(|s| s.url));
 }
@@ -544,6 +541,7 @@ pub(crate) fn request_list_style_images(host: &mut WebHost) {
 /// without gating on `traits.extra_images` so inline styles authored on detached nodes
 /// before insertion still request their `list-style-image` / `::first-line` URLs.
 pub(crate) fn request_list_style_images_for(host: &mut WebHost, nodes: &[NodeId]) {
+    if host.frame_view.is_some() { return; }
     let mut raws = Vec::new();
     for &n in nodes {
         let Some(style) = host.styles.elements.get(&n) else { continue };

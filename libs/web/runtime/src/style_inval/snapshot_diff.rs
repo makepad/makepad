@@ -13,21 +13,20 @@
 //! selector names restyle nothing, and toggling `.hovered` on an element with 12 classes
 //! leaves the sibling rules of the other 11 alone.
 //!
-//! Attributes count as read unless they are in a style-inert family no UA rule, hint or
-//! pseudo-class reads (`data-*`, `aria-*`, `js*`, `on*` handlers and a few scripting and
-//! accessibility ones): those restyle only where an author selector or `attr()` names them.
-//! Unknown attributes always restyle, so a presentational hint is never missed.
+//! Attributes in metadata families and custom attributes on ordinary HTML containers
+//! restyle only where an author selector or `attr()` reads them. Other elements can take
+//! tag-specific hints, control state or direct layout inputs even from unstyled attributes.
 //!
 //! Cost: O(changed classes + changed attributes) hash lookups per element, O(snapshots) to
 //! index them; [`SelectorDeps::build`] scans every selector once per style engine.
 #![forbid(unsafe_code)]
 
-use super::{any_shadow_selector, each_selector, next_element_sibling, prev_element_sibling, AttrInvalidator};
+use super::{any_shadow_selector, direction_boundary, each_selector, next_element_sibling, prev_element_sibling,
+    AttrInvalidator, DirectionBoundary};
 use crate::js_host::WebHost;
+use crate::relayout_local::flat_ancestors;
 use crate::shadow_js::DocumentShadow;
-use crate::style_patch::MAX_PATCH_SUBTREE_NODES;
 use crate::tree_build::Sheets;
-use makepad_web_css::media::Condition;
 use makepad_web_css::selector::{Combinator, Compound, PseudoClass, SimpleSelector};
 use makepad_web_css::tokenizer::tokenize;
 use makepad_web_css::{ComplexSelector, CssRule, Declaration, Token};
@@ -35,15 +34,7 @@ use makepad_web_dom::{AttrNamespace, Dom, ElementData, ElementSnapshot, Namespac
 use std::borrow::Cow;
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
-use std::num::NonZeroU32;
 
-/// More than `NUM / DEN` of the arena's elements with CSS-relevant changes restyle the whole
-/// document: past half, one full pass costs less than the subtree passes and their sibling and
-/// `:has()` walks.
-pub(crate) const SNAPSHOT_FULL_RESTYLE_RATIO_NUM: usize = 1;
-pub(crate) const SNAPSHOT_FULL_RESTYLE_RATIO_DEN: usize = 2;
-/// The ratio applies from this many relevant elements: fewer subtrees cost less than a full pass.
-const SNAPSHOT_RATIO_MIN_NODES: usize = 32;
 /// More snapshots than this, held for over half the arena's nodes, restyle in full undiffed.
 const SNAPSHOT_DIFF_MAX: usize = 4096;
 
@@ -55,14 +46,25 @@ pub(crate) struct Reach {
     /// The `:has()` anchors among its ancestors and their earlier siblings, and the
     /// `<form>`/`<fieldset>` ancestors of `:valid`/`:invalid`.
     pub has: bool,
+    /// Unkeyable `:has(...)` selectors whose relative selector reads this change.
+    pub unkeyed_has: bool,
+    /// A selector whose reach we cannot bound can read this change.
+    pub nonlocal: bool,
 }
 
 impl Reach {
-    pub(crate) const SELF: Self = Self { siblings: false, has: false };
-    pub(crate) const ALL: Self = Self { siblings: true, has: true };
+    pub(crate) const SELF: Self = Self { siblings: false, has: false, unkeyed_has: false, nonlocal: false };
+    pub(crate) const ALL: Self = Self { siblings: true, has: true, unkeyed_has: true, nonlocal: true };
+    /// Propagated to siblings and keyed `:has()` anchors whose own DOM state did not mutate.
+    const CASCADE: Self = Self { siblings: true, has: true, ..Self::SELF };
 
     fn union(self, other: Self) -> Self {
-        Self { siblings: self.siblings || other.siblings, has: self.has || other.has }
+        Self {
+            siblings: self.siblings || other.siblings,
+            has: self.has || other.has,
+            unkeyed_has: self.unkeyed_has || other.unkeyed_has,
+            nonlocal: self.nonlocal || other.nonlocal,
+        }
     }
 }
 
@@ -80,22 +82,30 @@ pub(crate) struct DepKeys {
     pub attrs: HashSet<String>,
     /// `:target`, which reads the `id`.
     pub target: bool,
+    /// `:state()`, which reads an element's custom state set.
+    pub states: bool,
 }
 
 impl DepKeys {
+    /// Repeated selectors usually already have the spelling stored in the set.
+    fn add_name(keys: &mut HashSet<String>, name: &str) {
+        if !keys.contains(name) { keys.insert(name.to_ascii_lowercase()); }
+    }
+
     fn add_simple(&mut self, s: &SimpleSelector) {
         match s {
-            SimpleSelector::Id(id) => { self.ids.insert(id.to_ascii_lowercase()); }
-            SimpleSelector::Class(c) => { self.classes.insert(c.to_ascii_lowercase()); }
-            SimpleSelector::Attr { name, .. } => { self.attrs.insert(name.to_ascii_lowercase()); }
+            SimpleSelector::Id(id) => Self::add_name(&mut self.ids, id),
+            SimpleSelector::Class(c) => Self::add_name(&mut self.classes, c),
+            SimpleSelector::Attr { name, .. } => Self::add_name(&mut self.attrs, name),
             SimpleSelector::Pseudo(p) | SimpleSelector::PostPseudo(p) => match p {
                 PseudoClass::Target => self.target = true,
+                PseudoClass::CustomState(_) => self.states = true,
                 PseudoClass::Not(l) | PseudoClass::Is(l) | PseudoClass::Where(l)
                 | PseudoClass::NthChild { of: Some(l), .. } | PseudoClass::NthLastChild { of: Some(l), .. } => {
                     l.selectors.iter().for_each(|sel| self.add_complex(sel));
                 }
                 PseudoClass::Has(rels) => rels.iter().for_each(|r| self.add_complex(&r.selector)),
-                PseudoClass::Host(Some(c)) => self.add_compound(c),
+                PseudoClass::Host(Some(c)) | PseudoClass::HostContext(c) => self.add_compound(c),
                 _ => {}
             },
             SimpleSelector::Universal(_) | SimpleSelector::Type(..) => {}
@@ -127,14 +137,86 @@ impl DepKeys {
 pub(crate) struct SelectorDeps {
     /// What any selector mentions: document, adopted and shadow-tree sheets, `@scope` preludes.
     pub used: DepKeys,
+    /// Keys read by unbounded selectors and scope preludes.
+    pub nonlocal: DepKeys,
+    /// A radio group or a form's first submit button can span disjoint subtrees.
+    pub(super) form_peers: bool,
+    /// Apart from the form attributes checked below, all nonlocal selectors
+    /// test attributes explicitly, without scope or namespace dependencies.
+    pub(super) nonlocal_attr_keys_complete: bool,
     /// What the compounds left of a `+`/`~` mention: a change of anything else on an element
     /// cannot change which of its siblings match.
     pub sibling_lhs: DepKeys,
     /// What `:has()` arguments mention: a change of anything else cannot change which of the
     /// element's ancestors (or their earlier siblings) match a `:has()`.
     pub has_inner: DepKeys,
-    /// A declaration or a shadow tree's style text uses `attr()`: any attribute can be read.
+    /// True when at least one safe `:has(...)` has an unkeyable anchor.
+    pub has_unkeyed_has: bool,
+    /// Keys mentioned inside unkeyable `:has(...)` relative selectors.
+    pub unkeyed_has_inner: DepKeys,
+    /// An unkeyed `:has()` argument can read state or a namespace binding.
+    pub unkeyed_has_implicit: bool,
+    /// An `attr()` dependency whose name is unknown, including registered initial values.
     pub attr_fn: bool,
+    descendants: DescendantTargets,
+}
+
+/// Keys used exclusively on ancestors can invalidate the selector subjects directly.
+/// One use on the subject, inside a selector list, or across a sibling hop disqualifies
+/// that key. The regular subtree path then also covers inheritance and structural edits.
+#[derive(Default, Debug)]
+struct DescendantTargets {
+    classes: HashMap<String, super::KeySet>,
+    attrs: HashMap<String, super::KeySet>,
+    other: DepKeys,
+}
+
+impl DescendantTargets {
+    fn scan(&mut self, sel: &ComplexSelector) {
+        let Some((subject, ancestors)) = sel.compounds.split_first() else { return };
+        if sel.part.is_some() || sel.slotted.is_some() || sel.compounds.iter().any(|c|
+            matches!(c.combinator, Combinator::NextSibling | Combinator::SubsequentSibling))
+        {
+            self.other.add_complex(sel);
+            return;
+        }
+        self.other.add_compound(subject);
+        for simple in ancestors.iter().flat_map(|c| &c.simples) {
+            let (by_name, name) = match simple {
+                SimpleSelector::Class(c) => (&mut self.classes, c),
+                SimpleSelector::Attr { name, .. } => (&mut self.attrs, name),
+                _ => { self.other.add_simple(simple); continue; }
+            };
+            let targets = match by_name.get_mut(name) {
+                Some(targets) => targets,
+                None => by_name.entry(name.to_ascii_lowercase()).or_default(),
+            };
+            targets.insert_compound(subject);
+        }
+    }
+
+    fn for_change(&self, e: &ElementData, snap: &ElementSnapshot) -> Option<Vec<&super::KeySet>> {
+        if snap.id.as_deref() != e.id() || snap.custom_states || e.attr("style").is_some() {
+            return None;
+        }
+        let mut keys = Vec::new();
+        let added = e.classes.iter().filter(|c| !snap.classes.contains(c));
+        for c in snap.classes.iter().filter(|c| !e.classes.contains(c)).chain(added) {
+            if self.other.has_class(c) { return None; }
+            if let Some(targets) = self.classes.get(lower(c).as_ref()) { keys.push(targets); }
+        }
+        for (ns, name, _) in &snap.attrs {
+            if *ns != AttrNamespace::None { return None; }
+            let name = lower(name);
+            if name == "class" {
+                if self.other.attrs.contains("class") || self.attrs.contains_key("class") { return None; }
+                continue;
+            }
+            if !is_style_inert_attr(e, &name) || self.other.attrs.contains(name.as_ref()) { return None; }
+            if let Some(targets) = self.attrs.get(name.as_ref()) { keys.push(targets); }
+        }
+        (!keys.is_empty() && !keys.iter().any(|k| k.match_all)).then_some(keys)
+    }
 }
 
 impl SelectorDeps {
@@ -142,7 +224,11 @@ impl SelectorDeps {
         let deps = RefCell::new(Self::default());
         each_selector(sheets, shadow, &mut |sel| deps.borrow_mut().scan(sel), &mut |rule| {
             if let CssRule::Scope(sc) = rule {
-                sc.start.iter().chain(&sc.end).flat_map(|l| &l.selectors).for_each(|sel| deps.borrow_mut().scan(sel));
+                for sel in sc.start.iter().chain(&sc.end).flat_map(|l| &l.selectors) {
+                    let mut deps = deps.borrow_mut();
+                    deps.scan(sel);
+                    deps.nonlocal.add_complex(sel);
+                }
             }
         });
         let mut deps = deps.into_inner();
@@ -156,6 +242,7 @@ impl SelectorDeps {
 
     fn scan(&mut self, sel: &ComplexSelector) {
         self.used.add_complex(sel);
+        self.descendants.scan(sel);
         self.scan_nested(sel);
     }
 
@@ -176,6 +263,7 @@ impl SelectorDeps {
     fn scan_simple(&mut self, s: &SimpleSelector) {
         let (SimpleSelector::Pseudo(p) | SimpleSelector::PostPseudo(p)) = s else { return };
         match p {
+            PseudoClass::Indeterminate | PseudoClass::Default => self.form_peers = true,
             PseudoClass::Not(l) | PseudoClass::Is(l) | PseudoClass::Where(l)
             | PseudoClass::NthChild { of: Some(l), .. } | PseudoClass::NthLastChild { of: Some(l), .. } => {
                 l.selectors.iter().for_each(|sel| self.scan_nested(sel));
@@ -186,7 +274,7 @@ impl SelectorDeps {
                     self.scan_nested(&r.selector);
                 }
             }
-            PseudoClass::Host(Some(c)) => c.simples.iter().for_each(|s| self.scan_simple(s)),
+            PseudoClass::Host(Some(c)) | PseudoClass::HostContext(c) => c.simples.iter().for_each(|s| self.scan_simple(s)),
             _ => {}
         }
     }
@@ -194,7 +282,12 @@ impl SelectorDeps {
     /// The reach of a change `read` tells the key sets apart for: `None` when no selector and
     /// no `attr()` reads it.
     fn reach(&self, read: impl Fn(&DepKeys) -> bool) -> Option<Reach> {
-        (self.attr_fn || read(&self.used)).then(|| Reach { siblings: read(&self.sibling_lhs), has: read(&self.has_inner) })
+        (self.attr_fn || read(&self.used)).then(|| Reach {
+            nonlocal: read(&self.nonlocal),
+            siblings: read(&self.sibling_lhs),
+            has: read(&self.has_inner),
+            unkeyed_has: self.has_unkeyed_has && read(&self.unkeyed_has_inner),
+        })
     }
 
     /// How far `e`'s changes since `snap` reach (`None`: nothing reads them), and whether one
@@ -219,6 +312,7 @@ impl SelectorDeps {
         let mut reach: Option<Reach> = None;
         let mut add = |r: Option<Reach>| reach = match (reach, r) { (Some(a), Some(b)) => Some(a.union(b)), (a, b) => a.or(b) };
         if id_changed {
+            if self.form_peers && e.is_html("form") { add(Some(Reach::ALL)); }
             add(self.reach(|d| snap.id.as_deref().into_iter().chain(new_id).any(|id| d.reads_id(id))));
             if own_attr_fn.reads("id") {
                 add(Some(Reach::SELF));
@@ -233,14 +327,18 @@ impl SelectorDeps {
                 add(Some(Reach::SELF));
             }
         }
+        if snap.custom_states {
+            add(self.reach(|d| d.states));
+        }
         let mut layout = false;
         for (ns, name, old) in &snap.attrs {
             if old.as_deref() == e.attr_ns(*ns, name) {
                 continue;
             }
-            layout |= dom.attr_affects_layout_input_on(node, *ns, name);
             let plain = *ns == AttrNamespace::None;
             let lname = lower(name);
+            let author_only = plain && !lname.contains(':') && is_style_inert_attr(e, &lname);
+            layout |= !author_only && dom.attr_affects_layout_input_on(node, *ns, name);
             match lname.as_ref() {
                 // Read through `snap.id` above.
                 "id" if plain => {}
@@ -253,24 +351,41 @@ impl SelectorDeps {
                 }
                 // The element's own declarations; `[style*=...]` reads the text.
                 "style" if plain => add(Some(self.reach(|d| d.attrs.contains("style")).unwrap_or(Reach::SELF))),
-                n if plain && is_style_inert_attr(n) => {
+                n if author_only => {
                     add(self.reach(|d| d.attrs.contains(n)).or(own_attr_fn.reads(n).then_some(Reach::SELF)));
                 }
-                // UA rules, presentational hints and pseudo-classes may read any other attribute.
-                _ => add(Some(Reach::ALL)),
+                // Preserve UA, hint, sibling and keyed-anchor processing. Keep
+                // qualified names and namespace bindings for [prefix|attr].
+                _ => add(Some(Reach {
+                    nonlocal: !self.nonlocal_attr_keys_complete || !plain || lname.contains(':')
+                        || self.form_peers && (e.is_html("input") || e.is_html("button"))
+                            && matches!(lname.as_ref(), "form" | "type" | "checked" | "name")
+                        || self.nonlocal.attrs.contains(lname.as_ref()),
+                    unkeyed_has: !self.has_unkeyed_has || self.unkeyed_has_implicit
+                        || self.unkeyed_has_inner.attrs.contains(lname.as_ref()),
+                    ..Reach::ALL
+                })),
             }
         }
         (reach, layout)
     }
 }
 
-/// Attribute families no UA rule, presentational hint or pseudo-class reads (`name` is
-/// lowercase): a change of one restyles only where an author selector or `attr()` names it.
-pub(crate) fn is_style_inert_attr(name: &str) -> bool {
+/// Lowercase, unqualified attributes with no UA, hint, pseudo or direct box input.
+pub(crate) fn is_style_inert_attr(e: &ElementData, name: &str) -> bool {
     ["data-", "aria-", "js", "on"].iter().any(|p| name.len() > p.len() && name.starts_with(p))
-        || matches!(name, "role" | "tabindex" | "autocomplete" | "autocapitalize" | "autocorrect" | "spellcheck"
+        || matches!(name, "role" | "autocomplete" | "autocapitalize" | "autocorrect" | "spellcheck"
             | "enterkeyhint" | "inputmode" | "translate" | "nonce" | "itemprop" | "itemscope" | "itemtype"
             | "itemid" | "itemref" | "elementtiming")
+        || e.ns == Namespace::Html && !e.form_associated
+            && matches!(e.tag.as_str(), "html" | "body" | "div" | "span" | "main" | "section"
+                | "aside" | "article" | "nav" | "header" | "footer")
+            && !matches!(name, "class" | "id" | "style" | "lang" | "dir" | "contenteditable" | "hidden"
+                | "inert" | "title" | "tabindex" | "autofocus" | "popover" | "open" | "draggable"
+                | "part" | "exportparts" | "slot" | "name" | "is" | "xmlns" | "disabled"
+                | "bgcolor" | "background" | "align" | "valign" | "marginwidth" | "marginheight"
+                | "text" | "link" | "alink" | "vlink" | "width" | "height" | "border" | "clear"
+                | "rules" | "reversed" | "size" | "sizes" | "src" | "srcset" | "type")
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -294,7 +409,7 @@ fn may_have_attr_fn(text: &str) -> bool {
     text.as_bytes().contains(&b'\\') || text.as_bytes().windows(5).any(|w| w.eq_ignore_ascii_case(b"attr("))
 }
 
-fn collect_attr_tokens(tokens: &[Token], out: &mut DepKeys) -> bool {
+fn collect_attr_tokens(tokens: &[Token], mut read: impl FnMut(String)) -> bool {
     let mut i = 0;
     while i < tokens.len() {
         if matches!(&tokens[i], Token::Function(f) if f.eq_ignore_ascii_case("attr")) {
@@ -303,7 +418,7 @@ fn collect_attr_tokens(tokens: &[Token], out: &mut DepKeys) -> bool {
                 j += 1;
             }
             if let Some(Token::Ident(name)) = tokens.get(j) {
-                out.attrs.insert(name.to_ascii_lowercase());
+                read(name.to_ascii_lowercase());
             } else {
                 return true;
             }
@@ -318,14 +433,14 @@ fn inline_attr_fn(text: &str) -> InlineAttrFn {
         return InlineAttrFn::None;
     }
     let tokens = tokenize(text);
-    let mut keys = DepKeys::default();
-    if collect_attr_tokens(&tokens, &mut keys) {
+    let mut names = HashSet::new();
+    if collect_attr_tokens(&tokens, |name| { names.insert(name); }) {
         return InlineAttrFn::Any;
     }
-    if keys.attrs.is_empty() {
+    if names.is_empty() {
         InlineAttrFn::None
     } else {
-        InlineAttrFn::Named(keys.attrs.into_iter().collect())
+        InlineAttrFn::Named(names.into_iter().collect())
     }
 }
 
@@ -336,7 +451,12 @@ fn text_reads_attr(text: &str) -> bool {
 
 fn decls_read_attr(decls: &[Declaration], deps: &mut SelectorDeps) {
     for d in decls {
-        if collect_attr_tokens(&d.value, &mut deps.used) {
+        // attr() reads the element itself, including in its generated content,
+        // even if every selector mentions this key only on an ancestor.
+        if collect_attr_tokens(&d.value, |name| {
+            deps.used.attrs.insert(name.clone());
+            deps.descendants.other.attrs.insert(name);
+        }) {
             deps.attr_fn = true;
         }
         if d.value.is_empty() && d.raw.as_deref().is_some_and(text_reads_attr) {
@@ -353,9 +473,8 @@ fn rules_read_attr(rules: &[CssRule], deps: &mut SelectorDeps) {
             CssRule::Media(m) => rules_read_attr(&m.rules, deps),
             CssRule::Supports(s) => rules_read_attr(&s.rules, deps),
             CssRule::Container(c) => {
-                // An unnamed `@container style(...)` rule stores its query in `style` (empty `condition`),
-                // which can read parent attributes via `attr()`.
-                if c.name.is_none() && matches!(&c.condition, Condition::And(v) if v.is_empty()) {
+                // A `style()` query can read parent attributes via `attr()`.
+                if c.reads_parent_style() {
                     deps.attr_fn = true;
                 }
                 rules_read_attr(&c.rules, deps);
@@ -379,19 +498,24 @@ fn sheets_read_attr(sheets: &Sheets, shadow: &DocumentShadow, deps: &mut Selecto
     }
     sheets.roots.iter().for_each(|&r| slot(sheets, r, deps));
     for &(_, id) in &shadow.document_adopted {
-        if let Some(sh) = shadow.sheets.get(&id) {
+        if let Some(sh) = shadow.active_sheet(id) {
             rules_read_attr(&sh.parsed.rules, deps);
         }
     }
     for adopted in shadow.shadow_adopted.values() {
         for &(_, id) in adopted {
-            if let Some(sh) = shadow.sheets.get(&id) {
+            if let Some(sh) = shadow.active_sheet(id) {
                 rules_read_attr(&sh.parsed.rules, deps);
             }
         }
     }
-    if shadow.shadow_style_sources.values().flatten().any(|t| text_reads_attr(t)) {
-        deps.attr_fn = true;
+    for (root, texts) in shadow.shadow_style_sources.values().flatten() {
+        // A tree with a link or import uses the expanded sheets in place of its style texts.
+        if let Some(sheets) = shadow.linked_sheets.get(root) {
+            for sheet in sheets { rules_read_attr(&sheet.rules, deps); }
+        } else if texts.iter().any(|t| text_reads_attr(t)) {
+            deps.attr_fn = true;
+        }
     }
 }
 
@@ -404,6 +528,8 @@ pub(crate) struct SnapshotChanges {
     pub layout_only: Vec<NodeId>,
     /// The elements whose change may feed the layout input directly.
     pub layout_input: HashSet<NodeId>,
+    /// Those of them that changed in their form control state alone.
+    pub control_state: HashSet<NodeId>,
 }
 
 impl SnapshotChanges {
@@ -412,21 +538,33 @@ impl SnapshotChanges {
         self.mutated.iter().map(|&(n, _)| n).chain(self.layout_only.iter().copied())
     }
 
-    /// Adds the parents of structural or text edits, which reach everything.
-    pub(crate) fn add_structural(&mut self, parents: Vec<NodeId>) {
-        for p in parents {
-            match self.mutated.iter_mut().find(|(n, _)| *n == p) {
-                Some(entry) => entry.1 = Reach::ALL,
-                None => self.mutated.push((p, Reach::ALL)),
+    /// Text can change :dir() in a sibling branch. The UA sheet reads
+    /// it on [dir] and bdi even when no author selector mentions it.
+    fn add_direction_ancestor(&mut self, dom: &Dom, node: NodeId) {
+        for n in dom.ancestors(node) {
+            let Some(e) = dom.element_data(n) else { break };
+            match direction_boundary(e) {
+                DirectionBoundary::Automatic => {
+                    self.mutated.push((n, Reach::CASCADE));
+                    break;
+                }
+                DirectionBoundary::Isolated => break,
+                DirectionBoundary::Inherited => {}
             }
         }
     }
-}
 
-/// Appends the items `list` does not hold yet, in order: O(list + items).
-pub(crate) fn push_unique(list: &mut Vec<NodeId>, items: impl IntoIterator<Item = NodeId>) {
-    let mut seen: HashSet<NodeId> = list.iter().copied().collect();
-    list.extend(items.into_iter().filter(|&n| seen.insert(n)));
+    /// A structural edit restyles its parent, including any anchor inside that subtree.
+    pub(crate) fn add_structural(&mut self, dom: &Dom, inv: &AttrInvalidator, parents: &[NodeId]) {
+        for &p in parents {
+            let reach = Reach { unkeyed_has: inv.unkeyed_has_above(dom, p, None), ..Reach::ALL };
+            // expand_reach unions this with any attribute change at p.
+            self.mutated.push((p, reach));
+            if dom.element_data(p).is_some_and(|e| matches!(direction_boundary(e), DirectionBoundary::Inherited)) {
+                self.add_direction_ancestor(dom, p);
+            }
+        }
+    }
 }
 
 /// False when the pending snapshots are too many to diff: past `SNAPSHOT_DIFF_MAX`, held for
@@ -436,28 +574,13 @@ pub(crate) fn snapshots_worth_diffing(dom: &Dom) -> bool {
     held <= SNAPSHOT_DIFF_MAX || held * 2 <= dom.node_count()
 }
 
-/// The arena's elements, counted up to `limit` (the slots with a tag atom).
-fn elements_up_to(dom: &Dom, limit: usize) -> usize {
-    let slots = (1..dom.slot_count()).filter_map(|i| u32::try_from(i).ok().and_then(NonZeroU32::new).map(NodeId));
-    slots.filter(|&n| !dom.tag_atom(n).is_none()).take(limit).count()
-}
-
-/// True when `relevant` changed elements are more than the ratio of the arena's elements.
-pub(crate) fn past_full_restyle_ratio(dom: &Dom, relevant: usize) -> bool {
-    if relevant < SNAPSHOT_RATIO_MIN_NODES {
-        return false;
-    }
-    let limit = (relevant * SNAPSHOT_FULL_RESTYLE_RATIO_DEN).div_ceil(SNAPSHOT_FULL_RESTYLE_RATIO_NUM);
-    elements_up_to(dom, limit) * SNAPSHOT_FULL_RESTYLE_RATIO_NUM < relevant * SNAPSHOT_FULL_RESTYLE_RATIO_DEN
-}
-
-/// Diffs the queued elements `nodes` against their snapshots, taking every pending snapshot:
+/// Diffs the queued elements `nodes` against their snapshots, taking every pending snapshot of the document:
 /// the elements with a change something reads, how far each reaches, and those whose change
 /// may feed the layout input. An element without a snapshot counts as changed in every way
 /// (`layout_input` says whether its change touched the layout input). `None` when only a
 /// full restyle is exact or cheaper: the DOM changed since its last reconciliation (its
 /// snapshots stay for the next one), too many snapshots ([`snapshots_worth_diffing`]), or
-/// more relevant elements than the ratio of the arena's ([`past_full_restyle_ratio`]).
+/// more CSS-relevant changes than the incremental restyle budget.
 pub(crate) fn snapshot_changes(host: &mut WebHost, nodes: Vec<NodeId>, layout_input: &[NodeId]) -> Option<SnapshotChanges> {
     let mut out = SnapshotChanges::default();
     if nodes.is_empty() {
@@ -467,11 +590,17 @@ pub(crate) fn snapshot_changes(host: &mut WebHost, nodes: Vec<NodeId>, layout_in
         return None;
     }
     if !snapshots_worth_diffing(&host.page.dom) {
-        host.page.dom.clear_element_snapshots();
+        host.drop_element_snapshots();
         return None;
     }
-    let snaps = host.page.dom.take_element_snapshots();
+    let snaps = if host.frames.by_iframe.is_empty() {
+        host.page.dom.take_element_snapshots()
+    } else {
+        host.page.dom.take_element_snapshots_of(host.page.doc)
+    };
     let inv = host.paint_cache.attr_invalidator.get_or_insert_with(|| AttrInvalidator::build(&host.page.sheets, &host.shadow));
+    // Both @property and script registrations can supply an attr() through var().
+    inv.deps.attr_fn |= host.engine.registry().has_attr_fn();
     let dom = &host.page.dom;
     let doc = host.page.doc;
     let by_node: HashMap<NodeId, &ElementSnapshot> = snaps.iter().map(|s| (s.node, s)).collect();
@@ -489,8 +618,27 @@ pub(crate) fn snapshot_changes(host: &mut WebHost, nodes: Vec<NodeId>, layout_in
             continue;
         }
         let (reach, layout) = match (by_node.get(&n), dom.element_data(n)) {
-            (Some(snap), Some(e)) => inv.deps.diff(dom, n, e, snap),
-            _ => (Some(Reach::ALL), listed.contains(&n)),
+            (Some(snap), Some(e)) => {
+                // A new or removed boundary changes which branch's text
+                // determines the enclosing automatic direction.
+                if snap.untracked || snap.attrs.iter().any(|(ns, key, old)|
+                    *ns == AttrNamespace::None && key == "dir" && old.as_deref() != e.attr("dir"))
+                {
+                    out.add_direction_ancestor(dom, n);
+                }
+                if snap.form_state && !snap.untracked && snap.attrs.is_empty() { out.control_state.insert(n); }
+                let (mut reach, layout) = inv.deps.diff(dom, n, e, snap);
+                if let Some(r) = &mut reach {
+                    if r.unkeyed_has && inv.has_unkeyed_has && !snap.untracked {
+                        r.unkeyed_has = inv.unkeyed_has_above(dom, n, Some(snap));
+                    }
+                }
+                (reach, layout)
+            }
+            _ => {
+                out.add_direction_ancestor(dom, n);
+                (Some(Reach::ALL), listed.contains(&n))
+            }
         };
         if layout {
             out.layout_input.insert(n);
@@ -501,31 +649,68 @@ pub(crate) fn snapshot_changes(host: &mut WebHost, nodes: Vec<NodeId>, layout_in
             None => {}
         }
     }
-    (!past_full_restyle_ratio(dom, out.mutated.len())).then_some(out)
+    let budget = crate::style_patch::patch_budget(&host.styles);
+    if let &[(root, Reach::SELF)] = out.mutated.as_slice() {
+        if !inv.deps.attr_fn && out.layout_input.is_empty() && !dom.has_dirty_descendants(root)
+            && dom.quirks_mode(doc) != makepad_web_dom::QuirksMode::Quirks
+            && host.shadow.shadow_engines.values().next().is_none()
+        {
+            if let Some(keys) = dom.element_data(root).and_then(|e| inv.deps.descendants.for_change(e, by_node[&root])) {
+                let targets: Vec<_> = dom.descendants(root).filter(|&n|
+                    dom.element_data(n).is_some_and(|e| keys.iter().any(|k| k.matches(e))))
+                    .take(budget + 1).map(|n| (n, Reach::SELF)).collect();
+                if targets.len() <= budget {
+                    out.mutated = targets;
+                    host.page.dom.clear_dirty_bits(root);
+                }
+            }
+        }
+    }
+    (out.mutated.len() <= budget).then_some(out)
 }
 
 /// Queues `n` with `reach`, or widens the reach it was queued with (a node is processed at
-/// most once per reach it gains). Returns whether it was queued.
-fn enqueue(queued: &mut HashMap<NodeId, Reach>, queue: &mut Vec<(NodeId, Reach)>, n: NodeId, reach: Reach) -> bool {
+/// most once per reach it gains).
+fn enqueue(queued: &mut HashMap<NodeId, Reach>, queue: &mut Vec<(NodeId, Reach)>, n: NodeId, reach: Reach) {
     match queued.get_mut(&n) {
         None => {
             queued.insert(n, reach);
             queue.push((n, reach));
-            true
         }
         Some(old) if old.union(reach) != *old => {
             *old = old.union(reach);
             queue.push((n, *old));
-            true
         }
-        Some(_) => false,
+        Some(_) => {}
     }
 }
 
 impl AttrInvalidator {
+    /// With only child/descendant hops after the first child, an anchor strictly
+    /// above the edit requires that child on the path from the edit to the root.
+    fn unkeyed_has_above(&self, dom: &Dom, node: NodeId, snap: Option<&ElementSnapshot>) -> bool {
+        let keys = &self.unkeyed_has_children;
+        if !self.has_unkeyed_has { return false; }
+        if keys.match_all || ((!keys.classes.is_empty() || !keys.ids.is_empty())
+            && dom.quirks_mode(dom.composed_root(node)) == makepad_web_dom::QuirksMode::Quirks)
+        {
+            return true;
+        }
+        // A removed key is absent from the live tree. Its own snapshot still
+        // invalidates its former anchor, including in a batch with tree edits.
+        snap.is_some_and(|old| {
+            old.id.as_ref().is_some_and(|id| keys.ids.contains(id))
+                || old.classes.iter().any(|c| keys.classes.contains(c))
+                || old.attrs.iter().any(|(_, name, value)| value.as_ref().is_some_and(|v|
+                    keys.attrs.iter().any(|key| key.matches(name, v))))
+        }) || std::iter::once(node).chain(dom.ancestors(node))
+            .any(|n| dom.element_data(n).is_some_and(|e| keys.matches(e)))
+    }
+
     /// The restyle roots for the elements in `mutated`: each one, plus the siblings a sibling
     /// rule can reach, plus outer `:has(...)` anchors and `<form>`/`<fieldset>` ancestors when
     /// `:valid`/`:invalid` rules exist, deduplicated and without roots inside another root.
+    /// Siblings and ancestors are those in the element's own tree, as its selectors see them.
     /// Detached elements are dropped. `None` when only a full restyle is sound.
     #[cfg(test)]
     pub(crate) fn expand_roots(&self, dom: &Dom, doc: NodeId, mutated: &[NodeId]) -> Option<Vec<NodeId>> {
@@ -537,48 +722,51 @@ impl AttrInvalidator {
     /// its `:has()` anchors only when its change can reach them. The siblings and anchors found
     /// reach everything, as a sibling's or an anchor's new match can reach further.
     pub(crate) fn expand_reach(&self, dom: &Dom, doc: NodeId, mutated: &[(NodeId, Reach)]) -> Option<Vec<NodeId>> {
-        if self.has_nonlocal_selectors {
+        if self.has_nonlocal_selectors && mutated.iter().any(|&(_, r)| r.nonlocal) {
             return None;
         }
         let mut queued: HashMap<NodeId, Reach> = HashMap::new();
         let mut queue: Vec<(NodeId, Reach)> = Vec::new();
         for &(n, reach) in mutated {
-            let root = dom.subtree_root(n);
-            let is_doc_or_shadow = matches!(
-                dom.node(n).map(|r| &r.data),
-                Some(NodeData::Document { .. } | NodeData::ShadowRoot { .. })
-            );
+            let root = dom.composed_root(n);
             if root != doc {
-                let other_document = matches!(dom.node(root).map(|r| &r.data), Some(NodeData::Document { .. }));
-                if dom.shadow_host(root).is_some() || other_document {
+                if matches!(dom.node(root).map(|r| &r.data), Some(NodeData::Document { .. })) {
                     return None;
                 }
                 continue;
             }
-            if is_doc_or_shadow {
+            if matches!(dom.node(n).map(|r| &r.data), Some(NodeData::Document { .. } | NodeData::ShadowRoot { .. })) {
                 return None;
             }
             if dom.element_data(n).is_none() {
                 continue;
             }
-            if self.shadow_has_selector {
-                return None;
-            }
             enqueue(&mut queued, &mut queue, n, reach);
+            if self.has_unkeyed_has && reach.unkeyed_has {
+                let keys = &self.unkeyed_has_children;
+                if keys.match_all || dom.subtree_root(n) != doc
+                    || dom.quirks_mode(doc) == makepad_web_dom::QuirksMode::Quirks
+                {
+                    return None;
+                }
+                // Each branch starts with a keyed child, then stays below it.
+                // The highest candidate anchor covers the others and their
+                // siblings. Include n for a key removed since the snapshot.
+                let child = dom.ancestors(n).filter(|&a| dom.element_data(a).is_some_and(|e| keys.matches(e)))
+                    .last().unwrap_or(n);
+                let anchor = dom.parent(child).filter(|&a| dom.element_data(a).is_some())?;
+                enqueue(&mut queued, &mut queue, anchor, Reach::CASCADE);
+            }
         }
         let mut roots: Vec<NodeId> = Vec::new();
         let mut scanned_subseq: HashSet<NodeId> = HashSet::new();
+        let mut scanned_prev = HashSet::new();
         let matches = |keys: &super::KeySet, n: NodeId| dom.element_data(n).is_some_and(|e| keys.matches(e));
         while let Some((n, reach)) = queue.pop() {
-            if queued.len() > MAX_PATCH_SUBTREE_NODES {
-                return None;
-            }
             roots.push(n);
             if reach.siblings && !self.next_sibling_target_keys.is_empty() {
                 if let Some(sib) = next_element_sibling(dom, n).filter(|&s| matches(&self.next_sibling_target_keys, s)) {
-                    if enqueue(&mut queued, &mut queue, sib, Reach::ALL) && queued.len() > MAX_PATCH_SUBTREE_NODES {
-                        return None;
-                    }
+                    enqueue(&mut queued, &mut queue, sib, Reach::CASCADE);
                 }
             }
             if reach.siblings && !self.subseq_sibling_target_keys.is_empty() {
@@ -587,11 +775,8 @@ impl AttrInvalidator {
                     if !scanned_subseq.insert(sib) {
                         break;
                     }
-                    if matches(&self.subseq_sibling_target_keys, sib)
-                        && enqueue(&mut queued, &mut queue, sib, Reach::ALL)
-                        && queued.len() > MAX_PATCH_SUBTREE_NODES
-                    {
-                        return None;
+                    if matches(&self.subseq_sibling_target_keys, sib) {
+                        enqueue(&mut queued, &mut queue, sib, Reach::CASCADE);
                     }
                     at = next_element_sibling(dom, sib);
                 }
@@ -602,26 +787,29 @@ impl AttrInvalidator {
             if self.has_valid_invalid {
                 for anc in dom.ancestors(n) {
                     if dom.element_data(anc).is_some_and(|e| e.is_html("form") || e.is_html("fieldset")) {
-                        enqueue(&mut queued, &mut queue, anc, Reach::ALL);
+                        enqueue(&mut queued, &mut queue, anc, Reach::CASCADE);
                     }
                 }
             }
             if !self.has_parent_keys.is_empty() {
                 if let Some(parent) = dom.parent(n).filter(|&p| matches(&self.has_parent_keys, p)) {
-                    enqueue(&mut queued, &mut queue, parent, Reach::ALL);
+                    enqueue(&mut queued, &mut queue, parent, Reach::CASCADE);
                 }
             }
             if !self.has_ancestor_keys.is_empty() {
                 for anc in dom.ancestors(n).filter(|&a| matches(&self.has_ancestor_keys, a)) {
-                    enqueue(&mut queued, &mut queue, anc, Reach::ALL);
+                    enqueue(&mut queued, &mut queue, anc, Reach::CASCADE);
                 }
             }
             if !self.has_prev_sibling_keys.is_empty() {
                 for anc in std::iter::once(n).chain(dom.ancestors(n)) {
                     let mut prev = prev_element_sibling(dom, anc);
                     while let Some(ps) = prev {
+                        // All triggers use the same union of anchor keys. Each
+                        // prefix, like each ~ suffix, needs just one scan.
+                        if !scanned_prev.insert(ps) { break; }
                         if matches(&self.has_prev_sibling_keys, ps) {
-                            enqueue(&mut queued, &mut queue, ps, Reach::ALL);
+                            enqueue(&mut queued, &mut queue, ps, Reach::CASCADE);
                         }
                         prev = prev_element_sibling(dom, ps);
                     }
@@ -630,7 +818,22 @@ impl AttrInvalidator {
         }
         let mut seen = HashSet::new();
         roots.retain(|&r| seen.insert(r));
-        roots.retain(|&r| !dom.ancestors(r).any(|a| seen.contains(&a)));
+        // What a root holds in the flat tree restyles with it.
+        roots.retain(|&r| !flat_ancestors(dom, r).any(|a| seen.contains(&a)));
         Some(roots)
     }
+}
+
+#[test]
+fn dependency_names_fold_ascii_but_target_keys_keep_their_case() {
+    let list = makepad_web_css::parse_selector_str(
+        ".ÉRow[DATA-X] #Item, .Érow[data-x] #item, .érow[data-x] .Cell"
+    ).unwrap();
+    let mut deps = SelectorDeps::default();
+    for selector in &list.selectors { deps.scan(selector); }
+    assert_eq!(deps.used.attrs, HashSet::from(["data-x".to_owned()]));
+    assert_eq!(deps.used.ids, HashSet::from(["item".to_owned()]));
+    assert_eq!(deps.descendants.classes["Érow"].ids, HashSet::from(["Item".to_owned(), "item".to_owned()]));
+    assert_eq!(deps.descendants.classes["érow"].classes, HashSet::from(["Cell".to_owned()]));
+    assert_eq!(deps.descendants.attrs["data-x"].ids.len(), 2);
 }

@@ -9,7 +9,7 @@ use crate::first_letter::{first_letter_range, LetterPhase};
 use crate::ifc::Segs;
 use crate::input::{LayoutInputNode, LayoutNodeId, MarkerInput, NaturalDims};
 use crate::paintable::PaintContent;
-use makepad_web_css::{ComputedStyle, Display, Float, LengthPercentage, Overflow, Position};
+use makepad_web_css::{ComputedStyle, Display, Float, LengthPercentage, Overflow, Position, WhiteSpace};
 use makepad_web_types::{Size, TextDecoration};
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
@@ -30,6 +30,8 @@ pub(crate) enum BoxKind {
     /// A block container: its children are all block-level (`children`) or
     /// all inline-level (`inline`).
     Block,
+    RubyColumn(crate::ruby::Boundary),
+    RubyLevel(crate::ruby::Level, Option<Cell<f32>>),
     Fieldset,
     Flex,
     Grid,
@@ -44,6 +46,10 @@ pub(crate) enum BoxKind {
 }
 
 pub(crate) struct BoxNode<'a> {
+    pub worklet: Option<&'a dyn crate::custom_layout::LayoutWorklet>,
+    /// Auto-height block containers that pass on a definite percentage basis.
+    pub height_quirk: bool,
+    pub quirky_body: bool,
     pub id: Option<LayoutNodeId>,
     /// Position in document order.
     pub order: u32,
@@ -66,6 +72,8 @@ pub(crate) struct BoxNode<'a> {
     pub intrinsic: Cell<Option<(f32, f32)>>,
     /// Cached measurements by exact constraint (see [`crate::measure_cache`]).
     pub measured: crate::measure_cache::MeasureCache,
+    /// Subgrid probes also return descendant row contributions to the parent grid.
+    pub subgrid_rows: Cell<Option<Box<crate::grid_subgrid::RowProbe>>>,
     /// Cached intrinsic widths at a given height or bounds; the plain query uses `intrinsic`.
     pub intrinsic_keyed: crate::measure_cache::IntrinsicCache,
     /// Cached measured inline segments.
@@ -74,13 +82,22 @@ pub(crate) struct BoxNode<'a> {
     pub inline_cb: Option<LayoutNodeId>,
     /// Anonymous relative-offset wrapper around a block split out of a relpos inline.
     pub is_ib_rel_wrapper: bool,
+    /// A block-level box whose parent element is an inline box it split: its
+    /// `justify-self: auto` behaves as `normal` (CSS Align 3 §6.1, CSSWG #11462).
+    pub inline_parent: bool,
     /// True when an out-of-flow box's hypothetical static-position box is inline-level.
     pub static_inline: bool,
     /// True for a `<fieldset>`'s rendered `<legend>` child (HTML5 §15.5.4).
     pub is_rendered_legend: bool,
+    /// An editable multiline control exports its first line but has a
+    /// synthesized last baseline independent of its scrollable value.
+    pub is_textarea: bool,
     /// True when this box or an in-flow descendant uses block-axis `stretch`, whose
     /// `stretch_adjoin` bits are mutated during block layout.
     pub has_stretch_adjoin_dep: bool,
+    pub has_exclusions: bool,
+    /// Persistent scrollbar gutters reserved in this layout.
+    pub gutters: crate::scrollbars::Gutters,
     /// Which block margins adjoin the parent's content edges (`sizing_l4::ADJOIN_*`).
     pub stretch_adjoin: Cell<u8>,
 }
@@ -93,8 +110,11 @@ impl<'a> BoxNode<'a> {
         order: u32,
         inline_level: bool,
     ) -> Self {
-        let static_inline = style.box_style.orig_display_inline || style.box_style.display.is_inline_level();
+        let static_inline = style.box_style.pos.orig_display_inline || style.box_style.display.is_inline_level();
         BoxNode {
+            worklet: None,
+            height_quirk: false,
+            quirky_body: false,
             id,
             order,
             style,
@@ -108,13 +128,18 @@ impl<'a> BoxNode<'a> {
             marker: None,
             intrinsic: Cell::new(None),
             measured: Default::default(),
+            subgrid_rows: Cell::new(None),
             intrinsic_keyed: Default::default(),
             segs: RefCell::new(None),
             inline_cb: None,
             is_ib_rel_wrapper: false,
+            inline_parent: false,
             static_inline,
             is_rendered_legend: false,
+            is_textarea: false,
             has_stretch_adjoin_dep: false,
+            has_exclusions: false,
+            gutters: Default::default(),
             stretch_adjoin: Cell::new(0),
         }
     }
@@ -125,6 +150,26 @@ impl<'a> BoxNode<'a> {
 
     pub fn is_float(&self) -> bool {
         self.style.box_style.float != Float::None && !self.is_out_of_flow()
+    }
+}
+
+impl Drop for BoxNode<'_> {
+    fn drop(&mut self) {
+        // Use the children's storage as a work list. Inline boxes can
+        // themselves own arbitrary trees of block children.
+        fn take_inline<'a>(items: &mut Vec<InlineItem<'a>>, pending: &mut Vec<BoxNode<'a>>) {
+            for item in items.drain(..) {
+                if let InlineItem::Float(b) | InlineItem::Atomic(b) | InlineItem::OutOfFlow(b) = item {
+                    pending.push(b);
+                }
+            }
+        }
+        let mut pending = std::mem::take(&mut self.children);
+        take_inline(&mut self.inline, &mut pending);
+        while let Some(mut item) = pending.pop() {
+            pending.append(&mut item.children);
+            take_inline(&mut item.inline, &mut pending);
+        }
     }
 }
 
@@ -205,32 +250,33 @@ pub(crate) fn is_block_level(b: &Built<'_>) -> bool {
 /// True for content that generates no line: collapsible white space and
 /// inline boxes holding only that.
 pub(crate) fn is_blank(b: &Built<'_>) -> bool {
-    match b {
-        Built::Text { text, style, .. } => {
-            style.inherited.white_space.collapses_spaces()
-                && text.bytes().all(|c| c.is_ascii_whitespace())
-                && !(style.inherited.white_space.preserves_newlines() && text.contains(['\r', '\n']))
+    let mut pending = Vec::new();
+    let mut next = Some(b);
+    while let Some(item) = next {
+        match item {
+            Built::Text { text, style, .. } => {
+                if !style.inherited.white_space.collapses_spaces()
+                    || !text.bytes().all(|c| c.is_ascii_whitespace())
+                    || (style.inherited.white_space.preserves_newlines() && text.contains(['\r', '\n']))
+                { return false; }
+            }
+            Built::Inline { style, children, .. } => {
+                let bs = &style.box_style;
+                if bs.positioned_containing_block() || !bs.fx.filter.is_empty()
+                    || !bs.fx.backdrop_filter.is_empty() || bs.will_change_filter() || has_inline_edge(style)
+                { return false; }
+                pending.extend(children.iter().rev());
+            }
+            _ => return false,
         }
-        Built::Inline { style, children, .. } => {
-            let bs = &style.box_style;
-            let zero = LengthPercentage::ZERO;
-            bs.position == Position::Static
-                && bs.filter.is_empty()
-                && bs.backdrop_filter.is_empty()
-                && !bs.will_change(true)
-                && bs.padding.left == zero
-                && bs.padding.right == zero
-                && bs.border_width.left == 0.0
-                && bs.border_width.right == 0.0
-                && children.iter().all(is_blank)
-        }
-        _ => false,
+        next = pending.pop();
     }
+    true
 }
 
 fn merge_decoration(base: TextDecoration, style: &ComputedStyle) -> TextDecoration {
     let bs = &style.box_style;
-    let line = bs.text_decoration_line;
+    let line = bs.paint.text_decoration_line;
     if line.is_none() {
         return base;
     }
@@ -240,15 +286,23 @@ fn merge_decoration(base: TextDecoration, style: &ComputedStyle) -> TextDecorati
         underline: base.underline || line.underline,
         overline: base.overline || line.overline,
         line_through: base.line_through || line.line_through,
-        color: bs.text_decoration_color.unwrap_or(style.inherited.color),
-        style: bs.text_decoration_style,
-        thickness: bs.text_decoration_thickness.as_ref().map(|t| t.resolve(style.inherited.font_size)),
-        underline_offset: bs.text_underline_offset,
+        color: bs.paint.text_decoration_color.unwrap_or(style.inherited.color),
+        style: bs.paint.text_decoration_style,
+        thickness: bs.paint.text_decoration_thickness.as_ref().map(|t| t.resolve(style.inherited.font_size)),
+        underline_offset: bs.paint.text_underline_offset,
     }
 }
 
-pub(crate) struct TreeBuilder {
+pub(crate) struct TreeBuilder<'p, 'tree> {
+    quirks: bool,
+    worklet: Option<&'tree dyn crate::custom_layout::LayoutWorklet>,
+    counters: Option<&'tree crate::reversed_counters::DeferredCounters<'tree>>,
+    scrollbars: &'p mut crate::scrollbars::Plan,
+    plan: Option<&'p mut crate::frag_cache::Plan>,
+    context_children: crate::transform_3d::ContextChildren,
+    pub(crate) deferred: crate::box_tree_anon::DeferredLayout,
     next_order: u32,
+    named_scopes: crate::anchor_pos::NamedScopes,
     /// Number of enclosing inline boxes that will wrap a block split out of this flow.
     ib_wrap_depth: u32,
     /// The `::first-letter` style of the nearest block container whose first
@@ -263,6 +317,10 @@ pub(crate) struct TreeBuilder {
     inline_fixed_cb: Option<LayoutNodeId>,
     /// True while building box-tree children of a `<fieldset>` before a rendered `<legend>` is found.
     in_fieldset: bool,
+    /// Under a box that skips its contents (`content-visibility: hidden`).
+    in_skipped: bool,
+    /// Some box has a `::first-line` style.
+    has_first_line: bool,
 }
 
 /// A pending `::first-letter`: its style and the style of the block it belongs to.
@@ -272,15 +330,85 @@ struct Letter {
     block: Arc<ComputedStyle>,
 }
 
-impl TreeBuilder {
+/// A suspended input element. Traversal holds one frame per ancestor,
+/// independent of the number of unvisited siblings.
+struct BuildFrame<'a> {
+    remaining: &'a [LayoutInputNode],
+    style: Arc<ComputedStyle>,
+    decoration: TextDecoration,
+    items: bool,
+    kids: Vec<Built<'a>>,
+    scoped: bool,
+    finish: Finish<'a>,
+}
+
+enum Finish<'a> {
+    Contents,
+    ColumnGroup { id: LayoutNodeId, order: u32, span: u16, depth: u32 },
+    Element {
+        id: LayoutNodeId,
+        tag: &'a str,
+        table_span: crate::TableSpan,
+        empty: bool,
+        marker: Option<&'a MarkerInput>,
+        display: Display,
+        order: u32,
+        worklet: Option<&'a dyn crate::custom_layout::LayoutWorklet>,
+        atomic: bool,
+        block_container: bool,
+        blockified: bool,
+        inline_level: bool,
+        isolated: bool,
+        wrap_ib: bool,
+        is_rendered_legend: bool,
+        own_inline_cb: Option<LayoutNodeId>,
+        saved_inline_abs: Option<LayoutNodeId>,
+        saved_inline_fixed: Option<LayoutNodeId>,
+        saved_ib_wrap_depth: u32,
+        saved_in_fieldset: bool,
+        saved_in_skipped: bool,
+        outer: Option<(Letter, LetterPhase)>,
+        before: Option<(Letter, LetterPhase)>,
+    },
+}
+
+impl<'tree> TreeBuilder<'_, 'tree> {
     pub(crate) fn order(&mut self) -> u32 {
         self.next_order += 1;
         self.next_order
     }
 
-    /// Appends the boxes `node` generates to `out`. `decoration` is what the
-    /// parent propagates to its text.
-    fn build_node<'a>(
+    fn build<'a>(&mut self, root: &'a LayoutInputNode, style: Arc<ComputedStyle>) -> Vec<Built<'a>> where 'tree: 'a {
+        let mut stack = vec![BuildFrame {
+            remaining: std::slice::from_ref(root), style, decoration: TextDecoration::default(),
+            items: false, kids: Vec::new(), scoped: false, finish: Finish::Contents,
+        }];
+        loop {
+            let is_root = stack.len() == 1;
+            let parent = stack.last_mut().unwrap();
+            if let Some((child, rest)) = parent.remaining.split_first() {
+                parent.remaining = rest;
+                let scoped = matches!(child, LayoutInputNode::Element { style, .. }
+                    if self.named_scopes.enter(style, self.next_order + 1));
+                if let Some(frame) = self.append_boxes(child, &parent.style, parent.decoration,
+                    is_root, parent.items, &mut parent.kids, scoped)
+                {
+                    stack.push(frame);
+                } else if scoped {
+                    self.named_scopes.leave(self.next_order);
+                }
+            } else {
+                let frame = stack.pop().unwrap();
+                let is_root = stack.len() == 1;
+                let Some(parent) = stack.last_mut() else { return frame.kids };
+                let scoped = frame.scoped;
+                self.finish_boxes(frame, &parent.style, is_root, &mut parent.kids);
+                if scoped { self.named_scopes.leave(self.next_order); }
+            }
+        }
+    }
+
+    fn append_boxes<'a>(
         &mut self,
         node: &'a LayoutInputNode,
         parent_style: &Arc<ComputedStyle>,
@@ -288,11 +416,13 @@ impl TreeBuilder {
         is_root: bool,
         container_item: bool,
         out: &mut Vec<Built<'a>>,
-    ) {
-        let (id, tag, style, children, intrinsic_size, natural, image, svg, canvas, video, form, table_span, marker) = match node {
+        scoped: bool,
+    ) -> Option<BuildFrame<'a>> where 'tree: 'a {
+        let (id, tag, style, children, replaced, table_span, marker) = match node {
             LayoutInputNode::Text { id, text } => {
+                let text = self.counters.and_then(|c| c.text(*id)).unwrap_or(text);
                 if self.letter.is_some() && self.first_letter(text, *id, parent_style, decoration, out) {
-                    return;
+                    return None;
                 }
                 if !text.is_empty() {
                     out.push(Built::Text {
@@ -302,63 +432,88 @@ impl TreeBuilder {
                         decoration,
                     });
                 }
-                return;
+                return None;
             }
-            LayoutInputNode::Element {
-                id,
-                tag,
-                style,
-                children,
-                intrinsic_size,
-                natural,
-                image,
-                svg,
-                canvas,
-                video,
-                form, table_span,
-                marker,
-            } => (*id, tag, style, children, intrinsic_size, natural, image, svg, canvas, video, form, table_span, marker.as_ref()),
+            LayoutInputNode::Element { id, tag, style, children, replaced, table_span, marker } =>
+                (*id, tag, style, children, replaced, table_span, marker.as_deref()),
         };
         let bs = &style.box_style;
         let display = bs.display;
         if display == Display::None {
-            return;
+            return None;
         }
+        if bs.ext.as_deref().and_then(|e| e.extra(makepad_web_css::PropId::ScrollInitialTarget)) == Some("nearest") {
+            self.deferred.scroll_targets.push(id);
+        }
+        if display != Display::Contents && (bs.has_perspective() || bs.transform_style_preserve_3d()) {
+            self.context_children.record(id, children);
+        }
+        if makepad_web_css::CounterState::needs_count(style) {
+            if let Some(counters) = self.counters { counters.resolve(); }
+        }
+        let marker = marker.map(|m| self.counters.and_then(|c| c.marker(id)).unwrap_or(m));
         let is_fieldset = tag.eq_ignore_ascii_case("fieldset");
-        let mut style_val = style.clone();
+        let mut style_arc = if is_root {
+            parent_style.clone()
+        } else {
+            style.clone()
+        };
+        if is_root {
+            crate::apply_principal_writing_mode(node, &mut style_arc);
+        }
         if is_fieldset && crate::fieldset::is_fieldset_table_internal(display) {
-            style_val.box_style.display = Display::Block;
+            Arc::make_mut(&mut style_arc).box_style.display = Display::Block;
         }
-        if style_val.box_style.legacy_box && style_val.box_style.box_orient_vertical {
-            style_val.box_style.flex_direction = makepad_web_css::FlexDirection::Column;
+        if bs.misc.legacy_box && bs.misc.box_orient_vertical {
+            Arc::make_mut(&mut style_arc).box_style.flex_direction = makepad_web_css::FlexDirection::Column;
         }
-        let display = style_val.box_style.display;
+        let display = style_arc.box_style.display;
         if self.propagated_body == Some(id) {
+            let style_val = Arc::make_mut(&mut style_arc);
             style_val.box_style.overflow_x = Overflow::Visible;
             style_val.box_style.overflow_y = Overflow::Visible;
         }
-        let style_arc = Arc::new(style_val);
+        // A top-layer box leaves its ancestors' paint, so skipped contents have to hide it
+        // themselves (CSS Contain 2 §4): its own box, and everything inside it.
+        if self.in_skipped && bs.ext.as_deref().and_then(|e| e.extra(makepad_web_css::PropId::Overlay)) == Some("auto") {
+            let style_val = Arc::make_mut(&mut style_arc);
+            Arc::make_mut(&mut style_val.inherited).visibility = makepad_web_css::Visibility::Hidden;
+            style_val.box_style.ext.get_or_insert_with(Default::default)
+                .set_extra(makepad_web_css::PropId::ContentVisibility, Some("hidden".into()));
+        }
+        // The layout parent carries the current sample, including animation
+        // and any zoom inherited by the wrapper of a partial relayout.
+        let parent_zoom = if is_root { 1.0 } else { parent_style.inherited.effective_zoom() };
+        let zoom = ((parent_zoom * bs.zoom()) as f32).clamp(f32::MIN_POSITIVE, f32::MAX);
+        // An anonymous root for a partial layout already has the parent's
+        // used width and font. Preserve its inherited scale for the subtree.
+        if zoom != 1.0 || (!is_root && style.inherited.effective_zoom() as f32 != 1.0) {
+            Arc::make_mut(&mut style_arc).zoom_for_layout(zoom);
+        }
+        let style = style_arc.as_ref();
+        let bs = &style.box_style;
+        self.has_first_line |= style_arc.box_style.ext.as_ref().is_some_and(|e| e.first_line.is_some());
         if display == Display::Contents && !is_root {
             // CSS Display 3 Appendix B. These elements suppress their entire
             // subtree, including fallback children such as an object's text.
             if ["br", "wbr", "meter", "progress", "canvas", "embed", "object", "audio", "iframe",
                 "frame", "frameset", "img", "video", "input", "textarea", "select"]
                 .iter().any(|name| tag.eq_ignore_ascii_case(name)) {
-                return;
+                return None;
             }
-            for c in children {
-                self.build_node(c, &style_arc, merge_decoration(decoration, style), false, container_item, out);
-            }
-            return;
+            return Some(BuildFrame {
+                remaining: children, decoration: merge_decoration(decoration, style), style: style_arc,
+                items: container_item, kids: Vec::new(), scoped, finish: Finish::Contents,
+            });
         }
         if tag.eq_ignore_ascii_case("br") {
             self.letter = None;
             out.push(Built::Break(bs.clear));
-            return;
+            return None;
         }
         if tag.eq_ignore_ascii_case("wbr") {
             out.push(Built::Text { text: "\u{200B}", style: style_arc, id: Some(id), decoration });
-            return;
+            return None;
         }
         let out_of_flow = style.is_out_of_flow();
         let is_rendered_legend = self.in_fieldset
@@ -369,39 +524,63 @@ impl TreeBuilder {
             self.in_fieldset = false;
         }
         let blockified = is_root || container_item || out_of_flow || bs.float != Float::None || is_rendered_legend;
-        let content = if let Some(kind) = form {
-            Some(PaintContent::Form(kind.clone()))
-        } else if let Some(h) = video {
-            Some(PaintContent::Video(*h))
-        } else if let Some(h) = image {
-            Some(PaintContent::Image(*h))
-        } else if let Some(h) = svg {
-            Some(PaintContent::Svg(*h))
-        } else if let Some(h) = canvas {
-            Some(PaintContent::Canvas(*h))
-        } else if intrinsic_size.is_some() || natural.is_some() {
-            Some(PaintContent::Replaced)
-        } else {
-            None
-        };
+        // A list item keeps its marker and counter, but its principal box
+        // participates in the parent according to its outer and inner display.
+        let display = if !blockified && display == Display::ListItem {
+            match bs.ext.as_deref().and_then(|e| e.display_css) {
+                Some("inline list-item") => Display::Inline,
+                Some("inline flow-root list-item") => Display::InlineBlock,
+                _ => display,
+            }
+        } else { display };
+        let content = replaced.content_for(tag);
         let replaced_table_part = content.is_some() && matches!(display,
-            Display::TableCell | Display::TableRow | Display::TableRowGroup | Display::TableHeaderGroup
+            Display::TableCaption | Display::TableCell | Display::TableRow | Display::TableRowGroup | Display::TableHeaderGroup
                 | Display::TableFooterGroup | Display::TableColumn | Display::TableColumnGroup);
         let inline_level = !blockified && (display.is_inline_level() || replaced_table_part);
         if !inline_level && !out_of_flow && bs.float == Float::None && self.ib_wrap_depth > 0 {
             self.next_order += self.ib_wrap_depth;
         }
         let order = self.order();
+        // A CSS button or menulist lays out its label in the content box,
+        // sharing the text baseline and font metrics of an atomic inline.
+        if bs.paint.appearance_none {
+            use makepad_web_types::FormControlKind;
+            let label = match content.and_then(PaintContent::form) {
+                Some(FormControlKind::Select { selected_label }) if !bs.ext.as_ref().is_some_and(|e| e.select_listbox) => Some(selected_label),
+                Some(FormControlKind::Button { label, .. }) if
+                    bs.ext.as_ref().and_then(|e| e.extra(makepad_web_css::PropId::Appearance)) == Some("base") => Some(label),
+                _ => None,
+            };
+            if let Some(text) = label {
+                if inline_level { self.letter = None; }
+                let mut b = BoxNode::new(BoxKind::Block, style_arc.clone(), Some(id), order, inline_level);
+                b.inline_cb = match bs.position {
+                    Position::Absolute => self.inline_abs_cb,
+                    Position::Fixed => self.inline_fixed_cb,
+                    _ => None,
+                };
+                b.inline_content = true;
+                b.inline.push(InlineItem::Text {
+                    text, style: style_arc.clone(), node: None,
+                    decoration: merge_decoration(TextDecoration::default(), style),
+                });
+                out.push(Built::Box(b));
+                return None;
+            }
+        }
         if let Some(content) = content {
             if inline_level {
                 self.letter = None;
             }
-            let has_natural_ratio = !matches!(content, PaintContent::Form(_))
-                && !matches!(
-                    (&content, tag.to_ascii_lowercase().as_str()),
-                    (PaintContent::Replaced, "iframe" | "embed" | "object" | "svg" | "video")
-                );
-            let kind = BoxKind::Replaced(Replaced { intrinsic: *intrinsic_size, natural: *natural, content, has_natural_ratio });
+            let has_natural_ratio = !matches!(content, PaintContent::Form(_) | PaintContent::Frame)
+                && !(matches!(content, PaintContent::Replaced)
+                    && ["embed", "object", "svg", "video"].iter().any(|name| tag.eq_ignore_ascii_case(name)));
+            let intrinsic = replaced.intrinsic_size.map(|s| Size::new(s.width * zoom, s.height * zoom));
+            let natural = replaced.natural.map(|s| NaturalDims {
+                width: s.width.map(|v| v * zoom), height: s.height.map(|v| v * zoom), ratio: s.ratio,
+            });
+            let kind = BoxKind::Replaced(Replaced { intrinsic, natural, content: content.clone(), has_natural_ratio });
             let mut b = BoxNode::new(kind, style_arc.clone(), Some(id), order, inline_level);
             b.marker = marker;
             b.inline_cb = match bs.position {
@@ -414,7 +593,7 @@ impl TreeBuilder {
             } else {
                 out.push(Built::Box(b));
             }
-            return;
+            return None;
         }
         let atomic = display != Display::Inline
             || blockified
@@ -430,34 +609,25 @@ impl TreeBuilder {
         let own_decoration = merge_decoration(base, style);
         if matches!(display, Display::TableColumn | Display::TableColumnGroup) && !blockified {
             let span = table_span.cols.clamp(1, 1000);
-            let kind = if display == Display::TableColumnGroup {
-                BoxKind::TableColumnGroup { span }
-            } else {
-                BoxKind::TableColumn { span }
-            };
-            let mut b = BoxNode::new(kind, style_arc.clone(), Some(id), order, false);
             if display == Display::TableColumnGroup {
-                let mut kids = Vec::new();
-                let saved_ib_wrap_depth = std::mem::take(&mut self.ib_wrap_depth);
-                for c in children {
-                    self.build_node(c, &style_arc, own_decoration, false, false, &mut kids);
-                }
-                self.ib_wrap_depth = saved_ib_wrap_depth;
-                for k in kids {
-                    if let Built::Box(col) = k {
-                        if matches!(col.kind, BoxKind::TableColumn { .. }) {
-                            b.children.push(col);
-                        }
-                    }
-                }
+                let depth = std::mem::take(&mut self.ib_wrap_depth);
+                return Some(BuildFrame {
+                    remaining: children, decoration: own_decoration, style: style_arc,
+                    items: false, kids: Vec::new(), scoped, finish: Finish::ColumnGroup { id, order, span, depth },
+                });
             }
+            let b = BoxNode::new(BoxKind::TableColumn { span }, style_arc, Some(id), order, false);
             out.push(Built::Box(b));
-            return;
+            return None;
         }
 
         let mut kids = Vec::new();
-        let legacy_std_clamp = bs.legacy_box && bs.box_orient_vertical && bs.std_line_clamp.is_some();
-        let items = !legacy_std_clamp
+        let legacy_std_clamp = bs.misc.legacy_box && bs.misc.box_orient_vertical && bs.misc.std_line_clamp.is_some();
+        let custom = self.worklet.and_then(|scope| {
+            let name = bs.ext.as_ref()?.layout_name.as_deref()?;
+            Some((scope, scope.options(name)?))
+        });
+        let items = custom.is_some_and(|(_, options)| options.blockify) || !legacy_std_clamp
             && matches!(display, Display::Flex | Display::InlineFlex | Display::Grid | Display::InlineGrid);
         // A first letter is looked for along the first formatted line: through in-flow
         // blocks and inline boxes, not into a float, a positioned box or an atomic box,
@@ -474,8 +644,8 @@ impl TreeBuilder {
         let saved_inline_abs = self.inline_abs_cb;
         let saved_inline_fixed = self.inline_fixed_cb;
         let relpos = matches!(bs.position, Position::Relative | Position::Sticky);
-        let wrap_ib = !atomic && (relpos || bs.opacity < 1.0 || bs.z_index.is_some()
-            || !bs.filter.is_empty() || bs.isolation == makepad_web_css::Isolation::Isolate);
+        let wrap_ib = !atomic && (relpos || bs.fx.opacity < 1.0 || bs.pos.z_index.is_some()
+            || !bs.fx.filter.is_empty() || bs.fx.isolation == makepad_web_css::Isolation::Isolate);
         let saved_ib_wrap_depth = self.ib_wrap_depth;
         if wrap_ib {
             self.ib_wrap_depth += 1;
@@ -483,8 +653,8 @@ impl TreeBuilder {
             self.ib_wrap_depth = 0;
         }
         if !atomic {
-            let filter_cb = !bs.filter.is_empty() || !bs.backdrop_filter.is_empty() || bs.will_change(true);
-            if bs.position != Position::Static || filter_cb {
+            let filter_cb = !bs.fx.filter.is_empty() || !bs.fx.backdrop_filter.is_empty() || bs.will_change_filter();
+            if bs.positioned_containing_block() || filter_cb {
                 self.inline_abs_cb = Some(id);
             }
             if filter_cb {
@@ -494,7 +664,7 @@ impl TreeBuilder {
             if bs.establishes_abs_cb() {
                 self.inline_abs_cb = None;
                 self.inline_fixed_cb = None;
-            } else if bs.position != Position::Static {
+            } else if bs.positioned_containing_block() {
                 self.inline_abs_cb = None;
             }
         }
@@ -502,14 +672,64 @@ impl TreeBuilder {
         let before = if own.is_some() { std::mem::replace(&mut self.letter, own.clone().map(|s| (Letter { style: s, block: style_arc.clone() }, LetterPhase::Start))) } else { None };
         let saved_in_fieldset = self.in_fieldset;
         self.in_fieldset = is_fieldset;
-        for c in children {
-            self.build_node(c, &style_arc, own_decoration, false, items, &mut kids);
+        let saved_in_skipped = self.in_skipped;
+        self.in_skipped |= display != Display::Inline && style_arc.box_style.skips_contents()
+            && !style_arc.box_style.ext.as_ref().is_some_and(|e| e.auto_offscreen);
+        // A non-atomic inline always puts its marker inside (CSS Lists 3 §3.5).
+        let inside = marker.filter(|_| !atomic || style_arc.inherited.ext.as_deref()
+            .and_then(|e| e.extra(makepad_web_css::PropId::ListStylePosition)) == Some("inside"));
+        let marker = if inside.is_some() { None } else { marker };
+        if let Some(inside) = inside {
+            kids.push(self.inside_marker(inside, &style_arc));
         }
+        let skip = self.plan.as_ref().and_then(|plan| plan.get(&id)).filter(|c| c.skip);
+        let remaining = if let Some(candidate) = skip {
+            self.next_order += candidate.orders;
+            &[][..]
+        } else { children.as_slice() };
+        Some(BuildFrame {
+            remaining, decoration: own_decoration, style: style_arc, items, kids, scoped,
+            finish: Finish::Element {
+                id, tag, table_span: *table_span, empty: children.is_empty(), marker, display, order,
+                worklet: custom.map(|(scope, _)| scope), atomic, block_container, blockified, inline_level,
+                isolated, wrap_ib, is_rendered_legend, own_inline_cb, saved_inline_abs, saved_inline_fixed,
+                saved_ib_wrap_depth, saved_in_fieldset, saved_in_skipped, outer, before,
+            },
+        })
+    }
+
+    fn finish_boxes<'a>(&mut self, frame: BuildFrame<'a>, parent_style: &ComputedStyle,
+        is_root: bool, out: &mut Vec<Built<'a>>) where 'tree: 'a {
+        let BuildFrame { style: style_arc, decoration: own_decoration, mut kids, finish, .. } = frame;
+        let Finish::Element {
+            id, tag, table_span, empty, marker, display, order, worklet, atomic, block_container, blockified,
+            inline_level, isolated, wrap_ib, is_rendered_legend, own_inline_cb, saved_inline_abs, saved_inline_fixed,
+            saved_ib_wrap_depth, saved_in_fieldset, saved_in_skipped, outer, before,
+        } = finish else {
+            if let Finish::ColumnGroup { id, order, span, depth } = finish {
+                self.ib_wrap_depth = depth;
+                let mut b = BoxNode::new(BoxKind::TableColumnGroup { span }, style_arc, Some(id), order, false);
+                for k in kids {
+                    if let Built::Box(col) = k {
+                        if matches!(col.kind, BoxKind::TableColumn { .. }) { b.children.push(col); }
+                    }
+                }
+                out.push(Built::Box(b));
+            } else {
+                out.append(&mut kids);
+            }
+            return;
+        };
+        let bs = &style_arc.box_style;
+        let is_fieldset = tag.eq_ignore_ascii_case("fieldset");
+        let out_of_flow = style_arc.is_out_of_flow();
+        let legacy_std_clamp = bs.misc.legacy_box && bs.misc.box_orient_vertical && bs.misc.std_line_clamp.is_some();
         self.in_fieldset = saved_in_fieldset;
+        self.in_skipped = saved_in_skipped;
         self.inline_abs_cb = saved_inline_abs;
         self.inline_fixed_cb = saved_inline_fixed;
         self.ib_wrap_depth = saved_ib_wrap_depth;
-        if own.is_some() && self.letter.is_some() {
+        if atomic && block_container && bs.first_letter.is_some() && self.letter.is_some() {
             // No text in this block: the letter of the block around it is still to come.
             let begun = self.letter.as_ref().is_some_and(|(_, phase)| *phase != LetterPhase::Start);
             self.letter = if begun { None } else { before };
@@ -517,7 +737,15 @@ impl TreeBuilder {
         if isolated {
             self.letter = if out_of_flow || bs.float != Float::None { outer } else { None };
         }
+        // A block in flow takes the place of the first formatted line, with text or without.
+        if atomic && block_container && !out_of_flow && bs.float == Float::None
+            && matches!(display, Display::Block | Display::FlowRoot | Display::ListItem)
+            && self.letter.as_ref().is_some_and(|(_, phase)| *phase == LetterPhase::Start)
+        {
+            self.letter = None;
+        }
 
+        kids = crate::ruby::fixup(self, &style_arc, kids);
         if !atomic {
             if tag.eq_ignore_ascii_case("bdi") {
                 let open = if style_arc.inherited.direction == makepad_web_css::Direction::Rtl { "\u{2067}" } else { "\u{2066}" };
@@ -548,11 +776,12 @@ impl TreeBuilder {
             for k in kids {
                 if is_block_level(&k) {
                     let piece_style = split_inline_style(&style_arc, is_first, false);
-                    let run_has_content = run.iter().any(|r| !is_blank(r));
                     let emit_before = if sticky {
-                        run_has_content || (is_first && has_inline_edge(&piece_style))
+                        run.iter().any(|r| !is_blank(r)) || (is_first && has_inline_edge(&piece_style))
                     } else {
-                        !run.is_empty() || (is_first && (has_inline_edge(&piece_style) || relpos))
+                        // The first and last inline fragments exist even when
+                        // the block is the inline's only child (CSS 2 §9.2.1.1).
+                        is_first || !run.is_empty()
                     };
                     if emit_before {
                         out.push(Built::Inline {
@@ -581,8 +810,8 @@ impl TreeBuilder {
                         };
                         let mut wrap_style = style_arc.anonymous_block();
                         let (wbs, sbs) = (&mut wrap_style.box_style, &style_arc.box_style);
-                        (wbs.position, wbs.inset, wbs.z_index, wbs.opacity) = (sbs.position, sbs.inset.clone(), sbs.z_index, sbs.opacity);
-                        (wbs.filter, wbs.isolation) = (sbs.filter.clone(), sbs.isolation);
+                        (wbs.position, wbs.pos_mut().inset, wbs.pos_mut().z_index, wbs.fx_mut().opacity) = (sbs.position, sbs.pos.inset.clone(), sbs.pos.z_index, sbs.fx.opacity);
+                        (wbs.fx_mut().filter, wbs.fx_mut().isolation) = (sbs.fx.filter.clone(), sbs.fx.isolation);
                         let wrap_id = give_wrap_id.then_some(id);
                         // Unwinding nested inlines consumes the reserved slots from the inside out.
                         debug_assert!(blk.order > 0, "IB-split block must reserve a unique wrapper order slot");
@@ -591,6 +820,8 @@ impl TreeBuilder {
                         wrap.children.push(blk);
                         out.push(Built::Box(wrap));
                     } else {
+                        let mut k = k;
+                        if let Built::Box(blk) = &mut k { blk.inline_parent = true }
                         out.push(k);
                     }
                 } else {
@@ -598,7 +829,7 @@ impl TreeBuilder {
                 }
             }
             let end_style = split_inline_style(&style_arc, false, true);
-            if !run.is_empty() || has_inline_edge(&end_style) {
+            if !sticky || !run.is_empty() || has_inline_edge(&end_style) {
                 out.push(Built::Inline { style: end_style, id: Some(id), order, children: run });
             }
             return;
@@ -626,21 +857,69 @@ impl TreeBuilder {
             Display::TableColumn => BoxKind::TableColumn { span: table_span.cols.clamp(1, 1000) },
             Display::TableRowGroup | Display::TableHeaderGroup | Display::TableFooterGroup => BoxKind::TableRowGroup,
             Display::TableRow => BoxKind::TableRow,
-            Display::TableCell => BoxKind::TableCell { colspan: table_span.cols.clamp(1, 1000), rowspan: table_span.rows.min(1000) },
+            Display::TableCell => BoxKind::TableCell { colspan: table_span.cols.clamp(1, 1000), rowspan: table_span.rows.min(65_534) },
             Display::TableCaption => BoxKind::TableCaption,
             _ => BoxKind::Block,
         };
         let mut b = BoxNode::new(kind, style_arc, Some(id), order, inline_level);
+        b.worklet = worklet;
+        if self.quirks && !out_of_flow && !inline_level && matches!(b.kind, BoxKind::Block)
+            && parent_style.box_style.display != Display::TableCell
+            && matches!(b.style.box_style.height, makepad_web_css::LengthOrAuto::Auto)
+        {
+            b.height_quirk = true;
+            b.quirky_body = tag.eq_ignore_ascii_case("body");
+        }
+        if !is_root && b.style.box_style.is_scroll_container() {
+            b.gutters = self.scrollbars.reserve(Some(id), &b.style, None);
+        }
         b.marker = marker;
         b.inline_cb = own_inline_cb;
         b.is_rendered_legend = is_rendered_legend;
+        b.is_textarea = tag.eq_ignore_ascii_case("textarea");
+        // Only a requested first baseline needs the empty editor's line strut.
+        // The default synthesized baseline leaves its intrinsic size to cols/rows.
+        if b.is_textarea && empty && kids.is_empty() && matches!(b.kind, BoxKind::Block)
+            && crate::ifc::inline_align::baseline_source(&b) == Some(true)
+        {
+            kids.push(Built::Break(makepad_web_css::Clear::None));
+        }
         if is_fieldset {
             crate::fieldset::assemble_fieldset(self, &mut b, kids, legacy_std_clamp);
         } else {
             self.finish_children(&mut b, kids);
         }
         if crate::multicol::is_multicol(&b) { lift_spanners(&mut b); }
+        if let Some(candidate) = self.plan.as_mut().and_then(|plan| plan.get_mut(&id)) {
+            candidate.orders = self.next_order - order;
+        }
         out.push(Built::Box(b));
+    }
+
+    /// The inline box of an `inside` marker. The counter's suffix is a space, a string or
+    /// `content` marker its own text alone.
+    fn inside_marker<'a>(&mut self, marker: &'a MarkerInput, item: &Arc<ComputedStyle>) -> Built<'a> {
+        let mut style = marker.style.as_deref().cloned().unwrap_or_else(|| item.anonymous_block());
+        style.box_style.display = Display::Inline;
+        // The suffix collapses with the item's own leading space; a marker string is `pre`
+        // (CSS Lists 3 §3.1).
+        let mut suffix = style.clone();
+        Arc::make_mut(&mut suffix.inherited).white_space = WhiteSpace::Normal;
+        if marker.style.is_none() {
+            // With no author marker rule the cascade skips the UA-only pseudo.
+            // Isolate its inline box so punctuation stays with the counter.
+            let ext = style.box_style.ext.get_or_insert_with(Default::default);
+            ext.is_marker = true;
+            ext.set_extra(makepad_web_css::PropId::UnicodeBidi, Some("isolate".into()));
+            Arc::make_mut(&mut style.inherited).white_space = WhiteSpace::Pre;
+        }
+        let (style, suffix) = (Arc::new(style), Arc::new(suffix));
+        let text = |text, style: &Arc<ComputedStyle>| Built::Text { text, style: style.clone(), id: None, decoration: TextDecoration::default() };
+        let mut children = vec![text(&marker.text, &style)];
+        if !marker.from_content {
+            children.push(text(" ", &suffix));
+        }
+        Built::Inline { style: style.clone(), id: None, order: self.order(), children }
     }
 
     /// Splits the pending `::first-letter` off `text`: an inline box (or a float) around
@@ -650,7 +929,15 @@ impl TreeBuilder {
         out: &mut Vec<Built<'a>>,
     ) -> bool {
         let Some((letter, phase)) = self.letter.take() else { return false };
-        let Some((start, end, next)) = first_letter_range(text, phase) else {
+        // A preserved newline ahead of any letter ends the first formatted line, empty.
+        if phase == LetterPhase::Start && parent_style.inherited.white_space.preserves_newlines()
+            && text[..text.len() - text.trim_start().len()].contains('\n')
+        {
+            return false;
+        }
+        let primary = parent_style.inherited.lang().unwrap_or("").split('-').next();
+        let dutch = primary.is_some_and(|tag| tag.eq_ignore_ascii_case("nl"));
+        let Some((start, end, next)) = first_letter_range(text, phase, dutch) else {
             self.letter = Some((letter, phase));
             return false;
         };
@@ -666,16 +953,22 @@ impl TreeBuilder {
             Arc::new(ComputedStyle { inherited: Arc::new(inherited), ..(*letter.style).clone() })
         };
         let plain = |text: &'a str| Built::Text { text, style: parent_style.clone(), id: Some(id), decoration };
-        if start > 0 {
+        let floating = style.box_style.float != Float::None && !style.is_out_of_flow();
+        // Preserved indentation is enclosed by an initial letter's background
+        // and exclusion, while keeping the paragraph's font and tab stops.
+        let indent = start > 0 && floating && style.is_initial_letter()
+            && !parent_style.inherited.white_space.collapses_spaces();
+        if start > 0 && !indent {
             out.push(plain(&text[..start]));
         }
         let letter =
             Built::Text { text: &text[start..end], style: style.clone(), id: Some(id), decoration: merge_decoration(decoration, &style) };
         let order = self.order();
-        if style.box_style.float != Float::None && !style.is_out_of_flow() {
+        if floating {
             let mut b = BoxNode::new(BoxKind::Block, style, None, order, false);
             b.inline_content = true;
-            flatten_inline(vec![letter], &mut b.inline);
+            let contents = if indent { vec![plain(&text[..start]), letter] } else { vec![letter] };
+            flatten_inline(contents, &mut b.inline);
             out.push(Built::Box(b));
         } else {
             out.push(Built::Inline { style, id: None, order, children: vec![letter] });
@@ -687,45 +980,70 @@ impl TreeBuilder {
     }
 
 }
-/// Marks any box whose subtree contains a box using block-axis `stretch`, because
-/// `bfc_floats` mutates `stretch_adjoin` on in-flow block children during layout.
-fn mark_stretch_adjoin_deps(b: &mut BoxNode<'_>) -> bool {
-    let bs = &b.style.box_style;
-    let own_stretch = [&bs.height, &bs.min_height, &bs.max_height]
-        .iter()
-        .any(|v| matches!(v, makepad_web_css::LengthOrAuto::Stretch(None)))
-        || bs.ext.as_deref().is_some_and(|e| {
-            [makepad_web_css::PropId::Height, makepad_web_css::PropId::MinHeight, makepad_web_css::PropId::MaxHeight]
-                .iter()
-                .any(|&p| e.extra(p).is_some_and(|css| css.contains("stretch")))
-        });
-    let mut child_dep = false;
-    for c in &mut b.children {
-        child_dep |= mark_stretch_adjoin_deps(c);
+/// Marks any box whose subtree contains a box sized by `stretch`, because block
+/// layout mutates `stretch_adjoin` on in-flow block children.
+fn mark_stretch_adjoin_deps(root: &mut BoxNode<'_>) {
+    enum Step<'a, 'tree> {
+        Enter(&'a mut BoxNode<'tree>),
+        Leave(&'a mut bool, bool),
     }
-    for item in &mut b.inline {
-        match item {
-            InlineItem::Float(c) | InlineItem::Atomic(c) | InlineItem::OutOfFlow(c) => {
-                child_dep |= mark_stretch_adjoin_deps(c);
+    let mut stack = vec![Step::Enter(root)];
+    let mut stretch = false;
+    while let Some(step) = stack.pop() {
+        let b = match step {
+            Step::Leave(child_dep, outer) => {
+                *child_dep = stretch;
+                stretch |= outer;
+                continue;
             }
-            _ => {}
+            Step::Enter(b) => b,
+        };
+        let bs = &b.style.box_style;
+        let own_stretch = [&bs.height, &bs.limits.min_height, &bs.limits.max_height,
+            &bs.width, &bs.limits.min_width, &bs.limits.max_width]
+            .iter()
+            .any(|v| matches!(v, makepad_web_css::LengthOrAuto::Stretch(None)))
+            || bs.ext.as_deref().is_some_and(|e| {
+                [makepad_web_css::PropId::Height, makepad_web_css::PropId::MinHeight, makepad_web_css::PropId::MaxHeight,
+                    makepad_web_css::PropId::Width, makepad_web_css::PropId::MinWidth, makepad_web_css::PropId::MaxWidth]
+                    .iter()
+                    .any(|&p| e.extra(p).is_some_and(|css| css.contains("stretch")))
+            });
+        stack.push(Step::Leave(&mut b.has_stretch_adjoin_dep, stretch || own_stretch));
+        stretch = false;
+        for c in b.children.iter_mut().chain(b.inline.iter_mut().filter_map(|item| match item {
+            InlineItem::Float(c) | InlineItem::Atomic(c) | InlineItem::OutOfFlow(c) => Some(c),
+            _ => None,
+        })) {
+            b.has_exclusions |= c.is_out_of_flow() && c.style.box_style.ext.as_ref()
+                .and_then(|e| e.extra(makepad_web_css::PropId::WrapFlow)).is_some();
+            stack.push(Step::Enter(c));
         }
     }
-    b.has_stretch_adjoin_dep = child_dep;
-    own_stretch || child_dep
 }
 
 /// Builds the box tree; `None` when the root generates no box.
+#[cfg(test)]
 pub(crate) fn build_box_tree(root: &LayoutInputNode) -> Option<BoxNode<'_>> {
+    build_planned(root, None, None, &mut Default::default(), None).map(|(root, ..)| root)
+}
+
+pub(crate) fn build_planned<'a>(root: &'a LayoutInputNode, plan: Option<&mut crate::frag_cache::Plan>,
+    counters: Option<&'a crate::reversed_counters::DeferredCounters<'a>>, scrollbars: &mut crate::scrollbars::Plan,
+    worklet: Option<&'a dyn crate::custom_layout::LayoutWorklet>)
+    -> Option<(BoxNode<'a>, crate::anchor_pos::NamedScopes, crate::transform_3d::ContextChildren,
+        crate::box_tree_anon::DeferredLayout, usize)> {
     let propagated_body = crate::propagated_body(root);
-    let mut builder = TreeBuilder { next_order: 0, ib_wrap_depth: 0, letter: None, propagated_body,
-        inline_abs_cb: None, inline_fixed_cb: None, in_fieldset: false };
-    let root_style = Arc::new(match root {
+    let quirks = matches!(root, LayoutInputNode::Element { style, .. }
+        if style.box_style.ext.as_ref().is_some_and(|e| e.quirks_root));
+    let mut builder = TreeBuilder { plan, counters, scrollbars, worklet, quirks, context_children: Default::default(), named_scopes: Default::default(), next_order: 0, ib_wrap_depth: 0, letter: None, propagated_body,
+        inline_abs_cb: None, inline_fixed_cb: None, in_fieldset: false, in_skipped: false,
+        has_first_line: false, deferred: Default::default() };
+    let root_style = match root {
         LayoutInputNode::Element { style, .. } => style.clone(),
-        LayoutInputNode::Text { .. } => ComputedStyle::default(),
-    });
-    let mut out = Vec::new();
-    builder.build_node(root, &root_style, TextDecoration::default(), true, false, &mut out);
+        LayoutInputNode::Text { .. } => Arc::new(ComputedStyle::default()),
+    };
+    let mut out = builder.build(root, root_style.clone());
     if out.is_empty() {
         return None;
     }
@@ -741,17 +1059,23 @@ pub(crate) fn build_box_tree(root: &LayoutInputNode) -> Option<BoxNode<'_>> {
         builder.finish_block_children(&mut anon, out);
         anon
     };
+    if builder.has_first_line {
+        crate::first_line_descend::descend(&mut root_box);
+    }
     mark_stretch_adjoin_deps(&mut root_box);
-    Some(root_box)
+    Some((root_box, builder.named_scopes, builder.context_children, builder.deferred, builder.next_order as usize))
 }
 
 
 /// Split the intervening in-flow block ancestors around a nested spanner.
-/// An independent formatting context is a boundary for spanner discovery.
+/// An independent formatting context is a boundary for spanner discovery, and so is a
+/// containing block for fixed-position boxes. The margin, border and padding at a side
+/// of a split box stay with the piece that holds that side (CSS Multicol 1 §spanning).
 fn lift_spanners(parent: &mut BoxNode<'_>) {
     fn split<'a>(mut block: BoxNode<'a>, output: &mut Vec<BoxNode<'a>>) {
         if block.children.is_empty() || block.is_out_of_flow() || block.inline_level
             || !matches!(block.kind, BoxKind::Block) || crate::bfc::independent_box(&block)
+            || block.style.box_style.establishes_abs_cb()
             || crate::multicol::spanner(&block) {
             output.push(block);
             return
@@ -763,26 +1087,140 @@ fn lift_spanners(parent: &mut BoxNode<'_>) {
             output.push(block);
             return
         }
+        let sliced = !block.style.inherited.writing_mode().is_vertical()
+            && !block.style.box_style.clones_decorations();
+        let (start, end) = (edge_takes_room(&block.style, 0), edge_takes_room(&block.style, 2));
         let mut continuation = false;
         for kid in kids {
             if crate::multicol::spanner(&kid) {
-                if !block.children.is_empty() {
-                    let mut before = BoxNode::new(BoxKind::Block, block.style.clone(), block.id, block.order, false);
+                // A first piece with a border or padding to show holds it even when empty.
+                if !block.children.is_empty() || (!continuation && start) {
+                    let mut style = block.style.clone();
+                    if sliced {
+                        if continuation { drop_edge(&mut style, 0); }
+                        drop_edge(&mut style, 2);
+                    }
+                    let mut before = BoxNode::new(BoxKind::Block, style, block.id, block.order, false);
                     before.children = std::mem::take(&mut block.children);
                     before.marker = block.marker.take();
                     before.is_ib_rel_wrapper = block.is_ib_rel_wrapper;
+                    before.first_formatted_line = !continuation;
                     output.push(before);
                     continuation = true;
                 }
                 output.push(kid);
             } else { block.children.push(kid); }
         }
-        if !block.children.is_empty() {
-            if continuation { block.first_formatted_line = false; }
+        // What is left of a given height follows the last spanner.
+        if !block.children.is_empty() || end || !block.style.box_style.height.is_auto() {
+            if continuation {
+                block.first_formatted_line = false;
+                if sliced { drop_edge(&mut block.style, 0); }
+            }
             output.push(block);
         }
     }
     let mut kids = Vec::new();
     for child in std::mem::take(&mut parent.children) { split(child,&mut kids); }
     parent.children = kids;
+}
+
+/// Whether a physical side has a border or padding.
+pub(crate) fn edge_takes_room(style: &ComputedStyle, side: usize) -> bool {
+    let bs = &style.box_style;
+    let w = bs.border_width;
+    *bs.padding.side(side) != LengthPercentage::ZERO || [w.top, w.right, w.bottom, w.left][side] != 0.0
+}
+
+/// Removes the margin, border and padding of one side, as at a break.
+pub(crate) fn drop_edge(style: &mut Arc<ComputedStyle>, side: usize) {
+    let bs = &mut Arc::make_mut(style).box_style;
+    *bs.margin.side_mut(side) = makepad_web_css::LengthOrAuto::px(0.0);
+    *bs.padding.side_mut(side) = LengthPercentage::ZERO;
+    let w = &mut bs.border_width;
+    *[&mut w.top, &mut w.right, &mut w.bottom, &mut w.left][side] = 0.0;
+    bs.paint_mut().border_style[side] = makepad_web_types::BorderStyle::None;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{compute_layout, compute_layout_with_cache};
+    use makepad_web_css::LengthOrAuto;
+    use makepad_web_types::FixedTextMeasurer;
+
+    #[test]
+    fn unchanged_boxes_share_the_style_allocation_and_mutations_detach() {
+        let mut style = ComputedStyle::default();
+        style.box_style.display = Display::Block;
+        let shared = Arc::new(style);
+        let mut input = LayoutInputNode::element(1, "div", (*shared).clone(), vec![]);
+        if let LayoutInputNode::Element { style, .. } = &mut input {
+            *style = shared.clone();
+        }
+        let owners = Arc::strong_count(&shared);
+        let tree = build_box_tree(&input).unwrap();
+        let refs = Arc::strong_count(&shared) - owners;
+        let allocations = usize::from(!Arc::ptr_eq(&tree.style, &shared));
+        eprintln!("boxes=1 retained_style_refs={refs} new_style_allocations={allocations}");
+        assert_eq!((refs, allocations), (1, 0));
+        drop(tree);
+        assert_eq!(Arc::strong_count(&shared), owners);
+        if let LayoutInputNode::Element { style, .. } = &mut input {
+            Arc::make_mut(style).box_style.width = LengthOrAuto::px(55.);
+        }
+        let tree = build_box_tree(&input).unwrap();
+        assert_eq!(tree.style.box_style.width, LengthOrAuto::px(55.));
+        assert!(!Arc::ptr_eq(&tree.style, &shared));
+        assert!(shared.box_style.width.is_auto());
+    }
+
+    #[test]
+    fn deep_block_flow_preserves_every_padding_edge_and_the_leaf() {
+        let depth = 5_000;
+        let mut style = ComputedStyle::default();
+        style.box_style.display = Display::Block;
+        let mut leaf = style.clone();
+        leaf.box_style.height = LengthOrAuto::px(7.);
+        let mut node = LayoutInputNode::element(depth, "div", leaf, vec![]);
+        style.box_style.padding.top = LengthPercentage::Px(1.);
+        for id in (0..depth).rev() {
+            node = LayoutInputNode::element(id, "div", style.clone(), vec![node]);
+        }
+        let viewport = Size::new(300., 200.);
+        let (tree, _) = compute_layout_with_cache(&node, viewport, &mut FixedTextMeasurer, None);
+        assert_eq!(tree.nodes.len(), depth as usize + 1);
+        assert_eq!(tree.nodes[0].border_box.height, depth as f32 + 7.);
+        assert_eq!(tree.find(LayoutNodeId(depth)).unwrap().border_box.y, depth as f32);
+        let full = compute_layout(&node, viewport, &mut FixedTextMeasurer);
+        assert!(tree == full);
+    }
+
+    #[test]
+    fn deep_independent_blocks_keep_their_fragment_cache_entries() {
+        use makepad_web_css::Overflow;
+        let depth = 2_000;
+        let mut style = ComputedStyle::default().anonymous_block();
+        style.box_style.display = Display::FlowRoot;
+        let mut clipped = ComputedStyle::default().anonymous_block();
+        clipped.box_style.overflow_x = Overflow::Hidden;
+        clipped.box_style.overflow_y = Overflow::Hidden;
+        let mut leaf = style.clone();
+        leaf.box_style.height = LengthOrAuto::px(17.);
+        let mut input = LayoutInputNode::element(depth, "div", leaf, vec![]);
+        for id in (0..depth).rev() {
+            let s = if id % 2 == 0 { &style } else { &clipped };
+            input = LayoutInputNode::element(id, "div", s.clone(), vec![input]);
+        }
+        let viewport = Size::new(300., 200.);
+        let (tree, cache) = compute_layout_with_cache(&input, viewport, &mut FixedTextMeasurer, None);
+        assert_eq!(tree.nodes.len(), depth as usize + 1);
+        assert_eq!(tree.nodes[0].border_box.height, 17.);
+        assert!(cache.contains(LayoutNodeId(depth - 1)));
+        let dirty = [LayoutNodeId(depth - 2)].into_iter().collect();
+        let prev = crate::PrevLayout { tree: &tree, cache: &cache, dirty_nodes: &dirty };
+        let (next, cache) = compute_layout_with_cache(&input, viewport, &mut FixedTextMeasurer, Some(prev));
+        assert!(cache.reused(LayoutNodeId(depth - 1)));
+        assert!(next == tree);
+    }
 }

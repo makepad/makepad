@@ -1,7 +1,7 @@
 #![forbid(unsafe_code)]
 
 use makepad_web_paint::{rasterize_display_list, SoftwareResources};
-use makepad_web_types::{BorderRadii, Color, DisplayItem, DisplayList, Point, Rect, Size};
+use makepad_web_types::{BorderRadii, BoxShadowData, Color, DisplayItem, DisplayList, Point, Rect, Size};
 
 #[test]
 fn shadow_spread_radius_uses_coverage_ratio() {
@@ -11,8 +11,9 @@ fn shadow_spread_radius_uses_coverage_ratio() {
         content_size: Size::ZERO,
         background: Color::WHITE,
         items: vec![item],
+        ..Default::default()
     }, &SoftwareResources::default());
-    let draw_shadow = |width, radii| draw(DisplayItem::BoxShadow {
+    let draw_shadow = |width, radii| draw(DisplayItem::from(BoxShadowData {
         rect: Rect::new(50.0, 50.0, width, 50.0),
         offset: Point::ZERO,
         blur: 0.0,
@@ -20,7 +21,7 @@ fn shadow_spread_radius_uses_coverage_ratio() {
         color: Color::BLACK,
         radii,
         inset: false,
-    });
+    }));
     let shadow = draw_shadow(300.0, BorderRadii::all(25.0));
     // Coverage = min(50/300, 50/50) = 1/6. The adjusted radius is 75 - 50/8 * (1 - 1/216).
     let expected = draw(DisplayItem::FillRect {

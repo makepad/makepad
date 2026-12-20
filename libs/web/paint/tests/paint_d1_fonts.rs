@@ -77,6 +77,7 @@ fn sfnt_tables(cmap: Vec<u8>, advances: &[u16], name: Option<(u16, &str)>, extra
     let mut tables = vec![(b"cmap", cmap), (b"head", head), (b"hhea", hhea), (b"hmtx", hmtx), (b"maxp", maxp)];
     tables.extend(extra);
     if let Some((platform, family)) = name { tables.push((b"name", name_record(platform, family))); }
+    tables.sort_by_key(|(tag, _)| **tag);
     let mut data = vec![0; 12 + tables.len() * 16];
     put32(&mut data, 0, 0x00010000);
     put16(&mut data, 4, tables.len() as u16);
@@ -224,10 +225,11 @@ fn measurer_uses_face_advances_and_falls_back_per_char() {
     assert!(!m.fonts.remove(3));
     assert!(m.fonts.put(2, "mplus-test", 600, 800, false, &[(65, 65)], &quarter));
     assert_eq!(m.measure_width(&spec, "AB"), 17.0, "B falls outside unicode-range");
-    spec.families.push("Ahem".into());
+    let families = spec.families.clone();
+    spec.families = families.iter().cloned().chain([std::sync::Arc::from("Ahem")]).collect();
     assert_eq!(m.measure_width(&spec, "AB"), 25.0, "B falls through to the next family");
     assert_eq!(m.font_metrics(&spec).line_height, 20.0, "Ahem is the first face covering space");
-    spec.families.pop();
+    spec.families = families;
     assert!(m.fonts.remove(2));
     assert_eq!(m.measure_width(&spec, "AB"), 24.0, "removed the last downloaded face");
     assert_eq!(snapshot.measure_width(&spec, "AB"), 20.0, "measurer snapshot retained its faces");
@@ -241,15 +243,15 @@ fn measurer_uses_face_advances_and_falls_back_per_char() {
     assert!(!snapshot.fonts.clear());
 }
 
-fn run(x: f32, text: &str, font: &FontSpec, decoration: TextDecoration) -> DisplayItem {
-    DisplayItem::TextRun { pos: Point::new(x, 0.0), max_width: f32::INFINITY, text: text.into(),
-        font: font.clone(), color: Color::BLACK, decoration }
+fn run(list: &mut DisplayList, x: f32, text: &str, font: &FontSpec, decoration: TextDecoration) {
+    list.push_text_run(Point::new(x, 0.0), f32::INFINITY, text, font, Color::BLACK, decoration);
 }
 
-fn draw(res: &SoftwareResources, width: f32, height: f32, items: Vec<DisplayItem>) -> RgbaFramebuffer {
-    rasterize_display_list(&DisplayList {
-        viewport: Size::new(width, height), content_size: Size::ZERO, background: Color::WHITE, items,
-    }, res)
+/// Draws the items `fill` adds to an empty white list of the given size.
+fn draw(res: &SoftwareResources, width: f32, height: f32, fill: impl FnOnce(&mut DisplayList)) -> RgbaFramebuffer {
+    let mut list = DisplayList::new(Size::new(width, height), Size::ZERO, Color::WHITE);
+    fill(&mut list);
+    rasterize_display_list(&list, res)
 }
 
 #[test]
@@ -264,7 +266,7 @@ fn raster_places_glyphs_at_measured_advances() {
     assert_eq!((next, end), (12, 24));
     let deco = TextDecoration { underline: true, thickness: Some(1.0), underline_offset: Some(0.8),
         ..Default::default() };
-    let fb = draw(&res, 40.0, 24.0, vec![run(0.0, "aB", &spec, deco)]);
+    let fb = draw(&res, 40.0, 24.0, |l| run(l, 0.0, "aB", &spec, deco));
     assert_eq!(fb.pixel(next - 1, 3), Color::WHITE);
     assert_eq!(fb.pixel(next, 3), Color::BLACK, "B begins at the measured pen");
     for x in 0..fb.width {
@@ -274,7 +276,7 @@ fn raster_places_glyphs_at_measured_advances() {
     // Two different glyph kinds in one run, separated by the gap after the base and mark.
     assert!(res.fonts.put(1, "Example", 400, 400, false, &[(97, 97), (0x301, 0x301)], &data));
     let mixed = FontSpec { letter_spacing: 2.0, ..font(&["Example", "Ahem"], 24.0) };
-    let fb = draw(&res, 70.0, 24.0, vec![run(0.0, "a\u{301}X", &mixed, Default::default())]);
+    let fb = draw(&res, 70.0, 24.0, |l| run(l, 0.0, "a\u{301}X", &mixed, Default::default()));
     // The unmapped mark falls through to Ahem and occupies [12, 36). X begins after the cluster gap.
     for x in 0..70 {
         let square = (12..36).contains(&x) || (38..62).contains(&x);
@@ -292,13 +294,13 @@ fn ahem_face_alias_draws_ahem_squares() {
     assert_eq!(m.measure_width(&alias, "X"), 100.0);
     let metrics = m.font_metrics(&alias);
     assert_eq!((metrics.ascent, metrics.descent, metrics.line_height), (80.0, 20.0, 100.0));
-    let fb = draw(&res, 101.0, 100.0, vec![run(0.0, "X", &alias, Default::default())]);
+    let fb = draw(&res, 101.0, 100.0, |l| run(l, 0.0, "X", &alias, Default::default()));
     for (x, y) in [(0, 0), (50, 50), (99, 99)] { assert_eq!(fb.pixel(x, y), Color::BLACK); }
     assert_eq!(fb.pixel(100, 50), Color::WHITE);
 
     let svg = SvgHandle((1 << 63) | 1);
     res.put_svg(svg, r#"<svg xmlns="http://www.w3.org/2000/svg" width="40" height="20"><text x="30" y="16" font-family="DelayedAhem" font-size="20" text-anchor="end">X</text></svg>"#);
-    let fb = draw(&res, 40.0, 20.0, vec![DisplayItem::DrawSvg { rect: Rect::new(0.0, 0.0, 40.0, 20.0), svg }]);
+    let fb = draw(&res, 40.0, 20.0, |l| l.push(DisplayItem::DrawSvg { rect: Rect::new(0.0, 0.0, 40.0, 20.0), svg }));
     for x in 0..40 {
         assert_eq!(fb.pixel(x, 10), if (10..30).contains(&x) { Color::BLACK } else { Color::WHITE }, "SVG text-anchor at {x}");
     }
@@ -313,25 +315,30 @@ fn no_faces_matches_ahem_measurer_and_raster() {
     for mut spec in [font(&["sans-serif"], 20.0), font(&["missing", "'AhEm'"], 20.0)] {
         spec.letter_spacing = 1.0;
         spec.word_spacing = 3.0;
-        for text in ["", "a X", "e\u{301}水", "pÉ\u{2009}\u{200b}"] {
+        // Ahem can compose the acute accent with e, but has no corresponding
+        // glyph for X. The fallback bitmap has only the base ASCII glyphs.
+        let accented = if makepad_web_paint::is_ahem_font(&spec) { "é水" } else { "e\u{301}水" };
+        for (text, glyphs) in [("", ""), ("a X", "a X"), ("e\u{301}水", accented),
+            ("X\u{301}水", "X\u{301}水"), ("pÉ\u{2009}\u{200b}", "pÉ\u{2009}\u{200b}")] {
             let width = AhemTextMeasurer.measure_width(&spec, text);
+            assert_eq!(width, AhemTextMeasurer.measure_width(&spec, glyphs));
             assert_eq!(measurer.measure_width(&spec, text), width);
             assert_eq!(measurer.font_metrics(&spec), AhemTextMeasurer.font_metrics(&spec));
             let plain = FontSpec { letter_spacing: 0.0, word_spacing: 0.0, ..spec.clone() };
-            let mut items = Vec::new();
-            let mut x = 0.0;
-            for cluster in spacing_clusters(text) {
-                for ch in cluster.chars() {
-                    let mut buf = [0; 4];
-                    let s = ch.encode_utf8(&mut buf);
-                    items.push(run(x, s, &plain, Default::default()));
-                    x += AhemTextMeasurer.measure_width(&plain, s);
+            let expected = draw(&empty, 100.0, 20.0, |list| {
+                let mut x = 0.0;
+                for cluster in spacing_clusters(glyphs) {
+                    for ch in cluster.chars() {
+                        let mut buf = [0; 4];
+                        let s = ch.encode_utf8(&mut buf);
+                        run(list, x, s, &plain, Default::default());
+                        x += AhemTextMeasurer.measure_width(&plain, s);
+                    }
+                    x += spec.cluster_spacing(cluster);
                 }
-                x += spec.cluster_spacing(cluster);
-            }
-            let expected = draw(&empty, 100.0, 20.0, items);
+            });
             for res in [&empty, &unrelated] {
-                let fb = draw(res, 100.0, 20.0, vec![run(0.0, text, &spec, Default::default())]);
+                let fb = draw(res, 100.0, 20.0, |l| run(l, 0.0, text, &spec, Default::default()));
                 assert_eq!(fb, expected, "glyph positions for {text:?} in {:?}", spec.families);
             }
         }
@@ -358,6 +365,135 @@ fn glyf_face(cmap: Vec<u8>, glyphs: &[(u16, Vec<u8>)]) -> Vec<u8> {
 }
 
 #[test]
+fn cff_charstrings_distinguish_blank_and_filled_glyphs() {
+    // Type 2 charstrings. Only B (glyph 3) draws a half-em square.
+    let cff = vec![
+        1, 0, 4, 4, 0, 1, 1, 1, 2, b'F', // header and Name INDEX
+        0, 1, 1, 1, 3, 160, 17, 0, 0, 0, 0, // Top DICT points at offset 21
+        0, 6, 1, 1, 2, 3, 4, 21, 22, 23, 14, 14, 14,
+        139, 139, 21, 248, 136, 139, 139, 248, 136, 252, 136, 139, 139, 252, 136, 5, 14, 14, 14,
+    ];
+    let mut data = sfnt_tables(cmap(&[(3, 1, cmap4())]), &[500; 6], None, vec![(b"CFF ", cff)]);
+    data[..4].copy_from_slice(b"OTTO");
+    let mut res = SoftwareResources::default();
+    assert!(res.fonts.put(1, "Example", 400, 400, false, &[], &data));
+    let spec = font(&["Example"], 20.0);
+    let fb = draw(&res, 20.0, 20.0, |list| run(list, 0.0, "AB", &spec, Default::default()));
+    assert_eq!(fb.pixel(1, 10), Color::WHITE);
+    assert_eq!(fb.pixel(18, 10), Color::BLACK);
+}
+
+#[test]
+fn variation_sequence_matching_precedes_base_character_fallback() {
+    // VS1 selects the normal glyph for A, an alternate for B, and has no X entry.
+    let variations = vec![
+        0, 14, 0, 0, 0, 38, 0, 0, 0, 1,
+        0, 0xfe, 0, 0, 0, 0, 21, 0, 0, 0, 29,
+        0, 0, 0, 1, 0, 0, b'A', 0,
+        0, 0, 0, 1, 0, 0, b'B', 0, 4,
+    ];
+    let map = cmap(&[(3, 1, cmap4()), (0, 5, variations)]);
+    let alternate = sfnt(map, &[500, 500, 500, 500, 1000, 500], None);
+    let mut m = SoftwareTextMeasurer::default();
+    assert!(m.fonts.put(1, "Plain", 400, 400, false, &[], &bmp_face(250, "Plain")));
+    assert!(m.fonts.put(2, "Variants", 400, 400, false, &[], &alternate));
+    let spec = font(&["Plain", "Variants"], 20.0);
+    assert_eq!(m.measure_width(&spec, "AB"), 10.0);
+    assert_eq!(m.measure_width(&spec, "A\u{fe00}B\u{fe00}"), 30.0);
+    assert_eq!(m.measure_width(&spec, "A\u{fe01}X\u{fe00}"), 10.0);
+    assert!(m.fonts.put(2, "Variants", 400, 400, false, &[(65, 65)], &alternate));
+    assert_eq!(m.measure_width(&spec, "A\u{fe00}B\u{fe00}"), 15.0);
+}
+
+#[test]
+fn shaping_tries_a_composed_glyph_before_mark_fallback() {
+    let rect = rect_glyph(0, 0, 100, 500);
+    let len = (rect.len() / 2) as u16;
+    let map = cmap12(&[(0x63, 0x63, 2), (0x10d, 0x10d, 3)]);
+    let data = sfnt_tables(cmap(&[(3, 10, map)]), &[500, 500, 500, 800], None, vec![
+        (b"GPOS", words(&[1, 0, 10, 12, 14, 0, 0, 0])),
+        (b"glyf", rect.repeat(2)), (b"loca", words(&[0, 0, 0, len, 2 * len, 2 * len, 2 * len])),
+    ]);
+    let mut res = SoftwareResources::default();
+    assert!(res.fonts.put(1, "Example", 400, 400, false, &[], &data));
+    let spec = font(&["Example", "Ahem"], 20.0);
+    let mut m = res.text_measurer();
+    assert_eq!(m.measure_width(&spec, "c\u{30c}"), 16.0);
+    assert_eq!(m.measure_width(&spec, "c\u{30a}"), 30.0);
+}
+
+#[test]
+fn shaped_marks_without_a_space_anchor_stay_over_the_space() {
+    // A blank half-em space, two zero-advance marks and no applicable GPOS lookup.
+    let rect = rect_glyph(0, 0, 100, 500);
+    let len = (rect.len() / 2) as u16;
+    let map = cmap12(&[(0xa0, 0xa0, 1), (0x654, 0x654, 2), (0x670, 0x670, 3)]);
+    let data = sfnt_tables(cmap(&[(3, 10, map)]), &[500, 500, 0, 0, 0, 0], None, vec![
+        (b"GPOS", words(&[1, 0, 10, 12, 14, 0, 0, 0])),
+        (b"glyf", rect.repeat(2)), (b"loca", words(&[0, 0, 0, len, 2 * len, 2 * len, 2 * len])),
+    ]);
+    let mut res = SoftwareResources::default();
+    assert!(res.fonts.put(1, "Example", 400, 400, false, &[], &data));
+    let spec = font(&["Example"], 20.0);
+    for text in ["\u{a0}\u{654}\u{670}", "\u{a0}\u{670}\u{654}"] {
+        assert_eq!(res.text_measurer().measure_width(&spec, text), 10.0);
+        let fb = draw(&res, 20.0, 20.0, |list| run(list, 0.0, text, &spec, Default::default()));
+        assert_eq!(fb.pixel(4, 10), Color::BLACK);
+        assert_eq!(fb.pixel(10, 10), Color::WHITE);
+    }
+}
+
+#[test]
+fn shaped_faces_keep_the_display_lists_visual_hebrew_order() {
+    let left = rect_glyph(0, 0, 100, 500);
+    let right = rect_glyph(400, 0, 500, 500);
+    let len = (left.len() / 2) as u16;
+    let data = sfnt_tables(cmap(&[(3, 10, cmap12(&[(0x05d0, 0x05d1, 2)]))]), &[500; 6], None, vec![
+        (b"kern", words(&[0, 1, 0, 20, 1, 1, 6, 0, 0, 2, 3, (-200i16) as u16])),
+        (b"glyf", [left, right].concat()), (b"loca", words(&[0, 0, 0, len, 2 * len, 2 * len, 2 * len])),
+    ]);
+    let mut res = SoftwareResources::default();
+    assert!(res.fonts.put(1, "Example", 400, 400, false, &[], &data));
+    let spec = font(&["Example"], 20.0);
+    let fb = draw(&res, 20.0, 20.0, |list| run(list, 0.0, "אב", &spec, Default::default()));
+    assert_eq!(fb.pixel(0, 10), Color::BLACK);
+    assert_eq!(fb.pixel(18, 10), Color::BLACK);
+}
+
+#[test]
+fn kerning_adjusts_both_width_and_second_glyph_position() {
+    // A and B have identical outlines and a horizontal kern pair of -0.2em.
+    let kern = words(&[0, 1, 0, 20, 1, 1, 6, 0, 0, 2, 3, (-200i16) as u16]);
+    let rect = rect_glyph(0, 0, 100, 500);
+    let len = (rect.len() / 2) as u16;
+    let data = sfnt_tables(cmap(&[(3, 1, cmap4())]), &[500; 6], None, vec![
+        (b"kern", kern), (b"glyf", rect.repeat(2)), (b"loca", words(&[0, 0, 0, len, 2 * len, 2 * len, 2 * len])),
+    ]);
+    let mut res = SoftwareResources::default();
+    assert!(res.fonts.put(1, "Example", 400, 400, false, &[], &data));
+    let spec = font(&["Example"], 20.0);
+    let mut m = res.text_measurer();
+    assert_eq!(m.measure_width(&spec, "AB"), 16.0);
+    assert_eq!(m.measure_width(&spec, "BA"), 20.0);
+    let fb = draw(&res, 20.0, 20.0, |list| run(list, 0.0, "AB", &spec, Default::default()));
+    assert_eq!(fb.pixel(6, 10), Color::BLACK);
+    assert_eq!(fb.pixel(10, 10), Color::WHITE);
+}
+
+#[test]
+fn fallback_ink_uses_weight_and_stance_at_fixed_advance() {
+    let res = SoftwareResources::default();
+    let regular = font(&["sans-serif"], 40.0);
+    let draw_i = |spec: &FontSpec| draw(&res, 30.0, 40.0, |list| run(list, 0.0, "I", spec, Default::default()));
+    let plain = draw_i(&regular);
+    let bold = draw_i(&FontSpec { weight: 700, ..regular.clone() });
+    let italic = draw_i(&FontSpec { italic: true, ..regular });
+    let ink = |fb: &RgbaFramebuffer| fb.rgba.chunks_exact(4).map(|p| u32::from(255 - p[0])).sum::<u32>();
+    assert!(ink(&bold) > ink(&plain));
+    assert_ne!(italic, plain);
+}
+
+#[test]
 fn sfnt_context_selects_same_face_and_equal_advance_forms_have_distinct_ink() {
     // Ar: beh isolated (left half ink) and initial (right half ink) share one advance; final
     // is wider; no medial. Its unicode-range covers only source letters, not their forms.
@@ -379,7 +515,7 @@ fn sfnt_context_selects_same_face_and_equal_advance_forms_have_distinct_ink() {
     }
     // Ink on row 10 (baseline at 0.8em = 16, outlines 0.5em tall): equal advances, distinct outlines.
     let black = |res: &SoftwareResources, text: &str| -> Vec<u32> {
-        let fb = draw(res, 30.0, 20.0, vec![run(0.0, text, &spec, Default::default())]);
+        let fb = draw(res, 30.0, 20.0, |l| run(l, 0.0, text, &spec, Default::default()));
         (0..30).filter(|&x| fb.pixel(x, 10) == Color::BLACK).collect()
     };
     assert_eq!(black(&res, "ب"), (0..5).collect::<Vec<_>>());

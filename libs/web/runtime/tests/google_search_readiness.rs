@@ -104,9 +104,8 @@ impl Tab {
     }
 
     fn painted_text(&self) -> String {
-        self.page.display_list().unwrap().items.iter().filter_map(|i| match i {
-            DisplayItem::TextRun { text, .. } => Some(text.as_str()), _ => None,
-        }).collect::<Vec<_>>().join(" ").split_whitespace().collect::<Vec<_>>().join(" ")
+        let list = self.page.display_list().unwrap();
+        list.text_runs().map(|run| run.text).collect::<Vec<_>>().join(" ").split_whitespace().collect::<Vec<_>>().join(" ")
     }
 }
 
@@ -275,6 +274,8 @@ fn google_iframe_consent_post_and_shadow_form_button_mutation() {
         form.innerHTML='<input name=source value=parent>';
         document.body.appendChild(form); form.submit()"#);
     tab.idle();
+    // A named frame navigated after top-level load has its own completion.
+    tab.until("child.contentDocument?.body?.textContent === 'Finished'");
     let targeted = tab.request("/finish");
     assert_eq!(targeted.body, b"source=parent");
     check_headers(&targeted, &[("sec-fetch-dest", "iframe"), ("referer", HOME), ("origin", "https://www.google.com")]);
@@ -310,16 +311,17 @@ fn fetch_redirect_manual_error_and_iframe_origin_inheritance() {
     tab.js(r#"var redirectURL = 'https://suggest.test/redirect', manual, noCorsManual, failure, invalid;
         var req = new Request(redirectURL, {redirect:'manual'});
         fetch(req).then(r => { manual = [r.type, r.status, r.url, r.redirected, r.body, r.headers.get('Location')].join('|'); });
-        fetch(redirectURL, {redirect:'manual', mode:'no-cors'}).then(r => { noCorsManual = [r.type, r.status, r.url].join('|'); });
+        fetch(redirectURL, {redirect:'manual', mode:'no-cors'}).catch(e => { noCorsManual = e.name; });
         fetch(redirectURL, {redirect:'error'}).catch(e => { failure = e.name; });
         fetch(redirectURL, {redirect:'invalid'}).catch(e => { invalid = e.name; }); 0"#);
     tab.until("manual !== undefined && noCorsManual !== undefined && failure !== undefined && invalid !== undefined");
     assert_eq!(tab.js("manual"), format!("opaqueredirect|0|{REDIRECT}|false||"));
-    assert_eq!(tab.js("noCorsManual"), format!("opaqueredirect|0|{REDIRECT}"));
+    // A cross-origin `no-cors` request must follow redirects; no request goes out otherwise.
+    assert_eq!(tab.js("noCorsManual"), "TypeError");
     assert_eq!(tab.js("[req.redirect, failure, invalid].join()"), "manual,TypeError,TypeError");
     assert_eq!(tab.js("try { new Request(redirectURL, {redirect:'invalid'}); 'accepted' } catch(e) { e.name }"), "TypeError");
     assert!(!tab.site.0.requests().iter().any(|r| r.url.as_str() == TARGET));
-    assert_eq!(tab.site.0.requests().iter().filter(|r| r.url.as_str() == REDIRECT).count(), 3);
+    assert_eq!(tab.site.0.requests().iter().filter(|r| r.url.as_str() == REDIRECT).count(), 2);
 
     let deadline = Instant::now() + WAIT;
     loop {
@@ -363,7 +365,7 @@ fn trusted_types_strict_enforcement_eval_function_range_srcdoc() {
         container.click();
         [window.handlerRan, window.innerEval].join('|')
     "#);
-    assert_eq!(handler, "true|TypeError", "trusted handlers run with the page's ordinary eval policy");
+    assert_eq!(handler, "true|EvalError", "trusted handlers run with the page's ordinary eval policy");
     let blocked = tab.js(r#"
         var sinks = [
             () => eval('40+2'), () => (0,eval)('40+2'), () => new Function('return 7')(),
@@ -374,13 +376,13 @@ fn trusted_types_strict_enforcement_eval_function_range_srcdoc() {
         ];
         sinks.map(f => {try { f(); return 'accepted' } catch(e) { return e.name }}).join()
     "#);
-    assert_eq!(blocked, ["TypeError"; 8].join(","));
+    assert_eq!(blocked, [["EvalError"; 5].join(","), ["TypeError"; 3].join(",")].join(","));
     let routed = tab.js(r#"
         var calls = [];
-        trustedTypes.createPolicy('default', {
+        [window, child.contentWindow].forEach(w => w.trustedTypes.createPolicy('default', {
             createScript(s, type, sink) { calls.push(sink); return s; },
             createHTML(s, type, sink) { calls.push(sink); return s; }
-        });
+        }));
         var results = sinks.map(f => f());
         container.appendChild(results[5]); container.click();
         [results[0], results[1], results[2], typeof results[3], results[4],

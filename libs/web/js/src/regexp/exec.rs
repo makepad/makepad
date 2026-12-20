@@ -20,16 +20,39 @@ impl<'a> Input<'a> {
     }
     pub(crate) fn from_utf16(u: &'a [u16]) -> Self { Self::Utf16(Cow::Borrowed(u)) }
     pub(crate) fn len(&self) -> usize { match self { Self::Ascii(s) => s.len(), Self::Utf16(u) => u.len() } }
-    fn unit(&self, i: usize) -> Option<u32> {
+    pub(super) fn unit(&self, i: usize) -> Option<u32> {
         match self { Self::Ascii(s) => s.as_bytes().get(i).copied().map(u32::from), Self::Utf16(u) => u.get(i).copied().map(u32::from) }
+    }
+    #[inline]
+    pub(crate) fn ascii_value(vm: &mut crate::vm::Vm, piece: &str) -> crate::value::JsValue {
+        use crate::js_string::JsString;
+        use crate::value::{JsValue, StrId};
+        let text = piece.as_bytes();
+        let hash = match *text {
+            [] => return JsValue::from_str_id(vm.empty_str),
+            [b] => return vm.ascii_char_val(b),
+            [head, .., tail] => usize::from(head) * 7 + usize::from(tail) + text.len(),
+        };
+        // Repeated fields and tokens share immutable strings. Slots are weak:
+        // after a sweep even a recycled id is usable only on full byte equality.
+        let slots = &mut vm.regexp_scratch.piece_slots;
+        let index = hash % slots.len();
+        let same = match vm.heap.strings.get(slots[index]) {
+            Some(JsString::Inline { byte_len, bytes, .. }) => text == &bytes[..*byte_len as usize],
+            Some(JsString::Flat { text: s, .. }) => text == s.as_bytes(),
+            _ => false,
+        };
+        if same { return JsValue::from_str_id(StrId(slots[index])); }
+        let id = vm.heap.alloc_str_meta(piece, piece.len() as u32, true);
+        slots[index] = id.0;
+        JsValue::from_str_id(id)
     }
     pub(crate) fn slice_value(&self, vm: &mut crate::vm::Vm, start: usize, end: usize) -> crate::error::JsResult<crate::value::JsValue> {
         match self {
             Self::Ascii(s) => {
                 let piece = &s[start..end];
                 vm.check_string_len(piece.len())?;
-                if piece.len() <= 1 { Ok(vm.new_string(piece)) }
-                else { Ok(crate::value::JsValue::from_str_id(vm.heap.alloc_str_meta(piece, piece.len() as u32, true))) }
+                Ok(Self::ascii_value(vm,piece))
             }
             Self::Utf16(u) => { let s = &u[start..end]; vm.check_string_len(s.len().saturating_mul(2))?; Ok(vm.new_string_utf16(s)) }
         }
@@ -134,29 +157,78 @@ impl CharClass {
     }
 }
 
-/// `run`: the entry of a `Run`, which gives back one character per retry.
-pub(crate) struct Choice { pc: u32, run: bool, pos: usize, undo: usize }
+/// Positions fit below UNSET, and the backtrack stack bounds every undo mark.
+pub(crate) struct Choice { pc: u32, pos: u32, undo: u32, run: bool }
+const _: () = assert!(std::mem::size_of::<Choice>() == 16);
+const UNSET: u32 = u32::MAX;
+
+/// Keep the last success across a failed global search. The full match,
+/// $1 through $9 and lastParen are contiguous for the legacy statics.
 #[derive(Default)]
-pub(crate) struct RegExpScratch { slots: Vec<usize>, undo: Vec<(usize,usize)>, choices: Vec<Choice> }
-struct Machine<'a,'b,'s,'m> {
-    re: &'a CompiledRegExp, input: &'a Input<'s>, fuel: &'b mut u64,
-    slots: &'m mut Vec<usize>, undo: &'m mut Vec<(usize,usize)>, choices: &'m mut Vec<Choice>,
-    unicode: bool, registers: usize,
+pub(crate) struct Captures {
+    legacy: [Option<(u32,u32)>; 11],
+    middle: Vec<Option<(u32,u32)>>,
+    len: usize,
 }
-const UNSET: usize = usize::MAX;
-impl Machine<'_,'_,'_,'_> {
+impl Captures {
+    pub(crate) fn len(&self) -> usize { self.len }
+    pub(crate) fn legacy(&self) -> &[Option<(u32,u32)>] { &self.legacy[..self.len.min(11)] }
+
+    #[inline]
+    pub(crate) fn get(&self, i: usize) -> Option<(usize,usize)> {
+        debug_assert!(i < self.len);
+        let span = if i < 10 { self.legacy[i] }
+            else if i+1 == self.len { self.legacy[10] }
+            else { self.middle[i-10] };
+        span.map(|(lo,hi)| (lo as usize,hi as usize))
+    }
+
+    #[inline]
+    fn save(&mut self, start: usize, end: usize, slots: &[u32]) {
+        self.legacy[0] = Some((start as u32,end as u32));
+        self.len = 1 + slots.len()/2;
+        if slots.is_empty() { return; }
+        let mut spans = slots.chunks_exact(2).map(|s| (s[0]!=UNSET && s[1]!=UNSET).then_some((s[0],s[1])));
+        if self.len > 10 { self.legacy[10] = spans.next_back().unwrap(); }
+        for (dst,span) in self.legacy[1..10].iter_mut().zip(&mut spans) { *dst = span; }
+        if self.len > 11 {
+            self.middle.clear();
+            self.middle.extend(spans);
+        }
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct RegExpScratch {
+    slots: Vec<u32>, undo: Vec<(u32,u32)>, choices: Vec<Choice>,
+    piece_slots: [u32; 32],
+    pub(crate) proto_cache: Option<crate::builtins::regexp::RegExpProtoCache>,
+    pub(crate) out_ascii: String,
+    pub(crate) captures: Captures,
+    ends: Vec<usize>,
+}
+struct Machine<'a,'s,'m> {
+    re: &'a CompiledRegExp, input: &'a Input<'s>, fuel: u64,
+    slots: &'m mut [u32], undo: &'m mut Vec<(u32,u32)>, choices: &'m mut Vec<Choice>,
+    ends: &'m mut Vec<usize>,
+    unicode: bool, registers: usize, retry: usize,
+}
+impl Machine<'_,'_,'_> {
+    #[inline]
     fn tick(&mut self) -> Result<()> {
-        *self.fuel = self.fuel.checked_sub(1).ok_or(ExecError::BudgetExceeded)?;
+        self.fuel = self.fuel.checked_sub(1).ok_or(ExecError::BudgetExceeded)?;
         Ok(())
     }
     fn room(&self) -> Result<()> {
         if self.undo.len() + self.choices.len() >= MAX_REGEX_BACKTRACK_STACK { Err(ExecError::BudgetExceeded) } else { Ok(()) }
     }
-    fn write(&mut self, slot: usize, val: usize, nested: bool) -> Result<()> {
-        if self.slots[slot] != val {
+    fn write(&mut self, slot: usize, val: u32, nested: bool) -> Result<()> {
+        // A loop's first store must charge the same undo work regardless
+        // of the previous match's scratch contents.
+        if slot >= self.registers || self.slots[slot] != val {
             if nested || !self.choices.is_empty() {
                 self.room()?;
-                self.undo.push((slot,self.slots[slot]));
+                self.undo.push((slot as u32,self.slots[slot]));
             }
             self.slots[slot] = val;
         }
@@ -166,7 +238,7 @@ impl Machine<'_,'_,'_,'_> {
         while self.undo.len() > mark {
             self.tick()?;
             let (slot,old) = self.undo.pop().unwrap();
-            self.slots[slot] = old;
+            self.slots[slot as usize] = old;
         }
         Ok(())
     }
@@ -174,6 +246,7 @@ impl Machine<'_,'_,'_,'_> {
         let slot = 2*group as usize;
         let (lo,hi) = (self.slots[slot],self.slots[slot+1]);
         if lo==UNSET || hi==UNSET { return Ok(Some(pos)); }
+        let (lo,hi) = (lo as usize,hi as usize);
         let mut at = if backward { hi } else { lo };
         let end = if backward { lo } else { hi };
         let mut cursor = pos;
@@ -187,7 +260,19 @@ impl Machine<'_,'_,'_,'_> {
         }
         Ok(Some(cursor))
     }
-    fn run(&mut self, mut pc: u32, mut pos: usize, nested: bool) -> Result<Option<usize>> {
+    fn capture_last(&mut self, group: u16, pos: usize, empty: bool, nested: bool) -> Result<()> {
+        let slot = 2*group as usize;
+        let (lo,hi) = if empty { (UNSET,UNSET) } else {
+            let prev = if self.unicode && matches!(self.input,Input::Utf16(_)) { self.input.read(pos,true,true).unwrap().1 } else { pos-1 };
+            (prev as u32,pos as u32)
+        };
+        self.write(slot,lo,nested)?;
+        self.write(slot+1,hi,nested)
+    }
+
+    /// On ASCII the input bytes and precomputed acceptance bits suffice, even
+    /// in Unicode mode. FIRST follows the preferred path without saving choices.
+    fn run<const ASCII: bool, const FIRST: bool>(&mut self, bytes: &[u8], mut pc: u32, mut pos: usize, nested: bool) -> Result<Option<usize>> {
         use ReOp::*;
         let choices = self.choices.len();
         let undo = self.undo.len();
@@ -196,36 +281,98 @@ impl Machine<'_,'_,'_,'_> {
             let op = self.re.ops[pc as usize];
             pc += 1;
             let ok = match op {
-                Match|AssertEnd => { self.choices.truncate(choices); return Ok(Some(pos)); }
+                Match|AssertEnd => {
+                    if !FIRST { self.choices.truncate(choices); }
+                    return Ok(Some(pos));
+                }
                 Fail => false,
-                Char {..} | Any {..} | Class {..} => self.single(op,pos).is_some_and(|next| { pos = next; true }),
+                Char { backward,.. } | Any { backward,.. } | Class { backward,.. } => {
+                    if ASCII {
+                        let at = if !FIRST && backward { pos.wrapping_sub(1) } else { pos };
+                        bytes.get(at).is_some_and(|&b| {
+                            if !super::scan::has_bit(&self.re.op_ascii[pc as usize-1],b) { return false; }
+                            pos = if !FIRST && backward { at } else { pos+1 };
+                            true
+                        })
+                    } else { self.single(pc-1,pos).is_some_and(|next| { pos = next; true }) }
+                }
+                LitAscii { off,len,backward,icase } => {
+                    let len = len as usize;
+                    let lit = &self.re.lit_pool[off as usize..off as usize+len];
+                    let at = if !FIRST && backward { pos.wrapping_sub(len) } else { pos };
+                    if ASCII && self.fuel >= (len-1) as u64 && bytes.get(at..).and_then(|s| s.get(..len))
+                        .is_some_and(|s| if icase { s.eq_ignore_ascii_case(lit) } else { s == lit }) {
+                        self.fuel -= (len-1) as u64;
+                        pos = if !FIRST && backward { at } else { pos+len };
+                        true
+                    } else if FIRST { return Ok(None); }
+                    else {
+                        // Charge only through the mismatch, in execution order.
+                        let mut matched = true;
+                        for i in 0..len {
+                            if i > 0 { self.tick()?; }
+                            let want = lit[if !FIRST && backward { len-1-i } else { i }];
+                            let Some((c,next)) = self.input.read(pos,backward,self.unicode) else { matched = false; break };
+                            if !equal(c,want as u32,icase,self.unicode) { matched = false; break; }
+                            pos = next;
+                        }
+                        matched
+                    }
+                }
+                Strings { .. } | RunCapture { .. } if FIRST => return Ok(None),
                 Strings { idx,backward,icase } => {
                     // The longest string goes first; each shorter one is a
                     // choice that resumes after this instruction.
-                    let ends = self.string_ends(idx,pos,backward,icase)?;
+                    self.string_ends(idx,pos,backward,icase)?;
+                    let ends = &self.ends;
                     for &end in ends.iter().skip(1).rev() {
                         self.room()?;
-                        self.choices.push(Choice { pc,run:false,pos:end,undo:self.undo.len() });
+                        self.choices.push(Choice { pc,run:false,pos:end as u32,undo:self.undo.len() as u32 });
                     }
                     ends.first().is_some_and(|&end| { pos = end; true })
                 }
-                Run { reg,min,max } => {
-                    let body = self.re.ops[pc as usize];
+                Run { min,max,.. } | RunPossessive { min,max } | RunCapture { min,max,.. } => {
+                    let at = pc;
+                    let body = self.re.ops[at as usize];
                     pc += 1;
                     let (mut count,mut floor) = (0,pos);
-                    if let Some((c, f, p)) = super::scan::try_run_single_prop(self.re, body, self.input, self.unicode, pos, min, max, self.fuel)? {
+                    if ASCII {
+                        let (c, f, p) = self.ascii_run::<FIRST>(bytes, at, pos, min, max)?;
+                        count = c; floor = f; pos = p;
+                    } else if let Some((c, f, p)) = super::scan::try_run_single_prop(self.re, body, self.input, self.unicode, pos, min, max, &mut self.fuel)? {
                         count = c; floor = f; pos = p;
                     } else {
-                        while count < max { self.tick()?; let Some(next) = self.single(body,pos) else { break }; pos = next; count += 1; if count == min { floor = pos; } }
+                        while count < max { self.tick()?; let Some(next) = self.single(at,pos) else { break }; pos = next; count += 1; if count == min { floor = pos; } }
                     }
-                    if count >= min && pos != floor {
-                        self.write(self.registers+reg as usize,floor,nested)?;
-                        self.room()?;
-                        self.choices.push(Choice { pc,run:true,pos:self.give_back(body,pos,floor),undo:self.undo.len() });
+                    if FIRST {
+                        if count < min { return Ok(None); }
+                        continue;
+                    }
+                    // Later starts have a subset of the same ends unless
+                    // the suffix can observe an empty capture instead.
+                    if pc == 2 && max == u32::MAX && !matches!(op,RunCapture { min:0,.. }) { self.retry = pos; }
+                    if count >= min {
+                        if let Run { reg,.. } | RunCapture { reg,.. } = op {
+                            if pos != floor {
+                                self.write(self.registers+reg as usize,floor as u32,nested)?;
+                                self.room()?;
+                                let next = self.give_back(body,pos,floor);
+                                self.choices.push(Choice { pc,run:true,pos:next as u32,undo:self.undo.len() as u32 });
+                            }
+                        }
+                        if let RunCapture { group,.. } = op {
+                            self.capture_last(group,pos,count == 0,nested)?;
+                        }
                     }
                     count >= min
                 }
+                BackRef { .. } | ClearCaps { .. } if FIRST => return Ok(None),
                 BackRef { group,backward,icase } => self.backref(group,pos,backward,icase)?.is_some_and(|n| { pos=n; true }),
+                LineStart { multiline } if ASCII => pos == 0 || (multiline && matches!(bytes[pos-1],b'\n'|b'\r')),
+                LineEnd { multiline } if ASCII => pos == bytes.len() || (multiline && matches!(bytes[pos],b'\n'|b'\r')),
+                WordBoundary { negated,.. } if ASCII => {
+                    super::scan::word_boundary(bytes,pos) != negated
+                }
                 LineStart { multiline } => pos==0 || (multiline && self.input.unit(pos-1).is_some_and(line)),
                 LineEnd { multiline } => pos==self.input.len() || (multiline && self.input.unit(pos).is_some_and(line)),
                 WordBoundary { negated,icase } => {
@@ -234,7 +381,15 @@ impl Machine<'_,'_,'_,'_> {
                 }
                 SaveStart(i) | SaveEnd(i) => {
                     let slot = 2*i as usize + usize::from(matches!(op,SaveEnd(_)));
-                    self.write(slot,pos,nested)?; true
+                    if FIRST {
+                        self.slots[slot] = pos as u32;
+                        while let next @ (SaveStart(i) | SaveEnd(i)) = self.re.ops[pc as usize] {
+                            self.tick()?;
+                            self.slots[2*i as usize + usize::from(matches!(next,SaveEnd(_)))] = pos as u32;
+                            pc += 1;
+                        }
+                    } else { self.write(slot,pos as u32,nested)?; }
+                    true
                 }
                 ClearCaps { start,end } => {
                     for i in 2*start as usize..2*(end as usize+1) { self.tick()?; self.write(i,UNSET,nested)?; }
@@ -242,11 +397,24 @@ impl Machine<'_,'_,'_,'_> {
                 }
                 Jump(target) => { pc=target; true }
                 Split { first,second } => {
-                    self.room()?;
-                    self.choices.push(Choice { pc:second,run:false,pos,undo:self.undo.len() });
+                    let guard = &self.re.op_ascii[pc as usize-1];
+                    if *guard != [0;2] {
+                        let unit = if ASCII { bytes.get(pos).copied().map(u32::from) } else { self.input.unit(pos) };
+                        if !unit.is_some_and(|c| c >= 128 || super::scan::has_bit(guard,c as u8)) {
+                            // Charge the failed unit and the retry on either input representation.
+                            self.fuel = self.fuel.checked_sub(2).ok_or(ExecError::BudgetExceeded)?;
+                            pc = second;
+                            continue;
+                        }
+                    }
+                    if !FIRST {
+                        self.room()?;
+                        self.choices.push(Choice { pc:second,run:false,pos:pos as u32,undo:self.undo.len() as u32 });
+                    }
                     pc=first; true
                 }
-                LoopInit { reg,count } => { self.write(self.registers+reg as usize,count as usize,nested)?; true }
+                _ if FIRST => return Ok(None),
+                LoopInit { reg,count } => { self.write(self.registers+reg as usize,count,nested)?; true }
                 LoopDecJump { reg,target } => {
                     let slot = self.registers+reg as usize;
                     let count = self.slots[slot]-1;
@@ -260,20 +428,20 @@ impl Machine<'_,'_,'_,'_> {
                     true
                 }
                 JumpIfLt { reg, limit, target } => {
-                    if self.slots[self.registers + reg as usize] < limit as usize { pc = target; }
+                    if self.slots[self.registers + reg as usize] < limit { pc = target; }
                     true
                 }
                 JumpIfGe { reg, limit, target } => {
-                    if self.slots[self.registers + reg as usize] >= limit as usize { pc = target; }
+                    if self.slots[self.registers + reg as usize] >= limit { pc = target; }
                     true
                 }
                 CheckAdvanceIfGt { pos_reg, count_reg, min } =>
-                    self.slots[self.registers + count_reg as usize] <= min as usize || pos != self.slots[self.registers + pos_reg as usize],
-                SavePos(i) => { self.write(self.registers+i as usize,pos,nested)?; true }
-                CheckAdvance(i) => pos != self.slots[self.registers+i as usize],
+                    self.slots[self.registers + count_reg as usize] <= min || pos as u32 != self.slots[self.registers + pos_reg as usize],
+                SavePos(i) => { self.write(self.registers+i as usize,pos as u32,nested)?; true }
+                CheckAdvance(i) => pos as u32 != self.slots[self.registers+i as usize],
                 Assert { positive,target,end_pc } => {
                     let boundary = self.undo.len();
-                    let found = self.run(target,pos,true)?.is_some();
+                    let found = self.run::<ASCII,false>(bytes,target,pos,true)?.is_some();
                     if !positive { self.restore(boundary)?; }
                     if !nested && self.choices.is_empty() { self.undo.clear(); }
                     pc=end_pc;
@@ -281,31 +449,39 @@ impl Machine<'_,'_,'_,'_> {
                 }
             };
             if ok { continue; }
+            if FIRST { return Ok(None); }
             if self.choices.len() == choices {
                 if nested { self.restore(undo)?; }
                 return Ok(None);
             }
             self.tick()?;
             let choice = self.choices.pop().unwrap();
-            self.restore(choice.undo)?;
+            self.restore(choice.undo as usize)?;
             pc=choice.pc;
-            pos=choice.pos;
+            pos=choice.pos as usize;
             if choice.run {
                 // The run continues one character shorter next time.
-                let (Run { reg,.. },body) = (self.re.ops[pc as usize-2],self.re.ops[pc as usize-1]) else { unreachable!() };
-                let floor = self.slots[self.registers+reg as usize];
-                if pos != floor { self.choices.push(Choice { pos:self.give_back(body,pos,floor),..choice }); }
+                let run = self.re.ops[pc as usize-2];
+                let (Run { reg,.. } | RunCapture { reg,.. }) = run else { unreachable!() };
+                let floor = self.slots[self.registers+reg as usize] as usize;
+                if pos != floor {
+                    let next = self.give_back(self.re.ops[pc as usize-1],pos,floor);
+                    self.choices.push(Choice { pos:next as u32,..choice });
+                }
+                if let RunCapture { group,min,.. } = run {
+                    self.capture_last(group,pos,min == 0 && pos == floor,nested)?;
+                }
             }
         }
     }
     /// Where each multi-character string of class `idx` that matches at
     /// `pos` ends, longest string first. A forward, case-sensitive match
     /// compares only the strings that start with the character at `pos`.
-    fn string_ends(&mut self, idx: u32, pos: usize, backward: bool, icase: bool) -> Result<Vec<usize>> {
+    fn string_ends(&mut self, idx: u32, pos: usize, backward: bool, icase: bool) -> Result<()> {
         let re = self.re;
         let class = &re.classes[idx as usize];
-        let mut ends = Vec::new();
-        let mut try_string = |m: &mut Self, s: &[u32]| -> Result<()> {
+        self.ends.clear();
+        let try_string = |m: &mut Self, s: &[u32]| -> Result<()> {
             m.tick()?;
             let mut at = pos;
             for i in 0..s.len() {
@@ -315,7 +491,7 @@ impl Machine<'_,'_,'_,'_> {
                     _ => return Ok(()),
                 }
             }
-            if !s.is_empty() { ends.push(at); }
+            if !s.is_empty() { m.ends.push(at); }
             Ok(())
         };
         if backward || icase || class.strings.len() < 8 {
@@ -330,20 +506,46 @@ impl Machine<'_,'_,'_,'_> {
             });
             for &i in by_first.get(&first).map_or(&[][..],Vec::as_slice) { try_string(self,&class.strings[i as usize])?; }
         }
-        Ok(ends)
+        Ok(())
     }
-    /// The position after the one-character instruction `op` matches at `pos`.
-    fn single(&self, op: ReOp, pos: usize) -> Option<usize> {
+    /// A greedy run of the one-character instruction at `at` over an ASCII
+    /// input: its count, floor and end, as the general loop finds them. That
+    /// loop spends one step per character and one on the miss that stops it
+    /// short of `max`; this charges the same total at once.
+    #[inline(always)]
+    fn ascii_run<const FORWARD: bool>(&mut self, bytes: &[u8], at: u32, pos: usize, min: u32, max: u32) -> Result<(u32, usize, usize)> {
         use ReOp::*;
+        let (Char { backward,.. } | Any { backward,.. } | Class { backward,.. }) = self.re.ops[at as usize] else { unreachable!() };
+        let backward = !FORWARD && backward;
+        let bits = &self.re.op_ascii[at as usize];
+        let take = |avail: usize| avail.min(max as usize).min(self.fuel.min(usize::MAX as u64) as usize);
+        let count = if backward {
+            let n = take(pos);
+            bytes[pos-n..pos].iter().rev().position(|&b| !super::scan::has_bit(bits,b)).unwrap_or(n)
+        } else {
+            let n = take(bytes.len()-pos);
+            let hay = &bytes[pos..pos+n];
+            if FORWARD {
+                hay.iter().position(|&b| !super::scan::has_bit(bits,b)).unwrap_or(n)
+            } else {
+                super::scan::run_len(bits,hay)
+            }
+        } as u32;
+        let steps = u64::from(count) + u64::from(count < max);
+        self.fuel = self.fuel.checked_sub(steps).ok_or(ExecError::BudgetExceeded)?;
+        let step = |n: u32| if backward { pos - n as usize } else { pos + n as usize };
+        Ok((count, if min > 0 && count >= min { step(min) } else { pos }, step(count)))
+    }
+    /// The position after the one-character instruction at `at` matches at `pos`.
+    fn single(&self, at: u32, pos: usize) -> Option<usize> {
+        use ReOp::*;
+        let op = self.re.ops[at as usize];
         let (Char { backward,.. } | Any { backward,.. } | Class { backward,.. }) = op else { unreachable!() };
         let (cp,next) = self.input.read(pos,backward,self.unicode)?;
         let ok = match op {
+            _ if cp < 128 => super::scan::has_bit(&self.re.op_ascii[at as usize], cp as u8),
             Char { ch,icase,.. } => equal(cp,ch,icase,self.unicode),
             Any { dot_all,.. } => dot_all || !line(cp),
-            Class { idx,icase,.. } if cp < 128 => {
-                let bits = if icase { self.re.class_ascii[idx as usize].1 } else { self.re.class_ascii[idx as usize].0 };
-                (bits[(cp >> 6) as usize] & (1u64 << (cp & 63))) != 0
-            }
             Class { idx,icase,.. } => self.re.classes[idx as usize].accepts(cp,&self.re.classes,icase,self.unicode),
             _ => unreachable!(),
         };
@@ -354,45 +556,144 @@ impl Machine<'_,'_,'_,'_> {
     fn give_back(&self, body: ReOp, pos: usize, floor: usize) -> usize {
         use ReOp::*;
         let (Char { backward,.. } | Any { backward,.. } | Class { backward,.. }) = body else { unreachable!() };
-        let prev = self.input.read(pos,!backward,self.unicode).map_or(floor,|(_,p)| p);
+        if !self.unicode || matches!(self.input,Input::Ascii(_)) {
+            return if backward { pos + 1 } else { pos - 1 };
+        }
+        let prev = self.input.read(pos,!backward,true).map_or(floor,|(_,p)| p);
         if backward { prev.min(floor) } else { prev.max(floor) }
     }
 }
 
-pub(crate) fn exec_input(re: &CompiledRegExp, input: &Input<'_>, mut start: usize, fuel: &mut u64, scratch: &mut RegExpScratch) -> Result<Option<MatchResult>> {
-    let registers = 2*(re.capture_count as usize+1);
-    let unicode = re.flags.unicode_mode();
-    if unicode && matches!(input.unit(start), Some(0xdc00..=0xdfff)) && start>0 && matches!(input.unit(start-1),Some(0xd800..=0xdbff)) { start -= 1; }
-    if start > input.len() { return Ok(None); }
-    let (sticky, anchored) = (re.flags.has(F::STICKY), matches!(re.start_hint, super::scan::StartHint::AnchoredStart));
-    if anchored && start > 0 { return Ok(None); }
+/// Find a possible start, retaining the next required literal between retries.
+pub(crate) fn next_start(re: &CompiledRegExp, input: &Input<'_>, mut start: usize, found: &mut Option<usize>) -> Option<usize> {
+    if let Some(max) = re.end_anchor_max_len {
+        let earliest = input.len().saturating_sub(max);
+        if earliest > start { start = align_start(input,earliest,re.flags.unicode_mode()); }
+    }
+    if re.anchored_start { return (start == 0).then_some(0); }
+    if let Some(literal) = &re.literal { start = literal.skip(input, start, found, re.flags.unicode_mode())?; }
     if let Input::Ascii(s) = input {
         let bytes = s.as_bytes();
-        if sticky { if !super::scan::matches_at(&re.start_hint, bytes, start) { return Ok(None); } }
-        else { let Some(n) = super::scan::find_candidate(&re.start_hint, bytes, start) else { return Ok(None) }; start = n; }
+        loop {
+            start = super::scan::find_candidate(&re.start_hint, bytes, start)?;
+            let ReOp::WordBoundary { negated, .. } = re.ops[0] else { break };
+            if super::scan::word_boundary(bytes,start) != negated { break; }
+            start += 1;
+        }
     }
-    let slot_count = registers + re.register_count as usize;
-    scratch.slots.resize(slot_count, UNSET); scratch.slots.truncate(slot_count);
-    let mut m = Machine { re, input, fuel, registers, unicode, slots: &mut scratch.slots, undo: &mut scratch.undo, choices: &mut scratch.choices };
+    Some(start)
+}
+
+#[inline]
+fn align_start(input: &Input<'_>, start: usize, unicode: bool) -> usize {
+    if unicode && start > 0 && matches!(input.unit(start), Some(0xdc00..=0xdfff))
+        && matches!(input.unit(start-1),Some(0xd800..=0xdbff)) { start-1 } else { start }
+}
+
+/// A miss leaves the previous captures intact for the legacy match record.
+pub(crate) fn exec_from(re: &CompiledRegExp, input: &Input<'_>, mut start: usize, sticky: bool, fuel: &mut u64,
+                        scratch: &mut RegExpScratch) -> Result<Option<(usize,usize)>> {
+    if start > input.len() { return Ok(None); }
+    // JS strings are limited to MAX_STRING_BYTES. Keep the public Rust
+    // entry point from narrowing an unrepresentable host offset.
+    if input.len() >= UNSET as usize { return Err(ExecError::BudgetExceeded); }
+    let unicode = re.flags.unicode_mode();
+    let ascii = match input {
+        Input::Ascii(s) => {
+            let bytes = s.as_bytes();
+            if let Some(result) = re.fast.exec(re,bytes,start,sticky,fuel) {
+                if let Some((lo,hi)) = result { scratch.captures.save(lo,hi,&[]); }
+                return Ok(result);
+            }
+            Some(bytes)
+        }
+        Input::Utf16(_) => {
+            start = align_start(input,start,unicode);
+            None
+        }
+    };
+    let mut found = None;
+    if sticky || re.anchored_start {
+        if re.anchored_start && start > 0 { return Ok(None); }
+        if let Some(bytes) = ascii {
+            if !super::scan::matches_at(&re.start_hint,bytes,start) { return Ok(None); }
+            if re.anchored_start && re.literal.as_ref().is_some_and(|lit| !lit.matches_prefix(bytes)) { return Ok(None); }
+        }
+    } else {
+        let Some(n) = next_start(re,input,start,&mut found) else { return Ok(None) };
+        start = n;
+    }
+    let registers = 2*(re.capture_count as usize+1);
+    let needed = registers + re.register_count as usize;
+    if scratch.slots.len() < needed { scratch.slots.resize(needed, UNSET); }
+    let mut m = Machine { re, input, fuel:*fuel, registers, unicode,
+        retry:0, slots:&mut scratch.slots, undo:&mut scratch.undo, choices:&mut scratch.choices, ends:&mut scratch.ends };
+    // For forward capture programs a successful first path needs no undo
+    // log. On a miss replay once with the original budget and clean slots.
+    if let Some(bytes) = ascii.filter(|_| re.try_first) {
+        m.slots[2..registers].fill(UNSET);
+        if let Ok(Some(end)) = m.run::<true,true>(bytes,0,start,false) {
+            *fuel = m.fuel;
+            scratch.captures.save(start,end,&m.slots[2..registers]);
+            return Ok(Some((start,end)));
+        }
+        m.fuel = *fuel;
+    }
     loop {
-        m.slots.fill(UNSET); m.undo.clear(); m.choices.clear();
-        if let Some(end) = m.run(0,start,false)? {
-            m.slots[0] = start; m.slots[1] = end;
-            let captures = m.slots[..registers].chunks_exact(2).map(|s| (s[0]!=UNSET && s[1]!=UNSET).then_some((s[0],s[1]))).collect();
-            return Ok(Some(MatchResult { captures }));
+        // Loop registers are always initialized by their owning instruction.
+        if registers > 2 { m.slots[2..registers].fill(UNSET); }
+        m.undo.clear();
+        m.choices.clear();
+        let result = match ascii {
+            Some(bytes) => m.run::<true,false>(bytes,0,start,false),
+            None => m.run::<false,false>(&[],0,start,false),
+        };
+        *fuel = m.fuel;
+        if let Some(end) = result? {
+            scratch.captures.save(start,end,&m.slots[2..registers]);
+            return Ok(Some((start,end)));
         }
-        if sticky || anchored { break; }
-        start = input.advance(start,unicode);
-        if start > input.len() { break; }
-        if let Input::Ascii(s) = input {
-            let Some(n) = super::scan::find_candidate(&re.start_hint, s.as_bytes(), start) else { break };
-            start = n;
-        }
+        if sticky || re.anchored_start || start == input.len() { break; }
+        let retry = if m.retry > start { m.retry } else { input.advance(start,unicode) };
+        let Some(n) = next_start(re,input,retry,&mut found) else { break };
+        start = n;
     }
     Ok(None)
 }
 pub fn exec(re: &CompiledRegExp, input: &str, start_u16: usize, steps_remaining: &mut u64) -> Result<Option<MatchResult>> {
-    exec_input(re,&Input::new(input),start_u16,steps_remaining,&mut RegExpScratch::default())
+    let mut scratch = RegExpScratch::default();
+    let result = exec_from(re, &Input::new(input), start_u16, re.flags.has(F::STICKY), steps_remaining, &mut scratch)?;
+    Ok(result.map(|_| MatchResult {
+        captures: (0..scratch.captures.len()).map(|i| scratch.captures.get(i)).collect(),
+    }))
+}
+
+#[test]
+fn preferred_path_and_replay_preserve_captures_and_budget() {
+    for (p, text) in [
+        (r"((\w+)::)?([^;]*)(;(\w+))?", "field::body;last"),
+        (r"((a+)b)?(a*)", "aaaa"),
+        (r"((a+)|(aaa))a!", "baa!"),
+        (r"(a+)(ab|a)", "aaaab"),
+        (r"((x[yz]+)?q|x[yz]+r)", "xyzr"),
+        (r"(?:(z)|(x))?(a)?", "xa"),
+        (r"(abc|ab)(d|ef)", "abcef"),
+    ] {
+        let fast = super::compile(p, "i").unwrap();
+        assert!(fast.try_first, "/{p}/");
+        let mut plain = (*fast).clone();
+        plain.try_first = false;
+        let run = |re: &CompiledRegExp, at, mut left| {
+            let result = exec(re, text, at, &mut left).map(|m| m.map(|m| m.captures));
+            (result, left)
+        };
+        for at in 0..=text.len() {
+            let used = 1_000 - run(&plain,at,1_000).1;
+            for fuel in [1_000,used,used.saturating_sub(1)] {
+                assert_eq!(run(&fast,at,fuel),run(&plain,at,fuel),"/{p}/ at {at}, budget {fuel}");
+            }
+        }
+    }
 }
 
 // Unicode inversion lists use unsigned base-32 varints in the base64 alphabet.
@@ -469,8 +770,16 @@ impl UnicodeProp {
         self.bounds().partition_point(|&b| b <= cp) % 2 == 1
     }
 }
-// Unicode 17.0.0 property aliases and inversion lists. Shared inversion lists use the same string literal.
-static PROPERTIES: [Property; 443] = [
+// Preserve each family's property index and lazy cache. Scripts with identical
+// Script and Script_Extensions sets need only one set of names and boundaries.
+macro_rules! properties {
+    ($(Property::new($($family:literal)|+, $names:literal, $data:literal),)*) => {
+        [$($(Property::new($family, $names, $data),)+)*]
+    };
+}
+
+// Unicode 17.0.0 property aliases and inversion lists.
+static PROPERTIES: [Property; 443] = properties![
     Property::new("gc", "L Letter", "hCaGavBBKBEBFXBfBqOEMOFHBBBhEFBCCEBBGBBDBBBUBzCBrEImFBmBCBGpBnCbEEtBrBjBCBjDBBPCHCKDCBQBBed5CLBYhBJCEBFWEBJBDBXZHLFYBHQqB6B2BDBSBHKPQEICCCWBHBBDEDBQBNCBDOCKBIGECCWBHBCBCBCfEBBTDQJBDBWBHBCBFDBSBPCXBLICCCWBHBCBFDBeCBDPBRBBGDDBEDCBBBCDCDDDMWB0BIBDBXBQDBaDBCCCeBEIBDBXBKBFDBeDBCPCRJBDBpBCBQBFDIDYGFSDYBJBBCH6BwBBCMH6BCBBBFBYBBBKBCJBCFBBVEgBB/BIBkBbFzDrBUBQGEEDBDCHDENMBRmBBBFBCrBBtKBECHBBBECpBBEChBBECHBBBECPB5BBECjClBQQ2CCGDsTCRBaFrCGIHSNTOSONBDP0BjBBEBjC5CHFCiBBBFmCKfxBeCFLsBEa2BXJ1ByCB9CvBRI2BeNCKsBakBpBDKkBCLFrBCDpBEBGBCDBFgGgC2ICGCmBCGCIBBBBBBBfC1BBHBBDDBHDECGENFDBH0DBNBQNlDBEBCKBBDFGBBBBBBEBLCEFFEB0BC7zClHGEDCMmBBBFBC4BHBQXJHBHBHBHBHBHBHBHwCB1OCqBFFCE2CGDB6CBEFrBB+CRgBwBQgQguGgCt0VjCuBCtIDQKCUvBQfCmCxBJCnDCyCURBDBEBXd0BOyB+BGDBBCLcKXZdHvBcBQFBKKFBpBXDBIUXDBDyBBBDCCFCBBBYDCLHDMGCGCGJHBHBrBBOGzDdk9KMXExBkoIuLCqDmBHMFFBBKBNBFBBBCBCBsDhBrLSgCC2BoBM0DFBnEkBaGaL5CDGCGCGCDjBMBaBTBCBPCOiB7DlMdDxBvBgBNUBIGmBKeCkBEIwB+ESkBEkBEoBI0BMLBPBHBCBLBPBHBCD0BM3JJWKIYGBqBBJlCGCBBsBBCDBCXKXJfhCTBCKWKaGamB4BGCgCBPEBDBdqBdDdjBIBcb2BKWKTNSuDpC3BzBNzBNkBmBcJX6HqBGCQG4BdKBIWqBSuBVbXM1B5BCCBNtBgBZakBdBCBIjBDBMwBOEVBBBjBSBZTC/BHBBBEBPBKHvBmBICCCWBHBCBFDBSBMFeKBBCBBmBBBZBBBsB1BSEUDewBUCBB4FvBpBEkBwBUB7BrBNBnCblBH5FsB0DgCfICBCIBCBYPBBB+CICnBQBBBcBKoBHBVBLuBTBSpCnGhBfJBlBRBxBewDHBCBmBVBZGBCBgBOBXsBkITPBBNBiB8DBvC6cmHkGsyChDPwhBRGZ78DFnS51Gei3B5RHfRvCReSwBQEfVFTwNtBzGgCgBZCZsBrCFBiCNgCCBBOCM2mHpBgBhDzD9vIEBHBCBjJPBdDCBOEIsMkoCrDFNDJHKm7F1CBnCBCCBCCCEBMBBBHBhCBECIBHBcBEBFBBDHB0KCZBZBfBZBfBZBfBZBfBZBI05BfGGlI+ByEtBKHQBhKeSsBkPckHeCBvGfBDBCBHCFJCgHHBEBCBPBlG7BkCHB0lBEBbBCBBCBBKBEBBBBGBEBBBBBBDBCBBCBBBBBBBBBBCBBCEBHBEBEBBBKBRFDBFBRkqEg3pBgB+oECu0FCxpHPuTitC+QivBr6EFqpI"),
     Property::new("gc", "Lu Uppercase_Letter", "hCalDXBHhBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBCBBBBBBBBBBBBBBBCBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBCBBBBDCBBBCBDCEBCBDDCBCBBBBBCBBCBBCBDBBBCDBHBCBCBCBBBBBBBBBBBBBBBCBBBBBBBBBBBBBBBBBCBCBBDBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBHCBCCBBEBBBBBBBBhJBBBDBIBGBBDBBBCBRBJjBBCDDBBBBBBBBBBBBBBBBBBBBBBBFBCBBCCzBwBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBJBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBCBBBBBBBBBBBBCBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBCmBp6CmBBBFByW2CzkCBGrBCDgKBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBJBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBJIIGKIIIIGLBBBBBBBIIoCEMEMEMFLEmIBEBDDCDCBDFGBBBBBBECEKCFB9BB8zCwBwBBBDCBBBBBBEBBCBIDBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBIBBBEBtqeBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBTBBBBBBBBBBBBBBBBBBBBBBBBBBBnEBBBBBBBBBBBBBDBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBKBBBBCBBBBBBBBEBBBCBBBDBBBBBBBBBBBBBBBBBBBBFBFBBBBBBBBBBBBBBBEBBBCBBBBBBBBBBBBBBBBYBr5ValmBoBoEkB8ELBPBHBCq3BzB9EW65CgBgsVgBgCZnqZaaaaaaBBCCBCCCEBIaaaCBECIBHbCBEBFBBDHbaaaaaaaaaaaeZhBZhBZhBZhBZhBB1pEiB"),
     Property::new("gc", "Ll Lowercase_Letter", "hDa6BBpBYBIBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBCBBBBBBBBBBBBBBBCBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBCBBBBDCBBBCBDCEBCBDDCBCBBBBBCBBCBBCBDBBBCCCDGBCBCBBBBBBBBBBBBBBBBCBBBBBBBBBBBBBBBBBCCBBBDBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBHCBCCBBEBBBBBBBBlCCahGBBBDBDDSBbjBBCDDBBBBBBBBBBBBBBBBBBBBBBBFBBCBCCzBwBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBJBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBCBBBBBBBBBBBBCBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBwBpBn6CrBCD4XGikCJBB1DsB/BNBiBmDBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBJBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBJIGKIIIIGKIIIIOCIIIIIIFBCGBDDBCIECCIIKDBCyIBDCDBbBEBEBCCIEEB1BBr1CwBBBDCBBBBBBEBBCBGFBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBCHBBBEBMmBBBFBzoeBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBTBBBBBBBBBBBBBBBBBBBBBBBBBBBnEBBBBBBBBBBBBDBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBIBBBBCBBBBBBBBBEBBBCBBDBBBBBBBBBBBBBBBBBBBBFBFBBBBBBBBBBBBBBBEBBBCBBBBBBBBBBBBBBBaBDB1ZrBFJHwCg6THMFphBatmBoBoEkB7ELBPBHBCj4BzB9DW65CgBgsVgB7BZmqZaaHBSaaaEBBBHBLaaaaaaaaaaaaaaaaaccZBGaZBGaZBGaZBGaZBGBB05BKBUGG3vCiB"),
@@ -585,8 +894,7 @@ static PROPERTIES: [Property; 443] = [
     Property::new("sc", "Copt Coptic Qaac", "ifOwkK0DFH"),
     Property::new("scx", "Copt Coptic Qaac", "3FBoSBDCBBsDCsDOwkK0DFH3IBom1Bc"),
     Property::new("scx", "Cyrl Cyrillic", "8VBjCDBBBBBBCBFBuHwJw6FLgFBsCB/DBn/DgBjCB8/dgDu8VCgw4B+BhBB"),
-    Property::new("sc", "Dsrt Deseret", "gghCwC"),
-    Property::new("scx", "Dsrt Deseret", "gghCwC"),
+    Property::new("sc" | "scx", "Dsrt Deseret", "gghCwC"),
     Property::new("sc", "Deva Devanagari", "goCxCEPCag7nBgBgwcK"),
     Property::new("scx", "Deva Devanagari", "8VBjyBzCCrBw6EnBBC2fB/5hBKmFgBgwcK"),
     Property::new("sc", "Ethi Ethiopic", "gwEpCBECHBBBECpBBEChBBECHBBBECPB5BBECjCCgBDamvGXJHBHBHBHBHBHBHBHipfGCGCGJHBHxlvCHBEBCBP"),
@@ -609,10 +917,8 @@ static PROPERTIES: [Property; 443] = [
     Property::new("sc", "Knda Kannada", "gkDNBDBXBKBFCJBDBEHCFDBECKBD"),
     Property::new("scx", "Knda Kannada", "xqCCRC6YNBDBXBKBFCJBDBEHCFDBECKBD8+DBBCGBXBBB75iBG"),
     Property::new("scx", "Kana Katakana", "lYBdB9mLDEKBNQGBBEC7CEDgDwHQwGvBB4Ct3yBC6I/BwisBEBHBCBB/IDyBBOE"),
-    Property::new("sc", "Khmr Khmer", "g8F+CCKGKmPgB"),
-    Property::new("scx", "Khmr Khmer", "g8F+CCKGKmPgB"),
-    Property::new("sc", "Laoo Lao", "h0DCBBBFBYBBBXCFBBBHBKCE"),
-    Property::new("scx", "Laoo Lao", "h0DCBBBFBYBBBXCFBBBHBKCE"),
+    Property::new("sc" | "scx", "Khmr Khmer", "g8F+CCKGKmPgB"),
+    Property::new("sc" | "scx", "Laoo Lao", "h0DCBBBFBYBBBXCFBBBHBKCE"),
     Property::new("scx", "Latn Latin", "hCaGavBBMBCBFXBfBhODBKBBDBBJBBBGFbPBCBBPDHCBCmBBFBEN1ICqmBCo9BBkgDmBGxBFEFNBmC5BBHgIvJBhCBNBQNzCB5BCGBbBRpB32CgB3MBoneIamDDyCUPuJBhQrBBJBE28TH6gBaGalhCGBqBBJl61BfGG"),
     Property::new("sc", "Mlym Malayalam", "goDNBDBzBBDBGEQCa"),
     Property::new("scx", "Mlym Malayalam", "xqCCRC6cNBDBzBBDBGEQCa66DBXB95iBD"),
@@ -620,10 +926,8 @@ static PROPERTIES: [Property; 443] = [
     Property::new("scx", "Mong Mongolian", "ggGaG5CHrBk8BBx+DCFE0y5BN"),
     Property::new("sc", "Mymr Myanmar", "ggEgFgqmBfhDgBwibU"),
     Property::new("scx", "Mymr Myanmar", "ggEgFukmBBxFfhDgBwibU"),
-    Property::new("sc", "Ogam Ogham", "g0Fd"),
-    Property::new("scx", "Ogam Ogham", "g0Fd"),
-    Property::new("sc", "Ital Old_Italic", "g4gCkBJD"),
-    Property::new("scx", "Ital Old_Italic", "g4gCkBJD"),
+    Property::new("sc" | "scx", "Ogam Ogham", "g0Fd"),
+    Property::new("sc" | "scx", "Ital Old_Italic", "g4gCkBJD"),
     Property::new("sc", "Orya Oriya", "h4CDBICCCWBHBCBFCJCCCDHDECBFCS"),
     Property::new("scx", "Orya Oriya", "xqCCRC7MDBICCCWBHBCBFCJCCCDHDECBFCSirEBXB"),
     Property::new("sc", "Runr Runic", "g1FrCDL"),
@@ -642,8 +946,7 @@ static PROPERTIES: [Property; 443] = [
     Property::new("scx", "Thai", "8VBaBrBBtBBv2C6BFc"),
     Property::new("sc", "Tibt Tibetan", "g4DoCBkBEnBBkBBPBHEC"),
     Property::new("scx", "Tibt Tibetan", "g4DoCBkBEnBBkBBPBHECthIE"),
-    Property::new("sc", "Cans Canadian_Aboriginal", "ggFgUwRmC6tgCQ"),
-    Property::new("scx", "Cans Canadian_Aboriginal", "ggFgUwRmC6tgCQ"),
+    Property::new("sc" | "scx", "Cans Canadian_Aboriginal", "ggFgUwRmC6tgCQ"),
     Property::new("sc", "Yiii Yi", "ggoBtkBD3B"),
     Property::new("scx", "Yiii Yi", "hgMCFKCI/GBk4btkBD3B60WF"),
     Property::new("sc", "Tglg Tagalog", "g4FWJB"),
@@ -654,58 +957,44 @@ static PROPERTIES: [Property; 443] = [
     Property::new("scx", "Buhd Buhid", "15FCJU"),
     Property::new("sc", "Tagb Tagbanwa", "g7FNBDBC"),
     Property::new("scx", "Tagb Tagbanwa", "15FCpBNBDBC"),
-    Property::new("sc", "Brai Braille", "ggKgI"),
-    Property::new("scx", "Brai Braille", "ggKgI"),
+    Property::new("sc" | "scx", "Brai Braille", "ggKgI"),
     Property::new("sc", "Cprt Cypriot", "ggiCGCBBsBBCDBCB"),
     Property::new("scx", "Cprt Cypriot", "gogCDEtBDJg2BGCBBsBBCDBCB"),
     Property::new("sc", "Limb Limbu", "goGfBMEMEBDM"),
     Property::new("scx", "Limb Limbu", "lrCB68DfBMEMEBDM"),
     Property::new("sc", "Linb Linear_B", "gggCMBaBTBCBPCOiB7D"),
     Property::new("scx", "Linb Linear_B", "gggCMBaBTBCBPCOiB7DFDEtBDJ"),
-    Property::new("sc", "Osma Osmanya", "gkhCeCK"),
-    Property::new("scx", "Osma Osmanya", "gkhCeCK"),
+    Property::new("sc" | "scx", "Osma Osmanya", "gkhCeCK"),
     Property::new("sc", "Shaw Shavian", "wihCwB"),
     Property::new("scx", "Shaw Shavian", "3FB48gCwB"),
     Property::new("sc", "Tale Tai_Le", "wqGeCF"),
     Property::new("scx", "Tale Tai_Le", "gYCFCDBzpDKmoCeCF"),
-    Property::new("sc", "Ugar Ugaritic", "g8gCeBB"),
-    Property::new("scx", "Ugar Ugaritic", "g8gCeBB"),
-    Property::new("sc", "Hrkt Katakana_Or_Hiragana", ""),
-    Property::new("scx", "Hrkt Katakana_Or_Hiragana", ""),
+    Property::new("sc" | "scx", "Ugar Ugaritic", "g8gCeBB"),
+    Property::new("sc" | "scx", "Hrkt Katakana_Or_Hiragana", ""),
     Property::new("sc", "Bugi Buginese", "gwGcCC"),
     Property::new("scx", "Bugi Buginese", "gwGcCCv9jBB"),
     Property::new("sc", "Glag Glagolitic", "ggLgDg9sDHBRCHBCBF"),
     Property::new("scx", "Glag Glagolitic", "3FBrSBBB+LBCBhIBx7CB+6DBl9CgDjPBrheBwsuCHBRCHBCBF"),
-    Property::new("sc", "Khar Kharoshthi", "gwiCEBCFIBDBdCDEKHJ"),
-    Property::new("scx", "Khar Kharoshthi", "gwiCEBCFIBDBdCDEKHJ"),
+    Property::new("sc" | "scx", "Khar Kharoshthi", "gwiCEBCFIBDBdCDEKHJ"),
     Property::new("sc", "Sylo Syloti_Nagri", "ggqBtB"),
     Property::new("scx", "Sylo Syloti_Nagri", "krCCgEKwwnBtB"),
-    Property::new("sc", "Talu New_Tai_Lue", "gsGsBEaGLDC"),
-    Property::new("scx", "Talu New_Tai_Lue", "gsGsBEaGLDC"),
+    Property::new("sc" | "scx", "Talu New_Tai_Lue", "gsGsBEaGLDC"),
     Property::new("sc", "Tfng Tifinagh", "wpL4BHCOB"),
     Property::new("scx", "Tfng Tifinagh", "iYBBBBEZBswK4BHCOB"),
-    Property::new("sc", "Xpeo Old_Persian", "g9gCkBEO"),
-    Property::new("scx", "Xpeo Old_Persian", "g9gCkBEO"),
-    Property::new("sc", "Bali Balinese", "g4GtCByB"),
-    Property::new("scx", "Bali Balinese", "g4GtCByB"),
-    Property::new("sc", "Batk Batak", "g+G0BIE"),
-    Property::new("scx", "Batk Batak", "g+G0BIE"),
-    Property::new("sc", "Brah Brahmi", "ggkCuCEkBJB"),
-    Property::new("scx", "Brah Brahmi", "ggkCuCEkBJB"),
-    Property::new("sc", "Cham", "gwqB3BJOCKCE"),
-    Property::new("scx", "Cham", "gwqB3BJOCKCE"),
-    Property::new("sc", "Egyp Egyptian_Hieroglyphs", "ggsC2iBK78D"),
-    Property::new("scx", "Egyp Egyptian_Hieroglyphs", "ggsC2iBK78D"),
-    Property::new("sc", "Hmng Pahawh_Hmong", "g46CmCKKBHBVFT"),
-    Property::new("scx", "Hmng Pahawh_Hmong", "g46CmCKKBHBVFT"),
+    Property::new("sc" | "scx", "Xpeo Old_Persian", "g9gCkBEO"),
+    Property::new("sc" | "scx", "Bali Balinese", "g4GtCByB"),
+    Property::new("sc" | "scx", "Batk Batak", "g+G0BIE"),
+    Property::new("sc" | "scx", "Brah Brahmi", "ggkCuCEkBJB"),
+    Property::new("sc" | "scx", "Cham", "gwqB3BJOCKCE"),
+    Property::new("sc" | "scx", "Egyp Egyptian_Hieroglyphs", "ggsC2iBK78D"),
+    Property::new("sc" | "scx", "Hmng Pahawh_Hmong", "g46CmCKKBHBVFT"),
     Property::new("sc", "Hung Old_Hungarian", "gkjCzBNzBHG"),
     Property::new("scx", "Hung Old_Hungarian", "6iIBCBzuDBPB+x3BzBNzBHG"),
     Property::new("sc", "Java Javanese", "gsqBuCCKEC"),
     Property::new("scx", "Java Javanese", "gsqBuCBLEC"),
     Property::new("sc", "Kali Kayah_Li", "goqBuBBB"),
     Property::new("scx", "Kali Kayah_Li", "goqBwB"),
-    Property::new("sc", "Lepc Lepcha", "ggH4BDPDD"),
-    Property::new("scx", "Lepc Lepcha", "ggH4BDPDD"),
+    Property::new("sc" | "scx", "Lepc Lepcha", "ggH4BDPDD"),
     Property::new("sc", "Lina Linear_A", "gwhC3JJWKI"),
     Property::new("scx", "Lina Linear_A", "nogCtBsmB3JJWKI"),
     Property::new("sc", "Mand Mandaic", "giCcCB"),
@@ -720,38 +1009,25 @@ static PROPERTIES: [Property; 443] = [
     Property::new("scx", "Perm Old_Permic", "3FBoSBFDKBvLBs2/BrB"),
     Property::new("sc", "Phag Phags_Pa", "giqB4B"),
     Property::new("scx", "Phag Phags_Pa", "igGCBBphCBy+DB9he4B"),
-    Property::new("sc", "Phnx Phoenician", "goiCcDB"),
-    Property::new("scx", "Phnx Phoenician", "goiCcDB"),
-    Property::new("sc", "Plrd Miao", "g47CrCE5BHR"),
-    Property::new("scx", "Plrd Miao", "g47CrCE5BHR"),
-    Property::new("sc", "Vaii Vai", "gopBsJ"),
-    Property::new("scx", "Vaii Vai", "gopBsJ"),
-    Property::new("sc", "Xsux Cuneiform", "ggoC6cmDvDBFLkG"),
-    Property::new("scx", "Xsux Cuneiform", "ggoC6cmDvDBFLkG"),
-    Property::new("sc", "Zzzz Unknown", "4bCGEHBBBUBtMBmBCyBCDB3BIbEGLuIB8BClDO7BCxBCPBcCBBLFiBFtHBICCCWBHBBDECJCCCEIBECBFCZCDBGECCWBHBCBCBCCBBFECCDDBHEBBHRKDBJBDBWBHBCBFCKBDBDCBPECMHHBDBICCCWBHBCBFCJCCCDHDECBFCSKCBGDDBEDCBBBCDCDDDMEFDDBECBGBOVFNBDBXBQCJBDBEHCBDBCCECKHWBDBXBKBFCJBDBEHCFDBECKBDMNBDBzBBDBGEQCaBDBSDYBJBBCHDBEGBBBIGKCDM6BEdlBCBBBFBYBBBXCFBBBHBKCEgBoCBkBEnBBkBBPBNlBmGBBFBC5LBECHBBBECpBBEChBBECHBBBECPB5BBECjCCgBDaG2CCGC9UD5CHWJYJUMNBDBCM+CCKGKGaG5CHrBFmCKfBMEMEBDqBCFLsBEaGLD+BChCBdCLGKGOCuBCMUtCBmFI8BDPD+BFrBCLIrBF2QCGCmBCGCIBBBBBBBfC1BBPBOCGBTCDBJBlDBMCbBNDiBOhBPsEE6UWLV04BC+LFtBBBFBC4BHCOYJHBHBHBHBHBHBHBHB+DiBaB5CM2GawCB2CCnDFrBB+CB2CJwBBtzcD3BJ8KU4FI9GU8BDKG4BImCIMG0DLeDuCBLEhBB3BJOCKCnDYcKGCGCGJHBHB8BE+DCKGk9KMXExBkoIuLCqDmBHMFFaBFBBBCBCBqUgBqBGzBBTBEEFBnECBB+FDGCGCGCDDHBHKFCMBaBTBCBPCOiB7DFDEtBD4CBNDBvBuBiEdDxBPcEkBJeFrBFeBlBEOqB+ECKGkBEkBEoBI0BLMBPBHBCBLBPBHBCD0BM3JJWKIYGBqBBJlCGCBBsBBCDBCXBoCIJwBTBCFhBDbFbmB4BEUCyBBCFIBDBdCDEKHJHgCgBnBEMJ2BDdCbFaHEMHwCpC3BzBNzBHuBIKGmBDdICwGfBqBBDCCQGIJhBuBIqBWamBcUXJuCEkBJkCKBCZHKG1BBSInBJgDBULSBvB+BHBBBEBPBLG7BFKGEBICCCWBHBCBFBKCCCDCBGBFHCHDFLKBBCBBmBBKBBCBBEBKBCICd8CBFeoCIKmF2BCmBiBlCLKGNT6BGKGUcbCPEX5F8BkDzCMICBCIBCBeBCCMJKmCICuBCLboCIzCNpCHK2CI4CiBOKGJBtBBOKdDgBCWBOpCHBCBsBDBBCBJIKGGBCBlBBCBGHKGsBEK2HZHRBpBDd1CBPyBN7cmDvDBFLkGsyCjDN2iBK78DFnS51G6Bm2B5RHfBKExCBKGeCGKmCKKBHBVFTwN6BmG7CFZCZsBrCE5BHRgCFLHJ2mHpBgBhDzD9vIEBHBCBjJPBdDCBOEIsMkoCrDFNDJHKCI86D9HD0NGXPRPuBCXJ0D8B2HKnBCiGVmC6DUMUM3CJZnE1CBnCBCCBCCCEBMBBBHBhCBECIBHBcBEBFBBDHB0KCkJC+VPFBPwiBfGG1GHBRCHBCBFF+BhBBwDtBDOCKECgKfR6BFBwOqB2GrBEBgGfBWICgHHBEBCBPBlGCQpBsCEKECxYkCsC9BiGEBbBCBBCBBKBEBBBBGBEBBBBBBDBCBBCBBBBBBBBBBCBBCEBHBEBEBBBKBRFDBFBR0BCuIsBEkDMPCPBPBlBKuF4BdNsBEJHCOG6E5eDRDND6GGMEBPME4BIKGoBIeCMECOJnB4KIOCNDLD5BBBEQCMEKHzEBnDlgBg3pBgB+oECu0FCxpHPuTitC+QivBr6EFqpIn8yVBegDgEwHww/F"),
-    Property::new("scx", "Zzzz Unknown", "4bCGEHBBBUBtMBmBCyBCDB3BIbEGLuIB8BClDO7BCxBCPBcCBBLFiBFtHBICCCWBHBBDECJCCCEIBECBFCZCDBGECCWBHBCBCBCCBBFECCDDBHEBBHRKDBJBDBWBHBCBFCKBDBDCBPECMHHBDBICCCWBHBCBFCJCCCDHDECBFCSKCBGDDBEDCBBBCDCDDDMEFDDBECBGBOVFNBDBXBQCJBDBEHCBDBCCECKHWBDBXBKBFCJBDBEHCFDBECKBDMNBDBzBBDBGEQCaBDBSDYBJBBCHDBEGBBBIGKCDM6BEdlBCBBBFBYBBBXCFBBBHBKCEgBoCBkBEnBBkBBPBNlBmGBBFBC5LBECHBBBECpBBEChBBECHBBBECPB5BBECjCCgBDaG2CCGC9UD5CHWJYJUMNBDBCM+CCKGKGaG5CHrBFmCKfBMEMEBDqBCFLsBEaGLD+BChCBdCLGKGOCuBCMUtCBmFI8BDPD+BFrBCLIrBF2QCGCmBCGCIBBBBBBBfC1BBPBOCGBTCDBJBlDBMCbBNDiBOhBPsEE6UWLV04BC+LFtBBBFBC4BHCOYJHBHBHBHBHBHBHBHB+DiBaB5CM2GawCB2CCnDFrBB+CB2CJwBBtzcD3BJ8KU4FI9GU8BDKG4BImCIMG0DLeDuCBLEhBB3BJOCKCnDYcKGCGCGJHBHB8BE+DCKGk9KMXExBkoIuLCqDmBHMFFaBFBBBCBCBqUgBqBGzBBTBEEFBnECBB+FDGCGCGCDDHBHKFCMBaBTBCBPCOiB7DFDEtBD4CBNDBvBuBiEdDxBPcEkBJeFrBFeBlBEOqB+ECKGkBEkBEoBI0BLMBPBHBCBLBPBHBCD0BM3JJWKIYGBqBBJlCGCBBsBBCDBCXBoCIJwBTBCFhBDbFbmB4BEUCyBBCFIBDBdCDEKHJHgCgBnBEMJ2BDdCbFaHEMHwCpC3BzBNzBHuBIKGmBDdICwGfBqBBDCCQGIJhBuBIqBWamBcUXJuCEkBJkCKBCZHKG1BBSInBJgDBULSBvB+BHBBBEBPBLG7BFKGEBICCCWBHBCBFBKCCCDCBGBFHCHDFLKBBCBBmBBKBBCBBEBKBCICd8CBFeoCIKmF2BCmBiBlCLKGNT6BGKGUcbCPEX5F8BkDzCMICBCIBCBeBCCMJKmCICuBCLboCIzCNpCHK2CI4CiBOKGJBtBBOKdDgBCWBOpCHBCBsBDBBCBJIKGGBCBlBBCBGHKGsBEK2HZHRBpBDd1CBPyBN7cmDvDBFLkGsyCjDN2iBK78DFnS51G6Bm2B5RHfBKExCBKGeCGKmCKKBHBVFTwN6BmG7CFZCZsBrCE5BHRgCFLHJ2mHpBgBhDzD9vIEBHBCBjJPBdDCBOEIsMkoCrDFNDJHKCI86D9HD0NGXPRPuBCXJ0D8B2HKnBCiGVmC6DUMUM3CJZnE1CBnCBCCBCCCEBMBBBHBhCBECIBHBcBEBFBBDHB0KCkJC+VPFBPwiBfGG1GHBRCHBCBFF+BhBBwDtBDOCKECgKfR6BFBwOqB2GrBEBgGfBWICgHHBEBCBPBlGCQpBsCEKECxYkCsC9BiGEBbBCBBCBBKBEBBBBGBEBBBBBBDBCBBCBBBBBBBBBBCBBCEBHBEBEBBBKBRFDBFBR0BCuIsBEkDMPCPBPBlBKuF4BdNsBEJHCOG6E5eDRDND6GGMEBPME4BIKGoBIeCMECOJnB4KIOCNDLD5BBBEQCMEKHzEBnDlgBg3pBgB+oECu0FCxpHPuTitC+QivBr6EFqpIn8yVBegDgEwHww/F"),
+    Property::new("sc" | "scx", "Phnx Phoenician", "goiCcDB"),
+    Property::new("sc" | "scx", "Plrd Miao", "g47CrCE5BHR"),
+    Property::new("sc" | "scx", "Vaii Vai", "gopBsJ"),
+    Property::new("sc" | "scx", "Xsux Cuneiform", "ggoC6cmDvDBFLkG"),
+    Property::new("sc" | "scx", "Zzzz Unknown", "4bCGEHBBBUBtMBmBCyBCDB3BIbEGLuIB8BClDO7BCxBCPBcCBBLFiBFtHBICCCWBHBBDECJCCCEIBECBFCZCDBGECCWBHBCBCBCCBBFECCDDBHEBBHRKDBJBDBWBHBCBFCKBDBDCBPECMHHBDBICCCWBHBCBFCJCCCDHDECBFCSKCBGDDBEDCBBBCDCDDDMEFDDBECBGBOVFNBDBXBQCJBDBEHCBDBCCECKHWBDBXBKBFCJBDBEHCFDBECKBDMNBDBzBBDBGEQCaBDBSDYBJBBCHDBEGBBBIGKCDM6BEdlBCBBBFBYBBBXCFBBBHBKCEgBoCBkBEnBBkBBPBNlBmGBBFBC5LBECHBBBECpBBEChBBECHBBBECPB5BBECjCCgBDaG2CCGC9UD5CHWJYJUMNBDBCM+CCKGKGaG5CHrBFmCKfBMEMEBDqBCFLsBEaGLD+BChCBdCLGKGOCuBCMUtCBmFI8BDPD+BFrBCLIrBF2QCGCmBCGCIBBBBBBBfC1BBPBOCGBTCDBJBlDBMCbBNDiBOhBPsEE6UWLV04BC+LFtBBBFBC4BHCOYJHBHBHBHBHBHBHBHB+DiBaB5CM2GawCB2CCnDFrBB+CB2CJwBBtzcD3BJ8KU4FI9GU8BDKG4BImCIMG0DLeDuCBLEhBB3BJOCKCnDYcKGCGCGJHBHB8BE+DCKGk9KMXExBkoIuLCqDmBHMFFaBFBBBCBCBqUgBqBGzBBTBEEFBnECBB+FDGCGCGCDDHBHKFCMBaBTBCBPCOiB7DFDEtBD4CBNDBvBuBiEdDxBPcEkBJeFrBFeBlBEOqB+ECKGkBEkBEoBI0BLMBPBHBCBLBPBHBCD0BM3JJWKIYGBqBBJlCGCBBsBBCDBCXBoCIJwBTBCFhBDbFbmB4BEUCyBBCFIBDBdCDEKHJHgCgBnBEMJ2BDdCbFaHEMHwCpC3BzBNzBHuBIKGmBDdICwGfBqBBDCCQGIJhBuBIqBWamBcUXJuCEkBJkCKBCZHKG1BBSInBJgDBULSBvB+BHBBBEBPBLG7BFKGEBICCCWBHBCBFBKCCCDCBGBFHCHDFLKBBCBBmBBKBBCBBEBKBCICd8CBFeoCIKmF2BCmBiBlCLKGNT6BGKGUcbCPEX5F8BkDzCMICBCIBCBeBCCMJKmCICuBCLboCIzCNpCHK2CI4CiBOKGJBtBBOKdDgBCWBOpCHBCBsBDBBCBJIKGGBCBlBBCBGHKGsBEK2HZHRBpBDd1CBPyBN7cmDvDBFLkGsyCjDN2iBK78DFnS51G6Bm2B5RHfBKExCBKGeCGKmCKKBHBVFTwN6BmG7CFZCZsBrCE5BHRgCFLHJ2mHpBgBhDzD9vIEBHBCBjJPBdDCBOEIsMkoCrDFNDJHKCI86D9HD0NGXPRPuBCXJ0D8B2HKnBCiGVmC6DUMUM3CJZnE1CBnCBCCBCCCEBMBBBHBhCBECIBHBcBEBFBBDHB0KCkJC+VPFBPwiBfGG1GHBRCHBCBFF+BhBBwDtBDOCKECgKfR6BFBwOqB2GrBEBgGfBWICgHHBEBCBPBlGCQpBsCEKECxYkCsC9BiGEBbBCBBCBBKBEBBBBGBEBBBBBBDBCBBCBBBBBBBBBBCBBCEBHBEBEBBBKBRFDBFBR0BCuIsBEkDMPCPBPBlBKuF4BdNsBEJHCOG6E5eDRDND6GGMEBPME4BIKGoBIeCMECOJnB4KIOCNDLD5BBBEQCMEKHzEBnDlgBg3pBgB+oECu0FCxpHPuTitC+QivBr6EFqpIn8yVBegDgEwHww/F"),
     Property::new("sc", "Cari Carian", "g1gCxB"),
     Property::new("scx", "Cari Carian", "3FBi9HBCBzuDBuj1BxB"),
-    Property::new("sc", "Lana Tai_Tham", "gxG/BBdCLGKGO"),
-    Property::new("scx", "Lana Tai_Tham", "gxG/BBdCLGKGO"),
+    Property::new("sc" | "scx", "Lana Tai_Tham", "gxG/BBdCLGKGO"),
     Property::new("sc", "Lyci Lycian", "g0gCd"),
     Property::new("scx", "Lyci Lycian", "6iIBlx4Bd"),
     Property::new("sc", "Lydi Lydian", "gpiCaFB"),
     Property::new("scx", "Lydi Lydian", "3FB5rLBu32BaFB"),
-    Property::new("sc", "Olck Ol_Chiki", "wiHwB"),
-    Property::new("scx", "Olck Ol_Chiki", "wiHwB"),
-    Property::new("sc", "Rjng Rejang", "wpqBkBLB"),
-    Property::new("scx", "Rjng Rejang", "wpqBkBLB"),
-    Property::new("sc", "Saur Saurashtra", "gkqBmCIM"),
-    Property::new("scx", "Saur Saurashtra", "gkqBmCIM"),
-    Property::new("sc", "Sgnw SignWriting", "gg2DsUPFBP"),
-    Property::new("scx", "Sgnw SignWriting", "gg2DsUPFBP"),
-    Property::new("sc", "Sund Sundanese", "g8GgCgII"),
-    Property::new("scx", "Sund Sundanese", "g8GgCgII"),
-    Property::new("sc", "Mtei Meetei_Mayek", "g3qBXpGuBCK"),
-    Property::new("scx", "Mtei Meetei_Mayek", "g3qBXpGuBCK"),
-    Property::new("sc", "Armi Imperial_Aramaic", "giiCWBJ"),
-    Property::new("scx", "Armi Imperial_Aramaic", "giiCWBJ"),
+    Property::new("sc" | "scx", "Olck Ol_Chiki", "wiHwB"),
+    Property::new("sc" | "scx", "Rjng Rejang", "wpqBkBLB"),
+    Property::new("sc" | "scx", "Saur Saurashtra", "gkqBmCIM"),
+    Property::new("sc" | "scx", "Sgnw SignWriting", "gg2DsUPFBP"),
+    Property::new("sc" | "scx", "Sund Sundanese", "g8GgCgII"),
+    Property::new("sc" | "scx", "Mtei Meetei_Mayek", "g3qBXpGuBCK"),
+    Property::new("sc" | "scx", "Armi Imperial_Aramaic", "giiCWBJ"),
     Property::new("sc", "Avst Avestan", "g4iC2BDH"),
     Property::new("scx", "Avst Avestan", "3FB4rLCum3B2BDH"),
     Property::new("sc", "Cakm Chakma", "gokC1BBS"),
@@ -760,58 +1036,42 @@ static PROPERTIES: [Property; 443] = [
     Property::new("scx", "Kthi Kaithi", "mrCKhmJB+veKmiajCKB"),
     Property::new("sc", "Mani Manichaean", "g2iCnBEM"),
     Property::new("scx", "Mani Manichaean", "gyBB/jhCnBEM"),
-    Property::new("sc", "Phli Inscriptional_Pahlavi", "g7iCTFI"),
-    Property::new("scx", "Phli Inscriptional_Pahlavi", "g7iCTFI"),
+    Property::new("sc" | "scx", "Phli Inscriptional_Pahlavi", "g7iCTFI"),
     Property::new("sc", "Phlp Psalter_Pahlavi", "g8iCSHEMH"),
     Property::new("scx", "Phlp Psalter_Pahlavi", "gyBB/phCSHEMH"),
-    Property::new("sc", "Prti Inscriptional_Parthian", "g6iCWCI"),
-    Property::new("scx", "Prti Inscriptional_Parthian", "g6iCWCI"),
+    Property::new("sc" | "scx", "Prti Inscriptional_Parthian", "g6iCWCI"),
     Property::new("sc", "Samr Samaritan", "ggCuBCP"),
     Property::new("scx", "Samr Samaritan", "ggCuBCPyvJB"),
-    Property::new("sc", "Tavt Tai_Viet", "g0qBjCYF"),
-    Property::new("scx", "Tavt Tai_Viet", "g0qBjCYF"),
-    Property::new("sc", "Bamu Bamum", "g1pB4CoowB5R"),
-    Property::new("scx", "Bamu Bamum", "g1pB4CoowB5R"),
+    Property::new("sc" | "scx", "Tavt Tai_Viet", "g0qBjCYF"),
+    Property::new("sc" | "scx", "Bamu Bamum", "g1pB4CoowB5R"),
     Property::new("sc", "Lisu", "wmpBwBw1eB"),
     Property::new("scx", "Lisu", "8VBQB8pLCkmdwBw1eB"),
-    Property::new("sc", "Sarb Old_South_Arabian", "gziCgB"),
-    Property::new("scx", "Sarb Old_South_Arabian", "gziCgB"),
-    Property::new("sc", "Bass Bassa_Vah", "w26CeCG"),
-    Property::new("scx", "Bass Bassa_Vah", "w26CeCG"),
+    Property::new("sc" | "scx", "Sarb Old_South_Arabian", "gziCgB"),
+    Property::new("sc" | "scx", "Bass Bassa_Vah", "w26CeCG"),
     Property::new("sc", "Dupl Duployan", "ggvDrDFNDJHKCE"),
     Property::new("scx", "Dupl Duployan", "3FBvSCBBYC34KBjujDrDFNDJHKCI"),
     Property::new("sc", "Elba Elbasan", "gohCoB"),
     Property::new("scx", "Elba Elbasan", "3FBtSB6vgCoB"),
     Property::new("sc", "Gran Grantha", "g4kCEBICCCWBHBCBFCJCCCDCBGBFHCHDF"),
     Property::new("scx", "Gran Grantha", "xqCCRCgUO8mEBBCeDDC2fBvw8BEBICCCWBHBCBFBKCCCDCBGBFHCHDF7iDCBB"),
-    Property::new("sc", "Mend Mende_Kikakui", "gg6DlGCQ"),
-    Property::new("scx", "Mend Mende_Kikakui", "gg6DlGCQ"),
-    Property::new("sc", "Merc Meroitic_Cursive", "gtiCYEUCuB"),
-    Property::new("scx", "Merc Meroitic_Cursive", "gtiCYEUCuB"),
-    Property::new("sc", "Narb Old_North_Arabian", "g0iCgB"),
-    Property::new("scx", "Narb Old_North_Arabian", "g0iCgB"),
-    Property::new("sc", "Nbat Nabataean", "gkiCfIJ"),
-    Property::new("scx", "Nbat Nabataean", "gkiCfIJ"),
-    Property::new("sc", "Palm Palmyrene", "gjiCgB"),
-    Property::new("scx", "Palm Palmyrene", "gjiCgB"),
+    Property::new("sc" | "scx", "Mend Mende_Kikakui", "gg6DlGCQ"),
+    Property::new("sc" | "scx", "Merc Meroitic_Cursive", "gtiCYEUCuB"),
+    Property::new("sc" | "scx", "Narb Old_North_Arabian", "g0iCgB"),
+    Property::new("sc" | "scx", "Nbat Nabataean", "gkiCfIJ"),
+    Property::new("sc" | "scx", "Palm Palmyrene", "gjiCgB"),
     Property::new("sc", "Sind Khudawadi", "w1kC7BFK"),
     Property::new("scx", "Sind Khudawadi", "krCCq2nBK2za7BFK"),
-    Property::new("sc", "Wara Warang_Citi", "glmCzCMB"),
-    Property::new("scx", "Wara Warang_Citi", "glmCzCMB"),
-    Property::new("sc", "Mroo Mro", "gy6CfBKEC"),
-    Property::new("scx", "Mroo Mro", "gy6CfBKEC"),
-    Property::new("sc", "Nshu Nushu", "h/7CBusQsM"),
-    Property::new("scx", "Nshu Nushu", "h/7CBusQsM"),
+    Property::new("sc" | "scx", "Wara Warang_Citi", "glmCzCMB"),
+    Property::new("sc" | "scx", "Mroo Mro", "gy6CfBKEC"),
+    Property::new("sc" | "scx", "Nshu Nushu", "h/7CBusQsM"),
     Property::new("sc", "Shrd Sharada", "gskCgDgsCI"),
     Property::new("scx", "Shrd Sharada", "xqCBl8EBBBCCCBJBCBi6iBGCBnqagDgsCI"),
-    Property::new("sc", "Sora Sora_Sompeng", "wmkCZHK"),
-    Property::new("scx", "Sora Sora_Sompeng", "wmkCZHK"),
+    Property::new("sc" | "scx", "Sora Sora_Sompeng", "wmkCZHK"),
     Property::new("sc", "Takr Takri", "g0lC6BGK"),
     Property::new("scx", "Takr Takri", "krCCq2nBKmyb6BGK"),
     Property::new("sc", "Tang Tangut", "g/7CBfg4GgQfhDzD"),
     Property::new("scx", "Tang Tangut", "w/LQvPBwvvCBfg4GgQfhDzD"),
-    Property::new("sc", "Hluw Anatolian_Hieroglyphs", "ggxCnS"),
-    Property::new("scx", "Hluw Anatolian_Hieroglyphs", "ggxCnS"),
+    Property::new("sc" | "scx", "Hluw Anatolian_Hieroglyphs", "ggxCnS"),
     Property::new("sc", "Khoj Khojki", "gwkCSBvB"),
     Property::new("scx", "Khoj Khojki", "m3CKgqnBKmuaSBvB"),
     Property::new("sc", "Tirh Tirhuta", "gklCoCIK"),
@@ -820,84 +1080,62 @@ static PROPERTIES: [Property; 443] = [
     Property::new("scx", "Aghb Caucasian_Albanian", "kYBsBBsBBxugC0BLB"),
     Property::new("sc", "Mahj Mahajani", "wqkCnB"),
     Property::new("scx", "Mahj Mahajani", "3FBslCMg2nBK2oanB"),
-    Property::new("sc", "Ahom", "g4lCbCPEX"),
-    Property::new("scx", "Ahom", "g4lCbCPEX"),
-    Property::new("sc", "Hatr Hatran", "gniCTBCFF"),
-    Property::new("scx", "Hatr Hatran", "gniCTBCFF"),
+    Property::new("sc" | "scx", "Ahom", "g4lCbCPEX"),
+    Property::new("sc" | "scx", "Hatr Hatran", "gniCTBCFF"),
     Property::new("sc", "Modi", "gwlClCLK"),
     Property::new("scx", "Modi", "whqBKmublCLK"),
     Property::new("sc", "Mult Multani", "g0kCHBBBEBPBL"),
     Property::new("scx", "Mult Multani", "mzCKwgiCHBBBEBPBL"),
-    Property::new("sc", "Pauc Pau_Cin_Hau", "g2mC5B"),
-    Property::new("scx", "Pauc Pau_Cin_Hau", "g2mC5B"),
-    Property::new("sc", "Sidd Siddham", "gslC2BCmB"),
-    Property::new("scx", "Sidd Siddham", "gslC2BCmB"),
+    Property::new("sc" | "scx", "Pauc Pau_Cin_Hau", "g2mC5B"),
+    Property::new("sc" | "scx", "Sidd Siddham", "gslC2BCmB"),
     Property::new("sc", "Adlm Adlam", "go6DsCEKEC"),
     Property::new("scx", "Adlm Adlam", "/wBBgBBuwGBxvDB+1uDsCEKEC"),
-    Property::new("sc", "Bhks Bhaiksuki", "ggnCJBtBBOKd"),
-    Property::new("scx", "Bhks Bhaiksuki", "ggnCJBtBBOKd"),
-    Property::new("sc", "Marc Marchen", "wjnCgBCWBO"),
-    Property::new("scx", "Marc Marchen", "wjnCgBCWBO"),
+    Property::new("sc" | "scx", "Bhks Bhaiksuki", "ggnCJBtBBOKd"),
+    Property::new("sc" | "scx", "Marc Marchen", "wjnCgBCWBO"),
     Property::new("sc", "Newa", "gglC8CBF"),
     Property::new("scx", "Newa", "xqCCi8EBBCJBGBBBBBy49B8CBF"),
     Property::new("sc", "Osge Osage", "wlhCkBEkB"),
     Property::new("scx", "Osge Osage", "hYBCBGBsCB3qgCkBEkB"),
     Property::new("sc", "Gonm Masaram_Gondi", "gonCHBCBsBDBBCBJIK"),
     Property::new("scx", "Gonm Masaram_Gondi", "krCC68kCHBCBsBDBBCBJIK"),
-    Property::new("sc", "Soyo Soyombo", "wymCzC"),
-    Property::new("scx", "Soyo Soyombo", "wymCzC"),
-    Property::new("sc", "Zanb Zanabazar_Square", "gwmCoC"),
-    Property::new("scx", "Zanb Zanabazar_Square", "gwmCoC"),
+    Property::new("sc" | "scx", "Soyo Soyombo", "wymCzC"),
+    Property::new("sc" | "scx", "Zanb Zanabazar_Square", "gwmCoC"),
     Property::new("sc", "Dogr Dogra", "ggmC8B"),
     Property::new("scx", "Dogr Dogra", "krCMg2nBKm+b8B"),
     Property::new("sc", "Gong Gunjala_Gondi", "grnCGBCBlBBCBGHK"),
     Property::new("scx", "Gong Gunjala_Gondi", "3FBslCC6/kCGBCBlBBCBGHK"),
-    Property::new("sc", "Maka Makasar", "g3nCZ"),
-    Property::new("scx", "Maka Makasar", "g3nCZ"),
-    Property::new("sc", "Medf Medefaidrin", "gy7C7C"),
-    Property::new("scx", "Medf Medefaidrin", "gy7C7C"),
+    Property::new("sc" | "scx", "Maka Makasar", "g3nCZ"),
+    Property::new("sc" | "scx", "Medf Medefaidrin", "gy7C7C"),
     Property::new("sc", "Rohg Hanifi_Rohingya", "gojCoBIK"),
     Property::new("scx", "Rohg Hanifi_Rohingya", "swBBOBDBgBBzEBrxhCoBIK"),
     Property::new("sc", "Sogd Sogdian", "w5jCqB"),
     Property::new("scx", "Sogd Sogdian", "gyBBvniCqB"),
-    Property::new("sc", "Sogo Old_Sogdian", "g4jCoB"),
-    Property::new("scx", "Sogo Old_Sogdian", "g4jCoB"),
-    Property::new("sc", "Elym Elymaic", "g/jCX"),
-    Property::new("scx", "Elym Elymaic", "g/jCX"),
-    Property::new("sc", "Hmnp Nyiakeng_Puachue_Hmong", "go4DtBDOCKEC"),
-    Property::new("scx", "Hmnp Nyiakeng_Puachue_Hmong", "go4DtBDOCKEC"),
+    Property::new("sc" | "scx", "Sogo Old_Sogdian", "g4jCoB"),
+    Property::new("sc" | "scx", "Elym Elymaic", "g/jCX"),
+    Property::new("sc" | "scx", "Hmnp Nyiakeng_Puachue_Hmong", "go4DtBDOCKEC"),
     Property::new("sc", "Nand Nandinagari", "gtmCICuBCL"),
     Property::new("scx", "Nand Nandinagari", "xqCBSCgcK5/DBIBHB15iBGqrcICuBCL"),
-    Property::new("sc", "Wcho Wancho", "g24D6BFB"),
-    Property::new("scx", "Wcho Wancho", "g24D6BFB"),
-    Property::new("sc", "Chrs Chorasmian", "w9jCc"),
-    Property::new("scx", "Chrs Chorasmian", "w9jCc"),
-    Property::new("sc", "Diak Dives_Akuru", "gomCHCBCIBCBeBCCMJK"),
-    Property::new("scx", "Diak Dives_Akuru", "gomCHCBCIBCBeBCCMJK"),
-    Property::new("sc", "Kits Khitan_Small_Script", "k/7CB74G2OpBB"),
-    Property::new("scx", "Kits Khitan_Small_Script", "k/7CB74G2OpBB"),
+    Property::new("sc" | "scx", "Wcho Wancho", "g24D6BFB"),
+    Property::new("sc" | "scx", "Chrs Chorasmian", "w9jCc"),
+    Property::new("sc" | "scx", "Diak Dives_Akuru", "gomCHCBCIBCBeBCCMJK"),
+    Property::new("sc" | "scx", "Kits Khitan_Small_Script", "k/7CB74G2OpBB"),
     Property::new("sc", "Yezi Yezidi", "g0jCqBBDCC"),
     Property::new("scx", "Yezi Yezidi", "swBBOBDBgCK2giCqBBDCC"),
     Property::new("sc", "Cpmn Cypro_Minoan", "w8rCjD"),
     Property::new("scx", "Cpmn Cypro_Minoan", "gogCCu0LjD"),
     Property::new("sc", "Ougr Old_Uyghur", "w7jCa"),
     Property::new("scx", "Ougr Old_Uyghur", "gyBBxlhCB9jBa"),
-    Property::new("sc", "Tnsa Tangsa", "wz6CvCBK"),
-    Property::new("scx", "Tnsa Tangsa", "wz6CvCBK"),
+    Property::new("sc" | "scx", "Tnsa Tangsa", "wz6CvCBK"),
     Property::new("sc", "Toto", "w04Df"),
     Property::new("scx", "Toto", "8VBz+3Df"),
-    Property::new("sc", "Vith Vithkuqi", "wrhCLBPBHBCBLBPBHBC"),
-    Property::new("scx", "Vith Vithkuqi", "wrhCLBPBHBCBLBPBHBC"),
-    Property::new("sc", "Kawi", "g4nCRBpBDd"),
-    Property::new("scx", "Kawi", "g4nCRBpBDd"),
-    Property::new("sc", "Nagm Nag_Mundari", "wm5DqB"),
-    Property::new("scx", "Nagm Nag_Mundari", "wm5DqB"),
+    Property::new("sc" | "scx", "Vith Vithkuqi", "wrhCLBPBHBCBLBPBHBC"),
+    Property::new("sc" | "scx", "Kawi", "g4nCRBpBDd"),
+    Property::new("sc" | "scx", "Nagm Nag_Mundari", "wm5DqB"),
     Property::new("sc", "Gara Garay", "gqjCmBDdIC"),
     Property::new("scx", "Gara Garay", "swBBOBDBg5hCmBDdIC"),
     Property::new("sc", "Gukh Gurung_Khema", "go4C6B"),
     Property::new("scx", "Gukh Gurung_Khema", "lrCB681C6B"),
-    Property::new("sc", "Krai Kirat_Rai", "gq7C6B"),
-    Property::new("scx", "Krai Kirat_Rai", "gq7C6B"),
+    Property::new("sc" | "scx", "Krai Kirat_Rai", "gq7C6B"),
     Property::new("sc", "Onao Ol_Onal", "wu5DrBEB"),
     Property::new("scx", "Onao Ol_Onal", "krCCqj3DrBEB"),
     Property::new("sc", "Sunu Sunuwar", "g+mCiBOK"),
@@ -906,14 +1144,10 @@ static PROPERTIES: [Property; 443] = [
     Property::new("scx", "Todr Todhri", "hYBCBCBJBBBqCBhzgC0B"),
     Property::new("sc", "Tutg Tulu_Tigalari", "g8kCKBBCBBmBBKBBCBBEBKBCIC"),
     Property::new("scx", "Tutg Tulu_Tigalari", "mnDKigEBBB75iBG7FBu0aKBBCBBmBBKBBCBBEBKBCIC"),
-    Property::new("sc", "Berf Beria_Erfe", "g17CZCZ"),
-    Property::new("scx", "Berf Beria_Erfe", "g17CZCZ"),
-    Property::new("sc", "Sidt Sidetic", "gqiCa"),
-    Property::new("scx", "Sidt Sidetic", "gqiCa"),
-    Property::new("sc", "Tayo Tai_Yo", "g25DfBWIC"),
-    Property::new("scx", "Tayo Tai_Yo", "g25DfBWIC"),
-    Property::new("sc", "Tols Tolong_Siki", "wtnCsBEK"),
-    Property::new("scx", "Tols Tolong_Siki", "wtnCsBEK"),
+    Property::new("sc" | "scx", "Berf Beria_Erfe", "g17CZCZ"),
+    Property::new("sc" | "scx", "Sidt Sidetic", "gqiCa"),
+    Property::new("sc" | "scx", "Tayo Tai_Yo", "g25DfBWIC"),
+    Property::new("sc" | "scx", "Tols Tolong_Siki", "wtnCsBEK"),
 ];
 const LEGACY_FOLD: &str = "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C1qBwBC2qBwBCwmEg+CCxmEg+CCymEg+CCzmEg+CC0mEg+CC1mEg+CC2mEg+CC3mEg+CC4mEg+CC5mEg+CC6mEg+CC7mEg+CC8mEg+CC9mEg+CC+mEg+CC/mEg+CCgnEg+CChnEg+CCinEg+CCjnEg+CCknEg+CClnEg+CCmnEg+CCnnEg+CConEg+CCpnEg+CCqnEg+CCrnEg+CCsnEg+CCtnEg+CCunEg+CCvnEg+CCwnEg+CCxnEg+CCynEg+CCznEg+CC0nEg+CC1nEg+CC2nEg+CC3nEg+CC4nEg+CC5nEg+CC6nEg+CC9nEg+CC+nEg+CC/nEg+CCw/EICx/EICy/EICz/EIC0/EIC1/EIDokHiuiBBCpkHBC5rHkwiBC9rHm3DCusH4xiBCgwHBCiwHBCkwHBCmwHBCowHBCqwHBCswHBCuwHBCwwHBCywHBC0wHBC2wHBC4wHBC6wHBC8wHBC+wHBCgxHBCixHBCkxHBCmxHBCoxHBCqxHBCsxHBCuxHBCwxHBCyxHBC0xHBC2xHBC4xHBC6xHBC8xHBC+xHBCgyHBCiyHBCkyHBCmyHBCoyHBCqyHBCsyHBCuyHBCwyHBCyyHBC0yHBC2yHBC4yHBC6yHBC8yHBC+yHBDgzHB6BCizHBCkzHBCmzHBCozHBCqzHBCszHBCuzHBCwzHBCyzHBC0zHBC2zHBC4zHBC6zHBC8zHBC+zHBCg0HBCi0HBCk0HBCm0HBCo0HBCq0HBCs0HBCu0HBCw0HBCy0HBC00HBCg1HBCi1HBCk1HBCm1HBCo1HBCq1HBCs1HBCu1HBCw1HBCy1HBC01HBC21HBC41HBC61HBC81HBC+1HBCg2HBCi2HBCk2HBCm2HBCo2HBCq2HBCs2HBCu2HBCw2HBCy2HBC02HBC22HBC42HBC62HBC82HBC+2HBCg3HBCi3HBCk3HBCm3HBCo3HBCq3HBCs3HBCu3HBCw3HBCy3HBC03HBC23HBC43HBC63HBC83HBC+3HBCg4HICh4HICi4HICj4HICk4HICl4HICm4HICn4HICw4HICx4HICy4HICz4HIC04HIC14HICg5HICh5HICi5HICj5HICk5HICl5HICm5HICn5HICw5HICx5HICy5HICz5HIC05HIC15HIC25HIC35HICg6HICh6HICi6HICj6HICk6HICl6HICx6HICz6HIC16HIC36HICg7HICh7HICi7HICj7HICk7HICl7HICm7HICn7HICw7HqCCx7HqCCy7H2CCz7H2CC07H2CC17H2CC27HkDC37HkDC47HgEC57HgEC67HwDC77HwDC87H+DC97H+DCw9HICx9HICw+HICx+HICg/HICh/HICl/HHCypIcCgrIQChrIQCirIQCjrIQCkrIQClrIQCmrIQCnrIQCorIQCprIQCqrIQCrrIQCsrIQCtrIQCurIQCvrIQCjsIBC2lJaC3lJaC4lJaC5lJaC6lJaC7lJaC8lJaC9lJaC+lJaC/lJaCgmJaChmJaCimJaCjmJaCkmJaClmJaCmmJaCnmJaComJaCpmJaCqmJaCrmJaCsmJaCtmJaCumJaCvmJaCggLwBChgLwBCigLwBCjgLwBCkgLwBClgLwBCmgLwBCngLwBCogLwBCpgLwBCqgLwBCrgLwBCsgLwBCtgLwBCugLwBCvgLwBCwgLwBCxgLwBCygLwBCzgLwBC0gLwBC1gLwBC2gLwBC3gLwBC4gLwBC5gLwBC6gLwBC7gLwBC8gLwBC9gLwBC+gLwBC/gLwBCghLwBChhLwBCihLwBCjhLwBCkhLwBClhLwBCmhLwBCnhLwBCohLwBCphLwBCqhLwBCrhLwBCshLwBCthLwBCuhLwBCvhLwBCgjLBC6RrxKC+RoxKCnjLBCpjLBCrjLBCyjLBC1jLBCgkLBCikLBCkkLBCmkLBCokLBCqkLBCskLBCukLBCwkLBCykLBC0kLBC2kLBC4kLBC6kLBC8kLBC+kLBCglLBCilLBCklLBCmlLBColLBCqlLBCslLBCulLBCwlLBCylLBC0lLBC2lLBC4lLBC6lLBC8lLBC+lLBCgmLBCimLBCkmLBCmmLBComLBCqmLBCsmLBCumLBCwmLBCymLBC0mLBC2mLBC4mLBC6mLBC8mLBC+mLBCgnLBCinLBCrnLBCtnLBCynLBCglEgjHChlEgjHCilEgjHCjlEgjHCklEgjHCllEgjHCmlEgjHCnlEgjHColEgjHCplEgjHCqlEgjHCrlEgjHCslEgjHCtlEgjHCulEgjHCvlEgjHCwlEgjHCxlEgjHCylEgjHCzlEgjHC0lEgjHC1lEgjHC2lEgjHC3lEgjHC4lEgjHC5lEgjHC6lEgjHC7lEgjHC8lEgjHC9lEgjHC+lEgjHC/lEgjHCgmEgjHChmEgjHCimEgjHCjmEgjHCkmEgjHClmEgjHCnmEgjHCtmEgjHCgypBBCiypBBCkypBBCmypBBCoypBBCsypBBCuypBBCwypBBCyypBBC0ypBBC2ypBBC4ypBBC6ypBBC8ypBBC+ypBBCgzpBBCizpBBCkzpBBCmzpBBCozpBBCqzpBBCszpBBCg0pBBCi0pBBCk0pBBCm0pBBCo0pBBCq0pBBCs0pBBCu0pBBCw0pBBCy0pBBC00pBBC20pBBC40pBBC60pBBCi5pBBCk5pBBCm5pBBCo5pBBCq5pBBCs5pBBCu5pBBCy5pBBC05pBBC25pBBC45pBBC65pBBC85pBBC+5pBBCg6pBBCi6pBBCk6pBBCm6pBBCo6pBBCq6pBBCs6pBBCu6pBBCw6pBBCy6pBBC06pBBC26pBBC46pBBC66pBBC86pBBC+6pBBCg7pBBCi7pBBCk7pBBCm7pBBCo7pBBCq7pBBCs7pBBCu7pBBC57pBBC77pBBC+7pBBCg8pBBCi8pBBCk8pBBCm8pBBCr8pBBCw8pBBCy8pBBC08pBwBC28pBBC48pBBC68pBBC88pBBC+8pBBCg9pBBCi9pBBCk9pBBCm9pBBCo9pBBC09pBBC29pBBC49pBBC69pBBC89pBBC+9pBBCg+pBBCi+pBBCn+pBBCp+pBBCs+pBBCu+pBBCw+pBBCy+pBBC0+pBBC2+pBBC4+pBBC6+pBBC1/pBBCz9pBgdCg9Ew+lBCh9Ew+lBCi9Ew+lBCj9Ew+lBCk9Ew+lBCl9Ew+lBCm9Ew+lBCn9Ew+lBCo9Ew+lBCp9Ew+lBCq9Ew+lBCr9Ew+lBCs9Ew+lBCt9Ew+lBCu9Ew+lBCv9Ew+lBCw9Ew+lBCx9Ew+lBCy9Ew+lBCz9Ew+lBC09Ew+lBC19Ew+lBC29Ew+lBC39Ew+lBC49Ew+lBC59Ew+lBC69Ew+lBC79Ew+lBC89Ew+lBC99Ew+lBC+9Ew+lBC/9Ew+lBCg+Ew+lBCh+Ew+lBCi+Ew+lBCj+Ew+lBCk+Ew+lBCl+Ew+lBCm+Ew+lBCn+Ew+lBCo+Ew+lBCp+Ew+lBCq+Ew+lBCr+Ew+lBCs+Ew+lBCt+Ew+lBCu+Ew+lBCv+Ew+lBCw+Ew+lBCx+Ew+lBCy+Ew+lBCz+Ew+lBC0+Ew+lBC1+Ew+lBC2+Ew+lBC3+Ew+lBC4+Ew+lBC5+Ew+lBC6+Ew+lBC7+Ew+lBC8+Ew+lBC9+Ew+lBC++Ew+lBC/+Ew+lBCg/Ew+lBCh/Ew+lBCi/Ew+lBCj/Ew+lBCk/Ew+lBCl/Ew+lBCm/Ew+lBCn/Ew+lBCo/Ew+lBCp/Ew+lBCq/Ew+lBCr/Ew+lBCs/Ew+lBCt/Ew+lBCu/Ew+lBCv/Ew+lBCh5/BgBCi5/BgBCj5/BgBCk5/BgBCl5/BgBCm5/BgBCn5/BgBCo5/BgBCp5/BgBCq5/BgBCr5/BgBCs5/BgBCt5/BgBCu5/BgBCv5/BgBCw5/BgBCx5/BgBCy5/BgBCz5/BgBC05/BgBC15/BgBC25/BgBC35/BgBC45/BgBC55/BgBC65/BgB";
 const SIMPLE_FOLD: &str = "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gjHCulEgjHCvlEgjHCwlEgjHCxlEgjHCylEgjHCzlEgjHC0lEgjHC1lEgjHC2lEgjHC3lEgjHC4lEgjHC5lEgjHC6lEgjHC7lEgjHC8lEgjHC9lEgjHC+lEgjHC/lEgjHCgmEgjHChmEgjHCimEgjHCjmEgjHCkmEgjHClmEgjHCnmEgjHCtmEgjHCw/EICx/EICy/EICz/EIC0/EIC1/EIDokHiuiBBCpkHBCwmEg+CCxmEg+CCymEg+CCzmEg+CC0mEg+CC1mEg+CC2mEg+CC3mEg+CC4mEg+CC5mEg+CC6mEg+CC7mEg+CC8mEg+CC9mEg+CC+mEg+CC/mEg+CCgnEg+CChnEg+CCinEg+CCjnEg+CCknEg+CClnEg+CCmnEg+CCnnEg+CConEg+CCpnEg+CCqnEg+CCrnEg+CCsnEg+CCtnEg+CCunEg+CCvnEg+CCwnEg+CCxnEg+CCynEg+CCznEg+CC0nEg+CC1nEg+CC2nEg+CC3nEg+CC4nEg+CC5nEg+CC6nEg+CC9nEg+CC+nEg+CC/nEg+CCgwHBCiwHBCkwHBCmwHBCowHBCqwHBCswHBCuwHBCwwHBCywHBC0wHBC2wHBC4wHBC6wHBC8wHBC+wHBCgxHBCixHBCkxHBCmxHBCoxHBCqxHBCsxHBCuxHBCwxHBCyxHBC0xHBC2xHBC4xHBC6xHBC8xHBC+xHBCgyHBCiyHBCkyHBCmyHBCoyHBCqyHBCsyHBCuyHBCwyHBCyyHBC0yHBC2yHBC4yHBC6yHBC8yHBC+yHBDgzHB6BCizHBCkzHBCmzHBCozHBCqzHBCszHBCuzHBCwzHBCyzHBC0zHBC2zHBC4zHBC6zHBC8zHBC+zHBCg0HBCi0HBCk0HBCm0HBCo0HBCq0HBCs0HBCu0HBCw0HBCy0HBC00HBC/G/tHCg1HBCi1HBCk1HBCm1HBCo1HBCq1HBCs1HBCu1HBCw1HBCy1HBC01HBC21HBC41HBC61HBC81HBC+1HBCg2HBCi2HBCk2HBCm2HBCo2HBCq2HBCs2HBCu2HBCw2HBCy2HBC02HBC22HBC42HBC62HBC82HBC+2HBCg3HBCi3HBCk3HBCm3HBCo3HBCq3HBCs3HBCu3HBCw3HBCy3HBC03HBC23HBC43HBC63HBC83HBC+3HBCg4HICh4HICi4HICj4HICk4HICl4HICm4HICn4HICw4HICx4HICy4HICz4HIC04HIC14HICg5HICh5HICi5HICj5HICk5HICl5HICm5HICn5HICw5HICx5HICy5HICz5HIC05HIC15HIC25HIC35HICg6HICh6HICi6HICj6HICk6HICl6HICx6HICz6HIC16HIC36HICg7HICh7HICi7HICj7HICk7HICl7HICm7HICn7HICg8HICh8HICi8HICj8HICk8HICl8HICm8HICn8HICw8HICx8HICy8HICz8HIC08HIC18HIC28HIC38HICg9HICh9HICi9HICj9HICk9HICl9HICm9HICn9HICw9HICx9HICw7HqCCx7HqCCz9HJCy7H2CCz7H2CC07H2CC17H2CCj+HJCwcjiHCw+HICx+HIC27HkDC37HkDCwdzhHCg/HICh/HIC67HwDC77HwDCl/HHC47HgEC57HgEC87H+DC97H+DCz/HJCypIcCgrIQChrIQCirIQCjrIQCkrIQClrIQCmrIQCnrIQCorIQCprIQCqrIQCrrIQCsrIQCtrIQCurIQCvrIQCjsIBC2lJaC3lJaC4lJaC5lJaC6lJaC7lJaC8lJaC9lJaC+lJaC/lJaCgmJaChmJaCimJaCjmJaCkmJaClmJaCmmJaCnmJaComJaCpmJaCqmJaCrmJaCsmJaCtmJaCumJaCvmJaCggLwBChgLwBCigLwBCjgLwBCkgLwBClgLwBCmgLwBCngLwBCogLwBCpgLwBCqgLwBCrgLwBCsgLwBCtgLwBCugLwBCvgLwBCwgLwBCxgLwBCygLwBCzgLwBC0gLwBC1gLwBC2gLwBC3gLwBC4gLwBC5gLwBC6gLwBC7gLwBC8gLwBC9gLwBC+gLwBC/gLwBCghLwBChhLwBCihLwBCjhLwBCkhLwBClhLwBCmhLwBCnhLwBCohLwBCphLwBCqhLwBCrhLwBCshLwBCthLwBCuhLwBCvhLwBCgjLBCrT3vKC9rHm3DC9TnvKCnjLBCpjLBCrjLBCxS8wKCxT9vKCwS/wKCyS+wKCyjLBC1jLBC/R/xKCgS/xKCgkLBCikLBCkkLBCmkLBCokLBCqkLBCskLBCukLBCwkLBCykLBC0kLBC2kLBC4kLBC6kLBC8kLBC+kLBCglLBCilLBCklLBCmlLBColLBCqlLBCslLBCulLBCwlLBCylLBC0lLBC2lLBC4lLBC6lLBC8lLBC+lLBCgmLBCimLBCkmLBCmmLBComLBCqmLBCsmLBCumLBCwmLBCymLBC0mLBC2mLBC4mLBC6mLBC8mLBC+mLBCgnLBCinLBCrnLBCtnLBCynLBCgypBBCiypBBCkypBBCmypBBCoypBBCsypBBCuypBBCwypBBCyypBBC0ypBBC2ypBBC4ypBBC6ypBBC8ypBBC+ypBBCgzpBBCizpBBCkzpBBCmzpBBCozpBBCqzpBBCszpBBCg0pBBCi0pBBCk0pBBCm0pBBCo0pBBCq0pBBCs0pBBCu0pBBCw0pBBCy0pBBC00pBBC20pBBC40pBBC60pBBCi5pBBCk5pBBCm5pBBCo5pBBCq5pBBCs5pBBCu5pBBCy5pBBC05pBBC25pBBC45pBBC65pBBC85pBBC+5pBBCg6pBBCi6pBBCk6pBBCm6pBBCo6pBBCq6pBBCs6pBBCu6pBBCw6pBBCy6pBBC06pBBC26pBBC46pBBC66pBBC86pBBC+6pBBCg7pBBCi7pBBCk7pBBCm7pBBCo7pBBCq7pBBCs7pBBCu7pBBC57pBBC77pBBC5rHkwiBC+7pBBCg8pBBCi8pBBCk8pBBCm8pBBCr8pBBClToppBCw8pBBCy8pBBC28pBBC48pBBC68pBBC88pBBC+8pBBCg9pBBCi9pBBCk9pBBCm9pBBCo9pBBCmTkqpBC8SvqpBChTrqpBCsThqpBCqTkqpBC+UyopBCnUqppBC9U1opBCz9pBgdC09pBBC29pBBC49pBBC69pBBC89pBBC+9pBBCg+pBBCi+pBBC08pBwBCiUjqpBCusH4xiBCn+pBBCp+pBBCkTnrpBCs+pBBCu+pBBCw+pBBCy+pBBC0+pBBC2+pBBC4+pBBC6+pBBC7MhypBC1/pBBCg9Ew+lBCh9Ew+lBCi9Ew+lBCj9Ew+lBCk9Ew+lBCl9Ew+lBCm9Ew+lBCn9Ew+lBCo9Ew+lBCp9Ew+lBCq9Ew+lBCr9Ew+lBCs9Ew+lBCt9Ew+lBCu9Ew+lBCv9Ew+lBCw9Ew+lBCx9Ew+lBCy9Ew+lBCz9Ew+lBC09Ew+lBC19Ew+lBC29Ew+lBC39Ew+lBC49Ew+lBC59Ew+lBC69Ew+lBC79Ew+lBC89Ew+lBC99Ew+lBC+9Ew+lBC/9Ew+lBCg+Ew+lBCh+Ew+lBCi+Ew+lBCj+Ew+lBCk+Ew+lBCl+Ew+lBCm+Ew+lBCn+Ew+lBCo+Ew+lBCp+Ew+lBCq+Ew+lBCr+Ew+lBCs+Ew+lBCt+Ew+lBCu+Ew+lBCv+Ew+lBCw+Ew+lBCx+Ew+lBCy+Ew+lBCz+Ew+lBC0+Ew+lBC1+Ew+lBC2+Ew+lBC3+Ew+lBC4+Ew+lBC5+Ew+lBC6+Ew+lBC7+Ew+lBC8+Ew+lBC9+Ew+lBC++Ew+lBC/+Ew+lBCg/Ew+lBCh/Ew+lBCi/Ew+lBCj/Ew+lBCk/Ew+lBCl/Ew+lBCm/Ew+lBCn/Ew+lBCo/Ew+lBCp/Ew+lBCq/Ew+lBCr/Ew+lBCs/Ew+lBCt/Ew+lBCu/Ew+lBCv/Ew+lBCl4+BBCh5/BgBCi5/BgBCj5/BgBCk5/BgBCl5/BgBCm5/BgBCn5/BgBCo5/BgBCp5/BgBCq5/BgBCr5/BgBCs5/BgBCt5/BgBCu5/BgBCv5/BgBCw5/BgBCx5/BgBCy5/BgBCz5/BgBC05/BgBC15/BgBC25/BgBC35/BgBC45/BgBC55/BgBC65/BgBCgghCoBChghCoBCighCoBCjghCoBCkghCoBClghCoBCmghCoBCnghCoBCoghCoBCpghCoBCqghCoBCrghCoBCsghCoBCtghCoBCughCoBCvghCoBCwghCoBCxghCoBCyghCoBCzghCoBC0ghCoBC1ghCoBC2ghCoBC3ghCoBC4ghCoBC5ghCoBC6ghCoBC7ghCoBC8ghCoBC9ghCoBC+ghCoBC/ghCoBCghhCoBChhhCoBCihhCoBCjhhCoBCkhhCoBClhhCoBCmhhCoBCnhhCoBCwlhCoBCxlhCoBCylhCoBCzlhCoBC0lhCoBC1lhCoBC2lhCoBC3lhCoBC4lhCoBC5lhCoBC6lhCoBC7lhCoBC8lhCoBC9lhCoBC+lhCoBC/lhCoBCgmhCoBChmhCoBCimhCoBCjmhCoBCkmhCoBClmhCoBCmmhCoBCnmhCoBComhCoBCpmhCoBCqmhCoBCrmhCoBCsmhCoBCtmhCoBCumhCoBCvmhCoBCwmhCoBCxmhCoBCymhCoBCzmhCoBCwrhCnBCxrhCnBCyrhCnBCzrhCnBC0rhCnBC1rhCnBC2rhCnBC3rhCnBC4rhCnBC5rhCnBC6rhCnBC8rhCnBC9rhCnBC+rhCnBC/rhCnBCgshCnBChshCnBCishCnBCjshCnBCkshCnBClshCnBCmshCnBCnshCnBCoshCnBCpshCnBCqshCnBCsshCnBCtshCnBCushCnBCvshCnBCwshCnBCxshCnBCyshCnBC0shCnBC1shCnBCgkjCgCChkjCgCCikjCgCCjkjCgCCkkjCgCClkjCgCCmkjCgCCnkjCgCCokjCgCCpkjCgCCqkjCgCCrkjCgCCskjCgCCtkjCgCCukjCgCCvkjCgCCwkjCgCCxkjCgCCykjCgCCzkjCgCC0kjCgCC1kjCgCC2kjCgCC3kjCgCC4kjCgCC5kjCgCC6kjCgCC7kjCgCC8kjCgCC9kjCgCC+kjCgCC/kjCgCCgljCgCChljCgCCiljCgCCjljCgCCkljCgCClljCgCCmljCgCCnljCgCColjCgCCpljCgCCqljCgCCrljCgCCsljCgCCtljCgCCuljCgCCvljCgCCwljCgCCxljCgCCyljCgCCwqjCgBCxqjCgBCyqjCgBCzqjCgBC0qjCgBC1qjCgBC2qjCgBC3qjCgBC4qjCgBC5qjCgBC6qjCgBC7qjCgBC8qjCgBC9qjCgBC+qjCgBC/qjCgBCgrjCgBChrjCgBCirjCgBCjrjCgBCkrjCgBClrjCgBCglmCgBChlmCgBCilmCgBCjlmCgBCklmCgBCllmCgBCmlmCgBCnlmCgBColmCgBCplmCgBCqlmCgBCrlmCgBCslmCgBCtlmCgBCulmCgBCvlmCgBCwlmCgBCxlmCgBCylmCgBCzlmCgBC0lmCgBC1lmCgBC2lmCgBC3lmCgBC4lmCgBC5lmCgBC6lmCgBC7lmCgBC8lmCgBC9lmCgBC+lmCgBC/lmCgBCgy7CgBChy7CgBCiy7CgBCjy7CgBCky7CgBCly7CgBCmy7CgBCny7CgBCoy7CgBCpy7CgBCqy7CgBCry7CgBCsy7CgBCty7CgBCuy7CgBCvy7CgBCwy7CgBCxy7CgBCyy7CgBCzy7CgBC0y7CgBC1y7CgBC2y7CgBC3y7CgBC4y7CgBC5y7CgBC6y7CgBC7y7CgBC8y7CgBC9y7CgBC+y7CgBC/y7CgBCg17CbCh17CbCi17CbCj17CbCk17CbCl17CbCm17CbCn17CbCo17CbCp17CbCq17CbCr17CbCs17CbCt17CbCu17CbCv17CbCw17CbCx17CbCy17CbCz17CbC017CbC117CbC217CbC317CbC417CbCgo6DiBCho6DiBCio6DiBCjo6DiBCko6DiBClo6DiBCmo6DiBCno6DiBCoo6DiBCpo6DiBCqo6DiBCro6DiBCso6DiBCto6DiBCuo6DiBCvo6DiBCwo6DiBCxo6DiBCyo6DiBCzo6DiBC0o6DiBC1o6DiBC2o6DiBC3o6DiBC4o6DiBC5o6DiBC6o6DiBC7o6DiBC8o6DiBC9o6DiBC+o6DiBC/o6DiBCgp6DiBChp6DiB";

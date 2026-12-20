@@ -7,18 +7,20 @@ use crate::bloom::AncestorBloom;
 use crate::devtools_rules::{RuleOriginKind, SelectorProfile};
 use crate::container::{ContainerQuery, ContainerScope};
 use crate::parser::{
-    parse_stylesheet, CssRule, Declaration, FontFaceRule, KeyframesRule,
+    parse_stylesheet, CssRule, Declaration, FontFaceRule, KeyframesRule, MediaQueryList,
     Stylesheet,
 };
+use crate::anchor_style::PositionTryRule;
 use crate::scoping::ShadowStyleCtx;
 use crate::selector::{
     parse_selector_str, ComplexSelector, CssError, PseudoClass, PseudoElement, SelectorElement, SimpleSelector,
 };
 use crate::shorthand::*;
+pub use crate::subject_keys::{extract_subject_keys, SubjectKey};
 use crate::style::*;
 use crate::ua::UA_STYLESHEET;
 use crate::fast_hash::FastMap;
-use crate::font_face::AhemFaceSpec;
+use crate::font_face::MetricFace;
 use crate::media_cache::MediaEvalCache;
 use crate::scratch::StyleScratch;
 use std::borrow::Cow;
@@ -41,7 +43,8 @@ pub(crate) struct ScopeEntry {
 pub(crate) struct Rule {
     pub(crate) selector: ComplexSelector,
     pub(crate) origin: Origin,
-    pub(crate) order: u32,
+    /// Definition order in the sheet, then order within a deferred mixin application.
+    pub(crate) order: (u32, u32),
     pub(crate) block: Arc<Block>,
     /// 0, or one more than the index of the rule's media query chain.
     pub(crate) media: u32,
@@ -67,7 +70,7 @@ impl Rule {
         layer: u32,
         scope: u32,
     ) -> Self {
-        Self { selector, origin, order, block, media, container, layer, scope, sheet_source_idx: 0 }
+        Self { selector, origin, order: (order, 0), block, media, container, layer, scope, sheet_source_idx: 0 }
     }
 }
 
@@ -75,6 +78,7 @@ pub(crate) const HOT_BUCKET_MATCH: u32 = 1 << 2;
 pub(crate) const HOT_MEDIA: u32 = 1 << 3;
 pub(crate) const HOT_CONTAINER: u32 = 1 << 4;
 pub(crate) const HOT_SCOPE: u32 = 1 << 5;
+const HOT_VIEWPORT_PSEUDO: u32 = 1 << 6;
 
 /// What candidate matching reads of a rule, kept beside `RuleSet::rules` (index for index) so
 /// rejecting or bucket-matching a candidate touches 16 bytes, four rules to a cache line.
@@ -84,7 +88,7 @@ pub(crate) const HOT_SCOPE: u32 = 1 << 5;
 pub(crate) struct RuleHot {
     /// Up to 4 packed 24-bit hashes of strict-ancestor requirements (`0` = empty slot).
     pub(crate) hashes: [u32; 3],
-    /// Bits 0..2 `Origin`; `HOT_BUCKET_MATCH`, `HOT_MEDIA`, `HOT_CONTAINER`, `HOT_SCOPE`.
+    /// Bits 0..2 `Origin`; `HOT_BUCKET_MATCH`, `HOT_MEDIA`, `HOT_CONTAINER`, `HOT_SCOPE`, `HOT_VIEWPORT_PSEUDO`.
     pub(crate) meta: u32,
 }
 
@@ -107,6 +111,10 @@ impl RuleHot {
         if rule.media != 0 { meta |= HOT_MEDIA; }
         if rule.container != 0 { meta |= HOT_CONTAINER; }
         if rule.scope != 0 { meta |= HOT_SCOPE; }
+        // Generated content may have had no style at all on the last pass.
+        if s.pseudo_element.is_some() && rule.block.flags & (crate::shorthand::BLOCK_VIEWPORT | crate::shorthand::BLOCK_HAS_VAR_REF) != 0 {
+            meta |= HOT_VIEWPORT_PSEUDO;
+        }
         Self { hashes: AncestorBloom::pack_selector_hashes(s), meta }
     }
 
@@ -125,8 +133,13 @@ impl RuleHot {
 
 /// A sheet rule's prepared block. Rules live as long as their sheet, so its storage is
 /// exact-fit; transient inline blocks skip the reallocation.
-fn sheet_block(decls: &[Declaration]) -> Arc<Block> {
-    let mut block = prepare_block(decls);
+fn sheet_block(rule: &crate::parser::StyleRule) -> Arc<Block> {
+    let mut block = prepare_block(&rule.declarations);
+    if let Some(urls) = &rule.custom_urls {
+        for p in block.normal.iter_mut().chain(&mut block.important) {
+            if let Prepared::Custom(c) = p { c.urls = Some(urls.clone()); }
+        }
+    }
     block.normal.shrink_to_fit();
     block.important.shrink_to_fit();
     Arc::new(block)
@@ -160,80 +173,6 @@ impl RuleList {
     }
 }
 
-/// A static subject key extracted from a compound selector for bucketed lookup.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum SubjectKey {
-    Id(String),
-    Class(String),
-    /// `(lowercase_attr_name, optional_lowercase_tag)`
-    Attr(String, Option<String>),
-    Tag(String),
-    Root,
-}
-
-fn plain_subject_key(simples: &[SimpleSelector]) -> Option<SubjectKey> {
-    let mut id: Option<&String> = None;
-    let mut class: Option<&String> = None;
-    let mut attr: Option<&String> = None;
-    let mut tag: Option<&String> = None;
-    let mut is_root = false;
-    for s in simples {
-        match s {
-            SimpleSelector::Id(v) if id.is_none() => id = Some(v),
-            SimpleSelector::Class(v) if class.is_none() => class = Some(v),
-            SimpleSelector::Attr { name, .. } if attr.is_none() => attr = Some(name),
-            SimpleSelector::Type(_, v) if tag.is_none() => tag = Some(v),
-            SimpleSelector::Pseudo(PseudoClass::Root) => is_root = true,
-            _ => {}
-        }
-    }
-    if let Some(id) = id {
-        Some(SubjectKey::Id(id.clone()))
-    } else if let Some(class) = class {
-        Some(SubjectKey::Class(class.clone()))
-    } else if let Some(attr) = attr {
-        Some(SubjectKey::Attr(attr.to_ascii_lowercase(), tag.map(|t| t.to_ascii_lowercase())))
-    } else if let Some(tag) = tag {
-        Some(SubjectKey::Tag(tag.to_ascii_lowercase()))
-    } else if is_root {
-        Some(SubjectKey::Root)
-    } else {
-        None
-    }
-}
-
-/// Extracts static bucket keys for `subject`, unwrapping non-negated `:is()`/`:where()`
-/// functional selectors when every matchable branch yields a key. Returns `false` if the
-/// selector must be placed in the universal bucket.
-pub fn extract_subject_keys(subject: &[SimpleSelector], out: &mut Vec<SubjectKey>) -> bool {
-    if let Some(k) = plain_subject_key(subject) {
-        out.push(k);
-        return true;
-    }
-    for s in subject {
-        let SimpleSelector::Pseudo(PseudoClass::Is(list) | PseudoClass::Where(list)) = s else { continue };
-        let mut keys = Vec::new();
-        let mut any_branch = false;
-        let mut all_keyed = true;
-        for branch in &list.selectors {
-            // A pseudo-element inside `:is()`/`:where()` never matches (selector_match.rs:90).
-            if branch.pseudo_element.is_some() {
-                continue;
-            }
-            any_branch = true;
-            if !branch.compounds.first().is_some_and(|c| extract_subject_keys(&c.simples, &mut keys)) {
-                all_keyed = false;
-                break;
-            }
-        }
-        if any_branch && all_keyed {
-            out.extend(keys);
-            return true;
-        }
-    }
-    false
-}
-
 /// Rules keyed by the most selective subject simple selector (id > class > attr > tag > root > universal).
 #[derive(Clone, Default)]
 struct ElementBuckets {
@@ -245,6 +184,20 @@ struct ElementBuckets {
     by_attr_any_map: FastMap<String, RuleList>,
     root: Vec<u32>,
     universal: Vec<u32>,
+}
+
+/// Whether `el` has an attribute that a selector naming `lower` could match, in any namespace
+/// and, as an XML document keeps it, any case.
+fn has_attr_ignoring_case<E: SelectorElement>(el: E, lower: &str) -> bool {
+    if el.attr_any_ns(lower).is_some() {
+        return true;
+    }
+    let mut found = false;
+    el.each_attr_name(|name| {
+        found |= name.eq_ignore_ascii_case(lower)
+            || name.split_once(':').is_some_and(|(_, local)| local.eq_ignore_ascii_case(lower));
+    });
+    found
 }
 
 impl ElementBuckets {
@@ -305,7 +258,7 @@ impl ElementBuckets {
         }
         if let Some(tagged) = self.by_attr_tag.get(tag.as_ref()) {
             for group in tagged.chunk_by(|a, b| a.0 == b.0) {
-                if el.attr_any_ns(&group[0].0).is_some() {
+                if has_attr_ignoring_case(el, &group[0].0) {
                     for (_, index) in group { out.add_candidate(*index as u32); }
                 }
             }
@@ -321,12 +274,16 @@ impl ElementBuckets {
                 if let Some(indices) = map.get(key.as_ref()) {
                     out.add_candidates(indices.as_slice());
                 }
+                // A qualified name can also satisfy an attribute selector keyed by local name.
+                if let Some(indices) = key.split_once(':').and_then(|(_, local)| map.get(local)) {
+                    out.add_candidates(indices.as_slice());
+                }
             });
             if !used_fast {
                 for group in self.by_attr_any.chunk_by(|a, b| a.0 == b.0) {
                     // A wildcard namespace can match even when the ordinary lookup misses.
                     // Full matching checks the selector's actual namespace and value.
-                    if el.attr_any_ns(&group[0].0).is_some() {
+                    if has_attr_ignoring_case(el, &group[0].0) {
                         for (_, index) in group { out.add_candidate(*index as u32); }
                     }
                 }
@@ -338,6 +295,54 @@ impl ElementBuckets {
         out.add_candidates(&self.universal);
     }
 
+}
+
+/// Subjects whose cascade may change at a new viewport. The index is
+/// temporary and shared by all trees taking part in this resize.
+#[derive(Default)]
+pub struct ViewportInvalidation {
+    subjects: ElementBuckets,
+}
+
+impl ViewportInvalidation {
+    pub fn include(&mut self, engine: &StyleEngine, before: ViewportCtx, after: ViewportCtx) {
+        use crate::media_cache::{matches_media, WorkerMedia};
+        if engine.registry.viewport_initial() || engine.is_selector_profiling() {
+            self.subjects.universal.push(0);
+            return;
+        }
+        let (mut prev, mut next) = (WorkerMedia::default(), WorkerMedia::default());
+        let old = engine.media.bits(before, &mut prev);
+        let new = engine.media.bits(after, &mut next);
+        // Leave the selectors and declarations of unconditional rules cold.
+        // Most viewport steps don't change any media conditions either.
+        let mask = HOT_CONTAINER | HOT_VIEWPORT_PSEUDO | if new == old { 0 } else { HOT_MEDIA };
+        for (r, hot) in [&engine.rules, &engine.pres_hints].into_iter()
+            .flat_map(|set| set.rules.iter().zip(&set.rules_hot)) {
+            if hot.meta & mask == 0 { continue; }
+            // Unimplemented pseudo-elements are kept for CSSOM. They
+            // never participate in a rendered element's cascade.
+            if r.selector.pseudo_element == Some(PseudoElement::Other) { continue; }
+            let active = matches_media(new, r.media);
+            if active == matches_media(old, r.media) && !(active && hot.meta & (HOT_CONTAINER | HOT_VIEWPORT_PSEUDO) != 0) {
+                continue;
+            }
+            // A part selector names its host. The styled element is in
+            // another tree and need not have any of the host's keys.
+            if r.selector.part.is_some() {
+                self.subjects.universal.push(0);
+            } else {
+                let target = r.selector.slotted.as_ref().unwrap_or(&r.selector.compounds[0]);
+                self.subjects.insert(&target.simples, 0);
+            }
+        }
+    }
+
+    pub fn affects<E: SelectorElement>(&self, el: E, scratch: &mut StyleScratch) -> bool {
+        scratch.start_candidates(1);
+        self.subjects.candidates(el, scratch);
+        !scratch.candidates.is_empty()
+    }
 }
 
 /// Style rules indexed by the id, class, tag, or attribute their subject compound names,
@@ -352,14 +357,17 @@ pub struct RuleSet {
     /// `RuleHot` of each rule in `rules`, index for index; `insert` is the one writer of both.
     pub(crate) rules_hot: Vec<RuleHot>,
     normal: ElementBuckets,
-    pseudo: [Option<Box<ElementBuckets>>; PseudoElement::Other as usize + 1],
+    pseudo: Vec<Option<Box<ElementBuckets>>>,
     pub(crate) host_rules: Vec<u32>,
     pub(crate) slotted_rules: Vec<u32>,
     pub(crate) part_rules: Vec<u32>,
-    pub(crate) pseudo_mask: u32,
+    pub(crate) pseudo_mask: u64,
     pub(crate) has_other_pseudo: bool,
-    pub(crate) ahem_font_faces: Vec<AhemFaceSpec>,
-    pub(crate) other_font_faces: Vec<AhemFaceSpec>,
+    pub(crate) metric_faces: FastMap<String, Vec<MetricFace>>,
+    /// What style sharing reads of the rules, built on first use; `insert` drops it.
+    pub(crate) features: std::sync::OnceLock<Arc<crate::share_meta::RuleFeatures>>,
+    /// Which elements a DOM change restyles, built on first use; `insert` drops it.
+    pub(crate) invalidation: std::sync::OnceLock<Arc<crate::invalidation::InvalidationIndex>>,
 }
 
 impl RuleSet {
@@ -369,7 +377,7 @@ impl RuleSet {
         let mut set = Self::default();
         for rule in sheet.rules {
             let CssRule::Style(style) = rule else { continue };
-            let block = sheet_block(&style.declarations);
+            let block = sheet_block(&style);
             for selector in style.selectors.selectors {
                 let order = set.rules.len() as u32;
                 set.insert(Rule::new(selector, Origin::Author, order, block.clone(), 0, 0, 0, 0), false);
@@ -386,8 +394,8 @@ impl RuleSet {
         self.normal.shrink_to_fit();
         self.pseudo.iter_mut().flatten().for_each(|b| b.shrink_to_fit());
         for list in [&mut self.host_rules, &mut self.slotted_rules, &mut self.part_rules] { list.shrink_to_fit(); }
-        self.ahem_font_faces.shrink_to_fit();
-        self.other_font_faces.shrink_to_fit();
+        self.metric_faces.shrink_to_fit();
+        for faces in self.metric_faces.values_mut() { faces.shrink_to_fit(); }
     }
 
     /// Number of (selector, declaration block) pairs.
@@ -400,13 +408,19 @@ impl RuleSet {
     }
 
     fn insert(&mut self, mut rule: Rule, host_scope: bool) {
+        self.features.take();
+        self.invalidation.take();
         let index = self.rules.len() as u32;
         // Rules live as long as their sheet: keep their selector storage exact-fit.
         rule.selector.compounds.shrink_to_fit();
         for compound in rule.selector.compounds.iter_mut().chain(rule.selector.slotted.as_mut()) {
             compound.simples.shrink_to_fit();
         }
-        if let Some(pseudo) = rule.selector.pseudo_element {
+        // The UA's marker defaults alone give no element a `::marker` style: the mask, which
+        // the pseudo early-out reads, marks that pseudo only for page rules.
+        if let Some(pseudo) = rule.selector.pseudo_element
+            .filter(|&p| p != PseudoElement::Marker || rule.origin != Origin::UserAgent)
+        {
             self.pseudo_mask |= pseudo.mask();
             self.has_other_pseudo |= pseudo == PseudoElement::Other;
         }
@@ -423,6 +437,7 @@ impl RuleSet {
             if in_host_rules { self.host_rules.push(index); }
             if !host {
                 if let Some(pe) = rule.selector.pseudo_element {
+                    if self.pseudo.len() <= pe as usize { self.pseudo.resize_with(pe as usize + 1, || None); }
                     self.pseudo[pe as usize].get_or_insert_with(Default::default).insert(subject, index);
                 } else {
                     self.normal.insert(subject, index);
@@ -440,7 +455,7 @@ impl RuleSet {
         match pseudo {
             None => self.normal.candidates(el, out),
             Some(pe) => {
-                if let Some(buckets) = &self.pseudo[pe as usize] {
+                if let Some(Some(buckets)) = self.pseudo.get(pe as usize) {
                     buckets.candidates(el, out);
                 }
                 // `::scroll-button(*)` and the forms naming the same button cascade together.
@@ -457,21 +472,53 @@ impl RuleSet {
     }
 }
 
+/// A pending mixin call. Its place in the cascade belongs
+/// to the applying rule, even when the definition is in a later sheet.
+struct PendingMixin {
+    name: String,
+    parent: Vec<crate::Token>,
+    application: Vec<crate::Token>,
+    captures: Vec<crate::Declaration>,
+    order: u32,
+    source: u32,
+    origin: Origin,
+    media: u32,
+    container: u32,
+    layer: u32,
+    scope: u32,
+}
+
 /// Computes styles: the UA sheet plus the author sheets, bucketed for lookup.
 pub struct StyleEngine {
+    pub(crate) markers: Arc<crate::counters::MarkerArena>,
+    pub(crate) curves: Arc<crate::anim::linear::Curves>,
     pub(crate) rules: RuleSet,
     /// Dynamic HTML/SVG presentational hints (`width`, `height`, `frameborder`, `wrap`),
     /// stored separately so updating them never rebuilds author sheets, layers, media or caches.
     pub(crate) pres_hints: RuleSet,
     pub(crate) media: MediaEvalCache,
+    pub(crate) locations: crate::navigation::Locations,
+    /// Layout definitions that opt out of the default child blockification.
+    pub(crate) inline_layout_children: std::collections::HashSet<String>,
     containers: Vec<ContainerQuery>,
     dynamic_containers: bool,
+    name_only_containers: bool,
+    starting_styles: bool,
     scopes: Vec<ScopeEntry>,
     pub(crate) initial: ComputedStyle,
     pub(crate) font_units: crate::font_units::FontUnitIndex,
     font_faces: Vec<FontFaceRule>,
     keyframes: Vec<(KeyframesRule, u32)>,
     property_rules: Vec<(crate::registered::PropertyRule, u32)>,
+    /// `@function` rules with their media chains and layer nodes.
+    function_rules: Vec<(Arc<crate::function::Function>, Vec<MediaQueryList>, u32)>,
+    mixin_rules: Vec<(String, Arc<crate::mixin::Export>, u32)>,
+    pending_mixins: Vec<PendingMixin>,
+    mixin_slots: u32,
+    /// `@position-try` rules with their media chains and layer nodes.
+    try_rules: Vec<(PositionTryRule, Vec<MediaQueryList>, u32)>,
+    /// The media queries enclosing the rules being added.
+    media_chain: Vec<MediaQueryList>,
     layers: crate::scoping::LayerTree,
     /// Cascade order of each layer node (`LayerTree::compute_ranks`).
     pub(crate) layer_ranks: Vec<u32>,
@@ -484,6 +531,23 @@ pub struct StyleEngine {
     pub(crate) layer_names: Vec<String>,
     /// Per-rule matching counters, present only while the selector profiler is armed.
     pub(crate) selector_profile: Option<Mutex<SelectorProfile>>,
+    /// What style sharing reads of the `@scope` preludes and `style()` container queries.
+    pub(crate) share_extra: crate::share_meta::RuleFeatures,
+    /// What the `@scope` preludes and `@container` conditions add to the rules' invalidation.
+    pub(crate) inval_extra: crate::invalidation::InvalidationIndex,
+    /// Per-engine cache of prepared `style="..."` attribute blocks (never shared across sites).
+    pub(crate) inline_cache: Arc<Mutex<crate::inline_cache::InlineStyleCache>>,
+    /// The scroll state of each scroll-state container that is in one, by `scroll_state_key`.
+    pub(crate) scroll_states: Arc<std::collections::HashMap<u64, crate::ScrollState>>,
+    /// Names this engine's current state among every engine's: a new engine and each change
+    /// take a fresh value, so a matched-properties cache entry never outlives what it read.
+    pub(crate) epoch: u64,
+}
+
+/// The next engine epoch; never reused within a process.
+fn next_epoch() -> u64 {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
 }
 
 impl Default for StyleEngine {
@@ -505,17 +569,29 @@ impl StyleEngine {
     /// An engine with no rules at all, not even the user-agent sheet.
     fn without_ua() -> Self {
         Self {
+            markers: Default::default(),
+            curves: Default::default(),
             rules: RuleSet::default(),
             pres_hints: RuleSet::default(),
             media: MediaEvalCache::default(),
+            locations: Default::default(),
+            inline_layout_children: Default::default(),
             containers: Vec::new(),
             dynamic_containers: false,
+            name_only_containers: false,
+            starting_styles: false,
             scopes: Vec::new(),
             initial: ComputedStyle::default(),
             font_units: Default::default(),
             font_faces: Vec::new(),
             keyframes: Vec::new(),
             property_rules: Vec::new(),
+            function_rules: Vec::new(),
+            mixin_rules: Vec::new(),
+            pending_mixins: Vec::new(),
+            mixin_slots: 0,
+            try_rules: Vec::new(),
+            media_chain: Vec::new(),
             layers: crate::scoping::LayerTree::new(),
             layer_ranks: vec![0],
             registry: Default::default(),
@@ -523,7 +599,44 @@ impl StyleEngine {
             media_texts: Vec::new(),
             layer_names: Vec::new(),
             selector_profile: None,
+            share_extra: Default::default(),
+            inval_extra: Default::default(),
+            inline_cache: Arc::new(Mutex::new(crate::inline_cache::InlineStyleCache::default())),
+            scroll_states: Default::default(),
+            epoch: next_epoch(),
         }
+    }
+
+    /// The worklet registry is append-only for the life of this document.
+    pub fn allow_inline_layout_children(&mut self, name: &str) {
+        if !self.inline_layout_children.contains(name) {
+            self.inline_layout_children.insert(name.to_owned());
+            self.touch();
+        }
+    }
+
+    /// Marks a change of state: styles cached under the old epoch are never answered again.
+    pub(crate) fn touch(&mut self) {
+        self.epoch = next_epoch();
+    }
+
+    /// Returns this engine's per-document inline-style cache.
+    pub fn inline_cache(&self) -> &Arc<Mutex<crate::inline_cache::InlineStyleCache>> {
+        &self.inline_cache
+    }
+
+    /// Carries over the same document's inline-style cache when rebuilding its `StyleEngine`.
+    /// The states the next cascade gives its scroll-state containers.
+    pub fn set_scroll_states(&mut self, states: Arc<std::collections::HashMap<u64, crate::ScrollState>>) {
+        self.scroll_states = states;
+        self.touch();
+    }
+
+    pub fn adopt_inline_cache(&mut self, prev: &StyleEngine) {
+        self.inline_cache = Arc::clone(&prev.inline_cache);
+        self.markers = Arc::clone(&prev.markers);
+        self.curves = Arc::clone(&prev.curves);
+        self.touch();
     }
 
     /// The user-agent sheet's rule index, built from `UA_STYLESHEET` by the ordinary path. The
@@ -533,11 +646,13 @@ impl StyleEngine {
         engine.add_rules(parse_stylesheet(UA_STYLESHEET).rules, Origin::UserAgent, 0, 0, 0, 0);
         assert!(engine.media_texts.is_empty() && engine.containers.is_empty() && engine.scopes.is_empty()
             && engine.font_faces.is_empty() && engine.keyframes.is_empty() && engine.property_rules.is_empty()
-            && engine.layer_names.is_empty() && engine.layers.compute_ranks().len() == 1
+            && engine.registry.counter_styles.is_none() && engine.function_rules.is_empty() && engine.layer_names.is_empty() && engine.layers.compute_ranks().len() == 1
             && engine.registry.is_empty() && !engine.dynamic_containers,
             "UA_STYLESHEET must hold style rules only: StyleEngine::new shares just its rule index");
         let mut rules = engine.rules;
         rules.shrink_to_fit();
+        // Every engine starts from a clone: build the shared dependencies once.
+        rules.invalidation_index();
         rules
     }
 
@@ -555,22 +670,74 @@ impl StyleEngine {
         let origin = if source == RuleOriginKind::PresentationalHint { Origin::PresentationalHint } else { Origin::Author };
         self.sheet_sources.push(source);
         self.add_rules(sheet.rules, origin, 0, 0, 0, 0);
+        self.resolve_mixins();
+        self.share_extra.sort_notes();
         self.layer_ranks = self.layers.compute_ranks();
         self.rebuild_registry_for_layers();
+        if let Some(styles) = self.registry.counter_styles.as_mut() {
+            Arc::make_mut(styles).sort_layers(&self.layer_ranks);
+        }
+        self.touch();
     }
 
-    fn rebuild_registry_for_layers(&mut self) {
-        if self.property_rules.is_empty() {
-            return;
+    fn resolve_mixins(&mut self) {
+        if !self.mixin_rules.is_empty() {
+            let ranks = self.layers.compute_ranks();
+            self.mixin_rules.sort_by_key(|(_, _, layer)| ranks[*layer as usize]);
+            for (name, def, _) in &self.mixin_rules {
+                self.registry.mixins.insert(name.clone(), def.clone());
+            }
         }
-        self.registry.clear_sheet_rules();
-        let mut order: Vec<usize> = (0..self.property_rules.len()).collect();
-        order.sort_by_key(|&i| {
-            let layer = self.property_rules[i].1 as usize;
-            (self.layer_ranks.get(layer).copied().unwrap_or(0), i)
-        });
-        for i in order {
-            self.registry.add_rule(self.property_rules[i].0.clone());
+        if self.pending_mixins.is_empty() || self.registry.mixins.is_empty() { return }
+        let exports = std::mem::take(&mut self.registry.mixins);
+        for call in std::mem::take(&mut self.pending_mixins) {
+            if !exports.contains_key(&call.name) {
+                self.pending_mixins.push(call);
+                continue;
+            }
+            let mut rules = Vec::new();
+            let _namespaces = crate::selector::NamespaceScope::enter();
+            for d in &call.captures {
+                if d.name == "@namespace" { crate::selector::declare_namespace(&d.value); }
+            }
+            let context = crate::mixin::Context::Expand(&exports, &call.captures);
+            crate::nesting::parse_style_rule(&call.parent, &call.application, &mut rules, None, context);
+            let first = self.rules.rules.len();
+            self.add_rules(rules, call.origin, call.media, call.container, call.layer, call.scope);
+            for (index, rule) in self.rules.rules[first..].iter_mut().enumerate() {
+                rule.sheet_source_idx = call.source;
+                rule.order = (call.order, index as u32);
+            }
+        }
+        self.registry.mixins = exports;
+    }
+
+    /// Rebuild the sheet registries in cascade layer order. The sort is
+    /// stable so equal ranks keep source order, even after adding a layer.
+    fn rebuild_registry_for_layers(&mut self) {
+        fn ordered<'a, T>(rules: &'a [T], ranks: &[u32], layer: impl Fn(&T) -> u32) -> Vec<&'a T> {
+            let mut out: Vec<_> = rules.iter().collect();
+            out.sort_by_key(|r| ranks.get(layer(r) as usize).copied().unwrap_or(0));
+            out
+        }
+
+        let ranks = &self.layer_ranks;
+        if !self.property_rules.is_empty() {
+            self.registry.clear_sheet_rules();
+            for (rule, _) in ordered(&self.property_rules, ranks, |r| r.1) {
+                self.registry.add_rule(rule.clone());
+            }
+        }
+        if !self.function_rules.is_empty() {
+            self.registry.functions.clear_own();
+            for (function, media, _) in ordered(&self.function_rules, ranks, |r| r.2) {
+                self.registry.functions.push(function.clone(), media.clone());
+            }
+        }
+        if !self.try_rules.is_empty() {
+            let rules = ordered(&self.try_rules, ranks, |r| r.2).into_iter()
+                .map(|(rule, media, _)| (rule.clone(), media.clone())).collect();
+            Arc::make_mut(self.registry.try_rules.get_or_insert_with(Default::default)).own = rules;
         }
     }
 
@@ -578,6 +745,7 @@ impl StyleEngine {
     /// in place without rebuilding author sheets, cascade layers, media tables or registries.
     pub fn set_presentational_hints(&mut self, sheet: Stylesheet) {
         self.pres_hints = RuleSet::from_presentational_hints(sheet);
+        self.touch();
     }
 
     /// Drops every author sheet.
@@ -595,6 +763,7 @@ impl StyleEngine {
     /// Registers a custom property from script (`CSS.registerProperty`). It outlives the
     /// engine's sheets only if the caller carries `registry()` over to the next engine.
     pub fn register_property(&mut self, rule: crate::registered::PropertyRule) -> Result<(), crate::registered::RegisterError> {
+        self.touch();
         self.registry.register(rule)
     }
 
@@ -609,18 +778,48 @@ impl StyleEngine {
         if script_only {
             self.registry.adopt_script(from);
         } else {
-            self.registry = from.clone();
+            let mut own = std::mem::replace(&mut self.registry, from.clone());
+            self.registry.parameters = own.parameters;
+            if !self.pending_mixins.is_empty() || !self.mixin_rules.is_empty() {
+                self.resolve_mixins();
+                self.share_extra.sort_notes();
+                self.layer_ranks = self.layers.compute_ranks();
+            }
+            own.functions.set_outer(&from.functions);
+            self.registry.functions = own.functions;
+            if from.counter_styles.is_some() || own.counter_styles.is_some() {
+                Arc::make_mut(own.counter_styles.get_or_insert_with(Default::default)).outer = from.counter_styles.clone();
+                self.registry.counter_styles = own.counter_styles;
+            }
+            if from.try_rules.is_some() || own.try_rules.is_some() {
+                Arc::make_mut(own.try_rules.get_or_insert_with(Default::default)).outer = from.try_rules.clone();
+                self.registry.try_rules = own.try_rules;
+            }
         }
+        self.touch();
     }
 
     /// Replaces the document's loaded font metrics and reports whether computed lengths can change.
     pub fn set_font_unit_table(&mut self, table: crate::FontUnitTable) -> bool {
+        self.touch();
         self.font_units.replace(table)
     }
 
     /// True when loaded web-font unit metrics are installed on this engine.
     pub fn has_font_units(&self) -> bool {
         !self.font_units.is_empty()
+    }
+
+    /// True once a sheet holds `@starting-style` rules, which apply under a
+    /// [`crate::StartingStyleGuard`].
+    pub fn has_starting_styles(&self) -> bool {
+        self.starting_styles
+    }
+
+    /// True once a sheet holds an `@container <name>` query without a condition, which
+    /// any element with that `container-name` answers.
+    pub fn has_name_only_container_queries(&self) -> bool {
+        self.name_only_containers
     }
 
     /// True when any `@container` size query references dynamic tree-counting functions.
@@ -648,7 +847,7 @@ impl StyleEngine {
 
     pub fn compute_keyframe_style(&self,base: &ComputedStyle,parent: Option<&ComputedStyle>,
         decls: &[Declaration],vp: ViewportCtx) -> (ComputedStyle,Vec<PropId>) {
-        crate::anim::compute_keyframe_style(&self.initial,base,parent,decls,vp,&self.registry,&self.font_units)
+        crate::anim::compute_keyframe_style(&self.initial,base,parent,decls,vp,&self.registry,&self.font_units,&self.markers)
     }
 
     /// The winning `@keyframes` rule with this name, ordered by cascade layer then source order.
@@ -661,14 +860,68 @@ impl StyleEngine {
             .map(|(_, (k, _))| k)
     }
 
+    fn note_container(&mut self, c: &crate::parser::ContainerRule) {
+        self.dynamic_containers |= c.has_dynamic_condition();
+        self.name_only_containers |= c.has_name_only_condition();
+        self.share_extra.note_container(c.reads_parent_style(), c.compares_parent_values());
+        self.inval_extra.note_container(&c.conditions);
+    }
+
     /// Adds `rules` inside the media, container, layer and scope chains.
     fn add_rules(&mut self, rules: Vec<CssRule>, origin: Origin, media: u32, container: u32, layer: u32, scope: u32) {
         for rule in rules {
             match rule {
+                CssRule::Style(style) if style.selectors.selectors.is_empty() => {
+                    if let [head, body, rest @ ..] = style.declarations.as_slice() {
+                        if head.name == "@location" {
+                            if let [crate::Token::Ident(name)] = head.value.as_slice() {
+                                self.locations.define(name, &body.value);
+                            }
+                            continue;
+                        }
+                        if head.name == "@custom-media" {
+                            if let [crate::Token::Ident(name)] = head.value.as_slice() {
+                                self.media.define(name, &body.value);
+                            }
+                            continue;
+                        }
+                        if head.name == "@mixin" && media == 0 && container == 0 && scope == 0 {
+                            if let Some((name, def)) = crate::mixin::export(&head.value, &body.value) {
+                                self.mixin_rules.push((name, def, layer));
+                            }
+                            continue;
+                        }
+                        if head.name == "@apply" && matches!(body.value.first(), Some(crate::Token::AtKeyword(_))) {
+                            if let [crate::Token::Ident(name) | crate::Token::Function(name), ..] =
+                                crate::parser::trim_ws(&body.value[1..]) {
+                                self.pending_mixins.push(PendingMixin {
+                                    name: name.clone(), parent: head.value.clone(), application: body.value.clone(),
+                                    captures: rest.to_vec(),
+                                    order: self.rules.rules.len() as u32 + self.mixin_slots,
+                                    source: self.sheet_sources.len() as u32 - 1, origin, media, container, layer, scope,
+                                });
+                                self.mixin_slots += 1;
+                            }
+                            continue;
+                        }
+                    }
+                    if let Some((mark, declarations)) = style.declarations.split_first().filter(|(d, _)| d.name == "@counter-style") {
+                        if let [crate::Token::Ident(name)] = mark.value.as_slice() {
+                            let styles = self.registry.counter_styles.get_or_insert_with(Default::default);
+                            Arc::make_mut(styles).add(name, declarations, &self.media_chain, layer);
+                        }
+                    } else if let Some((name, declarations)) = style.position_try() {
+                        let rule = PositionTryRule { name: name.to_owned(), declarations: declarations.to_vec() };
+                        self.try_rules.push((rule, self.media_chain.clone(), layer));
+                    } else if let Some(function) = style.function() {
+                        for query in function.containers() { self.note_container(query); }
+                        self.function_rules.push((Arc::new(function), self.media_chain.clone(), layer));
+                    }
+                }
                 CssRule::Style(style) => {
-                    let block = sheet_block(&style.declarations);
+                    let block = sheet_block(&style);
                     for selector in style.selectors.selectors {
-                        let order = self.rules.rules.len() as u32;
+                        let order = self.rules.rules.len() as u32 + self.mixin_slots;
                         let mut rule = Rule::new(selector, origin, order, block.clone(), media, container, layer, scope);
                         rule.sheet_source_idx = self.sheet_sources.len() as u32 - 1;
                         let host_scope = scope != 0 && rule.selector.has_scope() && {
@@ -690,19 +943,28 @@ impl StyleEngine {
                     self.add_rules(l.rules, origin, media, container, sub, scope);
                 }
                 CssRule::Scope(sc) => {
+                    self.share_extra.note_selectors(sc.start.iter().chain(&sc.end).flat_map(|l| &l.selectors));
+                    self.inval_extra.note_scope(sc.start.as_ref(), sc.end.as_ref());
                     self.scopes.push(ScopeEntry { parent: scope, start: sc.start, end: sc.end });
                     let inner = self.scopes.len() as u32;
                     self.add_rules(sc.rules, origin, media, container, layer, inner);
                 }
                 CssRule::Media(m) => {
                     let text = crate::devtools_rules::media_text(&m.query);
+                    self.media_chain.push(m.query.clone());
                     let inner = self.media.intern(media, m.query);
                     self.note_media(media, inner, text);
                     self.add_rules(m.rules, origin, inner, container, layer, scope);
+                    self.media_chain.pop();
+                }
+                CssRule::Container(c) if c.starting => {
+                    self.starting_styles = true;
+                    self.containers.push(ContainerQuery::starting_style(container));
+                    self.add_rules(c.rules, origin, media, self.containers.len() as u32, layer, scope);
                 }
                 CssRule::Container(c) => {
-                    self.dynamic_containers |= crate::container::has_dynamic_condition(&c.condition);
-                    self.containers.push(ContainerQuery::new(container, c.name, c.condition, c.style));
+                    self.note_container(&c);
+                    self.containers.push(ContainerQuery::new(container, c.conditions));
                     self.add_rules(c.rules, origin, media, self.containers.len() as u32, layer, scope);
                 }
                 CssRule::Supports(s) => {
@@ -711,7 +973,7 @@ impl StyleEngine {
                     }
                 }
                 CssRule::FontFace(f) => {
-                    self.rules.add_font_face(&f, self.font_faces.len());
+                    self.rules.add_font_face(&f);
                     self.font_faces.push(f);
                 }
                 CssRule::Keyframes(k) => self.keyframes.push((k, layer)),
@@ -730,9 +992,13 @@ impl StyleEngine {
     pub(crate) fn match_rule_scope<E: SelectorElement>(&self, r: &Rule, el: E,
         mut nth: Option<&mut crate::nth_cache::NthIndexCache>) -> Option<u32> {
         if r.scope == 0 {
-            return r.selector.matches_in_scope_cached(el, None, nth).then_some(u32::MAX);
+            return r.selector.matches_cx(el, crate::selector_match::Cx {
+                scope: None, nth, locations: Some(&self.locations),
+            }).then_some(u32::MAX);
         }
-        self.scoped_proximity(r, el, |root| r.selector.matches_in_scope_cached(el, root, nth.as_deref_mut()))
+        self.scoped_proximity(r, el, |scope| r.selector.matches_cx(el, crate::selector_match::Cx {
+            scope, nth: nth.as_deref_mut(), locations: Some(&self.locations),
+        }))
     }
 
     pub(crate) fn scoped_proximity<E: SelectorElement>(&self, r: &Rule, el: E,
@@ -858,24 +1124,10 @@ impl StyleEngine {
         None
     }
 
-    /// Answers this engine's `style()` container queries for `el` while its rules match.
-    pub(crate) fn style_queries<E: SelectorElement>(&self, el: E, parent: Option<&ComputedStyle>, vp: ViewportCtx) -> Option<crate::container::StyleQueryGuard> {
-        if !self.containers.iter().any(|q| q.style.is_some()) {
-            return None;
-        }
-        let (container, style) = (el.parent_element(), parent);
-        let results = self.containers.iter().map(|q| match (&q.style, container, style) {
-            (Some(query), Some(c), Some(s)) => crate::container::eval_style_query(query, c, s, &self.registry, vp),
-            _ => false,
-        }).collect();
-        Some(crate::container::StyleQueryGuard::push(results))
-    }
-
-    pub(crate) fn container_matches(&self, mut index: u32, scope: ContainerScope<'_>) -> bool {
+    pub(crate) fn container_matches<E: SelectorElement>(&self, mut index: u32, queries: crate::container::QueryContext<'_, E>) -> bool {
         while index != 0 {
             let query = &self.containers[index as usize - 1];
-            let matched = if query.style.is_some() { crate::container::style_result(index) } else { query.matches(scope) };
-            if !matched { return false }
+            if !query.matches(queries, &self.registry) { return false }
             index = query.parent;
         }
         true

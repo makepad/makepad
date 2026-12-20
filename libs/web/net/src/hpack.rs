@@ -202,24 +202,37 @@ pub(crate) fn read_int(input: &mut &[u8], prefix_bits: u8) -> Result<usize, NetE
     }
 }
 
+pub(crate) fn credential_field(name: &[u8]) -> bool {
+    matches!(name, b"authorization" | b"proxy-authorization" | b"cookie" | b"set-cookie")
+}
+
 pub(crate) fn write_string(out: &mut Vec<u8>, bytes: &[u8]) {
+    write_prefixed_string(out, 0, 7, bytes);
+}
+
+/// QPACK literal names leave three prefix bits for the length. The Huffman bit
+/// is immediately above the length in both that layout and the usual seven-bit layout.
+pub(crate) fn write_prefixed_string(out: &mut Vec<u8>, tag: u8, bits: u8, bytes: &[u8]) {
     let compressed = huffman::encoded_len(bytes);
     if compressed < bytes.len() {
-        write_int(out, 0x80, 7, compressed);
+        write_int(out, tag | (1 << bits), bits, compressed);
         huffman::encode(bytes, out);
     } else {
-        write_int(out, 0, 7, bytes.len());
+        write_int(out, tag, bits, bytes.len());
         out.extend_from_slice(bytes);
     }
 }
 
 pub(crate) fn read_string(input: &mut &[u8], limit: usize) -> Result<Option<Vec<u8>>, NetError> {
-    let huffman = input.first().is_some_and(|b| b & 0x80 != 0);
-    let len = read_int(input, 7)?;
-    let (bytes, rest) = input
-        .split_at_checked(len)
-        .ok_or(NetError::InvalidHttp("truncated HPACK string"))?;
-    *input = rest;
+    read_prefixed_string(input, 7, limit, NetError::InvalidHttp("truncated HPACK string"))
+}
+
+pub(crate) fn read_prefixed_string(
+    input: &mut &[u8], bits: u8, limit: usize, truncated: NetError,
+) -> Result<Option<Vec<u8>>, NetError> {
+    let huffman = input.first().is_some_and(|b| b & (1 << bits) != 0);
+    let len = read_int(input, bits)?;
+    let bytes = input.split_off(..len).ok_or(truncated)?;
     if huffman {
         huffman::decode(bytes, limit)
     } else {
@@ -231,6 +244,8 @@ pub(crate) fn read_string(input: &mut &[u8], limit: usize) -> Result<Option<Vec<
 pub(crate) struct Encoder {
     table: Table,
     pending_min: Option<usize>,
+    /// Index as Chromium does: every field but the pseudo-headers that vary by request.
+    pub(crate) chromium: bool,
 }
 impl Encoder {
     /// Apply SETTINGS_HEADER_TABLE_SIZE. The encoder can choose any capacity
@@ -252,16 +267,18 @@ impl Encoder {
             }
         }
         for (name, value) in fields {
-            let sensitive = matches!(
-                name.as_slice(),
-                b"authorization" | b"proxy-authorization" | b"cookie" | b"set-cookie"
-            ) || (name == b":path" && value.contains(&b'?'));
+            let sensitive = !self.chromium
+                && (credential_field(name) || (name == b":path" && value.contains(&b'?')));
             let (index, exact) = self.table.find(name, value);
             if exact && !sensitive {
                 write_int(&mut out, 0x80, 7, index);
                 continue;
             }
-            let insert = !sensitive && field_size(name, value) <= self.table.capacity;
+            let insert = if self.chromium {
+                name.first() != Some(&b':') || name == b":authority"
+            } else {
+                !sensitive && field_size(name, value) <= self.table.capacity
+            };
             let (tag, bits) = if sensitive {
                 (0x10, 4)
             } else if insert {

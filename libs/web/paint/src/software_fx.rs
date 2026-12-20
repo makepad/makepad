@@ -437,13 +437,13 @@ mod tests {
     use super::*;
     use crate::{rasterize_display_list, RgbaFramebuffer};
     use makepad_web_css::Filter;
-    use makepad_web_types::{Color, DisplayItem, DisplayList};
+    use makepad_web_types::{BackdropFilterData, BoxShadowData, Color, DisplayItem, DisplayList, PushFilterData};
 
     const VIEW: Rect = Rect::new(0., 0., 32., 32.);
 
     fn render(items: Vec<DisplayItem>) -> RgbaFramebuffer {
         rasterize_display_list(&DisplayList { viewport: Size::new(VIEW.width, VIEW.height), content_size: Size::ZERO,
-            background: Color::BLACK, items }, &Default::default())
+            background: Color::BLACK, items, ..Default::default() }, &Default::default())
     }
 
     fn fill(rect: Rect, color: Color) -> DisplayItem {
@@ -454,9 +454,9 @@ mod tests {
     fn chained_huge_blurs_stay_bounded() {
         // Each blur's reach is 300,001 px; unclamped, the chain's intermediate is 600,042 px a side.
         let ink = Rect::new(0., 0., 40., 38.);
-        let blur = DisplayItem::PushFilter { bounds: ink, ops: vec![FilterOp::Blur(100000.), FilterOp::Blur(100000.)] };
+        let blur = DisplayItem::from(PushFilterData { bounds: ink, ops: vec![FilterOp::Blur(100000.), FilterOp::Blur(100000.)] });
         let fb = rasterize_display_list(&DisplayList { viewport: Size::new(40., 38.), content_size: Size::ZERO,
-            background: Color::BLACK, items: vec![blur, fill(ink, Color::WHITE), DisplayItem::PopFilter] }, &Default::default());
+            background: Color::BLACK, items: vec![blur, fill(ink, Color::WHITE), DisplayItem::PopFilter], ..Default::default() }, &Default::default());
         assert_eq!(fb.pixel(0, 0), Color::BLACK, "the ink is spread too thin to show");
         let limit = reach_limit([0, 0, 40, 38]);
         let sp = Space::new([1., 0., 0., 1., 0., 0.]).unwrap();
@@ -469,9 +469,9 @@ mod tests {
         let bounds = Rect::new(10., 10., 4., 4.);
         let red = Color::rgb(255, 0, 0);
         let cyan = Color::rgb(0, 255, 255);
-        let filter = |bounds| DisplayItem::PushFilter { bounds, ops: crate::effects::filter_ops(&[Filter::Invert(1.)]) };
-        let fb = render(vec![filter(bounds), DisplayItem::BoxShadow { rect: bounds, offset: Point::new(-6., 0.),
-            blur: 0., spread: 0., color: red, radii: BorderRadii::ZERO, inset: false },
+        let filter = |bounds| DisplayItem::from(PushFilterData { bounds, ops: crate::effects::filter_ops(&[Filter::Invert(1.)]) });
+        let fb = render(vec![filter(bounds), DisplayItem::from(BoxShadowData { rect: bounds, offset: Point::new(-6., 0.),
+            blur: 0., spread: 0., color: red, radii: BorderRadii::ZERO, inset: false }),
             fill(Rect::new(16., 10., 2., 2.), red), DisplayItem::PopFilter,
             filter(Rect { height: 0., ..bounds }), fill(Rect::new(20., 10., 2., 2.), red), DisplayItem::PopFilter]);
         assert_eq!(fb.pixel(5, 11), cyan, "the outer shadow is visible and filtered");
@@ -484,10 +484,10 @@ mod tests {
         let render_blur = |size, origin| {
             let view = Rect::new(0., 0., size, size);
             let items = vec![DisplayItem::PushClip { rect: view, radii: BorderRadii::ZERO },
-                DisplayItem::PushFilter { bounds: view, ops: vec![FilterOp::Blur(2.5)] },
+                DisplayItem::from(PushFilterData { bounds: view, ops: vec![FilterOp::Blur(2.5)] }),
                 fill(Rect::new(origin, origin, 8., 8.), Color::WHITE), DisplayItem::PopFilter, DisplayItem::PopClip];
             rasterize_display_list(&DisplayList { viewport: Size::new(size, size), content_size: Size::ZERO,
-                background: Color::BLACK, items }, &Default::default())
+                background: Color::BLACK, items, ..Default::default() }, &Default::default())
         };
         let edge = render_blur(12., 0.);
         let interior = render_blur(32., 10.);
@@ -496,7 +496,7 @@ mod tests {
                 assert_eq!(edge.pixel(x, y), interior.pixel(x + 10, y + 10), "viewport-independent blur at ({x}, {y})");
             }
         }
-        let scene = |rect, op| render(vec![DisplayItem::PushFilter { bounds: VIEW, ops: vec![op] },
+        let scene = |rect, op| render(vec![DisplayItem::from(PushFilterData { bounds: VIEW, ops: vec![op] }),
             fill(rect, Color::WHITE), DisplayItem::PopFilter]);
         let ink = Rect::new(-29., -31., 40., 38.);
         let large = scene(ink, FilterOp::Blur(20.));
@@ -532,7 +532,7 @@ mod tests {
         }
         let square = Rect::new(13.,13.,6.,6.);
         for sigma in [1.5, 2.] {
-            let fb = render(vec![DisplayItem::PushFilter { bounds: VIEW, ops: vec![FilterOp::Blur(sigma)] },
+            let fb = render(vec![DisplayItem::from(PushFilterData { bounds: VIEW, ops: vec![FilterOp::Blur(sigma)] }),
                 fill(square, Color::WHITE), DisplayItem::PopFilter]);
             let mut energy = 0i32;
             for y in 0..32 {
@@ -547,14 +547,14 @@ mod tests {
             assert!(fb.pixel(12,16).r > 0 && fb.pixel(15,16).r < 255, "blur spreads ink");
         }
         let outside = Rect::new(-16., -16., 64., 64.);
-        let fb = render(vec![DisplayItem::PushFilter { bounds: outside, ops: vec![FilterOp::Blur(3.)] },
+        let fb = render(vec![DisplayItem::from(PushFilterData { bounds: outside, ops: vec![FilterOp::Blur(3.)] }),
             fill(outside, Color::WHITE), DisplayItem::PopFilter]);
         assert_eq!(fb.pixel(0,0), Color::WHITE, "offscreen source pixels preserve a flat interior");
-        let fb = render(vec![DisplayItem::PushFilter { bounds: VIEW, ops: crate::effects::filter_ops(&[Filter::Grayscale(1.)]) },
+        let fb = render(vec![DisplayItem::from(PushFilterData { bounds: VIEW, ops: crate::effects::filter_ops(&[Filter::Grayscale(1.)]) }),
             fill(square, Color::rgb(255,0,0)), DisplayItem::PopFilter]);
         assert_eq!(fb.pixel(15,15), Color::rgb(54,54,54));
-        let fb = render(vec![DisplayItem::PushFilter { bounds: VIEW, ops: crate::effects::filter_ops(&[
-            Filter::Invert(1.), Filter::DropShadow { x: 8.5, y: 0., blur: 0., color: Color::WHITE }]) },
+        let fb = render(vec![DisplayItem::from(PushFilterData { bounds: VIEW, ops: crate::effects::filter_ops(&[
+            Filter::Invert(1.), Filter::DropShadow { x: 8.5, y: 0., blur: 0., color: Color::WHITE }]) }),
             fill(square, Color::rgba(255,0,0,128)), DisplayItem::PopFilter]);
         assert_eq!(fb.pixel(15,15), Color::rgb(0,128,128));
         assert_eq!(fb.pixel(21,15), Color::rgb(64,64,64), "fractional shadow offset interpolates alpha");
@@ -564,21 +564,21 @@ mod tests {
     #[test]
     fn clip_shape_masks_the_group_once() {
         let shape = BasicShape::Ellipse { center: Point::new(2., 2.), radii: Size::new(2., 2.) };
-        let fb = render(vec![DisplayItem::PushClipShape(shape), fill(VIEW, Color::rgba(255, 0, 0, 128)),
+        let fb = render(vec![DisplayItem::push_clip_shape(shape), fill(VIEW, Color::rgba(255, 0, 0, 128)),
             fill(VIEW, Color::rgba(0, 255, 0, 128)), DisplayItem::PopClip]);
         // Six of the sixteen subsamples at (0, 0) lie inside this circle.
         assert_eq!(fb.pixel(0, 0), Color::rgb(24, 48, 0), "6/16 coverage multiplies green over red once");
         assert_eq!(fb.pixel(2, 2), Color::rgb(64, 128, 0), "the covered interior keeps the child composite");
         let shape = BasicShape::Ellipse { center: Point::new(16., 16.), radii: Size::new(14., 14.) };
-        let fb = render(vec![DisplayItem::PushClipShape(shape), fill(Rect::new(8., 14., 4., 4.), Color::WHITE),
-            DisplayItem::BackdropFilter { rect: Rect::new(8., 14., 14., 4.), radii: BorderRadii::ZERO, ops: vec![
-                FilterOp::DropShadow { offset: Point::new(8., 0.), blur: 0., color: Color::WHITE }] }, DisplayItem::PopClip]);
+        let fb = render(vec![DisplayItem::push_clip_shape(shape), fill(Rect::new(8., 14., 4., 4.), Color::WHITE),
+            DisplayItem::from(BackdropFilterData { rect: Rect::new(8., 14., 14., 4.), radii: BorderRadii::ZERO, ops: vec![
+                FilterOp::DropShadow { offset: Point::new(8., 0.), blur: 0., color: Color::WHITE }] }), DisplayItem::PopClip]);
         assert_eq!(fb.pixel(17, 16), Color::WHITE, "backdrop can spread group ink into unallocated pixels");
     }
 
     #[test]
     fn clip_coverage_respects_polygon_winding_and_ellipse_area() {
-        let clipped = |shape| render(vec![DisplayItem::PushClipShape(shape), fill(VIEW, Color::WHITE), DisplayItem::PopClip]);
+        let clipped = |shape| render(vec![DisplayItem::push_clip_shape(shape), fill(VIEW, Color::WHITE), DisplayItem::PopClip]);
         let points: Vec<_> = [(1.,1.),(31.,1.),(31.,31.),(1.,31.),(1.,1.),
             (9.,9.),(23.,9.),(23.,23.),(9.,23.),(9.,9.)].into_iter().map(|(x,y)| Point::new(x,y)).collect();
         for even_odd in [true,false] {
@@ -595,19 +595,20 @@ mod tests {
     fn backdrop_replaces_only_the_clipped_rounded_region() {
         let fb = render(vec![fill(VIEW, Color::rgb(255,0,0)),
             DisplayItem::PushClip { rect: Rect::new(0.,0.,16.,32.), radii: BorderRadii::ZERO },
-            DisplayItem::BackdropFilter { rect: Rect::new(4.,4.,24.,24.), radii: BorderRadii::all(8.),
-                ops: crate::effects::filter_ops(&[Filter::Invert(1.)]) }, DisplayItem::PopClip]);
+            DisplayItem::from(BackdropFilterData { rect: Rect::new(4.,4.,24.,24.), radii: BorderRadii::all(8.),
+                ops: crate::effects::filter_ops(&[Filter::Invert(1.)]) }), DisplayItem::PopClip]);
         assert_eq!(fb.pixel(4,4), Color::rgb(255,0,0));
         assert_eq!(fb.pixel(15,12), Color::rgb(0,255,255));
         assert_eq!(fb.pixel(16,12), Color::rgb(255,0,0));
     }
 
     fn decorated(style: DecorationStyle, overline: bool) -> RgbaFramebuffer {
-        let font = makepad_web_types::FontSpec { families: vec!["Ahem".into()], size_px: 10., ..Default::default() };
+        let font = makepad_web_types::FontSpec { families: makepad_web_types::FontSpec::families_from_strs(&["Ahem"]), size_px: 10., ..Default::default() };
         let decoration = makepad_web_types::TextDecoration { style, underline: true, overline,
             thickness: Some(2.), underline_offset: Some(2.), color: Color::WHITE, ..Default::default() };
-        render(vec![DisplayItem::TextRun { pos: Point::new(2.,8.), max_width: 24., text: "  ".into(),
-            font, color: Color::WHITE, decoration }])
+        let mut list = DisplayList::new(Size::new(VIEW.width, VIEW.height), Size::ZERO, Color::BLACK);
+        list.push_text_run(Point::new(2.,8.), 24., "  ", &font, Color::WHITE, decoration);
+        rasterize_display_list(&list, &Default::default())
     }
 
     #[test]

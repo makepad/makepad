@@ -24,6 +24,7 @@ fn draw_svg_fb(svg: &str, w: f32, h: f32, bg: Color) -> makepad_web_paint::RgbaF
         content_size: Size::ZERO,
         background: bg,
         items: vec![DisplayItem::DrawSvg { rect: Rect::new(0.0, 0.0, w, h), svg: handle }],
+        ..Default::default()
     };
     rasterize_display_list(&list, &res)
 }
@@ -367,4 +368,78 @@ fn svg_image_data_url_fits_and_child_perspective_scales() {
     assert_eq!(fb.pixel(12, 12), green, "the halved rect spans 10..30");
     assert_eq!(fb.pixel(5, 5), Color::WHITE, "the corners are uncovered");
     assert_eq!(fb.pixel(34, 34), Color::WHITE, "on both sides");
+}
+
+fn render_filter(primitives: &str, width: u32) -> makepad_web_paint::RgbaFramebuffer {
+    let source = format!(r##"<svg width="{width}" height="8">
+        <defs>
+            <rect id="green" fill="lime" width="4" height="8"/>
+            <filter id="f" filterUnits="userSpaceOnUse" x="0" y="0" width="{width}" height="8" color-interpolation-filters="sRGB">
+                {primitives}
+            </filter>
+        </defs>
+        <rect width="4" height="8" fill="red" filter="url(#f)"/>
+    </svg>"##);
+    let pic = SvgPicture::parse(&source).unwrap();
+    rasterize_svg_document(&pic.doc, width, 8, true)
+}
+
+#[test]
+fn svg_filter_each_primitive_changes_ink() {
+    let red = Color::rgb(255, 0, 0);
+    let blue = Color::rgb(0, 0, 255);
+    let green = Color::rgb(0, 255, 0);
+    let cases = [
+        (r#"<feFlood flood-color="blue"/>"#, 6, blue),
+        (r#"<feFlood flood-color="blue"/><feBlend in2="SourceGraphic" mode="screen"/>"#, 1, Color::rgb(255, 0, 255)),
+        (r#"<feColorMatrix values="0 0 0 0 0  1 0 0 0 0  0 0 0 0 0  0 0 0 1 0"/>"#, 1, green),
+        (r#"<feComponentTransfer><feFuncB type="linear" intercept="1"/></feComponentTransfer>"#, 1, Color::rgb(255, 0, 255)),
+        (r#"<feFlood flood-color="blue"/><feComposite in2="SourceAlpha" operator="out"/>"#, 6, blue),
+        (r#"<feConvolveMatrix order="3 1" kernelMatrix="0 0 1" edgeMode="none"/>"#, 4, red),
+        (r#"<feDiffuseLighting lighting-color="blue"><feDistantLight elevation="90"/></feDiffuseLighting>"#, 1, blue),
+        (r#"<feFlood flood-color="white"/><feDisplacementMap in="SourceGraphic" scale="-4"/>"#, 5, red),
+        (r#"<feDropShadow dx="3" dy="0" stdDeviation="0" flood-color="blue"/>"#, 6, blue),
+        (r##"<feImage href="#green"/>"##, 1, green),
+        (r#"<feFlood flood-color="blue" result="b"/><feMerge><feMergeNode in="SourceGraphic"/><feMergeNode in="b"/></feMerge>"#, 1, blue),
+        (r#"<feMorphology operator="dilate" radius="2"/>"#, 5, red),
+        (r#"<feOffset dx="4"/>"#, 5, red),
+        (r#"<feSpecularLighting lighting-color="lime"><feDistantLight elevation="90"/></feSpecularLighting>"#, 1, green),
+        (r#"<feOffset dx="0" width="4"/><feTile/>"#, 7, red),
+    ];
+    for (primitives, x, expected) in cases {
+        assert_eq!(render_filter(primitives, 8).pixel(x, 4), expected, "{primitives}");
+    }
+    let blur = render_filter(r#"<feGaussianBlur stdDeviation="1"/>"#, 8);
+    assert!((1..255).contains(&blur.pixel(4, 4).a));
+    let noise = render_filter(r#"<feTurbulence type="fractalNoise" baseFrequency=".17" stitchTiles="stitch"/>"#, 8);
+    assert!(noise.pixel(1, 4).g > 0 && noise.pixel(5, 4).a > 0);
+    assert_ne!(noise.pixel(1, 4), noise.pixel(5, 4));
+}
+
+#[test]
+fn oversized_svg_graph_preserves_neighbors_across_tiles_and_nonlocal_inputs() {
+    let wide = render_filter(r#"<feOffset dx="2046"/><feGaussianBlur stdDeviation="1"/><feMorphology operator="dilate" radius="1"/>"#, 3073);
+    let small = render_filter(r#"<feOffset dx="6"/><feGaussianBlur stdDeviation="1"/><feMorphology operator="dilate" radius="1"/>"#, 16);
+    assert!(small.pixel(8, 4).a > 0);
+    for x in 0..16 {
+        for y in 0..8 {
+            assert_eq!(wide.pixel(2040 + x, y), small.pixel(x, y), "at {x}, {y}");
+        }
+    }
+    let repeated = render_filter(r#"<feOffset dx="0" width="4"/><feTile/><feGaussianBlur stdDeviation="1" edgeMode="duplicate"/>"#, 3073);
+    assert_eq!(repeated.rgba.chunks_exact(4).filter(|p| *p != [255, 0, 0, 255]).count(), 0);
+    let wrap = render_filter(r#"<feGaussianBlur stdDeviation="1" edgeMode="wrap"/>"#, 3073);
+    assert!(wrap.pixel(3072, 4).a > 0);
+}
+
+#[test]
+fn smil_changes_pixels_then_restores_the_original_scene() {
+    let pic = SvgPicture::parse(r#"<svg width="8" height="8"><rect width="2" height="8" fill="red">
+        <animate attributeName="x" from="0" to="8" dur="2s"/>
+    </rect></svg>"#).unwrap();
+    let frame = |t| rasterize_svg_document(&std::sync::Arc::new(pic.doc.sampled_at(t)), 8, 8, false);
+    assert_eq!(frame(0.).pixel(0, 4), Color::rgb(255, 0, 0));
+    assert_eq!(frame(1.).pixel(0, 4).a, 0);
+    assert_eq!(frame(1.).pixel(4, 4), Color::rgb(255, 0, 0));
+    assert_eq!(frame(2.), frame(0.));
 }

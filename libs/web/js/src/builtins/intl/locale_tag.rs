@@ -7,7 +7,7 @@ use super::bcp47_data::{
     SGN_REGION_ALIASES, TRANSFORM_MAPPINGS, UNICODE_MAPPINGS, VARIANT_MAPPINGS,
 };
 use super::data::AVAILABLE_LOCALES;
-use super::{IntlData, LOCALE_KIND};
+use super::IntlData;
 use crate::error::JsResult;
 use crate::object::ObjectKind;
 use crate::value::JsValue;
@@ -752,60 +752,89 @@ pub(crate) struct ResolvedLocale {
     /// Full resolved `locale` string (including matched relevant `-u-` extension keys).
     pub locale: String,
     /// Matched relevant `-u-` keyword values requested in the tag (only for `relevant_keys`).
-    pub ext: Vec<(&'static str, String)>,
+    ext: Vec<(&'static str, String)>,
 }
 
-/// ECMA-402 `ResolveLocale` (for `en-US` default locale, supporting all `AVAILABLE_LOCALES`).
+impl ResolvedLocale {
+    pub(super) fn extension(&self, key: &str) -> Option<&str> {
+        self.ext.iter().find(|(k, _)| *k == key).map(|(_, v)| v.as_str())
+    }
+
+    pub(super) fn numbering_system(&self) -> String {
+        self.extension("nu")
+            .unwrap_or_else(|| super::number::default_numbering_system(&self.data_locale))
+            .to_string()
+    }
+}
+
+/// Keep extensions from the same requested tag as the selected data locale.
+pub(super) fn match_requested<'a>(default: &'a str, requested: &[String]) -> (&'a str, Option<ParsedLocale>) {
+    for tag in requested {
+        if let Some(locale) = best_available_locale(tag) {
+            return (locale, ParsedLocale::parse(tag));
+        }
+    }
+    (default, None)
+}
+
+/// An explicit option takes priority. Include the keyword in `locale` only
+/// if the requested tag supplied the final value.
+pub(super) fn resolve_keyword<'a>(
+    suffix: &mut String,
+    key: &str,
+    tagged: Option<&'a str>,
+    option: Option<&'a str>,
+) -> Option<&'a str> {
+    let value = option.or(tagged)?;
+    if tagged == Some(value) {
+        if suffix.is_empty() {
+            suffix.push_str("-u");
+        }
+        suffix.push('-');
+        suffix.push_str(key);
+        if value != "true" {
+            suffix.push('-');
+            suffix.push_str(value);
+        }
+    }
+    Some(value)
+}
+
+/// ECMA-402 `ResolveLocale` with the VM's default from `AVAILABLE_LOCALES`.
 /// `relevant_keys`: slice of `(u_key, override_opt, validator)`.
 pub(crate) fn resolve_locale(
+    default_locale: &str,
     requested: &[String],
     relevant_keys: &[(&'static str, Option<&str>, fn(&str) -> bool)],
 ) -> ResolvedLocale {
-    let mut matched_data = "en-US";
-    let mut matched_tag = "";
-    for req in requested {
-        if let Some(avail) = best_available_locale(req) {
-            matched_data = avail;
-            matched_tag = req.as_str();
-            break;
-        }
-    }
-    let mut resolved_ext: Vec<(&'static str, String)> = Vec::new();
+    let (matched_data, parsed) = match_requested(default_locale, requested);
+    let mut resolved_ext = Vec::new();
     let mut suffix = String::new();
-    let parsed_req = if !matched_tag.is_empty() { ParsedLocale::parse(matched_tag) } else { None };
-    for &(key, opt_override, is_valid) in relevant_keys {
-        let from_tag = parsed_req.as_ref().and_then(|p| p.u_keyword(key)).filter(|v| {
-            let check = if v.is_empty() { "true" } else { *v };
-            is_valid(check)
-        });
-        let tag_val = from_tag.map(|v| if v.is_empty() { "true" } else { v });
-        if let Some(ov) = opt_override {
-            resolved_ext.push((key, ov.to_string()));
-            // Only append to `locale` if it came from the tag AND matches the final value
-            if tag_val == Some(ov) {
-                suffix.push('-');
-                suffix.push_str(key);
-                if ov != "true" {
-                    suffix.push('-');
-                    suffix.push_str(ov);
-                }
-            }
-        } else if let Some(tv) = tag_val {
-            resolved_ext.push((key, tv.to_string()));
-            suffix.push('-');
-            suffix.push_str(key);
-            if tv != "true" {
-                suffix.push('-');
-                suffix.push_str(tv);
-            }
+    for &(key, option, is_valid) in relevant_keys {
+        let tagged = parsed.as_ref()
+            .and_then(|p| p.u_keyword(key))
+            .map(|v| if v.is_empty() { "true" } else { v })
+            .filter(|v| is_valid(v));
+        if let Some(value) = resolve_keyword(&mut suffix, key, tagged, option) {
+            resolved_ext.push((key, value.to_owned()));
         }
     }
-    let locale = if suffix.is_empty() {
-        matched_data.to_string()
-    } else {
-        format!("{matched_data}-u{suffix}")
-    };
+    let locale = matched_data.to_owned() + &suffix;
     ResolvedLocale { data_locale: matched_data.to_string(), locale, ext: resolved_ext }
+}
+
+/// `resolve_locale` for the services that format: they know Norwegian Bokmål without its region.
+pub(crate) fn resolve_formatter_locale(
+    default_locale: &str,
+    requested: &[String],
+    relevant_keys: &[(&'static str, Option<&str>, fn(&str) -> bool)],
+) -> ResolvedLocale {
+    let mut resolved = resolve_locale(default_locale, requested, relevant_keys);
+    if resolved.data_locale == "nb-NO" {
+        resolved.locale.replace_range(..resolved.data_locale.len(), "nb");
+        resolved.data_locale.truncate(2);
+    }
+    resolved
 }
 
 /// `LookupSupportedLocales`: keeps requested tags whose base matches an available locale.
@@ -816,5 +845,3 @@ pub(crate) fn supported_locales(requested: &[String]) -> Vec<String> {
         .cloned()
         .collect()
 }
-
-pub(crate) const _LOCALE_KIND_CHECK: usize = LOCALE_KIND;

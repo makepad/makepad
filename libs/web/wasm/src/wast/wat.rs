@@ -4,7 +4,7 @@
 //! validation failures are encoded as written so that `compile` (decode + validate) judges
 //! them. Only text-level errors (syntax, unknown names, inline type mismatches, misplaced
 //! imports, out-of-range literals) are reported here as malformed. Proposals the encoder does
-//! not implement (GC type definitions, exceptions, threads) are reported as unsupported.
+//! not implement (e.g. threads) are reported as unsupported.
 
 use super::instr::Body;
 use super::lexer::{Atom, Sexpr};
@@ -48,7 +48,7 @@ impl Features {
     fn note_vt(&mut self, vt: Vt) {
         match vt {
             Vt::Ref(true, Heap::Abs(0x70 | 0x6f)) | Vt::Num(_) => {}
-            Vt::Ref(true, Heap::Abs(0x69 | 0x74)) => self.add("exceptions"),
+            Vt::Ref(_, Heap::Abs(0x69 | 0x74)) => self.add("exceptions"),
             Vt::Ref(_, Heap::Abs(0x70 | 0x6f | 0x73 | 0x72)) | Vt::Ref(_, Heap::Idx(_)) => self.add("function-references"),
             Vt::Ref(..) => self.add("gc"),
         }
@@ -68,6 +68,33 @@ impl Space {
         }
         self.count += 1;
         Ok(idx)
+    }
+    /// Reserve an index after reading `$id? (export "n")* (import "m" "n")?`.
+    /// Inline exports name the next index in this space, including on imports.
+    fn header(&mut self, items: &[Sexpr], kind: u8, exports: &mut Vec<Export<'_>>)
+        -> R<(u32, Option<(Vec<u8>, Vec<u8>)>, usize)>
+    {
+        let mut i = 1;
+        let name = items.get(1).and_then(Sexpr::id);
+        if name.is_some() { i += 1; }
+        let mut import = None;
+        loop {
+            let Some(list) = items.get(i).and_then(Sexpr::list) else { break };
+            match items[i].head() {
+                Some("export") if import.is_none() => {
+                    if list.len() != 2 { return malformed("unexpected token in inline export"); }
+                    let export = utf8_name(string_at(list, 1)?)?;
+                    exports.push((export, kind, Target::Idx(self.count)));
+                }
+                Some("import") if import.is_none() => {
+                    if list.len() != 3 { return malformed("unexpected token in inline import"); }
+                    import = Some((utf8_name(string_at(list, 1)?)?, utf8_name(string_at(list, 2)?)?));
+                }
+                _ => break,
+            }
+            i += 1;
+        }
+        Ok((self.add(name)?, import, i))
     }
     pub fn resolve(&self, s: Option<&Sexpr>) -> R<u32> {
         match s {
@@ -94,20 +121,93 @@ pub fn is_index(s: Option<&Sexpr>) -> bool {
     }
 }
 
-pub struct Types { pub sigs: Vec<Option<Sig>>, pub space: Space, pub explicit: usize }
+/// Packed storage codes are allowed only in aggregate fields.
+struct Field { storage: Vt, mutable: bool }
+impl Field {
+    fn parse(s: &Sexpr, types: &Space, feats: &mut Features) -> R<Self> {
+        let mutable = s.is("mut");
+        let storage = if mutable {
+            let list = s.list().unwrap();
+            if list.len() != 2 { return malformed("expected storage type after mut"); }
+            &list[1]
+        } else { s };
+        let storage = match storage.word() {
+            Some("i8") => Vt::Num(0x78),
+            Some("i16") => Vt::Num(0x77),
+            _ => valtype(storage, types, feats)?,
+        };
+        Ok(Self { storage, mutable })
+    }
+
+    fn encode(&self, out: &mut Vec<u8>) {
+        self.storage.encode(out);
+        out.push(u8::from(self.mutable));
+    }
+}
+
+enum Composite { Func(Sig), Struct(Vec<Field>, Space), Array(Field) }
+struct TypeDef { is_final: bool, supers: Vec<u32>, body: Composite }
+impl TypeDef {
+    fn signature(&self) -> Option<&Sig> {
+        if let Composite::Func(sig) = &self.body { Some(sig) } else { None }
+    }
+
+    fn encode(&self, out: &mut Vec<u8>) {
+        if !self.is_final || !self.supers.is_empty() {
+            out.push(if self.is_final { 0x4f } else { 0x50 });
+            uleb(out, self.supers.len() as u64);
+            for &idx in &self.supers { uleb(out, u64::from(idx)); }
+        }
+        match &self.body {
+            Composite::Func(sig) => {
+                out.push(0x60);
+                uleb(out, sig.params.len() as u64);
+                for t in &sig.params { t.encode(out); }
+                uleb(out, sig.results.len() as u64);
+                for t in &sig.results { t.encode(out); }
+            }
+            Composite::Struct(fields, _) => {
+                out.push(0x5f);
+                uleb(out, fields.len() as u64);
+                for f in fields { f.encode(out); }
+            }
+            Composite::Array(field) => { out.push(0x5e); field.encode(out); }
+        }
+    }
+}
+
+/// Type indices count individual definitions, while the binary section counts groups.
+struct TypeGroup { members: std::ops::Range<usize>, explicit_rec: bool }
+pub struct Types { defs: Vec<TypeDef>, groups: Vec<TypeGroup>, pub space: Space, explicit: usize }
 impl Types {
-    /// The smallest index of a function type equal to `sig`, appending one if none exists.
+    /// Implicit function types are final, have no parents and form singleton groups.
     pub fn implicit(&mut self, sig: Sig) -> u32 {
-        if let Some(i) = self.sigs.iter().position(|s| s.as_ref() == Some(&sig)) { return i as u32; }
-        self.sigs.push(Some(sig));
+        for g in &self.groups {
+            if g.members.len() != 1 { continue; }
+            let def = &self.defs[g.members.start];
+            if def.is_final && def.supers.is_empty() && def.signature() == Some(&sig) {
+                return g.members.start as u32;
+            }
+        }
+        let i = self.defs.len();
+        self.groups.push(TypeGroup { members: i..i + 1, explicit_rec: false });
+        self.defs.push(TypeDef { is_final: true, supers: vec![], body: Composite::Func(sig) });
         self.space.count += 1;
-        (self.sigs.len() - 1) as u32
+        i as u32
+    }
+
+    pub fn field(&self, ty: u32, at: Option<&Sexpr>) -> R<u32> {
+        // Numeric indices, including out-of-bounds ones, are checked by the validator.
+        match self.defs.get(ty as usize).map(|d| &d.body) {
+            Some(Composite::Struct(_, names)) => names.resolve(at),
+            _ => Space::new("field").resolve(at),
+        }
     }
 }
 
 pub struct Spaces {
     pub funcs: Space, pub tables: Space, pub mems: Space, pub globals: Space,
-    pub elems: Space, pub datas: Space,
+    pub elems: Space, pub datas: Space, pub tags: Space,
 }
 
 pub fn valtype(s: &Sexpr, types: &Space, feats: &mut Features) -> R<Vt> {
@@ -149,6 +249,14 @@ pub fn heap_type(s: &Sexpr, types: &Space) -> R<Heap> {
     malformed(format!("unexpected token {}", s.describe()))
 }
 
+pub fn reference(s: Option<&Sexpr>, types: &Space, feats: &mut Features) -> R<(bool, Heap)> {
+    let Some(s) = s else { return malformed("missing reference type") };
+    match valtype(s, types, feats)? {
+        Vt::Ref(nullable, heap) => Ok((nullable, heap)),
+        _ => malformed(format!("unexpected token {}", s.describe())),
+    }
+}
+
 /// A parsed `(type x)? (param ...)* (result ...)*` with the parameter names.
 pub struct TypeUse { pub idx: Option<u32>, pub sig: Sig, pub names: Vec<Option<String>>, pub inline: bool }
 
@@ -184,12 +292,12 @@ impl TypeUse {
     pub fn resolve(mut self, types: &mut Types) -> R<(u32, Sig, Vec<Option<String>>)> {
         match self.idx {
             Some(idx) => {
-                let declared = types.sigs.get(idx as usize).cloned().flatten();
+                let declared = types.defs.get(idx as usize).and_then(TypeDef::signature);
                 if self.inline {
                     if idx as usize >= types.explicit { return malformed("unknown type"); }
-                    if declared.as_ref().is_some_and(|d| *d != self.sig) { return malformed("inline function type"); }
+                    if declared != Some(&self.sig) { return malformed("inline function type"); }
                 } else {
-                    self.sig = declared.unwrap_or_default();
+                    self.sig = declared.cloned().unwrap_or_default();
                     self.names = vec![None; self.sig.params.len()];
                 }
                 Ok((idx, self.sig, self.names))
@@ -223,13 +331,14 @@ struct TableTy { limits: Limits, elem: Vt }
 #[derive(Clone, Copy)]
 struct GlobalTy { vt: Vt, mutable: bool }
 
-enum ImportDesc { Func(usize), Table(TableTy), Mem(Limits), Global(GlobalTy) }
+enum ImportDesc { Func(u32), Table(TableTy), Mem(Limits), Global(GlobalTy), Tag(u32) }
 struct Import { module: Vec<u8>, name: Vec<u8>, desc: ImportDesc }
 
-struct Func<'a> { items: &'a [Sexpr], import: bool, ty: u32, names: Vec<Option<String>>, body: usize }
+struct Func<'a> { items: &'a [Sexpr], ty: u32, names: Vec<Option<String>> }
 
 #[derive(Clone, Copy)]
 enum Target<'a> { Idx(u32), Ref(&'a Sexpr), Default }
+type Export<'a> = (Vec<u8>, u8, Target<'a>);
 enum Offset<'a> { Expr(&'a [Sexpr]), Zero(bool) }
 enum Mode<'a> { Passive, Declare, Active(Target<'a>, Offset<'a>) }
 enum Items<'a> { Funcs(Vec<&'a Sexpr>), Exprs(Vec<&'a [Sexpr]>) }
@@ -247,8 +356,9 @@ struct Module<'a> {
     funcs: Vec<Func<'a>>,
     tables: Vec<(TableTy, Option<&'a [Sexpr]>)>,
     mems: Vec<Limits>,
+    tags: Vec<u32>,
     globals: Vec<(GlobalTy, &'a [Sexpr])>,
-    exports: Vec<(Vec<u8>, u8, Target<'a>)>,
+    exports: Vec<Export<'a>>,
     start: Option<&'a Sexpr>,
     elems: Vec<Elem<'a>>,
     datas: Vec<Data<'a>>,
@@ -260,90 +370,99 @@ struct Module<'a> {
 /// Encodes the fields of a text module (the items after `module` and its optional name).
 pub fn encode_module(fields: &[Sexpr]) -> R<Encoded> {
     let mut m = Module {
-        types: Types { sigs: vec![], space: Space::new("type"), explicit: 0 },
+        types: Types { defs: vec![], groups: vec![], space: Space::new("type"), explicit: 0 },
         sp: Spaces { funcs: Space::new("function"), tables: Space::new("table"), mems: Space::new("memory"),
-            globals: Space::new("global"), elems: Space::new("elem segment"), datas: Space::new("data segment") },
-        feats: Features::default(), imports: vec![], funcs: vec![], tables: vec![], mems: vec![], globals: vec![],
+            globals: Space::new("global"), elems: Space::new("elem segment"), datas: Space::new("data segment"), tags: Space::new("tag") },
+        feats: Features::default(), imports: vec![], funcs: vec![], tables: vec![], mems: vec![], tags: vec![], globals: vec![],
         exports: vec![], start: None, elems: vec![], datas: vec![], defined: None, names_data: false,
     };
     // Type names first: any field may refer to a type defined later.
     for field in fields {
         let Some(items) = field.list() else { return malformed(format!("unexpected token {}", field.describe())) };
-        match field.head() {
-            Some("type") => {
-                let name = items.get(1).and_then(Sexpr::id);
-                m.types.space.add(name)?;
-                m.types.sigs.push(None);
-            }
-            Some("rec") => return unsupported("gc: recursive type groups"),
-            _ => {}
+        let defs = match field.head() {
+            Some("type") => std::slice::from_ref(field),
+            Some("rec") => { m.feats.add("gc"); &items[1..] }
+            _ => continue,
+        };
+        let start = m.types.space.count as usize;
+        for def in defs {
+            if !def.is("type") { return malformed("expected type in recursive group"); }
+            m.types.space.add(def.list().unwrap().get(1).and_then(Sexpr::id))?;
         }
+        m.types.groups.push(TypeGroup { members: start..start + defs.len(), explicit_rec: field.is("rec") });
     }
-    m.types.explicit = m.types.sigs.len();
-    let mut type_index = 0;
+    m.types.explicit = m.types.space.count as usize;
     for field in fields {
         let items = field.list().unwrap();
         match field.head() {
-            Some("type") => { m.type_def(items, type_index)?; type_index += 1; }
-            Some(head) => m.field(head, items)?,
-            None => return malformed(format!("unexpected token {}", field.describe())),
+            Some("type") => m.type_def(items)?,
+            Some("rec") => for def in &items[1..] { m.type_def(def.list().unwrap())?; },
+            _ => {}
         }
     }
-    // Function type uses: explicit types are all known, so implicit ones may now be appended.
-    for f in &mut m.funcs {
-        let mut i = 0;
-        let tu = typeuse(f.items, &mut i, &m.types.space, true, &mut m.feats)?;
-        let (ty, _, names) = tu.resolve(&mut m.types)?;
-        f.ty = ty;
-        f.names = names;
-        f.body = i;
-        if f.import && i != f.items.len() { return malformed("unexpected token in imported function"); }
+    // Resolve function and tag signatures in field order after all explicit types.
+    for field in fields {
+        match field.head() {
+            Some("type" | "rec") => {}
+            Some(head) => m.field(head, field.list().unwrap())?,
+            None => return malformed(format!("unexpected token {}", field.describe())),
+        }
     }
     m.encode()
 }
 
 impl<'a> Module<'a> {
-    fn type_def(&mut self, items: &'a [Sexpr], index: usize) -> R<()> {
+    fn type_def(&mut self, items: &'a [Sexpr]) -> R<()> {
         let at = if items.get(1).and_then(Sexpr::id).is_some() { 2 } else { 1 };
-        let Some(def) = items.get(at) else { return malformed("missing type definition") };
+        let Some(mut def) = items.get(at) else { return malformed("missing type definition") };
         if items.len() != at + 1 { return malformed("unexpected token in type definition"); }
-        match def.head() {
+        let mut is_final = true;
+        let mut supers = vec![];
+        if def.is("sub") {
+            self.feats.add("gc");
+            let list = def.list().unwrap();
+            is_final = list.get(1).and_then(Sexpr::word) == Some("final");
+            let mut i = if is_final { 2 } else { 1 };
+            while is_index(list.get(i)) {
+                supers.push(self.types.space.resolve(list.get(i))?);
+                i += 1;
+            }
+            if list.len() != i + 1 { return malformed("expected composite type in sub"); }
+            def = &list[i];
+        }
+        let Some(list) = def.list() else { return malformed("expected composite type") };
+        let body = match def.head() {
             Some("func") => {
-                let list = def.list().unwrap();
                 let mut i = 1;
                 let tu = typeuse(list, &mut i, &self.types.space, true, &mut self.feats)?;
                 if tu.idx.is_some() || i != list.len() { return malformed("unexpected token in function type"); }
-                self.types.sigs[index] = Some(tu.sig);
-                Ok(())
+                Composite::Func(tu.sig)
             }
-            Some("sub" | "struct" | "array") => unsupported("gc: type definition"),
-            _ => malformed("unexpected token in type definition"),
-        }
-    }
-
-    /// Reads `$id? (export "n")* (import "m" "n")?`; returns the index of the next item.
-    fn header(&mut self, items: &'a [Sexpr]) -> R<(Option<&'a str>, Vec<Vec<u8>>, Option<(Vec<u8>, Vec<u8>)>, usize)> {
-        let mut i = 1;
-        let name = items.get(1).and_then(Sexpr::id);
-        if name.is_some() { i += 1; }
-        let mut exports = vec![];
-        let mut import = None;
-        loop {
-            let Some(list) = items.get(i).and_then(Sexpr::list) else { break };
-            match items[i].head() {
-                Some("export") if import.is_none() => {
-                    if list.len() != 2 { return malformed("unexpected token in inline export"); }
-                    exports.push(utf8_name(string_at(list, 1)?)?);
+            Some("struct") => {
+                self.feats.add("gc");
+                let mut fields = vec![];
+                let mut names = Space::new("field");
+                for field in &list[1..] {
+                    if !field.is("field") { return malformed("expected field in struct"); }
+                    let group = field.list().unwrap();
+                    let name = group.get(1).and_then(Sexpr::id);
+                    if name.is_some() && group.len() != 3 { return malformed("expected one named field type"); }
+                    for ty in &group[1 + usize::from(name.is_some())..] {
+                        names.add(name)?;
+                        fields.push(Field::parse(ty, &self.types.space, &mut self.feats)?);
+                    }
                 }
-                Some("import") if import.is_none() => {
-                    if list.len() != 3 { return malformed("unexpected token in inline import"); }
-                    import = Some((utf8_name(string_at(list, 1)?)?, utf8_name(string_at(list, 2)?)?));
-                }
-                _ => break,
+                Composite::Struct(fields, names)
             }
-            i += 1;
-        }
-        Ok((name, exports, import, i))
+            Some("array") => {
+                self.feats.add("gc");
+                if list.len() != 2 { return malformed("expected one array field type"); }
+                Composite::Array(Field::parse(&list[1], &self.types.space, &mut self.feats)?)
+            }
+            _ => return malformed("unexpected token in type definition"),
+        };
+        self.types.defs.push(TypeDef { is_final, supers, body });
+        Ok(())
     }
 
     fn import_allowed(&self) -> R<()> {
@@ -383,36 +502,52 @@ impl<'a> Module<'a> {
     }
 
     fn reftype(&mut self, s: Option<&Sexpr>) -> R<Vt> {
-        let Some(s) = s else { return malformed("missing reference type") };
-        match valtype(s, &self.types.space, &mut self.feats)? {
-            vt @ Vt::Ref(..) => Ok(vt),
-            _ => malformed(format!("unexpected token {}", s.describe())),
-        }
+        let (nullable, heap) = reference(s, &self.types.space, &mut self.feats)?;
+        Ok(Vt::Ref(nullable, heap))
+    }
+
+    fn signature(&mut self, items: &[Sexpr], tag: bool) -> R<u32> {
+        if tag { self.feats.add("exceptions"); }
+        let mut i = 0;
+        let tu = typeuse(items, &mut i, &self.types.space, !tag, &mut self.feats)?;
+        if i != items.len() { return malformed("unexpected token after signature"); }
+        Ok(tu.resolve(&mut self.types)?.0)
     }
 
     fn field(&mut self, head: &str, items: &'a [Sexpr]) -> R<()> {
         match head {
             "import" => self.import(items),
             "func" => {
-                let (name, exports, import, i) = self.header(items)?;
-                let idx = self.sp.funcs.add(name)?;
-                for e in exports { self.exports.push((e, 0, Target::Idx(idx))); }
-                let is_import = import.is_some();
+                let (_, import, i) = self.sp.funcs.header(items, 0, &mut self.exports)?;
                 if let Some((module, name)) = import {
                     self.import_allowed()?;
-                    self.imports.push(Import { module, name, desc: ImportDesc::Func(self.funcs.len()) });
+                    let ty = self.signature(&items[i..], false)?;
+                    self.imports.push(Import { module, name, desc: ImportDesc::Func(ty) });
                 } else {
                     self.defined = Some("function");
+                    let mut body = i;
+                    let tu = typeuse(items, &mut body, &self.types.space, true, &mut self.feats)?;
+                    let (ty, _, names) = tu.resolve(&mut self.types)?;
+                    self.funcs.push(Func { items: &items[body..], ty, names });
                 }
-                self.funcs.push(Func { items: &items[i..], import: is_import, ty: 0, names: vec![], body: 0 });
+                Ok(())
+            }
+            "tag" => {
+                let (_, import, i) = self.sp.tags.header(items, 4, &mut self.exports)?;
+                let ty = self.signature(&items[i..], true)?;
+                if let Some((module, name)) = import {
+                    self.import_allowed()?;
+                    self.imports.push(Import { module, name, desc: ImportDesc::Tag(ty) });
+                } else {
+                    self.defined = Some("tag");
+                    self.tags.push(ty);
+                }
                 Ok(())
             }
             "table" => self.table(items),
             "memory" => self.memory(items),
             "global" => {
-                let (name, exports, import, mut i) = self.header(items)?;
-                let idx = self.sp.globals.add(name)?;
-                for e in exports { self.exports.push((e, 3, Target::Idx(idx))); }
+                let (_, import, mut i) = self.sp.globals.header(items, 3, &mut self.exports)?;
                 let ty = self.global_type(items.get(i))?;
                 i += 1;
                 if let Some((module, name)) = import {
@@ -430,7 +565,7 @@ impl<'a> Module<'a> {
                 let name = utf8_name(string_at(items, 1)?)?;
                 let kind = match items[2].head() {
                     Some("func") => 0, Some("table") => 1, Some("memory") => 2, Some("global") => 3,
-                    Some("tag") => return unsupported("exceptions: tag export"),
+                    Some("tag") => { self.feats.add("exceptions"); 4 }
                     _ => return malformed("unexpected token in export"),
                 };
                 let target = items[2].list().unwrap();
@@ -446,7 +581,6 @@ impl<'a> Module<'a> {
             }
             "elem" => self.elem(items),
             "data" => self.data(items),
-            "tag" => unsupported("exceptions: tag"),
             other => malformed(format!("unexpected token {other}")),
         }
     }
@@ -473,8 +607,7 @@ impl<'a> Module<'a> {
         let desc = match desc.head() {
             Some("func") => {
                 self.sp.funcs.add(id)?;
-                self.funcs.push(Func { items: &list[i..], import: true, ty: 0, names: vec![], body: 0 });
-                ImportDesc::Func(self.funcs.len() - 1)
+                ImportDesc::Func(self.signature(&list[i..], false)?)
             }
             Some("table") => {
                 self.sp.tables.add(id)?;
@@ -497,7 +630,10 @@ impl<'a> Module<'a> {
                 if i + 1 != list.len() { return malformed("unexpected token in global import"); }
                 ImportDesc::Global(ty)
             }
-            Some("tag") => return unsupported("exceptions: tag import"),
+            Some("tag") => {
+                self.sp.tags.add(id)?;
+                ImportDesc::Tag(self.signature(&list[i..], true)?)
+            }
             _ => return malformed("unexpected token in import"),
         };
         self.imports.push(Import { module, name, desc });
@@ -510,9 +646,7 @@ impl<'a> Module<'a> {
     }
 
     fn table(&mut self, items: &'a [Sexpr]) -> R<()> {
-        let (name, exports, import, mut i) = self.header(items)?;
-        let idx = self.sp.tables.add(name)?;
-        for e in exports { self.exports.push((e, 1, Target::Idx(idx))); }
+        let (idx, import, mut i) = self.sp.tables.header(items, 1, &mut self.exports)?;
         let is64 = self.index_type(items, &mut i);
         if import.is_none() { self.defined = Some("table"); }
         if let Some(elem_list) = items.get(i + 1).filter(|s| s.is("elem")).and_then(Sexpr::list) {
@@ -544,9 +678,7 @@ impl<'a> Module<'a> {
     }
 
     fn memory(&mut self, items: &'a [Sexpr]) -> R<()> {
-        let (name, exports, import, mut i) = self.header(items)?;
-        let idx = self.sp.mems.add(name)?;
-        for e in exports { self.exports.push((e, 2, Target::Idx(idx))); }
+        let (idx, import, mut i) = self.sp.mems.header(items, 2, &mut self.exports)?;
         let is64 = self.index_type(items, &mut i);
         if let Some(data) = items.get(i).filter(|s| s.is("data")).and_then(Sexpr::list) {
             if import.is_some() || i + 1 != items.len() { return malformed("unexpected token in memory"); }
@@ -690,133 +822,101 @@ impl<'a> Module<'a> {
     fn encode(mut self) -> R<Encoded> {
         let mut sections: Vec<(u8, Vec<u8>)> = vec![];
         // Imports.
-        let mut imports = vec![];
-        uleb(&mut imports, self.imports.len() as u64);
-        for imp in &self.imports {
-            name(&mut imports, &imp.module);
-            name(&mut imports, &imp.name);
+        vector_section(&mut sections, 2, &self.imports, |s, imp| {
+            byte_string(s, &imp.module);
+            byte_string(s, &imp.name);
             match &imp.desc {
-                ImportDesc::Func(f) => { imports.push(0); uleb(&mut imports, u64::from(self.funcs[*f].ty)); }
-                ImportDesc::Table(t) => { imports.push(1); t.elem.encode(&mut imports); t.limits.encode(&mut imports); }
-                ImportDesc::Mem(l) => { imports.push(2); l.encode(&mut imports); }
-                ImportDesc::Global(g) => { imports.push(3); g.vt.encode(&mut imports); imports.push(u8::from(g.mutable)); }
+                ImportDesc::Func(ty) => { s.push(0); uleb(s, u64::from(*ty)); }
+                ImportDesc::Table(t) => { s.push(1); t.elem.encode(s); t.limits.encode(s); }
+                ImportDesc::Mem(l) => { s.push(2); l.encode(s); }
+                ImportDesc::Global(g) => { s.push(3); g.vt.encode(s); s.push(u8::from(g.mutable)); }
+                ImportDesc::Tag(ty) => { s.extend([4, 0]); uleb(s, u64::from(*ty)); }
             }
-        }
-        if !self.imports.is_empty() { sections.push((2, imports)); }
+            Ok(())
+        })?;
         // Functions.
-        let defined: Vec<usize> = (0..self.funcs.len()).filter(|&i| !self.funcs[i].import).collect();
-        if !defined.is_empty() {
-            let mut s = vec![];
-            uleb(&mut s, defined.len() as u64);
-            for &f in &defined { uleb(&mut s, u64::from(self.funcs[f].ty)); }
-            sections.push((3, s));
-        }
+        vector_section(&mut sections, 3, &self.funcs, |s, f| {
+            uleb(s, u64::from(f.ty));
+            Ok(())
+        })?;
         // Tables.
-        if !self.tables.is_empty() {
-            let tables = std::mem::take(&mut self.tables);
-            let mut s = vec![];
-            uleb(&mut s, tables.len() as u64);
-            for (ty, init) in &tables {
-                if let Some(init) = init {
-                    s.extend([0x40, 0x00]);
-                    ty.elem.encode(&mut s); ty.limits.encode(&mut s);
-                    let expr = self.const_expr(init)?;
-                    s.extend(expr);
-                } else {
-                    ty.elem.encode(&mut s); ty.limits.encode(&mut s);
-                }
-            }
-            sections.push((4, s));
-        }
-        if !self.mems.is_empty() {
-            let mut s = vec![];
-            uleb(&mut s, self.mems.len() as u64);
-            for l in &self.mems { l.encode(&mut s); }
-            sections.push((5, s));
-        }
+        vector_section(&mut sections, 4, &std::mem::take(&mut self.tables), |s, (ty, init)| {
+            if init.is_some() { s.extend([0x40, 0x00]); }
+            ty.elem.encode(s);
+            ty.limits.encode(s);
+            if let Some(init) = init { s.extend(self.const_expr(init)?); }
+            Ok(())
+        })?;
+        vector_section(&mut sections, 5, &self.mems, |s, limits| {
+            limits.encode(s);
+            Ok(())
+        })?;
         if self.mems.len() + self.imports.iter().filter(|i| matches!(i.desc, ImportDesc::Mem(_))).count() > 1 {
             self.feats.add("multi-memory");
         }
-        if !self.globals.is_empty() {
-            let globals = std::mem::take(&mut self.globals);
-            let mut s = vec![];
-            uleb(&mut s, globals.len() as u64);
-            for (ty, init) in &globals {
-                ty.vt.encode(&mut s); s.push(u8::from(ty.mutable));
-                let expr = self.const_expr(init)?;
-                s.extend(expr);
-            }
-            sections.push((6, s));
-        }
-        if !self.exports.is_empty() {
-            let mut s = vec![];
-            uleb(&mut s, self.exports.len() as u64);
-            for (n, kind, target) in &self.exports {
-                name(&mut s, n);
-                s.push(*kind);
-                let space = match kind { 0 => &self.sp.funcs, 1 => &self.sp.tables, 2 => &self.sp.mems, _ => &self.sp.globals };
-                uleb(&mut s, u64::from(self.target(*target, space)?));
-            }
-            sections.push((7, s));
-        }
+        vector_section(&mut sections, 13, &self.tags, |s, &ty| {
+            s.push(0);
+            uleb(s, u64::from(ty));
+            Ok(())
+        })?;
+        vector_section(&mut sections, 6, &std::mem::take(&mut self.globals), |s, (ty, init)| {
+            ty.vt.encode(s);
+            s.push(u8::from(ty.mutable));
+            s.extend(self.const_expr(init)?);
+            Ok(())
+        })?;
+        vector_section(&mut sections, 7, &self.exports, |s, (name, kind, target)| {
+            byte_string(s, name);
+            s.push(*kind);
+            let space = match kind { 0 => &self.sp.funcs, 1 => &self.sp.tables, 2 => &self.sp.mems,
+                3 => &self.sp.globals, _ => &self.sp.tags };
+            uleb(s, u64::from(self.target(*target, space)?));
+            Ok(())
+        })?;
         if let Some(start) = self.start {
             let mut s = vec![];
             uleb(&mut s, u64::from(self.sp.funcs.resolve(Some(start))?));
             sections.push((8, s));
         }
-        if !self.elems.is_empty() {
-            let elems = std::mem::take(&mut self.elems);
-            let mut s = vec![];
-            uleb(&mut s, elems.len() as u64);
-            for e in &elems { self.encode_elem(e, &mut s)?; }
-            sections.push((9, s));
-        }
+        vector_section(&mut sections, 9, &std::mem::take(&mut self.elems), |s, elem| {
+            self.encode_elem(elem, s)
+        })?;
         // Bodies are encoded before the data count: one that names a data segment requires it.
         let mut code = vec![];
-        uleb(&mut code, defined.len() as u64);
-        for &f in &defined {
-            let body = self.encode_func(f)?;
-            uleb(&mut code, body.len() as u64);
-            code.extend(body);
+        uleb(&mut code, self.funcs.len() as u64);
+        for f in 0..self.funcs.len() {
+            byte_string(&mut code, &self.encode_func(f)?);
         }
         if !self.datas.is_empty() || self.names_data {
             let mut s = vec![];
             uleb(&mut s, self.datas.len() as u64);
             sections.push((12, s));
         }
-        if !defined.is_empty() { sections.push((10, code)); }
-        if !self.datas.is_empty() {
-            let datas = std::mem::take(&mut self.datas);
-            let mut s = vec![];
-            uleb(&mut s, datas.len() as u64);
-            for d in &datas {
-                match &d.mode {
-                    Mode::Active(mem, offset) => {
-                        let idx = self.target(*mem, &self.sp.mems)?;
-                        if idx == 0 { s.push(0); } else { s.push(2); uleb(&mut s, u64::from(idx)); }
-                        let expr = self.offset_expr(offset)?;
-                        s.extend(expr);
-                    }
-                    _ => s.push(1),
+        if !self.funcs.is_empty() { sections.push((10, code)); }
+        vector_section(&mut sections, 11, &std::mem::take(&mut self.datas), |s, data| {
+            match &data.mode {
+                Mode::Active(mem, offset) => {
+                    let idx = self.target(*mem, &self.sp.mems)?;
+                    if idx == 0 { s.push(0); } else { s.push(2); uleb(s, u64::from(idx)); }
+                    s.extend(self.offset_expr(offset)?);
                 }
-                uleb(&mut s, d.bytes.len() as u64);
-                s.extend(&d.bytes);
+                _ => s.push(1),
             }
-            sections.push((11, s));
-        }
+            byte_string(s, &data.bytes);
+            Ok(())
+        })?;
         // The type section goes first but is written last: bodies may append implicit types.
         let mut types = vec![];
-        uleb(&mut types, self.types.sigs.len() as u64);
-        for sig in &self.types.sigs {
-            let sig = sig.clone().unwrap_or_default();
-            types.push(0x60);
-            uleb(&mut types, sig.params.len() as u64);
-            for t in &sig.params { t.encode(&mut types); }
-            uleb(&mut types, sig.results.len() as u64);
-            for t in &sig.results { t.encode(&mut types); }
+        uleb(&mut types, self.types.groups.len() as u64);
+        for group in &self.types.groups {
+            if group.explicit_rec {
+                types.push(0x4e);
+                uleb(&mut types, group.members.len() as u64);
+            }
+            for def in &self.types.defs[group.members.clone()] { def.encode(&mut types); }
         }
         let mut bytes = b"\0asm\x01\0\0\0".to_vec();
-        if !self.types.sigs.is_empty() { section(&mut bytes, 1, &types); }
+        if !self.types.groups.is_empty() { section(&mut bytes, 1, &types); }
         for (id, body) in &sections { section(&mut bytes, *id, body); }
         Ok(Encoded { bytes, features: self.feats.0.iter().copied().collect() })
     }
@@ -862,7 +962,7 @@ impl<'a> Module<'a> {
     fn encode_func(&mut self, f: usize) -> R<Vec<u8>> {
         let func = &self.funcs[f];
         let items = func.items;
-        let mut i = func.body;
+        let mut i = 0;
         let mut locals = Space::new("local");
         for n in func.names.clone() { locals.add(n.as_deref())?; }
         let mut decls: Vec<Vt> = vec![];
@@ -893,10 +993,24 @@ impl<'a> Module<'a> {
     }
 }
 
-fn name(out: &mut Vec<u8>, bytes: &[u8]) { uleb(out, bytes.len() as u64); out.extend_from_slice(bytes); }
+fn byte_string(out: &mut Vec<u8>, bytes: &[u8]) {
+    uleb(out, bytes.len() as u64);
+    out.extend_from_slice(bytes);
+}
+
+/// A vector section is absent when empty, otherwise it begins with the number of entries.
+fn vector_section<T>(sections: &mut Vec<(u8, Vec<u8>)>, id: u8, entries: &[T],
+    mut encode: impl FnMut(&mut Vec<u8>, &T) -> R<()>) -> R<()>
+{
+    if entries.is_empty() { return Ok(()); }
+    let mut body = Vec::new();
+    uleb(&mut body, entries.len() as u64);
+    for entry in entries { encode(&mut body, entry)?; }
+    sections.push((id, body));
+    Ok(())
+}
 
 fn section(out: &mut Vec<u8>, id: u8, body: &[u8]) {
     out.push(id);
-    uleb(out, body.len() as u64);
-    out.extend_from_slice(body);
+    byte_string(out, body);
 }

@@ -1,16 +1,15 @@
-//! `DedicatedWorkerGlobalScope` (HTML §10.2.1): what a worker's realm adds to and takes from the
-//! document realm it is built from.
+//! Dedicated, shared and service worker globals use the common Web API bindings.
 //!
 //! The realm keeps the APIs workers share with windows (`setTimeout`/`setInterval`, `fetch`,
 //! `Headers`/`Request`/`Response`, `AbortController`, `XMLHttpRequest` (synchronous too),
 //! `WebSocket`, `Blob`/`FileReader`, `URL`, `TextEncoder`/`TextDecoder`, `atob`/`btoa`,
 //! `crypto`, `MessageChannel`/`BroadcastChannel`, `console`, `navigator`). It loses the window
-//! and its document, and gains `self.name`, `self.origin`, a `WorkerLocation`, `postMessage`,
-//! `close`, `importScripts` and `FileReaderSync`. The global's prototype chain runs through
-//! `DedicatedWorkerGlobalScope.prototype` and `WorkerGlobalScope.prototype`.
-use crate::js_host::{arg, field, method, with_host, HostClass, WebHost};
+//! and its document, and gains `self.origin`, a `WorkerLocation`, `importScripts` and
+//! `FileReaderSync`. Only the dedicated worker has a global `postMessage` method.
+use crate::blob_js::read_now;
+use crate::js_host::{arg, field, method, with_host, WebHost};
 use crate::messaging_js::{define_interface, illegal, new_proto, transfer_arg};
-use crate::worker_js::{WorkerScope, WorkerType};
+use crate::worker_js::{WorkerKind, WorkerScope, WorkerType};
 use crate::worker_wire::{serialize, WorkerToMain};
 use makepad_js::error::JsResult;
 use makepad_js::vm::Vm;
@@ -22,7 +21,13 @@ use std::sync::Arc;
 /// Window-only globals a worker does not have.
 const WINDOW_ONLY: &[&str] = &[
     "window", "document", "parent", "top", "frames", "frameElement", "opener", "Window", "localStorage",
-    "sessionStorage", "history", "customElements", "alert", "confirm", "prompt", "print", "open",
+    "sessionStorage", "history", "customElements", "alert", "confirm", "prompt", "print", "open", "stop",
+    "focus", "blur", "getSelection", "find", "matchMedia", "scroll", "scrollTo", "scrollBy", "moveTo", "moveBy",
+    "resizeTo", "resizeBy", "requestResize", "external", "External", "ElementInternals", "CustomStateSet",
+    "UserActivation", "locationbar", "menubar", "personalbar", "scrollbars", "statusbar", "toolbar",
+    "Document", "Node", "Element", "HTMLElement", "DocumentFragment", "HTMLDocument", "XMLDocument",
+    "DOMParser", "XMLSerializer", "DOMImplementation", "Text", "Comment", "Range", "Image", "Audio",
+    "MutationObserver", "ResizeObserver", "IntersectionObserver", "getComputedStyle", "postMessage", "close",
 ];
 
 pub(crate) fn install(vm: &mut Vm, h: &mut WebHost, scope: &Arc<WorkerScope>) {
@@ -31,33 +36,43 @@ pub(crate) fn install(vm: &mut Vm, h: &mut WebHost, scope: &Arc<WorkerScope>) {
         let key = vm.atoms.intern(name);
         if !vm.delete_own(global, key) { vm.define_value(global, key, JsValue::UNDEFINED, PropFlags::HIDDEN); }
     }
-    let window_proto = vm.object_proto(global);
-    let wgs = define_interface(vm, h, "WorkerGlobalScope", "EventTarget", illegal);
-    vm.set_object_proto(wgs, window_proto);
-    let dedicated = define_interface(vm, h, "DedicatedWorkerGlobalScope", "WorkerGlobalScope", illegal);
-    vm.set_object_proto(dedicated, Some(wgs));
-    vm.set_object_proto(global, Some(dedicated));
+    let class = match scope.kind {
+        WorkerKind::Dedicated => "DedicatedWorkerGlobalScope",
+        WorkerKind::Shared => "SharedWorkerGlobalScope",
+        WorkerKind::Service => "ServiceWorkerGlobalScope",
+    };
+    define_interface(vm, h, "WorkerGlobalScope", "EventTarget", illegal);
+    let proto = define_interface(vm, h, class, "WorkerGlobalScope", illegal);
+    vm.set_object_proto(global, Some(proto));
     for (key, value) in [("name", scope.name.clone()), ("origin", h.page.origin.to_string())] {
         let v = vm.new_string(&value);
         field(vm, global, key, v);
     }
     field(vm, global, "self", JsValue::from_obj(global));
+    field(vm, global, "isSecureContext", JsValue::from_bool(scope.secure_context));
+    field(vm, global, "crossOriginIsolated", JsValue::from_bool(scope.cross_origin_isolated));
     let location = worker_location(vm, h, &scope.script_url);
     field(vm, global, "location", location);
-    method(vm, global, "postMessage", 1, scope_post);
-    method(vm, global, "close", 0, |cx, _, _| {
-        if let Some(s) = current_scope(cx)? { s.closing.store(true, Ordering::Release); }
-        Ok(JsValue::UNDEFINED)
-    });
+    if scope.kind == WorkerKind::Shared {
+        crate::events_js::event_handlers!(vm, global; "connect");
+    } else if scope.kind == WorkerKind::Dedicated {
+        method(vm, global, "postMessage", 1, scope_post);
+    }
+    if scope.kind != WorkerKind::Service {
+        method(vm, global, "close", 0, |cx, _, _| {
+            if let Some(s) = current_scope(cx)? { s.closing.store(true, Ordering::Release); }
+            Ok(JsValue::UNDEFINED)
+        });
+    }
     method(vm, global, "importScripts", 0, import_scripts);
     let reader = define_interface(vm, h, "FileReaderSync", "", |cx, _, _| {
         let proto = new_proto(cx, "FileReaderSync")?;
         Ok(JsValue::from_obj(cx.vm.alloc_ordinary(Some(proto))))
     });
-    method(vm, reader, "readAsArrayBuffer", 1, |cx, _, a| read_sync(cx, arg(a, 0), 0));
-    method(vm, reader, "readAsText", 1, |cx, _, a| read_sync(cx, arg(a, 0), 1));
-    method(vm, reader, "readAsDataURL", 1, |cx, _, a| read_sync(cx, arg(a, 0), 2));
-    method(vm, reader, "readAsBinaryString", 1, |cx, _, a| read_sync(cx, arg(a, 0), 3));
+    method(vm, reader, "readAsArrayBuffer", 1, |cx, _, a| read_now(cx, arg(a, 0), "buffer", JsValue::UNDEFINED));
+    method(vm, reader, "readAsText", 1, |cx, _, a| read_now(cx, arg(a, 0), "text", arg(a, 1)));
+    method(vm, reader, "readAsDataURL", 1, |cx, _, a| read_now(cx, arg(a, 0), "url", JsValue::UNDEFINED));
+    method(vm, reader, "readAsBinaryString", 1, |cx, _, a| read_now(cx, arg(a, 0), "binary", JsValue::UNDEFINED));
 }
 
 /// A `WorkerLocation`: the script URL's parts, read-only.
@@ -85,6 +100,17 @@ fn current_scope(cx: &mut JsContext) -> JsResult<Option<Arc<WorkerScope>>> {
     with_host(cx, |_, h| Ok(h.config.worker_scope.clone()))
 }
 
+/// Runs script the embedder wrote for a native interface; its functions print as native code.
+pub(crate) fn eval_builtin_classic(cx: &mut JsContext, source: &str, url: &str) -> JsResult<()> {
+    let vm = &mut *cx.vm;
+    let name = vm.heap.alloc_string(url.into());
+    let func = crate::cache_js::compile_builtin_script(vm, source, name)
+        .map_err(|e| vm.throw_error(ErrorKind::SyntaxError, &format!("{} ({url}:{})", e.message, e.line)))?;
+    let script = vm.alloc_script_closure(func);
+    let global = JsValue::from_obj(vm.global);
+    cx.call(JsValue::from_obj(script), global, &[]).map(|_| ())
+}
+
 /// Runs `source` as a classic script in the global scope (the worker's top level, `importScripts`).
 pub(crate) fn eval_classic(cx: &mut JsContext, source: &str, url: &str) -> JsResult<()> {
     let vm = &mut *cx.vm;
@@ -102,7 +128,7 @@ fn scope_post(cx: &mut JsContext, _: JsValue, a: &[JsValue]) -> JsResult<JsValue
     let Some(scope) = current_scope(cx)? else { return Err(cx.vm.type_error("Illegal invocation")) };
     if scope.link.terminate.load(Ordering::Acquire) { return Err(JsException::BudgetExceeded); }
     let transfer = transfer_arg(cx, arg(a, 1))?;
-    let payload = serialize(cx, arg(a, 0), transfer, scope.allow_shared)?;
+    let payload = serialize(cx, arg(a, 0), transfer, scope.cross_origin_isolated)?;
     scope.link.send_to_main(WorkerToMain::Message(payload));
     Ok(JsValue::UNDEFINED)
 }
@@ -131,22 +157,4 @@ fn import_scripts(cx: &mut JsContext, _: JsValue, a: &[JsValue]) -> JsResult<JsV
         eval_classic(cx, &source, &final_url.to_string())?;
     }
     Ok(JsValue::UNDEFINED)
-}
-
-/// `FileReaderSync.readAs*(blob)`: 0 ArrayBuffer, 1 text (UTF-8), 2 data URL, 3 binary string.
-fn read_sync(cx: &mut JsContext, blob: JsValue, how: u8) -> JsResult<JsValue> {
-    let data = with_host(cx, |vm, h| Ok(h.try_id(vm, blob, HostClass::Blob).and_then(|id| h.host_blobs.get(&id).cloned())))?;
-    let Some(data) = data else { return Err(cx.vm.type_error("Failed to read: the argument is not a Blob")) };
-    let bytes = data.slice_bytes();
-    cx.vm.check_alloc(bytes.len().saturating_mul(2))?;
-    Ok(match how {
-        0 => JsValue::from_obj(cx.vm.new_array_buffer(bytes.to_vec())),
-        1 => cx.vm.new_string(&String::from_utf8_lossy(bytes)),
-        2 => {
-            let b64 = makepad_base64::base64_encode(bytes, &makepad_base64::BASE64_STANDARD);
-            let mime = if data.mime.is_empty() { "application/octet-stream" } else { &data.mime };
-            cx.vm.new_string(&format!("data:{mime};base64,{}", String::from_utf8_lossy(&b64)))
-        }
-        _ => cx.vm.new_string(&bytes.iter().map(|&b| b as char).collect::<String>()),
-    })
 }

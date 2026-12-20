@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 use makepad_web_css::{
     AlignItems, AspectRatio, ComputedStyle, ContainerType, Direction, Display, FlexDirection, Float,
     JustifyItems, LengthOrAuto, LengthPercentage, Overflow, Position,
@@ -19,6 +21,71 @@ fn boxes(root: LayoutInputNode) -> impl Fn(u32) -> Rect {
 }
 
 #[test]
+fn shaped_float_wraps_against_the_entire_atomic_inline_height() {
+    use makepad_web_css::{LineHeight, PropId};
+    let float = div(2, |s| {
+        let bs = &mut s.box_style;
+        bs.float = Float::Left;
+        bs.width = LengthOrAuto::px(100.);
+        bs.height = LengthOrAuto::px(100.);
+        bs.margin.top = LengthOrAuto::px(10.);
+        bs.margin.right = LengthOrAuto::px(10.);
+        bs.paint_mut().border_radius[1] = LengthPercentage::Px(40.);
+        let ext = bs.ext.get_or_insert_with(Default::default);
+        ext.set_extra(PropId::ShapeOutside, Some("border-box".into()));
+        ext.set_extra(PropId::CornerTopRightShape, Some("superellipse(0)".into()));
+    }, vec![]);
+    let atomic = |id, w, h| div(id, |s| {
+        s.box_style.display = Display::InlineBlock;
+        s.box_style.width = LengthOrAuto::px(w);
+        s.box_style.height = LengthOrAuto::px(h);
+    }, vec![]);
+    let rect = boxes(div(1, |s| {
+        s.box_style.width = LengthOrAuto::px(160.);
+        Arc::make_mut(&mut s.inherited).line_height = LineHeight::Px(0.);
+    }, vec![float, atomic(3, 160., 10.), atomic(4, 60., 20.), atomic(5, 60., 30.)]));
+    assert_eq!(rect(3), Rect::new(0., 0., 160., 10.));
+    assert_eq!(rect(4), Rect::new(80., 10., 60., 20.));
+    assert_eq!(rect(5), Rect::new(100., 30., 60., 30.));
+}
+
+#[test]
+fn inset_shape_uses_its_own_radii_and_reference_box() {
+    let float = div(2, |s| {
+        let bs = &mut s.box_style;
+        bs.float = Float::Left;
+        bs.width = LengthOrAuto::px(100.);
+        bs.height = LengthOrAuto::px(100.);
+        bs.margin.right = LengthOrAuto::px(20.);
+        bs.ext.get_or_insert_with(Default::default).set_extra(makepad_web_css::PropId::ShapeOutside,
+            Some("inset(10% round 40px) border-box".into()));
+    }, vec![]);
+    let rect = boxes(div(1, |s| {
+        Arc::make_mut(&mut s.inherited).line_height = makepad_web_css::LineHeight::Px(0.);
+    }, vec![float, div(3, |s| {
+        s.box_style.display = Display::InlineBlock;
+        s.box_style.width = LengthOrAuto::px(20.);
+        s.box_style.height = LengthOrAuto::px(26.);
+    }, vec![])]));
+    assert!((rect(3).x - 82.).abs() < 0.01);
+}
+
+#[test]
+fn size_queries_do_not_suppress_table_or_cell_intrinsic_sizes() {
+    for display in [Display::Table, Display::TableCell] {
+        let container = div(1, |s| {
+            s.box_style.display = display;
+            s.box_style.fx_mut().container_type = ContainerType::Size;
+        }, vec![div(2, |s| {
+            s.box_style.width = LengthOrAuto::px(70.);
+            s.box_style.height = LengthOrAuto::px(35.);
+        }, vec![])]);
+        let r = boxes(div(0, |_| {}, vec![container]));
+        assert_eq!((r(1).width, r(1).height), (70., 35.), "{display:?}");
+    }
+}
+
+#[test]
 fn query_containers_isolate_floats_margins_and_intrinsic_sizes() {
     let px = LengthOrAuto::px;
     let float = |id, w, h| {
@@ -34,7 +101,7 @@ fn query_containers_isolate_floats_margins_and_intrinsic_sizes() {
     };
     let inline = div(
         2,
-        |s| s.box_style.container_type = ContainerType::InlineSize,
+        |s| s.box_style.fx_mut().container_type = ContainerType::InlineSize,
         vec![float(3, 10., 50.)],
     );
     let mut kids = vec![float(1, 25., 20.), inline];
@@ -44,7 +111,7 @@ fn query_containers_isolate_floats_margins_and_intrinsic_sizes() {
             id,
             |s| {
                 s.box_style.display = display;
-                s.box_style.container_type = ContainerType::Size;
+                s.box_style.fx_mut().container_type = ContainerType::Size;
                 s.box_style.width = LengthOrAuto::MaxContent;
                 s.box_style.padding.left = LengthPercentage::Px(4.);
                 s.box_style.border_width.top = 2.;
@@ -63,7 +130,7 @@ fn query_containers_isolate_floats_margins_and_intrinsic_sizes() {
         10,
         |s| {
             s.box_style.width = LengthOrAuto::MinContent;
-            s.box_style.container_type = ContainerType::InlineSize;
+            s.box_style.fx_mut().container_type = ContainerType::InlineSize;
         },
         vec![div(
             11,
@@ -105,7 +172,7 @@ fn keywords_ratio_rtl_and_self_collapsing_block() {
             5,
             |s| {
                 s.box_style.width = px(100.0);
-                s.box_style.aspect_ratio = ratio;
+                s.box_style.limits_mut().aspect_ratio = ratio;
             },
             vec![],
         ),
@@ -114,7 +181,7 @@ fn keywords_ratio_rtl_and_self_collapsing_block() {
             6,
             |s| {
                 s.box_style.width = px(40.0);
-                s.box_style.aspect_ratio = ratio;
+                s.box_style.limits_mut().aspect_ratio = ratio;
             },
             words(106),
         ),
@@ -122,7 +189,7 @@ fn keywords_ratio_rtl_and_self_collapsing_block() {
             7,
             |s| {
                 s.box_style.width = px(40.0);
-                s.box_style.aspect_ratio = ratio;
+                s.box_style.limits_mut().aspect_ratio = ratio;
                 s.box_style.overflow_y = Overflow::Hidden;
             },
             words(107),
@@ -191,8 +258,8 @@ fn ratio_transfers_between_axes_for_floats_flex_and_grid() {
                 2,
                 |s| {
                     s.box_style.float = Float::Left;
-                    s.box_style.aspect_ratio = ratio;
-                    s.box_style.min_height = px(25.0);
+                    s.box_style.limits_mut().aspect_ratio = ratio;
+                    s.box_style.limits_mut().min_height = px(25.0);
                 },
                 vec![],
             ),
@@ -200,8 +267,8 @@ fn ratio_transfers_between_axes_for_floats_flex_and_grid() {
                 3,
                 |s| {
                     s.box_style.float = Float::Left;
-                    s.box_style.aspect_ratio = ratio;
-                    s.box_style.max_height = px(15.0);
+                    s.box_style.limits_mut().aspect_ratio = ratio;
+                    s.box_style.limits_mut().max_height = px(15.0);
                 },
                 vec![div(4, |s| s.box_style.width = px(80.0), vec![])],
             ),
@@ -217,7 +284,7 @@ fn ratio_transfers_between_axes_for_floats_flex_and_grid() {
             6,
             |s| {
                 s.box_style.width = px(80.0);
-                s.box_style.aspect_ratio = ratio;
+                s.box_style.limits_mut().aspect_ratio = ratio;
             },
             vec![div(7, |s| s.box_style.height = px(90.0), vec![])],
         )],
@@ -227,9 +294,9 @@ fn ratio_transfers_between_axes_for_floats_flex_and_grid() {
         |s| {
             s.box_style.display = Display::Grid;
             s.box_style.height = px(35.0);
-            s.box_style.justify_items = JustifyItems::Start;
+            s.box_style.grid_mut().justify_items = JustifyItems::Start;
         },
-        vec![div(9, |s| s.box_style.aspect_ratio = ratio, vec![])],
+        vec![div(9, |s| s.box_style.limits_mut().aspect_ratio = ratio, vec![])],
     );
     let block = div(
         10,
@@ -238,16 +305,16 @@ fn ratio_transfers_between_axes_for_floats_flex_and_grid() {
             div(
                 11,
                 |s| {
-                    s.box_style.aspect_ratio = ratio;
-                    s.box_style.min_height = px(30.);
+                    s.box_style.limits_mut().aspect_ratio = ratio;
+                    s.box_style.limits_mut().min_height = px(30.);
                 },
                 vec![],
             ),
             div(
                 12,
                 |s| {
-                    s.box_style.aspect_ratio = ratio;
-                    s.box_style.max_width = px(20.);
+                    s.box_style.limits_mut().aspect_ratio = ratio;
+                    s.box_style.limits_mut().max_width = px(20.);
                 },
                 vec![],
             ),
@@ -263,9 +330,9 @@ fn ratio_transfers_between_axes_for_floats_flex_and_grid() {
             vec![div(
                 id + 1,
                 |s| {
-                    s.box_style.aspect_ratio = ratio;
+                    s.box_style.limits_mut().aspect_ratio = ratio;
                     s.box_style.height = px(80.);
-                    s.box_style.max_height = px(30.);
+                    s.box_style.limits_mut().max_height = px(30.);
                 },
                 vec![div(id + 2, |s| s.box_style.width = px(content), vec![])],
             )],
@@ -278,22 +345,22 @@ fn ratio_transfers_between_axes_for_floats_flex_and_grid() {
                 s.box_style.display = Display::Grid;
                 s.box_style.width = px(100.);
                 s.box_style.height = px(80.);
-                s.box_style.justify_items = justify;
+                s.box_style.grid_mut().justify_items = justify;
                 s.box_style.align_items = align;
             },
-            vec![div(id + 1, |s| s.box_style.aspect_ratio = ratio, vec![])],
+            vec![div(id + 1, |s| s.box_style.limits_mut().aspect_ratio = ratio, vec![])],
         )
     };
     let mut image = div(
         23,
         |s| {
             s.box_style.width = px(90.);
-            s.box_style.aspect_ratio = AspectRatio { auto: true, ..ratio };
+            s.box_style.limits_mut().aspect_ratio = AspectRatio { auto: true, ..ratio };
         },
         vec![],
     );
-    if let LayoutInputNode::Element { intrinsic_size, .. } = &mut image {
-        *intrinsic_size = Some(Size::new(30., 20.));
+    if let LayoutInputNode::Element { replaced, .. } = &mut image {
+        replaced.intrinsic_size = Some(Size::new(30., 20.));
     }
     let r = boxes(div(
         0,
@@ -341,7 +408,7 @@ fn relative_percent_offsets_and_negative_abspos_centering() {
                 id + 1,
                 |s| {
                     s.box_style.position = Position::Relative;
-                    s.box_style.inset.top = half.clone();
+                    s.box_style.pos_mut().inset.top = half.clone();
                     s.box_style.height = px(10.0);
                 },
                 vec![],
@@ -358,8 +425,8 @@ fn relative_percent_offsets_and_negative_abspos_centering() {
             6,
             |s| {
                 s.box_style.position = Position::Absolute;
-                s.box_style.inset.top = px(0.0);
-                s.box_style.inset.bottom = px(0.0);
+                s.box_style.pos_mut().inset.top = px(0.0);
+                s.box_style.pos_mut().inset.bottom = px(0.0);
                 s.box_style.height = px(200.0);
                 s.box_style.margin.top = LengthOrAuto::Auto;
                 s.box_style.margin.bottom = LengthOrAuto::Auto;
@@ -377,17 +444,17 @@ fn relative_percent_offsets_and_negative_abspos_centering() {
 fn out_of_flow_boxes_keep_the_nearest_stacking_context() {
     let negative = |s: &mut ComputedStyle| {
         s.box_style.position = Position::Absolute;
-        s.box_style.z_index = Some(-1);
+        s.box_style.pos_mut().z_index = Some(-1);
     };
     let opacity = div(
         2,
         |s| {
-            s.box_style.opacity = 0.999;
+            s.box_style.fx_mut().opacity = 0.999;
             s.box_style.display = Display::Grid;
         },
         vec![
             div(3, negative, vec![]),
-            div(4, |s| s.box_style.z_index = Some(0), vec![div(5, negative, vec![])]),
+            div(4, |s| s.box_style.pos_mut().z_index = Some(0), vec![div(5, negative, vec![])]),
             div(
                 6,
                 |s| s.box_style.position = Position::Absolute,
@@ -401,7 +468,7 @@ fn out_of_flow_boxes_keep_the_nearest_stacking_context() {
             id,
             |s| {
                 let bs = &mut s.box_style;
-                let ops = if backdrop { &mut bs.backdrop_filter } else { &mut bs.filter };
+                let ops = if backdrop { &mut bs.fx_mut().backdrop_filter } else { &mut bs.fx_mut().filter };
                 ops.push(makepad_web_css::Filter::Blur(1.0));
                 bs.margin.left = LengthOrAuto::px(30.0);
                 bs.border_width.left = 4.0;
@@ -414,7 +481,7 @@ fn out_of_flow_boxes_keep_the_nearest_stacking_context() {
                         id + 1 + i as u32,
                         |s| {
                             s.box_style.position = pos;
-                            s.box_style.inset.left = LengthOrAuto::px(2.0);
+                            s.box_style.pos_mut().inset.left = LengthOrAuto::px(2.0);
                         },
                         vec![],
                     )
@@ -428,7 +495,7 @@ fn out_of_flow_boxes_keep_the_nearest_stacking_context() {
         &mut FixedTextMeasurer,
     );
     let idx = |id| tree.index_of(LayoutNodeId(id)).unwrap();
-    let parents = |id| (tree.nodes[idx(id)].parent, tree.nodes[idx(id)].stacking_parent);
+    let parents = |id| (tree.nodes[idx(id)].parent, tree.nodes[idx(id)].stacking_parent());
     assert_eq!(parents(3), (Some(idx(1)), Some(idx(2))), "opacity supplies the stacking parent");
     assert_eq!(parents(5), (Some(idx(1)), Some(idx(4))), "the static grid item's nearer context wins");
     assert_eq!(parents(7), (Some(idx(0)), Some(idx(2))), "fixed descendant crosses the positioned ancestors");

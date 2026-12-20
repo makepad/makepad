@@ -1,7 +1,11 @@
-//! Suspension closes live upvalues and rebases exception handlers. Resumption
-//! restores the current values of captured bindings, including writes by escaped closures.
+//! Suspension saves the frame's registers and closes live upvalues; the
+//! function's static handler table needs no rebasing. Resumption restores
+//! the current values of captured bindings, including writes by escaped
+//! closures, and delivers the resumption value to the register the
+//! suspending instruction named.
 use super::*;
 use crate::builtins::iterator::result;
+use crate::reg_bytecode::{find_handler, suspend, NO_REG};
 use crate::gc::GcTracer;
 use std::collections::VecDeque;
 
@@ -35,8 +39,10 @@ pub struct SuspendedFrame {
     pc: u32,
     this_val: JsValue,
     new_target: JsValue,
+    /// The frame's registers.
     stack: Vec<JsValue>,
-    try_stack: Vec<TryEntry>,
+    /// The register that receives the resumption value.
+    ret_reg: u16,
     args: Option<Vec<JsValue>>,
     captured_slots: Vec<(usize, UpvalueId)>,
 }
@@ -44,7 +50,6 @@ impl SuspendedFrame {
     pub(crate) fn bytes(&self) -> usize {
         self.stack.len() * 8
             + self.args.as_ref().map_or(0, |a| 8 * a.len())
-            + self.try_stack.len() * std::mem::size_of::<TryEntry>()
             + self.captured_slots.len() * std::mem::size_of::<(usize, UpvalueId)>()
     }
     pub(crate) fn trace(&self, t: &mut GcTracer) {
@@ -104,10 +109,6 @@ impl Vm {
             captured_slots.push((slot - base, id));
         }
         captured_slots.reverse();
-        let mut try_stack = self.try_stack.split_off(f.try_base as usize);
-        for h in &mut try_stack {
-            h.stack_len -= f.base;
-        }
         let args = if f.args_start != u32::MAX {
             let saved = self.saved_args.split_off(f.args_start as usize);
             debug_assert_eq!(saved.len(), f.args_len as usize);
@@ -119,10 +120,10 @@ impl Vm {
             func: f.func,
             closure: f.closure,
             pc: f.pc,
-            this_val: f.this_val,
+            this_val: self.stack[base - 1],
             new_target: f.new_target,
             stack: self.stack.split_off(base),
-            try_stack,
+            ret_reg: f.ret_reg,
             args,
             captured_slots,
         };
@@ -143,11 +144,6 @@ impl Vm {
             self.heap.set_upvalue(id, Upvalue::Open(base + rel));
             self.open_upvalues.push((base + rel, id));
         }
-        let try_base = self.try_stack.len() as u32;
-        for mut h in sf.try_stack {
-            h.stack_len += base as u32;
-            self.try_stack.push(h);
-        }
         let (args_start, args_len) = match sf.args {
             Some(a) => {
                 let s = self.saved_args.len() as u32;
@@ -167,12 +163,13 @@ impl Vm {
             closure: sf.closure,
             caller_realm,
             is_construct: false,
+            native_retired: false,
             pc: sf.pc,
             base: base as u32,
-            try_base,
+            frame_size: (self.stack.len() - base) as u16,
+            ret_reg: sf.ret_reg,
             args_start,
             args_len,
-            this_val: sf.this_val,
             new_target: sf.new_target,
         });
         Ok(())
@@ -185,16 +182,16 @@ impl JsContext<'_> {
         let no = self.vm.helper(ObjectKind::AsyncResume { target, is_reject: true }, 1);
         self.await_handlers(p, yes, Some(no));
     }
-    pub(super) fn suspend_op(&mut self, op: Op) -> JsResult<JsValue> {
-        let mark = self.root_mark();
-        let result = self.do_suspend(op);
-        self.root_reset(mark);
-        result
+    /// Suspends the running frame (`suspend::*` `sub`) with `value`; the
+    /// frame's `ret_reg` names the register its resumption value goes to.
+    /// Returns what the frame's caller receives.
+    pub(super) fn suspend_op(&mut self, sub: u8, value: JsValue) -> JsResult<JsValue> {
+        self.with_temp_roots(|cx| cx.do_suspend(sub, value))
     }
-    fn do_suspend(&mut self, op: Op) -> JsResult<JsValue> {
+    fn do_suspend(&mut self, sub: u8, value: JsValue) -> JsResult<JsValue> {
         let frame = self.vm.frames.last().unwrap();
         let kind = frame.kind;
-        if op == Op::SuspendStart {
+        if sub == suspend::START {
             let is_async = self.vm.heap.func(frame.func).is_async();
             let f = JsValue::from_obj(frame.closure);
             let default = if is_async { self.vm.realm.async_gen_proto } else { self.vm.realm.gen_proto };
@@ -211,9 +208,8 @@ impl JsContext<'_> {
                 })),
             )));
         }
-        let value = self.vm.stack.pop().unwrap();
         self.root(value);
-        let awaited = if op == Op::Await {
+        let awaited = if sub == suspend::AWAIT {
             let p = self.promise_for_await(value)?;
             self.root(JsValue::from_obj(p));
             Some(p)
@@ -235,7 +231,7 @@ impl JsContext<'_> {
                     return Ok(JsValue::UNDEFINED);
                 }
                 self.vm.generator(g).state = SuspendedYield;
-                let item = if op == Op::YieldDelegate { value } else { result(self.vm, value, false) };
+                let item = if sub == suspend::YIELD_DELEGATE { value } else { result(self.vm, value, false) };
                 if matches!(kind, FrameKind::AsyncGenerator(_)) {
                     self.complete_request(g, Ok(item))?;
                     Ok(JsValue::UNDEFINED)
@@ -247,17 +243,18 @@ impl JsContext<'_> {
         }
     }
 
+    fn resolve_async_result(&mut self, promise: ObjId, value: JsValue) -> JsResult<()> {
+        self.with_temp_roots(|cx| {
+            cx.root(value);
+            cx.root(JsValue::from_obj(promise));
+            cx.resolve_promise(promise, value)
+        })
+    }
+
     fn complete_request(&mut self, g: ObjId, r: Result<JsValue, JsValue>) -> JsResult<()> {
         let req = self.vm.generator(g).async_queue.pop_front().unwrap();
         match r {
-            Ok(v) => {
-                let mark = self.root_mark();
-                self.root(v);
-                self.root(JsValue::from_obj(req.promise));
-                let settled = self.resolve_promise(req.promise, v);
-                self.root_reset(mark);
-                settled
-            }
+            Ok(v) => self.resolve_async_result(req.promise, v),
             Err(e) => {
                 self.vm.settle(req.promise, Err(e));
                 Ok(())
@@ -273,12 +270,7 @@ impl JsContext<'_> {
                 Ok(result(self.vm, v, true))
             }
             FrameKind::Async { promise, caller_waiting } => {
-                let mark = self.root_mark();
-                self.root(v);
-                self.root(JsValue::from_obj(promise));
-                let settled = self.resolve_promise(promise, v);
-                self.root_reset(mark);
-                settled?;
+                self.resolve_async_result(promise, v)?;
                 Ok(if caller_waiting { JsValue::from_obj(promise) } else { JsValue::UNDEFINED })
             }
             FrameKind::AsyncGenerator(g) => {
@@ -317,24 +309,25 @@ impl JsContext<'_> {
     fn run_resume(&mut self, entry: usize, kind: GenResumeKind, v: JsValue, start: bool) -> JsResult<JsValue> {
         if !start {
             match kind {
-                Next => self.vm.stack.push(v),
+                Next => self.vm.deliver(v),
                 Throw => {
                     if let Some(done) = self.unwind(JsException::Thrown(v), entry)? {
                         return Ok(done);
                     }
                 }
                 Return => {
-                    let try_base = self.vm.frames.last().unwrap().try_base as usize;
-                    if let Some(rel) = self.vm.try_stack[try_base..].iter().rposition(|h| h.is_finally) {
-                        let abs = try_base + rel;
-                        let hval = self.vm.try_stack[abs];
-                        self.vm.try_stack.truncate(abs);
-                        self.vm.frames.last_mut().unwrap().pc = hval.handler_pc;
-                        self.vm.stack.truncate(hval.stack_len as usize);
-                        self.vm.stack.extend([v, JsValue::from_i32(2)]);
+                    // The innermost `finally` around the suspension point
+                    // runs with a return completion.
+                    let f = self.vm.frames.last().unwrap();
+                    let code = self.vm.heap.func(f.func);
+                    if let Some(h) = find_handler(code.handlers(), f.pc - 1, true) {
+                        let base = f.base as usize;
+                        self.vm.frames.last_mut().unwrap().pc = h.handler_pc;
+                        self.vm.stack[base + h.val_reg as usize] = v;
+                        debug_assert!(h.kind_reg != NO_REG);
+                        self.vm.stack[base + h.kind_reg as usize] = JsValue::from_i32(2);
                     } else {
                         let f = self.vm.frames.pop().unwrap();
-                        self.vm.try_stack.truncate(f.try_base as usize);
                         if f.args_start != u32::MAX {
                             self.vm.saved_args.truncate(f.args_start as usize);
                         }

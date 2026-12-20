@@ -5,8 +5,11 @@
 //! simplifiers (sums, products, `min()`/`max()`, `clamp()`, `random()` and the
 //! trig/exp/step/sign/progress families).
 
-use crate::calc::{extremum_f64, hypot_f64, modulo_f64, progress_f64, sign_f64, MathFn, RoundStrategy};
-use crate::calc_serialize::{canonical_dim, fmt_num, SpecNode, UnitKey, MAX_DEPTH};
+use crate::calc::{
+    clean_f64, extremum_f64, hypot_f64, math_constant, mix_weights, modulo_f64, progress_f64,
+    sign_f64, MathFn, MathParser, RoundStrategy,
+};
+use crate::calc_serialize::{canonical_dim, fmt_num, Call, SpecNode, UnitKey};
 use crate::tokenizer::Token;
 
 pub(crate) fn simplify_sum(raw: Vec<SpecNode>) -> SpecNode {
@@ -81,18 +84,13 @@ pub(crate) fn simplify_product(raw: Vec<SpecNode>) -> SpecNode {
     // Cancel matching dimension pairs `Dim(a, u) * Invert(Dim(b, u))` or `Pct(a) * Invert(Pct(b))`.
     let mut i = 0;
     while i < rest.len() {
-        let matched = if let Some((a, ua)) = rest[i].as_scalar() {
-            (0..rest.len()).find(|&j| {
-                j != i && matches!(&rest[j], SpecNode::Invert(inner) if inner.as_scalar().is_some_and(|(_, ub)| ub == ua))
-            }).map(|j| (j, a))
-        } else {
-            None
-        };
-        if let Some((j, a)) = matched {
-            let b = match &rest[j] {
-                SpecNode::Invert(inner) => inner.as_scalar().unwrap().0,
-                _ => unreachable!(),
-            };
+        let matched = rest[i].as_scalar().and_then(|(a, unit)| {
+            rest.iter().enumerate().find_map(|(j, node)| match node {
+                SpecNode::Invert(inner) => Some((j, a, inner.scalar_in(unit)?)),
+                _ => None,
+            })
+        });
+        if let Some((j, a, b)) = matched {
             coeff *= a / b;
             had_num = true;
             let (hi, lo) = if i > j { (i, j) } else { (j, i) };
@@ -162,237 +160,107 @@ pub(crate) fn simplify_minmax(is_min: bool, args: Vec<SpecNode>) -> SpecNode {
     }
     if out.len() == 1 {
         out.pop().unwrap()
-    } else if is_min {
-        SpecNode::Min(out)
     } else {
-        SpecNode::Max(out)
+        SpecNode::Call(if is_min { Call::Min } else { Call::Max }, out)
     }
 }
 
-pub(crate) struct Parser<'a> {
-    pub(crate) t: &'a [Token],
-    pub(crate) pos: usize,
-    pub(crate) depth: usize,
-    pub(crate) allow_idents: bool,
+pub(crate) struct Specified {
+    allow_idents: bool,
 }
 
-impl<'a> Parser<'a> {
-    pub(crate) fn skip_ws(&mut self) {
-        while let Some(Token::Whitespace) = self.t.get(self.pos) {
-            self.pos += 1;
-        }
+pub(crate) type Parser<'a> = MathParser<'a, Specified>;
+
+impl<'a> MathParser<'a, Specified> {
+    pub(crate) fn specified(t: &'a [Token], allow_idents: bool) -> Self {
+        Self::new(t, Specified { allow_idents })
     }
 
     fn parse_sum(&mut self) -> Option<SpecNode> {
-        let mut terms = vec![self.parse_product()?];
+        let first = self.parse_product()?;
+        let Some(mut op) = self.sum_op() else { return Some(first) };
+        let mut terms = vec![first];
         loop {
-            self.skip_ws();
-            let neg = match self.t.get(self.pos) {
-                Some(Token::Delim('+')) => false,
-                Some(Token::Delim('-')) => true,
-                _ => break,
-            };
-            let ws = |i: usize| self.t.get(i) == Some(&Token::Whitespace);
-            if self.pos == 0 || !ws(self.pos - 1) || !ws(self.pos + 1) {
-                return None;
-            }
-            self.pos += 1;
             let rhs = self.parse_product()?;
-            terms.push(if neg { rhs.scale_finite(-1.0) } else { rhs });
+            terms.push(if op == '-' { rhs.scale_finite(-1.0) } else { rhs });
+            let Some(next) = self.sum_op() else { break };
+            op = next;
         }
-        Some(if terms.len() == 1 { terms.pop().unwrap() } else { simplify_sum(terms) })
+        Some(simplify_sum(terms))
     }
 
     fn parse_product(&mut self) -> Option<SpecNode> {
-        let mut factors = vec![self.parse_value()?];
+        let first = self.parse_value()?;
+        let Some(mut op) = self.product_op() else { return Some(first) };
+        let mut factors = vec![first];
         loop {
-            self.skip_ws();
-            match self.t.get(self.pos) {
-                Some(Token::Delim('*')) => {
-                    self.pos += 1;
-                    factors.push(self.parse_value()?);
-                }
-                Some(Token::Delim('/')) => {
-                    self.pos += 1;
-                    factors.push(SpecNode::Invert(Box::new(self.parse_value()?)));
-                }
-                _ => break,
-            }
+            let rhs = self.parse_value()?;
+            factors.push(if op == '/' { SpecNode::Invert(Box::new(rhs)) } else { rhs });
+            let Some(next) = self.product_op() else { break };
+            op = next;
         }
-        Some(if factors.len() == 1 { factors.pop().unwrap() } else { simplify_product(factors) })
-    }
-
-    fn parse_args(&mut self) -> Option<Vec<SpecNode>> {
-        let mut args = Vec::new();
-        loop {
-            args.push(self.parse_sum()?);
-            self.skip_ws();
-            match self.t.get(self.pos) {
-                Some(Token::Comma) => self.pos += 1,
-                None => return Some(args),
-                Some(Token::RightParen) => {
-                    self.pos += 1;
-                    return Some(args);
-                }
-                _ => return None,
-            }
-        }
-    }
-
-    fn parse_clamp_args(&mut self) -> Option<Vec<Option<SpecNode>>> {
-        let mut args = Vec::new();
-        loop {
-            self.skip_ws();
-            if matches!(self.t.get(self.pos), Some(Token::Ident(s)) if s.eq_ignore_ascii_case("none")) {
-                let save = self.pos;
-                self.pos += 1;
-                self.skip_ws();
-                if matches!(self.t.get(self.pos), Some(Token::Comma | Token::RightParen) | None) {
-                    args.push(None);
-                } else {
-                    self.pos = save;
-                    args.push(Some(self.parse_sum()?));
-                }
-            } else {
-                args.push(Some(self.parse_sum()?));
-            }
-            self.skip_ws();
-            match self.t.get(self.pos) {
-                Some(Token::Comma) => self.pos += 1,
-                None => return Some(args),
-                Some(Token::RightParen) => {
-                    self.pos += 1;
-                    return Some(args);
-                }
-                _ => return None,
-            }
-        }
-    }
-
-    /// `[<calc-sum> <percentage>?]#` up to the closing parenthesis.
-    fn parse_calc_mix_items(&mut self) -> Option<Vec<(SpecNode, Option<SpecNode>)>> {
-        let mut items = Vec::new();
-        loop {
-            let value = self.parse_sum()?;
-            self.skip_ws();
-            let weight = match self.t.get(self.pos) {
-                Some(Token::Comma | Token::RightParen) | None => None,
-                _ => Some(self.parse_value()?),
-            };
-            items.push((value, weight));
-            self.skip_ws();
-            match self.t.get(self.pos) {
-                Some(Token::Comma) => self.pos += 1,
-                Some(Token::RightParen) => {
-                    self.pos += 1;
-                    return Some(items);
-                }
-                None => return Some(items),
-                _ => return None,
-            }
-        }
-    }
-
-    fn clean_f64(v: f32) -> f64 {
-        if v.is_finite() {
-            format!("{v}").parse::<f64>().unwrap_or(f64::from(v))
-        } else {
-            f64::from(v)
-        }
+        Some(simplify_product(factors))
     }
 
     pub(crate) fn parse_value(&mut self) -> Option<SpecNode> {
-        self.skip_ws();
-        let tok = self.t.get(self.pos)?;
-        self.pos += 1;
+        let tok = self.next_token()?;
         match tok {
-            Token::Number { value, .. } => Some(SpecNode::Num(Self::clean_f64(*value))),
-            Token::Percentage(v) => Some(SpecNode::Pct(Self::clean_f64(*v))),
+            Token::Integer { value, overflow, .. } => Some(SpecNode::Num(Token::integer_number(*value, overflow.as_deref()))),
+            Token::Number { value, .. } => Some(SpecNode::Num(clean_f64(*value))),
+            Token::Percentage(v) => Some(SpecNode::Pct(clean_f64(*v))),
             Token::Dimension { value, unit, .. } => {
-                let (v, u) = canonical_dim(Self::clean_f64(*value), unit)?;
+                let (v, u) = canonical_dim(clean_f64(*value), unit)?;
                 Some(SpecNode::Dim(v, u))
             }
-            Token::Ident(name) => match name.to_ascii_lowercase().as_str() {
-                "pi" => Some(SpecNode::Num(std::f64::consts::PI)),
-                "e" => Some(SpecNode::Num(std::f64::consts::E)),
-                "infinity" => Some(SpecNode::Num(f64::INFINITY)),
-                "-infinity" => Some(SpecNode::Num(f64::NEG_INFINITY)),
-                "nan" => Some(SpecNode::Num(f64::NAN)),
-                other if self.allow_idents => Some(SpecNode::Ident(other.to_owned())),
-                _ => None,
-            },
-            Token::LeftParen | Token::Function(_) if self.depth < MAX_DEPTH => {
-                let name = match tok {
-                    Token::Function(s) => s.to_ascii_lowercase(),
-                    _ => "calc".to_owned(),
-                };
-                self.depth += 1;
-                if name == "random" {
-                    let fn_at = self.pos - 1;
-                    self.skip_ws();
-                    let sharing = crate::random_fn::take_sharing(self.t, fn_at, &mut self.pos)?;
-                    let args = self.parse_args()?;
-                    self.depth -= 1;
-                    return simplify_random(&sharing, args);
-                }
-                self.skip_ws();
-                if name == "calc-mix" {
-                    let items = self.parse_calc_mix_items()?;
-                    self.depth -= 1;
-                    return Some(simplify_calc_mix(items));
-                }
-                if matches!(name.as_str(), "sibling-index" | "sibling-count") {
-                    if matches!(self.t.get(self.pos), Some(Token::RightParen)) {
-                        self.pos += 1;
-                    } else if self.t.get(self.pos).is_some() {
-                        return None;
-                    }
-                    self.depth -= 1;
-                    return Some(if name == "sibling-index" { SpecNode::SiblingIndex } else { SpecNode::SiblingCount });
-                }
-                if name == "clamp" {
-                    let args = self.parse_clamp_args()?;
-                    self.depth -= 1;
-                    if args.len() != 3 { return None; }
-                    let mut it = args.into_iter();
-                    let lo = it.next()?;
-                    let mid = it.next()??;
-                    let hi = it.next()?;
-                    return Some(simplify_clamp(lo, mid, hi));
-                }
-                let mut strategy = RoundStrategy::Nearest;
-                let mut progress_clamp = true;
-                if name == "round" {
-                    if let Some(Token::Ident(s)) = self.t.get(self.pos) {
-                        let kw = match s.to_ascii_lowercase().as_str() {
-                            "nearest" => Some(RoundStrategy::Nearest),
-                            "up" => Some(RoundStrategy::Up),
-                            "down" => Some(RoundStrategy::Down),
-                            "to-zero" => Some(RoundStrategy::ToZero),
-                            _ => None,
-                        };
-                        if let Some(s) = kw {
-                            strategy = s;
-                            self.pos += 1;
-                            self.skip_ws();
-                            if self.t.get(self.pos) != Some(&Token::Comma) { return None; }
-                            self.pos += 1;
-                        }
-                    }
-                } else if name == "progress" {
-                    if let Some(Token::Ident(s)) = self.t.get(self.pos) {
-                        if s.eq_ignore_ascii_case("no-clamp") {
-                            progress_clamp = false;
-                            self.pos += 1;
-                            self.skip_ws();
-                        }
-                    }
-                }
-                let args = self.parse_args()?;
-                self.depth -= 1;
-                simplify_fn(&name, args, strategy, progress_clamp)
+            Token::Ident(name) => {
+                let lower = name.to_ascii_lowercase();
+                math_constant(&lower).map(SpecNode::Num)
+                    .or_else(|| self.mode.allow_idents.then_some(SpecNode::Ident(lower)))
             }
-            _ => None,
+            _ => self.call(tok, Self::parse_function),
+        }
+    }
+
+    fn parse_function(&mut self, name: &str, open: usize) -> Option<SpecNode> {
+        match name {
+            "anchor" | "anchor-size" => {
+                let end = crate::tokenizer::block_end(self.t, open);
+                let text = crate::anchor_fn::canonical_call(self.t.get(open..=end)?)?;
+                self.pos = end + 1;
+                Some(SpecNode::Anchor(text))
+            }
+            "random" => {
+                let sharing = crate::random_fn::take_sharing(self.t, open, &mut self.pos)?;
+                simplify_random(&sharing, self.args(Self::parse_sum)?)
+            }
+            "calc-mix" => {
+                let items = self.args(|p| {
+                    let value = p.parse_sum()?;
+                    p.skip_ws();
+                    let weight = match p.t.get(p.pos) {
+                        Some(Token::Comma | Token::RightParen) | None => None,
+                        _ => Some(p.parse_value()?),
+                    };
+                    Some((value, weight))
+                })?;
+                Some(simplify_calc_mix(items))
+            }
+            "sibling-index" | "sibling-count" | "range-index" => {
+                self.close()?;
+                Some(match name {
+                    "sibling-index" => SpecNode::SiblingIndex,
+                    "range-index" => SpecNode::RangeIndex,
+                    _ => SpecNode::SiblingCount,
+                })
+            }
+            "clamp" => {
+                let (lo, mid, hi) = self.clamp(Self::parse_sum)?;
+                Some(simplify_clamp(lo, mid, hi))
+            }
+            _ => {
+                let (strategy, progress_clamp) = self.options(name)?;
+                simplify_fn(name, self.args(Self::parse_sum)?, strategy, progress_clamp)
+            }
         }
     }
 }
@@ -402,10 +270,11 @@ fn zero_like(node: &SpecNode) -> SpecNode {
     match node {
         SpecNode::Pct(_) => SpecNode::Pct(0.0),
         SpecNode::Dim(_, u) => SpecNode::Dim(0.0, u.clone()),
-        SpecNode::Sum(parts) | SpecNode::Product(parts) | SpecNode::Min(parts) | SpecNode::Max(parts) => {
+        SpecNode::Sum(parts) | SpecNode::Product(parts)
+        | SpecNode::Call(Call::Min | Call::Max | Call::Abs, parts) => {
             parts.iter().map(zero_like).find(|z| !matches!(z, SpecNode::Num(_))).unwrap_or(SpecNode::Num(0.0))
         }
-        SpecNode::Neg(inner) | SpecNode::Abs(inner) => zero_like(inner),
+        SpecNode::Neg(inner) => zero_like(inner),
         _ => SpecNode::Num(0.0),
     }
 }
@@ -415,38 +284,39 @@ fn zero_like(node: &SpecNode) -> SpecNode {
 /// into their weighted sum. A weight not yet resolvable to `[0%, 100%]` keeps the function
 /// as written.
 pub(crate) fn simplify_calc_mix(items: Vec<(SpecNode, Option<SpecNode>)>) -> SpecNode {
-    let known: Option<Vec<Option<f64>>> = items
-        .iter()
-        .map(|(_, w)| match w {
-            None => Some(None),
-            Some(SpecNode::Pct(p)) if (0.0..=100.0).contains(p) => Some(Some(*p)),
-            Some(_) => None,
-        })
-        .collect();
-    let Some(known) = known else { return SpecNode::CalcMix(items) };
-    let given: f64 = known.iter().flatten().sum();
-    let omitted = known.iter().filter(|w| w.is_none()).count();
-    let fill = if omitted > 0 { (100.0 - given).max(0.0) / omitted as f64 } else { 0.0 };
-    let mut weights: Vec<f64> = known.iter().map(|w| w.unwrap_or(fill)).collect();
-    let total: f64 = weights.iter().sum();
+    let weights = mix_weights(&items, |w| match w {
+        SpecNode::Pct(p) if (0.0..=100.0).contains(p) => Some(*p),
+        _ => None,
+    });
+    let Some((mut weights, total)) = weights else { return SpecNode::CalcMix(items) };
+    if total == 0.0 {
+        return items.first().map_or(SpecNode::Num(0.0), |(v, _)| zero_like(v));
+    }
     if total > 100.0 {
         weights.iter_mut().for_each(|w| *w *= 100.0 / total);
     }
-    let first_zero = items.first().map_or(SpecNode::Num(0.0), |(v, _)| zero_like(v));
-    let kept: Vec<(SpecNode, f64)> =
-        items.into_iter().zip(weights).filter(|(_, w)| *w != 0.0).map(|((v, _), w)| (v, w)).collect();
-    if kept.is_empty() {
-        return first_zero;
-    }
-    let scalars: Option<Vec<(f64, UnitKey)>> = kept.iter().map(|(v, _)| v.as_scalar()).collect();
-    if let Some(scalars) = scalars {
-        let unit = scalars[0].1.clone();
-        if scalars.iter().all(|(_, u)| *u == unit) {
-            let sum = scalars.iter().zip(&kept).map(|((v, _), (_, w))| v * w / 100.0).sum();
+    let kept: Vec<(SpecNode, f64)> = items.into_iter().zip(weights)
+        .filter(|(_, w)| *w != 0.0)
+        .map(|((v, _), w)| (v, w))
+        .collect();
+    if let Some((_, unit)) = kept.first().and_then(|(v, _)| v.as_scalar()) {
+        let sum: Option<f64> = kept.iter().map(|(v, w)| Some(v.scalar_in(unit)? * w / 100.0)).sum();
+        if let Some(sum) = sum {
             return SpecNode::from_scalar(sum, unit);
         }
     }
     SpecNode::CalcMix(kept.into_iter().map(|(v, w)| (v, Some(SpecNode::Pct(w)))).collect())
+}
+
+/// Extract fixed-arity arguments only when they use the same canonical unit.
+fn scalars<const N: usize>(nodes: &[SpecNode]) -> Option<([f64; N], UnitKey<'_>)> {
+    let nodes: &[SpecNode; N] = nodes.try_into().ok()?;
+    let (_, unit) = nodes.first()?.as_scalar()?;
+    let mut values = [0.0; N];
+    for (value, node) in values.iter_mut().zip(nodes) {
+        *value = node.scalar_in(unit)?;
+    }
+    Some((values, unit))
 }
 
 /// A `random()` whose base value is `fixed` and whose bounds share one absolute unit
@@ -456,13 +326,17 @@ pub(crate) fn simplify_random(sharing: &crate::random_fn::RandomSharing, args: V
         return None;
     }
     if let Some((u, _)) = sharing.fixed {
-        let scalars: Option<Vec<(f64, UnitKey)>> = args.iter().map(SpecNode::as_scalar).collect();
-        if let Some(sc) = scalars.filter(|sc| sc.iter().all(|(_, k)| *k == sc[0].1 && *k != UnitKey::Pct)) {
-            let v = crate::random_fn::random_value(sc[0].0, sc[1].0, sc.get(2).map(|s| s.0), u.clamp(0.0, 1.0));
-            return Some(SpecNode::from_scalar(v, sc[0].1.clone()));
+        let fixed = match args.len() {
+            2 => scalars::<2>(&args).map(|([lo, hi], unit)| (lo, hi, None, unit)),
+            _ => scalars::<3>(&args).map(|([lo, hi, step], unit)| (lo, hi, Some(step), unit)),
+        };
+        if let Some((lo, hi, step, unit)) = fixed.filter(|(_, _, _, unit)| *unit != UnitKey::Pct) {
+            let v = crate::random_fn::random_value(lo, hi, step, u.clamp(0.0, 1.0));
+            return Some(SpecNode::from_scalar(v, unit));
         }
     }
-    Some(SpecNode::Random(crate::random_fn::sharing_css(sharing, fmt_num), args))
+    let key = crate::random_fn::sharing_css(sharing, fmt_num);
+    Some(SpecNode::Call(Call::Random(key), args))
 }
 
 pub(crate) fn simplify_clamp(lo: Option<SpecNode>, mid: SpecNode, hi: Option<SpecNode>) -> SpecNode {
@@ -471,143 +345,87 @@ pub(crate) fn simplify_clamp(lo: Option<SpecNode>, mid: SpecNode, hi: Option<Spe
         (None, Some(h)) => simplify_minmax(true, vec![mid, h]),
         (Some(l), None) => simplify_minmax(false, vec![l, mid]),
         (Some(l), Some(h)) => {
-            if let (Some((lv, lu)), Some((mv, mu)), Some((hv, hu))) = (l.as_scalar(), mid.as_scalar(), h.as_scalar()) {
-                if lu == mu && mu == hu {
-                    let v = extremum_f64(lv, extremum_f64(mv, hv, true), false);
-                    return SpecNode::from_scalar(v, lu);
-                }
+            let args = [l, mid, h];
+            if let Some(([lv, mv, hv], unit)) = scalars::<3>(&args) {
+                let v = extremum_f64(lv, extremum_f64(mv, hv, true), false);
+                return SpecNode::from_scalar(v, unit);
             }
-            SpecNode::Clamp(Some(Box::new(l)), Box::new(mid), Some(Box::new(h)))
+            SpecNode::Call(Call::Clamp, Vec::from(args))
         }
     }
 }
 
 pub(crate) fn simplify_fn(name: &str, mut args: Vec<SpecNode>, strategy: RoundStrategy, progress_clamp: bool) -> Option<SpecNode> {
     let n = args.len();
-    Some(match (name, n) {
-        ("calc" | "-webkit-calc" | "-moz-calc", 1) => args.pop()?,
-        ("min", _) if n >= 1 => simplify_minmax(true, args),
-        ("max", _) if n >= 1 => simplify_minmax(false, args),
+    let call = match (name, n) {
+        ("calc" | "-webkit-calc" | "-moz-calc", 1) => return args.pop(),
+        ("min" | "max", _) if n >= 1 => return Some(simplify_minmax(name == "min", args)),
         ("hypot", _) if n >= 1 => {
-            let first_u = args[0].as_scalar().map(|(_, u)| u);
-            if let Some(u) = first_u {
-                if args.iter().all(|a| a.as_scalar().is_some_and(|(_, au)| au == u)) {
-                    let v = args.iter().map(|a| a.as_scalar().unwrap().0).fold(0.0, hypot_f64);
-                    return Some(SpecNode::from_scalar(v, u));
+            if let Some((first, unit)) = args[0].as_scalar() {
+                let norm = args[1..].iter().try_fold(hypot_f64(0.0, first), |acc, arg| {
+                    Some(hypot_f64(acc, arg.scalar_in(unit)?))
+                });
+                if let Some(v) = norm {
+                    return Some(SpecNode::from_scalar(v, unit));
                 }
             }
-            SpecNode::Hypot(args)
+            Call::Hypot
         }
-        ("abs", 1) => {
-            let a = args.pop()?;
-            if let Some((v, u)) = a.as_scalar() {
-                if u.is_absolute() {
-                    return Some(SpecNode::from_scalar(v.abs(), u));
-                }
+        ("abs" | "sign", 1) => {
+            if let Some((v, unit)) = args[0].as_scalar().filter(|(_, u)| u.is_absolute()) {
+                return Some(if name == "sign" {
+                    SpecNode::Num(sign_f64(v))
+                } else {
+                    SpecNode::from_scalar(v.abs(), unit)
+                });
             }
-            SpecNode::Abs(Box::new(a))
-        }
-        ("sign", 1) => {
-            let a = args.pop()?;
-            if let Some((v, u)) = a.as_scalar() {
-                if u.is_absolute() {
-                    return Some(SpecNode::Num(sign_f64(v)));
-                }
-            }
-            SpecNode::Sign(Box::new(a))
+            if name == "sign" { Call::Sign } else { Call::Abs }
         }
         ("round", 1 | 2) => {
-            let b = if n == 2 { Some(args.pop()?) } else { None };
-            let a = args.pop()?;
-            let b_val = b.as_ref().map_or(Some((1.0, UnitKey::Num)), SpecNode::as_scalar);
-            if let (Some((av, au)), Some((bv, bu))) = (a.as_scalar(), b_val) {
-                if au == bu {
-                    return Some(SpecNode::from_scalar(strategy.apply_f64(av, bv), au));
-                }
+            let pair = match args.as_slice() {
+                [SpecNode::Num(x)] => Some(([*x, 1.0], UnitKey::Num)),
+                _ => scalars::<2>(&args),
+            };
+            if let Some(([x, y], unit)) = pair {
+                return Some(SpecNode::from_scalar(strategy.apply_f64(x, y), unit));
             }
-            SpecNode::Round(strategy, Box::new(a), b.map(Box::new))
+            Call::Round(strategy)
         }
         ("mod" | "rem", 2) => {
-            let b = args.pop()?;
-            let a = args.pop()?;
-            if let (Some((av, au)), Some((bv, bu))) = (a.as_scalar(), b.as_scalar()) {
-                if au == bu {
-                    let v = if name == "mod" { modulo_f64(av, bv) } else { av % bv };
-                    return Some(SpecNode::from_scalar(v, au));
-                }
+            if let Some(([x, y], unit)) = scalars::<2>(&args) {
+                let v = if name == "mod" { modulo_f64(x, y) } else { x % y };
+                return Some(SpecNode::from_scalar(v, unit));
             }
-            if name == "mod" { SpecNode::Mod(Box::new(a), Box::new(b)) } else { SpecNode::Rem(Box::new(a), Box::new(b)) }
+            if name == "mod" { Call::Mod } else { Call::Rem }
         }
         ("progress", 3) => {
-            let to = args.pop()?;
-            let from = args.pop()?;
-            let val = args.pop()?;
-            if let (Some((vv, vu)), Some((fv, fu)), Some((tv, tu))) = (val.as_scalar(), from.as_scalar(), to.as_scalar()) {
-                if vu == fu && fu == tu {
-                    return Some(SpecNode::Num(progress_f64(vv, fv, tv, progress_clamp)));
+            if let Some(([v, f, t], _)) = scalars::<3>(&args) {
+                return Some(SpecNode::Num(progress_f64(v, f, t, progress_clamp)));
+            }
+            Call::Progress(progress_clamp)
+        }
+        _ => {
+            let f = MathFn::parse(name, n)?;
+            match (args.as_slice(), f) {
+                ([SpecNode::Num(v)], MathFn::Asin | MathFn::Acos | MathFn::Atan) => {
+                    return Some(SpecNode::Dim(f.eval_f64(*v, 0.0), "deg".to_owned()));
                 }
-            }
-            SpecNode::Progress(progress_clamp, Box::new(val), Box::new(from), Box::new(to))
-        }
-        ("sqrt", 1) => match args.pop()? {
-            SpecNode::Num(v) => SpecNode::Num(MathFn::Sqrt.eval_f64(v, 0.0)),
-            a => SpecNode::Math1("sqrt", Box::new(a)),
-        },
-        ("exp", 1) => match args.pop()? {
-            SpecNode::Num(v) => SpecNode::Num(MathFn::Exp.eval_f64(v, 0.0)),
-            a => SpecNode::Math1("exp", Box::new(a)),
-        },
-        ("log", 1) => match args.pop()? {
-            SpecNode::Num(v) => SpecNode::Num(MathFn::Log.eval_f64(v, std::f64::consts::E)),
-            a => SpecNode::Math1("log", Box::new(a)),
-        },
-        ("log", 2) => {
-            let b = args.pop()?;
-            let a = args.pop()?;
-            match (&a, &b) {
-                (SpecNode::Num(x), SpecNode::Num(y)) => SpecNode::Num(MathFn::Log.eval_f64(*x, *y)),
-                _ => SpecNode::Math2("log", Box::new(a), Box::new(b)),
-            }
-        }
-        ("pow", 2) => {
-            let b = args.pop()?;
-            let a = args.pop()?;
-            match (&a, &b) {
-                (SpecNode::Num(x), SpecNode::Num(y)) => SpecNode::Num(MathFn::Pow.eval_f64(*x, *y)),
-                _ => SpecNode::Math2("pow", Box::new(a), Box::new(b)),
-            }
-        }
-        ("sin" | "cos" | "tan", 1) => {
-            let a = args.pop()?;
-            let mf = match name { "sin" => MathFn::Sin, "cos" => MathFn::Cos, _ => MathFn::Tan };
-            let static_name = match name { "sin" => "sin", "cos" => "cos", _ => "tan" };
-            match &a {
-                SpecNode::Num(v) => SpecNode::Num(mf.eval_f64(*v, 0.0)),
-                SpecNode::Dim(v, u) if u == "deg" => SpecNode::Num(mf.eval_f64(v.to_radians(), 0.0)),
-                _ => SpecNode::Math1(static_name, Box::new(a)),
-            }
-        }
-        ("asin" | "acos" | "atan", 1) => {
-            let a = args.pop()?;
-            let mf = match name { "asin" => MathFn::Asin, "acos" => MathFn::Acos, _ => MathFn::Atan };
-            let static_name = match name { "asin" => "asin", "acos" => "acos", _ => "atan" };
-            match &a {
-                SpecNode::Num(v) => SpecNode::Dim(mf.eval_f64(*v, 0.0), "deg".to_owned()),
-                _ => SpecNode::Math1(static_name, Box::new(a)),
-            }
-        }
-        ("atan2", 2) => {
-            let b = args.pop()?;
-            let a = args.pop()?;
-            if let (Some((av, au)), Some((bv, bu))) = (a.as_scalar(), b.as_scalar()) {
-                if au == bu && au.is_absolute() {
-                    return Some(SpecNode::Dim(MathFn::Atan2.eval_f64(av, bv), "deg".to_owned()));
+                ([SpecNode::Num(v)], _) => return Some(SpecNode::Num(f.eval_f64(*v, f.default_rhs()))),
+                ([SpecNode::Dim(v, u)], MathFn::Sin | MathFn::Cos | MathFn::Tan) if u == "deg" => {
+                    return Some(SpecNode::Num(f.eval_f64(v.to_radians(), 0.0)));
                 }
+                (_, MathFn::Atan2) => {
+                    if let Some(([x, y], _)) = scalars::<2>(&args).filter(|(_, u)| u.is_absolute()) {
+                        return Some(SpecNode::Dim(f.eval_f64(x, y), "deg".to_owned()));
+                    }
+                }
+                ([SpecNode::Num(x), SpecNode::Num(y)], _) => return Some(SpecNode::Num(f.eval_f64(*x, *y))),
+                _ => {}
             }
-            SpecNode::Math2("atan2", Box::new(a), Box::new(b))
+            Call::Scalar(f)
         }
-        _ => return None,
-    })
+    };
+    Some(SpecNode::Call(call, args))
 }
 
 #[cfg(test)]

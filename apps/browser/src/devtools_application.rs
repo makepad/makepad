@@ -1,7 +1,7 @@
 #![forbid(unsafe_code)]
 
 use crate::{native_chrome_ux::http_host, tabs::TabId, WebView};
-use makepad_web_runtime::{DevToolsStorageKind as Storage, SharedCookieJar, SiteQuery, SiteReply};
+use makepad_web_runtime::{DevToolsStorageKind as Storage, SharedCookieJar, SiteQuery};
 use makepad_widgets::makepad_platform::thread::Class;
 use makepad_widgets::*;
 use std::sync::Arc;
@@ -139,16 +139,11 @@ impl StorageEdit {
         let remove = previous.filter(|p| *p != key).map(|p| Self::Remove(p.into()));
         std::iter::once(Self::Set(key, value)).chain(remove)
     }
-    fn apply(self, w: &mut WebView, cx: &mut Cx, kind: Storage) -> Result<(), String> {
-        let query = match self {
+    fn query(self, kind: Storage) -> SiteQuery {
+        match self {
             Self::Set(key, value) => SiteQuery::SetStorageEntry { kind, key, value },
             Self::Remove(key) => SiteQuery::RemoveStorageEntry { kind, key },
             Self::Clear => SiteQuery::ClearStorage { kind },
-        };
-        match w.devtools_edit(cx, query) {
-            Some(SiteReply::SetStorageEntry(result)) => result,
-            Some(_) => Ok(()),
-            None => Err("The page did not answer in time".into()),
         }
     }
 }
@@ -189,6 +184,9 @@ pub struct ApplicationPane {
     cookie_busy: bool,
     #[rust]
     pairs: Vec<(String, String)>,
+    /// The page is asked for the pairs.
+    #[rust]
+    reading: bool,
 }
 
 impl ApplicationPane {
@@ -238,13 +236,12 @@ impl ApplicationPane {
         self.view.text_input(cx, ids!(storage_key)).set_text(cx, "");
         self.view.text_input(cx, ids!(storage_value)).set_text(cx, "");
     }
-    pub fn refresh(&mut self, cx: &mut Cx, w: &WebView, force: bool) -> Option<()> {
-        let id = w.active_id()?;
-        let key = (id, w.active_placement_id()?, w.devtools_dom_snapshot(0)?.doc_id);
+    /// Reads the page's storage again when it shows another document or on `force`, and takes up
+    /// what came of the last edit or question.
+    pub fn refresh(&mut self, cx: &mut Cx, w: &mut WebView, force: bool) -> Option<()> {
+        let (id, document) = w.shown_document()?;
+        let key = (id, w.active_placement_id()?, document);
         let switched = self.context != Some(key);
-        if !switched && !force {
-            return None;
-        }
         if switched {
             self.reset_editor(cx);
             self.view.portal_list(cx, ids!(entries)).set_first_id_and_scroll(0, 0.);
@@ -254,18 +251,33 @@ impl ApplicationPane {
             self.pairs.clear();
         }
         self.origin = w.native.as_ref()?.tab_origin(id).unwrap_or_default();
-        let count = if let Some(kind) = self.kind {
-            let entries = w.devtools_storage_entries(kind).unwrap_or_else(|| self.pairs.clone());
-            if self.pairs != entries {
-                self.pairs = entries;
-                self.redraw(cx);
+        let Some(kind) = self.kind else {
+            if switched || force {
+                self.request_cookies(cx, w, CookieOp::Read);
+                self.show_count(cx, self.cookies.len());
             }
-            self.pairs.len()
-        } else {
-            self.request_cookies(cx, w, CookieOp::Read);
-            self.cookies.len()
+            return Some(());
         };
-        self.show_count(cx, count);
+        if switched || force {
+            w.devtools_renew();
+            self.reading = true;
+        }
+        match w.take_storage_edit() {
+            Some(Ok(())) => self.reset_editor(cx),
+            Some(Err(err)) => {
+                self.view.label(cx, ids!(storage_info)).set_text(cx, &err);
+                self.reading = false;
+            }
+            None => {}
+        }
+        if !self.reading { return None; }
+        let pairs = w.devtools_storage_entries(cx, kind)?;
+        self.reading = false;
+        if self.pairs != pairs {
+            self.pairs = pairs;
+            self.redraw(cx);
+        }
+        self.show_count(cx, self.pairs.len());
         Some(())
     }
     fn show_count(&self, cx: &mut Cx, count: usize) {
@@ -274,9 +286,8 @@ impl ApplicationPane {
         self.view.label(cx, ids!(storage_info)).set_text(cx, &info);
     }
     pub fn actions(&mut self, cx: &mut Cx, a: &Actions, w: &mut WebView) {
-        let Some(wire) = w.active_placement_id() else { return };
-        let Some(doc) = w.devtools_dom_snapshot(0).map(|s| s.doc_id) else { return };
-        if self.context != w.active_id().map(|id| (id, wire, doc)) {
+        let (Some((id, document)), Some(wire)) = (w.shown_document(), w.active_placement_id()) else { return };
+        if self.context != Some((id, wire, document)) {
             self.refresh(cx, w, true);
             return;
         }
@@ -304,6 +315,7 @@ impl ApplicationPane {
             if self.view.button(cx, path).clicked(a) {
                 self.kind = kind;
                 self.cookie_busy = false;
+                self.pairs.clear();
                 for (p, k) in tabs {
                     crate::devtools::mark_button(cx, self.view.button(cx, p), k == kind);
                 }
@@ -345,13 +357,9 @@ impl ApplicationPane {
             } else {
                 return;
             };
-            for edit in edits {
-                if let Err(err) = edit.apply(w, cx, kind) {
-                    self.view.label(cx, ids!(storage_info)).set_text(cx, &err);
-                    return;
-                }
-            }
-            self.reset_editor(cx);
+            self.reading = true;
+            w.devtools_edit_storage(cx, edits.into_iter().map(|edit| edit.query(kind)).collect());
+            self.refresh(cx, w, false);
         } else {
             let op = if clear {
                 CookieOp::Clear
@@ -361,9 +369,7 @@ impl ApplicationPane {
                 return;
             };
             self.request_cookies(cx, w, op);
-            return;
         }
-        self.refresh(cx, w, true);
     }
 }
 

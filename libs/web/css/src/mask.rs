@@ -13,7 +13,7 @@ use crate::shorthand::{ident_in, kw, Builder};
 use crate::style::*;
 use crate::tokenizer::Token;
 use crate::values::ColorCtx;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 /// What of a mask layer is its coverage (§6.2). An `<image>` matches as alpha.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -68,6 +68,29 @@ impl Default for MaskStyle {
 }
 
 impl MaskStyle {
+    /// Share the initial layer lists across resets, comparisons and CSSOM reads.
+    pub(crate) fn initial() -> &'static Self {
+        static INITIAL_MASK: OnceLock<MaskStyle> = OnceLock::new();
+        INITIAL_MASK.get_or_init(Self::default)
+    }
+
+    /// Copy the typed list of one mask longhand. Resolved image handles
+    /// and CSS spellings are managed separately from the computed layers.
+    pub fn copy_list(&mut self, id: PropId, from: &Self) {
+        use PropId as P;
+        match id {
+            P::MaskImage => self.images.clone_from(&from.images),
+            P::MaskSize => self.sizes.clone_from(&from.sizes),
+            P::MaskPosition => self.positions.clone_from(&from.positions),
+            P::MaskRepeat => self.repeats.clone_from(&from.repeats),
+            P::MaskOrigin => self.origins.clone_from(&from.origins),
+            P::MaskClip => self.clips.clone_from(&from.clips),
+            P::MaskMode => self.modes.clone_from(&from.modes),
+            P::MaskComposite => self.composites.clone_from(&from.composites),
+            _ => unreachable!("not a mask property"),
+        }
+    }
+
     /// True when layer `i` masks by its luminance.
     pub fn luminance(&self, i: usize) -> bool {
         self.modes.get(i % self.modes.len().max(1)) == Some(&MaskMode::Luminance)
@@ -80,9 +103,29 @@ impl MaskStyle {
 }
 
 impl BoxStyle {
+    fn update_mask(&mut self, update: impl FnOnce(&mut MaskStyle)) {
+        let mask = &mut self.fx_mut().mask;
+        let value = Arc::make_mut(mask.get_or_insert_with(Default::default));
+        update(value);
+        if *value == *MaskStyle::initial() {
+            *mask = None;
+        }
+    }
+
+    pub fn set_mask_composites(&mut self, css: Option<Vec<&'static str>>) {
+        if css.is_some() || self.ext.is_some() {
+            self.ext.get_or_insert_with(Default::default).mask_composites_css = css;
+        }
+    }
+
+    /// Computed mask values, including longhands set without an image.
+    pub fn mask_layers(&self) -> &MaskStyle {
+        self.fx.mask.as_deref().unwrap_or_else(|| MaskStyle::initial())
+    }
+
     /// The mask of the box when it has an image layer. Such a box is a stacking context.
     pub fn mask(&self) -> Option<&MaskStyle> {
-        self.mask.as_deref().filter(|m| m.images.iter().any(|image| *image != BackgroundImage::None))
+        self.fx.mask.as_deref().filter(|m| m.images.iter().any(|image| *image != BackgroundImage::None))
     }
 }
 
@@ -126,185 +169,95 @@ fn each<T>(v: &[Token], item: impl Fn(&[Token]) -> Option<T>) -> Option<Vec<T>> 
     })
 }
 
+/// Retain CSS keywords only when painting collapses distinct values.
+fn named_layers<T>(
+    v: &[Token],
+    parse: impl Fn(&[Token]) -> Option<(T, &'static str)>,
+    extra: &[&str],
+) -> Option<(Vec<T>, Option<Vec<&'static str>>)> {
+    let pairs = each(v, parse)?;
+    let retain = pairs.iter().any(|(_, name)| extra.contains(name));
+    let css = retain.then(|| pairs.iter().map(|(_, name)| *name).collect());
+    Some((pairs.into_iter().map(|(value, _)| value).collect(), css))
+}
+
 impl Builder<'_> {
     pub(crate) fn apply_mask(&mut self, id: PropId, v: &[Token]) -> bool {
         use PropId as P;
         let ctx = self.ctx;
         let cc = ColorCtx { current: self.inherited.color, dark_mode: self.dark_mode };
-        let mut mask = self.bx.mask.as_deref().cloned().unwrap_or_default();
+        const SVG_BOXES: &[&str] = &["fill-box", "stroke-box", "view-box"];
         macro_rules! set {
             ($field:ident, $expr:expr) => {{
                 let Some(value) = $expr else { return false };
-                mask.$field = value;
+                self.bx.update_mask(|mask| mask.$field = value);
             }};
         }
         match id {
             P::MaskImage => {
                 set!(images, parse_background_images(v, &ctx, cc));
                 let css = crate::extra_props::serialize_bg_images_computed(v, &ctx, cc);
-                if css.is_some() || self.bx.ext.is_some() {
-                    self.bx.ext.get_or_insert_with(Default::default).set_extra(P::MaskImage, css);
-                }
+                self.bx.set_extra(P::MaskImage, css);
             }
             P::MaskSize => set!(sizes, parse_background_sizes(v, &ctx)),
             P::MaskPosition => set!(positions, layer_list(v, |c| crate::bg_parse::parse_position(c, &ctx, false))),
             P::MaskRepeat => set!(repeats, parse_background_repeats(v)),
             P::MaskOrigin => {
-                let Some(pairs) = each(v, coord_box_ext) else { return false };
-                mask.origins = pairs.iter().map(|(b, _)| *b).collect();
-                let has_svg = pairs.iter().any(|(_, s)| matches!(*s, "fill-box" | "stroke-box" | "view-box"));
-                let css = has_svg.then(|| pairs.iter().map(|(_, s)| *s).collect::<Vec<_>>().join(", "));
-                if css.is_some() || self.bx.ext.is_some() {
-                    self.bx.ext.get_or_insert_with(Default::default).set_extra(P::MaskOrigin, css);
-                }
+                let Some((origins, css)) = named_layers(v, coord_box_ext, SVG_BOXES) else { return false };
+                self.bx.update_mask(|mask| mask.origins = origins);
+                self.bx.set_extra(id, css.map(|names| names.join(", ")));
             }
             P::MaskClip => {
-                let Some(pairs) = each(v, |c| {
+                let clip = |c: &[Token]| {
                     if ident_in(c, &["no-clip"]) {
                         Some((None, "no-clip"))
                     } else {
                         coord_box_ext(c).map(|(b, s)| (Some(b), s))
                     }
-                }) else { return false };
-                mask.clips = pairs.iter().map(|(b, _)| *b).collect();
-                let has_svg = pairs.iter().any(|(_, s)| matches!(*s, "fill-box" | "stroke-box" | "view-box"));
-                let css = has_svg.then(|| pairs.iter().map(|(_, s)| *s).collect::<Vec<_>>().join(", "));
-                if css.is_some() || self.bx.ext.is_some() {
-                    self.bx.ext.get_or_insert_with(Default::default).set_extra(P::MaskClip, css);
-                }
+                };
+                let Some((clips, css)) = named_layers(v, clip, SVG_BOXES) else { return false };
+                self.bx.update_mask(|mask| mask.clips = clips);
+                self.bx.set_extra(id, css.map(|names| names.join(", ")));
             }
             P::MaskMode => set!(modes, each(v, mask_mode)),
             P::MaskComposite => {
-                let Some(pairs) = each(v, mask_composite_ext) else { return false };
-                mask.composites = pairs.iter().map(|(m, _)| *m).collect();
-                let has_ext = pairs.iter().any(|(_, s)| matches!(*s, "subtract" | "exclude"));
-                let css_opt = has_ext.then(|| pairs.iter().map(|(_, s)| *s).collect());
-                if css_opt.is_some() || self.bx.ext.as_ref().is_some_and(|e| e.mask_composites_css.is_some()) {
-                    self.bx.ext.get_or_insert_with(Default::default).mask_composites_css = css_opt;
-                }
+                let extra = &["subtract", "exclude"];
+                let Some((composites, css)) = named_layers(v, mask_composite_ext, extra) else { return false };
+                self.bx.update_mask(|mask| mask.composites = composites);
+                self.bx.set_mask_composites(css);
             }
             _ => unreachable!("not a mask property"),
         }
-        self.bx.mask = (mask != MaskStyle::default()).then(|| Arc::new(mask));
         true
     }
 
     pub(crate) fn copy_mask(&mut self, id: PropId, sb: &BoxStyle) {
         use PropId as P;
-        // `exclude`, `subtract` and the SVG boxes live only in `ext`, so a box without
-        // a mask layer can still carry a value to copy.
-        let ext_css = sb.ext.as_ref().is_some_and(|e| e.extra(id).is_some() || e.mask_composites_css.is_some())
-            || self.bx.ext.as_ref().is_some_and(|e| e.extra(id).is_some() || e.mask_composites_css.is_some());
-        if self.bx.mask.is_none() && sb.mask.is_none() && !ext_css {
-            return;
+        if self.bx.fx.mask.is_some() || sb.fx.mask.is_some() {
+            let from = sb.mask_layers();
+            self.bx.update_mask(|mask| mask.copy_list(id, from));
         }
-        let from = sb.mask.as_deref().cloned().unwrap_or_default();
-        let mut mask = self.bx.mask.as_deref().cloned().unwrap_or_default();
+        // Exclude, subtract and SVG boxes can have CSS even without a paint layer.
         match id {
-            P::MaskImage => {
-                mask.images = from.images;
-                let css = sb.ext.as_ref().and_then(|e| e.extra(P::MaskImage)).map(str::to_owned);
-                if css.is_some() || self.bx.ext.is_some() {
-                    self.bx.ext.get_or_insert_with(Default::default).set_extra(P::MaskImage, css);
-                }
+            P::MaskImage | P::MaskOrigin | P::MaskClip => {
+                self.bx.set_extra(id, sb.ext.as_ref().and_then(|e| e.extra(id)).map(str::to_owned));
             }
-            P::MaskSize => mask.sizes = from.sizes,
-            P::MaskPosition => mask.positions = from.positions,
-            P::MaskRepeat => mask.repeats = from.repeats,
-            P::MaskOrigin => {
-                mask.origins = from.origins;
-                let css = sb.ext.as_ref().and_then(|e| e.extra(P::MaskOrigin)).map(str::to_owned);
-                if css.is_some() || self.bx.ext.is_some() {
-                    self.bx.ext.get_or_insert_with(Default::default).set_extra(P::MaskOrigin, css);
-                }
-            }
-            P::MaskClip => {
-                mask.clips = from.clips;
-                let css = sb.ext.as_ref().and_then(|e| e.extra(P::MaskClip)).map(str::to_owned);
-                if css.is_some() || self.bx.ext.is_some() {
-                    self.bx.ext.get_or_insert_with(Default::default).set_extra(P::MaskClip, css);
-                }
-            }
-            P::MaskMode => mask.modes = from.modes,
             P::MaskComposite => {
-                mask.composites = from.composites;
-                let css = sb.ext.as_ref().and_then(|e| e.mask_composites_css.clone());
-                if css.is_some() || self.bx.ext.as_ref().is_some_and(|e| e.mask_composites_css.is_some()) {
-                    self.bx.ext.get_or_insert_with(Default::default).mask_composites_css = css;
-                }
+                self.bx.set_mask_composites(sb.ext.as_ref().and_then(|e| e.mask_composites_css.clone()));
             }
-            _ => unreachable!("not a mask property"),
+            _ => {}
         }
-        self.bx.mask = (mask != MaskStyle::default()).then(|| Arc::new(mask));
     }
 }
 
-/// Reconstructs the canonical `mask` shorthand from its longhands:
-/// `[image, position, size, repeat, origin, clip, composite, mode]`, then the
-/// six mask-border longhands, which must hold their initial values.
-pub(crate) fn rebuild_mask(values: &[String]) -> String {
-    let wide = ["inherit", "initial", "unset", "revert", "revert-layer", "revert-rule"];
-    if values.len() != 14 || values.iter().any(|v| wide.iter().any(|k| v.eq_ignore_ascii_case(k))) {
-        return String::new();
-    }
-    if values[8..] != crate::mask_border::INITIAL {
-        return String::new();
-    }
-    let split = |s: &str| -> Vec<String> {
-        let toks = crate::tokenizer::tokenize(s);
-        crate::values::split_commas(&toks)
-            .into_iter()
-            .map(|p| crate::tokenizer::serialize(crate::shorthand::trim(p)).trim().to_owned())
-            .collect()
-    };
-    let imgs = split(&values[0]);
-    let poss = split(&values[1]);
-    let sizes = split(&values[2]);
-    let reps = split(&values[3]);
-    let origs = split(&values[4]);
-    let clips = split(&values[5]);
-    let comps = split(&values[6]);
-    let modes = split(&values[7]);
-    let n = imgs.len();
-    if n == 0 || poss.len() != n || sizes.len() != n || reps.len() != n || origs.len() != n || clips.len() != n || comps.len() != n || modes.len() != n {
-        return String::new();
-    }
-    let mut layers = Vec::with_capacity(n);
-    for i in 0..n {
-        let mut parts: Vec<String> = Vec::new();
-        if imgs[i] != "none" {
-            parts.push(imgs[i].clone());
-        }
-        let has_pos = poss[i] != "0% 0%";
-        let has_size = sizes[i] != "auto" && sizes[i] != "auto auto";
-        if has_size {
-            parts.push(format!("{} / {}", poss[i], sizes[i]));
-        } else if has_pos {
-            parts.push(poss[i].clone());
-        }
-        if reps[i] != "repeat" {
-            parts.push(reps[i].clone());
-        }
-        let (o, c) = (origs[i].as_str(), clips[i].as_str());
-        if o == "border-box" && c == "border-box" {
-            // initial pair: omit both
-        } else if o == "border-box" && c == "no-clip" {
-            parts.push("no-clip".to_owned());
-        } else if o == c {
-            parts.push(o.to_owned());
-        } else {
-            parts.push(format!("{o} {c}"));
-        }
-        if comps[i] != "add" {
-            parts.push(comps[i].clone());
-        }
-        if modes[i] != "match-source" {
-            parts.push(modes[i].clone());
-        }
-        if parts.is_empty() {
-            parts.push("none".to_owned());
-        }
-        layers.push(parts.join(" "));
-    }
-    layers.join(", ")
+#[cfg(test)]
+#[test]
+fn resetting_a_shared_mask_leaves_the_original_intact() {
+    let mut parent = BoxStyle::default();
+    parent.update_mask(|m| m.clips[0] = None);
+    let mut copy = parent.clone();
+    copy.update_mask(|m| m.clips[0] = Some(BackgroundClip::BorderBox));
+    assert!(copy.fx.mask.is_none());
+    assert_eq!(parent.fx.mask.as_ref().unwrap().clips, [None]);
+    assert_eq!(MaskStyle::initial().clips, [Some(BackgroundClip::BorderBox)]);
 }

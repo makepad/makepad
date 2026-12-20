@@ -1,0 +1,19 @@
+[package]
+name = "makepad-web-static-html"
+version = "0.1.0"
+edition = "2021"
+description = "Static HTML and CSS on Makepad's GPU web renderer: an allowlist sanitizer and a widget with no script, network or navigation in its crate graph"
+license = "MIT OR Apache-2.0"
+
+# What this crate may depend on is the whole of its safety argument: the DOM, CSS, layout, paint
+# and renderer crates, and base64 for inline pictures. It never depends on the web runtime, JS,
+# networking, media hosts or GPU compute (a test reads this file to keep it so).
+[dependencies]
+makepad-web-dom = { path = "../dom" }
+makepad-web-css = { path = "../css" }
+makepad-web-layout = { path = "../layout" }
+makepad-web-paint = { path = "../paint" }
+makepad-web-renderer = { path = "../renderer" }
+makepad-web-types = { path = "../types" }
+makepad-widgets = { path = "../../../widgets", default-features = false }
+makepad-base64 = { path = "../../base64" }

@@ -1,3 +1,4 @@
+#![forbid(unsafe_code)]
 //! Paint effects from layout to display items: `clip-path` reference boxes, `overflow-clip-margin`,
 //! `object-view-box`, multi-layer SVG masks and `perspective` reaching only a box's children.
 
@@ -48,14 +49,10 @@ fn clips(items: &[DisplayItem]) -> Vec<(Rect, BorderRadii)> {
 fn clip_path_geometry_boxes_pick_the_reference_box_and_its_corners() {
     // A 50×50 box with a 10px border, 5px padding and 20px margin, rounded by 30px.
     let boxed = |clip: &str| {
-        let bs = BoxStyle {
-            border_width: EdgeSizes::all(10.0),
-            padding: each(LengthPercentage::Px(5.0)),
-            margin: each(LengthOrAuto::px(20.0)),
-            border_radius: [LengthPercentage::Px(30.0), LengthPercentage::ZERO, LengthPercentage::ZERO, LengthPercentage::ZERO],
-            background_color: Color::BLACK,
-            ..sized(50.0, 50.0)
-        };
+        let bs = BoxStyle { border_width: EdgeSizes::all(10.0), padding: each(LengthPercentage::Px(5.0)), margin: each(LengthOrAuto::px(20.0)), ..sized(50.0, 50.0) }.with_paint(|g| {
+            g.border_radius = [LengthPercentage::Px(30.0), LengthPercentage::ZERO, LengthPercentage::ZERO, LengthPercentage::ZERO];
+            g.background_color = Color::BLACK;
+        });
         clips(&items(vec![el(2, with_extra(bs, &[(PropId::ClipPath, clip)]), vec![])]))
     };
     // The border box is at (20, 20), 80×80.
@@ -83,7 +80,7 @@ fn overflow_clip_margin_moves_the_clip_edge_of_overflow_clip_only() {
             padding: each(LengthPercentage::Px(5.0)),
             ..sized(100.0, 100.0)
         };
-        let child = el(3, BoxStyle { background_color: Color::BLACK, ..sized(300.0, 300.0) }, vec![]);
+        let child = el(3, (sized(300.0, 300.0)).with_paint(|g| g.background_color = Color::BLACK), vec![]);
         clips(&items(vec![el(2, with_extra(bs, &[(PropId::OverflowClipMargin, margin)]), vec![child])]))[0].0
     };
     // Border box (0, 0) 130×130; padding box (10, 10) 110×110; content box (15, 15) 100×100.
@@ -102,16 +99,16 @@ fn object_view_box_takes_the_place_of_the_natural_size() {
         "img",
         ComputedStyle {
             box_style: with_extra(
-                BoxStyle { object_fit: makepad_web_css::ObjectFit::Contain, ..sized(100.0, 100.0) },
+                (sized(100.0, 100.0)).with_misc(|g| g.object_fit = makepad_web_css::ObjectFit::Contain),
                 &[(PropId::ObjectViewBox, "inset(0px 0px 0px 50%)")],
             ),
             ..Default::default()
         },
         vec![],
     );
-    if let LayoutInputNode::Element { intrinsic_size, image, .. } = &mut img {
-        *intrinsic_size = Some(Size::new(100.0, 50.0));
-        *image = Some(ImageHandle(7));
+    if let LayoutInputNode::Element { replaced, .. } = &mut img {
+        replaced.intrinsic_size = Some(Size::new(100.0, 50.0));
+        replaced.content = Some(makepad_web_layout::PaintContent::Image(ImageHandle(7)));
     }
     let list = items(vec![img]);
     let draw = list.iter().find_map(|i| match i {
@@ -128,9 +125,9 @@ fn each_svg_mask_layer_is_its_own_reference() {
         images: vec![BackgroundImage::Url("#a".into()), BackgroundImage::Url("#b".into())],
         ..Default::default()
     };
-    let bs = BoxStyle { background_color: Color::BLACK, mask: Some(std::sync::Arc::new(mask)), ..sized(40.0, 40.0) };
+    let bs = (sized(40.0, 40.0)).with_paint(|g| g.background_color = Color::BLACK).with_fx(|g| g.mask = Some(std::sync::Arc::new(mask)));
     let ids: Vec<String> = items(vec![el(2, bs, vec![])]).into_iter().filter_map(|i| match i {
-        DisplayItem::PushSvgMask { mask_id, .. } => Some(mask_id),
+        DisplayItem::PushSvgMask(m) => Some(m.mask_id),
         _ => None,
     }).collect();
     assert_eq!(ids, ["b", "a"], "both layers read their `<mask>`, bottom first");
@@ -139,17 +136,22 @@ fn each_svg_mask_layer_is_its_own_reference() {
 #[test]
 fn perspective_reaches_children_not_their_descendants() {
     let turned = |id: u32, position: Position| {
-        let bs = BoxStyle { position, background_color: Color::BLACK, transform: vec![TransformOp::TranslateZ(-50.0)], ..sized(40.0, 40.0) };
+        let bs = BoxStyle { position, ..sized(40.0, 40.0) }.with_paint(|g| g.background_color = Color::BLACK).with_fx(|g| g.transform = vec![TransformOp::TranslateZ(-50.0)]);
         el(id, bs, vec![])
     };
     let stage = |children: Vec<LayoutInputNode>| {
         let bs = BoxStyle { position: Position::Relative, ..sized(100.0, 100.0) };
         el(2, with_extra(bs, &[(PropId::Perspective, "100px")]), children)
     };
-    let planes = |items: &[DisplayItem]| items.iter().filter(|i| matches!(i, DisplayItem::BeginPlane3D { .. })).count();
+    let planes = |items: &[DisplayItem]| items.iter().filter(|i| matches!(i, DisplayItem::BeginPlane3D(_))).count();
     assert_eq!(planes(&items(vec![stage(vec![turned(3, Position::Static)])])), 1, "a child is projected");
-    assert_eq!(planes(&items(vec![stage(vec![el(3, sized(10.0, 10.0), vec![]), turned(4, Position::Absolute)])])), 0,
-        "an abspos box after a static block may be that block's child: not projected");
+    let siblings = items(vec![stage(vec![el(3, sized(10.0, 10.0), vec![]), turned(4, Position::Absolute)])]);
+    assert_eq!(planes(&siblings), 1, "an abspos child remains a child after a static sibling");
+    let plane = siblings.iter().find_map(|i| match i {
+        DisplayItem::BeginPlane3D(p) => Some(p),
+        _ => None,
+    }).unwrap();
+    assert_eq!(plane.matrix[15], 1.5, "a child at z = -50px has w = 1 - z / 100px");
     assert_eq!(planes(&items(vec![stage(vec![el(3, sized(10.0, 10.0), vec![turned(4, Position::Absolute)])])])), 0,
         "a grandchild painted under its containing block is not projected");
     let positioned = el(3, BoxStyle { position: Position::Absolute, ..sized(10.0, 10.0) }, vec![]);
@@ -160,15 +162,14 @@ fn perspective_reaches_children_not_their_descendants() {
 #[test]
 fn a_backdrop_filter_on_a_projected_plane_reads_what_lies_behind_it() {
     let yellow = Color::rgb(255, 255, 0);
-    let card = BoxStyle {
-        backdrop_filter: vec![Filter::Invert(1.0)],
-        transform: vec![TransformOp::RotateAxis { axis: [0.0, 1.0, 0.0], angle: 45f32.to_radians() }],
-        ..sized(100.0, 100.0)
-    };
-    let stage = with_extra(BoxStyle { background_color: yellow, ..sized(100.0, 100.0) }, &[(PropId::Perspective, "600px")]);
+    let card = (sized(100.0, 100.0)).with_fx(|g| {
+        g.backdrop_filter = vec![Filter::Invert(1.0)];
+        g.transform = vec![TransformOp::RotateAxis { axis: [0.0, 1.0, 0.0], angle: 45f32.to_radians() }];
+    });
+    let stage = with_extra((sized(100.0, 100.0)).with_paint(|g| g.background_color = yellow), &[(PropId::Perspective, "600px")]);
     let root = LayoutInputNode::element(1, "div", ComputedStyle::default().anonymous_block(), vec![el(2, stage, vec![el(3, card, vec![])])]);
     let list = build_display_list(&compute_layout(&root, VIEW, &mut FixedTextMeasurer), VIEW);
-    assert!(list.items.iter().any(|i| matches!(i, DisplayItem::BeginPlane3D { .. })), "the card is a projected plane");
+    assert!(list.items.iter().any(|i| matches!(i, DisplayItem::BeginPlane3D(_))), "the card is a projected plane");
     let fb = rasterize_display_list(&list, &Default::default());
     assert_eq!(fb.pixel(50, 50), Color::rgb(0, 0, 255), "the yellow behind the card, inverted");
     assert_eq!(fb.pixel(2, 50), yellow, "the turned card leaves the stage's edge uncovered");

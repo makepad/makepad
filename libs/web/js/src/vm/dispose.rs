@@ -20,15 +20,12 @@ const NEEDS_AWAIT: i32 = 1;
 const HAS_AWAITED: i32 = 2;
 
 impl JsContext<'_> {
-    /// `Op::UsingAdd`: `AddDisposableResource` for the value on top of the
-    /// stack. A value that cannot be disposed is a TypeError here, at the
-    /// declaration.
-    pub(super) fn using_add(&mut self, list_at: usize, is_async: bool) -> JsResult<()> {
-        let value = *self.vm.stack.last().expect("resource");
-        let mark = self.root_mark();
-        let found = dispose_method(self, value, is_async);
-        self.root_reset(mark);
-        let Some((method, awaited)) = found? else { return Ok(()) };
+    /// `AddDisposableResource` of `value` (kept rooted by the caller) to the
+    /// list in stack slot `list_at`. A value that cannot be disposed is a
+    /// TypeError here, at the declaration.
+    pub(super) fn using_add_val(&mut self, list_at: usize, value: JsValue, is_async: bool) -> JsResult<()> {
+        let found = self.with_temp_roots(|cx| dispose_method(cx, value, is_async))?;
+        let Some((method, awaited)) = found else { return Ok(()) };
         let hint = match (is_async, awaited) {
             (false, _) => SYNC,
             (true, true) => ASYNC,
@@ -51,10 +48,10 @@ impl JsContext<'_> {
         Ok(())
     }
 
-    /// `Op::DisposeNext`: one turn of the loop of `DisposeResources`. Pushes
-    /// a value and a tag: 0 when no resource is left, 1 after a disposal
-    /// that needs no await, 2 when the value is to be awaited.
-    pub(super) fn dispose_next(&mut self, list_at: usize) -> JsResult<()> {
+    /// One turn of the loop of `DisposeResources` on the list in stack slot
+    /// `list_at`. Returns a value and a tag: 0 when no resource is left, 1
+    /// after a disposal that needs no await, 2 when the value is to be awaited.
+    pub(super) fn dispose_next_val(&mut self, list_at: usize) -> JsResult<[JsValue; 2]> {
         let list = self.vm.stack[list_at].as_obj().expect("resource list");
         let (value, tag) = loop {
             self.vm.tick()?;
@@ -101,14 +98,13 @@ impl JsContext<'_> {
             break (awaited, 2);
         };
         self.vm.sync_array_len(list);
-        self.vm.stack.extend([value, JsValue::from_i32(tag)]);
-        Ok(())
+        Ok([value, JsValue::from_i32(tag)])
     }
 
-    /// `Op::DisposeMerge`: a disposal threw. Over a pending throw the two
-    /// become a `SuppressedError`; any other pending completion is replaced.
-    pub(super) fn dispose_merge(&mut self, kind_at: usize, value_at: usize) {
-        let thrown = self.vm.stack.pop().expect("thrown value");
+    /// A disposal threw `thrown` into the pending completion in stack slots
+    /// `kind_at` and `value_at`. Over a pending throw the two become a
+    /// `SuppressedError`; any other pending completion is replaced.
+    pub(super) fn dispose_merge_val(&mut self, kind_at: usize, value_at: usize, thrown: JsValue) {
         let pending = (self.vm.stack[kind_at].as_int() == Some(1)).then(|| self.vm.stack[value_at]);
         self.vm.stack[value_at] = merge(self.vm, pending, thrown);
         self.vm.stack[kind_at] = JsValue::from_i32(1);

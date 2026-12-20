@@ -1,7 +1,7 @@
 #![forbid(unsafe_code)]
 
 //! The CSS conformance runner end to end: the software rasterizer and its
-//! diffs, the three WPT test formats, CSSOM under a stressed collector, the
+//! diffs, the WPT test formats, CSSOM under a stressed collector, the
 //! file transport's containment, discovery, the scoreboard, and the
 //! built-in corpus.
 use makepad_web_net::{NetError, NetLimits, NetTransport, RawHttpRequest, Url};
@@ -11,12 +11,12 @@ use makepad_web_paint::{
 };
 use makepad_web_runtime::{PageSession, RuntimeConfig, RuntimeEvent};
 use makepad_web_types::{
-    BorderRadii, BorderStyle, ClipShape, Color, DisplayItem, DisplayList, EdgeSizes, FilterOp, FontSpec, GradientFill, GradientKind, GradientStop,
-    PageCommand, PageEvent, Point, Rect, Size, TextDecoration, TextMeasurer, WebInputEvent,
+    BorderData, BorderRadii, BorderStyle, ClipShape, Color, DisplayItem, DisplayList, EdgeSizes, FillGradientData, FilterOp, FontSpec,
+    GradientFill, GradientKind, GradientStop, PageCommand, PageEvent, Point, Rect, Size, TextDecoration, TextMeasurer, WebInputEvent,
 };
 use makepad_web_wpt::{
     builtin_corpus, case_for, compare_reports, discover_wpt_dir, parse_metadata, run_wpt_cases, wpt_root_from_env, WptCase,
-    WptCaseResult, WptFsTransport, WptOutcome, WptReport, WptRunConfig, WptTestKind,
+    WptCaseResult, WptFsTransport, WptOutcome, WptReport, WptRunConfig, WptSubtestResult, WptTestKind,
 };
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -30,7 +30,7 @@ const BASELINE_FLOOR: usize = 632;
 const GREEN: Color = Color::rgb(0, 128, 0);
 
 fn raster(w: f32, h: f32, items: Vec<DisplayItem>) -> RgbaFramebuffer {
-    let list = DisplayList { viewport: Size::new(w, h), content_size: Size::ZERO, background: Color::WHITE, items };
+    let list = DisplayList { items, ..DisplayList::new(Size::new(w, h), Size::ZERO, Color::WHITE) };
     rasterize_display_list(&list, &SoftwareResources::default())
 }
 
@@ -75,13 +75,13 @@ fn software_rasterizer_solid_rounded_clipped_and_group_opacity() {
 #[test]
 fn software_rasterizer_borders_miter_gradient_and_transform() {
     let clear = Color::TRANSPARENT;
-    let triangle = raster(100.0, 100.0, vec![DisplayItem::Border {
+    let triangle = raster(100.0, 100.0, vec![DisplayItem::from(BorderData {
         rect: Rect::new(0.0, 0.0, 100.0, 100.0),
         widths: EdgeSizes::all(50.0),
         colors: [GREEN, clear, clear, clear],
         styles: [BorderStyle::Solid; 4],
         radii: BorderRadii::ZERO,
-    }]);
+    })]);
     assert_eq!(triangle.pixel(50, 10), GREEN, "top triangle");
     assert_eq!(triangle.pixel(20, 10), GREEN, "above the left miter");
     assert_eq!(triangle.pixel(10, 20), Color::WHITE, "below the left miter");
@@ -89,7 +89,7 @@ fn software_rasterizer_borders_miter_gradient_and_transform() {
     assert_eq!(triangle.pixel(90, 20), Color::WHITE, "right of the right miter");
     assert_eq!(triangle.pixel(50, 60), Color::WHITE, "bottom half");
 
-    let gradient = raster(100.0, 10.0, vec![DisplayItem::FillGradient {
+    let gradient = raster(100.0, 10.0, vec![DisplayItem::from(FillGradientData {
         rect: Rect::new(0.0, 0.0, 100.0, 10.0),
         radii: BorderRadii::ZERO,
         tile: Rect::new(0.0, 0.0, 100.0, 10.0),
@@ -99,7 +99,7 @@ fn software_rasterizer_borders_miter_gradient_and_transform() {
             stops: vec![GradientStop { offset: 0.0, color: Color::rgb(255, 0, 0) }, GradientStop { offset: 1.0, color: Color::rgb(0, 0, 255) }],
             repeating: false,
         },
-    }]);
+    })]);
     let (left, mid, right) = (gradient.pixel(0, 5), gradient.pixel(50, 5), gradient.pixel(99, 5));
     assert!(left.r > 245 && left.b < 10, "red at the left: {left:?}");
     assert!(right.b > 245 && right.r < 10, "blue at the right: {right:?}");
@@ -149,7 +149,7 @@ fn max_state_depth_does_not_corrupt_raster_state() {
 
 #[test]
 fn ahem_metrics_and_glyph_shapes_exact() {
-    let font = FontSpec { families: vec!["AHEM".into()], size_px: 20.0, ..FontSpec::default() };
+    let font = FontSpec { families: FontSpec::families_from_strs(&["AHEM"]), size_px: 20.0, ..FontSpec::default() };
     assert!(is_ahem_font(&font));
     assert!(!is_ahem_font(&FontSpec::default()));
     let mut m = AhemTextMeasurer;
@@ -161,14 +161,9 @@ fn ahem_metrics_and_glyph_shapes_exact() {
     assert_eq!(ahem_glyph_shape('p'), AhemGlyphShape::DescenderBar);
     assert_eq!(ahem_glyph_shape(' '), AhemGlyphShape::Blank);
 
-    let fb = raster(100.0, 20.0, vec![DisplayItem::TextRun {
-        pos: Point::ZERO,
-        max_width: 100.0,
-        text: "XÉxp ".into(),
-        font,
-        color: Color::BLACK,
-        decoration: TextDecoration::default(),
-    }]);
+    let mut list = DisplayList::new(Size::new(100.0, 20.0), Size::ZERO, Color::WHITE);
+    list.push_text_run(Point::ZERO, 100.0, "XÉxp ", &font, Color::BLACK, TextDecoration::default());
+    let fb = rasterize_display_list(&list, &SoftwareResources::default());
     let column = |x: u32| (0..20).map(|y| fb.pixel(x, y) == Color::BLACK).collect::<Vec<_>>();
     let rows = |from: usize, to: usize| (0..20).map(|y| (from..to).contains(&y)).collect::<Vec<_>>();
     assert_eq!(column(10), rows(0, 20), "X fills the em square");
@@ -303,6 +298,8 @@ fn check_layout_th_geometry_and_ahem_sync_layout() {
 fn testharness_cssom_supports_style_validation_and_pseudo() {
     let page = format!(
         r#"{HEAD}{HARNESS}<style id=st>#el::before {{ content: "hi" }}</style>
+<style id=names>@namespace shape "http://www.w3.org/2000/svg"; shape|rect {{ fill: blue }}
+@namespace late "urn:late"; late|rect {{ fill: red }}</style>
 <div id=el></div><div style="display:none;color:rgb(0,128,0)"><span id=hidden></span></div>
 <script>
 var el = document.getElementById('el');
@@ -325,6 +322,16 @@ test(function () {{
   assert_equals(sheet.cssRules.length, 1);
   assert_throws_dom('IndexSizeError', function () {{ sheet.deleteRule(5); }});
 }}, 'style sheet rules');
+test(function () {{
+  var sheet = document.getElementById('names').sheet;
+  assert_equals(sheet.cssRules.length, 2);
+  var ns = sheet.cssRules[0];
+  assert_equals(ns.prefix, 'shape');
+  assert_equals(ns.namespaceURI, 'http://www.w3.org/2000/svg');
+  assert_equals(ns.cssText, '@namespace shape url("http://www.w3.org/2000/svg");');
+  sheet.insertRule('shape|circle {{ fill: green }}', 2);
+  assert_equals(sheet.cssRules[2].selectorText, 'shape|circle');
+}}, 'namespace bindings survive CSSOM serialization and insertion');
 </script>"#
     );
     let single = |body: &str| format!("{HEAD}{HARNESS}<script>setup({{single_test:true}});{body}</script>");
@@ -342,7 +349,7 @@ test(function () {{
     }
     let r = result(&report, "t/cssom");
     let failed: Vec<_> = r.subtests.iter().filter(|t| !t.passed).collect();
-    assert_eq!(r.subtests.len(), 6, "{}", r.detail);
+    assert_eq!(r.subtests.len(), 7, "{}", r.detail);
     assert!(failed.is_empty(), "{failed:?}");
     assert_eq!(r.outcome, WptOutcome::Pass);
 }
@@ -450,19 +457,33 @@ fn wpt_directory_discovery_classifies_all_three_formats() {
         ("css-flexbox/b.html", "<script src=/resources/check-layout-th.js></script>"),
         ("css-flexbox/c.html", "<link rel=mismatch href=support/m.html>"),
         ("css-flexbox/support/m.html", "<link rel=match href=x.html>"),
+        ("css-namespaces/case.xml", "<html xmlns='http://www.w3.org/1999/xhtml'><head>\
+            <link rel='match' href='reference/target.xml'/></head><body>test</body></html>"),
+        ("css-namespaces/reference/target.xml", "<html xmlns='http://www.w3.org/1999/xhtml'><body>test</body></html>"),
+        ("css-namespaces/plain.xml", "<root/>"),
+        ("css-namespaces/tree.xml", "<Root xmlns='urn:example'><head xmlns='http://www.w3.org/1999/xhtml'>\
+            <script src='/resources/testharness.js'></script><script src='/resources/testharnessreport.js'></script>\
+            <script>test(function () { assert_equals(document.documentElement.localName, 'Root');\
+            assert_equals(document.documentElement.namespaceURI, 'urn:example'); }, 'XML root');</script></head></Root>"),
         ("css-values/d.html", "<script src=/resources/testharness.js></script>"),
         ("css-values/e.html", "<meta name=flags content='ahem interact'><script src=/resources/testharness.js></script>"),
         ("css-values/plain.html", "<p>no test here"),
         ("css-values/f.html", "<link rel=match href=linked.html>"),
         ("css-values/linked.html", "<link rel=match href=f.html>"),
+        ("css-values/g.html", "<link rel=match href=../reference/bold.html>"),
+        ("reference/bold.html", "<link rel=mismatch href=plain.html><b>text</b>"),
+        ("reference/plain.html", "<p>text"),
+        ("reference/plain-ref.html", "<link rel=mismatch href=bold.html>"),
+        ("reference/support/x.html", "<link rel=match href=plain.html>"),
     ];
     for (path, html) in pages {
         write(&css.join(path), html);
     }
     let cases = discover_wpt_dir(&dir, None).expect("discovery");
     let ids: Vec<&str> = cases.iter().map(|c| c.id.as_str()).collect();
-    assert_eq!(ids, ["CSS2/box/a", "css-flexbox/b", "css-flexbox/c", "css-values/d", "css-values/e"],
-        "f and linked reference each other, so both count as references");
+    assert_eq!(ids, ["CSS2/box/a", "css-flexbox/b", "css-flexbox/c", "css-namespaces/case", "css-namespaces/tree", "css-values/d", "css-values/e", "css-values/g", "reference/bold"],
+        "f and linked reference each other, so both count as references; only css/reference/ holds pages that are both");
+    assert_eq!(discover_wpt_dir(&dir, Some("css/reference")).unwrap().len(), 1);
     let by = |id: &str| cases.iter().find(|c| c.id == id).expect(id);
     assert_eq!(by("CSS2/box/a").module, "CSS2/box");
     assert_eq!(by("CSS2/box/a").kind, WptTestKind::Reftest);
@@ -470,9 +491,106 @@ fn wpt_directory_discovery_classifies_all_three_formats() {
     assert_eq!(by("CSS2/box/a").refs[0].fuzzy.total_pixels.max, 10);
     assert_eq!(by("css-flexbox/b").kind, WptTestKind::CheckLayout);
     assert_eq!(by("css-flexbox/c").refs[0].ref_path, "css/css-flexbox/support/m.html");
+    assert_eq!(by("css-namespaces/case").refs[0].ref_path, "css/css-namespaces/reference/target.xml");
+    let config = WptRunConfig { wpt_root: Some(dir.clone()), module_filter: Some("css-namespaces".into()), ..config() };
+    let report = run_wpt_cases(&cases, Arc::new(HashMap::new()), &config);
+    assert_eq!(result(&report, "css-namespaces/case").outcome, WptOutcome::Pass);
+    let xml = result(&report, "css-namespaces/tree");
+    assert_eq!(xml.outcome, WptOutcome::Pass, "{}", xml.detail);
+    assert_eq!(xml.subtests.len(), 1);
     assert_eq!(by("css-values/d").kind, WptTestKind::Testharness);
     assert_eq!(by("css-values/e").skip_reason.as_deref(), Some("flags: interact"));
     assert!(cases.iter().all(|c| c.skip_reason.is_none() || c.id == "css-values/e"));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn css_script_globals_and_variants_run_in_their_own_realms() {
+    let dir = scratch_dir("script-globals");
+    let css = dir.join("css/t");
+    write(&css.join("both.any.js"), "// META: script=helper.js\n\
+        test(() => { assert_equals(typeof document, GLOBAL.isWindow() ? 'object' : 'undefined'); \
+        assert_equals(helper, 42); }, GLOBAL.isWindow() ? 'window' : 'worker');");
+    write(&css.join("helper.js"), "self.helper = 42;");
+    write(&css.join("only.any.js"), "// META: global=worker,!window\n// META: variant=?x\n\
+        test(() => { assert_equals(location.search, '?x'); assert_true(GLOBAL.isWorker()); }, 'worker only');");
+    write(&css.join("one.window.js"), "// META: variant=\n// META: variant=?x\n\
+        test(() => assert_equals(location.search, '?x'), 'window query');");
+    write(&css.join("excluded.any.js"), "// META: global=sharedworker,serviceworker\n");
+    write(&css.join("hash.html"), &format!("{HEAD}<meta name=variant content='#a'><meta name=variant content='#b'>{HARNESS}\
+        <script>test(() => assert_true(location.hash.length > 1), location.hash);</script>"));
+    write(&css.join("variants.html"), &format!("{HEAD}<meta name=variant content='?a'><meta name=variant content='?b'>{HARNESS}\
+        <script>test(() => assert_equals(location.search, '?a'), 'search');</script>"));
+    let cases = discover_wpt_dir(&dir, None).unwrap();
+    let ids: Vec<_> = cases.iter().map(|c| c.id.as_str()).collect();
+    assert_eq!(ids, ["t/both.any", "t/both.any.worker", "t/hash#a", "t/hash#b", "t/one.window", "t/one.window?x", "t/only.any.worker?x", "t/variants?a", "t/variants?b"]);
+    let report = run_wpt_cases(&cases, Arc::default(), &WptRunConfig { threads: 1, wpt_root: Some(dir.clone()), ..config() });
+    assert_eq!(result(&report, "t/hash#b").subtests[0].name, "#b");
+    assert_eq!(result(&report, "t/both.any").subtests[0].name, "window");
+    let worker = result(&report, "t/both.any.worker");
+    assert_eq!(worker.outcome, WptOutcome::Pass, "{worker:?}");
+    assert_eq!(worker.subtests[0].name, "worker");
+    assert_eq!(result(&report, "t/variants?b").outcome, WptOutcome::Fail);
+    assert_eq!(result(&report, "t/one.window").outcome, WptOutcome::Fail);
+    assert_eq!((report.passed, report.failed), (7, 2), "{:?}", report.results);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn css_svg_documents_run_scripts_and_compare_pixels() {
+    let dir = scratch_dir("svg-documents");
+    let css = dir.join("css/t");
+    let root = "<svg xmlns='http://www.w3.org/2000/svg' xmlns:h='http://www.w3.org/1999/xhtml' width='100' height='100'>";
+    write(&css.join("script.svg"), &format!("{root}<h:script src='/resources/testharness.js'/>\
+        <h:script src='/resources/testharnessreport.js'/><script>test(() => {{ \
+        assert_equals(document.documentElement.localName, 'svg'); \
+        assert_equals(document.documentElement.namespaceURI, 'http://www.w3.org/2000/svg'); }}, 'SVG root');</script></svg>"));
+    write(&css.join("green-ref.svg"), &format!("{root}<rect width='100' height='100' fill='green'/></svg>"));
+    for color in ["green", "red"] {
+        write(&css.join(format!("{color}.svg")), &format!("{root}<h:link rel='match' href='green-ref.svg'/>\
+            <rect width='100' height='100' fill='{color}'/></svg>"));
+    }
+    let cases = discover_wpt_dir(&dir, None).unwrap();
+    assert_eq!(cases.len(), 3);
+    let report = run_wpt_cases(&cases, Arc::default(), &WptRunConfig { wpt_root: Some(dir.clone()), ..config() });
+    let script = result(&report, "t/script.svg");
+    assert_eq!(script.outcome, WptOutcome::Pass, "{script:?}");
+    assert_eq!(result(&report, "t/green.svg").outcome, WptOutcome::Pass);
+    assert_eq!(result(&report, "t/red.svg").outcome, WptOutcome::Fail);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn css_crash_requires_a_loaded_document_without_script_errors_or_waits() {
+    let dir = scratch_dir("crash");
+    let css = dir.join("css/t");
+    write(&css.join("crashtests/a.html"), "<html class=test-wait><script>requestAnimationFrame(() => \
+        document.documentElement.classList.remove('test-wait'));</script><p>paint");
+    write(&css.join("b-crash-001.html"), "<html class=reftest-wait><script>setTimeout(() => \
+        document.documentElement.classList.remove('reftest-wait'), 100);</script>");
+    write(&css.join("c-crash.html"), "<html class=test-wait>");
+    write(&css.join("d-crash.html"), "<script>throw new Error('test failed')</script>");
+    write(&css.join("crashtests/support/f.html"), "<p>support");
+    write(&dir.join("other/crashtests/a.html"), "<p>other");
+    assert!(discover_wpt_dir(&dir, Some("other")).unwrap().is_empty());
+    let mut cases = discover_wpt_dir(&dir, Some("css/t")).unwrap();
+    cases.push(case_for("css/t/missing-crash.html", &parse_metadata("")).unwrap());
+    assert_eq!(cases.len(), 5);
+    assert!(cases.iter().all(|c| c.kind == WptTestKind::Crashtest));
+    // Only the page that waits for ever needs a short deadline.
+    let (waits, rest): (Vec<_>, Vec<_>) = cases.into_iter().partition(|c| c.id == "t/c-crash");
+    let report = run_wpt_cases(&rest, Arc::default(), &WptRunConfig { wpt_root: Some(dir.clone()), ..config() });
+    let back = WptReport::from_json(&report.to_json()).unwrap();
+    assert_eq!(back.modules, report.modules);
+    assert_eq!(back.harness_subtests_total, 0);
+    assert_eq!((back.modules[0].crashtest_pass, back.modules[0].crashtest_total), (2, 4), "{:?}", back.results);
+    let waiting = run_wpt_cases(&waits, Arc::default(), &WptRunConfig {
+        wpt_root: Some(dir.clone()), per_test_timeout: Duration::from_millis(350), ..config()
+    });
+    assert_eq!((waiting.modules[0].crashtest_pass, waiting.modules[0].crashtest_total), (0, 1));
+    assert_eq!(result(&waiting, "t/c-crash").outcome, WptOutcome::Timeout);
+    assert_eq!(result(&back, "t/d-crash").outcome, WptOutcome::Error);
+    assert_eq!(result(&back, "t/missing-crash").outcome, WptOutcome::Error);
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -547,7 +665,7 @@ fn scoreboard_json_markdown_and_regression_diff() {
         before.results.iter().map(|r| (r.id.clone(), r.outcome)).collect::<Vec<_>>());
     assert_eq!(back.results[1].detail, "d \"q\"\n");
     let md = before.to_markdown();
-    assert!(md.contains("| m | 1 | 1 | 0 | 0 | 0 | 2 | 50.0 | 1/1 | 0/1 | 0/0 |"), "{md}");
+    assert!(md.contains("| m | 1 | 1 | 0 | 0 | 0 | 2 | 50.0 | 1/1 | 0/1 | 0/0 | 1/2 | 50.0 |"), "{md}");
 
     let after = WptReport::from_results(vec![
         case_result("m/a", "m", Reftest, Fail),
@@ -560,6 +678,100 @@ fn scoreboard_json_markdown_and_regression_diff() {
     assert_eq!(diff.regressions, ["m/a"]);
     assert_eq!(diff.module_deltas, [("m".to_string(), 50.0, 50.0), ("n".to_string(), 0.0, 50.0)]);
     assert!(diff.to_markdown().contains("Regressions (1):\n- m/a"));
+}
+
+fn with_subtests(mut c: WptCaseResult, results: &[bool]) -> WptCaseResult {
+    c.subtests = results.iter().enumerate().map(|(i, &passed)| WptSubtestResult {
+        name: format!("t{i} \"q\""), passed, message: (!passed).then(|| "assert_equals: x\ny".to_owned()),
+    }).collect();
+    c
+}
+
+#[test]
+fn subtests_count_as_wpt_fyi_through_json_markdown_and_diff() {
+    use WptOutcome::*;
+    use WptTestKind::*;
+    let before = WptReport::from_results(vec![
+        case_result("m/ref-pass", "m", Reftest, Pass),
+        case_result("m/ref-fail", "m", Reftest, Fail),
+        with_subtests(case_result("m/th", "m", Testharness, Fail), &[true, true, false]),
+        with_subtests(case_result("m/layout", "m", CheckLayout, Pass), &[true, true]),
+        case_result("n/no-report", "n", Testharness, Timeout),
+        with_subtests(case_result("n/partial", "n", Testharness, Timeout), &[true, false]),
+        case_result("n/layout-error", "n", CheckLayout, Error),
+        with_subtests(case_result("n/skipped", "n", Testharness, Skip), &[true]),
+        with_subtests(case_result("n/variants", "n", Reftest, Fail), &[true, false]),
+    ], 5);
+    let scores: Vec<_> = before.results.iter().map(WptCaseResult::subtest_score).collect();
+    assert_eq!(scores, [(1, 1), (0, 1), (2, 3), (2, 2), (0, 1), (1, 2), (0, 1), (0, 0), (1, 2)]);
+    let (m, n) = (&before.modules[0], &before.modules[1]);
+    assert_eq!((m.subtests_passed, m.subtests_total, m.harness_subtests_passed, m.harness_subtests_total), (5, 7, 4, 5));
+    assert_eq!((n.subtests_passed, n.subtests_total, n.harness_subtests_passed, n.harness_subtests_total), (2, 6, 1, 4));
+    assert_eq!((before.subtests_passed, before.subtests_total, before.harness_subtests_passed, before.harness_subtests_total), (7, 13, 5, 9));
+    assert_eq!(format!("{:.2}", before.subtest_pass_rate_pct()), "53.85");
+    assert_eq!((before.passed, before.total, before.skipped), (2, 9, 1), "test-file counts stay per page");
+
+    let json = before.to_json();
+    assert!(json.contains("\"subtests_passed\":7,\"subtests_total\":13,\"subtest_pass_rate_pct\":53.85,\"harness_subtests_passed\":5,\"harness_subtests_total\":9"), "{json}");
+    assert!(json.contains("\"testharness\":[0,1],\"subtests_passed\":5,\"subtests_total\":7,\"subtest_pass_rate_pct\":71.43"), "{json}");
+    let back = WptReport::from_json(&json).expect("the JSON reads back");
+    assert_eq!(back.modules, before.modules, "per-module scores, subtests included, read back exactly");
+    assert_eq!((back.subtests_passed, back.subtests_total, back.harness_subtests_passed, back.harness_subtests_total), (7, 13, 5, 9));
+    assert_eq!(back.results[2].subtests, before.results[2].subtests, "names and messages survive escaping");
+
+    let md = before.to_markdown();
+    assert!(md.contains("| m | 2 | 2 | 0 | 0 | 0 | 4 | 50.0 | 1/2 | 1/1 | 0/1 | 5/7 | 71.4 |"), "{md}");
+    assert!(md.contains("| **All** | **2** | **3** | **1** | **2** | **1** | **9** | **25.0** | | | | **7/13** | **53.8** |"), "{md}");
+    assert!(md.contains("Subtests (as wpt.fyi counts them): 7/13 (53.8%): reftest 2/4, check-layout and testharness 5/9"), "{md}");
+
+    let after = WptReport::from_results(vec![
+        case_result("m/ref-pass", "m", Reftest, Pass),
+        with_subtests(case_result("m/th", "m", Testharness, Pass), &[true, true, true, true]),
+    ], 5);
+    let diff = compare_reports(&back, &after);
+    assert_eq!((diff.before_subtests_passed, diff.before_subtests_total, diff.after_subtests_passed, diff.after_subtests_total), (7, 13, 5, 5));
+    assert!(diff.to_markdown().contains("Subtests passed 7/13 -> 5/5 (-2 passed, -8 total)"), "{}", diff.to_markdown());
+}
+
+#[test]
+fn variants_timeouts_and_setup_errors_count_as_upstream() {
+    let (cases, files) = pages(&[
+        ("t/variants.html", format!(
+            "{HEAD}<meta name=variant content='?fail'><meta name=variant content='?pass'>{HARNESS}\
+             <script>test(function () {{ assert_equals(location.search, '?pass'); }}, 'search'); test(function () {{}}, 'always');</script>"
+        )),
+        ("t/ref.html", format!("{HEAD}<div style='width:10px;height:10px;background:green'></div>")),
+        ("t/variant-shots.html", format!(
+            "{HEAD}<meta name=variant content='?a'><meta name=variant content='?b'><link rel=match href=ref.html>\
+             <div style='width:10px;height:10px;background:green'></div>"
+        )),
+        ("t/stalled.html", format!("{HEAD}{HARNESS}<script>test(function () {{}}, 'done'); async_test('never done');</script>")),
+        ("t/setup-throws.html", format!(
+            "{HEAD}{HARNESS}<script>setup(function () {{ assert_implements(false, 'feature'); }}); test(function () {{}}, 'after setup');</script>"
+        )),
+    ]);
+    let report = run_wpt_cases(&cases, files, &config());
+    let v = result(&report, "t/variants");
+    assert_eq!(v.outcome, WptOutcome::Fail, "{}", v.detail);
+    assert!(v.detail.starts_with("t/variants.html?fail: "), "{}", v.detail);
+    let names: Vec<_> = v.subtests.iter().map(|t| (t.name.as_str(), t.passed)).collect();
+    assert_eq!(names, [
+        ("t/variants.html?fail: search", false), ("t/variants.html?fail: always", true),
+        ("t/variants.html?pass: search", true), ("t/variants.html?pass: always", true),
+    ], "a failing variant does not hide the next");
+    let r = result(&report, "t/variant-shots");
+    assert_eq!(r.outcome, WptOutcome::Pass, "{}", r.detail);
+    assert_eq!(r.subtest_score(), (2, 2), "one per reftest variant: {:?}", r.subtests);
+    let s = result(&report, "t/stalled");
+    assert_eq!(s.outcome, WptOutcome::Timeout, "{}", s.detail);
+    assert_eq!(s.subtests.iter().map(|t| (t.name.as_str(), t.passed)).collect::<Vec<_>>(), [("done", true), ("never done", false)]);
+    assert_eq!(s.subtests[1].message.as_deref(), Some("Test timed out"));
+    assert_eq!(s.subtest_score(), (1, 2));
+    let e = result(&report, "t/setup-throws");
+    assert_eq!(e.outcome, WptOutcome::Error, "{}", e.detail);
+    assert!(e.subtests.is_empty(), "as upstream, a failed setup runs no later test: {:?}", e.subtests);
+    assert_eq!(e.subtest_score(), (0, 1));
+    assert_eq!((report.subtests_passed, report.subtests_total, report.harness_subtests_total), (6, 9, 7));
 }
 
 fn check_clean(report: &WptReport) {
@@ -608,7 +820,8 @@ fn builtin_corpus_full_baseline_scoreboard_and_speed() {
     assert_eq!(first.modules.len(), 31);
     check_clean(&first);
     assert!(first.passed >= BASELINE_FLOOR, "{} passed, the floor is {BASELINE_FLOOR}", first.passed);
-    let second = run_wpt_cases(&corpus.cases, files, &config);
+    let second = run_wpt_cases(&corpus.cases, files, &WptRunConfig { verify_scenes: true, ..config });
+    check_clean(&second);
     let outcomes = |r: &WptReport| r.results.iter().map(|c| (c.id.clone(), c.outcome, c.diff.map(|d| d.diff_pixels))).collect::<Vec<_>>();
     assert_eq!(outcomes(&first), outcomes(&second), "two runs agree case by case");
     let back = WptReport::from_json(&first.to_json()).expect("the scoreboard reads back");
@@ -791,10 +1004,10 @@ fn tiled_and_repeating_gradients_have_no_tile_or_stop_cap() {
     let halves = |period: f32| -> Vec<GradientStop> {
         [(0.0, GREEN), (0.5, GREEN), (0.5, BLUE), (1.0, BLUE)].iter().map(|&(o, color)| GradientStop { offset: o * period, color }).collect()
     };
-    let item = |tile: Rect, pitch: Size, stops: Vec<GradientStop>, repeating: bool| DisplayItem::FillGradient {
+    let item = |tile: Rect, pitch: Size, stops: Vec<GradientStop>, repeating: bool| DisplayItem::from(FillGradientData {
         rect, radii: BorderRadii::ZERO, tile, pitch,
         fill: GradientFill { kind: GradientKind::Linear { angle_deg: 90.0 }, stops, repeating },
-    };
+    });
     // 4000 tiles of 2x1, and 2000 periods of 2px along one 4000px line
     // (the old caps were 256 tiles and 128 stops).
     let tiled = raster(4000.0, 2.0, vec![item(Rect::new(0.0, 0.0, 2.0, 1.0), Size::new(2.0, 1.0), halves(1.0), false)]);
@@ -807,8 +1020,8 @@ fn tiled_and_repeating_gradients_have_no_tile_or_stop_cap() {
     // A tiled layer is one item, however many tiles it has.
     let (s, _) = session("<div style='width:3000px;height:3000px;background:linear-gradient(90deg, green 4px, transparent 4px) 0 0 / 8px 8px'></div>");
     let list = s.display_list().expect("a painted page");
-    let gradients: Vec<_> = list.items.iter().filter(|i| matches!(i, DisplayItem::FillGradient { .. })).collect();
-    assert!(matches!(gradients.as_slice(), [DisplayItem::FillGradient { tile, pitch, .. }] if (tile.width, tile.height) == (8.0, 8.0) && *pitch == Size::new(8.0, 8.0)),
+    let gradients: Vec<_> = list.items.iter().filter(|i| matches!(i, DisplayItem::FillGradient(_))).collect();
+    assert!(matches!(gradients.as_slice(), [DisplayItem::FillGradient(g)] if (g.tile.width, g.tile.height) == (8.0, 8.0) && g.pitch == Size::new(8.0, 8.0)),
         "one FillGradient for 140 625 tiles: {gradients:?}");
 }
 
@@ -821,7 +1034,7 @@ fn filter_and_clip_path_software_reference() {
     }
     gray[18] = 1.0;
     let filtered = |x: f32, op: FilterOp, color: Color| [
-        DisplayItem::PushFilter { bounds: Rect::new(x, 0.0, 40.0, 40.0), ops: vec![op] },
+        DisplayItem::push_filter(Rect::new(x, 0.0, 40.0, 40.0), vec![op]),
         fill(x + 10.0, 10.0, 20.0, 20.0, color, 0.0),
         DisplayItem::PopFilter,
     ];
@@ -830,10 +1043,10 @@ fn filter_and_clip_path_software_reference() {
     items.extend(filtered(40.0, FilterOp::DropShadow { offset: Point::new(5.0, 5.0), blur: 0.0, color: Color::rgb(0, 0, 255) }, GREEN));
     items.extend(filtered(80.0, FilterOp::Blur(3.0), Color::BLACK));
     items.extend([
-        DisplayItem::PushClipShape(ClipShape::Ellipse { center: Point::new(150.0, 20.0), radii: Size::new(20.0, 10.0) }),
+        DisplayItem::push_clip_shape(ClipShape::Ellipse { center: Point::new(150.0, 20.0), radii: Size::new(20.0, 10.0) }),
         fill(120.0, 0.0, 60.0, 40.0, GREEN, 0.0),
         DisplayItem::PopClip,
-        DisplayItem::PushClipShape(ClipShape::Polygon {
+        DisplayItem::push_clip_shape(ClipShape::Polygon {
             points: [(180.0, 0.0), (220.0, 0.0), (220.0, 40.0), (180.0, 40.0), (180.0, 0.0), (200.0, 0.0), (200.0, 20.0), (180.0, 20.0)].map(|(x, y)| Point::new(x, y)).to_vec(),
             even_odd: true,
         }),
@@ -889,10 +1102,7 @@ fn counters_scope_and_marker_numbering() {
          ol ol { list-style-type: lower-roman } .m::marker { content: '<' counter(list-item) '>' }</style>\
          <ol start=3><li>A<li value=7>B<li>C<ol><li>D</ol><li class=m>E</ol>\
          <div id=s><div>X<section><div>Y</div><div>Z</div></section></div><div>W</div></div>");
-    let text: String = s.display_list().expect("a frame").items.iter().filter_map(|item| match item {
-        DisplayItem::TextRun { text, .. } => Some(text.as_str()),
-        _ => None,
-    }).collect();
+    let text: String = s.display_list().expect("a frame").text_runs().map(|run| run.text).collect();
     for (want, what) in [
         ("3.", "start=3 numbers the first item"), ("7.", "value=7 sets the counter"), ("8.", "the next item continues from the set value"),
         ("i.", "a nested list numbers in its own scope"), ("<9>", "::marker content reads list-item, untouched by the nested list"),

@@ -6,8 +6,9 @@
 
 use crate::layout_props::{GridArea, GridAutoFlow, GridLine, LineName, TrackBreadth, TrackEntry, TrackRepeat, TrackSize, MAX_GRID_LINE};
 use crate::shorthand::{ident_in, kw, parse_lp, trim};
+use crate::style::BoxStyle;
 use crate::tokenizer::Token;
-use crate::values::{comp_function, split_commas, split_components, LengthCtx, LengthPercentage};
+use crate::values::{comp_function, split_commas, components, LengthCtx, LengthPercentage};
 
 pub(crate) fn integer(v: &[Token]) -> Option<i32> {
     crate::calc::parse_integer(v, &LengthCtx::default())
@@ -20,6 +21,18 @@ pub(crate) fn line_name(c: &[Token]) -> Option<String> {
     (!reserved.iter().any(|r| w.eq_ignore_ascii_case(r))).then(|| w.to_owned())
 }
 
+impl GridLine {
+    pub(crate) fn is_bare_name(&self) -> bool {
+        matches!(self, Self::Named(_, 0))
+    }
+}
+
+/// A missing grid line copies a bare name from this position, or defaults to
+/// `auto`. Column-start copies row-start and each end copies its start (Grid 1 §8.4).
+pub(crate) fn placement_source(index: usize) -> usize {
+    if index == 3 { 1 } else { 0 }
+}
+
 /// `auto | <custom-ident> | [<integer> && <custom-ident>?] | [span && [<integer> || <custom-ident>]]`.
 pub(crate) fn grid_line(v: &[Token]) -> Option<GridLine> {
     let limit = MAX_GRID_LINE;
@@ -28,9 +41,9 @@ pub(crate) fn grid_line(v: &[Token]) -> Option<GridLine> {
     }
     let mut count_is_calc = false;
     let (mut span, mut count, mut name) = (false, None, None);
-    let comps = split_components(v);
-    for (idx, c) in comps.iter().enumerate() {
-        let at_edge = (count.is_none() && name.is_none()) || idx + 1 == comps.len();
+    let mut parts = components(v).peekable();
+    while let Some(c) = parts.next() {
+        let at_edge = (count.is_none() && name.is_none()) || parts.peek().is_none();
         if ident_in(c, &["span"]) && !span && at_edge {
             span = true;
         } else if let (Some(n), None) = (integer(c), count) {
@@ -58,20 +71,11 @@ pub(crate) fn grid_line(v: &[Token]) -> Option<GridLine> {
 }
 
 fn track_length(value: &[Token], ctx: &LengthCtx) -> Option<LengthPercentage> {
-    if matches!(value, [Token::Dimension { value: v, .. } | Token::Percentage(v)] if *v < 0.0) {
-        return None;
+    if crate::values::negative_literal(value) { return None; }
+    match parse_lp(value, ctx)? {
+        LengthPercentage::Px(n) | LengthPercentage::Percent(n) if !n.is_finite() => None,
+        length => Some(crate::cascade::non_negative(length)),
     }
-    let length = parse_lp(value, ctx)?;
-    Some(match length {
-        LengthPercentage::Px(n) if !n.is_finite() => return None,
-        LengthPercentage::Percent(n) if !n.is_finite() => return None,
-        LengthPercentage::Px(n) => LengthPercentage::Px(n.max(0.0)),
-        LengthPercentage::Percent(n) => LengthPercentage::Percent(n.max(0.0)),
-        LengthPercentage::Calc(n) => LengthPercentage::Calc(std::sync::Arc::new(crate::values::CalcNode::Max(vec![
-            (*n).clone(),
-            crate::values::CalcNode::Value { px: 0.0, percent: 0.0 },
-        ]))),
-    })
 }
 
 fn breadth(value: &[Token], ctx: &LengthCtx) -> Option<TrackBreadth> {
@@ -97,22 +101,6 @@ fn breadth(value: &[Token], ctx: &LengthCtx) -> Option<TrackBreadth> {
 }
 
 pub(crate) fn parse_track_size(value: &[Token], ctx: &LengthCtx) -> Option<TrackSize> {
-    track(value, ctx)
-}
-
-pub(crate) fn parse_track_sizes(v: &[Token], ctx: &LengthCtx, allow_names: bool) -> Option<Vec<TrackSize>> {
-    track_sizes(v, ctx, allow_names)
-}
-
-pub(crate) fn parse_line_names(c: &[Token]) -> Option<Vec<String>> {
-    names(c)
-}
-
-pub(crate) fn parse_template(v: &[Token], ctx: &LengthCtx) -> Option<Vec<TrackEntry>> {
-    template(v, ctx)
-}
-
-fn track(value: &[Token], ctx: &LengthCtx) -> Option<TrackSize> {
     if let Some((name, args)) = comp_function(value) {
         if name.eq_ignore_ascii_case("fit-content") {
             return track_length(trim(args), ctx).map(TrackSize::FitContent);
@@ -158,65 +146,79 @@ pub(crate) fn has_intrinsic_auto_repeat(entries: &[TrackEntry]) -> bool {
     })
 }
 
-pub(crate) fn track_sizes(v: &[Token], ctx: &LengthCtx, allow_names: bool) -> Option<Vec<TrackSize>> {
-    track_sizes_with_names(v, ctx, allow_names).map(|(s, _)| s)
+pub(crate) fn parse_track_sizes(v: &[Token], ctx: &LengthCtx) -> Option<Vec<TrackSize>> {
+    track_list(v, ctx, false).map(|(sizes, _)| sizes)
 }
 
-fn track_sizes_with_names(v: &[Token], ctx: &LengthCtx, allow_names: bool) -> Option<(Vec<TrackSize>, Vec<Vec<String>>)> {
-    let parts = split_components(v);
-    if parts.is_empty() {
-        return None;
-    }
+/// A repeat pattern may include line names. Automatic tracks never do.
+/// Allocate the parallel line slots only if a group is present.
+fn track_list(v: &[Token], ctx: &LengthCtx, allow_names: bool) -> Option<(Vec<TrackSize>, Vec<Vec<String>>)> {
     let mut sizes = Vec::new();
-    let mut line_names: Vec<Vec<String>> = vec![Vec::new()];
+    let mut names = Vec::new();
     let mut prev_names = false;
-    for part in parts {
+    for part in components(v) {
         if part.first() == Some(&Token::LeftBracket) {
-            if !allow_names || prev_names {
-                return None;
-            }
-            let ln = names(part)?;
-            if let Some(slot) = line_names.last_mut() {
-                *slot = ln;
-            }
+            if !allow_names || prev_names { return None; }
+            names.resize_with(sizes.len() + 1, Vec::new);
+            names[sizes.len()] = parse_line_names(part)?;
             prev_names = true;
-            continue;
-        }
-        prev_names = false;
-        let size = track(part, ctx)?;
-        if sizes.len() < MAX_GRID_LINE as usize {
-            sizes.push(size);
-            line_names.push(Vec::new());
+        } else {
+            prev_names = false;
+            let size = parse_track_size(part, ctx)?;
+            if sizes.len() < MAX_GRID_LINE as usize { sizes.push(size); }
         }
     }
-    (!sizes.is_empty()).then_some((sizes, line_names))
+    if !names.is_empty() { names.resize_with(sizes.len() + 1, Vec::new); }
+    (!sizes.is_empty()).then_some((sizes, names))
 }
 
 /// `[a b]`: the names of one grid line.
-fn names(c: &[Token]) -> Option<Vec<String>> {
+pub(crate) fn parse_line_names(c: &[Token]) -> Option<Vec<String>> {
     let [Token::LeftBracket, inner @ .., Token::RightBracket] = c else { return None };
-    split_components(inner).into_iter().map(line_name).collect()
+    components(inner).map(line_name).collect()
 }
 
-pub(crate) fn template(v: &[Token], ctx: &LengthCtx) -> Option<Vec<TrackEntry>> {
-    template_ext(v, ctx).map(|(entries, _)| entries)
+pub(crate) type RepeatNames = (usize, Vec<Vec<String>>);
+
+impl BoxStyle {
+    /// Tracks and the names of the lines inside each `repeat()`, on one axis.
+    pub(crate) fn template_tracks(&self, columns: bool) -> (&[TrackEntry], Option<&[RepeatNames]>) {
+        let grid = &self.grid;
+        let ext = self.ext.as_ref();
+        if columns {
+            (&grid.grid_template_columns, ext.and_then(|e| e.grid_col_repeat_names.as_deref()))
+        } else {
+            (&grid.grid_template_rows, ext.and_then(|e| e.grid_row_repeat_names.as_deref()))
+        }
+    }
+
+    pub(crate) fn set_template_tracks(&mut self, columns: bool, entries: Vec<TrackEntry>, names: Option<Vec<RepeatNames>>) {
+        let grid = self.grid_mut();
+        let tracks = if columns { &mut grid.grid_template_columns } else { &mut grid.grid_template_rows };
+        *tracks = entries;
+        if names.is_some() || self.ext.is_some() {
+            let ext = self.ext.get_or_insert_with(Default::default);
+            let slot = if columns { &mut ext.grid_col_repeat_names } else { &mut ext.grid_row_repeat_names };
+            *slot = names;
+        }
+    }
 }
 
-pub(crate) fn template_ext(v: &[Token], ctx: &LengthCtx) -> Option<(Vec<TrackEntry>, Vec<(usize, Vec<Vec<String>>)>)> {
+pub(crate) fn parse_template(v: &[Token], ctx: &LengthCtx) -> Option<(Vec<TrackEntry>, Vec<RepeatNames>)> {
     if ident_in(v, &["none"]) {
         return Some((Vec::new(), Vec::new()));
     }
     let mut result = Vec::new();
-    let mut repeat_names: Vec<(usize, Vec<Vec<String>>)> = Vec::new();
+    let mut repeat_names = Vec::new();
     let mut prev_names = false;
     let mut has_auto_repeat = false;
     let mut has_non_fixed = false;
-    for part in split_components(v) {
+    for part in components(v) {
         if part.first() == Some(&Token::LeftBracket) {
             if prev_names {
                 return None;
             }
-            let ln = names(part)?;
+            let ln = parse_line_names(part)?;
             prev_names = true;
             if !ln.is_empty() {
                 result.push(TrackEntry::LineNames(ln));
@@ -240,7 +242,7 @@ pub(crate) fn template_ext(v: &[Token], ctx: &LengthCtx) -> Option<(Vec<TrackEnt
                 }
                 TrackRepeat::Count(n.min(MAX_GRID_LINE) as u16)
             };
-            let (sizes, lns) = track_sizes_with_names(pattern, ctx, true)?;
+            let (sizes, lns) = track_list(pattern, ctx, true)?;
             if lns.iter().any(|slot| !slot.is_empty()) {
                 rnames = Some(lns);
             }
@@ -255,7 +257,7 @@ pub(crate) fn template_ext(v: &[Token], ctx: &LengthCtx) -> Option<(Vec<TrackEnt
             }
             TrackEntry::Repeat(repeat, sizes)
         } else {
-            let sz = track(part, ctx)?;
+            let sz = parse_track_size(part, ctx)?;
             if !is_fixed_track(&sz) {
                 has_non_fixed = true;
             }
@@ -277,7 +279,7 @@ pub(crate) fn template_ext(v: &[Token], ctx: &LengthCtx) -> Option<(Vec<TrackEnt
 pub(crate) fn auto_flow(v: &[Token]) -> Option<GridAutoFlow> {
     let mut axis = None;
     let mut dense = false;
-    for part in split_components(v) {
+    for part in components(v) {
         if ident_in(part, &["dense"]) && !dense {
             dense = true;
         } else if axis.is_none() {
@@ -289,14 +291,28 @@ pub(crate) fn auto_flow(v: &[Token]) -> Option<GridAutoFlow> {
     if axis.is_none() && !dense {
         return None;
     }
-    Some(match (axis.unwrap_or(false), dense) {
-        (false, false) => GridAutoFlow::Row,
-        (true, false) => GridAutoFlow::Column,
-        (false, true) => GridAutoFlow::RowDense,
-        (true, true) => GridAutoFlow::ColumnDense,
-    })
+    Some(GridAutoFlow::from_flags(axis.unwrap_or(false), dense))
 }
 
+impl GridAutoFlow {
+    pub(crate) fn from_flags(column: bool, dense: bool) -> Self {
+        match (column, dense) {
+            (false, false) => Self::Row,
+            (true, false) => Self::Column,
+            (false, true) => Self::RowDense,
+            (true, true) => Self::ColumnDense,
+        }
+    }
+
+    pub(crate) fn css(self) -> &'static str {
+        match self {
+            Self::Row => "row",
+            Self::Column => "column",
+            Self::RowDense => "dense",
+            Self::ColumnDense => "column dense",
+        }
+    }
+}
 
 /// `none | <string>+`: every row has the same number of cells, and every
 /// named area is one filled rectangle (Grid 1 §7.3).
@@ -305,7 +321,7 @@ pub(crate) fn parse_grid_template_areas_dims(v: &[Token]) -> Option<(Vec<GridAre
         return Some((Vec::new(), None));
     }
     let mut rows: Vec<Vec<Option<String>>> = Vec::new();
-    for c in split_components(v) {
+    for c in components(v) {
         let [Token::String(row)] = c else { return None };
         let cells: Vec<Option<String>> = row.split_ascii_whitespace().map(|cell| {
             if cell.bytes().all(|b| b == b'.') {

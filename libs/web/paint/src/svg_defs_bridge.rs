@@ -21,7 +21,7 @@ use makepad_svg::filter::{parse_filter_list, SvgFilterStep};
 use makepad_svg::resolve::SvgBudget;
 use makepad_web_css::{mul_affine, BackgroundImage, BoxStyle, MaskMode, MaskStyle, PropId};
 use makepad_web_layout::{PaintNode, PaintableTree};
-use makepad_web_types::{Color, DisplayItem, Rect, SvgHandle, MASK_LUMINANCE};
+use makepad_web_types::{Color, DisplayItem, PushFilterData, Rect, SvgClipPathData, SvgFilterData, SvgHandle, SvgMaskData, MASK_LUMINANCE};
 use std::sync::Arc;
 
 /// The computed `filter` list when it names an SVG `<filter>`: the chain is then evaluated
@@ -63,12 +63,12 @@ pub(crate) fn svg_mask(mask: &MaskStyle) -> Option<(SvgHandle, &str, Option<bool
 
 /// True when the box has a `filter`: filter functions, or a `url()`.
 pub(crate) fn has_filter(bs: &BoxStyle) -> bool {
-    !bs.filter.is_empty() || svg_filter(bs).is_some()
+    !bs.fx.filter.is_empty() || svg_filter(bs).is_some()
 }
 
 /// True when the box is clipped by `clip-path` (a shape or a `url()`) or the CSS 2 `clip`.
 pub(crate) fn has_clip(bs: &BoxStyle) -> bool {
-    bs.clip_path != makepad_web_css::ClipPath::None
+    bs.fx.clip_path != makepad_web_css::ClipPath::None
         || bs.legacy_clip().is_some()
         || svg_clip_id(bs).is_some()
         || crate::clip_path_fn::has_path_clip(bs)
@@ -94,16 +94,18 @@ fn union(a: Rect, b: Rect) -> Rect {
 /// children included, as browsers draw it (WPT `filter-region-transformed-child-001`).
 pub(crate) fn filter_item(n: &PaintNode, bbox: Rect) -> DisplayItem {
     let bs = &n.style.box_style;
-    let ops = filter_ops(&bs.filter);
     match svg_filter(bs) {
-        Some(filter) => DisplayItem::PushSvgFilter {
+        Some(filter) => DisplayItem::from(SvgFilterData {
             bounds: bbox,
             bbox: if bbox == n.border_box { union(bbox, n.overflow_rect) } else { bbox },
             svg: SvgHandle::DOC_DEFS,
             filter: filter.to_owned(),
             current_color: n.style.inherited.color,
-        },
-        None => DisplayItem::PushFilter { bounds: filter_bounds(bbox, &ops), ops },
+        }),
+        None => {
+            let ops = filter_ops(&bs.fx.filter);
+            DisplayItem::from(PushFilterData { bounds: filter_bounds(bbox, &ops), ops })
+        }
     }
 }
 
@@ -111,7 +113,7 @@ pub(crate) fn filter_item(n: &PaintNode, bbox: Rect) -> DisplayItem {
 /// `None` without one.
 pub(crate) fn clip_item(tree: &PaintableTree, i: usize, rect: Rect) -> Option<DisplayItem> {
     match svg_clip_id(&tree.nodes[i].style.box_style) {
-        Some((svg, id)) => Some(DisplayItem::PushSvgClipPath { bbox: rect, svg, clip_id: id.to_owned() }),
+        Some((svg, id)) => Some(DisplayItem::from(SvgClipPathData { bbox: rect, svg, clip_id: id.to_owned() })),
         None => crate::effects::node_clip_item(tree, i, rect),
     }
 }
@@ -120,7 +122,7 @@ pub(crate) fn clip_item(tree: &PaintableTree, i: usize, rect: Rect) -> Option<Di
 pub(crate) fn mask_item(n: &PaintNode, mask: &MaskStyle) -> Option<DisplayItem> {
     let (svg, id, luminance) = svg_mask(mask)?;
     let b = n.border_box;
-    Some(DisplayItem::PushSvgMask { bounds: crate::mask::mask_ink_bounds(n, b), bbox: b, svg, mask_id: id.to_owned(), luminance })
+    Some(DisplayItem::from(SvgMaskData { bounds: crate::mask::mask_ink_bounds(n, b), bbox: b, svg, mask_id: id.to_owned(), luminance }))
 }
 
 /// The computed `backdrop-filter` of `bs` when it names an SVG `<filter>` (`url(#f)`), which
@@ -132,7 +134,7 @@ pub(crate) fn svg_backdrop_filter(bs: &BoxStyle) -> Option<&str> {
 /// Whether `bs` has a backdrop filter of either kind: it makes a stacking context and a
 /// Backdrop Root boundary as `filter` does (Filter Effects 2 §3).
 pub(crate) fn has_backdrop_filter(bs: &BoxStyle) -> bool {
-    !bs.backdrop_filter.is_empty() || svg_backdrop_filter(bs).is_some()
+    !bs.fx.backdrop_filter.is_empty() || svg_backdrop_filter(bs).is_some()
 }
 
 /// An open SVG reference in the rasterizer. `pic` is `None` when the reference did not resolve.
@@ -180,9 +182,9 @@ impl Raster<'_> {
 
     pub(super) fn push_bridge(&mut self, item: &DisplayItem) {
         let kind = match item {
-            DisplayItem::PushSvgFilter { .. } => Kind::Filter,
-            DisplayItem::PushSvgClipPath { .. } => Kind::Clip,
-            DisplayItem::PushSvgMask { .. } => Kind::Mask,
+            DisplayItem::PushSvgFilter(_) => Kind::Filter,
+            DisplayItem::PushSvgClipPath(_) => Kind::Clip,
+            DisplayItem::PushSvgMask(_) => Kind::Mask,
             _ => return,
         };
         if self.saturated(kind) {
@@ -191,7 +193,8 @@ impl Raster<'_> {
         let visible = self.visible();
         let live = self.hidden == 0 && self.space().is_some();
         let frame = match item {
-            DisplayItem::PushSvgFilter { bounds, bbox, svg, filter, current_color } => {
+            DisplayItem::PushSvgFilter(f) => {
+                let SvgFilterData { bounds, bbox, svg, filter, current_color } = &**f;
                 let color = color_f32(*current_color);
                 let steps = parse_filter_list(filter, color);
                 // Filter Effects 1 §5: a list that names a missing `<filter>` is ignored whole.
@@ -212,12 +215,14 @@ impl Raster<'_> {
                 let outer_clip = self.open_layer(if live { union_bounds(domain, visible) } else { [0; 4] });
                 BridgeFrame::Filter { outer_clip, pic, steps, bbox: *bbox, basis, color, source_tainted: false }
             }
-            DisplayItem::PushSvgClipPath { bbox, svg, clip_id } => {
+            DisplayItem::PushSvgClipPath(clip) => {
+                let SvgClipPathData { bbox, svg, clip_id } = &**clip;
                 let pic = self.res.svgs.get(svg).cloned().filter(|p| p.doc.defs.clip_paths.contains_key(clip_id));
                 let outer_clip = self.open_layer(if live { visible } else { [0; 4] });
                 BridgeFrame::Clip { outer_clip, pic, id: clip_id.clone(), bbox: *bbox }
             }
-            DisplayItem::PushSvgMask { bounds, bbox, svg, mask_id, luminance } => {
+            DisplayItem::PushSvgMask(mask) => {
+                let SvgMaskData { bounds, bbox, svg, mask_id, luminance } = &**mask;
                 let pic = self.res.svgs.get(svg).cloned().filter(|p| p.doc.defs.masks.contains_key(mask_id));
                 let domain = match self.space() {
                     Some(sp) if live => intersect(visible, pixel_bounds(sp.device_rect(*bounds), 0.0)),

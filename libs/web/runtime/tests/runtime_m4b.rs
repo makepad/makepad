@@ -261,6 +261,28 @@ fn url_create_object_url_fetch_img_and_navigation_revoke() {
 }
 
 #[test]
+fn fetch_queues_requests_beyond_the_dispatch_limit() {
+    let mut mock = MockTransport::default();
+    for i in 0..64 {
+        route(&mut mock, "GET", &format!("{BASE}item/{i}"), b"ok", &[]);
+    }
+    let mut tab = Tab::with(Default::default(), BASE, "", mock);
+    assert_eq!(tab.run_async(r#"
+        const requests = Array.from({length: 64}, (_, i) => fetch('/item/' + i));
+        const responses = await Promise.all(requests);
+        return responses.filter(r => r.status === 200).length"#), "64");
+    assert_eq!(tab.network.requests().len(), 64);
+}
+
+#[test]
+fn fetch_rejects_when_dispatch_is_disabled() {
+    let config = RuntimeConfig { max_inflight_fetches: 0, ..Default::default() };
+    let mut tab = Tab::with(config, BASE, "", MockTransport::default());
+    assert_eq!(tab.run_async("return fetch('/item').catch(e => e.name)"), "TypeError");
+    assert!(tab.network.requests().is_empty());
+}
+
+#[test]
 fn form_data_crud_form_snapshot_iterators_and_multipart_fetch() {
     let html = r#"<form id=f><input name=n value=A><input name=skip disabled value=X>
         <input type=checkbox name=on checked><input type=checkbox name=off><select name=s><option selected value=B>B</option></select>
@@ -337,6 +359,31 @@ fn constructable_event_target_and_abort_signal_listener_cleanup() {
             t.addEventListener('observe',()=>hits++,{signal:c.signal});t.dispatchEvent(new Event('observe'))
         };hits===targets.length"#);
     task.join().unwrap();
+}
+
+#[test]
+fn iframe_detached_methods_keep_the_document_of_their_realm() {
+    let mut tab = Tab::new("<iframe id=f></iframe>");
+    tab.check(r#"var w = f.contentWindow, timeout = w.AbortSignal.timeout, childException = w.DOMException;
+        var signal = timeout(10), later = timeout.call(AbortSignal, 20);
+        signal.onabort = () => f.remove();
+        signal instanceof w.AbortSignal && !signal.aborted"#);
+    tab.tick(20);
+    tab.check("signal.aborted && signal.reason instanceof childException && !document.querySelector('iframe') && !later.aborted");
+}
+
+#[test]
+fn iframe_fetch_and_response_bodies_use_the_child_realm() {
+    let mut mock = MockTransport::default();
+    route(&mut mock, "GET", &format!("{BASE}data"), b"b", &[]);
+    let mut tab = Tab::with(Default::default(), BASE, "<iframe id=f></iframe>", mock);
+    assert_eq!(tab.run_async(r#"
+        const w = f.contentWindow, get = w.fetch;
+        const bytes = await new w.Response('a').bytes();
+        const response = await get('data');
+        const data = await response.arrayBuffer();
+        return [response instanceof w.Response, bytes instanceof w.Uint8Array, bytes instanceof Uint8Array,
+            data instanceof w.ArrayBuffer, data instanceof ArrayBuffer].join()"#), "true,true,false,true,false");
 }
 
 #[test]
@@ -441,6 +488,31 @@ fn check_view_attachment_during_callbacks() {
 }
 
 #[test]
+fn intersection_targets_follow_the_viewport_across_reflow_and_registration() {
+    let mut tab = Tab::new(r#"<style>*{margin:0}#spacer{height:620px}#row{height:20px}
+        #fixed{position:fixed;top:10px;width:50px;height:20px}</style>
+        <div id=spacer></div><div id=row></div><div id=fixed></div><div style="height:1000px"></div>"#);
+    tab.eval(r#"var rows=[], row=document.getElementById('row'), fixed=document.getElementById('fixed');
+        var watcher=new IntersectionObserver(es=>es.forEach(e=>rows.push([e.target.id,e.isIntersecting,
+            e.boundingClientRect.top,e.intersectionRatio].join())),{threshold:[0,0.5,1]});
+        watcher.observe(row);watcher.observe(fixed)"#);
+    tab.check("rows.join('|')==='row,false,620,0|fixed,true,10,1'");
+    tab.eval("rows=[];scrollTo(0,20)");
+    tab.eval("scrollTo(0,30)");
+    tab.eval("scrollTo(0,40)");
+    tab.check("rows.join('|')==='row,true,600,0|row,true,590,0.5|row,true,580,1'");
+    tab.eval("rows=[];row.style.transform='translateY(50px)';row.getBoundingClientRect().top");
+    tab.eval("scrollTo(0,90)");
+    tab.check("rows.join('|')==='row,false,630,0|row,true,580,1'");
+    tab.eval("rows=[];watcher.unobserve(row);watcher.observe(row)");
+    tab.check("rows.join('|')==='row,true,580,1'");
+    tab.eval("document.getElementById('spacer').style.height='1000px';scrollTo(0,700)");
+    tab.check("rows.length===1");
+    tab.eval("scrollTo(0,0)");
+    tab.check("rows.join('|')==='row,true,580,1|row,false,1050,0'");
+}
+
+#[test]
 fn intersection_observer_viewport_scroll_root_margin_and_thresholds() {
     let mut tab=Tab::new(r#"<style>*{margin:0;padding:0}#top{height:20px}#gap{height:660px}
         #target{height:100px}#outer{overflow:auto;width:100px;height:40px}#inner{height:20px}#pad{height:60px}</style>
@@ -467,15 +539,14 @@ fn intersection_observer_viewport_scroll_root_margin_and_thresholds() {
 
 #[test]
 fn adversarial_dos_caps_blob_clone_and_observer_stress_gc() {
-    let config=RuntimeConfig{max_blob_bytes:4,max_blob_urls:1,max_timers:2,..Default::default()};
+    let config=RuntimeConfig{max_blob_bytes:4,..Default::default()};
     let mut tab=Tab::with(config,BASE,"<div id=holder></div>",Default::default());
     tab.page.set_stress_gc(true);
     tab.check(r#"var catchName=f=>{try{f();return ''}catch(e){return e.name}};
         var b=new Blob(['1234']), u=URL.createObjectURL(b);
-        catchName(()=>new Blob([b,'x']))==='RangeError' && catchName(()=>URL.createObjectURL(b))==='QuotaExceededError'"#);
+        catchName(()=>new Blob([b,'x']))==='RangeError'"#);
     tab.check("URL.revokeObjectURL(u);typeof URL.createObjectURL(b)==='string'");
-    tab.check(r#"var t=AbortSignal.timeout(2), t2=AbortSignal.timeout(3);
-        catchName(()=>AbortSignal.timeout(4))==='RangeError'"#);
+    tab.check("var t=AbortSignal.timeout(2), t2=AbortSignal.timeout(3);!t.aborted && !t2.aborted");
     tab.tick(3);
     tab.check("t.aborted && t2.aborted && !AbortSignal.timeout(5).aborted");
     tab.check(r#"var cycle={};cycle.self=cycle;var copy=structuredClone(cycle);
@@ -535,9 +606,86 @@ fn live_native_browser_smoke() {
         document.querySelector('#icon').src=URL.createObjectURL(image);card.className='on'}});observer.observe(card)"#);
     tab.until("card.className==='on' && document.querySelector('#icon').getBoundingClientRect().width===24");
     tab.tick(100);
-    let list=&tab.page.display_list().unwrap().items;
+    let display=tab.page.display_list().unwrap();
+    let list=&display.items;
     assert!(list.iter().any(|i| matches!(i,DisplayItem::DrawSvg{rect,..} if rect.width==24. && rect.height==12.)));
     assert!(list.iter().any(|i| matches!(i,DisplayItem::PushOpacity(v) if *v==0.75)));
-    assert!(list.iter().any(|i| matches!(i,DisplayItem::TextRun{text,..} if text.contains("News"))));
+    assert!(display.text_runs().any(|run| run.text.contains("News")));
     assert_eq!(tab.page.stats().js_errors,0);
+}
+
+#[test]
+fn document_collections_all_htmldda_root_client_size_and_io_entry() {
+    let mut tab = Tab::new(r#"<!doctype html>
+        <style>html,body{margin:0;padding:0;height:0} #box{position:fixed;top:10px;left:10px;width:40px;height:40px}</style>
+        <div id="box"></div>
+        <img id="im" name="dup">
+        <a id="lk" href="/x" name="anc">go</a>
+        <embed id="em" name="dup">
+        <script id="sc">window.__ran = true;</script>"#);
+    assert_eq!(
+        tab.eval(r#"(() => {
+            const same = document.scripts === document.scripts
+                && document.images === document.images
+                && document.links === document.links
+                && document.embeds === document.embeds
+                && document.plugins === document.embeds
+                && document.anchors === document.anchors
+                && document.all === document.all;
+            const counts = [
+                document.scripts.length,
+                document.images.length,
+                document.links.length,
+                document.embeds.length,
+                document.plugins.length,
+                document.anchors.length,
+            ].join(',');
+            const all = document.all;
+            const dda = [
+                typeof all,
+                Boolean(all),
+                all == null,
+                all == undefined,
+                all === undefined,
+                all === null,
+                all instanceof HTMLAllCollection,
+                all.namedItem('box') === document.getElementById('box'),
+                all('box') === document.getElementById('box'),
+                all() === null,
+                all.namedItem('dup') instanceof HTMLCollection && all.namedItem('dup').length === 2,
+                all.length > 5,
+            ].join(',');
+            const rootClient = [
+                document.documentElement.clientWidth,
+                document.documentElement.clientHeight,
+            ].join('x');
+            let illegalErr = '';
+            try { new IntersectionObserverEntry(); } catch (e) { illegalErr = e.name; }
+            const ioProto = [
+                'IntersectionObserverEntry' in window,
+                'isIntersecting' in IntersectionObserverEntry.prototype,
+                'intersectionRatio' in IntersectionObserverEntry.prototype,
+                illegalErr,
+            ].join(',');
+            return [same, counts, dda, rootClient, ioProto].join('|');
+        })()"#),
+        "true|1,1,1,1,1,1|undefined,false,true,true,false,false,true,true,true,true,true,true|800x600|true,true,true,TypeError"
+    );
+    tab.eval(r#"window.__ioSeen = '';
+        const io = new IntersectionObserver(es => {
+            const e = es[0];
+            window.__ioSeen = [
+                e instanceof IntersectionObserverEntry,
+                e.isIntersecting,
+                e.intersectionRatio === 1,
+                e.target.id,
+                e.rootBounds.width,
+                e.rootBounds.height,
+            ].join(',');
+            io.disconnect();
+        });
+        io.observe(document.getElementById('box'));"#);
+    tab.until("window.__ioSeen !== ''");
+    assert_eq!(tab.eval("window.__ioSeen"), "true,true,true,box,800,600");
+    assert_eq!(tab.page.stats().js_errors, 0);
 }

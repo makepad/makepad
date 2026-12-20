@@ -6,10 +6,20 @@ description = "Pure-Rust WHATWG URL, HTTP/1.1, Fetch, cookies, CORS, and storage
 license = "MIT OR Apache-2.0"
 
 [dependencies]
-makepad-network = { path = "../../../platform/network" }
+makepad-web-paged-store = { path = "../paged_store" }
+makepad-core-util = { path = "../../core_util" }
+makepad-lock-free = { path = "../../lock_free" }
+makepad-js = { path = "../js" }
+unicode-bidi = { version = "0.3", path = "../../unicode/unicode-bidi" }
+unicode-ccc = { path = "../../unicode/unicode-ccc" }
+unicode-properties = { path = "../../unicode/unicode-properties" }
+makepad-network = { path = "../../../platform/network", features = ["pure-rust-tls"] }
 makepad-fast-inflate = { path = "../../fast_inflate" }
 brotli-decompressor = { path = "../../brotli/brotli-decompressor" }
 makepad-zstd-decode = { path = "../../zstd_decode" }
 makepad-base64 = { path = "../../base64" }
 makepad-civil-time = { path = "../../civil_time" }
-makepad-os-net = { path = "../../../os/makepad_os/net" }
+makepad-os-net = { path = "../../../os/net" }
+
+[dev-dependencies]
+makepad-web-crypto = { path = "../crypto" }

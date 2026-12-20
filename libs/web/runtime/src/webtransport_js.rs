@@ -9,10 +9,11 @@
 //! in one turn. A live session's port is entangled and enabled, so it (and through its handler
 //! the `WebTransport`) stays alive until the session ends, as the API requires.
 //!
-//! Exposed only in secure contexts (`[SecureContext]`).
+//! Every secure window and worker has interfaces of its own (`[SecureContext]`).
 #![forbid(unsafe_code)]
 
-use crate::js_host::{arg, field, method, with_host, WebHost};
+use crate::csp::{Destination, Request};
+use crate::js_host::{arg, field, method, own, host_parts, with_host, WebHost};
 use crate::webtransport_host::{Cmd, Note, Target, MAX_DATAGRAM};
 use makepad_js::error::JsResult;
 use makepad_js::vm::Vm;
@@ -46,70 +47,76 @@ fn open(cx: &mut JsContext, _: JsValue, a: &[JsValue]) -> JsResult<JsValue> {
     let list = arg(a, 1).as_obj().and_then(|o| cx.vm.dense_elements(o)).cloned().unwrap_or_default();
     let hashes: Vec<[u8; 32]> =
         list.into_iter().filter_map(|v| cx.vm.as_bytes_view(v).and_then(|b| <[u8; 32]>::try_from(b).ok())).collect();
-    with_host(cx, |vm, h| {
-        let syntax = |vm: &mut Vm, h: &WebHost, m: String| h.dom_exception(vm, "SyntaxError", &m);
-        let Ok(url) = Url::parse_with_base(&input, &h.page.base) else {
-            return Err(syntax(vm, h, format!("The URL '{input}' is invalid.")));
-        };
-        if url.scheme() != "https" {
-            return Err(syntax(vm, h, format!("The URL's scheme must be 'https'. '{}' is not allowed.", url.scheme())));
-        }
-        if url.fragment().is_some() {
-            return Err(syntax(vm, h, "The URL contains a fragment identifier.".into()));
-        }
-        let Some(host) = url.host().map(|h| h.to_string()) else {
-            return Err(syntax(vm, h, format!("The URL '{input}' has no host.")));
-        };
-        let port = url.effective_port().unwrap_or(443);
-        let fail = is_bad_port("https", port).then(|| format!("Port {port} is blocked."));
-        let authority = match url.port() {
-            Some(p) => format!("{host}:{p}"),
-            None => host.clone(),
-        };
-        let path = match url.query() {
-            Some(q) => format!("{}?{q}", url.path()),
-            None => url.path().to_owned(),
-        };
-        let target = Target { host, port, authority, path, origin: h.page.origin.to_string(), hashes };
-        let hub = h.config.port_hub.clone().ok_or_else(|| vm.type_error("Message ports unavailable"))?;
-        let wake = h.config.wake.clone();
-        let (id, page) = h.sub.webtransport.open(hub, wake, target, fail);
-        let port = crate::messaging_js::adopt_port(vm, h, page);
-        crate::messaging_js::take_ports(h, &[page]);
-        Ok(JsValue::from_obj(vm.new_array(vec![JsValue::number(id as f64), port])))
-    })
+    let (vm, h) = host_parts(cx)?;
+    let syntax = |vm: &mut Vm, h: &WebHost, m: String| h.dom_exception(vm, "SyntaxError", &m);
+    let doc = crate::frames_nav::realm_doc(vm, h).unwrap_or(h.page.doc);
+    let base = if doc == h.page.doc { h.page.base.clone() } else { h.document_base(doc) };
+    let Ok(url) = Url::parse_with_base(&input, &base) else {
+        return Err(syntax(vm, h, format!("The URL '{input}' is invalid.")));
+    };
+    if url.scheme() != "https" {
+        return Err(syntax(vm, h, format!("The URL's scheme must be 'https'. '{}' is not allowed.", url.scheme())));
+    }
+    if url.fragment().is_some() {
+        return Err(syntax(vm, h, "The URL contains a fragment identifier.".into()));
+    }
+    let Some(host) = url.host().map(|h| h.to_string()) else {
+        return Err(syntax(vm, h, format!("The URL '{input}' has no host.")));
+    };
+    let port = url.effective_port().unwrap_or(443);
+    h.settle_meta_policies(doc);
+    let fail = if is_bad_port("https", port) { Some(format!("Port {port} is blocked.")) }
+        else if !h.csp_allows_request(doc, &Request::new(&url, Destination::Connect), Some(vm)) {
+            Some(format!("Content-Security-Policy refused the connection to '{url}'."))
+        } else { None };
+    let authority = match url.port() {
+        Some(p) => format!("{host}:{p}"),
+        None => host.clone(),
+    };
+    let path = match url.query() {
+        Some(q) => format!("{}?{q}", url.path()),
+        None => url.path().to_owned(),
+    };
+    let origin = h.document_origin(doc);
+    let initiator = h.worker.address_space(&origin);
+    let target = Target { host, port, authority, path, origin: origin.to_string(), initiator, hashes };
+    let hub = h.config.port_hub.clone().ok_or_else(|| vm.type_error("Message ports unavailable"))?;
+    let wake = h.config.wake.clone();
+    let (id, page) = h.sub.webtransport.open(hub, wake, target, fail);
+    let port = crate::messaging_js::adopt_port(vm, h, page);
+    crate::messaging_js::take_ports(h, &[page]);
+    Ok(JsValue::from_obj(vm.new_array(vec![JsValue::number(id as f64), port])))
 }
 
 /// `drain(id)`: every note since the last drain, as `[kind, ...fields]` rows.
 fn drain(cx: &mut JsContext, _: JsValue, a: &[JsValue]) -> JsResult<JsValue> {
     let id = sid(cx, arg(a, 0))?;
-    with_host(cx, |vm, h| {
-        let notes = h.sub.webtransport.drain(id);
-        let num = |n: u64| JsValue::number(n as f64);
-        let mut rows = Vec::with_capacity(notes.len());
-        for note in notes {
-            let kind = |vm: &mut Vm, s: &str| vm.new_string(s);
-            let row = match note {
-                Note::Ready => vec![kind(vm, "ready")],
-                Note::Failed(m) => vec![kind(vm, "failed"), vm.new_string(&m)],
-                Note::Opened { token, stream } => vec![kind(vm, "opened"), num(token), num(stream)],
-                Note::OpenFailed { token, message } => vec![kind(vm, "openfailed"), num(token), vm.new_string(&message)],
-                Note::Incoming { stream, uni } => vec![kind(vm, "incoming"), num(stream), JsValue::from_bool(uni)],
-                Note::Data { stream, bytes, fin } => {
-                    let buf = JsValue::from_obj(vm.new_array_buffer(bytes));
-                    vec![kind(vm, "data"), num(stream), buf, JsValue::from_bool(fin)]
-                }
-                Note::Reset { stream, code } => vec![kind(vm, "reset"), num(stream), num(code.into())],
-                Note::Stopped { stream, code } => vec![kind(vm, "stopped"), num(stream), num(code.into())],
-                Note::Datagram(bytes) => vec![kind(vm, "datagram"), JsValue::from_obj(vm.new_array_buffer(bytes))],
-                Note::Closed { code, reason, clean } => {
-                    vec![kind(vm, "closed"), num(code.into()), vm.new_string(&reason), JsValue::from_bool(clean)]
-                }
-            };
-            rows.push(JsValue::from_obj(vm.new_array(row)));
-        }
-        Ok(JsValue::from_obj(vm.new_array(rows)))
-    })
+    let (vm, h) = host_parts(cx)?;
+    let notes = h.sub.webtransport.drain(id);
+    let num = |n: u64| JsValue::number(n as f64);
+    let mut rows = Vec::with_capacity(notes.len());
+    for note in notes {
+        let kind = |vm: &mut Vm, s: &str| vm.new_string(s);
+        let row = match note {
+            Note::Ready => vec![kind(vm, "ready")],
+            Note::Failed(m) => vec![kind(vm, "failed"), vm.new_string(&m)],
+            Note::Opened { token, stream } => vec![kind(vm, "opened"), num(token), num(stream)],
+            Note::OpenFailed { token, message } => vec![kind(vm, "openfailed"), num(token), vm.new_string(&message)],
+            Note::Incoming { stream, uni } => vec![kind(vm, "incoming"), num(stream), JsValue::from_bool(uni)],
+            Note::Data { stream, bytes, fin } => {
+                let buf = JsValue::from_obj(vm.new_array_buffer(bytes));
+                vec![kind(vm, "data"), num(stream), buf, JsValue::from_bool(fin)]
+            }
+            Note::Reset { stream, code } => vec![kind(vm, "reset"), num(stream), num(code.into())],
+            Note::Stopped { stream, code } => vec![kind(vm, "stopped"), num(stream), num(code.into())],
+            Note::Datagram(bytes) => vec![kind(vm, "datagram"), JsValue::from_obj(vm.new_array_buffer(bytes))],
+            Note::Closed { code, reason, clean } => {
+                vec![kind(vm, "closed"), num(code.into()), vm.new_string(&reason), JsValue::from_bool(clean)]
+            }
+        };
+        rows.push(JsValue::from_obj(vm.new_array(row)));
+    }
+    Ok(JsValue::from_obj(vm.new_array(rows)))
 }
 
 fn command(cx: &mut JsContext, id: u64, cmd: Cmd) -> JsResult<JsValue> {
@@ -120,7 +127,19 @@ fn code(cx: &mut JsContext, v: JsValue) -> JsResult<u32> {
     Ok(cx.to_number(v)?.clamp(0.0, f64::from(u32::MAX)) as u32)
 }
 
+/// For the page's own window or a worker, whose creator says whether it is secure.
 pub(crate) fn install(vm: &mut Vm, h: &mut WebHost) {
+    let secure = match &h.config.worker_scope {
+        Some(scope) => scope.secure_context,
+        None => own(vm, vm.global, "isSecureContext").as_bool() == Some(true),
+    };
+    if secure { define(&mut JsContext::new(vm, Some(h))).expect("install WebTransport bindings"); }
+}
+
+/// Defines the interfaces on the global object of the current realm.
+pub(crate) fn define(cx: &mut JsContext<'_>) -> JsResult<()> {
+    if with_host(cx, |_, h| Ok(h.config.wire_profile == crate::WireProfile::SafariMacOs))? { return Ok(()); }
+    let vm = &mut *cx.vm;
     let native = vm.new_object();
     method(vm, native, "open", 2, open);
     method(vm, native, "drain", 1, drain);
@@ -158,23 +177,20 @@ pub(crate) fn install(vm: &mut Vm, h: &mut WebHost) {
     });
     method(vm, native, "release", 1, |cx, _, a| {
         let id = sid(cx, arg(a, 0))?;
-        with_host(cx, |_, h| {
-            h.sub.webtransport.release(id);
-            Ok(JsValue::UNDEFINED)
-        })
+        let (_, h) = host_parts(cx)?;
+        h.sub.webtransport.release(id);
+        Ok(JsValue::UNDEFINED)
     });
     field(vm, native, "maxDatagramSize", JsValue::number(MAX_DATAGRAM as f64));
     let global = vm.global;
     field(vm, global, "__webTransportNative", JsValue::from_obj(native));
-    let mut cx = JsContext::new(vm, Some(h));
-    crate::worker_scope::eval_classic(&mut cx, BINDINGS, "WebTransport").expect("install WebTransport bindings");
+    crate::worker_scope::eval_builtin_classic(cx, BINDINGS, "WebTransport")
 }
 
 const BINDINGS: &str = r#"(() => {
 'use strict';
 const N = globalThis.__webTransportNative;
 delete globalThis.__webTransportNative;
-if (globalThis.isSecureContext !== true) return;
 const MAX_DATAGRAM = N.maxDatagramSize;
 const Domx = DOMException, RS = ReadableStream, WS = WritableStream;
 const slots = new WeakMap(), errorInfo = new WeakMap();

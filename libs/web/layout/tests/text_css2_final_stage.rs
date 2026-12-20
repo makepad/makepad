@@ -101,7 +101,7 @@ fn pre_wrap_center_align_ignores_unconditionally_hung_spaces() {
 fn bidi_inline_box_draws_start_end_borders_on_logical_ends() {
     let mut s = style(Display::Inline);
     Arc::make_mut(&mut s.inherited).direction = Direction::Rtl;
-    s.box_style.border_style = [makepad_web_types::BorderStyle::Solid; 4];
+    s.box_style.paint_mut().border_style = [makepad_web_types::BorderStyle::Solid; 4];
     s.box_style.border_width.left = 3.;
     s.box_style.border_width.right = 5.;
     let t = layout(style(Display::Block), vec![LayoutInputNode::element(2, "span", s,
@@ -153,8 +153,8 @@ fn separated_empty_cells_hide_decoration_and_retain_geometry() {
     use makepad_web_types::{BorderStyle, Color};
     let mut s = style(Display::TableCell);
     s.box_style.width = LengthOrAuto::px(30.);
-    s.box_style.background_color = Color::rgb(128, 0, 0);
-    s.box_style.border_style = [BorderStyle::Solid; 4];
+    s.box_style.paint_mut().background_color = Color::rgb(128, 0, 0);
+    s.box_style.paint_mut().border_style = [BorderStyle::Solid; 4];
     s.box_style.border_width.left = 3.;
     let ext = Arc::make_mut(&mut s.inherited).ext.get_or_insert_with(Default::default);
     Arc::make_mut(ext).set_extra(PropId::EmptyCells, Some("hide".into()));
@@ -163,9 +163,23 @@ fn separated_empty_cells_hide_decoration_and_retain_geometry() {
     let t = layout(style(Display::Table), vec![empty, other], 100.);
     let empty = t.find(LayoutNodeId(2)).unwrap();
     let other = t.find(LayoutNodeId(4)).unwrap();
-    assert_eq!(empty.style.box_style.background_color, Color::TRANSPARENT);
-    assert_eq!(empty.style.box_style.border_style, [BorderStyle::None; 4]);
+    assert_eq!(empty.style.box_style.paint.background_color, Color::TRANSPARENT);
+    assert_eq!(empty.style.box_style.paint.border_style, [BorderStyle::None; 4]);
     assert_eq!(empty.border_box.width, other.border_box.width);
-    assert_eq!(other.style.box_style.background_color, Color::rgb(128, 0, 0));
-    assert_eq!(other.style.box_style.border_style, [BorderStyle::Solid; 4]);
+    assert_eq!(other.style.box_style.paint.background_color, Color::rgb(128, 0, 0));
+    assert_eq!(other.style.box_style.paint.border_style, [BorderStyle::Solid; 4]);
+}
+
+#[test]
+fn an_isolate_keeps_its_side_of_the_right_to_left_text_before_it() {
+    let mut isolate = style(Display::Inline);
+    let ext = isolate.box_style.ext.get_or_insert_with(Default::default);
+    ext.set_extra(PropId::UnicodeBidi, Some("isolate".into()));
+    let t = layout(style(Display::Block), vec![LayoutInputNode::text(2, "אבג"),
+        LayoutInputNode::element(3, "bdi", isolate, vec![LayoutInputNode::text(4, "+")])], 200.);
+    let mut runs: Vec<_> = t.nodes.iter().flat_map(|n| &n.lines).flat_map(|l| &l.items)
+        .filter_map(|i| if let LineItem::Text(t) = i { Some((t.rect.x, t.text.clone())) } else { None }).collect();
+    runs.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let text: String = runs.iter().map(|r| r.1.as_str()).collect();
+    assert_eq!(text, "גבא+", "the line reads left to right with the isolate last");
 }

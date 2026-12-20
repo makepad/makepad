@@ -63,6 +63,62 @@ fn lexer_and_literals() {
 }
 
 #[test]
+fn inline_exports_preserve_names_order_and_index_spaces() {
+    let inline = wat_to_wasm(r#"
+        (func $f (export "a") (export "b") (import "env" "f"))
+        (table $t (export "t") 0 funcref) (memory $m (export "m") 1)
+        (global $g (export "g") i32 (i32.const 0)) (tag $e (export "e"))
+        (func (export "last") call $f)"#).unwrap();
+    let explicit = wat_to_wasm(r#"
+        (import "env" "f" (func $f)) (table 0 funcref) (memory 1)
+        (global i32 (i32.const 0)) (tag) (func call $f)
+        (export "a" (func 0)) (export "b" (func $f)) (export "t" (table 0))
+        (export "m" (memory 0)) (export "g" (global 0)) (export "e" (tag 0))
+        (export "last" (func 1))"#).unwrap();
+    assert_eq!(inline, explicit);
+}
+
+#[test]
+fn memory_immediates_default_to_access_width() {
+    for (op, width, lane) in [
+        ("i64.load8_s", 1, ""), ("i32.store16", 2, ""), ("f64.load", 8, ""),
+        ("v128.load", 16, ""), ("v128.load16x4_s", 8, ""), ("v128.load32_zero", 4, ""),
+        ("v128.load8_lane", 1, " 15"), ("v128.store64_lane", 8, " 1"),
+    ] {
+        let encode = |align: &str| wat_to_wasm(&format!("(memory 1) (func unreachable {op}{align}{lane})")).unwrap();
+        assert_eq!(encode(""), encode(&format!(" align={width}")), "{op}");
+    }
+}
+
+#[test]
+fn wide_addresses_preserve_high_bits_and_check_limits() {
+    assert_all(r#"
+(module
+  (memory $wide i64 1 0x1_0000_0000_0000) (memory $narrow 1)
+  (table i64 1 0xffff_ffff_ffff_ffff funcref)
+  (data (i64.const 2) "A")
+  (func (export "copy") (result i32)
+    (memory.copy $narrow $wide (i32.const 0) (i64.const 2) (i32.const 1))
+    (i32.load8_u $narrow (i32.const 0)))
+  (func (export "grow") (param i64) (result i64 i64 i64)
+    (memory.grow (local.get 0)) (memory.size)
+    (table.grow (ref.null func) (local.get 0)))
+  (func (export "load") (param i64) (result i32) (i32.load offset=1 (local.get 0)))
+  (func (export "vector") (result v128) (v128.load offset=0x1_0000_0000 (i64.const 0)))
+  (func (export "get") (result funcref) (table.get (i64.const 0x1_0000_0000))))
+(assert_return (invoke "copy") (i32.const 65))
+(assert_return (invoke "grow" (i64.const 1)) (i64.const 1) (i64.const 2) (i64.const 1))
+(assert_return (invoke "grow" (i64.const 0x1_0000_0000)) (i64.const -1) (i64.const 2) (i64.const -1))
+(assert_trap (invoke "load" (i64.const -1)) "out of bounds memory access")
+(assert_trap (invoke "vector") "out of bounds memory access")
+(assert_trap (invoke "get") "out of bounds table access")
+(assert_invalid (module (memory i64 0 0x1_0000_0000_0001)) "memory size")
+(assert_invalid (module (memory i64 1) (data (i32.const 0) "x")) "type mismatch")
+(assert_unlinkable (module (import "spectest" "table64" (table 1 funcref))) "incompatible import type")
+"#, Status::Pass, 10);
+}
+
+#[test]
 fn wat_encoder_bytes_and_errors() {
     let header = b"\0asm\x01\0\0\0".to_vec();
     assert_eq!(wat_to_wasm("(module)").unwrap(), header, "empty module");
@@ -106,8 +162,15 @@ fn wat_encoder_bytes_and_errors() {
         "(func (local.get $nope))", "(func (type 2) (param i32))", "(func) (start 0) (start 0)"] {
         assert!(matches!(wat_to_wasm(bad), Err(WatError::Malformed(_))), "malformed: {bad} gave {:?}", wat_to_wasm(bad));
     }
-    for unsupported in ["(type (struct))", "(func (try_table))", "(tag)", "(rec (type (func)))", "(func (drop (ref.i31 (i32.const 0))))"] {
-        assert!(matches!(wat_to_wasm(unsupported), Err(WatError::Unsupported(_))), "unsupported: {unsupported}");
+    let groups = wat_to_wasm("(rec) (rec (type (func)))").unwrap();
+    assert_eq!(&groups[8..], &[1, 8, 2, 0x4e, 0, 0x4e, 1, 0x60, 0, 0]);
+    let packed = wat_to_wasm("(rec (type (struct (field (mut i8)))) (type (array i16)))").unwrap();
+    assert_eq!(&packed[8..], &[1, 10, 1, 0x4e, 2, 0x5f, 1, 0x78, 1, 0x5e, 0x77, 0]);
+    for (text, opcode) in [("(func (throw_ref))", &[0x0a][..]),
+        ("(func (try_table (catch_all_ref 0)))", &[0x1f, 0x40, 1, 3, 0]),
+        ("(func (drop (ref.i31 (i32.const 0))))", &[0xfb, 28])] {
+        let bytes = wat_to_wasm(text).unwrap();
+        assert!(bytes.windows(opcode.len()).any(|w| w == opcode), "encoding of {text}");
     }
 }
 
@@ -189,11 +252,13 @@ fn script_assertions_fail_or_stay_unsupported_when_they_should() {
 (module (type (struct)) (func (export "f")))
 (assert_return (invoke "f"))
 (assert_malformed (module quote "(type (array i8))") "unknown operator")
-(assert_invalid (module (func (try_table))) "type mismatch")
+(assert_invalid (module (func (throw_ref))) "type mismatch")
 (assert_exception (invoke "f"))
 (thread $T (module))
 "#;
-    assert_all(src, Status::Unsupported, 6);
+    let checks = run(src);
+    assert_eq!(checks.iter().map(|c| c.2).collect::<Vec<_>>(),
+        [Status::Pass, Status::Pass, Status::Fail, Status::Pass, Status::Fail, Status::Unsupported], "{checks:#?}");
     let failed = run("(module (func (export \"f\") (result i32) (i64.const 0)))\n(assert_return (invoke \"f\") (i32.const 0))");
     assert!(failed.iter().all(|c| c.2 == Status::Fail), "an invalid module and its dependents fail: {failed:?}");
 }
@@ -351,7 +416,7 @@ fn multi_memory_extended_const_relaxed_simd_and_tail_calls() {
   (v128.const i8x16 16 17 31 0 0 0 0 19 19 19 19 19 19 19 19 19))
 (assert_return (invoke "trunc" (v128.const f32x4 -1.5 nan 3e9 2.5)) (v128.const i32x4 -1 0 0x7fffffff 2))
 (assert_return (invoke "madd" (v128.const f32x4 2 2 0x1.fffffep+127 1) (v128.const f32x4 3 3 2 1)
-  (v128.const f32x4 1 -7 -0x1.fffffep+127 0)) (v128.const f32x4 7 -1 inf 1))
+  (v128.const f32x4 1 -7 -0x1.fffffep+127 0)) (v128.const f32x4 7 -1 0x1.fffffep+127 1))
 (assert_return (invoke "nmadd" (v128.const f64x2 2 0.5) (v128.const f64x2 3 4) (v128.const f64x2 1 2))
   (v128.const f64x2 -5 0))
 (assert_return (invoke "select" (v128.const i16x8 -1 -1 -1 -1 -1 -1 -1 -1) (v128.const i16x8 0 0 0 0 0 0 0 0)
@@ -427,7 +492,7 @@ fn assertions_accept_only_their_own_outcome_class() {
 (assert_trap (invoke "call" (i32.const 1)) "undefined element")
 (assert_trap (invoke "call" (i32.const 2)) "uninitialized element")
 (assert_exhaustion (invoke "trap") "unreachable")
-(assert_unlinkable (module (memory 5000)) "memory limit")
+(assert_unlinkable (module (memory i64 65537)) "memory limit")
 (register "X" $missing)
 (register "Y" $M)
 "#);
@@ -438,7 +503,7 @@ fn assertions_accept_only_their_own_outcome_class() {
     }
     let host = run(&format!("{module}(assert_return (invoke \"ext\" (ref.host 1)) (ref.host 1))\n(invoke \"ext\" (ref.host 1))"));
     assert_eq!(host.len(), 3, "{host:#?}");
-    assert!(host[1..].iter().all(|c| c.2 == Status::Unsupported), "ref.host is not an alias of ref.extern: {host:#?}");
+    assert!(host[1..].iter().all(|c| c.2 == Status::Fail), "ref.host is not an alias of ref.extern: {host:#?}");
 
     // The class of each compile error, for a module whose only body is `i32.load` with this offset encoding.
     let load = |offset: &[u8]| {
@@ -466,4 +531,183 @@ fn assertions_accept_only_their_own_outcome_class() {
     assert_eq!(fault("(func)", one_func), Ok(()), "function count within limits");
     assert_eq!(fault("(func) (func)", one_func), Err(Some(CompileFault::Limit)), "defined functions counted");
     assert_eq!(fault("(import \"m\" \"f\" (func)) (func)", one_func), Err(Some(CompileFault::Limit)), "imported functions counted");
+}
+
+#[test]
+fn typed_reference_calls_and_locals() {
+    assert_all(r#"
+(module
+  (type $t (func (result i32)))
+  (func $f (type $t) i32.const 42)
+  (elem declare func $f)
+  (func (export "pick") (param i32) (result i32) (local $saved (ref $t))
+    ref.func $f local.set $saved
+    block (result (ref $t))
+      local.get $saved ref.null $t local.get 0 select (result (ref null $t))
+      br_on_non_null 0
+      i32.const -1 return
+    end
+    call_ref $t)
+  (func (export "tail") (result i32) ref.func $f return_call_ref $t)
+  (func (export "bad") (result i32) ref.null $t call_ref $t))
+(assert_return (invoke "pick" (i32.const 0)) (i32.const -1))
+(assert_return (invoke "pick" (i32.const 1)) (i32.const 42))
+(assert_return (invoke "tail") (i32.const 42))
+(assert_trap (invoke "bad") "null function reference")
+(assert_invalid (module (func (local (ref func)) local.get 0 drop)) "uninitialized local")
+(assert_invalid (module (func (param (ref extern)) (local (ref extern))
+  block local.get 0 local.tee 1 drop end local.get 1 drop)) "uninitialized local")
+(assert_invalid (module (type $t (func)) (func (param funcref) local.get 0 call_ref $t)) "type mismatch")
+"#, Status::Pass, 8);
+}
+
+#[test]
+fn bulk_operands_keep_declared_reference_and_address_types() {
+    assert_all(r#"
+(module
+  (type $f (func)) (table 1 (ref null $f)) (table $eq i64 1 eqref)
+  (func (param (ref null $f)) (result i32) local.get 0 i32.const 0 table.grow)
+  (func (param eqref) i64.const 0 local.get 0 i64.const 1 table.fill $eq))
+(assert_invalid (module (type $f (func)) (table 1 (ref null $f))
+  (func (param funcref) local.get 0 i32.const 1 table.grow drop)) "type mismatch")
+(assert_invalid (module (table 1 (ref func) (ref.func $f)) (func $f)
+  (func i32.const 0 ref.null func i32.const 1 table.fill)) "type mismatch")
+(assert_invalid (module (table 1 eqref)
+  (func (param externref) i32.const 0 local.get 0 i32.const 1 table.fill)) "type mismatch")
+(assert_invalid (module (memory $wide i64 1) (memory $narrow 1)
+  (func i64.const 0 i32.const 0 i64.const 0 memory.copy $wide $narrow)) "type mismatch")
+"#, Status::Pass, 5);
+}
+
+#[test]
+fn typed_imports_compare_definitions_across_modules() {
+    assert_all(r#"
+(module (type $t (func (param i32))) (func (export "take") (param (ref null $t))))
+(register "refs")
+(module (type (func)) (type $t (func (param i32))) (import "refs" "take" (func (param (ref null $t)))))
+(assert_unlinkable (module (type $t (func (param f32)))
+  (import "refs" "take" (func (param (ref null $t))))) "incompatible import type")
+(assert_unlinkable (module (type $t (func (param i32)))
+  (import "refs" "take" (func (param (ref $t))))) "incompatible import type")
+"#, Status::Pass, 4);
+}
+
+#[test]
+fn exception_payloads_and_tag_identity() {
+    assert_all(r#"
+(module
+  (tag $e (export "event") (param i32))
+  (func (export "raise") i32.const 123 throw $e))
+(register "source")
+(assert_exception (invoke "raise"))
+(module
+  (import "source" "event" (tag $imported (param i32)))
+  (import "source" "raise" (func $raise))
+  (tag $local (param i32))
+  (func (export "catch") (result i32)
+    (block $wrong (result i32)
+      (block $right (result i32)
+        (try_table (catch $local $wrong) (catch $imported $right) (call $raise))
+        unreachable)
+      return)
+    unreachable)
+  (func (export "trap") (try_table (catch_all 0) unreachable)))
+(assert_return (invoke "catch") (i32.const 123))
+(assert_trap (invoke "trap") "unreachable")
+(assert_invalid (module (tag (param i32)) (func (try_table (catch 0 0)))) "type mismatch")
+"#, Status::Pass, 6);
+}
+
+#[test]
+fn reference_refinement_preserves_kind_in_unreachable_code() {
+    assert_all(r#"
+(assert_invalid (module (func unreachable ref.as_non_null i32.eqz drop)) "type mismatch")
+(assert_invalid (module (func unreachable br_on_null 0 i32.eqz drop)) "type mismatch")
+(module (func (result funcref) unreachable ref.as_non_null))
+"#, Status::Pass, 3);
+}
+
+#[test]
+fn aggregate_identity_and_reference_patterns() {
+    assert_all(r#"
+(module
+  (type $base (sub (struct (field (mut i8)))))
+  (type $child (sub final $base (struct (field $byte (mut i8)) (field i31ref))))
+  (global $v (export "value") (ref $child) (struct.new $child (i32.const 255) (ref.i31 (i32.const -1))))
+  (func (export "first") (result i32) (struct.get_s $child $byte (global.get $v))))
+(register "source")
+(assert_return (invoke "first") (i32.const -1))
+(module
+  (type (array i32))
+  (type $base (sub (struct (field (mut i8)))))
+  (type $child (sub final $base (struct (field (mut i8) i31ref))))
+  (import "source" "value" (global $v (ref $base)))
+  (func (export "downcast") (result (ref $child) i32)
+    global.get $v ref.cast (ref $child)
+    global.get $v ref.cast (ref $child) struct.get $child 1 i31.get_u)
+  (func (export "host") (param anyref) (result externref) local.get 0 extern.convert_any)
+  (func (export "bad") (result arrayref) global.get $v ref.cast (ref array)))
+(assert_return (invoke "downcast") (ref.struct) (i32.const 2147483647))
+(assert_return (invoke "host" (ref.host 7)) (ref.extern 7))
+(assert_trap (invoke "bad") "cast failure")
+(assert_invalid (module (type $s (struct)) (func (type $s))) "function type expected")
+(assert_invalid (module (type $a (sub (array (mut anyref)))) (type (sub $a (array (mut eqref))))) "sub type")
+(module (type $a (array i32)) (func unreachable array.new_fixed $a 4294967295 drop))
+(assert_invalid (module (type $a (array i32)) (func array.new_fixed $a 4294967295 drop)) "type mismatch")
+"#, Status::Pass, 10);
+}
+
+#[test]
+fn exception_reference_preserves_identity_and_payload() {
+    assert_all(r#"
+(module
+  (tag $e (export "event") (param i32 i64))
+  (func (export "make") (result exnref)
+    (try_table (catch_all_ref 0) (throw $e (i32.const 42) (i64.const -1))) unreachable))
+(register "source")
+(assert_return (invoke "make") (ref.exn))
+(module
+  (import "source" "event" (tag $e (param i32 i64)))
+  (import "source" "make" (func $make (result exnref)))
+  (func (export "twice") (result i32 i64)
+    (block $caught (result i32 i64 exnref)
+      (try_table (catch_ref $e $caught) (throw_ref (call $make))) unreachable)
+    (try_table (param exnref) (catch $e 0) throw_ref) unreachable)
+  (func (export "null") ref.null noexn throw_ref))
+(assert_return (invoke "twice") (i32.const 42) (i64.const -1))
+(assert_trap (invoke "null") "null reference")
+"#, Status::Pass, 5);
+}
+
+#[test]
+fn gc_roots_keep_cycles_and_drop_unreachable_objects() {
+    use crate::{Invocation, Step, WasmStore};
+    let bytes = wat_to_wasm(r#"(module
+        (rec (type $f (func (param (ref $a)) (result i32)))
+             (type $a (array (mut (ref null $a)))))
+        (func (result (ref $a)) (local $v (ref $a))
+          i32.const 1 array.new_default $a local.tee $v
+          i32.const 0 local.get $v array.set $a local.get $v)
+        (func (type $f) local.get 0 i32.const 0 array.get $a local.get 0 ref.eq))"#).unwrap();
+    let mut store = WasmStore::default();
+    let id = store.instantiate(compile(&bytes, store.limits).unwrap().into(), &[]).unwrap();
+    let funcs = store.instances[id].funcs.clone();
+    let mut call = Invocation::new(&store, funcs[0], &[]).unwrap();
+    let Step::Done(roots) = call.run(&mut store, &mut 100, |_| true).unwrap() else { panic!("host call") };
+    store.collect_garbage(&roots);
+    let mut call = Invocation::new(&store, funcs[1], &roots).unwrap();
+    assert!(matches!(call.run(&mut store, &mut 100, |_| true), Ok(Step::Done(v)) if v == [Val::I32(1)]));
+    store.collect_garbage(&[]);
+    assert!(Invocation::new(&store, funcs[1], &roots).is_err());
+}
+
+#[test]
+fn managed_references_stay_out_of_raw_host_slots() {
+    use crate::{WasmError, WasmStore};
+    let mut store = WasmStore::default();
+    let module = |text| compile(&wat_to_wasm(text).unwrap(), store.limits).unwrap().into();
+    let exposed = module("(func (export \"new\") (result i31ref) i32.const 5 ref.i31)");
+    let internal = module("(func (export \"int\") (result i32) i32.const 5 ref.i31 i31.get_u)");
+    assert!(matches!(store.link(exposed, &[]), Err(WasmError::LinkError(_))));
+    assert!(store.link(internal, &[]).is_ok());
 }

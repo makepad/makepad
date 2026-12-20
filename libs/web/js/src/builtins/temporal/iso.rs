@@ -86,6 +86,10 @@ impl PartialEq for TimeZone {
 impl Eq for TimeZone {}
 
 impl TimeZone {
+    pub(super) fn local_datetime(self, epoch_ns: i128) -> IsoDateTime {
+        dt_from_epoch_ns(epoch_ns + self.offset_ns_at(epoch_ns) as i128)
+    }
+
     pub fn primary_name(self) -> Option<&'static str> {
         match self {
             TimeZone::Utc => Some("UTC"),
@@ -404,6 +408,22 @@ pub fn add_days_to_date(d: IsoDate, days: i128) -> Result<IsoDate, &'static str>
     Ok(out)
 }
 
+pub(super) fn shift_iso_months(
+    date: IsoDate,
+    years: i64,
+    months: i64,
+    overflow: Overflow,
+    range_error: &'static str,
+) -> Result<IsoDate, &'static str> {
+    let y = (date.year as i64).checked_add(years).ok_or(range_error)?;
+    let m = (date.month as i64).checked_add(months).ok_or(range_error)?;
+    let (y, m) = balance_iso_year_month(y, m);
+    if !(-1_000_000..=1_000_000).contains(&y) {
+        return Err(range_error);
+    }
+    regulate_iso_date(y, m as i64, date.day as i64, overflow)
+}
+
 pub fn add_iso_date_raw(
     d: IsoDate,
     years: i64,
@@ -412,13 +432,7 @@ pub fn add_iso_date_raw(
     days: i128,
     overflow: Overflow,
 ) -> Result<IsoDate, &'static str> {
-    let y = (d.year as i64).checked_add(years).ok_or("ISO date out of range")?;
-    let m = (d.month as i64).checked_add(months).ok_or("ISO date out of range")?;
-    let (y, m) = balance_iso_year_month(y, m);
-    if !(-1_000_000..=1_000_000).contains(&y) {
-        return Err("ISO date out of range");
-    }
-    let intermediate = regulate_iso_date(y, m as i64, d.day as i64, overflow)?;
+    let intermediate = shift_iso_months(d, years, months, overflow, "ISO date out of range")?;
     let extra_days = (weeks as i128).checked_mul(7).and_then(|w| w.checked_add(days)).ok_or("ISO date out of range")?;
     add_days_to_date_raw(intermediate, extra_days)
 }
@@ -435,34 +449,6 @@ pub fn add_iso_date(
     let out = add_iso_date_raw(d, years, months, weeks, days, overflow)?;
     if !iso_date_within_limits(out) {
         return Err("ISO date out of range");
-    }
-    Ok(out)
-}
-
-/// `AddDateTime(date, time, dur, overflow)`
-pub fn add_iso_date_time(dt: IsoDateTime, dur: IsoDuration, overflow: Overflow) -> Result<IsoDateTime, &'static str> {
-    let time_ns = dur.time_ns_exact().ok_or("Duration out of range")?;
-    let total_ns = dt.time.total_ns() + time_ns;
-    let extra_days = total_ns.div_euclid(NS_PER_DAY);
-    let rem_ns = total_ns.rem_euclid(NS_PER_DAY);
-    let time = IsoTime::from_ns_of_day(rem_ns);
-    let total_days = (dur.days as i128) + extra_days;
-    // Allow boundary dates that pass iso_dt_within_limits (e.g. -271821-04-19T00:00:00.000000001)
-    let y = (dt.date.year as i64).checked_add(dur.years as i64).ok_or("Date out of range")?;
-    let m = (dt.date.month as i64).checked_add(dur.months as i64).ok_or("Date out of range")?;
-    let (y, m) = balance_iso_year_month(y, m);
-    if !(-1_000_000..=1_000_000).contains(&y) {
-        return Err("Date out of range");
-    }
-    let intermediate = regulate_iso_date(y, m as i64, dt.date.day as i64, overflow)?;
-    let base_days = epoch_days_from_ymd(intermediate.year as i64, intermediate.month as i64, intermediate.day as i64) as i128;
-    let final_days = base_days + (dur.weeks as i128) * 7 + total_days;
-    if !(-100_000_002..=100_000_002).contains(&final_days) {
-        return Err("DateTime out of range");
-    }
-    let out = IsoDateTime { date: ymd_from_epoch_days(final_days as i64), time };
-    if !iso_dt_within_limits(out) {
-        return Err("DateTime out of range");
     }
     Ok(out)
 }
@@ -508,13 +494,15 @@ impl IsoDuration {
     }
 
     pub fn negated(&self) -> Self {
-        let f = self.fields().map(|v| if v == 0.0 { 0.0 } else { -v });
-        Self::from_fields(f)
+        Self::from_fields(self.fields().map(|v| -v))
     }
 
     pub fn abs(&self) -> Self {
-        let f = self.fields().map(|v| if v == 0.0 { 0.0 } else { v.abs() });
-        Self::from_fields(f)
+        Self::from_fields(self.fields().map(f64::abs))
+    }
+
+    pub fn has_calendar_units(&self) -> bool {
+        self.years != 0.0 || self.months != 0.0 || self.weeks != 0.0
     }
 
     /// Exact time-only nanoseconds (`hours..nanoseconds`), `None` on overflow.
@@ -546,7 +534,7 @@ impl IsoDuration {
         t.checked_add((self.days as i128).checked_mul(NS_PER_DAY)?)
     }
 
-    pub fn is_valid(&self) -> bool {
+    pub fn has_valid_fields(&self) -> bool {
         let mut sign = 0i8;
         for v in self.fields() {
             if !v.is_finite() || v.fract() != 0.0 {
@@ -560,16 +548,11 @@ impl IsoDuration {
                 sign = -1;
             }
         }
-        if self.years.abs() >= MAX_DATE_UNIT
-            || self.months.abs() >= MAX_DATE_UNIT
-            || self.weeks.abs() >= MAX_DATE_UNIT
-        {
-            return false;
-        }
-        match self.day_time_ns_exact() {
-            Some(ns) => ns.abs() < MAX_TIME_DURATION_NS,
-            None => false,
-        }
+        self.years.abs() < MAX_DATE_UNIT && self.months.abs() < MAX_DATE_UNIT && self.weeks.abs() < MAX_DATE_UNIT
+    }
+
+    pub fn is_valid(&self) -> bool {
+        self.has_valid_fields() && self.day_time_ns_exact().is_some_and(|ns| ns.abs() < MAX_TIME_DURATION_NS)
     }
 }
 

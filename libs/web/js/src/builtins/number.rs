@@ -119,7 +119,7 @@ fn is_safe_integer(_cx: &mut JsContext<'_>, _this: JsValue, args: &[JsValue]) ->
     Ok(JsValue::from_bool(ok))
 }
 
-fn is_finite(_cx: &mut JsContext<'_>, _this: JsValue, args: &[JsValue]) -> JsResult<JsValue> {
+pub(super) fn is_finite(_cx: &mut JsContext<'_>, _this: JsValue, args: &[JsValue]) -> JsResult<JsValue> {
     Ok(JsValue::from_bool(arg(args, 0).as_number().is_some_and(f64::is_finite)))
 }
 
@@ -142,13 +142,6 @@ fn to_string(cx: &mut JsContext<'_>, this: JsValue, args: &[JsValue]) -> JsResul
 fn to_locale_string(cx: &mut JsContext<'_>, this: JsValue, args: &[JsValue]) -> JsResult<JsValue> {
     let n = this_number(cx, this)?;
     super::intl::number::to_locale_string(cx, JsValue::number(n), args)
-}
-
-/// Every decimal digit of a finite `|n|`: its exact value, as `toFixed`
-/// prints it when given all the fraction digits the double has.
-pub(super) fn fixed_digits(n: f64) -> String {
-    let exponent = ((n.to_bits() >> 52) & 0x7ff) as i32 - 1023;
-    format!("{:.*}", (52 - exponent).clamp(0, 1074) as usize, n.abs())
 }
 
 fn to_fixed(cx: &mut JsContext<'_>, this: JsValue, args: &[JsValue]) -> JsResult<JsValue> {

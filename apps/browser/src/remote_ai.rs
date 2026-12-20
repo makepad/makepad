@@ -1,11 +1,13 @@
-//! Browser service calls, pending replies, and the native document's OS semantics.
+//! Browser service calls, pending replies, and the native document's OS semantics. A page answers
+//! in its own time: a call goes on from each answer, and one without any ends after `ANSWER_TIME`.
 #![forbid(unsafe_code)]
 
 use crate::{
-    ai::{self, batch_reply, cli_call, integer, ok, optional, page_json, parse_action, tail_reply, tool_error, Args},
-    native_backend::{NativeBackend, PAGE_TIMEOUT},
+    ai::{self, batch_reply, cli_call, integer, ok, optional, page_json, tail_reply, Args},
+    history_store::{private_text, private_url},
+    native_backend::NativeBackend,
     som_overlay::{self, CaptureRequest, Captures},
-    tabs::TabId,
+    tabs::{Tab, TabId},
     webview::WebView,
     App,
 };
@@ -14,107 +16,245 @@ use makepad_ai_services::{
     wire::{ServiceCall, ToolResult},
 };
 use makepad_strict_json::{obj, s, Value};
-use makepad_web_renderer::{wt, DisplayListPainter, WebSurface};
+use makepad_web_agent::{mcp::{action_description, grant_description, Grant}, EgressPolicy, WaitCondition};
+use makepad_web_agent::webmcp::{checked_arguments, clean_outcome, WebMcpRegistry, WebMcpTool};
+use makepad_web_renderer::wt::webmcp::{WebMcpInvocation, WebMcpOutcome};
+use makepad_web_renderer::{wt::{self, WebA11yWindow}, DisplayListPainter, WebSurface};
 use makepad_web_runtime::*;
 use makepad_widgets::{makepad_platform::a11y_tree as ax, *};
+use std::cell::Cell;
+use std::rc::{Rc, Weak};
 use std::time::{Duration, Instant};
 
 const NATIVE_REQUIRED: &str = "DOM accessibility and semantic actions require the native pure-Rust engine (--native)";
+/// How long a call waits for one answer of the page.
+const ANSWER_TIME: Duration = Duration::from_secs(10);
+/// How long the remote endpoint can fetch an answer that came later.
+const KEEP_TIME: Duration = Duration::from_secs(60);
+/// Maximum uncollected remote command results retained before oldest-first eviction.
+const MAX_KEPT_RESULTS: usize = 64;
+/// Starts the ids of the remote endpoint's calls; the AI port never hears of those.
+const COMMAND: &str = "remote:";
+const PRIVATE: &str = "Close private sign-in tabs to use browser tools";
+const CHANGED: &str = "The browser target changed. Request the action again.";
 type Part = (u64, Option<u64>, ax::Node);
 
-struct Wait {
-    id: String,
-    tab: TabId,
-    condition: AiWaitCondition,
-    options: AiSettleOptions,
-    start: Instant,
-    quiet: Option<(u64, Instant)>,
+/// Site answers can run before the chrome gets its TabsChanged notification.
+pub(crate) fn private_tab(tab: &Tab, native: Option<&NativeBackend>) -> bool {
+    private_url(&tab.url) || private_url(&tab.initial_url) || private_text(&tab.title)
+        || native.and_then(|n| n.tabs.get(&tab.id)).is_some_and(|t|
+            private_url(&t.intended_url) || private_url(&t.chrome.url) || private_text(&t.chrome.title)
+                || t.history.current().is_some_and(|entry| private_url(&entry.url)))
 }
-impl Wait {
-    fn poll(&mut self, view: &mut WebView, now: Instant) -> Option<ToolResult> {
-        let options = self.options;
-        let Some(native) = view.native.as_ref().filter(|n| n.tabs.contains_key(&self.tab)) else {
-            return Some(ToolResult::unavailable(&self.id, "tab closed"));
-        };
-        let condition = SiteQuery::A11yCheckCondition { condition: self.condition.clone(), options };
-        let sample = match (native.query_tab(self.tab, condition, PAGE_TIMEOUT), native.query_tab(self.tab, SiteQuery::A11ySettleStatus, PAGE_TIMEOUT)) {
-            (Ok(SiteReply::A11yCheckCondition(matched)), Ok(SiteReply::A11ySettleStatus(status))) => Some((matched, status)),
-            _ => None,
-        };
-        let Some((matched, status)) = sample else {
-            // A busy page is asked again on the next beat, until the wait runs out.
-            return (now.duration_since(self.start) >= Duration::from_millis(options.timeout_ms))
-                .then(|| ToolResult::unavailable(&self.id, "the page did not answer in time"));
-        };
-        if !matched || self.quiet.is_some_and(|(generation, _)| generation != status.dom_generation) {
-            self.quiet = None;
+
+/// Placement changes and same-site document replacements both retire outstanding calls.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Document {
+    tab: TabId,
+    generation: u64,
+    placement: Option<(u64, u64, u64)>,
+    // document.open() can replace a document without a history traversal.
+    incarnation: Option<u64>,
+}
+
+impl Document {
+    fn same_command(self, other: Self) -> bool {
+        self.tab == other.tab && self.generation == other.generation
+            && matches!((self.placement, other.placement), (Some((a, b, _)), Some((x, y, _))) if (a, b) == (x, y))
+    }
+
+    fn of(tab: &Tab, native: Option<&NativeBackend>) -> Self {
+        let placed = native.and_then(|n| n.tabs.get(&tab.id));
+        Self {
+            tab: tab.id,
+            generation: placed.map_or(tab.nav_generation, |t| t.nav_generation),
+            incarnation: placed.and_then(|t| t.latest_frame.as_ref().map(|f| f.doc_incarnation)),
+            placement: placed.map(|t| (t.wire_id, t.navigation_command_seq,
+                t.history.current().map_or(t.documents, |entry| entry.document)
+                    .max(t.latest_frame.as_ref().map_or(0, |f| f.nav_epoch)))),
         }
-        let elapsed = now.duration_since(self.start);
-        if matched
-            && now.duration_since(self.quiet.get_or_insert((status.dom_generation, now)).1)
-                >= Duration::from_millis(options.quiet_ms)
-        {
-            return Some(ok(
-                &self.id,
-                obj(vec![
-                    ("matched", Value::Bool(true)),
-                    ("elapsed_ms", integer(elapsed.as_millis() as u64)),
-                    ("settled", Value::Bool(status.is_quiet(options.ignore_continuous_anims))),
-                ]),
-                "condition matched",
-            ));
-        }
-        if elapsed < Duration::from_millis(options.timeout_ms) {
-            return None;
-        }
-        let mut blockers = Vec::new();
-        if !matched {
-            blockers.push(s(format!("condition pending: {:?}", self.condition)));
-        }
-        if status.loading || !status.ready_state_complete {
-            blockers.push(s("document loading"));
-        }
-        if status.inflight_fetches + status.inflight_xhrs + status.inflight_subresources != 0 {
-            blockers.push(s("network requests pending"));
-        }
-        if status.dirty_pipeline || status.smooth_scroll_active || status.pending_observers {
-            blockers.push(s("page updates pending"));
-        }
-        if !options.ignore_continuous_anims && status.pending_raf {
-            blockers.push(s("animation pending"));
-        }
-        if blockers.is_empty() {
-            blockers.push(s("quiet interval pending"));
-        }
-        let data = obj(vec![
-            ("matched", Value::Bool(false)),
-            ("blockers", Value::Arr(blockers)),
-            ("elapsed_ms", integer(elapsed.as_millis() as u64)),
-        ]);
-        Some(ToolResult::timed_out(&self.id, &data.to_json()).with_data(data.to_json()))
     }
 }
+
+/// The ticket owns one immutable request. No argument, caller token or page reply is a grant.
+struct Approval {
+    ticket: std::sync::Arc<u64>,
+    id: String,
+    tool: String,
+    args: Args,
+    target: Target,
+    /// Of `act` and `batch`: one for each action, bound to what the person was shown.
+    grants: Vec<Grant>,
+}
+
+type Run = ai::Run<Observation>;
+
+/// The first two replies arrive on the same ordered tab link as the authorization check.
+struct Observation {
+    approved: Target,
+    before_url: String,
+    snapshot: Rc<Cell<Option<u64>>>,
+    network: Rc<Cell<Option<Option<u64>>>>,
+    console: u64,
+    tabs: std::collections::HashSet<TabId>,
+    webmcp: Option<WebMcpOutcome>,
+}
+
+#[derive(PartialEq)]
+struct Target {
+    source: Document,
+    destination: Document,
+    url: String,
+    snapshot: Option<u64>,
+    page: Option<PageRevision>,
+    webmcp: Option<WebMcpTool>,
+}
+
+#[derive(PartialEq)]
+struct PageRevision {
+    document: u64,
+    generation: u64,
+    focus: Option<WebA11yRef>,
+}
+
+fn page_revision(id: &str, reply: Result<SiteReply, SiteError>) -> Result<PageRevision, ToolResult> {
+    let Ok(SiteReply::A11yPageState(state)) = reply else { return Err(no_answer(id, reply)) };
+    if private_url(&state.url) || private_text(&state.title) { return Err(ToolResult::refused(id, PRIVATE)); }
+    Ok(PageRevision { document: state.doc_id, generation: state.dom_generation, focus: state.active_element_ref })
+}
+
+/// A tool call waiting for an answer of the page, and how it goes on: with its result, or with
+/// another question.
+struct Asked {
+    question: u64,
+    webmcp: Option<(TabId, u64)>,
+    id: String,
+    at: Instant,
+    then: Box<dyn FnOnce(&mut WebView, &mut Cx, &str, Result<SiteReply, SiteError>) -> Option<ToolResult>>,
+}
+
+/// What a call says when the page gave nothing it can use.
+fn no_answer(id: &str, reply: Result<SiteReply, SiteError>) -> ToolResult {
+    ToolResult::unavailable(id, reply.map_or_else(|e| e.to_string(), |_| "unexpected page reply".into()))
+}
+
+type Wait = ai::Wait<TabId, Run>;
 
 #[derive(Default)]
 pub struct RemoteState {
+    document: Option<Document>,
+    webmcp: WebMcpRegistry,
+    webmcp_broker: CapabilityBroker,
+    webmcp_watch: Vec<String>,
+    webmcp_dirty: bool,
+    /// Only this call can observe the commit of the navigation it issued.
+    navigation: Option<(String, String)>,
+    approvals: Vec<Approval>,
+    capturing: Vec<String>,
     pub overlay: bool,
     marks: Option<(TabId, u64, u64, u32, u32, Vec<som_overlay::Badge>)>,
     waits: Vec<Wait>,
+    asked: Vec<Asked>,
+    /// Results that came after their call returned.
+    done: Vec<(Instant, ToolResult)>,
+    /// Counts the questions asked and the remote endpoint's calls.
+    questions: u64,
+    commands: u64,
     pub(crate) captures: Captures,
     frame: NextFrame,
+    deadline: Option<(Timer, Instant)>,
 }
 impl RemoteState {
-    pub(crate) fn pending(&self) -> bool {
-        !self.waits.is_empty() || self.captures.pending()
-    }
-    fn wake(&mut self, cx: &mut Cx) {
-        if self.pending() && !cx.next_frame_is_pending(self.frame) {
-            self.frame = cx.new_next_frame();
+    fn webmcp_changed(&mut self) {
+        if !self.webmcp_watch.is_empty() && !self.webmcp_dirty {
+            self.webmcp_dirty = true;
+            SignalToUI::set_ui_signal();
         }
     }
-    fn cancel(&mut self, cx: &mut Cx, id: &str) {
+
+    pub(crate) fn pending(&self) -> bool {
+        !self.waits.is_empty() || self.captures.pending()
+            || self.asked.iter().any(|a| !a.id.starts_with(COMMAND))
+            || self.done.iter().any(|(_, r)| !r.call_id.starts_with(COMMAND))
+            || self.approvals.iter().any(|a| !a.id.starts_with(COMMAND))
+    }
+    fn take_done(&mut self, id: &str) -> Option<ToolResult> {
+        let i = self.done.iter().position(|(_, r)| r.call_id == id)?;
+        Some(self.done.remove(i).1)
+    }
+    fn push_done(&mut self, result: ToolResult) {
+        if self.navigation.as_ref().is_some_and(|(id, _)| *id == result.call_id) { self.navigation = None; }
+        let is_command = result.call_id.starts_with(COMMAND);
+        if is_command {
+            self.done.retain(|(at, r)| !r.call_id.starts_with(COMMAND) || at.elapsed() < KEEP_TIME);
+            let kept = self.done.iter().filter(|(_, r)| r.call_id.starts_with(COMMAND)).count();
+            if kept >= MAX_KEPT_RESULTS {
+                if let Some(i) = self.done.iter().position(|(_, r)| r.call_id.starts_with(COMMAND)) {
+                    let (_, dropped) = self.done.remove(i);
+                    log!("browser: evicting uncollected remote result `{}` (cap {MAX_KEPT_RESULTS})", dropped.call_id);
+                }
+            }
+        }
+        self.done.push((Instant::now(), result));
+        if !is_command {
+            SignalToUI::set_ui_signal();
+        }
+    }
+    fn wake(&mut self, cx: &mut Cx) {
+        if self.captures.pending() && !cx.next_frame_is_pending(self.frame) {
+            self.frame = cx.new_next_frame();
+        }
+        let deadline = self.waits.iter().map(Wait::deadline)
+            .chain(self.asked.iter().filter(|a| !a.id.starts_with(COMMAND)).map(|a| a.at + ANSWER_TIME)).min();
+        if deadline == self.deadline.map(|(_, at)| at) { return; }
+        if let Some((timer, _)) = self.deadline.take() { cx.stop_timer(timer); }
+        if let Some(at) = deadline {
+            let delay = at.saturating_duration_since(Instant::now());
+            if delay.is_zero() {
+                SignalToUI::set_ui_signal();
+            } else {
+                self.deadline = Some((cx.start_timeout(delay.as_secs_f64()), at));
+            }
+        }
+    }
+    pub(crate) fn cancel(&mut self, cx: &mut Cx, id: &str) {
+        if self.navigation.as_ref().is_some_and(|(call, _)| call == id) { self.navigation = None; }
+        self.approvals.retain(|a| {
+            if a.id != id { return true }
+            cx.withdraw_confirmation(*a.ticket);
+            false
+        });
+        self.webmcp_watch.retain(|call| call != id);
+        self.capturing.retain(|call| call != id);
         self.waits.retain(|w| w.id != id);
+        self.asked.retain(|a| a.id != id);
+        self.done.retain(|(_, r)| r.call_id != id);
         self.captures.cancel(cx, id);
+        self.wake(cx);
+    }
+    fn invalidate(&mut self, cx: &mut Cx, reason: &str, commit: Option<&str>) {
+        let mut ids = std::mem::take(&mut self.capturing);
+        for id in &ids { self.captures.cancel(cx, id); }
+        for approval in self.approvals.drain(..) {
+            cx.withdraw_confirmation(*approval.ticket);
+            ids.push(approval.id);
+        }
+        let mut retain = |id: &str| {
+            if commit == Some(id) { return true; }
+            ids.push(id.to_string());
+            false
+        };
+        self.waits.retain(|w| retain(&w.id));
+        self.asked.retain(|a| retain(&a.id));
+        ids.extend(self.done.drain(..).map(|(_, r)| r.call_id));
+        for id in ids {
+            if !id.starts_with(COMMAND) {
+                self.push_done(ToolResult::refused(id, reason));
+            }
+        }
+        self.marks = None;
+        self.overlay = false;
+        self.wake(cx);
     }
     pub fn draw(
         &mut self,
@@ -152,14 +292,25 @@ impl App {
         self.ai_port = AiServicePort::open(cx, ai::manifest());
     }
     pub(crate) fn drain_ai_port(&mut self, cx: &mut Cx, event: &Event) {
-        let Some(port) = self.ai_port.as_mut() else {
-            return;
-        };
-        let events = port.handle_event(cx, event);
-        for event in events {
-            self.browser_event(cx, event);
+        if let Some(port) = self.ai_port.as_mut() {
+            for event in port.handle_event(cx, event) {
+                self.browser_event(cx, event);
+            }
         }
-        if self.ai_pending && matches!(event, Event::NextFrame(_) | Event::Signal) {
+        // Consume cancellations first. The inspect endpoint also works without a port.
+        if matches!(event, Event::Signal) {
+            self.with_webview(cx, |cx, v| {
+                v.confirmed_calls(cx);
+                if std::mem::take(&mut v.remote.webmcp_dirty) {
+                    if let Some(port) = &self.ai_port {
+                        for id in &v.remote.webmcp_watch {
+                            port.progress(id, "WebMcpToolsChanged", 0);
+                        }
+                    }
+                }
+            });
+        }
+        if self.ai_port.is_some() && self.ai_pending && matches!(event, Event::NextFrame(_) | Event::Signal | Event::Timer(_)) {
             if let Some((results, pending)) = self.with_webview(cx, |cx, v| {
                 let results = v.poll_remote(cx, event);
                 (results, v.remote.pending())
@@ -178,9 +329,14 @@ impl App {
                 self.refresh_ai_context_from_webview(cx);
             }
             PortEvent::Call(call) => {
-                let result = self
-                    .with_webview(cx, |cx, v| v.browser_call(cx, &call))
-                    .unwrap_or_else(|| Some(ToolResult::unavailable(&call.call_id, "the browser view is not ready")));
+                let result = if call.call_id.starts_with(COMMAND) {
+                    Some(ToolResult::refused(&call.call_id, "reserved browser command id"))
+                } else if self.private_tabs {
+                    Some(ToolResult::refused(&call.call_id, PRIVATE))
+                } else {
+                    self.with_webview(cx, |cx, v| v.browser_call(cx, &call))
+                        .unwrap_or_else(|| Some(ToolResult::unavailable(&call.call_id, "the browser view is not ready")))
+                };
                 if result.is_none() {
                     self.ai_pending = true;
                 }
@@ -191,6 +347,7 @@ impl App {
             PortEvent::Cancel { call_id } => {
                 self.ai_pending = self
                     .with_webview(cx, |cx, v| {
+                        v.cancel_webmcp(cx, |a| a.id == call_id);
                         v.remote.cancel(cx, &call_id);
                         v.remote.pending()
                     })
@@ -202,33 +359,571 @@ impl App {
 }
 
 impl WebView {
+    pub(crate) fn update_ai_scope(&mut self, cx: &mut Cx, private: bool) {
+        let document = self.tabs.active().filter(|_| !private).map(|t| Document::of(t, self.native.as_ref()));
+        if self.remote.document != document {
+            // A placement can announce a new epoch after the command but before
+            // the first effects reply. Keep only the approved observer, once.
+            let commit = self.remote.navigation.take().filter(|(_, url)| {
+                self.remote.document.zip(document).is_some_and(|(old, new)| old.same_command(new)
+                    && self.native.as_ref().and_then(|n| n.tabs.get(&new.tab)).is_some_and(|t| t.url() == url))
+            });
+            self.cancel_webmcp(cx, |_| true);
+            if let Some(old) = self.remote.document {
+                self.remote.webmcp_broker.revoke_tab(BrowserContextId(0), TabHandle(old.tab.0));
+            }
+            self.remote.webmcp_changed();
+            self.remote.document = document;
+            self.remote.invalidate(cx, if private { PRIVATE } else { CHANGED }, commit.as_ref().map(|(id, _)| id.as_str()));
+        }
+    }
+
+    pub(crate) fn ai_access(&mut self, cx: &mut Cx) -> bool {
+        let private = self.tabs.tabs.iter().any(|t| private_tab(t, self.native.as_ref()));
+        self.update_ai_scope(cx, private);
+        !private
+    }
+
     pub(crate) fn poll_remote(&mut self, cx: &mut Cx, event: &Event) -> Vec<ToolResult> {
-        if !self.remote.pending() || !(matches!(event, Event::Signal) || self.remote.frame.is_event(event).is_some()) {
+        let due = self.remote.deadline.is_some_and(|(timer, _)| timer.is_event(event).is_some());
+        if due { self.remote.deadline = None; }
+        if !self.remote.pending() || !(due || matches!(event, Event::Signal) || self.remote.frame.is_event(event).is_some()) {
             return Vec::new();
         }
+        // The app port runs before WebView handles this signal. Consume the site's
+        // changes now so a wake cannot be lost between the sample and the deadline.
+        if !self.remote.waits.is_empty() && self.native.as_mut().is_some_and(|n| n.drain_events(cx, &mut self.native_surface)) {
+            self.after_native(cx);
+        }
+        self.ai_access(cx);
+        self.end_unanswered(cx);
+        let waits: Vec<_> = self.remote.waits.iter().map(|w| w.serial).collect();
+        for serial in waits { self.sample_wait(cx, serial); }
         let mut results = self.remote.captures.poll(cx, self.active_id());
-        let mut pending = std::mem::take(&mut self.remote.waits);
-        let now = Instant::now();
-        pending.retain_mut(|w| {
-            if let Some(r) = w.poll(self, now) {
-                results.push(r);
-                false
-            } else {
-                true
-            }
+        self.remote.capturing.retain(|id| !results.iter().any(|r| r.call_id == *id));
+        self.remote.done.retain(|(_, result)| {
+            let ours = result.call_id.starts_with(COMMAND);
+            if !ours { results.push(result.clone()); }
+            ours
         });
-        self.remote.waits = pending;
+        let now = Instant::now();
+        let native = self.native.as_ref();
+        let mut continuations = Vec::new();
+        self.remote.waits.retain_mut(|w| {
+            let result = if native.is_some_and(|n| n.tabs.contains_key(&w.tab)) { w.result(now) } else { Some(ToolResult::unavailable(&w.id, "tab closed")) };
+            let Some(result) = result else { return true };
+            if let Some(run) = w.continuation.take().filter(|_| result.outcome.is_ok()) {
+                continuations.push((result.call_id, run));
+            } else {
+                results.push(result);
+            }
+            false
+        });
+        for (id, run) in continuations {
+            if let Some(result) = self.end_run(cx, &id, run) { results.push(result); }
+        }
+        if self.remote.navigation.as_ref().is_some_and(|(id, _)| results.iter().any(|r| r.call_id == *id)) {
+            self.remote.navigation = None;
+        }
         self.remote.wake(cx);
         results
     }
     pub(crate) fn browser_call(&mut self, cx: &mut Cx, call: &ServiceCall) -> Option<ToolResult> {
+        if !self.ai_access(cx) { return Some(ToolResult::refused(&call.call_id, PRIVATE)); }
         let args = match Args::parse(call) {
             Ok(a) => a,
             Err(r) => return Some(r),
         };
-        match self.dispatch(cx, call, &args) {
-            Ok(reply) => reply,
+        let result = match call.tool.as_str() {
+            "webmcp_list" | "webmcp_call" => self.webmcp_request(cx, call, args),
+            "tabs" | "page" | "snapshot" | "wait" | "console_tail" | "network_tail" | "screenshot" =>
+                self.dispatch(cx, &call.call_id, &call.tool, &args),
+            _ => self.authorize(cx, call, args),
+        };
+        match result {
+            Ok(reply) => reply.or_else(|| self.remote.take_done(&call.call_id)),
             Err(error) => Some(ToolResult::refused(&call.call_id, error)),
+        }
+    }
+
+    pub(crate) fn webmcp_site_changed(&mut self, cx: &mut Cx, id: TabId) {
+        if !self.remote.webmcp_watch.is_empty() && !self.remote.webmcp_dirty && self.active_id() == Some(id) && self.ai_access(cx) {
+            self.remote.webmcp_changed();
+        }
+    }
+
+    fn cancel_webmcp(&mut self, cx: &mut Cx, filter: impl Fn(&Asked) -> bool) {
+        let Some(native) = &mut self.native else { return };
+        for asked in &mut self.remote.asked {
+            if !filter(asked) { continue; }
+            if let Some((tab, call_id)) = asked.webmcp.take() {
+                self.remote.webmcp_broker.revoke_tab(BrowserContextId(0), TabHandle(tab.0));
+                native.send_query(cx, &mut self.native_surface, tab, 0, SiteQuery::WebMcpCancel { call_id });
+            }
+        }
+    }
+
+    fn webmcp_request(&mut self, cx: &mut Cx, call: &ServiceCall, args: Args) -> Result<Option<ToolResult>, String> {
+        let listing = call.tool == "webmcp_list";
+        if listing && args.flag("watch", false) {
+            if !self.remote.webmcp_watch.contains(&call.call_id) {
+                self.remote.webmcp_watch.push(call.call_id.clone());
+            }
+            return Ok(None);
+        }
+        let mut target = self.target(&call.tool, &args)?;
+        let tab = target.source.tab;
+        // A live browser endpoint represents one context. Never expose the
+        // underlying profile tag or use a caller's ID to select a profile.
+        if args.uint("context_id").is_some_and(|id| id != 0)
+            || args.uint("tab_id").is_some_and(|id| id != tab.0) { return Err(CHANGED.into()); }
+        let native = self.native.as_ref().ok_or(NATIVE_REQUIRED)?;
+        let Some((origin, frame, doc)) = native.webmcp_document(tab) else {
+            if listing { return Ok(Some(ai::webmcp_list_reply(&call.call_id, BrowserContextId(0), TabHandle(tab.0), vec![]))); }
+            return Err(CHANGED.into());
+        };
+        let address = origin.to_string();
+        if args.uint("frame_id").is_some_and(|id| id != frame) || !ai::allowed_url(&address)
+            || (!listing && (args.uint("expected_doc_incarnation") != Some(doc)
+                || args.string("expected_origin") != Some(address.as_str()))) { return Err(CHANGED.into()); }
+        self.ask_tool(cx, &call.call_id, tab, SiteQuery::WebMcpList, move |view, cx, id, reply| {
+            let Ok(SiteReply::WebMcpTools(descriptors)) = reply else { return Some(no_answer(id, reply)) };
+            if view.native.as_ref().and_then(|n| n.webmcp_document(tab)) != Some((origin, frame, doc)) {
+                return Some(ToolResult::refused(id, CHANGED));
+            }
+            let tools = view.remote.webmcp.from_document(&address, FrameId(frame), DocIncarnation(doc), descriptors);
+            if listing { return Some(ai::webmcp_list_reply(id, BrowserContextId(0), TabHandle(tab.0), tools)); }
+            target.webmcp = tools.into_iter().find(|t| args.string("name") == Some(t.descriptor.name.as_str()));
+            if target.webmcp.is_none() { return Some(ToolResult::refused(id, CHANGED)); }
+            view.prompt_action(cx, id, "webmcp_call".into(), args, target, Vec::new());
+            None
+        });
+        Ok(None)
+    }
+
+    fn invoke_webmcp(&mut self, cx: &mut Cx, id: &str, args: Args, target: Target) -> Option<ToolResult> {
+        let tab = target.source.tab;
+        let mut run = Run::new("webmcp_call".into(), args, self.observe(cx, target), Vec::new());
+        self.ask_tool(cx, id, tab, SiteQuery::WebMcpList, move |view, cx, id, reply| {
+            let Ok(SiteReply::WebMcpTools(descriptors)) = reply else { return Some(no_answer(id, reply)) };
+            let Some((origin, frame, doc)) = view.native.as_ref().and_then(|n| n.webmcp_document(tab)) else {
+                return Some(ToolResult::denied(id, CHANGED));
+            };
+            let (frame_id, doc_incarnation) = (FrameId(frame), DocIncarnation(doc));
+            let tools = view.remote.webmcp.from_document(&origin.to_string(), frame_id, doc_incarnation, descriptors);
+            let Some(tool) = run.target.approved.webmcp.as_ref().filter(|tool| tools.contains(tool)) else {
+                return Some(ToolResult::denied(id, CHANGED));
+            };
+            if run.target.snapshot.get().is_none() || run.target.network.get().is_none() {
+                return Some(ToolResult::unavailable(id, "missing pre-action observations"));
+            }
+            let Ok(arguments_json) = checked_arguments(run.args.0.get("arguments").unwrap()) else {
+                return Some(ToolResult::refused(id, "invalid WebMCP arguments"));
+            };
+            let Ok(call_id) = view.remote.webmcp.next_call_id() else {
+                return Some(ToolResult::unavailable(id, "WebMCP call IDs exhausted"));
+            };
+            let invocation = WebMcpInvocation {
+                call_id, arguments_json, expected_doc_incarnation: doc, user_confirmed: true,
+                expected_origin: tool.descriptor.origin.clone(), name: tool.descriptor.name.clone(),
+            };
+            if view.remote.asked.iter().any(|a| a.webmcp.is_some()) {
+                return Some(ToolResult::unavailable(id, "another WebMCP call is running"));
+            }
+            let broker = &view.remote.webmcp_broker;
+            let peer = AuthenticatedPeer { context_id: BrowserContextId(0), process_incarnation: ProcessIncarnation(frame) };
+            let scope = CapabilityScope::WebMcpTool {
+                tab_id: TabHandle(tab.0), origin, frame_id, doc_incarnation, name: invocation.name.clone(),
+            };
+            let lifetime = CapabilityLifetime::Document { frame_id, doc_incarnation };
+            let Ok(grant) = broker.bind_frame(peer.context_id, TabHandle(tab.0), frame_id)
+                .and_then(|_| broker.mint(peer, scope.clone(), lifetime)) else {
+                return Some(ToolResult::denied(id, CHANGED));
+            };
+            if broker.authorize(peer, grant.id, 0, |actual| actual == &scope).is_err() {
+                broker.revoke_document(peer.context_id, frame_id, doc_incarnation);
+                return Some(ToolResult::denied(id, CHANGED));
+            }
+            view.ask_tool(cx, id, tab, SiteQuery::WebMcpInvoke(invocation), move |view, cx, id, reply| {
+                let broker = &view.remote.webmcp_broker;
+                let live = broker.authorize(peer, grant.id, 0, |actual| actual == &scope).is_ok();
+                broker.revoke_document(peer.context_id, frame_id, doc_incarnation);
+                let Ok(SiteReply::WebMcpResult(result)) = reply else { return Some(no_answer(id, reply)) };
+                if !live { return Some(ToolResult::denied(id, CHANGED)); }
+                run.target.webmcp = Some(clean_outcome(result));
+                view.end_run(cx, id, run)
+            });
+            None
+        });
+        None
+    }
+
+    fn target(&self, tool: &str, args: &Args) -> Result<Target, String> {
+        let source = self.remote.document.ok_or("no active tab")?;
+        let tab = match tool {
+            "switch_tab" => match (args.uint("tab_id"), args.uint("index")) {
+                (Some(id), None) => self.tabs.index_of(TabId(id)),
+                (None, Some(i)) => usize::try_from(i).ok(),
+                _ => return Err("provide a tab_id or an index".into()),
+            },
+            "close_tab" => self.tabs.index_of(args.uint("tab_id").map(TabId).unwrap_or(source.tab)),
+            _ => Some(self.tabs.active),
+        }.and_then(|i| self.tabs.tabs.get(i)).ok_or("no such tab")?;
+        let native = self.native.as_ref().and_then(|n| n.tabs.get(&tab.id));
+        let url = match tool {
+            "navigate" | "new_tab" => args.required("url")?,
+            "history" if args.string("op") != Some("stop") => {
+                let history = &native.ok_or("cannot verify history destination")?.history;
+                let index = match args.required("op")? {
+                    "back" => history.cursor().checked_sub(1),
+                    "forward" => history.cursor().checked_add(1),
+                    _ => Some(history.cursor()),
+                };
+                &index.and_then(|i| history.get(i)).ok_or("no such history entry")?.url
+            }
+            _ => &tab.url,
+        };
+        if matches!(tool, "navigate" | "new_tab" | "history") && args.string("op") != Some("stop")
+            && (EgressPolicy::default().check(url).is_err() || private_url(url)) {
+            return Err("navigation requires a public HTTP(S) destination or about:blank".into());
+        }
+        Ok(Target {
+            source, destination: Document::of(tab, self.native.as_ref()), url: url.into(),
+            snapshot: native.filter(|_| matches!(tool, "act" | "batch")).and_then(|t| t.last_tool_snapshot),
+            page: None, webmcp: None,
+        })
+    }
+
+    fn authorize(&mut self, cx: &mut Cx, call: &ServiceCall, args: Args) -> Result<Option<ToolResult>, String> {
+        let mut target = self.target(&call.tool, &args)?;
+        if !matches!(call.tool.as_str(), "act" | "batch") {
+            self.prompt_action(cx, &call.call_id, call.tool.clone(), args, target, Vec::new());
+            return Ok(None);
+        }
+        let tab = target.source.tab;
+        let actions = args.actions(&call.tool, target.snapshot)?;
+        if self.native.is_none() { return Ok(Some(ToolResult::unavailable(&call.call_id, NATIVE_REQUIRED))); }
+        let tool = call.tool.clone();
+        self.ask_tool(cx, &call.call_id, tab, SiteQuery::A11yPageState, move |view, cx, id, reply| {
+            target.page = Some(match page_revision(id, reply) {
+                Ok(page) => page,
+                Err(error) => return Some(error),
+            });
+            let query = SiteQuery::A11yGrant { actions: actions.clone() };
+            view.ask_tool(cx, id, tab, query, move |view, cx, id, reply| {
+                let grants = match reply {
+                    Ok(SiteReply::A11yGrant(grants)) => grants,
+                    other => return Some(no_answer(id, other)),
+                };
+                if grants.len() != actions.len() || grants.iter().zip(actions)
+                    .any(|(grant, action)| grant.as_ref().is_ok_and(|g| g.action != action)) {
+                    return Some(ToolResult::denied(id, CHANGED));
+                }
+                if grants.iter().any(Result::is_ok) {
+                    view.prompt_action(cx, id, tool, args, target, grants);
+                    return None;
+                }
+                let mut run = ai::Run::new(tool, args, target, grants);
+                while let Some((index, Err(error))) = run.grants.next() {
+                    if !run.note(index, Err(error)) { break; }
+                }
+                Some(batch_reply(id, &run.batch, run.single(), None))
+            });
+            None
+        });
+        Ok(None)
+    }
+
+    fn prompt_action(&mut self, cx: &mut Cx, id: &str, tool: String, args: Args, target: Target, grants: Vec<Grant>) {
+        let mut lines = vec![format!("Tab {}  {}", target.destination.tab.0, ai::display_url(&target.url))];
+        let actions = match tool.as_str() {
+            "batch" => args.0.get("actions").and_then(Value::as_arr).unwrap_or_default(),
+            "act" => std::slice::from_ref(&args.0),
+            _ => &[],
+        };
+        lines.extend(actions.iter().zip(&grants)
+            .map(|(action, grant)| format!("{}: {}", action_description(action), grant_description(grant))));
+        match tool.as_str() {
+            "webmcp_call" => {
+                let Some(tool) = &target.webmcp else { return };
+                lines.push(format!("Site tool {} on {}", tool.descriptor.name, tool.descriptor.origin));
+            }
+            "history" => lines.push(args.string("op").unwrap().into()),
+            "som_overlay" => lines.push(format!("Show badges: {}", args.flag("enabled", false))),
+            _ => {}
+        }
+        let policy = EgressPolicy::default();
+        let destructive = matches!(tool.as_str(), "navigate" | "new_tab" | "history" | "webmcp_call")
+            || grants.iter().flatten().any(|g| !matches!(policy.risk(g), Ok(makepad_ai_services::Risk::Act)));
+        let label = if destructive { "Allow potentially destructive browser action" } else { "Allow browser tool" };
+        let ticket = cx.ask_confirmation(format!("{label} {tool}?"), lines);
+        self.remote.approvals.push(Approval { ticket, id: id.into(), tool, args, target, grants });
+    }
+
+    pub(crate) fn confirmed_calls(&mut self, cx: &mut Cx) {
+        while let Some((index, allow)) = self.remote.approvals.iter().enumerate()
+            .find_map(|(i, a)| cx.take_confirmation_answer(*a.ticket).map(|allow| (i, allow)))
+        {
+            if !self.ai_access(cx) || self.remote.approvals.is_empty() { break }
+            let Approval { id, tool, args, target, grants, .. } = self.remote.approvals.remove(index);
+            let result = if !allow {
+                Some(ToolResult::denied(&id, "Browser action declined"))
+            } else if target.webmcp.is_some() {
+                self.invoke_webmcp(cx, &id, args, target)
+            } else if target.page.is_some() {
+                let observation = self.observe(cx, target);
+                self.run_next(cx, &id, Run::new(tool, args, observation, grants))
+            } else {
+                self.execute_approved(cx, &id, tool, args, target)
+            };
+            if let Some(result) = result { self.remote.push_done(result); }
+        }
+    }
+
+    fn observe(&mut self, cx: &mut Cx, approved: Target) -> Observation {
+        let tab = approved.source.tab;
+        let before_url = self.tabs.active().map_or_else(String::new, |t| t.url.clone());
+        let snapshot = Rc::new(Cell::new(None));
+        let base = snapshot.clone();
+        self.ask(cx, tab, SiteQuery::A11ySnapshot { filter: WebA11yFilter::default() }, move |_, _, reply| {
+            if let Ok(SiteReply::A11ySnapshot(s)) = reply { base.set(Some(s.snapshot_id)); }
+        });
+        let network = Rc::new(Cell::new(None));
+        let last = network.clone();
+        let query = SiteQuery::A11yNetworkTail { limit: 1, only_errors: false, since_id: None };
+        self.ask(cx, tab, query, move |_, _, reply| {
+            if let Ok(SiteReply::A11yNetworkTail(rows)) = reply { last.set(Some(rows.last().map(|r| r.id))); }
+        });
+        let console = self.native.as_ref().and_then(|n| n.tabs.get(&tab)).and_then(|t| t.log.back()).map_or(0, |e| e.seq);
+        let tabs = self.tabs.tabs.iter().map(|t| t.id).collect();
+        Observation { approved, before_url, snapshot, network, console, tabs, webmcp: None }
+    }
+
+    fn execute_approved(&mut self, cx: &mut Cx, id: &str, tool: String, args: Args, target: Target) -> Option<ToolResult> {
+        if !self.target(&tool, &args).is_ok_and(|current| current == target) {
+            return Some(ToolResult::denied(id, CHANGED));
+        }
+        let before = (self.native.is_some() && matches!(tool.as_str(), "navigate" | "history")).then(|| self.observe(cx, target));
+        let reply = self.dispatch(cx, id, &tool, &args).unwrap_or_else(|e| Some(ToolResult::refused(id, e)));
+        if !self.ai_access(cx) { return Some(ToolResult::refused(id, PRIVATE)); }
+        let Some(before) = before else { return reply };
+        if reply.as_ref().is_some_and(|r| !r.outcome.is_ok()) { return reply; }
+        let mut run = Run::new(tool, args, before, Vec::new());
+        run.batch.navigated = run.args.string("op") != Some("stop");
+        if run.batch.navigated {
+            self.remote.navigation = Some((id.into(), run.target.approved.url.clone()));
+        }
+        if let Some(wait) = self.remote.waits.iter_mut().find(|w| w.id == id) {
+            wait.continuation = Some(run);
+            return None;
+        }
+        self.end_run(cx, id, run)
+    }
+
+    /// Runs the next action of an approved call, or ends the call after its last one. The page is
+    /// asked how it is before each: the first needs it as the person was shown it, and every one
+    /// the same document, still open to tools. The page then holds the action to its own grant.
+    fn run_next(&mut self, cx: &mut Cx, id: &str, mut run: Run) -> Option<ToolResult> {
+        let Some((index, grant)) = run.grants.next() else { return self.end_run(cx, id, run) };
+        let tab = run.target.approved.source.tab;
+        self.ask_tool(cx, id, tab, SiteQuery::A11yPageState, move |view, cx, id, reply| {
+            let page = match page_revision(id, reply) {
+                Ok(page) => page,
+                Err(error) => return Some(error),
+            };
+            if run.target.snapshot.get().is_none() || run.target.network.get().is_none() {
+                return Some(ToolResult::unavailable(id, "missing pre-action observations"));
+            }
+            let shown = &run.target.approved;
+            let same_document = shown.page.as_ref().is_some_and(|p| p.document == page.document)
+                && view.target(&run.tool, &run.args).is_ok_and(|t|
+                    (t.source, t.destination, &t.url) == (shown.source, shown.destination, &shown.url)
+                    && (index != 0 || (t.snapshot == shown.snapshot && shown.page.as_ref() == Some(&page))));
+            if index == 0 && !same_document { return Some(ToolResult::denied(id, CHANGED)); }
+            let scope = view.native.as_ref().and_then(|native| native.grant_scope(tab));
+            let grant = match grant {
+                Ok(grant) if same_document && scope == Some(grant.scope)
+                    && EgressPolicy::default().risk(&grant).is_ok()
+                    && !grant.target.as_ref().is_some_and(|t| private_url(&t.leads_to)) => grant,
+                Ok(_) => return view.ran(cx, id, run, index, Err(AiActionError::NotAuthorized { detail: CHANGED.into() })),
+                Err(error) => return view.ran(cx, id, run, index, Err(error)),
+            };
+            view.ask_tool(cx, id, tab, SiteQuery::A11yExecuteGranted { grant }, move |view, cx, id, reply| match reply {
+                Ok(SiteReply::A11yExecute(outcome)) => view.ran(cx, id, run, index, outcome),
+                Err(SiteError::Timeout) => Some(ToolResult::timed_out(id, "the page did not answer in time; it may still act")),
+                other => Some(no_answer(id, other)),
+            });
+            None
+        });
+        None
+    }
+
+    fn ran(&mut self, cx: &mut Cx, id: &str, mut run: Run, index: usize, outcome: Result<AiActionResult, AiActionError>) -> Option<ToolResult> {
+        if run.note(index, outcome) { self.run_next(cx, id, run) } else { self.end_run(cx, id, run) }
+    }
+
+    fn end_run(&mut self, cx: &mut Cx, id: &str, run: Run) -> Option<ToolResult> {
+        let navigating = matches!(run.tool.as_str(), "navigate" | "history") && run.batch.navigated;
+        self.collect_effects(cx, id, run, navigating);
+        None
+    }
+
+    fn collect_effects(&mut self, cx: &mut Cx, id: &str, mut run: Run, navigating: bool) {
+        let tab = run.target.approved.source.tab;
+        if self.remote.document.and_then(|d| d.placement).map(|p| p.0) != run.target.approved.source.placement.map(|p| p.0) {
+            run.target.snapshot.set(None);
+            run.target.network.set(None);
+        }
+        let query = SiteQuery::A11yDiff { since_snapshot_id: run.target.snapshot.get(), filter: WebA11yFilter::default() };
+        self.ask_tool(cx, id, tab, query, move |view, cx, id, reply| {
+            let Ok(SiteReply::A11yDiff(diff)) = reply else { return Some(no_answer(id, reply)) };
+            let query = SiteQuery::A11yNetworkTail { limit: usize::MAX, only_errors: false, since_id: run.target.network.get().flatten() };
+            view.ask_tool(cx, id, tab, query, move |view, cx, id, reply| {
+                let Ok(SiteReply::A11yNetworkTail(rows)) = reply else { return Some(no_answer(id, reply)) };
+                view.ask_tool(cx, id, tab, SiteQuery::A11yPageState, move |view, cx, id, reply| {
+                    let Ok(SiteReply::A11yPageState(page)) = reply else { return Some(no_answer(id, reply)) };
+                    if private_url(&page.url) || private_text(&page.title) { return Some(ToolResult::refused(id, PRIVATE)); }
+                    if (diff.doc_id, diff.dom_generation) != (page.doc_id, page.dom_generation) {
+                        // The navigation committed between the two replies. Read
+                        // the bundle for that commit without repeating the action.
+                        if navigating && ai::display_url(&run.target.approved.url) == ai::display_url(&page.url) {
+                            view.collect_effects(cx, id, run, false);
+                            return None;
+                        }
+                        return Some(ToolResult::failed(id, "page changed while collecting action effects"));
+                    }
+                    run.batch.diff = Some(diff);
+                    Some(view.acted(cx, id, run, page, rows))
+                });
+                None
+            });
+            None
+        });
+    }
+
+    /// One command of the remote endpoint; `Err` names the call `browser_result` asks for when
+    /// the page has not answered yet.
+    pub(crate) fn remote_command(&mut self, cx: &mut Cx, command: &str, args: &[(String, String)]) -> Result<ToolResult, String> {
+        self.confirmed_calls(cx);
+        if !self.ai_access(cx) { return Ok(ToolResult::refused("", PRIVATE)); }
+        self.end_unanswered(cx);
+        self.remote.done.retain(|(at, result)| !result.call_id.starts_with(COMMAND) || at.elapsed() < KEEP_TIME);
+        if command == "browser_result" {
+            let id = args.iter().find(|(key, _)| key == "id").map_or("", |(_, value)| value.as_str());
+            if id.starts_with(COMMAND) {
+                if let Some(result) = self.remote.take_done(id) { return Ok(result); }
+            }
+            let waiting = id.starts_with(COMMAND) && (self.remote.asked.iter().any(|a| a.id == id)
+                || self.remote.approvals.iter().any(|a| a.id == id));
+            return if waiting { Err(id.into()) } else { Ok(ToolResult::refused(id, "no such call")) };
+        }
+        let mut call = match cli_call(command, args) {
+            Ok(call) => call,
+            Err(error) => return Ok(ToolResult::refused("", error)),
+        };
+        self.remote.commands += 1;
+        call.call_id = format!("{COMMAND}{command}:{}", self.remote.commands);
+        self.browser_call(cx, &call).ok_or(call.call_id)
+    }
+
+    /// Asks the tab's page for a tool call; `then` gives the call's result, or asks on.
+    fn ask_tool(&mut self, cx: &mut Cx, id: &str, tab: TabId, query: SiteQuery,
+        then: impl FnOnce(&mut WebView, &mut Cx, &str, Result<SiteReply, SiteError>) -> Option<ToolResult> + 'static) {
+        self.remote.questions += 1;
+        let question = self.remote.questions;
+        let webmcp = match &query {
+            SiteQuery::WebMcpInvoke(call) => Some((tab, call.call_id)),
+            _ => None,
+        };
+        self.remote.asked.push(Asked { question, webmcp, id: id.into(), at: Instant::now(), then: Box::new(then) });
+        self.ask(cx, tab, query, move |view, cx, reply| view.answer_tool(cx, question, reply));
+        self.remote.wake(cx);
+    }
+
+    /// Goes on with the call that asked, unless it was cancelled or ran out of time.
+    fn answer_tool(&mut self, cx: &mut Cx, question: u64, reply: Result<SiteReply, SiteError>) {
+        if !self.ai_access(cx) { return; }
+        let Some(i) = self.remote.asked.iter().position(|a| a.question == question) else { return };
+        let Asked { id, then, .. } = self.remote.asked.remove(i);
+        let before = self.remote.document;
+        if let Some(result) = then(self, cx, &id, reply) {
+            let result = if !self.ai_access(cx) { ToolResult::refused(id, PRIVATE) }
+                else if self.remote.document != before { ToolResult::refused(id, CHANGED) }
+                else { result };
+            self.remote.push_done(result);
+        }
+    }
+
+    /// Ends the calls whose page did not answer in time.
+    fn end_unanswered(&mut self, cx: &mut Cx) {
+        let late: Vec<u64> = self.remote.asked.iter().filter(|a| a.at.elapsed() >= ANSWER_TIME).map(|a| a.question).collect();
+        for question in late {
+            self.cancel_webmcp(cx, |a| a.question == question);
+            self.answer_tool(cx, question, Err(SiteError::Timeout));
+        }
+    }
+
+    /// Only a new page revision or the end of the quiet window needs another question.
+    fn sample_wait(&mut self, cx: &mut Cx, serial: u64) {
+        let Some(wait) = self.remote.waits.iter_mut().find(|w| w.serial == serial) else { return };
+        let tab = wait.tab;
+        let Some(page) = self.native.as_ref().and_then(|n| n.tabs.get(&tab)) else { return };
+        if !wait.begin((page.revision, page.frame_revision)) { return; }
+        if let WaitCondition::Page(condition) = &wait.condition {
+            let query = SiteQuery::A11yCheckCondition { condition: condition.clone(), options: wait.options };
+            self.ask(cx, tab, query, move |view, cx, reply| {
+                if !view.ai_access(cx) { return; }
+                let Some(wait) = view.remote.waits.iter_mut().find(|w| w.serial == serial) else { return };
+                wait.matched = matches!(reply, Ok(SiteReply::A11yCheckCondition(true)));
+            });
+        }
+        self.ask(cx, tab, SiteQuery::A11ySettleStatus, move |view, cx, reply| {
+            if !view.ai_access(cx) { return; }
+            let Some(i) = view.remote.waits.iter().position(|w| w.serial == serial) else { return };
+            if let Ok(SiteReply::A11ySettleStatus(status)) = reply {
+                let rev = view.native.as_ref().and_then(|n| n.tabs.get(&tab))
+                    .and_then(|t| t.latest_frame.as_ref()).map(|f| f.frame_rev);
+                view.remote.waits[i].observe(status, rev);
+                SignalToUI::set_ui_signal();
+            } else {
+                let wait = view.remote.waits.remove(i);
+                view.remote.push_done(no_answer(&wait.id, reply));
+            }
+        });
+    }
+
+    /// The page ran an AI's actions: its news, its parts and the call's result.
+    fn acted(&mut self, cx: &mut Cx, id: &str, run: Run, page: wt::AiPageState, rows: Vec<wt::AiNetworkEntry>) -> ToolResult {
+        let before = &run.target;
+        let tab = before.approved.source.tab;
+        let Some(native) = &mut self.native else { return ToolResult::unavailable(id, NATIVE_REQUIRED) };
+        let Some(t) = native.tabs.get(&tab) else { return ToolResult::refused(id, CHANGED) };
+        let effects = ai::Effects {
+            target: obj(vec![("tab_id", integer(tab.0)), ("frame_id", integer(before.approved.webmcp.as_ref().map_or(0, |tool| tool.descriptor.frame_id))),
+                ("doc_incarnation", optional(t.latest_frame.as_ref(), |f| integer(f.doc_incarnation)))]),
+            before_url: before.before_url.clone(),
+            navigated: run.batch.navigated || page.url != before.before_url,
+            after_url: page.url,
+            console: t.log.iter().filter(|e| e.from_page && e.seq > before.console)
+                .map(|e| ai::console_json(e.seq, e.level, &e.text)).collect(),
+            network: rows.iter().map(ai::network_json).collect(),
+            opened: self.tabs.tabs.iter().filter(|t| !before.tabs.contains(&t.id)).map(|t| t.id.0).collect(),
+            prompts: page.pending_permissions.iter().map(|p| obj(vec![
+                ("prompt_id", integer(p.prompt_id)), ("kind", s(p.kind.as_str())), ("origin", s(ai::display_url(&p.origin))),
+            ])).collect(),
+            downloads: Vec::new(),
+            elapsed_ms: run.start.elapsed().as_millis() as u64,
+        };
+        if let Some(diff) = &run.batch.diff { native.remember_snapshot(tab, diff.snapshot_id); }
+        native.invalidate_parts(tab);
+        self.native_surface.redraw(cx);
+        self.after_native(cx);
+        if let Some(outcome) = &before.webmcp {
+            ai::webmcp_reply(id, outcome, effects, run.batch.diff.as_ref())
+        } else if matches!(run.tool.as_str(), "navigate" | "history") {
+            ai::navigation_reply(id, effects, run.batch.diff.as_ref())
+        } else {
+            batch_reply(id, &run.batch, run.single(), Some(effects))
         }
     }
 
@@ -238,8 +933,8 @@ impl WebView {
             ("untrusted_content", Value::Bool(true)),
             ("index", integer(index as u64)),
             ("tab_id", integer(tab.id.0)),
-            ("url", s(scrub_url_str(&tab.url, 512))),
-            ("title", s(sanitize_untrusted(&tab.display_title(), 256))),
+            ("url", s(ai::display_url(&tab.url))),
+            ("title", s(ai::display_title(&tab.display_title(), &tab.url))),
             ("active", Value::Bool(self.active_id() == Some(tab.id))),
             ("loading", Value::Bool(tab.loading)),
             ("can_go_back", Value::Bool(tab.can_go_back)),
@@ -248,9 +943,7 @@ impl WebView {
         ])
     }
 
-    fn dispatch(&mut self, cx: &mut Cx, call: &ServiceCall, args: &Args) -> Result<Option<ToolResult>, String> {
-        let id = call.call_id.as_str();
-        let tool = call.tool.as_str();
+    fn dispatch(&mut self, cx: &mut Cx, id: &str, tool: &str, args: &Args) -> Result<Option<ToolResult>, String> {
         let active = self.active_id();
         if tool == "tabs" {
             let text = self
@@ -261,8 +954,8 @@ impl WebView {
                     format!(
                         "{}{} — {}",
                         if Some(t.id) == active { "[active] " } else { "         " },
-                        sanitize_untrusted(&t.display_title(), 256),
-                        scrub_url_str(&t.url, 512)
+                        ai::display_title(&t.display_title(), &t.url),
+                        ai::display_url(&t.url)
                     )
                 })
                 .collect::<Vec<_>>()
@@ -283,20 +976,11 @@ impl WebView {
         }
         if matches!(tool, "navigate" | "new_tab") {
             let url = args.required("url")?;
-            if !ai::allowed_url(url) {
-                return Ok(Some(tool_error(
-                    id,
-                    &AiActionError::NavigationDisallowed {
-                        url: scrub_url_str(url, 512),
-                        reason: "expected HTTP(S) or about:blank".into(),
-                    },
-                )));
-            }
             if tool == "new_tab" {
                 let tab = self.new_tab(cx, url, args.flag("activate", true));
                 let data = self.tab_json(self.tabs.index_of(tab).unwrap());
                 return Ok(Some(
-                    ToolResult::ok(id, format!("opened a new tab at {}", scrub_url_str(url, 512)), "navigating")
+                    ToolResult::ok(id, format!("opened a new tab at {}", ai::display_url(url)), "navigating")
                         .with_data(data.to_json()),
                 ));
             }
@@ -306,15 +990,13 @@ impl WebView {
         };
         match tool {
             "page" => {
-                let t = self.tabs.index_of(tab).unwrap();
-                let state = self.native.as_ref().map(|n| n.query_tab(tab, SiteQuery::A11yPageState, PAGE_TIMEOUT));
-                let data = match state {
-                    Some(Ok(SiteReply::A11yPageState(state))) => page_json(&state),
-                    _ => self.tab_json(t),
-                };
-                let title = data.get("title").and_then(Value::as_str).unwrap_or("");
-                let url = data.get("url").and_then(Value::as_str).unwrap_or("");
-                return Ok(Some(ToolResult::ok(id,format!("<<<UNTRUSTED_WEB_PAGE_DATA>>>\ntitle: {title}\nurl: {url}\n<<<END_UNTRUSTED_WEB_PAGE_DATA>>>"),title).with_data(data.to_json())));
+                let shown = self.tab_json(self.tabs.index_of(tab).unwrap());
+                if self.native.is_none() { return Ok(Some(ai::page_reply(id, &shown))); }
+                self.ask_tool(cx, id, tab, SiteQuery::A11yPageState, move |_, _, id, state| Some(match state {
+                    Ok(SiteReply::A11yPageState(state)) => ai::page_reply(id, &page_json(&state)),
+                    _ => ai::page_reply(id, &shown),
+                }));
+                return Ok(None);
             }
             "switch_tab" => {
                 let index = match (args.uint("tab_id"), args.uint("index")) {
@@ -353,10 +1035,11 @@ impl WebView {
                 }
                 let url = args.required("url")?;
                 self.navigate(cx, url);
+                if !self.ai_access(cx) { return Ok(Some(ToolResult::refused(id, PRIVATE))); }
                 if !args.flag("wait_settled", false) {
                     return Ok(Some(ToolResult::ok(
                         id,
-                        format!("navigating to {}", scrub_url_str(url, 512)),
+                        format!("navigating to {}", ai::display_url(url)),
                         "navigating",
                     )));
                 }
@@ -364,22 +1047,9 @@ impl WebView {
             _ => {}
         }
         // Validate semantic argument combinations before checking engine availability.
-        let filter = if tool == "snapshot" { args.filter()? } else { WebA11yFilter::default() };
         let last = self.native.as_ref().and_then(|n| n.tool_snapshot(tab));
-        let actions = match tool {
-            "act" => vec![parse_action(&args.0, last)?],
-            "batch" => args
-                .0
-                .get("actions")
-                .unwrap()
-                .as_arr()
-                .unwrap()
-                .iter()
-                .map(|v| parse_action(v, last))
-                .collect::<Result<_, _>>()?,
-            _ => Vec::new(),
-        };
         let wait = matches!(tool, "wait" | "navigate").then(|| args.wait()).transpose()?;
+        let snapshot = (tool == "snapshot").then(|| args.snapshot_query(last)).transpose()?;
         let scale = args.number("scale").unwrap_or(1.);
         if scale <= 0. {
             return Err("scale must be positive".into());
@@ -399,90 +1069,69 @@ impl WebView {
                 self.native_surface.redraw(cx);
             }
             let interactive = args.flag("interactive_only", true);
-            let (snapshot, placement) = self.native.as_mut().map(|native| {
-                let filter = WebA11yFilter { viewport_only: true, interactive_only: interactive, ..Default::default() };
-                let snap = match native.query_tab(tab, SiteQuery::A11ySnapshot { filter }, PAGE_TIMEOUT) {
-                    Ok(SiteReply::A11ySnapshot(snap)) => {
-                        native.remember_snapshot(tab, snap.snapshot_id);
-                        Some(snap)
-                    }
-                    _ => None,
-                };
-                let placement = native.tabs.get(&tab).map(|t| (t.wire_id, t.latest_frame.as_ref().map_or(0, |f| f.nav_epoch)));
-                (snap, placement)
-            }).unwrap_or((None, None));
-            self.remote.captures.queue(CaptureRequest { id: id.into(), tab, placement, scale, som, interactive, snapshot });
-            self.remote.wake(cx);
+            let capture = move |view: &mut WebView, cx: &mut Cx, id: &str, snapshot: Option<WebA11ySnapshot>| {
+                let placement = view.native.as_mut().and_then(|native| {
+                    if let Some(snapshot) = &snapshot { native.remember_snapshot(tab, snapshot.snapshot_id); }
+                    native.tabs.get(&tab).map(|t| (t.wire_id, t.latest_frame.as_ref().map_or(0, |f| f.nav_epoch)))
+                });
+                view.remote.capturing.push(id.into());
+                view.remote.captures.queue(CaptureRequest { id: id.into(), tab, placement, scale, som, interactive, snapshot });
+                view.remote.wake(cx);
+            };
+            if self.native.is_none() {
+                capture(self, cx, id, None);
+                return Ok(None);
+            }
+            let filter = WebA11yFilter { viewport_only: true, interactive_only: interactive, ..Default::default() };
+            self.ask_tool(cx, id, tab, SiteQuery::A11ySnapshot { filter }, move |view, cx, id, reply| {
+                capture(view, cx, id, match reply { Ok(SiteReply::A11ySnapshot(snapshot)) => Some(snapshot), _ => None });
+                None
+            });
             return Ok(None);
         }
         let Some(native) = &mut self.native else {
             return Ok(Some(ToolResult::unavailable(id, NATIVE_REQUIRED)));
         };
         if let Some((condition, options)) = wait {
-            self.remote.waits.push(Wait { id: id.into(), tab, condition, options, start: Instant::now(), quiet: None });
+            self.remote.questions += 1;
+            let serial = self.remote.questions;
+            self.remote.waits.push(Wait::new(id, tab, serial, condition, options));
+            self.sample_wait(cx, serial);
             self.remote.wake(cx);
             return Ok(None);
         }
         let limit = args.uint("limit").unwrap_or(50) as usize;
         let result = match tool {
             "snapshot" => {
-                let diff = args.flag("diff", false);
-                let since = args.uint("since_snapshot_id").or(last);
-                let query = if diff { SiteQuery::A11yDiff { since_snapshot_id: since, filter } } else { SiteQuery::A11ySnapshot { filter } };
-                let (snapshot, compact, json) = match ask(native, id, tab, query) {
-                    Ok(SiteReply::A11yDiff(d)) => (d.snapshot_id, format_diff_compact(&d), format_diff_json(&d)),
-                    Ok(SiteReply::A11ySnapshot(snap)) => (snap.snapshot_id, format_snapshot_compact(&snap), format_snapshot_json(&snap)),
-                    Ok(_) => return Err("unexpected page reply".into()),
-                    Err(busy) => return Ok(Some(busy)),
-                };
-                native.remember_snapshot(tab, snapshot);
-                let text = if args.string("format") == Some("json") { json.clone() } else { compact };
-                ToolResult::ok(id, text, "page accessibility").with_data(json)
-            }
-            "act" | "batch" => {
-                let query = SiteQuery::A11yExecuteBatch { actions, stop_on_error: args.flag("stop_on_error", true),
-                    stop_on_navigation: args.flag("stop_on_navigation", true), return_diff: false };
-                let mut batch = match native.query_tab_now(cx, &mut self.native_surface, tab, query, PAGE_TIMEOUT) {
-                    Ok(SiteReply::A11yExecuteBatch(batch)) => batch,
-                    Ok(_) => return Err("unexpected page reply".into()),
-                    Err(e) => return Ok(Some(ToolResult::unavailable(id, e.to_string()))),
-                };
-                if args.flag("return_diff", false) {
-                    let query = SiteQuery::A11yDiff { since_snapshot_id: last, filter: WebA11yFilter::default() };
-                    if let Ok(SiteReply::A11yDiff(diff)) = native.query_tab(tab, query, PAGE_TIMEOUT) { batch.diff = Some(diff); }
-                }
-                if let Some(diff) = &batch.diff {
-                    native.remember_snapshot(tab, diff.snapshot_id);
-                }
-                native.invalidate_parts(tab);
-                self.native_surface.redraw(cx);
-                self.after_native(cx);
-                batch_reply(id, &batch, tool == "act")
+                let query = snapshot.unwrap();
+                let as_json = args.string("format") == Some("json");
+                let scoped = args.string("root_ref").is_some() || args.string("root_css").is_some();
+                let budget = args.uint("max_bytes");
+                self.ask_tool(cx, id, tab, query, move |view, cx, id, reply| {
+                    let Some((snapshot, result)) = reply.as_ref().ok().and_then(|r| ai::snapshot_reply(id, r, as_json, scoped, budget))
+                        else { return Some(no_answer(id, reply)) };
+                    if !result.outcome.is_ok() { return Some(result); }
+                    if let Some(native) = &mut view.native {
+                        native.remember_snapshot(tab, snapshot);
+                        // The badges show the references this snapshot gave out too.
+                        if view.remote.overlay { native.invalidate_parts(tab); }
+                    }
+                    if view.remote.overlay { view.native_surface.redraw(cx); }
+                    Some(result)
+                });
+                return Ok(None);
             }
             "network_tail" => {
                 let query = SiteQuery::A11yNetworkTail { limit, only_errors: args.flag("only_errors", false), since_id: args.uint("since_id") };
-                let rows = match ask(native, id, tab, query) {
-                    Ok(SiteReply::A11yNetworkTail(rows)) => rows,
-                    Ok(_) => return Err("unexpected page reply".into()),
-                    Err(busy) => return Ok(Some(busy)),
-                };
-                let values = rows
-                    .into_iter()
-                    .map(|e| {
-                        obj(vec![
-                            ("id", integer(e.id)),
-                            ("url", s(e.url)),
-                            ("method", s(e.method)),
-                            ("resource_kind", s(e.resource_kind)),
-                            ("status", optional(e.status, |n| integer(n.into()))),
-                            ("mime", s(e.mime)),
-                            ("bytes", integer(e.bytes as u64)),
-                            ("duration_ms", integer(e.duration_ms)),
-                            ("error", optional(e.error, s)),
-                        ])
-                    })
-                    .collect();
-                tail_reply(id, values, "network")
+                self.ask_tool(cx, id, tab, query, |_, _, id, reply| {
+                    let rows = match reply {
+                        Ok(SiteReply::A11yNetworkTail(rows)) => rows,
+                        other => return Some(no_answer(id, other)),
+                    };
+                    let values = rows.iter().map(ai::network_json).collect();
+                    Some(tail_reply(id, values, "network"))
+                });
+                return Ok(None);
             }
             "console_tail" => {
                 let since = args.uint("since_seq").unwrap_or(0);
@@ -492,24 +1141,27 @@ impl WebView {
                     .rev()
                     .filter(|e| e.from_page && e.level >= min_level && e.seq > since)
                     .take(limit)
-                    .map(|e| {
-                        obj(vec![
-                            ("seq", integer(e.seq)),
-                            ("level", integer(e.level.into())),
-                            ("text", s(sanitize_untrusted(&e.text, 2048))),
-                        ])
-                    })
+                    .map(|e| ai::console_json(e.seq, e.level, &e.text))
                     .collect::<Vec<_>>();
                 values.reverse();
                 tail_reply(id, values, "console")
             }
             "som_overlay" => {
                 self.remote.overlay = args.flag("enabled", false);
+                self.native_surface.redraw(cx);
+                let reply = |id: &str, on| ok(id, obj(vec![("enabled", Value::Bool(on))]), "overlay updated");
                 if !self.remote.overlay {
                     self.remote.marks = None;
+                    return Ok(Some(reply(id, false)));
                 }
-                self.native_surface.redraw(cx);
-                ok(id, obj(vec![("enabled", Value::Bool(self.remote.overlay))]), "overlay updated")
+                // A badge is the reference an AI has for a control, and only its snapshots give those out.
+                self.ask_tool(cx, id, tab, SiteQuery::A11ySnapshot { filter: WebA11yFilter::default() }, move |view, cx, id, answer| {
+                    if !matches!(answer, Ok(SiteReply::A11ySnapshot(_))) { return Some(no_answer(id, answer)); }
+                    if let Some(native) = &mut view.native { native.invalidate_parts(tab); }
+                    view.native_surface.redraw(cx);
+                    Some(reply(id, true))
+                });
+                return Ok(None);
             }
 
             _ => return Err("unknown browser tool".into()),
@@ -624,21 +1276,19 @@ fn os_node(n: &WebA11yNode, origin: Vec2d) -> ax::Node {
         states.set(to, n.states.contains(from));
     }
     let mut actions = A::SCROLL_INTO_VIEW;
-    if n.ref_id.is_some() {
-        actions.set(A::FOCUS, n.states.contains(W::FOCUSABLE));
-        actions.set(
-            A::PRESS,
-            (n.role.is_interactive() || n.states.contains(W::CLICKABLE)) && !n.states.contains(W::OCCLUDED),
-        );
-        actions.set(A::SCROLL, n.states.contains(W::SCROLLABLE));
-        actions.set(A::TOGGLE, n.toggle != WebA11yToggle::None);
-        actions.set(A::SELECT, matches!(n.role, WebA11yRole::Option | WebA11yRole::Tab | WebA11yRole::Radio));
-        if n.states.contains(W::EDITABLE) || n.role.is_text_input() {
-            actions.insert(A::SET_VALUE | A::REPLACE_TEXT);
-        }
-        if n.range.is_some() && matches!(n.role, WebA11yRole::Slider | WebA11yRole::SpinButton) {
-            actions.insert(A::SET_VALUE | A::INCREMENT | A::DECREMENT);
-        }
+    actions.set(A::FOCUS, n.states.contains(W::FOCUSABLE));
+    actions.set(
+        A::PRESS,
+        (n.role.is_interactive() || n.states.contains(W::CLICKABLE)) && !n.states.contains(W::OCCLUDED),
+    );
+    actions.set(A::SCROLL, n.states.contains(W::SCROLLABLE));
+    actions.set(A::TOGGLE, n.toggle != WebA11yToggle::None);
+    actions.set(A::SELECT, matches!(n.role, WebA11yRole::Option | WebA11yRole::Tab | WebA11yRole::Radio));
+    if n.states.contains(W::EDITABLE) || n.role.is_text_input() {
+        actions.insert(A::SET_VALUE | A::REPLACE_TEXT);
+    }
+    if n.range.is_some() && matches!(n.role, WebA11yRole::Slider | WebA11yRole::SpinButton) {
+        actions.insert(A::SET_VALUE | A::INCREMENT | A::DECREMENT);
     }
     let b = n.clipped_bounds;
     ax::Node {
@@ -674,15 +1324,9 @@ impl WebView {
         }
         let Some(snap) = self.native.as_ref().and_then(NativeBackend::os_snapshot) else { return };
         let origin = self.native_surface.area().rect(cx).pos;
-        let mut visible = 0;
         for n in &snap.nodes {
-            if lookup.is_none() {
-                if visible == 1024 {
-                    break;
-                }
-                if n.states.contains(WebA11yStates::OFFSCREEN) {
-                    continue;
-                }
+            if lookup.is_none() && n.states.contains(WebA11yStates::OFFSCREEN) {
+                continue;
             }
             if matches!(lookup,Some(SemanticLookup::Key(key)) if *key != n.stable_key) {
                 continue;
@@ -692,162 +1336,164 @@ impl WebView {
                 continue;
             }
             out.push((n.stable_key, n.parent_key, node));
-            visible += 1;
         }
     }
 
+    /// Does what an assistive technology asks of a page part. What the page's snapshot already
+    /// rules out is refused at once; the page itself may answer later, and the action counts as
+    /// handled meanwhile.
     pub(crate) fn handle_web_action(&mut self, cx: &mut Cx, key: u64, req: &ax::ActionRequest) -> ax::ActionResult {
         use ax::ActionResult as R;
         let Some(tab) = self.active_id() else { return R::NoSuchNode };
         let Some(native) = &mut self.native else { return R::Unsupported };
-        // Service snapshots can evict an older OS snapshot from the session's ref table.
-        if native.os_snapshot().zip(native.tool_snapshot(tab)).is_some_and(|(os, tool)| os.snapshot_id < tool) {
-            native.invalidate_parts(tab);
-        }
-        native.prepare_parts_now(cx, &mut self.native_surface);
-        let doc_now = match native.query_tab(tab, SiteQuery::A11yPageState, PAGE_TIMEOUT) {
-            Ok(SiteReply::A11yPageState(state)) => Some(state.doc_id),
-            _ => None,
-        };
-        let Some(snap) = native.os_snapshot() else { return R::NoSuchNode };
-        if (snap.doc_id & u64::from(u32::MAX)) != key >> 32 || doc_now != Some(snap.doc_id) {
-            return R::NoSuchNode;
-        }
-        let Some(node) = snap.nodes.iter().find(|n| n.stable_key == key) else { return R::NoSuchNode };
-        let result = if let (ax::Actions::REPLACE_TEXT, ax::ActionArg::Replace(start, end, replacement)) =
-            (req.action, &req.arg)
-        {
-            let Some(ref_id) = node.ref_id else { return R::Unsupported };
-            let target = AiLocator::Ref { ref_id, snapshot_id: Some(snap.snapshot_id) };
-            let stable_key = node.stable_key;
-            let edit = Edit { target, ref_id, stable_key, range: *start as usize..*end as usize };
-            replace_range(native, cx, &mut self.native_surface, tab, edit, replacement)
+        let outcome = Rc::new(Cell::new(None));
+        let heard = Rc::downgrade(&outcome);
+        // A part outside the window the snapshot has is fetched with what is around it.
+        let fetch = native.os_snapshot().is_none_or(|snap| snap.omitted_nodes > 0 && of_document(snap, key)
+            && !snap.nodes.iter().any(|n| n.stable_key == key));
+        if fetch {
+            let req = req.clone();
+            let window = WebA11yWindow { around: Some(key), ..Default::default() };
+            self.ask(cx, tab, SiteQuery::A11yOsSnapshot { window }, move |view, cx, reply| {
+                if let (Ok(SiteReply::A11yOsSnapshot(snapshot)), Some(native)) = (reply, &mut view.native) {
+                    native.invalidate_parts(tab);
+                    if let Some(tab) = native.tabs.get_mut(&tab) { tab.keep_parts(snapshot); }
+                }
+                view.act_on_part(cx, tab, key, &req, heard);
+            });
         } else {
-            let Some(action) = part_action(node, snap, req) else { return R::Unsupported };
-            execute(native, cx, &mut self.native_surface, tab, action)
-        };
-        if matches!(result, Some(Ok(_))) {
-            native.invalidate_parts(tab);
-            self.native_surface.redraw(cx);
+            self.act_on_part(cx, tab, key, req, heard);
         }
         self.after_native(cx);
-        match result {
-            Some(Ok(_)) => R::Handled,
-            None => R::NoSuchNode,
-            Some(Err(e)) => match e {
-                AiActionError::CaptchaDetected { .. } | AiActionError::PermissionRequiresHuman { .. } => {
-                    cx.refuse_injected_input(&e.to_string());
-                    R::Disabled
-                }
-                AiActionError::ElementDisabled { .. }
-                | AiActionError::ElementNotEditable { .. }
-                | AiActionError::ElementOccluded { .. } => R::Disabled,
-                AiActionError::StaleElementRef { .. } | AiActionError::ElementNotFound { .. } => R::NoSuchNode,
-                AiActionError::InvalidLocator { .. }
-                | AiActionError::InvalidArgument { .. }
-                | AiActionError::NavigationDisallowed { .. }
-                | AiActionError::UnsupportedEngine { .. } => R::Unsupported,
-            },
+        outcome.take().unwrap_or(R::Handled)
+    }
+
+    fn act_on_part(&mut self, cx: &mut Cx, tab: TabId, key: u64, req: &ax::ActionRequest, heard: Heard) {
+        use ax::ActionResult as R;
+        let snapshot = self.native.as_ref().filter(|_| self.active_id() == Some(tab)).and_then(NativeBackend::os_snapshot);
+        let Some((snap, node)) = snapshot.filter(|snap| of_document(snap, key))
+            .and_then(|snap| Some((snap, snap.nodes.iter().find(|n| n.stable_key == key)?))) else { return hear(&heard, R::NoSuchNode) };
+        if req.action == ax::Actions::PRESS && (node.states.contains(WebA11yStates::DISABLED) || node.states.contains(WebA11yStates::OCCLUDED)) {
+            return hear(&heard, R::Disabled);
+        }
+        if let (ax::Actions::REPLACE_TEXT, ax::ActionArg::Replace(start, end, replacement)) = (req.action, &req.arg) {
+            let edit = Edit { key, range: *start as usize..*end as usize, replacement: replacement.clone() };
+            let focus = AiBrowserAction::Focus { target: part_locator(snap, key) };
+            self.replace_range(cx, tab, focus, edit, heard);
+        } else {
+            let Some(action) = part_action(node, snap, req) else { return hear(&heard, R::Unsupported) };
+            self.execute_part(cx, tab, action, heard);
         }
     }
-}
 
-/// A bounded page query for a tool call; a page that cannot answer in time
-/// becomes the call's `unavailable` result instead of stalling the UI.
-fn ask(native: &NativeBackend, id: &str, tab: TabId, query: SiteQuery) -> Result<SiteReply, ToolResult> {
-    native.query_tab(tab, query, PAGE_TIMEOUT).map_err(|e| ToolResult::unavailable(id, e.to_string()))
-}
-
-type ActionReply = Option<Result<AiActionResult, AiActionError>>;
-
-/// One accessibility action; `None` when the page did not answer in time.
-fn execute(native: &mut NativeBackend, cx: &mut Cx, surface: &mut WebSurface, tab: TabId, action: AiBrowserAction) -> ActionReply {
-    match native.query_tab_now(cx, surface, tab, SiteQuery::A11yExecute { action }, PAGE_TIMEOUT) {
-        Ok(SiteReply::A11yExecute(result)) => Some(result),
-        _ => None,
+    fn execute_part(&mut self, cx: &mut Cx, tab: TabId, action: AiBrowserAction, heard: Heard) {
+        self.ask(cx, tab, SiteQuery::A11yExecute { action }, move |view, cx, reply| match reply {
+            Ok(SiteReply::A11yExecute(Ok(_))) => {
+                if let Some(native) = &mut view.native { native.invalidate_parts(tab); }
+                view.native_surface.redraw(cx);
+                hear(&heard, ax::ActionResult::Handled);
+            }
+            Ok(SiteReply::A11yExecute(Err(error))) => refuse(cx, &heard, &error),
+            _ => hear(&heard, ax::ActionResult::NoSuchNode),
+        });
     }
+
+    /// OS byte ranges address the editable text, which is in the frame the page commits once the
+    /// field has the focus. Focus can change the page, through a listener of its own too, so only
+    /// the same field, focused, is edited.
+    fn replace_range(&mut self, cx: &mut Cx, tab: TabId, focus: AiBrowserAction, edit: Edit, heard: Heard) {
+        self.ask(cx, tab, SiteQuery::A11yExecute { action: focus }, move |view, cx, reply| {
+            match reply {
+                Ok(SiteReply::A11yExecute(Ok(_))) => {}
+                Ok(SiteReply::A11yExecute(Err(error))) => return refuse(cx, &heard, &error),
+                _ => return hear(&heard, ax::ActionResult::NoSuchNode),
+            }
+            let window = WebA11yWindow { around: Some(edit.key), ..Default::default() };
+            view.ask(cx, tab, SiteQuery::A11yOsSnapshot { window }, move |view, cx, reply| {
+                let Ok(SiteReply::A11yOsSnapshot(fresh)) = reply else { return hear(&heard, ax::ActionResult::NoSuchNode) };
+                let Edit { key, range, replacement } = edit;
+                let text = match &view.native {
+                    Some(_) if fresh.focused_key != Some(key) => Err("editable field lost focus"),
+                    Some(native) => edited_text(native, tab, range, &replacement),
+                    None => return hear(&heard, ax::ActionResult::NoSuchNode),
+                };
+                match text {
+                    Ok(text) => {
+                        let target = part_locator(&fresh, key);
+                        view.execute_part(cx, tab, AiBrowserAction::ClearAndFill { target, text, submit: false }, heard);
+                    }
+                    Err(why) => refuse(cx, &heard, &AiActionError::InvalidArgument { detail: why.into() }),
+                }
+            });
+        });
+    }
+}
+
+/// Whether the part `key` is of the document `snap` was taken of.
+fn of_document(snap: &WebA11ySnapshot, key: u64) -> bool {
+    snap.doc_id & u64::from(u32::MAX) == key >> 32
+}
+
+fn part_locator(snap: &WebA11ySnapshot, stable_key: u64) -> AiLocator {
+    AiLocator::Part { stable_key, doc_id: snap.doc_id, dom_generation: snap.dom_generation }
+}
+
+/// Where an action's outcome goes while its sender still waits for it.
+type Heard = Weak<Cell<Option<ax::ActionResult>>>;
+
+fn hear(heard: &Heard, result: ax::ActionResult) {
+    match heard.upgrade() {
+        Some(outcome) => outcome.set(Some(result)),
+        None if result != ax::ActionResult::Handled => log!("browser: the page did not take an accessibility action: {result:?}"),
+        None => {}
+    }
+}
+
+fn refuse(cx: &mut Cx, heard: &Heard, error: &AiActionError) {
+    use ax::ActionResult as R;
+    hear(heard, match error {
+        AiActionError::CaptchaDetected { .. } | AiActionError::PermissionRequiresHuman { .. } => {
+            // Only while the input that asked is being handled: a later one is not to blame.
+            if heard.strong_count() > 0 { cx.refuse_injected_input(&error.to_string()); }
+            R::Disabled
+        }
+        AiActionError::ElementDisabled { .. }
+        | AiActionError::ElementNotEditable { .. }
+        | AiActionError::ElementOccluded { .. } => R::Disabled,
+        AiActionError::StaleElementRef { .. } | AiActionError::ElementNotFound { .. } => R::NoSuchNode,
+        AiActionError::InvalidLocator { .. }
+        | AiActionError::InvalidArgument { .. }
+        | AiActionError::NavigationDisallowed { .. }
+        | AiActionError::UnsupportedEngine { .. }
+        | AiActionError::NotAuthorized { .. } => R::Unsupported,
+    });
 }
 
 struct Edit {
-    target: AiLocator,
-    ref_id: WebA11yRef,
-    stable_key: u64,
+    key: u64,
     range: std::ops::Range<usize>,
+    replacement: String,
 }
 
-/// OS byte ranges address the editable text. Accessible names and values are
-/// sanitized and bounded, so rebuilding from the published value could erase a suffix.
-/// The focused value comes from the frame the page committed after the focus.
-fn replace_range(native: &mut NativeBackend, cx: &mut Cx, surface: &mut WebSurface, tab: TabId, edit: Edit,
-    replacement: &str) -> ActionReply {
-    let Edit { target, ref_id, stable_key, range } = edit;
-    let focus = match execute(native, cx, surface, tab, AiBrowserAction::Focus { target: target.clone() })? {
-        Ok(focus) => focus,
-        Err(e) => return Some(Err(e)),
-    };
-    let unsupported = |detail: &str| Some(Err(AiActionError::InvalidArgument { detail: detail.into() }));
-    let active = match native.query_tab(tab, SiteQuery::A11yPageState, PAGE_TIMEOUT) {
-        Ok(SiteReply::A11yPageState(state)) => state.active_element_ref,
-        _ => return None,
-    };
-    if focus.navigated || active != Some(ref_id) {
-        return unsupported("editable field lost focus");
-    }
-    let text = {
-        let frame = native.latest_frame(tab);
-        let mut values = frame.into_iter().flat_map(|f| &f.display_list.items).filter_map(|item| match item {
-            wt::DisplayItem::FormControl {
-                kind: wt::FormControlKind::TextInput { focused: true, password: false, value, .. },
-                ..
-            } => Some(value),
+/// The focused field's text in the tab's last frame with `range` replaced.
+fn edited_text(native: &NativeBackend, tab: TabId, range: std::ops::Range<usize>, replacement: &str) -> Result<String, &'static str> {
+    let mut values = native.tabs.get(&tab).into_iter().flat_map(|t| t.paint_items()).filter_map(|item| match item {
+        wt::DisplayItem::FormControl(control) => match &control.kind {
+            wt::FormControlKind::TextInput { focused: true, password: false, value, .. } => Some(value),
             _ => None,
-        });
-        let Some(value) = values.next() else {
-            return unsupported("field does not expose a plain editable range");
-        };
-        if values.next().is_some() || value.get(range.clone()).is_none() {
-            return unsupported("invalid editable byte range");
-        }
-        let mut text = value.clone();
-        text.replace_range(range, replacement);
-        text
-    };
-    // Focus can change the DOM generation, including through a focus event listener.
-    // Only resume the edit on the same connected control in the same document.
-    let target = if focus.dom_generation_after != focus.dom_generation_before {
-        let filter = WebA11yFilter { root: Some(target.clone()), ..Default::default() };
-        let Ok(SiteReply::A11ySnapshot(fresh)) = native.query_tab(tab, SiteQuery::A11ySnapshot { filter }, PAGE_TIMEOUT) else {
-            return None;
-        };
-        if !fresh.nodes.iter().any(|n| {
-            n.stable_key == stable_key && n.ref_id == Some(ref_id) && n.states.contains(WebA11yStates::FOCUSED)
-        }) {
-            return unsupported("editable field changed during focus");
-        }
-        AiLocator::Ref { ref_id, snapshot_id: Some(fresh.snapshot_id) }
-    } else {
-        target
-    };
-    execute(native, cx, surface, tab, AiBrowserAction::ClearAndFill { target, text, submit: false })
+        },
+        _ => None,
+    });
+    let value = values.next().ok_or("field does not expose a plain editable range")?;
+    if values.next().is_some() || value.get(range.clone()).is_none() { return Err("invalid editable byte range"); }
+    let mut text = value.clone();
+    text.replace_range(range, replacement);
+    Ok(text)
 }
 
 fn part_action(n: &WebA11yNode, snap: &WebA11ySnapshot, req: &ax::ActionRequest) -> Option<AiBrowserAction> {
     use ax::{ActionArg as Arg, Actions as A};
-    let target = if let Some(ref_id) = n.ref_id {
-        AiLocator::Ref { ref_id, snapshot_id: Some(snap.snapshot_id) }
-    } else if req.action == A::SCROLL_INTO_VIEW {
-        // The ARIA resolver walks the same full snapshot in document order. Static
-        // content has no tool ref, and repeated headings still need distinct targets.
-        let nth = snap
-            .nodes
-            .iter()
-            .take_while(|row| row.stable_key != n.stable_key)
-            .filter(|row| row.role == n.role && row.name.eq_ignore_ascii_case(&n.name))
-            .count();
-        AiLocator::Aria { role: Some(n.role), name: Some(n.name.clone()), name_contains: None, nth }
-    } else {
-        return None;
-    };
+    let target = part_locator(snap, n.stable_key);
     Some(match (req.action, &req.arg) {
         (A::PRESS | A::SELECT, _) => AiBrowserAction::Click { target, button: 0 },
         (A::TOGGLE, _) => AiBrowserAction::SetChecked { target, checked: n.toggle != WebA11yToggle::On },
@@ -908,23 +1554,29 @@ fn install() {
         inspect,
     );
     act("browser_som", "on=0|1", "Show or hide page badges", |_| r#""on":{"type":"boolean"}"#, inspect);
+    read(
+        "browser_result",
+        "id=CALL",
+        "The answer to a browser command that said {\"pending\":true,\"call\":CALL}: the page had not answered yet",
+        |_| r#""id":{"type":"string"}"#,
+        inspect,
+    );
 }
 
 fn inspect(cx: &mut Cx, words: &[String], args: &[(String, String)]) -> Vec<String> {
-    let result = match cli_call(words.first().map_or("", String::as_str), args) {
-        Err(e) => ToolResult::refused("cmd", e),
-        Ok(call) => {
-            let tree = cx.widget_tree();
-            let widget = tree.find_within(tree.root_uid(), ids!(webview));
-            let result = widget.borrow_mut::<WebView>().and_then(|mut v| v.browser_call(cx, &call));
-            result.unwrap_or_else(|| ToolResult::unavailable("cmd", "browser is not ready"))
-        }
+    let command = words.first().map_or("", String::as_str);
+    let tree = cx.widget_tree();
+    let widget = tree.find_within(tree.root_uid(), ids!(webview));
+    let result = widget.borrow_mut::<WebView>().map(|mut v| v.remote_command(cx, command, args));
+    let result = match result.unwrap_or_else(|| Ok(ToolResult::unavailable("", "browser is not ready"))) {
+        Ok(result) => result,
+        Err(call) => return vec![obj(vec![("pending", Value::Bool(true)), ("call", s(call))]).to_json()],
     };
     if result.outcome.is_ok() {
-        if result.data.is_empty() {
-            vec![obj(vec![("ok", Value::Bool(true)), ("text", s(result.text))]).to_json()]
-        } else if words.first().is_some_and(|w| w == "browser_snapshot") {
+        if result.call_id.starts_with("remote:browser_snapshot:") {
             vec![result.text]
+        } else if result.data.is_empty() {
+            vec![obj(vec![("ok", Value::Bool(true)), ("text", s(result.text))]).to_json()]
         } else {
             vec![result.data]
         }

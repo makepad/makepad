@@ -65,7 +65,7 @@ impl Tab {
         Tab { mock: mock.clone(), page, wakes, console: Vec::new() }
     }
     fn with_jar(mock: &Arc<MockTransport>, jar: &Arc<SharedCookieJar>) -> Tab {
-        Tab::new(mock, RuntimeConfig { shared_cookies: Some(jar.clone()), ..RuntimeConfig::default() })
+        Tab::new(mock, RuntimeConfig { shared_cookies: Some(jar.clone()), ..RuntimeConfig::safari_macos() })
     }
     fn collect(&mut self, events: Vec<RuntimeEvent>) -> Option<String> {
         let mut result = None;
@@ -140,7 +140,7 @@ impl Tab {
 fn safari_navigator_screen_window_and_intl_identity() {
     let mut mock = MockTransport::default();
     page(&mut mock, "https://www.google.com/", "<title>Home</title>");
-    let mut tab = Tab::new(&Arc::new(mock), RuntimeConfig::default());
+    let mut tab = Tab::new(&Arc::new(mock), RuntimeConfig::safari_macos());
     tab.go("https://www.google.com/");
     let wire = tab.request("GET", "/");
     assert_eq!(header(&wire, "user-agent"), Some(SAFARI_UA), "the wire User-Agent is Safari's");
@@ -183,7 +183,7 @@ fn safari_wire_headers_across_document_css_js_img_font_fetch() {
     route(&mut mock, "GET", "https://www.google.com/i.png", 200, &[("Content-Type", "image/png")], PNG);
     route(&mut mock, "GET", "https://www.google.com/f.woff2", 404, &[], b"");
     route(&mut mock, "GET", "https://www.google.com/api", 200, &[("Content-Type", "application/json")], b"{}");
-    let mut tab = Tab::new(&Arc::new(mock), RuntimeConfig::default());
+    let mut tab = Tab::new(&Arc::new(mock), RuntimeConfig::safari_macos());
     tab.go("https://www.google.com/");
     let doc = tab.request("GET", "/");
     for (name, value) in [
@@ -271,7 +271,7 @@ fn google_style_textarea_search_form_enter_and_hidden_inputs() {
             if (e.keyCode === 13) { e.preventDefault(); document.getElementById('f').submit(); }
         });</script>"#);
     page(&mut mock, "https://www.google.com/search?source=hp&q=rust+makepad", "<title>Results</title>");
-    let mut tab = Tab::new(&Arc::new(mock), RuntimeConfig::default());
+    let mut tab = Tab::new(&Arc::new(mock), RuntimeConfig::safari_macos());
     tab.go("https://www.google.com/");
     tab.eval("document.getElementById('q').focus()");
     tab.input(WebInputEvent::TextInput { text: "rust makepad".into() });
@@ -299,7 +299,7 @@ fn form_post_urlencoded_and_consent_302_redirect_cookie_flow() {
         ("Location", "https://www.google.com/search?q=test"),
         ("Set-Cookie", "SOCS=CAESH; Domain=.google.com; Path=/; Max-Age=3600; Secure")], b"");
     page(&mut mock, "https://www.google.com/search?q=test", "<title>Results</title>");
-    let mut tab = Tab::new(&Arc::new(mock), RuntimeConfig::default());
+    let mut tab = Tab::new(&Arc::new(mock), RuntimeConfig::safari_macos());
     tab.go("https://consent.google.com/m");
     tab.eval("document.getElementById('accept').focus()");
     tab.key("Enter");
@@ -332,7 +332,7 @@ y</textarea></form>
     }
     page(&mut mock, "https://www.google.com/get?a=1&pos.x=0&pos.y=0", "<title>Done</title>");
     page(&mut mock, "https://www.google.com/get?a=1", "<title>No point</title>");
-    let mut tab = Tab::new(&Arc::new(mock), RuntimeConfig::default());
+    let mut tab = Tab::new(&Arc::new(mock), RuntimeConfig::safari_macos());
     let base = "https://www.google.com/forms";
     tab.load(base, forms);
     tab.eval("document.forms[0].submit()");
@@ -381,7 +381,7 @@ fn form_request_submit_validation_and_element_click() {
     let mut mock = MockTransport::default();
     page(&mut mock, "https://www.google.com/r?a=1", "<title>R</title>");
     page(&mut mock, "https://www.google.com/linked", "<title>Linked</title>");
-    let mut tab = Tab::new(&Arc::new(mock), RuntimeConfig::default());
+    let mut tab = Tab::new(&Arc::new(mock), RuntimeConfig::safari_macos());
     let base = "https://www.google.com/page";
     tab.load(base, html);
     assert_eq!(tab.eval("$('f').requestSubmit($('s')); seen.join()"), "s", "requestSubmit's submitter");
@@ -410,7 +410,7 @@ fn document_location_and_window_location_navigation_and_referrer() {
     route(&mut mock, "GET", "https://www.google.com/i.png", 200, &[("Content-Type", "image/png")], PNG);
     page(&mut mock, "https://other.example/d", "<title>D</title>");
     page(&mut mock, "https://other.example/e", "<title>E</title>");
-    let mut tab = Tab::new(&Arc::new(mock), RuntimeConfig::default());
+    let mut tab = Tab::new(&Arc::new(mock), RuntimeConfig::safari_macos());
     tab.go("https://www.google.com/a");
     assert_eq!(tab.eval("[document.location === window.location, document.referrer === ''].join()"), "true,true");
     tab.eval("document.location.href = '/b?x=1'");
@@ -440,7 +440,7 @@ fn document_dom_helpers_and_forms_collection() {
         br#"<div class="a b" name=n1><span class=b>1</span><P>2</P></div>
         <form id=f1><input name=q id=qq><select name=s></select><fieldset></fieldset><textarea name=t></textarea></form>
         <form id=f2 action="find?x=1"></form><input form=f2 name=ext>"#);
-    let mut tab = Tab::new(&Arc::new(mock), RuntimeConfig::default());
+    let mut tab = Tab::new(&Arc::new(mock), RuntimeConfig::safari_macos());
     tab.go("https://www.google.com/latin");
     let lookups = tab.eval(
         "[document.getElementsByTagName('p').length, document.getElementsByTagName('SPAN').length,
@@ -477,7 +477,7 @@ fn navigator_send_beacon_outlives_navigation() {
         b"<title>P</title>");
     route(&mut mock, "POST", "https://www.google.com/log", 204, &[], b"");
     page(&mut mock, "https://www.google.com/next", "<title>Next</title>");
-    let mut tab = Tab::new(&Arc::new(mock), RuntimeConfig::default());
+    let mut tab = Tab::new(&Arc::new(mock), RuntimeConfig::safari_macos());
     tab.go("https://www.google.com/p");
     let sent = tab.eval(
         "var r = [navigator.sendBeacon('/log', 'ev=1'), navigator.sendBeacon('ftp://x.example/', 'a'),
@@ -510,7 +510,7 @@ fn meta_http_equiv_refresh_zero_delay_only_outside_noscript() {
     page(&mut mock, "https://www.google.com/r4", r#"<meta http-equiv="refresh" content="0abc"><title>Kept</title>"#);
     page(&mut mock, "https://www.google.com/loop1", r#"<meta http-equiv="refresh" content="0;url=/loop2">"#);
     page(&mut mock, "https://www.google.com/loop2", r#"<meta http-equiv="refresh" content="0;url=/loop1">"#);
-    let mut tab = Tab::new(&Arc::new(mock), RuntimeConfig::default());
+    let mut tab = Tab::new(&Arc::new(mock), RuntimeConfig::safari_macos());
     tab.go("https://www.google.com/r1");
     assert_eq!(tab.page.title(), "Dest");
     assert_eq!(tab.page.url(), "https://www.google.com/dest");

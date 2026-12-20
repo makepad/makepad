@@ -564,6 +564,9 @@ pub(crate) struct BidiData {
     pub(crate) byte_classes: Vec<BidiClass>,
     /// Resolved level per segment index in `Segs::segs` (for Atomic/Open/Close/OOF).
     pub(crate) seg_levels: Vec<u8>,
+    /// Segments that open or close an isolating inline box: their level is that of the
+    /// isolate control, which reordering keeps between the content and what adjoins it.
+    pub(crate) isolate_edges: Vec<bool>,
 }
 
 pub(crate) fn unicode_bidi(style: &makepad_web_css::ComputedStyle) -> &str {
@@ -595,6 +598,7 @@ pub(crate) fn resolve_segs_bidi(segs: &Segs, block: &crate::box_tree::BoxNode<'_
     let mut byte_levels = vec![para_level; segs.buf.len()];
     let mut byte_classes = vec![L; segs.buf.len()];
     let mut seg_levels = vec![para_level; segs.segs.len()];
+    let mut isolate_edges = vec![false; segs.segs.len()];
 
     enum Target {
         Byte(usize),
@@ -674,16 +678,33 @@ pub(crate) fn resolve_segs_bidi(segs: &Segs, block: &crate::box_tree::BoxNode<'_
                 targets.push(Target::Seg(si));
             }
             SegKind::Open | SegKind::Close | SegKind::OutOfFlow | SegKind::Float => {
-                if let (SegKind::Open, InlineItem::Open { style, .. }) = (seg.kind, &block.inline[seg.item]) {
-                    let scope = inline_controls(style);
-                    push_controls(&mut chars, &mut targets, scope.0);
+                let opened = match (seg.kind, &block.inline[seg.item]) {
+                    (SegKind::Open, InlineItem::Open { style, .. }) => Some(inline_controls(style)),
+                    _ => None,
+                };
+                let closed = if seg.kind == SegKind::Close { scopes.pop() } else { None };
+                let isolating = opened.or(closed).is_some_and(|(open, _)| open.starts_with(['\u{2066}', '\u{2067}', '\u{2068}']));
+                isolate_edges[si] = isolating;
+                if let Some(scope) = opened {
                     scopes.push(scope);
+                    push_controls(&mut chars, &mut targets, scope.0);
                 }
-                // Record the embedding level active at this marker's position.
-                chars.push('\u{200B}'); // BN — transparent to W/N/I, receives current X6 level.
-                targets.push(Target::Seg(si));
-                if seg.kind == SegKind::Close {
-                    if let Some((_, close)) = scopes.pop() { push_controls(&mut chars, &mut targets, close); }
+                if isolating {
+                    // The isolate initiator and its PDI, the outermost controls, give the
+                    // box's edges their resolved level: that of the text around the box.
+                    if let Some((open, _)) = opened {
+                        let at = targets.len() - open.chars().count();
+                        targets[at] = Target::Seg(si);
+                    }
+                    if let Some((_, close)) = closed {
+                        push_controls(&mut chars, &mut targets, close);
+                        if let Some(pdi) = targets.last_mut() { *pdi = Target::Seg(si); }
+                    }
+                } else {
+                    // Record the embedding level active at this marker's position.
+                    chars.push('\u{200B}'); // BN — transparent to W/N/I, receives current X6 level.
+                    targets.push(Target::Seg(si));
+                    if let Some((_, close)) = closed { push_controls(&mut chars, &mut targets, close); }
                 }
             }
         }
@@ -707,5 +728,5 @@ pub(crate) fn resolve_segs_bidi(segs: &Segs, block: &crate::box_tree::BoxNode<'_
     }
 
     let box_fragments = crate::bidi_line::paragraph_fragments(segs, &byte_levels, &seg_levels);
-    Some(BidiData { para_levels, byte_levels, byte_classes, seg_levels, box_fragments })
+    Some(BidiData { para_levels, byte_levels, byte_classes, seg_levels, isolate_edges, box_fragments })
 }

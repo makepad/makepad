@@ -80,16 +80,16 @@ fn stream_final_size_and_credit_after_reset() -> Result<()> {
     let p = TransportParams { max_data: 8, bidi_remote: 8, bidi_streams: 1, ..Default::default() };
     let mut s = Streams::new(true, p);
     let mut control = VecDeque::new();
-    assert_eq!(s.receive(0, 4, b"ef", false, None)?, None);
-    assert!(s.receive(0, 4, &[], true, Some(0)).is_err());
-    assert!(s.receive(0, 0, b"123456789", false, None).is_err());
+    assert_eq!(s.receive(0, 4, b"ef".to_vec(), false, None)?, None);
+    assert!(s.receive(0, 4, Vec::new(), true, Some(0)).is_err());
+    assert!(s.receive(0, 0, b"123456789".to_vec(), false, None).is_err());
     assert_eq!(
-        s.receive(0, 0, b"abcd", false, None)?,
+        s.receive(0, 0, b"abcd".to_vec(), false, None)?,
         Some(Event::Stream { id: 0, data: b"abcdef".to_vec(), fin: false })
     );
-    assert_eq!(s.receive(0, 8, &[], true, Some(17))?, Some(Event::Reset { id: 0, code: 17 }));
-    assert!(s.receive(0, 9, &[], true, Some(17)).is_err());
-    assert_eq!(s.receive(0, 8, &[], true, Some(17))?, None);
+    assert_eq!(s.receive(0, 8, Vec::new(), true, Some(17))?, Some(Event::Reset { id: 0, code: 17 }));
+    assert!(s.receive(0, 9, Vec::new(), true, Some(17)).is_err());
+    assert_eq!(s.receive(0, 8, Vec::new(), true, Some(17))?, None);
     s.credit(0, 6, false, &mut control);
     s.credit(0, 0, true, &mut control);
     assert_eq!(s.local.max_data, 16);
@@ -97,23 +97,49 @@ fn stream_final_size_and_credit_after_reset() -> Result<()> {
     assert_eq!(s.reset(0, 23)?, Some(Frame::ResetStream { id: 0, code: 23, size: 0 }));
     assert_eq!(s.reset(0, 23)?, None);
     assert!(s.write(0, b"after reset", false).is_err());
-    assert!(s.receive(4, 0, b"x", false, None).is_err());
+    assert!(s.receive(4, 0, b"x".to_vec(), false, None).is_err());
     Ok(())
 }
+#[test]
+fn pacing_accumulates_fractional_spacing_without_banking_idle_ticks() {
+    let mtu = recovery::MTU;
+    let mut r = Recovery::default();
+    for _ in 0..10 {
+        assert!(r.available(0));
+        r.sent(2, 0, mtu, vec![Frame::Ping], true);
+    }
+    assert!(!r.available(0));
+    r.ack(2, 10, &[(0, 9)], 0).unwrap();
+    // At 100 packets per 10 ms window the paced spacing is 80 us.
+    r.cwnd = mtu * 100;
+    for (tick, packets) in [(10, 13), (11, 12), (100, 13)] {
+        for _ in 0..packets {
+            assert!(r.available(tick));
+            r.sent(2, tick, mtu, vec![Frame::Ping], true);
+        }
+        assert!(!r.available(tick));
+        assert_eq!(r.next_deadline(tick, true), Some(tick + 1));
+    }
+}
+
 #[test]
 fn recovery_thresholds_rtt_and_pto_probe() -> Result<()> {
     let mut r = Recovery::default();
     for t in 0..5 {
         r.sent(2, t, 1000, vec![Frame::MaxData(t)], true);
     }
+    assert_eq!(r.next_deadline(4, false), Some(4 + r.pto(2)));
     let retry = r.ack(2, 104, &[(4, 4)], 0)?;
     assert_eq!(r.min_rtt, Some(100));
     assert_eq!((r.smoothed_rtt, r.rttvar), (100, 50));
     assert_eq!(retry, [Frame::MaxData(0), Frame::MaxData(1)]);
     assert_eq!(r.bytes_in_flight, 2000);
     assert_eq!(r.cwnd, r.ssthresh);
+    assert_eq!(r.next_deadline(104, false), Some(115), "time threshold before the probe timeout");
     assert_eq!(r.timeout(117), Some((2, vec![Frame::MaxData(2), Frame::MaxData(3)], false)));
+    assert_eq!(r.next_deadline(117, false), None, "no periodic wake after the last packet");
     r.sent(1, 120, 100, vec![Frame::Crypto { offset: 0, data: vec![9] }], true);
+    assert_eq!(r.next_deadline(120, false), Some(420));
     assert!(r.timeout(419).is_none());
     assert_eq!(r.timeout(420), Some((1, vec![Frame::Crypto { offset: 0, data: vec![9] }], true)));
     assert_eq!(r.bytes_in_flight, 100, "a PTO probe does not declare loss");

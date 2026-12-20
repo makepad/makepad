@@ -1,17 +1,25 @@
 #![forbid(unsafe_code)]
 //! DOM listeners and synchronous dispatch across the window and node path.
-use crate::js_host::{accessor,arg,field,method,report_throw,with_host,HostClass,WebHost};
+use crate::js_host::{accessor,arg,field,member,method,node_receiver,report_throw,host_parts, with_host,HostClass,WebHost};
 use crate::fetch_js::{attach_abort_hook,parse_signal_opt,AbortHook};
+use crate::tree_build::{dom_node, layout_id, Styles, PSEUDO_ID_BASE};
 use makepad_js::error::JsResult;
 use makepad_js::vm::Vm;
 use makepad_js::{PropFlags,GcTracer,JsContext,JsException,JsValue,NativeCallback,ObjId};
-use makepad_web_dom::{composed_path_for,Dom,Event,EventDispatch,EventPathStep,EventPhase,ListenerId,ListenerOptions,NodeId};
+use makepad_web_css::{map_point, resolve_transform_matrix, Display, FastSet, Overflow, Position, PropId, TransformOp, VisualBox};
+use makepad_web_dom::{composed_path_for,Dom,Event,EventDispatch,EventPathStep,EventPhase,ListenerId,ListenerOptions,Namespace,NodeId};
+use makepad_web_layout::{LayoutNodeId, PaintContent, PaintableTree};
+use makepad_web_types::{Point, Rect, Size};
 use std::collections::{HashMap, HashSet};
 #[derive(Clone)]
-enum Handler { Callback(ObjId), Attribute(String,Option<ObjId>) }
+enum Handler {
+    Callback(ObjId), Attribute(String,Option<ObjId>),
+    /// An attribute whose code the document's policies refused.
+    Refused,
+}
 impl Handler {
     fn function(&self) -> Option<ObjId> {
-        match self { Self::Callback(f) => Some(*f), Self::Attribute(_,f) => *f }
+        match self { Self::Callback(f) => Some(*f), Self::Attribute(_,f) => *f, Self::Refused => None }
     }
 }
 
@@ -33,7 +41,8 @@ struct Entry {
 }
 
 const WINDOW_HANDLERS: &[&str] = &["load","error","resize","scroll","hashchange","popstate",
-    "beforeunload","unload","pageshow","pagehide","storage","online","offline","message","blur","focus","afterprint","beforeprint"];
+    "beforeunload","unload","pageshow","pagehide","storage","online","offline","message","blur","focus","afterprint","beforeprint",
+    "languagechange","messageerror","rejectionhandled","unhandledrejection"];
 
 fn window_handler(dom: &Dom, n: NodeId, kind: &str) -> bool {
     WINDOW_HANDLERS.contains(&kind) && dom.element_data(n).is_some_and(|e| e.is_html("body") || e.is_html("frameset"))
@@ -60,23 +69,27 @@ pub(crate) fn parser_handlers_for(h: &mut WebHost, doc: NodeId) {
 #[derive(Default)]
 pub(crate) struct EventState {
     parsed: HashSet<(NodeId,&'static str)>,
+    /// Handlers that script set to `null`: their content attribute is not read again until it changes.
+    cleared: HashSet<(NodeId,String)>,
     entries: HashMap<ListenerId,Entry>,
     functions: HashMap<(EventTargetKey,String,bool,ObjId),ListenerId>,
     idl: HashMap<(EventTargetKey,String),ListenerId>,
     window: Vec<ListenerId>,
-    frame_windows: HashMap<NodeId, Vec<ListenerId>>,
+    pub(crate) frame_windows: HashMap<NodeId, Vec<ListenerId>>,
     pub(crate) current_events: HashMap<ObjId, JsValue>,
     pub(crate) target_owner_frame: HashMap<u64, NodeId>,
     pub(crate) detached_frame_docs: HashSet<NodeId>,
     pub(crate) reporting_error: HashSet<ObjId>,
+    /// Exceptions reported so far, whether or not a window `error` listener handled them.
+    pub(crate) exceptions_reported: usize,
     next_id: u64,
 }
 
 impl EventState {
     pub fn trace_node(&self,dom: &Dom,n: NodeId,tr: &mut GcTracer<'_>) {
-        for id in dom.listener_ids(n) { self.trace(id,tr); }
+        for id in dom.iter_listener_ids(n) { self.trace(id,tr); }
     }
-    fn trace(&self,id: ListenerId,tr: &mut GcTracer<'_>) {
+    pub(crate) fn trace(&self,id: ListenerId,tr: &mut GcTracer<'_>) {
         if let Some(f) = self.entries.get(&id).and_then(|e| e.handler.function()) { tr.mark_obj(f); }
     }
     pub fn trace_window(&self,tr: &mut GcTracer<'_>) {
@@ -92,21 +105,40 @@ impl EventState {
             for id in ids { self.remove(dom, id); }
         }
     }
-    pub(crate) fn window_listener_ids(&self, frame: Option<NodeId>, kind: &str) -> Vec<ListenerId> {
-        let list = match frame {
-            None => self.window.as_slice(),
-            Some(f) => self.frame_windows.get(&f).map_or(&[][..], Vec::as_slice),
-        };
-        let mut ids = Vec::new();
-        for capture in [true, false] {
-            for &id in list {
-                if self.entries.get(&id).is_some_and(|l| l.kind == kind && l.options.capture == capture) {
-                    ids.push(id);
-                }
-            }
-        }
-        ids
+    /// The elements of these frames are gone: no name leads to their windows any more, and the next
+    /// frame may take the same id.
+    pub(crate) fn forget_frames(&mut self, dom: &mut Dom, freed: &FastSet<NodeId>) {
+        let gone: Vec<NodeId> = self.frame_windows.keys().copied().filter(|n| freed.contains(n)).collect();
+        for iframe in gone { self.forget_frame(dom, iframe); }
     }
+    fn window_listeners(&self, frame: Option<NodeId>) -> &[ListenerId] {
+        match frame {
+            None => &self.window,
+            Some(f) => self.frame_windows.get(&f).map_or(&[], Vec::as_slice),
+        }
+    }
+
+    pub(crate) fn window_listener_ids(&self, frame: Option<NodeId>, kind: &str) -> Vec<ListenerId> {
+        let list = self.window_listeners(frame);
+        [true, false].into_iter().flat_map(|capture| list.iter().copied().filter(move |id|
+            self.entries.get(id).is_some_and(|l| l.kind == kind && l.options.capture == capture)
+        )).collect()
+    }
+
+    /// The standard event name wins on this target even if its listeners are
+    /// in a different phase. Keep the original name to restore after callbacks.
+    fn phase_listeners(&self, live: &mut LiveEvent, ids: impl Iterator<Item = ListenerId> + Clone,
+        capture: Option<bool>) -> (Vec<ListenerId>, Option<String>) {
+        let ty = &mut live.event.event_type;
+        let legacy = live.trusted.then(|| crate::events_extra::legacy_event_type(ty)).flatten()
+            .filter(|_| !ids.clone().any(|id| self.entries.get(&id).is_some_and(|l| l.kind == *ty)));
+        let name = legacy.unwrap_or(ty);
+        let matching = ids.filter(|id| self.entries.get(id).is_some_and(|l|
+            l.kind == name && capture.is_none_or(|c| l.options.capture == c))).collect::<Vec<_>>();
+        let original = legacy.filter(|_| !matching.is_empty()).map(|name| std::mem::replace(ty, name.to_owned()));
+        (matching, original)
+    }
+
     pub(crate) fn remove(&mut self,dom: &mut Dom,id: ListenerId) {
         let Some(entry) = self.entries.remove(&id) else { return };
         match entry.target {
@@ -121,7 +153,23 @@ impl EventState {
     }
     pub fn forget_node(&mut self,dom: &mut Dom,n: NodeId) {
         if !self.parsed.is_empty(){self.parsed.retain(|(node,_)| *node != n);}
+        if !self.cleared.is_empty() { self.cleared.retain(|(node,_)| *node != n); }
         for id in dom.listener_ids(n) { self.remove(dom,id); }
+    }
+    /// Erases every listener and handler in the document `doc` and, when it is the one a window
+    /// shows (`Some(None)` = the page's), at that window.
+    pub(crate) fn erase_document(&mut self, dom: &mut Dom, doc: NodeId, window: Option<Option<NodeId>>) {
+        let mut stack = vec![doc];
+        while let Some(n) = stack.pop() {
+            stack.extend(dom.children(n));
+            stack.extend(dom.shadow_root(n));
+            for id in dom.listener_ids(n) { self.remove(dom, id); }
+        }
+        match window {
+            Some(Some(frame)) => self.forget_frame(dom, frame),
+            Some(None) => for id in std::mem::take(&mut self.window) { self.remove(dom, id); },
+            None => {}
+        }
     }
     fn add(&mut self,dom: &mut Dom,entry: Entry) -> ListenerId {
         self.next_id += 1;
@@ -150,6 +198,7 @@ impl EventState {
         };
         let key = (target, kind.to_owned());
         let source = dom.get_attr(n,&format!("on{kind}")).map(str::to_owned);
+        if !self.cleared.is_empty() { self.cleared.remove(&(n,kind.to_owned())); }
         if let Some(&id) = self.idl.get(&key) {
             if let Some(s) = source {
                 let entry = self.entries.get_mut(&id).unwrap();
@@ -162,30 +211,69 @@ impl EventState {
     }
 
     fn discover(&mut self,dom: &mut Dom,n: NodeId,kind: &str,owner_frame: Option<NodeId>) {
-        if !window_handler(dom,n,kind) && !self.idl.contains_key(&(EventTargetKey::Node(n),kind.to_string())) && dom.has_attr(n,&format!("on{kind}")) {
+        if !window_handler(dom,n,kind) && !self.idl.contains_key(&(EventTargetKey::Node(n),kind.to_string())) && dom.has_attr(n,&format!("on{kind}"))
+            && !self.cleared.contains(&(n,kind.to_owned())) {
             self.sync_attribute_for(dom,n,kind,true,owner_frame);
         }
     }
-    /// Fast zero-alloc check before allocating high-frequency pointer/wheel JS events.
+    /// Check for observers before constructing a high-frequency JS event.
     pub(crate) fn has_any_listener(&self, dom: &Dom, node: NodeId, kind: &str) -> bool {
-        if self.entries.values().any(|e| e.kind == kind) { return true; }
         let attr = match kind {
             "pointermove" => "onpointermove", "mousemove" => "onmousemove",
+            "pointerover" => "onpointerover", "pointerout" => "onpointerout",
+            "pointerenter" => "onpointerenter", "pointerleave" => "onpointerleave",
+            "gotpointercapture" => "ongotpointercapture", "lostpointercapture" => "onlostpointercapture",
             "mouseover" => "onmouseover", "mouseout" => "onmouseout",
             "mouseenter" => "onmouseenter", "mouseleave" => "onmouseleave",
-            "wheel" => "onwheel", "scroll" => "onscroll", "scrollend" => "onscrollend",
+            "wheel" => "onwheel", "mousewheel" => "onmousewheel", "scroll" => "onscroll", "scrollend" => "onscrollend",
+            "transitionrun" => "ontransitionrun", "transitionstart" => "ontransitionstart",
+            "transitionend" => "ontransitionend", "transitioncancel" => "ontransitioncancel",
+            "animationstart" => "onanimationstart", "animationiteration" => "onanimationiteration",
+            "animationend" => "onanimationend", "animationcancel" => "onanimationcancel",
+            "webkitTransitionEnd" => "onwebkitTransitionEnd", "webkitAnimationEnd" => "onwebkitAnimationEnd",
+            "webkitAnimationStart" => "onwebkitAnimationStart", "webkitAnimationIteration" => "onwebkitAnimationIteration",
             _ => return true,
         };
+        // Check the event path, not every listener on a large page. Include
+        // assigned slots and shadow hosts even for capture-only handlers.
+        let windows = self.window.iter().chain(self.frame_windows.values().flatten());
+        if windows.into_iter().any(|id| self.entries.get(id).is_some_and(|e| e.kind == kind)) { return true; }
         let mut cur = Some(node);
         while let Some(n) = cur {
-            if dom.has_attr(n, attr) { return true; }
-            cur = dom.parent(n).or_else(|| dom.shadow_host(n));
+            if dom.has_event_listener(n, kind) || dom.has_attr(n, attr) { return true; }
+            cur = dom.flat_tree_parent(n);
         }
         false
     }
-    /// Where non-passive `wheel`/`mousewheel` listeners may cancel a wheel ([`crate::scroll_fast::wheel_targets`]).
-    pub(crate) fn non_passive_wheel_targets(&self, h: &WebHost) -> crate::scroll_fast::NonPassiveWheelTargets {
-        crate::scroll_fast::wheel_targets(h, self.entries.values()
+    /// Whether a `kind` listener is on the path and every one is passive.
+    fn only_passive(&self, dom: &Dom, path: &[EventPathStep], window: Option<Option<NodeId>>, kind: &str) -> bool {
+        let of = |kind: &str| {
+            let nodes = path.iter().flat_map(|s| dom.iter_listener_ids(s.node));
+            let windows = window.into_iter().flat_map(|frame| self.window_listeners(frame).iter().copied());
+            nodes.chain(windows).filter_map(|id| self.entries.get(&id))
+                .filter(|e| e.kind == kind).map(|e| e.options.passive).reduce(|a, b| a && b)
+        };
+        // A path with no listener for the type is heard under its legacy name.
+        of(kind).or_else(|| crate::events_extra::legacy_event_type(kind).and_then(of)).unwrap_or(false)
+    }
+    /// Changes whenever a listener is added or removed.
+    pub(crate) fn listener_stamp(&self) -> (u64, usize) { (self.next_id, self.entries.len()) }
+    pub(crate) fn observes_wheel(&self) -> bool {
+        self.entries.values().any(|e| e.options.passive && matches!(e.kind.as_str(), "wheel" | "mousewheel"))
+    }
+    /// The listener path stays with the first hit while the page scrolls.
+    pub(crate) fn can_cancel_wheel(&self, h: &WebHost, target: NodeId) -> bool {
+        let frame = h.frames.frame_of_doc(h.owner_document(target));
+        let dom = &h.page.dom;
+        let cancels = |id| self.entries.get(&id)
+            .is_some_and(|e| !e.options.passive && matches!(e.kind.as_str(), "wheel" | "mousewheel"));
+        self.window_listeners(frame).iter().copied().any(cancels)
+            || std::iter::successors(Some(target), |&n| dom.flat_tree_parent(n))
+                .any(|n| dom.has_attr(n, "onwheel") || dom.has_attr(n, "onmousewheel") || dom.iter_listener_ids(n).any(cancels))
+    }
+    /// Where non-passive `wheel`/`mousewheel` listeners may cancel a wheel ([`wheel_targets`]).
+    pub(crate) fn non_passive_wheel_targets(&self, h: &WebHost) -> NonPassiveWheelTargets {
+        wheel_targets(h, self.entries.values()
             .filter(|e| !e.options.passive && matches!(e.kind.as_str(), "wheel" | "mousewheel")).map(|e| e.target))
     }
 }
@@ -194,20 +282,47 @@ pub(crate) struct LiveEvent {
     pub(crate) initialized: bool, pub(crate) trusted: bool, pub(crate) is_mouse: bool, pub(crate) time_stamp: f64,
     pub(crate) detail: JsValue, pub(crate) target: JsValue, pub(crate) current: JsValue, pub(crate) stop_immediate: bool, pub(crate) in_passive: bool, pub(crate) dispatching: bool,
     /// The shadow-aware path while dispatching, target to root, for `composedPath()`.
-    pub(crate) path: Vec<EventPathStep>, pub(crate) has_window: bool,
+    dispatch: Option<Box<EventDispatch>>,
+    pub(crate) has_window: bool,
     pub(crate) progress: Option<(bool, f64, f64)>,
+    /// The attributes of a `TransitionEvent` or `AnimationEvent`.
+    pub(crate) motion: Option<Box<MotionFields>>,
+    /// The pseudo-element of the target a user input event is about.
+    pub(crate) pseudo: Option<crate::pseudo_element_js::PseudoKind>,
+    /// The attributes of a `CloseEvent`.
+    pub(crate) close: Option<Box<CloseFields>>,
+}
+/// What a `CloseEvent` reports.
+pub(crate) struct CloseFields {
+    pub was_clean: bool,
+    pub code: u16,
+    pub reason: String,
+}
+/// What a CSS transition or animation event reports.
+pub(crate) struct MotionFields {
+    /// `propertyName` or `animationName`.
+    pub name: String,
+    pub elapsed_time: f64,
+    pub pseudo_element: String,
+    /// The `animation` object: the one given to the constructor, or wrapped when first read.
+    pub animation: JsValue,
+    /// The engine animation a user-agent event is about.
+    pub animation_id: Option<u64>,
 }
 /// The user-agent events that cross shadow boundaries.
 fn composed_by_default(kind: &str) -> bool {
     matches!(kind, "click"|"mousedown"|"mouseup"|"mousemove"|"mouseover"|"mouseout"|"pointerdown"|"pointermove"|"pointerup"
-        |"pointercancel"|"wheel"|"keydown"|"keyup"|"input"|"focus"|"blur"|"focusin"|"focusout")
+        |"pointercancel"|"pointerover"|"pointerout"|"gotpointercapture"|"lostpointercapture"|"wheel"|"keydown"|"keyup"|"input"|"focus"|"blur"|"focusin"|"focusout")
 }
 impl LiveEvent {
     pub(crate) fn new(kind: &str,bubbles: bool,cancelable: bool,detail: JsValue) -> Self {
         let mut event = Event::new(kind,bubbles,cancelable);
         event.composed = composed_by_default(kind);
         Self { event,detail,initialized:true,trusted:true,is_mouse:false,time_stamp:0.,target:JsValue::NULL,current:JsValue::NULL,
-            stop_immediate:false,in_passive:false,dispatching:false,path:Vec::new(),has_window:false,progress:None }
+            stop_immediate:false,in_passive:false,dispatching:false,dispatch:None,has_window:false,progress:None,motion:None,pseudo:None,close:None }
+    }
+    pub(crate) fn path(&self) -> &[EventPathStep] {
+        self.dispatch.as_deref().map_or(&[], EventDispatch::path)
     }
     pub(crate) fn finish_dispatch(&mut self) {
         let (canceled, composed) = (self.event.default_prevented(), self.event.composed);
@@ -215,55 +330,59 @@ impl LiveEvent {
         self.event.composed = composed;
         if canceled { self.event.prevent_default(); }
         self.current=JsValue::NULL; self.in_passive=false; self.stop_immediate=false; self.dispatching=false;
-        self.path.clear(); self.has_window=false;
+        self.dispatch = None;
+        self.has_window = false;
     }
     pub fn trace(&self,_host: &WebHost,tr: &mut GcTracer<'_>) {
         for v in [self.detail,self.target,self.current] { tr.mark_value(v); }
+        if let Some(motion) = &self.motion { tr.mark_value(motion.animation); }
     }
 }
 
-fn target(vm: &mut Vm, h: &WebHost, t: JsValue) -> JsResult<EventTargetKey> {
-    let win = t.as_obj().or_else(|| t.is_nullish().then_some(vm.global));
-    if win.is_none() || win == Some(h.frames.root_global_or(vm)) {
-        Ok(EventTargetKey::TopWindow)
-    } else if let Some(iframe) = win.and_then(|o| h.frames.by_window.get(&o).copied()) {
-        Ok(EventTargetKey::FrameWindow(iframe))
-    } else {
-        h.node(vm, t, HostClass::Node).map(EventTargetKey::Node)
+fn target(vm: &mut Vm, h: &WebHost, t: JsValue, check_sop: bool) -> JsResult<EventTargetKey> {
+    let recv = if t.is_nullish() { JsValue::from_obj(crate::window_attributes::realm_window(vm, h)) } else { t };
+    if let Some(ctx) = crate::frame_proxy::resolve_window_ctx(vm, h, recv) {
+        if check_sop {
+            let caller = crate::frame_proxy::caller_context(vm, h);
+            if !crate::frame_proxy::contexts_same_origin_domain(h, caller, ctx) {
+                return Err(crate::frame_proxy::security_error_in_caller(
+                    vm, h, "Blocked a frame from accessing a cross-origin Window.",
+                ));
+            }
+        }
+        return Ok(ctx.map_or(EventTargetKey::TopWindow, EventTargetKey::FrameWindow));
     }
+    h.node(vm, recv, HostClass::Node).map(EventTargetKey::Node)
 }
-fn read(cx: &mut JsContext,obj: JsValue,key: &str) -> JsResult<JsValue> {
-    if !obj.is_object() { return Ok(JsValue::UNDEFINED); }
-    let atom = cx.vm.atoms.intern(key); cx.get_v(obj,atom)
+/// `onbeforeunload` returns a nullable string. On a `BeforeUnloadEvent` a non-null one
+/// cancels and fills an empty `returnValue`; on any other event only boolean false cancels,
+/// which a string never is.
+fn apply_beforeunload_return(cx: &mut JsContext, event: JsValue, val: JsValue) -> JsResult<()> {
+    if val.is_nullish() { return Ok(()); }
+    let text = cx.to_string(val)?;
+    let proto = with_host(cx, |vm, h| Ok(h.proto(vm, "BeforeUnloadEvent")))?;
+    let Some(object) = event.as_obj().filter(|o| cx.vm.object_proto(*o) == Some(proto)) else { return Ok(()) };
+    event_prop(cx, event, "prevent")?;
+    let current = member(cx, event, "returnValue")?;
+    if cx.to_string(current)?.is_empty() {
+        let text = cx.vm.new_string(&text);
+        crate::js_host::field(cx.vm, object, "returnValue", text);
+    }
+    Ok(())
 }
 fn flag(cx: &mut JsContext,obj: JsValue,key: &str) -> JsResult<bool> {
-    let v = read(cx,obj,key)?; Ok(cx.vm.truthy(v))
+    let v = member(cx,obj,key)?; Ok(cx.vm.truthy(v))
 }
 
-pub(crate) fn constructor(name: &str) -> Option<NativeCallback> {
-    match name {
-        "EventTarget" => Some(|cx,_,_| {
-            let fallback = with_host(cx,|_,h|Ok(h.protos["EventTarget"]))?;
-            if cx.vm.native_new_target.is_undefined() { return Err(cx.vm.type_error("EventTarget requires new")); }
-            let proto = cx.prototype_for_new(cx.vm.native_new_target,fallback)?;
-            with_host(cx,|vm,h| {
-                let id = h.fresh_id();
-                h.host_event_targets.insert(id,Vec::new());
-                if let Some(doc) = crate::frames_nav::caller_doc(vm, h) { h.events.target_owner_frame.insert(id, doc); }
-                Ok(h.alloc_with_proto(vm,HostClass::EventTargetObj,proto,id,vec![]))
-            })
-        }),
-        "Event" => Some(|cx,_,a| construct_event(cx,a,"Event")), "MouseEvent" => Some(|cx,_,a| construct_event(cx,a,"MouseEvent")),
-        "PointerEvent" => Some(|cx,_,a| construct_event(cx,a,"PointerEvent")),
-        "KeyboardEvent" => Some(|cx,_,a| construct_event(cx,a,"KeyboardEvent")), "InputEvent" => Some(|cx,_,a| construct_event(cx,a,"InputEvent")),
-        "MessageEvent" => Some(|cx,_,a| construct_event(cx,a,"MessageEvent")), "CloseEvent" => Some(|cx,_,a| construct_event(cx,a,"CloseEvent")),
-        "TransitionEvent" => Some(|cx,_,a| construct_event(cx,a,"TransitionEvent")), "AnimationEvent" => Some(|cx,_,a| construct_event(cx,a,"AnimationEvent")),
-        "CustomEvent" => Some(|cx,_,a| construct_event(cx,a,"CustomEvent")),
-        "ProgressEvent" => Some(|cx,_,a| construct_event(cx,a,"ProgressEvent")),
-        "ErrorEvent" => Some(|cx,_,a| construct_event(cx,a,"ErrorEvent")),
-        "PromiseRejectionEvent" => Some(|cx,_,a| construct_event(cx,a,"PromiseRejectionEvent")),
-        _ => crate::events_extra::extra_constructor(name),
-    }
+pub(crate) fn new_event_target(cx: &mut JsContext, _: JsValue, _: &[JsValue]) -> JsResult<JsValue> {
+    let fallback = with_host(cx,|vm,h|Ok(h.proto(vm, "EventTarget")))?;
+    if cx.vm.native_new_target.is_undefined() { return Err(cx.vm.type_error("EventTarget requires new")); }
+    let proto = cx.prototype_for_new(cx.vm.native_new_target,fallback)?;
+    let (vm, h) = host_parts(cx)?;
+    let id = h.fresh_id();
+    h.host_event_targets.insert(id,Vec::new());
+    if let Some(doc) = crate::frames_nav::caller_doc(vm, h) { h.events.target_owner_frame.insert(id, doc); }
+    Ok(h.alloc_with_proto(vm,HostClass::EventTargetObj,proto,id,vec![]))
 }
 pub(crate) fn construct_event(cx: &mut JsContext,a: &[JsValue],class: &str) -> JsResult<JsValue> {
     if a.is_empty() || cx.vm.native_new_target.is_undefined() { return Err(cx.vm.type_error("Expected new Event(type)")); }
@@ -274,25 +393,25 @@ pub(crate) fn construct_event(cx: &mut JsContext,a: &[JsValue],class: &str) -> J
     let cancelable = flag(cx,init,"cancelable")?;
     let composed = flag(cx,init,"composed")?;
     let detail = if class == "CustomEvent" {
-        let raw = read(cx,init,"detail")?;
+        let raw = member(cx,init,"detail")?;
         if raw.is_undefined() { JsValue::NULL } else { raw }
     } else if crate::events_extra::is_ui_event_class(class) {
-        let raw = read(cx,init,"detail")?;
+        let raw = member(cx,init,"detail")?;
         JsValue::number(if raw.is_undefined() { 0. } else { f64::from(cx.to_int32(raw)?) })
     } else {
         JsValue::UNDEFINED
     };
     cx.root(detail);
-    let fallback = with_host(cx,|_,h| Ok(h.protos[class]))?;
+    let fallback = with_host(cx,|vm,h| Ok(h.proto(vm, class)))?;
     let proto = cx.prototype_for_new(cx.vm.native_new_target,fallback)?;
-    if class == "PromiseRejectionEvent" && !read(cx,init,"promise")?.is_object() {
+    if class == "PromiseRejectionEvent" && !member(cx,init,"promise")?.is_object() {
         return Err(cx.vm.type_error("PromiseRejectionEvent requires a promise"));
     }
     let obj = with_host(cx,|vm,h| {
         let mut live = LiveEvent::new(&ty,bubbles,cancelable,detail);
         live.event.composed = composed;
         live.trusted = false;
-        let object = h.new_event(vm,class,live).1;
+        let (_, object) = h.new_event(vm,class,live);
         vm.set_object_proto(object.as_obj().unwrap(), Some(proto));
         Ok(object)
     })?;
@@ -300,8 +419,33 @@ pub(crate) fn construct_event(cx: &mut JsContext,a: &[JsValue],class: &str) -> J
     let result = crate::events_extra::init_subclass_fields(cx, obj.as_obj().unwrap(), class, init).map(|()| obj);
     cx.root_reset(mark); result
 }
+/// Each attribute has its own pair of non-capturing callbacks. Interfaces
+/// with receiver checks or separate listener storage supply their own handler.
+macro_rules! event_handlers {
+    ($vm:expr, $proto:expr; $($spec:tt)+) => {
+        $crate::events_js::event_handlers!($vm, $proto, $crate::events_js::idl; $($spec)+);
+    };
+    ($vm:expr, $proto:expr, $handler:expr; $($kind:literal),+ $(,)?) => {
+        $crate::events_js::event_handlers!($vm, $proto, $handler; $(concat!("on", $kind) => $kind),+);
+    };
+    ($vm:expr, $proto:expr, $handler:expr; $($name:expr => $kind:literal),+ $(,)?) => {{
+        let proto = $proto;
+        $(
+            $crate::js_host::accessor($vm, proto, $name,
+                Some(|cx, t, _| ($handler)(cx, t, $kind, None)),
+                Some(|cx, t, a| ($handler)(cx, t, $kind, Some($crate::js_host::arg(a, 0)))));
+        )+
+    }};
+}
+pub(crate) use event_handlers;
+
+/// The handler attribute `name` of every interface in `owners`, each with functions of its own
+/// (WebIDL §3.7.6).
+fn handler_attribute(vm: &mut Vm,owners: &[ObjId],name: &str,get: NativeCallback,set: NativeCallback) {
+    for &owner in owners { accessor(vm,owner,name,Some(get),Some(set)); }
+}
 pub(crate) fn install(vm: &mut Vm,h: &WebHost) {
-    let et = h.protos["EventTarget"];
+    let et = h.bootstrap_root_proto("EventTarget");
     method(vm,et,"addEventListener",2,|cx,t,a| listener(cx,t,a,true));
     method(vm,et,"removeEventListener",2,|cx,t,a| listener(cx,t,a,false));
     method(vm,et,"dispatchEvent",1,|cx,t,a| {
@@ -311,35 +455,79 @@ pub(crate) fn install(vm: &mut Vm,h: &WebHost) {
             if !h.live_events[&id].dispatching { h.live_events.get_mut(&id).unwrap().trusted = false; }
             Ok(())
         })?;
-        dispatch(cx,t,ev).map(JsValue::from_bool)
+        dispatch_inner(cx,t,ev,true).map(JsValue::from_bool)
     });
-    macro_rules! handlers { ($($kind:literal),+) => { $(accessor(vm,et,concat!("on",$kind),
-        Some(|cx,t,_| idl(cx,t,$kind,None)), Some(|cx,t,a| idl(cx,t,$kind,Some(arg(a,0)))));)+ }; }
-    handlers!("click","input","change","submit","keydown","keyup","mousedown","mouseup","mouseover","mouseout",
+    event_handlers!(vm, et; "click","input","change","submit","keydown","keyup","mousedown","mouseup","mouseover","mouseout",
         "mouseenter","mouseleave","mousemove","focus","blur","focusin","focusout","load","error","wheel","scroll",
-        "beforeunload","unload","pageshow","pagehide","storage","online","offline","message","afterprint","beforeprint",
+        "scrollend","scrollsnapchange","scrollsnapchanging","beforeunload","unload","pageshow","pagehide","storage","online","offline","message","afterprint","beforeprint",
         "popstate","hashchange","abort","pointerdown","pointermove","pointerup","pointercancel","resize",
-        "animationstart","animationiteration","animationend","animationcancel",
-        "transitionrun","transitionstart","transitionend","transitioncancel","unhandledrejection","rejectionhandled");
-    install_handler(vm,h.protos["Document"],"readystatechange");
-    let ev = h.protos["Event"];
+        "pointerover","pointerout","pointerenter","pointerleave","gotpointercapture","lostpointercapture","formdata",
+        "unhandledrejection","rejectionhandled");
+    // `GlobalEventHandlers` belongs to `HTMLElement` (HTML §8.1.8.2): its functions throw on a
+    // receiver that is no node, where the ones `EventTarget` passes on do not look.
+    let html = h.bootstrap_root_proto("HTMLElement");
+    event_handlers!(vm, html, element_handler; "click","input","change","submit","keydown","keyup","mousedown","mouseup","mouseover","mouseout",
+        "mousemove","focus","blur","load","error","wheel","scroll","scrollend","scrollsnapchange",
+        "scrollsnapchanging","abort","pointerdown","pointermove","pointerup",
+        "pointercancel","resize","pointerover","pointerout","pointerenter","pointerleave","gotpointercapture",
+        "lostpointercapture","formdata");
+    event_handlers!(vm, h.bootstrap_root_proto("Document"); "readystatechange", "visibilitychange");
+    // `[LegacyLenientThis]`: these two ignore a receiver that is no node instead of throwing.
+    event_handlers!(vm, html, |cx: &mut JsContext, t, kind, set| {
+        if is_node(cx, t)? { idl(cx, t, kind, set) } else { Ok(JsValue::UNDEFINED) }
+    }; "mouseenter", "mouseleave");
+    if h.config.worker_scope.is_none() {
+        event_handlers!(vm, vm.global, |cx: &mut JsContext, t, kind, set| {
+            if is_window(cx, t)? { idl(cx, t, kind, set) } else { Ok(JsValue::UNDEFINED) }
+        }; "mouseenter", "mouseleave");
+    }
+    // What `EventTarget` does not pass on is on each interface that includes the mixin, and on
+    // the window itself.
+    let elements = ["HTMLElement","SVGElement","MathMLElement","Document"].map(|name| h.bootstrap_root_proto(name));
+    macro_rules! global_handlers { ($($kind:literal),+) => { $(
+        handler_attribute(vm,&elements,concat!("on",$kind),
+            |cx,t,_| element_handler(cx,t,$kind,None),
+            |cx,t,a| element_handler(cx,t,$kind,Some(arg(a,0))));
+        if h.config.worker_scope.is_none() {
+            handler_attribute(vm,&[vm.global],concat!("on",$kind),|cx,t,_| idl(cx,t,$kind,None),|cx,t,a| idl(cx,t,$kind,Some(arg(a,0))));
+        })+ }; }
+    global_handlers!("beforeinput","beforetoggle","cancel","canplay","canplaythrough","close","contentvisibilityautostatechange","contextmenu","copy","cuechange","cut",
+        "dblclick","drag","dragend","dragenter","dragleave","dragover","dragstart","drop","durationchange","emptied","ended",
+        "invalid","keypress","loadeddata","loadedmetadata","loadstart","mousewheel","paste","pause","play","playing","progress",
+        "ratechange","reset","seeked","seeking","select","selectionchange","slotchange","stalled","suspend","timeupdate",
+        "volumechange","waiting","animationstart","animationiteration","animationend","animationcancel",
+        "transitionrun","transitionstart","transitionend","transitioncancel");
+    let windows = [vm.global,h.bootstrap_root_proto("HTMLBodyElement"),h.bootstrap_root_proto("HTMLFrameSetElement")];
+    macro_rules! window_handlers { ($($kind:literal),+) => { $(handler_attribute(vm,&windows,concat!("on",$kind),
+        |cx,t,_| idl(cx,t,$kind,None),|cx,t,a| idl(cx,t,$kind,Some(arg(a,0))));)+ }; }
+    window_handlers!("languagechange","messageerror");
+    let ev = h.bootstrap_root_proto("Event");
     macro_rules! getters { ($($key:literal),+) => { $(accessor(vm,ev,$key,Some(|cx,t,_| event_prop(cx,t,$key)),None);)+ }; }
     getters!("type","bubbles","cancelable","composed","target","srcElement","currentTarget","eventPhase","defaultPrevented","timeStamp");
-    for p in [h.protos["CustomEvent"], h.protos["UIEvent"]] {
+    for p in [h.bootstrap_root_proto("CustomEvent"), h.bootstrap_root_proto("UIEvent")] {
         accessor(vm,p,"detail",Some(|cx,t,_| event_prop(cx,t,"detail")),None);
     }
     accessor(vm,ev,"returnValue",Some(|cx,t,_| event_prop(cx,t,"returnValue")),
         Some(|cx,t,a| if !cx.vm.truthy(arg(a,0)) { event_prop(cx,t,"prevent") } else { Ok(JsValue::UNDEFINED) }));
     accessor(vm,ev,"cancelBubble",Some(|cx,t,_| event_prop(cx,t,"cancelBubble")),
-        Some(|cx,t,a| if cx.vm.truthy(arg(a,0)) { event_prop(cx,t,"stop") } else { Ok(JsValue::UNDEFINED) }));
+        Some(|cx,t,a| {
+            with_host(cx, |vm, h| h.receiver_id(vm, t, HostClass::Event))?;
+            if cx.vm.truthy(arg(a,0)) { event_prop(cx,t,"stop") } else { Ok(JsValue::UNDEFINED) }
+        }));
     let ctor = crate::js_host::own(vm,ev,"constructor").as_obj().unwrap();
     for (name,i) in [("NONE",0),("CAPTURING_PHASE",1),("AT_TARGET",2),("BUBBLING_PHASE",3)] {
         let key = vm.atoms.intern(name);
         for o in [ctor,ev] { vm.define_value(o,key,JsValue::from_i32(i),PropFlags(PropFlags::ENUMERABLE)); }
     }
-    method(vm,h.protos["Document"],"createEvent",1,create_event);
-    method(vm,ev,"initEvent",1,|cx,t,a| init_event(cx,t,a,false));
-    method(vm,h.protos["CustomEvent"],"initCustomEvent",1,|cx,t,a| init_event(cx,t,a,true));
+    method(vm,h.bootstrap_root_proto("Document"),"createEvent",1,|cx,t,a| crate::js_host::in_receiver_realm(cx,t,|cx| create_event(cx,t,a)));
+    method(vm, ev, "initEvent", 1, |cx, t, a| {
+        LegacyEventInit::parse(cx, a)?.apply(cx, t, |_, _, _| {})
+    });
+    method(vm, h.bootstrap_root_proto("CustomEvent"), "initCustomEvent", 1, |cx, t, a| {
+        LegacyEventInit::parse(cx, a)?.apply(cx, t, |_, _, live| {
+            live.detail = arg_or_null(a, 3);
+        })
+    });
     method(vm,ev,"composedPath",0,|cx,t,_| composed_path(cx,t));
     for (name,cb) in [
         ("preventDefault", (|cx,t,_| event_prop(cx,t,"prevent")) as NativeCallback),
@@ -369,24 +557,44 @@ fn create_event(cx: &mut JsContext, t: JsValue, a: &[JsValue]) -> JsResult<JsVal
     cx.root_reset(mark); res
 }
 
-fn init_event(cx: &mut JsContext, t: JsValue, a: &[JsValue], custom: bool) -> JsResult<JsValue> {
-    if a.is_empty() { return Err(cx.vm.type_error("Missing event type")); }
-    let ty = cx.to_string(a[0])?;
-    with_host(cx, |vm,h| {
-        let id = h.receiver_id(vm,t,HostClass::Event)?;
+/// All init*Event methods coerce their arguments before checking the receiver
+/// and dispatch flag. Only the subclass fields differ after the shared reset.
+pub(crate) struct LegacyEventInit {
+    kind: std::rc::Rc<str>,
+    bubbles: bool,
+    cancelable: bool,
+}
+
+impl LegacyEventInit {
+    pub(crate) fn parse(cx: &mut JsContext, a: &[JsValue]) -> JsResult<Self> {
+        if a.is_empty() { return Err(cx.vm.type_error("Missing event type")); }
+        Ok(Self {
+            kind: cx.to_string(a[0])?,
+            bubbles: cx.vm.truthy(arg(a, 1)),
+            cancelable: cx.vm.truthy(arg(a, 2)),
+        })
+    }
+
+    pub(crate) fn apply(self, cx: &mut JsContext, t: JsValue, fields: impl FnOnce(&mut Vm, ObjId, &mut LiveEvent)) -> JsResult<JsValue> {
+        let (vm, h) = host_parts(cx)?;
+        let id = h.receiver_id(vm, t, HostClass::Event)?;
         let live = h.live_events.get_mut(&id).unwrap();
         if !live.dispatching {
             let composed = live.event.composed;
-            live.event = Event::new(&ty,vm.truthy(arg(a,1)),vm.truthy(arg(a,2)));
+            live.event = Event::new(&self.kind, self.bubbles, self.cancelable);
             live.event.composed = composed;
             live.initialized = true;
             live.trusted = false;
             live.stop_immediate = false;
             live.target = JsValue::NULL;
-            if custom { live.detail = a.get(3).copied().filter(|v| !v.is_undefined()).unwrap_or(JsValue::NULL); }
+            fields(vm, t.as_obj().expect("event receiver"), live);
         }
         Ok(JsValue::UNDEFINED)
-    })
+    }
+}
+
+pub(crate) fn arg_or_null(a: &[JsValue], i: usize) -> JsValue {
+    a.get(i).copied().filter(|v| !v.is_undefined()).unwrap_or(JsValue::NULL)
 }
 
 pub(crate) fn trusted_getter(cx: &mut JsContext,t: JsValue,_: &[JsValue]) -> JsResult<JsValue> {
@@ -394,49 +602,46 @@ pub(crate) fn trusted_getter(cx: &mut JsContext,t: JsValue,_: &[JsValue]) -> JsR
 }
 
 fn event_prop(cx: &mut JsContext,t: JsValue,key: &str) -> JsResult<JsValue> {
-    with_host(cx,|vm,h| {
-        let id = h.receiver_id(vm,t,HostClass::Event)?;
-        let e = &mut h.live_events.get_mut(&id).unwrap();
-        Ok(match key {
-            "prevent" => { if !e.in_passive { e.event.prevent_default(); } JsValue::UNDEFINED }
-            "stop" => { e.event.stop_propagation(); JsValue::UNDEFINED }
-            "immediate" => { e.stop_immediate = true; e.event.stop_immediate_propagation(); JsValue::UNDEFINED }
-            "type"=>vm.new_string(&e.event.event_type),"target"|"srcElement"=>e.target,"currentTarget"=>e.current,"detail"=>e.detail,
-            "bubbles"=>JsValue::from_bool(e.event.bubbles),"cancelable"=>JsValue::from_bool(e.event.cancelable),
-            "composed"=>JsValue::from_bool(e.event.composed),
-            "timeStamp"=>JsValue::number(e.time_stamp), "isTrusted"=>JsValue::from_bool(e.trusted),
-            "returnValue"=>JsValue::from_bool(!e.event.default_prevented()), "cancelBubble"=>JsValue::from_bool(e.event.propagation_stopped()),
-            "defaultPrevented"=>JsValue::from_bool(e.event.default_prevented()),
-            _=>JsValue::from_i32(match e.event.phase { EventPhase::None=>0,EventPhase::Capturing=>1,EventPhase::AtTarget=>2,EventPhase::Bubbling=>3 }),
-        })
+    let (vm, h) = host_parts(cx)?;
+    let id = h.receiver_id(vm,t,HostClass::Event)?;
+    let e = &mut h.live_events.get_mut(&id).unwrap();
+    Ok(match key {
+        "prevent" => { if !e.in_passive { e.event.prevent_default(); } JsValue::UNDEFINED }
+        "stop" => { e.event.stop_propagation(); JsValue::UNDEFINED }
+        "immediate" => { e.stop_immediate = true; e.event.stop_immediate_propagation(); JsValue::UNDEFINED }
+        "type"=>vm.new_string(&e.event.event_type),"target"|"srcElement"=>e.target,"currentTarget"=>e.current,"detail"=>e.detail,
+        "bubbles"=>JsValue::from_bool(e.event.bubbles),"cancelable"=>JsValue::from_bool(e.event.cancelable),
+        "composed"=>JsValue::from_bool(e.event.composed),
+        "timeStamp"=>JsValue::number(e.time_stamp), "isTrusted"=>JsValue::from_bool(e.trusted),
+        "returnValue"=>JsValue::from_bool(!e.event.default_prevented()), "cancelBubble"=>JsValue::from_bool(e.event.propagation_stopped()),
+        "defaultPrevented"=>JsValue::from_bool(e.event.default_prevented()),
+        _=>JsValue::from_i32(match e.event.phase { EventPhase::None=>0,EventPhase::Capturing=>1,EventPhase::AtTarget=>2,EventPhase::Bubbling=>3 }),
     })
 }
 /// `Event.composedPath()`: empty outside dispatch; closed shadow trees the
 /// current target is not in stay hidden.
 fn composed_path(cx: &mut JsContext,t: JsValue) -> JsResult<JsValue> {
-    with_host(cx,|vm,h| {
-        let id = h.receiver_id(vm,t,HostClass::Event)?;
-        let e = &h.live_events[&id];
-        if !e.dispatching { return Ok(JsValue::from_obj(vm.new_array(vec![]))); }
-        let window = e.current.as_obj() == Some(vm.global);
-        let (nodes, with_window) = if window {
-            (composed_path_for(&e.path,e.path.last().map(|s| s.node).filter(|&r| r == h.page.doc)), true)
-        } else if let Some(cur) = h.try_id(vm,e.current,HostClass::Node).map(crate::shadow_js::node_id) {
-            if !e.path.iter().any(|s| s.node == cur) { return Ok(JsValue::from_obj(vm.new_array(vec![]))); }
-            let nodes = composed_path_for(&e.path,Some(cur));
-            let with_window = e.has_window && nodes.last() == Some(&h.page.doc);
-            (nodes, with_window)
-        } else {
-            let current = e.current;
-            return Ok(JsValue::from_obj(vm.new_array(vec![current])));
-        };
-        let mark = vm.temp_roots.len();
-        let mut items: Vec<JsValue> = nodes.into_iter().map(|n| { let w = h.wrap_node(vm,n); vm.temp_roots.push(w); w }).collect();
-        if with_window { items.push(JsValue::from_obj(vm.global)); }
-        let array = JsValue::from_obj(vm.new_array(items));
-        vm.temp_roots.truncate(mark);
-        Ok(array)
-    })
+    let (vm, h) = host_parts(cx)?;
+    let id = h.receiver_id(vm,t,HostClass::Event)?;
+    let e = &h.live_events[&id];
+    if !e.dispatching { return Ok(JsValue::from_obj(vm.new_array(vec![]))); }
+    let window = e.current.as_obj() == Some(vm.global);
+    let (nodes, with_window) = if window {
+        (composed_path_for(e.path(),e.path().last().map(|s| s.node).filter(|&r| r == h.page.doc)), true)
+    } else if let Some(cur) = h.try_id(vm,e.current,HostClass::Node).map(crate::shadow_js::node_id) {
+        let nodes = composed_path_for(e.path(), Some(cur));
+        let with_window = e.has_window && nodes.last() == Some(&h.page.doc);
+        (nodes, with_window)
+    } else {
+        let current = e.current;
+        return Ok(JsValue::from_obj(vm.new_array(vec![current])));
+    };
+    let mark = vm.temp_roots.len();
+    let mut items: Vec<JsValue> = nodes.into_iter().map(|n| { let w = h.wrap_node(vm,n); vm.temp_roots.push(w); w }).collect();
+    if with_window { items.push(JsValue::from_obj(vm.global)); }
+    let array = JsValue::from_obj(vm.new_array(items));
+    vm.temp_roots.truncate(mark);
+    Ok(array)
 }
 pub(crate) struct TargetListener {
     id: u64,
@@ -452,73 +657,81 @@ fn target_id(vm: &Vm,h: &WebHost,t: JsValue) -> Option<u64> {
 pub(crate) fn remove_target_listener(h: &mut WebHost,target_id: u64,listener_id: u64) {
     if let Some(list) = h.host_event_targets.get_mut(&target_id) { list.retain(|l| l.id != listener_id); }
 }
-pub(crate) fn install_handler(vm: &mut Vm,proto: ObjId,name: &str) {
-    macro_rules! handlers { ($($key:literal),*) => { match name {
-        $($key => accessor(vm,proto,concat!("on",$key),Some(|cx,t,_|idl(cx,t,$key,None)),
-            Some(|cx,t,a|idl(cx,t,$key,Some(arg(a,0)))))),*, _ => {}
-    } }; }
-    handlers!("loadstart","loadend","progress","load","error","abort","timeout","readystatechange");
+fn element_handler(cx: &mut JsContext, t: JsValue, kind: &str, set: Option<JsValue>) -> JsResult<JsValue> {
+    node_receiver(cx, t)?;
+    idl(cx, t, kind, set)
 }
-
+fn is_window(cx: &mut JsContext,t: JsValue) -> JsResult<bool> {
+    with_host(cx,|vm,h| Ok(t.is_nullish() || crate::frame_proxy::resolve_window_ctx(vm,h,t).is_some()))
+}
+fn is_node(cx: &mut JsContext,t: JsValue) -> JsResult<bool> {
+    with_host(cx,|vm,h| Ok(h.try_id(vm,t,HostClass::Node).is_some()))
+}
 fn listener(cx: &mut JsContext,t: JsValue,a: &[JsValue],add: bool) -> JsResult<JsValue> {
     let kind = cx.to_string(arg(a,0))?.to_string();
     let callback = arg(a,1);
     if a.len() < 2 { return Err(cx.vm.type_error("Missing event listener")); }
     if !callback.is_nullish() && !callback.is_object() { return Err(cx.vm.type_error("Expected an EventListener")); }
     let opt = arg(a,2);
-    let passive_raw = if add && opt.is_object() { read(cx, opt, "passive")? } else { JsValue::UNDEFINED };
+    let passive_raw = if add && opt.is_object() { member(cx, opt, "passive")? } else { JsValue::UNDEFINED };
     let passive_explicit = if passive_raw.is_undefined() { None } else { Some(cx.vm.truthy(passive_raw)) };
     let mut opts = ListenerOptions {
         capture: if opt.is_object() {flag(cx,opt,"capture")?} else {cx.vm.truthy(opt)},
         once: add && flag(cx,opt,"once")?, passive: passive_explicit.unwrap_or(false),
     };
     let signal = if add { parse_signal_opt(cx,opt)? } else { None };
-    let Some(f) = callback.as_obj() else { return Ok(JsValue::UNDEFINED); };
-    with_host(cx,|vm,h| {
-        if let Some(target_id) = target_id(vm,h,t) {
-            let entry = h.host_event_targets.entry(target_id).or_default().iter().find(|l|
-                !l.handler && l.kind == kind && l.callback == f && l.options.capture == opts.capture);
-            if let Some(entry) = entry {
-                let id = entry.id;
-                if !add { remove_target_listener(h,target_id,id); }
-            } else if add {
-                let id = h.fresh_id();
-                let hook = if h.try_id(vm,t,HostClass::FileReader).is_some() {
-                    AbortHook::RemoveReaderListener {reader_id:target_id, listener_id:id}
-                } else { AbortHook::RemoveTargetListener {target_id,listener_id:id} };
-                if signal.is_none_or(|sig| attach_abort_hook(h,sig,hook)) {
-                    h.host_event_targets.get_mut(&target_id).unwrap().push(TargetListener {
-                        id,kind,callback:f,options:opts,handler:false,
-                    });
-                }
-            }
-            return Ok(JsValue::UNDEFINED);
-        }
-        let target = target(vm,h,t)?;
-        let owner_frame = match target {
-            EventTargetKey::TopWindow => None,
-            EventTargetKey::FrameWindow(f) => Some(f),
-            EventTargetKey::Node(n) => {
-                let doc = h.owner_document(n);
-                let frame = h.frames.frame_of_doc(doc);
-                h.events.discover(&mut h.page.dom,n,&kind,frame);
-                frame
-            }
-        };
-        if add && passive_explicit.is_none() {
-            let target_node = match target { EventTargetKey::Node(n) => Some(n), _ => None };
-            opts.passive = crate::events_extra::is_default_passive_target(h, &kind, target_node);
-        }
-        if let Some(&id) = h.events.functions.get(&(target,kind.clone(),opts.capture,f)) {
-            if !add { h.events.remove(&mut h.page.dom,id); }
+    let Some(f) = callback.as_obj() else {
+        // A null callback does nothing, on an EventTarget.
+        with_host(cx,|vm,h| {
+            if target_id(vm,h,t).is_none() { target(vm,h,t,true)?; }
+            Ok(())
+        })?;
+        return Ok(JsValue::UNDEFINED);
+    };
+    let (vm, h) = host_parts(cx)?;
+    if let Some(target_id) = target_id(vm,h,t) {
+        let entry = h.host_event_targets.entry(target_id).or_default().iter().find(|l|
+            !l.handler && l.kind == kind && l.callback == f && l.options.capture == opts.capture);
+        if let Some(entry) = entry {
+            let id = entry.id;
+            if !add { remove_target_listener(h,target_id,id); }
         } else if add {
-            let id = h.events.add(&mut h.page.dom,Entry {target,owner_frame,kind,options:opts,handler:Handler::Callback(f),inline:false});
-            if signal.is_some_and(|sig| !attach_abort_hook(h,sig,AbortHook::RemoveDomListener(id))) {
-                h.events.remove(&mut h.page.dom,id);
+            let id = h.fresh_id();
+            let hook = if h.try_id(vm,t,HostClass::FileReader).is_some() {
+                AbortHook::RemoveReaderListener {reader_id:target_id, listener_id:id}
+            } else { AbortHook::RemoveTargetListener {target_id,listener_id:id} };
+            if signal.is_none_or(|sig| attach_abort_hook(h,sig,hook)) {
+                h.host_event_targets.get_mut(&target_id).unwrap().push(TargetListener {
+                    id,kind,callback:f,options:opts,handler:false,
+                });
             }
         }
-        Ok(JsValue::UNDEFINED)
-    })
+        return Ok(JsValue::UNDEFINED);
+    }
+    let target = target(vm,h,t,true)?;
+    let owner_frame = match target {
+        EventTargetKey::TopWindow => None,
+        EventTargetKey::FrameWindow(f) => Some(f),
+        EventTargetKey::Node(n) => {
+            let doc = h.owner_document(n);
+            let frame = h.frames.frame_of_doc(doc);
+            h.events.discover(&mut h.page.dom,n,&kind,frame);
+            frame
+        }
+    };
+    if add && passive_explicit.is_none() {
+        let target_node = match target { EventTargetKey::Node(n) => Some(n), _ => None };
+        opts.passive = crate::events_extra::is_default_passive_target(h, &kind, target_node);
+    }
+    if let Some(&id) = h.events.functions.get(&(target,kind.clone(),opts.capture,f)) {
+        if !add { h.events.remove(&mut h.page.dom,id); }
+    } else if add {
+        let id = h.events.add(&mut h.page.dom,Entry {target,owner_frame,kind,options:opts,handler:Handler::Callback(f),inline:false});
+        if signal.is_some_and(|sig| !attach_abort_hook(h,sig,AbortHook::RemoveDomListener(id))) {
+            h.events.remove(&mut h.page.dom,id);
+        }
+    }
+    Ok(JsValue::UNDEFINED)
 }
 pub(crate) fn idl(cx: &mut JsContext,t: JsValue,kind: &str,set: Option<JsValue>) -> JsResult<JsValue> {
     if let Some(id) = with_host(cx,|vm,h|Ok(target_id(vm,h,t)))? {
@@ -539,7 +752,7 @@ pub(crate) fn idl(cx: &mut JsContext,t: JsValue,kind: &str,set: Option<JsValue>)
         });
     }
     let id = with_host(cx,|vm,h| {
-        let mut target = target(vm,h,t)?;
+        let mut target = target(vm,h,t,true)?;
         let owner_frame = match target {
             EventTargetKey::TopWindow => None,
             EventTargetKey::FrameWindow(f) => Some(f),
@@ -561,14 +774,34 @@ pub(crate) fn idl(cx: &mut JsContext,t: JsValue,kind: &str,set: Option<JsValue>)
                 let handler = Handler::Callback(v.as_obj().unwrap());
                 if let Some(id) = id { h.events.entries.get_mut(&id).unwrap().handler = handler; }
                 else { h.events.add(&mut h.page.dom,Entry {target,owner_frame,handler,kind:kind.into(),options:Default::default(),inline:true}); }
-            } else if let Some(id) = id { h.events.remove(&mut h.page.dom,id); }
+            } else if let Some(id) = id {
+                h.events.remove(&mut h.page.dom,id);
+                if let EventTargetKey::Node(n) = target {
+                    if h.page.dom.has_attr(n,&format!("on{kind}")) { h.events.cleared.insert((n,kind.into())); }
+                }
+            }
             Ok(None)
         } else { Ok(id) }
     })?;
     if let Some(id) = id { function(cx,id) } else { Ok(JsValue::NULL) }
 }
 fn function(cx: &mut JsContext,id: ListenerId) -> JsResult<JsValue> {
-    let info = with_host(cx,|_,h| Ok(h.events.entries.get(&id).map(|e| (e.handler.clone(), e.owner_frame))))?;
+    let info = with_host(cx,|vm,h| {
+        let Some(e) = h.events.entries.get(&id) else { return Ok(None) };
+        let (handler, owner_frame, target, kind) = (e.handler.clone(), e.owner_frame, e.target, e.kind.clone());
+        if let Handler::Attribute(source, None) = &handler {
+            let (doc, element) = match target {
+                EventTargetKey::Node(n) => (h.owner_document(n), Some(n)),
+                _ => (crate::frame_proxy::context_doc(h, owner_frame).unwrap_or(h.page.doc), None),
+            };
+            if !h.csp_allows_inline(Some(vm), doc, element, crate::csp::Inline::ScriptAttribute, source) {
+                h.events.entries.get_mut(&id).unwrap().handler = Handler::Refused;
+                h.console(2, format!("Content-Security-Policy refused the attribute on{kind}"));
+                return Ok(Some((Handler::Refused, owner_frame)));
+            }
+        }
+        Ok(Some((handler, owner_frame)))
+    })?;
     match info {
         Some((Handler::Attribute(source,None), owner_frame)) => {
             let prev = with_host(cx, |vm, h| Ok(crate::frames::switch_frame(vm, h, owner_frame)))?;
@@ -587,13 +820,36 @@ fn function(cx: &mut JsContext,id: ListenerId) -> JsResult<JsValue> {
         Some((h, _)) => Ok(h.function().map_or(JsValue::NULL,JsValue::from_obj)), None => Ok(JsValue::NULL),
     }
 }
-fn call_listener(cx: &mut JsContext, cb: JsValue, target: JsValue, event: JsValue) -> JsResult<JsValue> {
+pub(crate) fn call_listener(cx: &mut JsContext, cb: JsValue, target: JsValue, event: JsValue) -> JsResult<JsValue> {
     if cx.vm.is_callable(cb) { return cx.call(cb,target,&[event]); }
     let mark = cx.root_mark();
     cx.root(cb);
     let result = cx.get_named(cb,"handleEvent").and_then(|method| cx.call(method,cb,&[event]));
     cx.root_reset(mark);
     result
+}
+/// HTML's "clean up after running script": the microtasks a callback queued run before anything
+/// else does, unless script called for it. Gives back what the callback returned or threw.
+fn after_callback(cx: &mut JsContext, result: JsResult<JsValue>) -> JsResult<JsValue> {
+    // A nested listener can exhaust its checkpoint while unwinding through
+    // native listeners. Do not start a fresh drain with the failed turn's jobs.
+    if matches!(result, Err(JsException::BudgetExceeded)) || !cx.is_script_stack_empty() { return result; }
+    let mark = cx.root_mark();
+    if let Ok(v) | Err(JsException::Thrown(v)) = result { cx.root(v); }
+    let ran = WebHost::maybe_queue_mutations(cx).and_then(|_| {
+        let max = with_host(cx, |_, h| Ok(h.config.max_microtasks_per_turn))?;
+        cx.run_microtask_checkpoint(max, report_throw)
+    });
+    cx.root_reset(mark);
+    with_host(cx, |_, h| {
+        match &ran {
+            Ok(Some(_)) => h.sub.idb.requests.deactivate_pending(),
+            Ok(None) => {}
+            Err(_) => h.sub.idb.requests.cleanup_after_turn_error(),
+        }
+        Ok(())
+    })?;
+    ran.and(result)
 }
 
 pub(crate) fn invoke(cx: &mut JsContext,id: ListenerId,event: JsValue,eid: u64,current: JsValue,in_shadow: bool) -> JsResult<()> {
@@ -607,7 +863,8 @@ pub(crate) fn invoke(cx: &mut JsContext,id: ListenerId,event: JsValue,eid: u64,c
         }
         result => result?,
     };
-    let Some((inline, target_frame, win_onerror, cb_win, prev_ev)) = with_host(cx,|vm,h| {
+    if f.is_null() { return Ok(()); }
+    let Some((inline, target_frame, win_onerror, before_unload, cb_win, prev_ev)) = with_host(cx,|vm,h| {
         let Some(entry) = h.events.entries.get(&id) else { return Ok(None) };
         let inactive = match entry.target {
             EventTargetKey::FrameWindow(f) => !h.frames.by_iframe.get(&f).is_some_and(|st| st.active && h.is_in_active_doc(f)),
@@ -626,32 +883,41 @@ pub(crate) fn invoke(cx: &mut JsContext,id: ListenerId,event: JsValue,eid: u64,c
             }
         });
         let (inline,opts,is_attr,owner_frame) = (entry.inline,entry.options,matches!(entry.handler, Handler::Attribute(..)),entry.owner_frame);
+        let before_unload = inline && entry.kind == "beforeunload";
         let win_onerror = inline && entry.kind == "error" && matches!(entry.target, EventTargetKey::TopWindow | EventTargetKey::FrameWindow(_));
         let e = h.live_events.get_mut(&eid).unwrap();
         e.current=current; e.in_passive=opts.passive;
         if opts.once { h.events.remove(&mut h.page.dom,id); }
         let prev_ev = if in_shadow { h.events.current_events.remove(&cb_win) } else { h.events.current_events.insert(cb_win, event) };
         // A listener runs in its own realm; an attribute handler in its element's document's.
-        let target_frame = cb_realm.map(|(_, w)| h.frames.by_window.get(&w).copied()).or(is_attr.then_some(owner_frame));
-        Ok(Some((inline, target_frame, win_onerror, cb_win, prev_ev)))
+        let target_frame = if is_attr {
+            Some(owner_frame)
+        } else if let Some((_, w)) = cb_realm {
+            Some(h.frames.by_window.get(&w).copied())
+        } else if h.frames.active_frame.is_some() {
+            Some(None)
+        } else {
+            None
+        };
+        Ok(Some((inline, target_frame, win_onerror, before_unload, cb_win, prev_ev)))
     })? else { return Ok(()) };
     let call_it = |cx: &mut JsContext| -> JsResult<JsValue> {
         if win_onerror {
-            let msg = read(cx, event, "message")?;
+            let msg = member(cx, event, "message")?;
             if !msg.is_undefined() {
-                let file = read(cx, event, "filename")?;
-                let line = read(cx, event, "lineno")?;
-                let col = read(cx, event, "colno")?;
-                let err = read(cx, event, "error")?;
+                let file = member(cx, event, "filename")?;
+                let line = member(cx, event, "lineno")?;
+                let col = member(cx, event, "colno")?;
+                let err = member(cx, event, "error")?;
                 return cx.call(f, current, &[msg, file, line, col, err]);
             }
         }
         call_listener(cx, f, current, event)
     };
-    let result = crate::frames::with_frame(cx, target_frame, call_it);
+    let result = crate::frames::with_frame(cx, target_frame, |cx| { let r = call_it(cx); after_callback(cx, r) });
     let handled = match result {
+        Ok(v) if before_unload => apply_beforeunload_return(cx, event, v),
         Ok(v) if (win_onerror && v == JsValue::TRUE) || (inline && !win_onerror && v == JsValue::FALSE) => event_prop(cx, event, "prevent").map(|_| ()),
-        Ok(v) if inline && !win_onerror => crate::events_extra::coerce_beforeunload(cx, v, eid),
         Err(JsException::Thrown(e)) => crate::events_extra::report_listener_exception(cx, Some(cb_win), e),
         Err(e) => Err(e),
         _ => Ok(()),
@@ -665,95 +931,87 @@ pub(crate) fn invoke(cx: &mut JsContext,id: ListenerId,event: JsValue,eid: u64,c
     handled
 }
 fn window_phase(cx: &mut JsContext,event: JsValue,eid: u64,win_frame: Option<NodeId>,capture: bool,at_target: bool) -> JsResult<()> {
-    let (ids, window_obj, swap_legacy) = with_host(cx,|vm,h| {
+    let (ids, window_obj, original) = with_host(cx,|vm,h| {
         let e=h.live_events.get_mut(&eid).unwrap();
         e.event.phase=if at_target {EventPhase::AtTarget} else if capture {EventPhase::Capturing} else {EventPhase::Bubbling};
-        let list = match win_frame {
-            None => h.events.window.as_slice(),
-            Some(f) => h.events.frame_windows.get(&f).map_or(&[][..], Vec::as_slice),
-        };
-        let ty = e.event.event_type.clone();
-        let has_std = list.iter().any(|id| h.events.entries.get(id).is_some_and(|l| l.kind == ty));
-        let (match_ty, swap_legacy) = if !has_std && e.trusted {
-            if let Some(leg) = crate::events_extra::legacy_event_type(&ty) {
-                e.event.event_type = leg.into();
-                (leg.to_string(), Some(ty))
-            } else { (ty, None) }
-        } else { (ty, None) };
-        let ids = list.iter().copied().filter(|id| h.events.entries.get(id).is_some_and(|l|
-            l.kind==match_ty && l.options.capture==capture)).collect::<Vec<_>>();
+        let list = h.events.window_listeners(win_frame);
+        let (ids, original) = h.events.phase_listeners(e, list.iter().copied(), Some(capture));
         let win = match win_frame {
             None => h.frames.root_global_or(vm),
             Some(f) => h.frames.by_iframe.get(&f).and_then(|st| st.window()).unwrap_or_else(|| h.frames.root_global_or(vm)),
         };
-        Ok((ids, JsValue::from_obj(win), swap_legacy))
+        Ok((ids, JsValue::from_obj(win), original))
     })?;
-    let res = (|| {
+    invoke_phase(cx, event, eid, window_obj, false, ids, original)
+}
+
+fn invoke_phase(cx: &mut JsContext, event: JsValue, eid: u64, current: JsValue, in_shadow: bool,
+    ids: Vec<ListenerId>, original: Option<String>) -> JsResult<()> {
+    let result = (|| {
         for id in ids {
-            if with_host(cx,|_,h| Ok(h.live_events[&eid].stop_immediate))? {break;}
-            invoke(cx,id,event,eid,window_obj,false)?;
+            if with_host(cx, |_, h| Ok(h.live_events[&eid].stop_immediate))? { break; }
+            invoke(cx, id, event, eid, current, in_shadow)?;
         }
         Ok(())
     })();
-    if let Some(orig) = swap_legacy {
-        let _ = with_host(cx, |_, h| { h.live_events.get_mut(&eid).unwrap().event.event_type = orig; Ok(()) });
+    if let Some(name) = original {
+        with_host(cx, |_, h| {
+            h.live_events.get_mut(&eid).unwrap().event.event_type = name;
+            Ok(())
+        })?;
     }
-    res
+    result
 }
 
-fn dispatch_legacy_node_path(cx: &mut JsContext, event: JsValue, eid: u64, std_ty: &str, leg_ty: &str) -> JsResult<()> {
-    let (path, bubbles) = with_host(cx, |_, h| {
+fn dispatch_legacy_node_path(cx: &mut JsContext, event: JsValue, eid: u64) -> JsResult<()> {
+    let (len, bubbles) = with_host(cx, |_, h| {
         let live = &h.live_events[&eid];
-        Ok((live.path.clone(), live.event.bubbles))
+        Ok((live.path().len(), live.event.bubbles))
     })?;
-    if path.is_empty() { return Ok(()); }
-    let mut stages: Vec<(EventPathStep, EventPhase, Option<bool>)> = Vec::with_capacity(path.len() * 2);
-    for &step in path[1..].iter().rev() { stages.push((step, EventPhase::Capturing, Some(true))); }
-    stages.push((path[0], EventPhase::AtTarget, None));
-    if bubbles {
-        for &step in path[1..].iter() { stages.push((step, EventPhase::Bubbling, Some(false))); }
-    }
-    for (step, phase, cap_filter) in stages {
-        if with_host(cx, |_, h| Ok(h.live_events[&eid].event.propagation_stopped()))? { break; }
-        let (ids, current, swapped, in_shadow) = with_host(cx, |vm, h| {
-            let all = h.page.dom.listener_ids(step.node);
-            let has_std = all.iter().any(|id| h.events.entries.get(id).is_some_and(|l| l.kind == std_ty));
-            let (match_ty, swapped) = if has_std { (std_ty, false) } else { (leg_ty, true) };
-            let ids: Vec<ListenerId> = all.into_iter().filter(|id| h.events.entries.get(id).is_some_and(|l|
-                l.kind == match_ty && cap_filter.is_none_or(|c| l.options.capture == c))).collect();
-            let in_shadow = h.page.dom.node(h.page.dom.subtree_root(step.target)).is_some_and(|r| r.is_shadow_root());
-            let (cur, tgt) = (h.wrap_node(vm, step.node), h.wrap_node(vm, step.target));
+    if len == 0 { return Ok(()) }
+    let captures = (1..len).rev().map(|i| (i, EventPhase::Capturing, Some(true)));
+    let target = (0, EventPhase::AtTarget, None);
+    let bubbling = (1..if bubbles { len } else { 1 }).map(|i| (i, EventPhase::Bubbling, Some(false)));
+    for (index, phase, capture) in captures.chain([target]).chain(bubbling) {
+        let Some((ids, current, original, in_shadow)) = with_host(cx, |vm, h| {
+            let live = &h.live_events[&eid];
+            if live.event.propagation_stopped() { return Ok(None); }
+            let step = live.path()[index];
+            let in_shadow = h.page.dom.shadow_host(h.page.dom.subtree_root(step.target)).is_some();
+            let current = h.wrap_node(vm, step.node);
+            let target = h.wrap_node(vm, step.target);
             if let Some(rt) = step.related_target {
                 let w = h.wrap_node(vm, rt);
                 field(vm, event.as_obj().unwrap(), "relatedTarget", w);
             }
             let live = h.live_events.get_mut(&eid).unwrap();
             live.event.phase = phase;
-            live.target = tgt;
-            let did_swap = swapped && !ids.is_empty();
-            if did_swap { live.event.event_type = leg_ty.into(); }
-            Ok((ids, cur, did_swap, in_shadow))
-        })?;
-        let res = (|| {
-            for id in ids {
-                if with_host(cx, |_, h| Ok(h.live_events[&eid].stop_immediate))? { break; }
-                invoke(cx, id, event, eid, current, in_shadow)?;
-            }
-            Ok(())
-        })();
-        if swapped {
-            let _ = with_host(cx, |_, h| { h.live_events.get_mut(&eid).unwrap().event.event_type = std_ty.into(); Ok(()) });
-        }
-        res?;
+            live.target = target;
+            let (ids, original) = h.events.phase_listeners(live, h.page.dom.iter_listener_ids(step.node), capture);
+            Ok(Some((ids, current, original, in_shadow)))
+        })? else { break };
+        invoke_phase(cx, event, eid, current, in_shadow, ids, original)?;
     }
     Ok(())
 }
 
+/// Keeps the target and event rooted through all callbacks, including activation.
 pub(crate) fn dispatch(cx: &mut JsContext,t: JsValue,event: JsValue) -> JsResult<bool> {
-    let mark = cx.root_mark(); cx.root(event); cx.root(t);
+    dispatch_inner(cx, t, event, false)
+}
+
+fn dispatch_inner(cx: &mut JsContext,t: JsValue,event: JsValue, check_sop: bool) -> JsResult<bool> {
+    cx.with_temp_roots(|cx| {
+        cx.root(event);
+        cx.root(t);
+        dispatch_rooted(cx, t, event, check_sop)
+    })
+}
+
+fn dispatch_rooted(cx: &mut JsContext, t: JsValue, event: JsValue, check_sop: bool) -> JsResult<bool> {
     let setup = with_host(cx,|vm,h| {
         let object = target_id(vm,h,t);
-        let key = if object.is_some() { None } else { Some(target(vm,h,t)?) };
+        let key = if object.is_some() { None } else { Some(target(vm,h,t,check_sop)?) };
         let node_target = match key { Some(EventTargetKey::Node(n)) => Some(n), _ => None };
         let eid = h.receiver_id(vm,event,HostClass::Event)?;
         let ev_obj = event.as_obj().unwrap();
@@ -788,10 +1046,8 @@ pub(crate) fn dispatch(cx: &mut JsContext,t: JsValue,event: JsValue) -> JsResult
         if let Some(rt) = final_rt { field(vm, ev_obj, "relatedTarget", rt); }
         let ty = ev.event.event_type.clone();
         // The shadow-aware path, target to root, with each step's retargeted target and relatedTarget.
-        let (steps,path) = match node_target {
-            Some(n) => { let (d,p) = EventDispatch::new_composed(&h.page.dom,n,&mut ev.event); (Some(d),p) }
-            None => (None,Vec::new()),
-        };
+        let dispatch = node_target.map(|n| Box::new(EventDispatch::composed(&h.page.dom, n, &mut ev.event)));
+        let path = dispatch.as_deref().map_or(&[][..], EventDispatch::path);
         let win_target: Option<Option<NodeId>> = if object.is_some() {
             None
         } else {
@@ -807,34 +1063,46 @@ pub(crate) fn dispatch(cx: &mut JsContext,t: JsValue,event: JsValue) -> JsResult
             }
         };
         let legacy_ty = if ev.trusted { crate::events_extra::legacy_event_type(&ty) } else { None };
-        for step in &path {
+        let mut outer = t;
+        let mut shadow_targets = HashSet::new();
+        for step in path {
             let frame = h.frames.frame_of_doc(h.owner_document(step.node));
             h.events.discover(&mut h.page.dom,step.node,&ty,frame);
             if let Some(leg) = legacy_ty { h.events.discover(&mut h.page.dom,step.node,leg,frame); }
-            for n in [step.node,step.target] { let wrapper = h.wrap_node(vm,n); vm.temp_roots.push(wrapper); }
+            // Each retargeted target first appears as its own path node.
+            let wrapper = h.wrap_node(vm, step.node);
+            vm.temp_roots.push(wrapper);
+            if step.node == step.target {
+                outer = wrapper;
+                if h.page.dom.shadow_host(h.page.dom.subtree_root(step.node)).is_some() {
+                    shadow_targets.insert(step.node);
+                }
+            }
         }
-        let outer = path.last().map(|s| h.wrap_node(vm,s.target)).unwrap_or(t);
-        vm.temp_roots.push(outer);
-        let shadow_steps: HashSet<NodeId> = path.iter()
-            .filter(|s| h.page.dom.node(h.page.dom.subtree_root(s.target)).is_some_and(|r| r.is_shadow_root()))
-            .map(|s| s.node)
-            .collect();
         let ev = h.live_events.get_mut(&eid).unwrap();
+        // A user-agent scroll gesture that no listener can cancel says so.
+        if ev.trusted && matches!(ty.as_str(), "wheel" | "mousewheel" | "touchstart" | "touchmove")
+            && h.events.only_passive(&h.page.dom, path, win_target, &ty) {
+            ev.event.cancelable = false;
+        }
         let is_click_activation = node_target.is_some() && !ev.trusted && ev.is_mouse && ty == "click";
         let click_bubbles = ev.event.bubbles;
-        ev.path = path.clone(); ev.has_window = win_target.is_some();
+        ev.has_window = win_target.is_some();
         let activation = if is_click_activation {
-            crate::events_extra::find_and_pre_activate(h, &path, click_bubbles, click_xy)
+            crate::events_extra::find_and_pre_activate(h, path, click_bubbles, click_xy)
         } else { None };
+        // A form's `submit` and `reset` stop bubbling at an outer form, as browsers do.
+        let is_form = |n: NodeId| h.page.dom.is_element(n, Namespace::Html, "form");
+        let form_barrier = node_target.filter(|&n| matches!(ty.as_str(), "submit" | "reset") && is_form(n))
+            .and_then(|_| path.iter().skip(1).map(|s| s.node).find(|&n| is_form(n)));
+        h.live_events.get_mut(&eid).unwrap().dispatch = dispatch;
         h.event_dispatch_depth += 1;
-        Ok(Ok((eid,node_target,win_target,object,steps,outer,activation,shadow_steps,legacy_ty.map(|l| (ty, l)),target_in_shadow || rt_in_shadow,has_rt,final_rt)))
+        Ok(Ok((eid,node_target,win_target,object,outer,activation,shadow_targets,legacy_ty.is_some(),target_in_shadow || rt_in_shadow,has_rt,final_rt,form_barrier)))
     });
-    let (eid,node,win_target,object,steps,outer,activation,shadow_steps,legacy_pair,clear_targets,has_rt,final_rt) = match setup {
-        Ok(Ok(s)) => s,
-        Ok(Err(allowed)) => { cx.root_reset(mark); return Ok(allowed); }
-        Err(e) => { cx.root_reset(mark); return Err(e); }
+    let (eid,node,win_target,object,outer,activation,shadow_targets,legacy,clear_targets,has_rt,final_rt,form_barrier) = match setup? {
+        Ok(s) => s,
+        Err(allowed) => return Ok(allowed),
     };
-    if let Some(rt) = final_rt { cx.root(rt); }
     // The window sees the target retargeted to the document's tree.
     let at_window = |cx: &mut JsContext| with_host(cx,|vm,h| {
         h.live_events.get_mut(&eid).unwrap().target = outer;
@@ -863,14 +1131,21 @@ pub(crate) fn dispatch(cx: &mut JsContext,t: JsValue,event: JsValue) -> JsResult
                         let cb_realm = crate::frames_nav::listener_realm(vm, h, cb_obj);
                         if cb_realm.is_some_and(|(doc, _)| !h.is_active_doc(doc)) { return Ok(None); }
                         let cb_win = cb_realm.map(|(_, w)| w).unwrap_or_else(|| h.frames.root_global_or(vm));
-                        let result=(JsValue::from_obj(cb_obj),is_handler,cb_win,cb_realm.map(|(_, w)| h.frames.by_window.get(&w).copied()));
+                        let cb_frame = if let Some((_, w)) = cb_realm {
+                            Some(h.frames.by_window.get(&w).copied())
+                        } else if h.frames.active_frame.is_some() {
+                            Some(None)
+                        } else {
+                            None
+                        };
+                        let result=(JsValue::from_obj(cb_obj),is_handler,cb_win,cb_frame);
                         h.live_events.get_mut(&eid).unwrap().in_passive = passive;
                         if once { remove_target_listener(h,id,listener); }
                         let prev_ev = h.events.current_events.insert(cb_win, event);
                         Ok(Some((result, prev_ev)))
                     })?;
                     if let Some(((cb,handler,cb_win,cb_frame), prev_ev))=entry {
-                        let res = match crate::frames::with_frame(cx, cb_frame, |cx| call_listener(cx,cb,t,event)) {
+                        let res = match crate::frames::with_frame(cx, cb_frame, |cx| { let r = call_listener(cx,cb,t,event); after_callback(cx, r) }) {
                             Ok(v) if handler && v==JsValue::FALSE => event_prop(cx,event,"prevent").map(|_| ()),
                             Err(JsException::Thrown(e)) => crate::events_extra::report_listener_exception(cx, Some(cb_win), e),
                             Err(e) => Err(e), _ => Ok(()),
@@ -888,16 +1163,18 @@ pub(crate) fn dispatch(cx: &mut JsContext,t: JsValue,event: JsValue) -> JsResult
         if let Some(wf) = win_target {
             if with_host(cx,|_,h| Ok(!h.live_events[&eid].event.propagation_stopped()))? { at_window(cx)?; window_phase(cx,event,eid,wf,true,node.is_none())?; }
         }
-        if let Some((ref std_ty, leg_ty)) = legacy_pair {
-            if steps.is_some() {
-                dispatch_legacy_node_path(cx, event, eid, std_ty, leg_ty)?;
-            }
-        } else if let Some(mut steps) = steps {
+        if legacy && node.is_some() {
+            dispatch_legacy_node_path(cx, event, eid)?;
+        } else if node.is_some() {
             while let Some((id,current,in_shadow))=with_host(cx,|vm,h| {
                 let live = h.live_events.get_mut(&eid).unwrap();
-                let Some(i) = steps.next(&mut h.page.dom,&mut live.event) else { return Ok(None) };
+                let dispatch = live.dispatch.as_mut().unwrap();
+                let Some(i) = dispatch.next(&mut h.page.dom, &mut live.event) else { return Ok(None) };
+                if live.event.phase == EventPhase::Bubbling && form_barrier.is_some_and(|form| h.page.dom.is_shadow_including_ancestor(i.current_target, form)) {
+                    return Ok(None);
+                }
                 let step_rt = live.event.related_target;
-                let in_shadow = shadow_steps.contains(&i.current_target);
+                let in_shadow = shadow_targets.contains(&i.target);
                 let (current,target) = (h.wrap_node(vm,i.current_target),h.wrap_node(vm,i.target));
                 if has_rt {
                     if let Some(rt) = step_rt {
@@ -910,6 +1187,9 @@ pub(crate) fn dispatch(cx: &mut JsContext,t: JsValue,event: JsValue) -> JsResult
             })? {
                 invoke(cx,id,event,eid,current,in_shadow)?;
             }
+        }
+        if form_barrier.is_some() {
+            with_host(cx,|_,h| { h.live_events.get_mut(&eid).unwrap().event.stop_propagation(); Ok(()) })?;
         }
         if let Some(wf) = win_target {
             if with_host(cx,|_,h| {
@@ -930,7 +1210,7 @@ pub(crate) fn dispatch(cx: &mut JsContext,t: JsValue,event: JsValue) -> JsResult
         }
         h.event_dispatch_depth-=1; Ok(())
     })?;
-    let result = match (result, activation) {
+    match (result, activation) {
         (Ok(true), Some(plan)) => crate::events_extra::post_activate(cx, plan).map(|()| true),
         (Ok(false), Some(plan)) => {
             with_host(cx, |_, h| { crate::events_extra::cancel_activation(h, plan); Ok(()) })?;
@@ -941,8 +1221,412 @@ pub(crate) fn dispatch(cx: &mut JsContext,t: JsValue,event: JsValue) -> JsResult
             Err(e)
         }
         (r, None) => r,
-    };
-    cx.root_reset(mark); result
+    }
 }
 
 pub(crate) use crate::events_extra::EventInit;
+
+/// Where a non-passive `wheel` listener (or an `onwheel` attribute) may cancel a wheel, so the
+/// compositor leaves the wheel to the page there: nowhere (the usual case), anywhere, or over
+/// these elements' boxes.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum NonPassiveWheelTargets {
+    None,
+    FullViewport,
+    Elements(Vec<NodeId>),
+}
+
+impl NonPassiveWheelTargets {
+    /// Sorted, so the rects of the same targets come out in the same order every frame.
+    fn of(mut nodes: Vec<NodeId>) -> Self {
+        if nodes.is_empty() { return Self::None; }
+        nodes.sort_unstable();
+        nodes.dedup();
+        Self::Elements(nodes)
+    }
+
+    /// Both sets of targets: the whole viewport when either covers it.
+    pub(crate) fn merge(self, other: Self) -> Self {
+        match (self, other) {
+            (Self::FullViewport, _) | (_, Self::FullViewport) => Self::FullViewport,
+            (Self::None, o) | (o, Self::None) => o,
+            (Self::Elements(mut a), Self::Elements(b)) => { a.extend(b); Self::of(a) }
+        }
+    }
+}
+
+/// Sorts the targets of non-passive wheel listeners (an `onwheel` attribute counts as one on
+/// its node): the page's window, document, root and body cover the whole viewport; a frame's
+/// window, document, root and body cover its `<iframe>`; any other element its own boxes.
+/// Targets in no shown document hear no wheel and are left out. O(targets × tree depth).
+pub(crate) fn wheel_targets(h: &WebHost, targets: impl IntoIterator<Item = EventTargetKey>) -> NonPassiveWheelTargets {
+    let mut nodes = Vec::new();
+    for target in targets {
+        let reach = match target {
+            EventTargetKey::TopWindow => return NonPassiveWheelTargets::FullViewport,
+            EventTargetKey::FrameWindow(iframe) => h.frames.by_iframe.get(&iframe)
+                .is_some_and(|f| f.active && h.is_in_active_doc(iframe)).then_some(Some(iframe)),
+            EventTargetKey::Node(n) => node_reach(h, n),
+        };
+        match reach {
+            Some(None) => return NonPassiveWheelTargets::FullViewport,
+            Some(Some(n)) => nodes.push(n),
+            None => {}
+        }
+    }
+    NonPassiveWheelTargets::of(nodes)
+}
+
+/// What a wheel listener on `n` covers: the whole viewport (`Some(None)`), an element's boxes,
+/// or nothing (`None`) when `n` is in no shown document.
+fn node_reach(h: &WebHost, n: NodeId) -> Option<Option<NodeId>> {
+    let doc = h.owner_document(n);
+    if !h.is_in_active_doc(n) || h.events.detached_frame_docs.contains(&doc) { return None; }
+    // The document, its root and its body: the targets whose wheel listeners default to passive.
+    let root = crate::events_extra::is_default_passive_target(h, "wheel", Some(n));
+    if doc == h.page.doc { return Some((!root).then_some(n)); }
+    h.frames.frame_of_doc(doc).map(|iframe| Some(if root { iframe } else { n }))
+}
+
+/// How deep `display: contents` elements nested in each other are followed; deeper, the
+/// whole viewport is left to the page.
+const MAX_CONTENTS_DEPTH: usize = 64;
+
+/// The rects relative to the page's viewport (CSS px) where the compositor leaves a wheel to the
+/// page for `targets`: the elements' boxes with their visible overflow where the frame sees them
+/// (through scrolls, sticky offsets, 2D transforms, overflow clips and frames), clipped to the
+/// frame's overscan window (so listeners scrolled into view between site commits stay covered;
+/// falls back to the viewport when no window is cached yet). Where a box cannot be told (layout
+/// pending, a 3D transform), the whole viewport. O(elements × tree depth), per frame the site
+/// publishes.
+pub(crate) fn non_passive_wheel_rects(h: &WebHost, targets: &NonPassiveWheelTargets, viewport: Size) -> Vec<Rect> {
+    let screen = Rect::new(0.0, 0.0, viewport.width, viewport.height);
+    let nodes = match targets {
+        NonPassiveWheelTargets::None => return Vec::new(),
+        NonPassiveWheelTargets::FullViewport => return vec![screen],
+        NonPassiveWheelTargets::Elements(nodes) => nodes,
+    };
+    let mut boxes = Vec::new();
+    if !nodes.iter().all(|&n| element_rects(h, n, 0, &mut boxes))
+        || !collect_extra_boxes(h, nodes, &mut boxes)
+    {
+        return vec![screen];
+    }
+    let clip_bounds = match h.paint_cache.windowed() {
+        Some(win) => {
+            let s = h.paint_tree.viewport_scroll;
+            Rect::new(win.window_rect.x - s.x, win.window_rect.y - s.y, win.window_rect.width, win.window_rect.height)
+        }
+        None => screen,
+    };
+    let mut rects = Vec::with_capacity(boxes.len());
+    for r in boxes {
+        if ![r.x, r.y, r.width, r.height].iter().all(|v| v.is_finite()) { return vec![screen]; }
+        let r = clip(r, clip_bounds, true, true);
+        if r.width > 0.0 && r.height > 0.0 { rects.push(r); }
+    }
+    rects
+}
+
+/// Pushes the page-viewport rects of the boxes a wheel over which reaches `n` (an element or a
+/// shadow root); false when they cannot be told.
+fn element_rects(h: &WebHost, n: NodeId, depth: usize, out: &mut Vec<Rect>) -> bool {
+    let dom = &h.page.dom;
+    let doc = h.owner_document(n);
+    if frame_unrendered(h, doc) { return true; }
+    let Some((tree, styles, owners)) = doc_render(h, doc) else { return false };
+    let shadow = dom.node(n).is_some_and(|x| x.is_shadow_root());
+    // No wheel lands on a text or comment node.
+    if !shadow && dom.element_data(n).is_none() { return true; }
+    let display = styles.elements.get(&n).map(|s| s.box_style.display);
+    if display == Some(Display::None) { return true; }
+    if (styles.before.contains_key(&n) || styles.after.contains_key(&n)) && !push_pseudo_boxes(h, doc, tree, owners, n, out) {
+        return false;
+    }
+    if let Some(index) = tree.index_of(layout_id(n)) {
+        return page_rect(h, doc, tree, index).map(|r| out.push(r)).is_some();
+    }
+    let slot = dom.element_data(n).is_some_and(|e| e.is_html("slot"));
+    if !shadow && !slot && display != Some(Display::Contents) {
+        // No box: nothing renders it (so no wheel reaches it), or layout has not caught up.
+        return !layout_pending(h, doc) && unrendered(dom, styles, n);
+    }
+    if depth > MAX_CONTENTS_DEPTH { return false; }
+    // No box of its own: its rendered children's, and the box holding its own text.
+    let kids: Vec<NodeId> = match dom.shadow_root(n).filter(|_| !shadow) {
+        Some(root) => dom.children(root).collect(),
+        None if slot => Some(dom.assigned_nodes(n, true)).filter(|a| !a.is_empty()).unwrap_or_else(|| dom.children(n).collect()),
+        None => dom.children(n).collect(),
+    };
+    kids.into_iter().all(|c| if dom.element_data(c).is_some() {
+        element_rects(h, c, depth + 1, out)
+    } else if dom.node(c).is_some_and(|x| x.is_text()) && dom.character_data(c).is_some_and(|t| !t.trim().is_empty()) {
+        holder_rect(h, n, out)
+    } else {
+        true
+    })
+}
+
+/// Pushes any `::before`/`::after` boxes owned by `n`.
+fn push_pseudo_boxes(
+    h: &WebHost,
+    doc: NodeId,
+    tree: &PaintableTree,
+    owners: &HashMap<LayoutNodeId, NodeId>,
+    n: NodeId,
+    out: &mut Vec<Rect>,
+) -> bool {
+    for (i, pn) in tree.nodes.iter().enumerate() {
+        if let Some(id) = pn.id.filter(|id| id.0 >= PSEUDO_ID_BASE && dom_node(*id, owners) == Some(n)) {
+            let _ = id;
+            let Some(r) = page_rect(h, doc, tree, i) else { return false };
+            out.push(r);
+        }
+    }
+    true
+}
+
+/// Pushes viewport-fixed descendants (excluded from `overflow_rect`) and secondary split boxes
+/// owned by any target element in `nodes`.
+fn collect_extra_boxes(h: &WebHost, nodes: &[NodeId], out: &mut Vec<Rect>) -> bool {
+    let mut by_doc: HashMap<NodeId, HashSet<NodeId>> = HashMap::new();
+    for &n in nodes {
+        by_doc.entry(h.owner_document(n)).or_default().insert(n);
+    }
+    for (doc, targets) in by_doc {
+        if frame_unrendered(h, doc) { continue; }
+        let Some((tree, styles, owners)) = doc_render(h, doc) else { return false };
+        for (i, pn) in tree.nodes.iter().enumerate() {
+            let Some(id) = pn.id else { continue };
+            let fixed = is_paint_viewport_fixed(tree, i);
+            let extra_split = id.0 < PSEUDO_ID_BASE && tree.index_of(id) != Some(i);
+            if !fixed && !extra_split { continue; }
+            let Some(owner) = dom_node(id, owners) else { continue };
+            if targets.iter().all(|&t| styles.elements.get(&t).is_some_and(|s| s.box_style.display == Display::None)) {
+                continue;
+            }
+            let hit = if extra_split {
+                targets.contains(&owner)
+            } else {
+                has_ancestor_in(&h.page.dom, owner, &targets)
+            };
+            if hit {
+                let Some(r) = page_rect(h, doc, tree, i) else { return false };
+                out.push(r);
+            }
+        }
+    }
+    true
+}
+
+fn has_ancestor_in(dom: &Dom, mut cur: NodeId, targets: &HashSet<NodeId>) -> bool {
+    loop {
+        if targets.contains(&cur) { return true; }
+        let Some(up) = dom.parent(cur).or_else(|| dom.shadow_host(cur)) else { return false };
+        cur = up;
+    }
+}
+
+/// Pushes the rect of the nearest box above the boxless `n`, the one that lays out its text.
+fn holder_rect(h: &WebHost, n: NodeId, out: &mut Vec<Rect>) -> bool {
+    let dom = &h.page.dom;
+    let doc = h.owner_document(n);
+    let Some((tree, _, _)) = doc_render(h, doc) else { return false };
+    let mut cur = dom.parent(n).or_else(|| dom.shadow_host(n));
+    while let Some(a) = cur {
+        if let Some(index) = tree.index_of(layout_id(a)) {
+            return page_rect(h, doc, tree, index).map(|r| out.push(r)).is_some();
+        }
+        cur = dom.parent(a).or_else(|| dom.shadow_host(a));
+    }
+    false
+}
+
+/// The laid-out tree, styles and owners of `doc`: the page's, or a shown frame's.
+fn doc_render(h: &WebHost, doc: NodeId) -> Option<(&PaintableTree, &Styles, &HashMap<LayoutNodeId, NodeId>)> {
+    if doc == h.page.doc { return Some((&h.paint_tree, &h.styles, &h.owners)); }
+    let frame = h.frames.by_iframe.get(&h.frames.frame_of_doc(doc)?)?;
+    Some((&frame.render.paint_tree, &frame.render.styles, &frame.render.owners))
+}
+
+/// Whether `doc` is inside an unrendered (`display: none`, unslotted, closed `<details>`) `<iframe>`.
+fn frame_unrendered(h: &WebHost, mut doc: NodeId) -> bool {
+    for _ in 0..=crate::frames::MAX_IFRAME_DEPTH {
+        if doc == h.page.doc { return false; }
+        let Some(iframe) = h.frames.frame_of_doc(doc) else { return true };
+        let parent = h.owner_document(iframe);
+        let Some((_, styles, _)) = doc_render(h, parent) else { return false };
+        if !layout_pending(h, parent) && unrendered(&h.page.dom, styles, iframe) { return true; }
+        doc = parent;
+    }
+    false
+}
+
+/// Whether `doc`'s laid-out tree lags its DOM or styles.
+fn layout_pending(h: &WebHost, doc: NodeId) -> bool {
+    h.dirty.layout_pending() || h.dirty.style
+        || h.frames.frame_of_doc(doc).and_then(|f| h.frames.by_iframe.get(&f)).is_some_and(|f| f.render.dirty_layout)
+}
+
+/// Whether `n` lies where nothing renders: under `display: none`, in a shadow host's child no
+/// slot takes, or in a closed `<details>` past its summary.
+fn unrendered(dom: &Dom, styles: &Styles, n: NodeId) -> bool {
+    let mut cur = Some(n);
+    while let Some(x) = cur {
+        if styles.elements.get(&x).is_some_and(|s| s.box_style.display == Display::None) { return true; }
+        let parent = dom.parent(x);
+        if let Some(p) = parent.filter(|_| dom.element_data(x).is_some()) {
+            if dom.shadow_root(p).is_some() && dom.assigned_slot(x).is_none() { return true; }
+            let closed = dom.element_data(p).is_some_and(|e| e.is_html("details") && e.attr("open").is_none());
+            if closed && dom.children(p).find(|&c| dom.element_data(c).is_some_and(|e| e.is_html("summary"))) != Some(x) {
+                return true;
+            }
+        }
+        cur = parent.or_else(|| dom.shadow_host(x));
+    }
+    false
+}
+
+/// Box `index` of `doc`'s tree, with its visible overflow, in the page's viewport: up through
+/// the box's ancestors and every frame it is in, each frame clipped to its `<iframe>`'s content
+/// box. `None` under a 3D transform or perspective, which this does not map.
+fn page_rect(h: &WebHost, mut doc: NodeId, tree: &PaintableTree, mut index: usize) -> Option<Rect> {
+    // A box broken over lines or columns: the box holding it covers every fragment.
+    while tree.nodes[index].fragment_count > 1 { index = tree.nodes[index].parent?; }
+    let n = &tree.nodes[index];
+    let (bs, o) = (&n.style.box_style, n.overflow_rect);
+    let mut rect = n.border_box;
+    let (visual, clip_margin) = bs.overflow_clip_margin();
+    let clip_edge = match visual {
+        VisualBox::BorderBox => n.border_box,
+        VisualBox::PaddingBox => n.padding_box,
+        VisualBox::ContentBox => n.content_box,
+    };
+    // What overflows a box that does not clip it (or fits its clip-margin) is the box's too.
+    if bs.overflow_x == Overflow::Visible {
+        let (l, r) = (rect.x.min(o.x), rect.right().max(o.right()));
+        (rect.x, rect.width) = (l, r - l);
+    } else if bs.overflow_x == Overflow::Clip && clip_margin > 0.0 {
+        let (l, r) = (rect.x.min(o.x.max(clip_edge.x - clip_margin)), rect.right().max(o.right().min(clip_edge.right() + clip_margin)));
+        (rect.x, rect.width) = (l, r - l);
+    }
+    if bs.overflow_y == Overflow::Visible {
+        let (t, b) = (rect.y.min(o.y), rect.bottom().max(o.bottom()));
+        (rect.y, rect.height) = (t, b - t);
+    } else if bs.overflow_y == Overflow::Clip && clip_margin > 0.0 {
+        let (t, b) = (rect.y.min(o.y.max(clip_edge.y - clip_margin)), rect.bottom().max(o.bottom().min(clip_edge.bottom() + clip_margin)));
+        (rect.y, rect.height) = (t, b - t);
+    }
+    let mut rect = in_viewport(tree, index, rect)?;
+    for _ in 0..=crate::frames::MAX_IFRAME_DEPTH {
+        if doc == h.page.doc { return Some(rect); }
+        let iframe = h.frames.frame_of_doc(doc)?;
+        doc = h.owner_document(iframe);
+        let (outer, outer_styles, _) = doc_render(h, doc)?;
+        let Some(at) = outer.index_of(layout_id(iframe)) else {
+            return (!layout_pending(h, doc) && unrendered(&h.page.dom, outer_styles, iframe)).then_some(Rect::ZERO);
+        };
+        let cb = outer.nodes[at].content_box;
+        let shown = clip(rect, Rect::new(0.0, 0.0, cb.width, cb.height), true, true);
+        rect = in_viewport(outer, at, Rect::new(cb.x + shown.x, cb.y + shown.y, shown.width, shown.height))?;
+    }
+    None
+}
+
+/// Filter Effects 1 §2: `filter` on the document root does not form a fixed containing block.
+fn is_paint_viewport_fixed(tree: &PaintableTree, i: usize) -> bool {
+    let n = &tree.nodes[i];
+    if n.style.box_style.position != Position::Fixed { return false; }
+    let parent_cb = n.parent.is_some_and(|p| tree.nodes[p].style.box_style.establishes_abs_cb());
+    if !parent_cb && !tree.is_viewport_fixed(i) { return false; }
+    match n.parent {
+        None => true,
+        Some(0) => {
+            let root = &tree.nodes[0].style.box_style;
+            !(root.has_transform() || !root.fx.backdrop_filter.is_empty() || root.will_change(true))
+        }
+        Some(p) => !tree.nodes[p].style.box_style.establishes_abs_cb(),
+    }
+}
+
+/// `rect`, in box `index`'s layout space, where its document's viewport shows it, matching the
+/// painter's transforms, effective scrolls, overflow clips, sticky offsets and fixed blocks.
+fn in_viewport(tree: &PaintableTree, index: usize, mut rect: Rect) -> Option<Rect> {
+    if rect.width <= 0.0 || rect.height <= 0.0 { return Some(Rect::ZERO); }
+    let clips = |o: Overflow| matches!(o, Overflow::Hidden | Overflow::Scroll | Overflow::Auto);
+    let (mut cur, mut fixed) = (Some(index), false);
+    while let Some(i) = cur {
+        let n = &tree.nodes[i];
+        let bs = &n.style.box_style;
+        // The root's scroll and overflow are the viewport's.
+        if i != index && i != 0 {
+            if clips(bs.overflow_x) { rect.x -= n.scroll_offset.x; }
+            if clips(bs.overflow_y) { rect.y -= n.scroll_offset.y; }
+            rect = clip(rect, n.padding_box, clips(bs.overflow_x), clips(bs.overflow_y));
+            if rect.width <= 0.0 || rect.height <= 0.0 { return Some(Rect::ZERO); }
+        }
+        if bs.has_perspective() || bs.transform_style_preserve_3d() { return None; }
+        if bs.has_transform() && n.content != PaintContent::Inline {
+            if bs.transform_list().iter().any(is_3d) { return None; }
+            let ref_box = match bs.ext.as_deref().and_then(|e| e.extra(PropId::TransformBox)) {
+                Some("content-box" | "fill-box") => n.content_box,
+                _ => n.border_box,
+            };
+            let oz = bs.ext.as_deref().map_or(0.0, |e| e.transform_origin_z);
+            let m = if oz == 0.0 {
+                bs.transform_matrix(ref_box)?
+            } else {
+                let list = bs.transform_list();
+                let mut ops = Vec::with_capacity(list.len() + 2);
+                ops.push(TransformOp::TranslateZ(oz));
+                ops.extend_from_slice(&list);
+                ops.push(TransformOp::TranslateZ(-oz));
+                resolve_transform_matrix(&ops, &bs.fx.transform_origin, ref_box)?
+            };
+            rect = map_rect(m, rect);
+        }
+        if bs.position == Position::Sticky && n.parent.is_some_and(|p| tree.nodes[p].id.is_none()) {
+            return None;
+        }
+        let sticky = tree.sticky_offset(i);
+        rect.x += sticky.x;
+        rect.y += sticky.y;
+        fixed |= is_paint_viewport_fixed(tree, i);
+        cur = n.parent;
+    }
+    if !fixed {
+        rect.x -= tree.viewport_scroll.x;
+        rect.y -= tree.viewport_scroll.y;
+    }
+    Some(rect)
+}
+
+fn is_3d(op: &TransformOp) -> bool {
+    matches!(op, TransformOp::RotateAxis { .. } | TransformOp::Scale3(..) | TransformOp::TranslateZ(_) | TransformOp::Matrix3d(_))
+}
+
+/// The bounds of `r` mapped by the affine `m`; a translation keeps the size exact.
+fn map_rect(m: [f32; 6], r: Rect) -> Rect {
+    if m[..4] == [1.0, 0.0, 0.0, 1.0] { return Rect::new(r.x + m[4], r.y + m[5], r.width, r.height); }
+    let corners = [Point::new(r.x, r.y), Point::new(r.right(), r.y), Point::new(r.x, r.bottom()), Point::new(r.right(), r.bottom())]
+        .map(|p| map_point(m, p));
+    let (mut lo, mut hi) = (corners[0], corners[0]);
+    for p in &corners[1..] {
+        (lo.x, lo.y, hi.x, hi.y) = (lo.x.min(p.x), lo.y.min(p.y), hi.x.max(p.x), hi.y.max(p.y));
+    }
+    Rect::new(lo.x, lo.y, hi.x - lo.x, hi.y - lo.y)
+}
+
+/// `r` clipped to `c` on the axes asked for; an emptied axis keeps zero size.
+fn clip(r: Rect, c: Rect, x: bool, y: bool) -> Rect {
+    let mut out = r;
+    if x {
+        out.x = r.x.max(c.x);
+        out.width = (r.right().min(c.right()) - out.x).max(0.0);
+    }
+    if y {
+        out.y = r.y.max(c.y);
+        out.height = (r.bottom().min(c.bottom()) - out.y).max(0.0);
+    }
+    out
+}

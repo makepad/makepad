@@ -4,7 +4,7 @@
 
 use super::*;
 use crate::{build_display_list, build_display_list_windowed, hit_test, hit_test_indexed, rasterize_display_list, PaintIndex};
-use makepad_web_css::{ComputedStyle, Display, LengthOrAuto, Position};
+use makepad_web_css::{BoxStyle, ComputedStyle, Display, LengthOrAuto, Position, TransformOp};
 use makepad_web_layout::{compute_layout, LayoutInputNode, LayoutNodeId};
 use makepad_web_types::{Color, FixedTextMeasurer, Size};
 use std::collections::HashMap;
@@ -13,22 +13,39 @@ const RED: Color = Color::rgb(255, 0, 0);
 const GREEN: Color = Color::rgb(0, 128, 0);
 const VIEW: Size = Size::new(120.0, 120.0);
 
+#[test]
+fn projected_bounds_match_all_four_corners_at_fractional_and_extreme_edges() {
+    let reference = |m: &Mat4, r: Rect| {
+        let image = corners(r).map(|(x, y)| project(m, x, y));
+        if !image.iter().all(|c| c[3] > NEAR_W && c.iter().all(|v| v.is_finite())) { return None; }
+        let b = bounding_box(image.iter().map(|c| (c[0] / c[3], c[1] / c[3])))?;
+        [b.x, b.y, b.width, b.height].iter().all(|v| v.is_finite()).then_some(b)
+    };
+    for r in [Rect::ZERO, Rect::new(-8., 1.25, 16., 0.5), Rect::new(5.1, -3.2, 0.125, 3.2),
+        Rect::new(16_777_216., -40_000., 1., 0.001), Rect::new(f32::MAX, f32::MIN, f32::MAX, 1.)] {
+        for scale in [0., 1., -1., 0.37, -2.05, f64::MAX, f64::NAN] {
+            let mut m = IDENTITY4;
+            (m[0], m[5], m[12], m[13]) = (scale, -scale, 0.175, 40_000.005);
+            assert_eq!(projected_bounds(&m, r), reference(&m, r));
+            for (slot, value) in [(1, 0.25), (4, -0.75), (2, f64::MAX), (3, 0.25), (7, -1.), (14, f64::NAN), (15, NEAR_W)] {
+                let mut projection = m;
+                projection[slot] = value;
+                assert_eq!(projected_bounds(&projection, r), reference(&projection, r));
+            }
+        }
+    }
+}
+
 fn rotate_y(deg: f32) -> Vec<TransformOp> {
     vec![TransformOp::RotateAxis { axis: [0.0, 1.0, 0.0], angle: deg.to_radians() }]
 }
 
 /// A 100×100 box at the top left of its containing block.
 fn card(id: u32, transform: Vec<TransformOp>, color: Color, backface_hidden: bool) -> LayoutInputNode {
-    let bs = BoxStyle {
-        display: Display::Block,
-        position: Position::Absolute,
-        width: LengthOrAuto::px(100.0),
-        height: LengthOrAuto::px(100.0),
-        background_color: color,
-        transform,
-        backface_hidden,
-        ..Default::default()
-    };
+    let bs = BoxStyle { display: Display::Block, position: Position::Absolute, width: LengthOrAuto::px(100.0), height: LengthOrAuto::px(100.0), ..Default::default() }.with_paint(|g| g.background_color = color).with_fx(|g| {
+        g.transform = transform;
+        g.backface_hidden = backface_hidden;
+    });
     LayoutInputNode::element(id, "div", ComputedStyle { box_style: bs, ..Default::default() }, vec![])
 }
 
@@ -85,7 +102,7 @@ fn preserve_3d_sorts_intersecting_planes_and_hits_the_nearer_one() {
     assert_eq!([role(&tree, index(2)), role(&tree, index(3))],
         [Role3d { scene_root: true, plane: true }, Role3d { scene_root: false, plane: true }]);
     let list = build_display_list(&tree, VIEW);
-    let planes = list.items.iter().filter(|i| matches!(i, DisplayItem::BeginPlane3D { .. })).count();
+    let planes = list.items.iter().filter(|i| matches!(i, DisplayItem::BeginPlane3D(_))).count();
     assert_eq!(planes, 3, "the context's root and both children are planes");
     let fb = rasterize_display_list(&list, &Default::default());
     // Box 3 swings its left edge toward the viewer, box 4 its right edge: each is in front on that side,
@@ -96,7 +113,8 @@ fn preserve_3d_sorts_intersecting_planes_and_hits_the_nearer_one() {
     let pi = PaintIndex::build(&tree);
     assert_eq!(hit_test_indexed(&tree, &pi, Point::new(30.0, 60.0)).map(|h| h.node.0), Some(3), "the indexed hit test agrees");
     let windowed = build_display_list_windowed(&tree, &pi, VIEW, Size::new(0.0, 0.0));
-    assert_eq!(windowed.list.items, list.items, "windowed painting takes the full walk for 3D");
+    assert_eq!(windowed.list.items, list.items, "windowed painting keeps the complete intersecting scene");
+    assert!(windowed.can_compositor_shift());
 }
 
 #[test]
@@ -195,21 +213,17 @@ fn only_children_with_a_plane_of_their_own_join_the_context_and_mirrors_stay_on_
 fn hit_test_3d_nested_origins_and_border_radius_perspective_clip() {
     let px = LengthOrAuto::px;
     let child = |id: u32, position: Position, top: f32| {
-        let bs = BoxStyle {
-            display: Display::Block, position, width: px(40.0), height: px(30.0),
-            margin: makepad_web_css::Edges { top: px(top), ..Default::default() },
-            background_color: GREEN, ..Default::default()
-        };
+        let bs = BoxStyle { display: Display::Block, position, width: px(40.0), height: px(30.0), margin: makepad_web_css::Edges { top: px(top), ..Default::default() }, ..Default::default() }.with_paint(|g| g.background_color = GREEN);
         LayoutInputNode::element(id, "div", ComputedStyle { box_style: bs, ..Default::default() }, vec![])
     };
     let mut plane = card(3, vec![TransformOp::TranslateZ(20.0), TransformOp::RotateAxis { axis: [0.0, 1.0, 0.0], angle: (-30f32).to_radians() }], RED, false);
     if let LayoutInputNode::Element { children, style, .. } = &mut plane {
         children.push(child(4, Position::Static, 5.0));
         children.push(child(5, Position::Relative, 10.0));
-        let bs = &mut style.box_style;
+        let bs = &mut std::sync::Arc::make_mut(style).box_style;
         bs.overflow_x = makepad_web_css::Overflow::Hidden;
         bs.overflow_y = makepad_web_css::Overflow::Hidden;
-        bs.border_radius = std::array::from_fn(|_| makepad_web_css::LengthPercentage::Px(30.0));
+        bs.paint_mut().border_radius = std::array::from_fn(|_| makepad_web_css::LengthPercentage::Px(30.0));
     }
     let tree = page((Some(150.0), false), vec![plane]);
     let i3 = tree.index_of(LayoutNodeId(3)).unwrap();

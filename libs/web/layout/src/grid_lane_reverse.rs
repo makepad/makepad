@@ -53,7 +53,7 @@ pub(crate) fn parse_lane_flow(bs: &BoxStyle, font_size: f32, grid_axis_basis: f3
         track_reverse,
         fill_reverse,
         dense: extra(PropId::GridLanesPack) == Some("dense")
-            || matches!(bs.grid_auto_flow, GridAutoFlow::RowDense | GridAutoFlow::ColumnDense),
+            || matches!(bs.grid.grid_auto_flow, GridAutoFlow::RowDense | GridAutoFlow::ColumnDense),
         tolerance_px: tolerance.max(0.0),
     }
 }

@@ -41,7 +41,7 @@ fn an_upright_custom_marker_reserves_one_cell_per_cluster() {
     let mut s = vertical("vertical-rl", "upright", 60.0, 24.0, false);
     Arc::make_mut(&mut s.inherited).white_space = WhiteSpace::NoWrap;
     (s.box_style.overflow_x, s.box_style.overflow_y) = (Overflow::Hidden, Overflow::Hidden);
-    s.box_style.text_overflow = TextOverflow::Ellipsis;
+    s.box_style.misc_mut().text_overflow = TextOverflow::Ellipsis;
     s.box_style.ext.get_or_insert_with(Default::default).text_overflow_str = Some(format!("{LAM}{ALEF}"));
     let tree = layout(&Node::element(1, "div", s, vec![Node::text(2, "abcdefghijklmnop")]), &mut Shaper::default());
     let cells: Vec<(String, f32)> = tree.nodes.iter().flat_map(|n| &n.lines).flat_map(|l| &l.items).filter_map(|i| match i {

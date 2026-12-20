@@ -11,7 +11,7 @@ use crate::prop_id::PropId;
 use crate::shorthand::{ident_in, trim};
 use crate::style::{BoxStyle, ComputedStyle, Display, InheritedStyle};
 use crate::tokenizer::Token;
-use crate::values::{comp_function, split_commas, split_components, LengthCtx};
+use crate::values::{comp_function, split_commas, components, split_components, LengthCtx};
 
 const TEMPLATES: [PropId; 2] = [PropId::GridTemplateColumns, PropId::GridTemplateRows];
 
@@ -70,7 +70,7 @@ pub(crate) fn parse_subgrid_line_list(v: &[Token]) -> Option<SubgridLineList> {
             let n = crate::calc::parse_integer(count, &LengthCtx::default())?;
             Some(u32::try_from(n).ok().filter(|n| *n >= 1)?)
         };
-        let groups = split_components(list).into_iter().map(parse_line_names).collect::<Option<Vec<_>>>()?;
+        let groups = components(list).map(parse_line_names).collect::<Option<Vec<_>>>()?;
         if groups.is_empty() {
             return None;
         }
@@ -170,13 +170,13 @@ fn lane_axis(b: &BoxStyle) -> Option<u8> {
         Some("row") => return Some(1),
         _ => {}
     }
-    let cols = !b.grid_template_columns.is_empty() || ext.extra(PropId::GridTemplateColumns).is_some();
-    let rows = !b.grid_template_rows.is_empty() || ext.extra(PropId::GridTemplateRows).is_some();
+    let cols = !b.grid.grid_template_columns.is_empty() || ext.extra(PropId::GridTemplateColumns).is_some();
+    let rows = !b.grid.grid_template_rows.is_empty() || ext.extra(PropId::GridTemplateRows).is_some();
     Some(u8::from(!cols && rows))
 }
 
 /// The grid context the children of `parent` take part in.
-fn grid_context(parent: &ComputedStyle) -> Option<GridContext> {
+pub(crate) fn grid_context(parent: &ComputedStyle) -> Option<GridContext> {
     let b = &parent.box_style;
     match b.display {
         Display::Grid | Display::InlineGrid => {
@@ -217,7 +217,7 @@ pub(crate) fn finish_subgrid(b: &mut BoxStyle, parent: &ComputedStyle, own: &Inh
     {
         return;
     }
-    let shared = ctx.filter(|_| !out_of_flow && !b.is_query_container() && !independent(b));
+    let shared = ctx.filter(|_| !out_of_flow && !b.is_size_container() && !independent(b));
     let own_lanes = lane_axis(b);
     let vertical = own.writing_space().inline_is_y();
     let Some(ext) = b.ext.as_mut() else { return };

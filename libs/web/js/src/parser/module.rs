@@ -16,9 +16,14 @@ struct ModuleItems {
 }
 
 pub fn parse_module(src: &str, atoms: &mut AtomTable) -> PResult<ParsedModule> {
+    parse_module_with_lazy(src, atoms, true)
+}
+
+pub fn parse_module_with_lazy(src: &str, atoms: &mut AtomTable, lazy: bool) -> PResult<ParsedModule> {
     let mut p = Parser::new_with_mode(src, atoms, true, false)?;
+    let mode = if lazy { Mode::Full } else { Mode::Eager };
     p.in_module = true;
-    p.funcs.push(FnCtx { strict: true, is_async: true, is_module_top: true, ..Default::default() });
+    p.funcs.push(FnCtx { mode, strict: true, is_async: true, is_module_top: true, ..Default::default() });
     let mut items = ModuleItems::default();
     let mut body = Vec::new();
     while p.tok.tok != Tok::Eof {
@@ -43,12 +48,17 @@ pub fn parse_module(src: &str, atoms: &mut AtomTable) -> PResult<ParsedModule> {
         }
     }
     let ctx = p.funcs.pop().unwrap();
+    if lazy && ctx.uses.has_direct_eval && p.has_skipped_since(0) {
+        drop(p);
+        return parse_module_with_lazy(src, atoms, false);
+    }
     let root = p.ast.add_func(FuncNode {
         class_initializer: false, is_async: ctx.saw_tla, is_generator: false, name: None,
-        params: Vec::new(), body, kind: FuncKind::Module, strict: true, var_names: ctx.var_names,
-        uses_arguments: false, param_has_direct_eval: false, body_has_direct_eval: ctx.has_direct_eval,
-        captures_receiver: ctx.captures_receiver, implicit_super: false, line: 1,
+        code: FuncCode::new(Vec::new(), body, ctx.var_names), source: None, kind: FuncKind::Module, strict: true,
+        uses_arguments: false, forwards_arguments: false, param_has_direct_eval: false, body_has_direct_eval: ctx.uses.has_direct_eval,
+        captures_receiver: ctx.uses.captures_receiver, implicit_super: false, line: 1,
     });
+    p.check_function(root, 0, true, &items.imports, None)?;
     Ok(ParsedModule {
         ast: p.ast,
         root,
@@ -221,7 +231,7 @@ impl Parser<'_> {
                 self.expect_kw(Kw::Function)?;
                 let star = self.eat_p(P::Star)?;
                 let name = if self.is_p(P::LParen) { None } else { Some(self.ident()?) };
-                let f = self.function_flags(name, FuncKind::Normal, false, is_async, star, line, start)?;
+                let f = self.function_flags(name, FuncKind::Normal, Form::Declaration, is_async, star, line, start)?;
                 (Stmt::FuncDecl(f), name.unwrap_or(Atom::STAR_DEFAULT))
             } else if self.eat_kw(Kw::Class)? || self.is_p(P::At) {
                 let decs = if self.is_p(P::At) {

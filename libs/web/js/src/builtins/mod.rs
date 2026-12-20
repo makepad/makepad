@@ -35,10 +35,11 @@ pub(crate) mod iterator_helpers;
 mod iterator_more;
 mod iterator_zip;
 pub(crate) mod json;
-mod math;
+pub(crate) mod in_place;
+pub(crate) mod math;
 mod set_methods;
 pub(crate) mod promise;
-mod normalize;
+pub(crate) mod normalize;
 mod number;
 pub(crate) mod object;
 pub(crate) mod regexp;
@@ -121,6 +122,28 @@ pub(crate) fn species(vm: &mut Vm, ctor: ObjId) {
     getter(vm, ctor, Atom::SYM_SPECIES, "get [Symbol.species]", |_, this, _| Ok(this));
 }
 
+/// The override in `SpeciesConstructor`, or `None` to use the intrinsic.
+/// Callers keep a returned constructor rooted across subsequent user code.
+fn species_override(
+    cx: &mut JsContext,
+    ctor: JsValue,
+    invalid_ctor: &str,
+    invalid_species: &str,
+) -> JsResult<Option<JsValue>> {
+    if ctor.is_undefined() {
+        return Ok(None);
+    }
+    let Some(c) = ctor.as_obj() else { return Err(cx.vm.type_error(invalid_ctor)) };
+    let value = cx.get_prop(c, Atom::SYM_SPECIES, ctor)?;
+    if value.is_nullish() {
+        Ok(None)
+    } else if cx.is_constructor(value) {
+        Ok(Some(value))
+    } else {
+        Err(cx.vm.type_error(invalid_species))
+    }
+}
+
 /// Argument `i`, or `undefined` when the caller passed fewer.
 #[inline]
 pub(crate) fn arg(args: &[JsValue], i: usize) -> JsValue {
@@ -135,6 +158,13 @@ pub(crate) fn relative_index(cx: &mut JsContext<'_>, v: JsValue, len: usize, def
     }
     let n = cx.to_integer(v)?;
     Ok(if n < 0.0 { (len as f64 + n).max(0.0) as usize } else { n.min(len as f64) as usize })
+}
+
+/// Slice arguments are coerced left to right against the original length.
+fn slice_range(cx: &mut JsContext, args: &[JsValue], len: usize) -> JsResult<std::ops::Range<usize>> {
+    let start = relative_index(cx, arg(args, 0), len, 0)?;
+    let end = relative_index(cx, arg(args, 1), len, len)?;
+    Ok(start..end)
 }
 
 /// The elements of an array-like value (`apply`, `Array.from`).

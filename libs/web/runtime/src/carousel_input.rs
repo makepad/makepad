@@ -77,7 +77,7 @@ impl PageSession {
             CarouselTarget::ElementMarker { target: item, .. } => {
                 let Some(index) = marker_index(carousel, target) else { return };
                 let (block, inline) = boxes.markers[index].snap;
-                crate::cssom_runtime::scroll_node_into_view(&mut self.host, item, block, inline, true, false, false);
+                crate::cssom_runtime::scroll_node_into_view(&mut self.host, item, block, inline, true, Some(false), false);
                 self.carousel_pin(target, is_root, index);
                 self.host.input.focus_nav_start = Some((item, true));
             }
@@ -147,12 +147,14 @@ impl PageSession {
             return false;
         }
         let Some(index) = marker_index(carousel, target) else { return false };
-        let rtl = self.host.styles.elements.get(&target.scroller()).is_some_and(|s| s.inherited.direction == Direction::Rtl);
+        let flow = self.host.styles.elements.get(&target.scroller()).map(|s| s.inherited.writing_space()).unwrap_or_default();
+        // Whether the physical axes run to the left and up.
+        let (inline, block) = (flow.mode.is_inline_reversed(flow.dir), flow.mode.is_block_rtl());
+        let (left, up) = if flow.inline_is_y() { (block, inline) } else { (inline, false) };
         let next = match key {
-            "ArrowRight" if !rtl => index + 1,
-            "ArrowLeft" if rtl => index + 1,
-            "ArrowDown" => index + 1,
-            "ArrowLeft" | "ArrowRight" | "ArrowUp" => index.wrapping_sub(1),
+            "ArrowRight" | "ArrowLeft" if (key == "ArrowLeft") == left => index + 1,
+            "ArrowDown" | "ArrowUp" if (key == "ArrowUp") == up => index + 1,
+            "ArrowLeft" | "ArrowRight" | "ArrowUp" | "ArrowDown" => index.wrapping_sub(1),
             "Home" => 0,
             "End" => boxes.markers.len().saturating_sub(1),
             _ => return false,

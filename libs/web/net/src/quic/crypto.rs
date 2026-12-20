@@ -90,7 +90,11 @@ impl PacketKeys {
     }
     fn with_hp(secret: HashBuf, suite: Suite, hp: HeaderKey) -> Self {
         let cipher = match suite {
-            Suite::Aes128 => Cipher::Aes(Aes128Gcm::new(&label(suite, &secret, "quic key"))),
+            Suite::Aes128 => {
+                let mut aead = Aes128Gcm::new(&label(suite, &secret, "quic key"));
+                if let Some(backend) = makepad_network::makepad_os_tls::aes128_gcm_backend() { aead.set_backend(backend); }
+                Cipher::Aes(aead)
+            }
             Suite::Aes256 => Cipher::Aes256(Aes256Gcm::new(&label(suite, &secret, "quic key"))),
             Suite::ChaCha20 => Cipher::ChaCha(ChaCha20Poly1305::new(&label(suite, &secret, "quic key"))),
         };

@@ -7,15 +7,17 @@
 //! compute storage buffer), is bound through a view buffer holding that range. View buffers
 //! are charged to the origin's VRAM quota and evicted when unused.
 
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
+use std::ops::Range;
 
-use makepad_hal::types::{buffer_kind, HalSamplerDesc, Id as HalId};
+use makepad_hal::types::{buffer_kind, format, usage, HalSamplerDesc, Id as HalId, TextureCopyParams};
 use makepad_web_types::{
-    GpuBufferId, GpuBufferUsage, GpuError, GpuLimits, GpuResourceBinding, GpuSamplerDesc,
-    GpuTextureId, GpuTextureUsage,
+    GpuAddressMode, GpuFilterMode, GpuBufferId, GpuBufferUsage, GpuError, GpuLimits, GpuResourceBinding, GpuSamplerDesc,
+    GpuTextureDimension, GpuTextureId, GpuTextureUsage, GpuTextureViewDimension,
 };
 
-use crate::bind_layout::{BindKey, ComputeBindLayout, RenderBindLayout, MAX_DRAW_UBOS};
+use crate::bind_layout::{BindKey, ComputeBindLayout, RenderBindLayout, ViewCount, MAX_DRAW_UBOS};
 use crate::buffer::{map_buffer_kind, BufferEntry};
 use crate::hal_session::HalSession;
 use crate::pipeline::map_sampler_desc;
@@ -26,14 +28,25 @@ use crate::texture::TextureEntry;
 /// does not bind (an application cycling through ranges re-makes views, it never fails).
 const MAX_CACHED_VIEWS: usize = 16;
 
-/// The HAL resources of one draw.
+/// Draws index the append-only lists of their pass. Inline blocks borrow the
+/// recorded commands unless the backend adds or patches shader data.
+#[derive(Default)]
+pub struct PassBindings<'cmd> {
+    pub textures: Vec<HalId>,
+    pub texture_mips: Vec<[u32; 2]>,
+    pub storage: Vec<HalId>,
+    pub samplers: Vec<HalSamplerDesc>,
+    pub inline_uniforms: Vec<(u32, Cow<'cmd, [u8]>)>,
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct DrawBinds {
     pub ubufs: [HalId; MAX_DRAW_UBOS],
-    pub textures: Vec<HalId>,
-    pub storage: Vec<HalId>,
-    pub samplers: Vec<HalSamplerDesc>,
-    pub inline_uniforms: Vec<(u32, Vec<u8>)>,
+    pub textures: Range<usize>,
+    pub texture_mips: Range<usize>,
+    pub storage: Range<usize>,
+    pub samplers: Range<usize>,
+    pub inline_uniforms: Range<usize>,
 }
 
 /// The HAL resources and params of one dispatch.
@@ -55,7 +68,6 @@ pub struct CopyBack {
 }
 
 /// The VRAM quota view buffers are charged to: their device's origin.
-#[derive(Clone)]
 pub struct ViewCharge {
     pub quota: QuotaTracker,
     pub origin: String,
@@ -64,6 +76,7 @@ pub struct ViewCharge {
 
 /// A view refresh a compute pass holds back until the segment that reads it runs.
 pub enum Refresh {
+    Texture { src: HalId, dst: HalId, params: TextureCopyParams },
     Upload(HalId, Vec<u8>),
     Copy { src: HalId, dst: HalId, offset: u64, len: u64 },
 }
@@ -71,9 +84,14 @@ pub enum Refresh {
 /// The views of one pass. A view of a buffer the GPU may write (storage usage) is copied
 /// once per pass (per compute segment); others when their buffer's generation moved. A
 /// render pass refreshes views at once; a compute pass defers refreshes to their segment.
-pub struct PassViews {
-    charge: ViewCharge,
+pub struct PassViews<'a> {
+    pub(crate) charge: &'a ViewCharge,
     refreshed: HashSet<HalId>,
+    images: Vec<(HalId, u64)>,
+    volumes: HashMap<(GpuTextureId, u32), HalId>,
+    sampled: HashMap<(GpuTextureId, u32, u32, [u32; 2], u16, u32), HalId>,
+    refreshed_images: HashSet<HalId>,
+    pub(crate) written_images: HashSet<HalId>,
     /// Views bound during the pass: never evicted while it runs.
     used: HashSet<HalId>,
     /// Writable views whose copy-back the current segment queued.
@@ -84,12 +102,17 @@ pub struct PassViews {
     refreshes: Option<Vec<Refresh>>,
 }
 
-impl PassViews {
+impl<'a> PassViews<'a> {
     /// Views of a render pass.
-    pub fn immediate(charge: ViewCharge) -> Self {
+    pub fn immediate(charge: &'a ViewCharge) -> Self {
         Self {
             charge,
             refreshed: HashSet::new(),
+            images: Vec::new(),
+            volumes: HashMap::new(),
+            sampled: HashMap::new(),
+            refreshed_images: HashSet::new(),
+            written_images: HashSet::new(),
             used: HashSet::new(),
             queued: HashSet::new(),
             written: HashSet::new(),
@@ -105,7 +128,7 @@ impl PassViews {
     }
 
     /// Views of a compute pass, whose refreshes run with their segment.
-    pub fn deferred(charge: ViewCharge) -> Self {
+    pub fn deferred(charge: &'a ViewCharge) -> Self {
         Self { refreshes: Some(Vec::new()), ..Self::immediate(charge) }
     }
 
@@ -142,6 +165,8 @@ impl PassViews {
     /// is refreshed again before it is read.
     pub fn end_segment(&mut self) -> (Vec<Refresh>, Vec<CopyBack>) {
         self.refreshed.clear();
+        self.refreshed_images.clear();
+        self.written_images.clear();
         self.queued.clear();
         self.written.clear();
         let refreshes = self.refreshes.as_mut().map(std::mem::take).unwrap_or_default();
@@ -177,6 +202,53 @@ fn is_storage(b: &GpuResourceBinding) -> bool {
 fn is_texture(b: &GpuResourceBinding) -> bool {
     matches!(b, GpuResourceBinding::Texture { .. })
 }
+
+fn view_count(bindings: &[GpuResourceBinding], key: BindKey, count: ViewCount) -> BindingResult<u32> {
+    let Some(GpuResourceBinding::Texture { mip_count, layer_count, dimension, .. }) = find(bindings, key, is_texture) else {
+        return Err(unbound("texture", key));
+    };
+    Ok(match count {
+        ViewCount::Levels => *mip_count,
+        // A cube array counts cubes, a view descriptor counts faces.
+        ViewCount::Layers if *dimension == GpuTextureViewDimension::CubeArray => layer_count / 6,
+        ViewCount::Layers => *layer_count,
+    })
+}
+
+#[test]
+fn dispatch_counts_follow_the_bound_view_without_an_image_descriptor() {
+    use makepad_web_gpu_shader::{ShaderCompileLimits, ShaderTargetDialect};
+    use makepad_web_types::{GpuComputePipelineDesc, GpuShaderId, GpuTextureViewDimension};
+    let src = "@group(0) @binding(1) var view_tex: texture_cube_array<f32>;
+        @group(0) @binding(2) var<storage, read_write> dst: array<u32>;
+        @compute @workgroup_size(1) fn main() {
+            dst[0] = textureNumLayers(view_tex) + textureNumLevels(view_tex);
+            dst[1] = textureNumLayers(view_tex);
+        }";
+    let desc = GpuComputePipelineDesc {
+        shader: GpuShaderId(1), entry_point: "main".into(), constants: Vec::new(), label: None,
+    };
+    let bound = [GpuResourceBinding::Texture {
+        sampled_format: None,
+        group: 0, binding: 1, texture: GpuTextureId(1), base_mip: 2, mip_count: 3,
+        base_layer: 1, layer_count: 12, dimension: GpuTextureViewDimension::CubeArray,
+    }];
+    for dialect in [ShaderTargetDialect::SpirV, ShaderTargetDialect::Msl, ShaderTargetDialect::Hlsl] {
+        let prog = crate::bind_layout::wgsl_compute_program(src, &desc, dialect, &ShaderCompileLimits::DEFAULT).unwrap();
+        let slots = &prog.layout.view_counts;
+        assert!(prog.layout.sampled.is_empty());
+        assert_eq!(slots.len(), 2);
+        assert_ne!(slots[0].2, slots[1].2);
+        assert_eq!(prog.layout.buffers[0].key, (0, 2));
+        for &(key, count, offset) in slots {
+            assert_ne!(prog.layout.buffers[0].words_offset, Some(offset));
+            assert!(offset + 4 <= prog.compute_desc.push_size);
+            let expected = match count { ViewCount::Layers => 2, ViewCount::Levels => 3 };
+            assert_eq!(view_count(&bound, key, count).unwrap(), expected);
+            assert!(view_count(&[], key, count).is_err());
+        }
+    }
+}
 fn is_sampler(b: &GpuResourceBinding) -> bool {
     matches!(b, GpuResourceBinding::Sampler { .. })
 }
@@ -187,12 +259,11 @@ fn unbound(what: &str, key: BindKey) -> GpuError {
 
 /// Checks that every buffer and texture a `SetBindings` names exists, and returns the
 /// textures it samples (to zero-initialize before the pass reads them).
-pub fn validate_bindings(
-    bindings: &[GpuResourceBinding],
+pub fn validate_bindings<'a>(
+    bindings: &'a [GpuResourceBinding],
     buffers: &HashMap<GpuBufferId, BufferEntry>,
     textures: &HashMap<GpuTextureId, TextureEntry>,
-) -> BindingResult<Vec<GpuTextureId>> {
-    let mut sampled = Vec::new();
+) -> BindingResult<impl Iterator<Item = GpuTextureId> + 'a> {
     for b in bindings {
         match b {
             GpuResourceBinding::UniformBuffer { buffer, .. } | GpuResourceBinding::StorageBuffer { buffer, .. } => {
@@ -204,12 +275,14 @@ pub fn validate_bindings(
                 if !textures.contains_key(texture) {
                     return Err(GpuError::Validation("unknown sampled texture".into()));
                 }
-                sampled.push(*texture);
             }
             _ => {}
         }
     }
-    Ok(sampled)
+    Ok(bindings.iter().filter_map(|b| match b {
+        GpuResourceBinding::Texture { texture, .. } => Some(*texture),
+        _ => None,
+    }))
 }
 
 /// The bound length of `[offset, offset + size)` of `e`, validated against its size.
@@ -259,7 +332,7 @@ fn new_view(session: &mut HalSession, e: &mut BufferEntry, views: &PassViews, le
     if e.views.len() >= MAX_CACHED_VIEWS {
         evict_unused(session, e, views);
     }
-    let c = &views.charge;
+    let c = views.charge;
     if c.quota.reserve_vram_only(&c.origin, padded, c.limits).is_err() {
         evict_unused(session, e, views);
         c.quota.reserve_vram_only(&c.origin, padded, c.limits)?;
@@ -403,15 +476,27 @@ fn texture_hal(textures: &HashMap<GpuTextureId, TextureEntry>, b: Option<&GpuRes
 }
 
 /// The HAL resources a draw of a pipeline with `layout` binds from `bindings`.
-pub fn render_binds(
+pub fn render_binds<'cmd>(
+    out: &mut PassBindings<'cmd>,
     session: &mut HalSession,
     layout: Option<&RenderBindLayout>,
-    bindings: &[GpuResourceBinding],
+    is_webgl: bool,
+    bindings: &'cmd [GpuResourceBinding],
     buffers: &mut HashMap<GpuBufferId, BufferEntry>,
     textures: &HashMap<GpuTextureId, TextureEntry>,
     views: &mut PassViews,
 ) -> BindingResult<DrawBinds> {
-    let mut out = DrawBinds { ubufs: [HalId::NONE; MAX_DRAW_UBOS], ..Default::default() };
+    let mut ubufs = [HalId::NONE; MAX_DRAW_UBOS];
+    let (tex, mips) = (out.textures.len(), out.texture_mips.len());
+    let (storage, samplers, inline) = (out.storage.len(), out.samplers.len(), out.inline_uniforms.len());
+    let ranges = |data: &PassBindings<'_>, ubufs| DrawBinds {
+        ubufs,
+        textures: tex..data.textures.len(),
+        texture_mips: mips..data.texture_mips.len(),
+        storage: storage..data.storage.len(),
+        samplers: samplers..data.samplers.len(),
+        inline_uniforms: inline..data.inline_uniforms.len(),
+    };
     let Some(layout) = layout else {
         // Precompiled shaders bind in order.
         let mut ubo = 0;
@@ -423,7 +508,7 @@ pub fn render_binds(
                     )));
                 }
                 GpuResourceBinding::UniformBuffer { buffer, offset, size, .. } => {
-                    out.ubufs[ubo] = buffer_view(session, buffers, views, *buffer, *offset, *size, buffer_kind::UNIFORM, false)?.0;
+                    ubufs[ubo] = buffer_view(session, buffers, views, *buffer, *offset, *size, buffer_kind::UNIFORM, false)?.0;
                     ubo += 1;
                 }
                 GpuResourceBinding::StorageBuffer { buffer, offset, size, .. } => {
@@ -431,29 +516,35 @@ pub fn render_binds(
                 }
                 GpuResourceBinding::Texture { .. } => out.textures.push(texture_hal(textures, Some(b))),
                 GpuResourceBinding::Sampler { .. } => out.samplers.push(sampler_or_default(Some(b))),
-                GpuResourceBinding::InlineUniforms { slot, bytes } => out.inline_uniforms.push((*slot, bytes.clone())),
+                GpuResourceBinding::InlineUniforms { slot, bytes } => out.inline_uniforms.push((*slot, Cow::Borrowed(bytes))),
             }
         }
-        return Ok(out);
+        return Ok(ranges(out, ubufs));
     };
     for (i, key) in layout.ubos.iter().enumerate() {
         match find(bindings, *key, is_ubo) {
             Some(GpuResourceBinding::UniformBuffer { buffer, offset, size, .. }) => {
                 let (view, len) = buffer_view(session, buffers, views, *buffer, *offset, *size, buffer_kind::UNIFORM, false)?;
                 check_ubo_len(*key, len, layout.ubo_min.get(i).copied().unwrap_or(0))?;
-                out.ubufs[i] = view;
+                ubufs[i] = view;
             }
             _ if layout.strict => return Err(unbound("uniform buffer", *key)),
             _ => {}
         }
     }
     let mut words = vec![0u32; layout.bounds_words as usize];
+    for &(key, count, field) in &layout.view_counts {
+        words[field as usize] = view_count(bindings, key, count)?;
+    }
     for (i, (key, field)) in layout.storage.iter().enumerate() {
         let Some(GpuResourceBinding::StorageBuffer { buffer, offset, size, read_only, .. }) = find(bindings, *key, is_storage) else {
             return Err(unbound("storage buffer", *key));
         };
         // A range the shader writes binds through a view copied back after the pass.
-        let writable = !*read_only && layout.storage_writable.get(i).copied().unwrap_or(false);
+        let writable = layout.storage_writable.get(i).copied().unwrap_or(false);
+        if writable && *read_only {
+            return Err(GpuError::Validation("writable shader storage requires a writable binding".into()));
+        }
         let (view, len) = buffer_view(session, buffers, views, *buffer, *offset, *size, buffer_kind::STORAGE, writable)?;
         out.storage.push(view);
         if let Some(w) = field.and_then(|f| words.get_mut(f as usize)) {
@@ -463,12 +554,50 @@ pub fn render_binds(
     if !words.is_empty() {
         let mut bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
         bytes.resize(bytes.len().div_ceil(16) * 16, 0);
-        out.inline_uniforms.push((0, bytes));
+        out.inline_uniforms.push((0, Cow::Owned(bytes)));
     }
+    let native_mips = matches!(session.info().backend, makepad_hal::types::backend_id::METAL | makepad_hal::types::backend_id::VULKAN);
+    let mut volumes = Vec::new();
     for key in &layout.textures {
         let b = find(bindings, *key, is_texture);
         if b.is_none() && layout.strict {
             return Err(unbound("texture", *key));
+        }
+        if is_webgl && session.info().dialect == makepad_hal::types::dialect::SPIRV {
+            if let Some(GpuResourceBinding::Texture { texture, base_mip, .. }) = b {
+                let t = textures.get(texture).ok_or_else(|| GpuError::Validation("unknown texture".into()))?;
+                if let Some(id) = t.sampled_slices(*base_mip)? {
+                    let Some(GpuResourceBinding::Sampler { sampler, .. }) = find(bindings, *key, is_sampler) else {
+                        return Err(unbound("volume sampler", *key));
+                    };
+                    let depth = t.mip_slices(*base_mip);
+                    if t.desc.mip_level_count > base_mip + 1 && sampler.lod_max_clamp >= 0.5
+                        || depth > 1 && (sampler.min_filter != GpuFilterMode::Nearest || sampler.mag_filter != GpuFilterMode::Nearest)
+                    {
+                        return Err(GpuError::Unsupported("filtered or mipmapped volume sampling".into()));
+                    }
+                    let wrap = match sampler.address_mode_w {
+                        GpuAddressMode::ClampToEdge => 0.0, GpuAddressMode::Repeat => 1.0, GpuAddressMode::MirrorRepeat => 2.0,
+                    };
+                    volumes.push([depth as f32, wrap, 0.0, 0.0]);
+                    out.textures.push(id);
+                    continue;
+                }
+            }
+        }
+        if let Some(binding) = b {
+            if let Some(id) = views.sampled_image(session, textures, binding, native_mips)? {
+                out.textures.push(id);
+                continue;
+            }
+        }
+        if native_mips {
+            if let Some(GpuResourceBinding::Texture { texture, base_mip, mip_count, .. }) = b {
+                if textures.get(texture).is_some_and(|t| *base_mip != 0 || *mip_count < t.desc.mip_level_count) {
+                    out.texture_mips.resize(mips + (out.textures.len() - tex), [0; 2]);
+                    out.texture_mips.push([*base_mip, *mip_count]);
+                }
+            }
         }
         out.textures.push(texture_hal(textures, b));
     }
@@ -477,16 +606,100 @@ pub fn render_binds(
         if let (None, Some(k), true) = (b, key, layout.strict) {
             return Err(unbound("sampler", *k));
         }
+        if is_webgl && !native_mips {
+            if let (Some(GpuResourceBinding::Sampler { sampler, .. }), Some(GpuResourceBinding::Texture { base_mip, sampled_format: None, .. })) =
+                (b, key.and_then(|k| find(bindings, k, is_texture))) {
+                let mut sampler = sampler.clone();
+                sampler.lod_min_clamp += *base_mip as f32;
+                sampler.lod_max_clamp += *base_mip as f32;
+                out.samplers.push(map_sampler_desc(&sampler));
+                continue;
+            }
+        }
         out.samplers.push(sampler_or_default(b));
     }
     for b in bindings {
         if let GpuResourceBinding::InlineUniforms { slot, bytes } = b {
-            if !out.inline_uniforms.iter().any(|(s, _)| s == slot) {
-                out.inline_uniforms.push((*slot, bytes.clone()));
+            if !out.inline_uniforms[inline..].iter().any(|(s, _)| s == slot) {
+                out.inline_uniforms.push((*slot, Cow::Borrowed(bytes)));
             }
         }
     }
-    Ok(out)
+    if !volumes.is_empty() {
+        let Some((_, block)) = out.inline_uniforms[inline..].iter_mut().find(|(slot, _)| *slot == 0) else {
+            return Err(GpuError::Validation("volume sampling needs WebGL uniforms".into()));
+        };
+        let block = block.to_mut();
+        for view in volumes {
+            for n in view { block.extend_from_slice(&n.to_le_bytes()); }
+        }
+    }
+    Ok(ranges(out, ubufs))
+}
+
+#[test]
+fn webgl_draw_binding_ranges_follow_each_set() {
+    use crate::hal_session::{HalBackendMode, HalHost};
+    use makepad_web_types::GpuTextureDesc;
+    let host = HalHost::new(HalBackendMode::Auto);
+    let mut session = host.open_session().unwrap();
+    let charge = ViewCharge { quota: QuotaTracker::new(), origin: String::new(), limits: GpuLimits::DEFAULT };
+    let mut views = PassViews::immediate(&charge);
+    let mut buffers = HashMap::new();
+    let id = GpuTextureId(1);
+    let hal_id = HalId::new(1, 1);
+    let textures = HashMap::from([(id, TextureEntry::new(hal_id, format::RGBA8, GpuTextureDesc {
+        width: 4, height: 4, mip_level_count: 2, ..Default::default()
+    }, 80))]);
+    let layout = RenderBindLayout { textures: vec![(0, 0), (0, 1)], samplers: vec![None], ..Default::default() };
+    let bindings = |byte, base_mip| [
+        GpuResourceBinding::InlineUniforms { slot: 0, bytes: vec![byte; 256] },
+        GpuResourceBinding::Texture {
+            group: 0, binding: 1, texture: id, sampled_format: None, dimension: GpuTextureViewDimension::D2,
+            base_mip, mip_count: 2 - base_mip, base_layer: 0, layer_count: 1,
+        },
+    ];
+    let sets = [bindings(5, 0), bindings(9, 1)];
+    let start = std::time::Instant::now();
+    for _ in 0..128 {
+        let mut pass = PassBindings::default();
+        let mut draws = Vec::with_capacity(64);
+        for i in 0..64 {
+            let set = &sets[i % 2];
+            assert!(validate_bindings(set, &buffers, &textures).unwrap().eq([id]));
+            draws.push(render_binds(&mut pass, &mut session, Some(&layout), true, set, &mut buffers, &textures, &mut views).unwrap());
+        }
+        std::hint::black_box((&draws, &pass));
+    }
+    println!("8192 binding sets: {:?}", start.elapsed());
+
+    let mut pass = PassBindings::default();
+    for i in 0..8192 {
+        render_binds(&mut pass, &mut session, Some(&layout), true, &sets[i % 2], &mut buffers, &textures, &mut views).unwrap();
+    }
+    assert_eq!(pass.samplers.len(), 8192);
+    assert_eq!(pass.textures.len(), 16384);
+    assert_eq!(pass.inline_uniforms.len(), 8192);
+    for (i, (slot, bytes)) in pass.inline_uniforms.iter().enumerate() {
+        let GpuResourceBinding::InlineUniforms { bytes: source, .. } = &sets[i % 2][0] else { unreachable!() };
+        assert_eq!((*slot, bytes.as_ptr()), (0, source.as_ptr()));
+        assert_eq!(pass.textures[i * 2..][..2], [HalId::NONE, hal_id]);
+    }
+    if matches!(session.info().backend, makepad_hal::types::backend_id::METAL | makepad_hal::types::backend_id::VULKAN) {
+        assert_eq!(pass.texture_mips.len(), 8192);
+        assert!(pass.texture_mips.chunks_exact(2).all(|p| p == [[0, 0], [1, 1]]));
+    }
+    for (i, set) in sets.iter().enumerate() {
+        let b = render_binds(&mut pass, &mut session, Some(&layout), true, set, &mut buffers, &textures, &mut views).unwrap();
+        let GpuResourceBinding::InlineUniforms { bytes, .. } = &set[0] else { unreachable!() };
+        assert_eq!(b.inline_uniforms, 8192 + i..8193 + i);
+        assert_eq!(pass.inline_uniforms[b.inline_uniforms][0].1.as_ptr(), bytes.as_ptr());
+        assert_eq!(b.samplers, 8192 + i..8193 + i);
+        assert_eq!(pass.textures[b.textures], [HalId::NONE, hal_id]);
+        if matches!(session.info().backend, makepad_hal::types::backend_id::METAL | makepad_hal::types::backend_id::VULKAN) {
+            assert_eq!(b.texture_mips, 8192..8192 + 2 * i);
+        }
+    }
 }
 
 /// One buffer a dispatch binds: the bound range and how the kernel uses it.
@@ -526,6 +739,202 @@ pub fn kernel_buffers(layout: Option<&ComputeBindLayout>, bindings: &[GpuResourc
                 .ok_or_else(|| unbound("compute buffer", slot.key))
         })
         .collect()
+}
+
+impl PassViews<'_> {
+    /// A HAL descriptor can select mip levels on some backends but not a
+    /// range of layers or a different sRGB encoding. Reuse an exact
+    /// image for such views and copy its bytes once per read segment.
+    fn sampled_image(&mut self, session: &mut HalSession, textures: &HashMap<GpuTextureId, TextureEntry>,
+        binding: &GpuResourceBinding, native_mips: bool) -> BindingResult<Option<HalId>> {
+        let &GpuResourceBinding::Texture {
+            texture, base_mip, mip_count, base_layer, layer_count, sampled_format: Some(view), dimension, ..
+        } = binding else { return Ok(None) };
+        let t = textures.get(&texture).ok_or_else(|| GpuError::Validation("unknown sampled texture".into()))?;
+        let stencil = view == makepad_web_types::GpuTextureFormat::Stencil8 && t.desc.format.has_stencil();
+        // Six layers without `ARRAY` make a cube.
+        let shape = match dimension {
+            GpuTextureViewDimension::D2 | GpuTextureViewDimension::Cube => 0,
+            GpuTextureViewDimension::D2Array | GpuTextureViewDimension::CubeArray => usage::ARRAY,
+            GpuTextureViewDimension::D3 if t.is_native_volume() => usage::VOLUME,
+            _ => return Ok(None),
+        };
+        let format = if stencil {
+            format::R8_UINT
+        } else if t.desc.format == view || t.desc.format.is_depth_stencil() {
+            t.hal_format
+        } else if t.desc.format.linear() == view.linear() {
+            crate::texture::map_texture_format(view)?
+        } else {
+            return Err(GpuError::Validation("incompatible sampled view format".into()));
+        };
+        let volume = shape == usage::VOLUME;
+        let whole = if dimension == GpuTextureViewDimension::D2 {
+            !t.desc.is_array && t.desc.depth_or_array_layers == 1
+        } else {
+            volume || layer_count == t.desc.depth_or_array_layers
+        };
+        if format == t.hal_format && base_layer == 0 && whole
+            && (native_mips || base_mip == 0 && mip_count == t.desc.mip_level_count)
+        {
+            return Ok(None);
+        }
+        if dimension == GpuTextureViewDimension::D2 && layer_count != 1 || layer_count == 0 || mip_count == 0
+            || dimension == GpuTextureViewDimension::Cube && layer_count != 6
+            || !volume && base_layer.checked_add(layer_count).is_none_or(|end| end > t.desc.depth_or_array_layers)
+            || base_mip.checked_add(mip_count).is_none_or(|end| end > t.desc.mip_level_count)
+            || t.desc.dimension != if volume { GpuTextureDimension::D3 } else { GpuTextureDimension::D2 }
+        {
+            return Err(GpuError::Validation("invalid sampled view range".into()));
+        }
+        let key = (texture, base_mip, mip_count, [base_layer, layer_count], shape, format);
+        let id = if let Some(&id) = self.sampled.get(&key) {
+            // Compute cannot write a stencil plane between dispatches.
+            if stencil { return Ok(Some(id)); }
+            id
+        } else {
+            let (w, h) = crate::texture::mip_extent(t.desc.width, t.desc.height, base_mip);
+            let layers = if volume { t.mip_slices(base_mip) } else { layer_count };
+            let id = self.image(session, format, [w, h, layers], mip_count, shape | if format::is_depth(format) { usage::RENDER_TARGET } else { 0 })?;
+            self.sampled.insert(key, id);
+            id
+        };
+        if self.refreshed_images.insert(id) {
+            for mip in 0..mip_count {
+                let (w, h) = crate::texture::mip_extent(t.desc.width, t.desc.height, base_mip + mip);
+                if stencil {
+                    // Sampling a HAL depth/stencil image always selects depth.
+                    // Expose the other plane as unsigned integer texels.
+                    if !session.is_headless() {
+                        let rect = [0, 0, w, h];
+                        let Some((stride, at)) = format::stencil_byte(t.hal_format) else {
+                            return Err(GpuError::Unsupported("missing stencil plane".into()));
+                        };
+                        for layer in 0..layer_count {
+                            let (status, mut data) = crate::texture_copy::readback_subresource(session, t, base_mip + mip, base_layer + layer, rect)?;
+                            if status != makepad_hal::types::readback::NATIVE || data.len() as u64 != u64::from(w) * u64::from(h) * stride as u64 {
+                                return Err(GpuError::Unsupported("incomplete stencil readback".into()));
+                            }
+                            crate::texture_copy::extract_plane(&mut data, stride, at, 1);
+                            session.update_texture(id, mip as u16, rect, layer, &data);
+                        }
+                    }
+                    continue;
+                }
+                let (layers, depth) = if volume { (1, t.mip_slices(base_mip + mip)) } else { (layer_count, 1) };
+                for layer in 0..layers {
+                    let params = TextureCopyParams {
+                        src_mip: base_mip + mip, src_layer: base_layer + layer, src_origin: [0; 3],
+                        dst_mip: mip, dst_layer: layer, dst_origin: [0; 3], extent: [w, h, depth],
+                    };
+                    if let Some(refreshes) = &mut self.refreshes {
+                        refreshes.push(Refresh::Texture { src: t.hal_id, dst: id, params });
+                    } else {
+                        session.copy_texture(t.hal_id, id, params);
+                    }
+                }
+            }
+        }
+        Ok(Some(id))
+    }
+
+    pub(crate) fn image(&mut self, session: &mut HalSession, format: u32, [w, h, layers]: [u32; 3], levels: u32, flags: u16) -> BindingResult<HalId> {
+        let bytes = (0..levels).map(|m| {
+            let layers = if flags & usage::VOLUME != 0 { (layers >> m).max(1) } else { layers };
+            format::level_bytes(format, (w >> m).max(1), (h >> m).max(1)) * u64::from(layers)
+        }).sum();
+        let c = self.charge;
+        c.quota.reserve_texture(&c.origin, bytes, c.limits)?;
+        let id = session.create_texture(usage::SAMPLED | usage::NO_AUTO_MIPS | flags, format, w, h, layers, levels);
+        self.images.push((id, bytes));
+        Ok(id)
+    }
+
+    pub fn release(self, session: &mut HalSession) {
+        for (id, bytes) in self.images {
+            session.destroy_texture(id);
+            self.charge.quota.release_texture(&self.charge.origin, bytes);
+        }
+    }
+
+    /// A compute pass can sample the same read-only volume view many times.
+    /// Pack it once, directly by GPU copies from the backing array slices.
+    fn volume(&mut self, session: &mut HalSession, textures: &HashMap<GpuTextureId, TextureEntry>,
+        binding: &GpuResourceBinding, params: &mut [u8]) -> BindingResult<HalId> {
+        let &GpuResourceBinding::Texture { texture, base_mip, .. } = binding else {
+            return Err(GpuError::Validation("expected volume texture".into()));
+        };
+        let t = textures.get(&texture).ok_or_else(|| GpuError::Validation("unknown volume texture".into()))?;
+        if t.desc.dimension != GpuTextureDimension::D3 || base_mip >= t.desc.mip_level_count {
+            return Err(GpuError::Validation("invalid volume mip".into()));
+        }
+        if format::is_block(t.hal_format) {
+            return Err(GpuError::Unsupported("compute volume load needs an uncompressed texture".into()));
+        }
+        let (w, h) = crate::texture::mip_extent(t.desc.width, t.desc.height, base_mip);
+        let depth = t.mip_slices(base_mip);
+        let max = self.charge.limits.max_texture_dim_2d;
+        let cols = depth.min(max / w);
+        if cols == 0 || depth.div_ceil(cols) > max / h {
+            return Err(GpuError::Unsupported("volume mip exceeds the maximum 2D image extent".into()));
+        }
+        for (dst, v) in params.chunks_exact_mut(4).zip([w, h, depth, cols]) {
+            dst.copy_from_slice(&v.to_le_bytes());
+        }
+        if let Some(&id) = self.volumes.get(&(texture, base_mip)) { return Ok(id); }
+        let (width, height) = (w * cols, h * depth.div_ceil(cols));
+        let id = self.image(session, t.hal_format, [width, height, 1], 1, 0)?;
+        self.volumes.insert((texture, base_mip), id);
+        for z in 0..depth {
+            let sub = t.hal_slice(base_mip, z)?;
+            let (layer, src_z) = sub.layer_z();
+            session.copy_texture(sub.id, id, TextureCopyParams {
+                src_mip: sub.mip, src_layer: layer, src_origin: [0, 0, src_z],
+                dst_mip: 0, dst_layer: 0, dst_origin: [w * (z % cols), h * (z / cols), 0],
+                extent: [w, h, 1],
+            });
+        }
+        Ok(id)
+    }
+}
+
+#[test]
+fn sampled_slices_refresh_per_segment_and_release_their_quota() {
+    use crate::hal_session::{HalBackendMode, HalHost};
+    use makepad_web_types::{GpuTextureDesc, GpuTextureFormat, GpuTextureViewDimension};
+    let mut session = HalHost::new(HalBackendMode::Headless).open_session().unwrap();
+    let charge = ViewCharge {
+        quota: QuotaTracker::new(), origin: String::new(),
+        limits: GpuLimits { max_vram_bytes_per_origin: 80, ..GpuLimits::DEFAULT },
+    };
+    let mut views = PassViews::deferred(&charge);
+    let texture = GpuTextureId(1);
+    let source = session.create_texture(usage::SAMPLED | usage::ARRAY, format::RGBA8, 8, 8, 3, 3);
+    let textures = HashMap::from([(texture, TextureEntry::new(source, format::RGBA8, GpuTextureDesc {
+        width: 8, height: 8, depth_or_array_layers: 3, mip_level_count: 3, is_array: true, ..Default::default()
+    }, 1008))]);
+    let binding = |layer| GpuResourceBinding::Texture {
+        group: 0, binding: 0, texture, sampled_format: Some(GpuTextureFormat::Rgba8UnormSrgb),
+        base_mip: 1, mip_count: 2, base_layer: layer, layer_count: 1, dimension: GpuTextureViewDimension::D2,
+    };
+    let id = views.sampled_image(&mut session, &textures, &binding(2), false).unwrap().unwrap();
+    assert_ne!(id, source);
+    for _ in 0..2 {
+        assert_eq!(views.sampled_image(&mut session, &textures, &binding(2), false).unwrap(), Some(id));
+        let (copies, _) = views.end_segment();
+        assert_eq!(copies.len(), 2);
+        for (mip, copy) in copies.into_iter().enumerate() {
+            let Refresh::Texture { src, dst, params } = copy else { panic!("expected texture copy") };
+            assert_eq!((src, dst), (source, id));
+            assert_eq!((params.src_mip, params.src_layer, params.dst_mip), (mip as u32 + 1, 2, mip as u32));
+            assert_eq!(params.extent, [4 >> mip, 4 >> mip, 1]);
+        }
+    }
+    assert!(matches!(views.sampled_image(&mut session, &textures, &binding(1), false), Err(GpuError::QuotaExceeded(_))));
+    assert_eq!(charge.quota.stats_snapshot("").total_vram_bytes, 80);
+    views.release(&mut session);
+    assert_eq!(charge.quota.stats_snapshot("").total_vram_bytes, 0);
+    session.destroy_texture(source);
 }
 
 /// The HAL resources and params a dispatch of a pipeline with `layout` binds from `bindings`:
@@ -571,11 +980,25 @@ pub fn compute_binds(
         }
         return Ok(out);
     };
-    for (keys, dst) in [(&layout.storage_textures, &mut out.textures), (&layout.sampled, &mut out.sampled)] {
-        for key in keys {
-            let b = find(bindings, *key, is_texture).ok_or_else(|| unbound("compute texture", *key))?;
-            dst.push(texture_hal(textures, Some(b)));
-        }
+    for &(key, count, offset) in &layout.view_counts {
+        let word = out.params.get_mut(offset as usize..offset as usize + 4)
+            .ok_or_else(|| GpuError::Validation("texture view count exceeds dispatch layout".into()))?;
+        word.copy_from_slice(&view_count(bindings, key, count)?.to_le_bytes());
+    }
+    for key in &layout.storage_textures {
+        let b = find(bindings, *key, is_texture).ok_or_else(|| unbound("compute texture", *key))?;
+        out.textures.push(texture_hal(textures, Some(b)));
+    }
+    for key in &layout.sampled {
+        let b = find(bindings, *key, is_texture).ok_or_else(|| unbound("compute texture", *key))?;
+        out.sampled.push(views.sampled_image(session, textures, b, false)?.unwrap_or_else(|| texture_hal(textures, Some(b))));
+    }
+    for &(slot, offset) in &layout.volume_params {
+        let key = layout.sampled[slot];
+        let b = find(bindings, key, is_texture).ok_or_else(|| unbound("compute volume", key))?;
+        let params = out.params.get_mut(offset as usize..offset as usize + 16)
+            .ok_or_else(|| GpuError::Validation("volume parameters exceed dispatch layout".into()))?;
+        out.sampled[slot] = views.volume(session, textures, b, params)?;
     }
     for key in &layout.samplers {
         find(bindings, *key, is_sampler).ok_or_else(|| unbound("compute sampler", *key))?;

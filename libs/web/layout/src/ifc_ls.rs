@@ -18,6 +18,7 @@ fn box_depth(boxes: &[InlineBox], mut idx: usize) -> usize {
 }
 
 pub(crate) fn box_lca(boxes: &[InlineBox], mut a: usize, mut b: usize) -> usize {
+    if a == b { return a; }
     let (mut da, mut db) = (box_depth(boxes, a), box_depth(boxes, b));
     while da > db {
         a = boxes[a].parent;
@@ -220,7 +221,7 @@ impl<'a, 's> Lines<'a, 's> {
             extra.iter().find(|p| matches!(p.kind, PieceKind::Text { start, end, .. } if end > start)
                 || matches!(p.kind, PieceKind::Atomic { .. })).map_or(0.0, |p| p.autospace_before)
         };
-        if !self.segs.fonts.iter().any(|f| f.font.letter_spacing.abs() > EPS) {
+        if self.max_letter_spacing <= EPS {
             return -leading_gap;
         }
         let mut vis_end = extra.len();

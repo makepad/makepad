@@ -1,8 +1,8 @@
 //! Native entry, shared call scratch, and the standalone ABI host helpers.
-use super::{Compiled, RelaxWasmJitModule, MAX_JIT_SLOTS};
+use super::{Compiled, Epoch, RelaxWasmJitModule};
 use crate::stack::{current_native_stack_budget, MIN_COMPILE_STACK_BYTES};
 use makepad_web_wasm::{
-    jit::{jit_operation, JitCallOutcome},
+    jit::{jit_operation, JitCallOutcome, JitFrame},
     *,
 };
 use relax_backend::rir::{Reloc, Sym};
@@ -14,8 +14,11 @@ use std::sync::{
     Arc,
 };
 
+pub(crate) const SUSPEND: u32 = 0x8000_0002;
 pub(crate) const TAIL: u32 = 0x8000_0001;
-const TRAPS: [TrapKind; 12] = [
+// Table indices are u32, so the shared indirect-call helper can distinguish a raw reference.
+pub(crate) const REF_CALL: i64 = -1;
+const TRAPS: [TrapKind; 20] = [
     TrapKind::Unreachable,
     TrapKind::IntDivideByZero,
     TrapKind::IntOverflow,
@@ -28,6 +31,14 @@ const TRAPS: [TrapKind; 12] = [
     TrapKind::CallStackExhausted,
     TrapKind::BudgetExceeded,
     TrapKind::HostException,
+    TrapKind::NullFunction,
+    TrapKind::NullReference,
+    TrapKind::NullStruct,
+    TrapKind::NullArray,
+    TrapKind::NullI31,
+    TrapKind::ArrayOutOfBounds,
+    TrapKind::CastFailure,
+    TrapKind::UncaughtException,
 ];
 pub(crate) fn status(trap: TrapKind) -> u32 {
     TRAPS.iter().position(|t| *t == trap).unwrap() as u32 + 1
@@ -46,6 +57,20 @@ impl Default for JitFuncSlot {
     }
 }
 
+// Only populated by a successful same-instance signature and bounds check.
+// The cache belongs to one activation. Any possible table mutation clears it.
+#[derive(Clone, Copy, Default)]
+#[repr(C)]
+pub(crate) struct IndirectEntry {
+    pub key: u64,
+    pub elem: u64,
+    pub slot: usize,
+    pub need: u64,
+    pub bound: u64,
+}
+
+pub(crate) const CACHE_LEN: usize = 4;
+
 #[repr(C)]
 pub(crate) struct WasmJitCtx {
     pub mem0_base: *mut u8,
@@ -61,6 +86,10 @@ pub(crate) struct WasmJitCtx {
     pub inst_funcs: *const JitFuncSlot,
     pub inst_func_addrs: *const usize,
     pub tail_addr: u64,
+    pub globals_ptr: *const *mut u8,
+    pub entry_ptr: usize,
+    pub resume_pc: usize,
+    pub indirect: [IndirectEntry; CACHE_LEN],
 }
 
 #[cfg(target_pointer_width = "64")]
@@ -81,14 +110,45 @@ const _: () = {
     assert!(offset_of!(WasmJitCtx, inst_funcs) == 72);
     assert!(offset_of!(WasmJitCtx, inst_func_addrs) == 80);
     assert!(offset_of!(WasmJitCtx, tail_addr) == 88);
-    assert!(size_of::<WasmJitCtx>() == 96);
+    assert!(size_of::<IndirectEntry>() == 40);
 };
+
+struct Scratch<T, const N: usize> {
+    local: [T; N],
+    spill: Vec<T>,
+}
+
+impl<T: Copy, const N: usize> Scratch<T, N> {
+    fn new(zero: T) -> Self { Self { local: [zero; N], spill: Vec::new() } }
+    fn ensure(&mut self, len: usize, zero: T) {
+        if len <= self.len() { return; }
+        if self.spill.is_empty() { self.spill.extend_from_slice(&self.local); }
+        self.spill.resize(len, zero);
+    }
+}
+impl<T, const N: usize> std::ops::Deref for Scratch<T, N> {
+    type Target = [T];
+    fn deref(&self) -> &[T] {
+        if self.spill.is_empty() { &self.local } else { &self.spill }
+    }
+}
+impl<T, const N: usize> std::ops::DerefMut for Scratch<T, N> {
+    fn deref_mut(&mut self) -> &mut [T] {
+        if self.spill.is_empty() { &mut self.local } else { &mut self.spill }
+    }
+}
 
 struct Runtime<'a> {
     store: &'a mut WasmStore,
     owner: usize,
+    // The entry guard lives across every nested call. Unlike owner, this
+    // binding stays fixed when a call crosses an instance boundary.
+    entry_owner: usize,
+    entry_epoch: &'a Epoch,
     allow_growth: &'a mut dyn FnMut(usize) -> bool,
-    words: Box<[u64]>,
+    words: Scratch<u64, 64>,
+    globals: Scratch<*mut u8, 8>,
+    pending: Option<JitCallOutcome>,
     panic: Option<Box<dyn Any + Send>>,
 }
 
@@ -142,55 +202,100 @@ fn encode(words: &mut [u64], values: &[Val]) {
     }
 }
 
-fn bind(ctx: &mut WasmJitCtx, rt: &mut Runtime<'_>, owner: usize) {
+fn bind(ctx: &mut WasmJitCtx, rt: &mut Runtime<'_>, owner: usize) -> Result<()> {
     let inst = &rt.store.instances[owner];
+    if rt.owner != owner {
+        ctx.indirect.fill(IndirectEntry::default());
+    }
     rt.owner = owner;
     ctx.inst_func_addrs = inst.funcs.as_ptr();
     ctx.io_words = rt.words.as_mut_ptr();
-    let mem = inst.memories.first().and_then(|&i| rt.store.memories.get_mut(i));
-    (ctx.mem0_base, ctx.mem0_len) = mem
-        .filter(|m| !m.bytes.is_empty())
-        .map_or((std::ptr::null_mut(), 0), |m| (m.bytes.as_mut_ptr(), m.bytes.len() as u64));
+    let types = inst.module.global_types();
+    if inst.globals.len() != types.len() { return Err(TrapKind::HostException.into()); }
+    rt.globals.ensure(types.len(), std::ptr::null_mut());
+    for (i, (&addr, ty)) in inst.globals.iter().zip(types).enumerate() {
+        // Imports may alias. Take a single mutable borrow of each scalar payload.
+        if i < inst.module.imported_globals() {
+            if let Some(first) = inst.globals[..i].iter().position(|&a| a == addr) {
+                if ty.value != types[first].value { return Err(TrapKind::HostException.into()); }
+                rt.globals[i] = rt.globals[first];
+                continue;
+            }
+        }
+        let global = rt.store.globals.get_mut(addr).ok_or(TrapKind::HostException)?;
+        if global.value.ty() != ty.value { return Err(TrapKind::HostException.into()); }
+        rt.globals[i] = match &mut global.value {
+            Val::I32(v) => std::ptr::from_mut(v).cast(),
+            Val::I64(v) => std::ptr::from_mut(v).cast(),
+            Val::F32(v) => std::ptr::from_mut(v).cast(),
+            Val::F64(v) => std::ptr::from_mut(v).cast(),
+            _ => std::ptr::null_mut(),
+        };
+    }
+    ctx.globals_ptr = rt.globals.as_ptr();
+    bind_memory(ctx, rt);
+    Ok(())
 }
 
-fn call_entry(ctx: &mut WasmJitCtx, rt: &mut Runtime<'_>, jit: &RelaxWasmJitModule, code: &Compiled) {
+fn bind_memory(ctx: &mut WasmJitCtx, rt: &mut Runtime<'_>) {
+    let inst = &rt.store.instances[rt.owner];
+    let mem = inst.memories.first().and_then(|&i| rt.store.memories.get_mut(i));
+    // Shared memories are exclusively accessed by synchronized store helpers.
+    // Derive the pointer and bound from the very same exclusive slice.
+    (ctx.mem0_base, ctx.mem0_len) = mem.filter(|m| m.shared().is_none())
+        .map_or((std::ptr::null_mut(), 0), |m| {
+            let bytes: &mut [u8] = &mut m.bytes;
+            (bytes.as_mut_ptr(), bytes.len() as u64)
+        });
+}
+
+fn call_entry(ctx: &mut WasmJitCtx, rt: &mut Runtime<'_>, jit: &Epoch, idx: usize, code: &Compiled) {
     type Entry = relax_backend::host_fn_ptr!(fn(*mut WasmJitCtx) -> u32);
+    jit.before_entry();
     let saved_runtime = ctx.runtime;
     ctx.runtime = std::ptr::from_mut(rt).cast();
     ctx.inst_funcs = jit.slots.as_ptr();
+    ctx.entry_ptr = code.fast.unwrap_or_default();
+    let fuel = ctx.fuel;
     jit.stats.jit_calls.fetch_add(1, Ordering::Relaxed);
     // SAFETY: lower emits this standalone signature for both thunks and io-only bodies. The
-    // borrowed code owns the mapping. The caller checked the frame and scratch requirements.
+    // epoch pins both generations. The caller checked the frame and scratch requirements.
     unsafe {
-        let entry: Entry = std::mem::transmute(code.entry.code.ptr());
+        let entry: Entry = std::mem::transmute(code.entry);
         entry(ctx);
     }
     ctx.runtime = saved_runtime;
+    if ctx.fuel < fuel && jit.cache[idx].kernel.get().is_none() {
+        jit.cache[idx].heat.fetch_add(fuel - ctx.fuel, Ordering::Relaxed);
+    }
 }
 
 pub(super) fn enter(
-    jit: &RelaxWasmJitModule,
+    backend: &RelaxWasmJitModule,
     store: &mut WasmStore,
     owner: usize,
     idx: usize,
+    resume_pc: usize,
     args: &[Val],
     fuel: &mut u64,
     depth_left: usize,
     value_left: usize,
     allow_growth: &mut dyn FnMut(usize) -> bool,
 ) -> Result<JitCallOutcome> {
+    let Some(epoch) = backend.pin() else { return Ok(JitCallOutcome::FallbackToInterpreter); };
+    let jit = &*epoch;
     let Some(instance) = store.instances.get(owner) else { return Err(TrapKind::UndefinedElement.into()) };
     let code = jit.module.defined_funcs().get(idx).ok_or(TrapKind::UndefinedElement)?;
     let attached =
         instance.jit_module().and_then(|module| (module.as_ref() as &dyn Any).downcast_ref::<RelaxWasmJitModule>());
-    if !attached.is_some_and(|module| std::ptr::eq(module, jit))
+    if !attached.is_some_and(|module| std::ptr::eq(module, backend))
         || !Arc::ptr_eq(&instance.module, &jit.module)
         || !store.jit_eligible(owner, idx)
         || instance.funcs.len() != jit.module.imported_funcs() + jit.cache.len()
     {
         return Ok(JitCallOutcome::FallbackToInterpreter);
     }
-    if !args.iter().map(|v| v.ty()).eq(code.ty.params.iter().copied()) {
+    if resume_pc == 0 && !store.matches_arguments(owner, idx, args) {
         return Err(TrapKind::HostException.into());
     }
     if args.iter().any(|v| matches!(v, Val::FuncRef(Some(a)) if *a == usize::MAX)) {
@@ -209,12 +314,25 @@ pub(super) fn enter(
     if !jit.is_cached(idx) && budget < MIN_COMPILE_STACK_BYTES {
         return Ok(JitCallOutcome::FallbackToInterpreter);
     }
-    let Some(compiled) = jit.compiled(idx) else { return Ok(JitCallOutcome::FallbackToInterpreter) };
+    let Some(compiled) = jit.compiled(idx, budget >= MIN_COMPILE_STACK_BYTES) else { return Ok(JitCallOutcome::FallbackToInterpreter) };
     if budget < u64::from(compiled.entry_frame_bytes) {
         return Ok(JitCallOutcome::FallbackToInterpreter);
     }
-    // A validated native frame has at most MAX_JIT_SLOTS operands. Each occupies at most two words.
-    let mut rt = Runtime { store, owner, allow_growth, words: vec![0; MAX_JIT_SLOTS * 2].into(), panic: None };
+    #[cfg(all(target_pointer_width = "64", any(target_os = "linux", target_os = "macos")))]
+    if !crate::guard::prepare(store, owner) { return Ok(JitCallOutcome::FallbackToInterpreter); }
+    let mut rt = Runtime {
+        store, owner, entry_owner: owner, entry_epoch: jit, allow_growth,
+        words: Scratch::new(0), globals: Scratch::new(std::ptr::null_mut()),
+        pending: None, panic: None,
+    };
+    rt.words.ensure(jit.io_words, 0);
+    if resume_pc != 0 {
+        let Some(point) = compiled.resumes.iter().find(|r| r.pc == resume_pc) else {
+            return Ok(JitCallOutcome::FallbackToInterpreter);
+        };
+        if !args.iter().map(|v| v.ty()).eq(point.types.iter().copied()) { return Err(TrapKind::HostException.into()); }
+        rt.words.ensure(args.len() + args.iter().filter(|v| matches!(v, Val::V128(_))).count(), 0);
+    }
     encode(&mut rt.words, args);
     let mut ctx = WasmJitCtx {
         mem0_base: std::ptr::null_mut(),
@@ -230,9 +348,13 @@ pub(super) fn enter(
         inst_funcs: std::ptr::null(),
         inst_func_addrs: std::ptr::null(),
         tail_addr: 0,
+        globals_ptr: std::ptr::null(),
+        entry_ptr: 0,
+        resume_pc,
+        indirect: [IndirectEntry::default(); CACHE_LEN],
     };
-    bind(&mut ctx, &mut rt, owner);
-    call_entry(&mut ctx, &mut rt, jit, compiled);
+    bind(&mut ctx, &mut rt, owner)?;
+    call_entry(&mut ctx, &mut rt, jit, idx, compiled);
     ctx.native_stack_left = budget; // the entry thunk and body have both returned
     let result = finish_tail(&mut ctx, &mut rt);
     *fuel = ctx.fuel;
@@ -240,6 +362,11 @@ pub(super) fn enter(
         std::panic::resume_unwind(panic);
     }
     result?;
+    if ctx.status == SUSPEND {
+        // The interpreter re-enters the pending call through its usual metering edge.
+        *fuel += 1;
+        return rt.pending.ok_or_else(|| TrapKind::HostException.into());
+    }
     if ctx.status != 0 {
         return Err(TRAPS[(ctx.status - 1) as usize].clone().into());
     }
@@ -251,12 +378,23 @@ fn pay(ctx: &mut WasmJitCtx) -> Result<()> {
     Ok(())
 }
 
-fn indirect(rt: &Runtime<'_>, sig: usize, table: usize, elem: u64) -> Result<FuncAddr> {
-    let inst = &rt.store.instances[rt.owner];
-    let entry =
-        rt.store.tables[inst.tables[table]].elements.get(elem as u32 as usize).ok_or(TrapKind::UndefinedElement)?;
-    let Val::FuncRef(Some(addr)) = *entry else { return Err(TrapKind::UninitializedElement.into()) };
-    if rt.store.signature(addr) != inst.module.signature(sig as u32) {
+fn address(word: u64, ty: ValType) -> u64 {
+    if ty == ValType::I32 { u64::from(word as u32) } else { word }
+}
+
+fn indirect(rt: &Runtime<'_>, sig: usize, table: i64, elem: u64) -> Result<FuncAddr> {
+    let addr = if table == REF_CALL {
+        if elem == u64::MAX { return Err(TrapKind::NullFunction.into()); }
+        elem as FuncAddr
+    } else {
+        let inst = &rt.store.instances[rt.owner];
+        let table = &rt.store.tables[inst.tables[table as usize]];
+        let idx = address(elem, table.ty.limits.addr) as usize;
+        let entry = table.elements.get(idx).ok_or(TrapKind::UndefinedElement)?;
+        let Val::FuncRef(Some(addr)) = *entry else { return Err(TrapKind::UninitializedElement.into()) };
+        addr
+    };
+    if !rt.store.matches_signature(addr, rt.owner, sig as u32) {
         return Err(TrapKind::IndirectCallTypeMismatch.into());
     }
     Ok(addr)
@@ -265,7 +403,9 @@ fn indirect(rt: &Runtime<'_>, sig: usize, table: usize, elem: u64) -> Result<Fun
 /// Replaces the current logical slot, with the call already billed. A native tail transfer
 /// returns TAIL to the caller's iterative loop, including for transfers between instances.
 fn dispatch(ctx: &mut WasmJitCtx, rt: &mut Runtime<'_>, addr: FuncAddr) -> Result<()> {
-    let (owner, idx, code) = rt.store.wasm_body(addr).ok_or(TrapKind::UndefinedElement)?;
+    let Some((owner, idx, code)) = rt.store.wasm_body(addr) else {
+        return suspend(ctx, rt, addr);
+    };
     let need = code.local_types.len() + code.max_operands;
     if code.local_types.len() as u64 > ctx.value_stack_left {
         return Err(TrapKind::CallStackExhausted.into());
@@ -274,8 +414,15 @@ fn dispatch(ctx: &mut WasmJitCtx, rt: &mut Runtime<'_>, addr: FuncAddr) -> Resul
         return Err(TrapKind::BudgetExceeded.into());
     }
     let instance = &rt.store.instances[owner];
-    let module = instance.jit_module().cloned();
-    let jit = module.as_deref().and_then(|j| (j as &dyn Any).downcast_ref::<RelaxWasmJitModule>());
+    let (module, epoch);
+    let jit = if owner == rt.entry_owner {
+        Some(rt.entry_epoch)
+    } else {
+        module = instance.jit_module().cloned();
+        epoch = module.as_deref().and_then(|j| (j as &dyn Any).downcast_ref::<RelaxWasmJitModule>())
+            .and_then(|jit| jit.pin());
+        epoch.as_deref()
+    };
     if let Some(jit) = jit {
         if rt.store.jit_eligible(owner, idx)
             && need as u64 <= ctx.value_stack_left
@@ -288,19 +435,36 @@ fn dispatch(ctx: &mut WasmJitCtx, rt: &mut Runtime<'_>, addr: FuncAddr) -> Resul
             let saved_native = ctx.native_stack_left;
             let budget = current_native_stack_budget().min(saved_native);
             if jit.is_cached(idx) || budget >= MIN_COMPILE_STACK_BYTES {
-                if let Some(compiled) = jit.compiled(idx) {
+                if let Some(compiled) = jit.compiled(idx, budget >= MIN_COMPILE_STACK_BYTES) {
                     if budget >= u64::from(compiled.entry_frame_bytes) {
+                        #[cfg(all(target_pointer_width = "64", any(target_os = "linux", target_os = "macos")))]
+                        if rt.owner != owner && !crate::guard::prepare(rt.store, owner) {
+                            // Hand this callee to the interpreter. Replaying a
+                            // caller could duplicate effects that already ran.
+                            return suspend(ctx, rt, addr);
+                        }
                         ctx.native_stack_left = budget - u64::from(compiled.entry_frame_bytes);
-                        bind(ctx, rt, owner);
-                        call_entry(ctx, rt, jit, compiled);
+                        rt.words.ensure(jit.io_words, 0);
+                        if rt.owner != owner { bind(ctx, rt, owner)?; }
+                        ctx.io_words = rt.words.as_mut_ptr();
+                        ctx.globals_ptr = rt.globals.as_ptr();
+                        call_entry(ctx, rt, jit, idx, compiled);
                         ctx.native_stack_left = saved_native;
                         return Ok(());
                     }
                 }
             }
         }
+    }
+    if rt.store.has_resumable_calls() {
+        // Only the interpreter can own a pending host call or unwind through
+        // a catch. Its normal entry check will account for any actual decline.
+        return suspend(ctx, rt, addr);
+    }
+    if let Some(jit) = jit {
         jit.stats.interpreter_fallbacks.fetch_add(1, Ordering::Relaxed);
     }
+    ctx.indirect.fill(IndirectEntry::default());
     let args = decode(&rt.words, &code.ty.params);
     ctx.fuel += 1;
     let vals = Invocation::run_sub_interp(
@@ -313,6 +477,13 @@ fn dispatch(ctx: &mut WasmJitCtx, rt: &mut Runtime<'_>, addr: FuncAddr) -> Resul
         rt.allow_growth,
     )?;
     encode(&mut rt.words, &vals);
+    bind(ctx, rt, rt.owner)
+}
+
+fn suspend(ctx: &mut WasmJitCtx, rt: &mut Runtime<'_>, addr: usize) -> Result<()> {
+    let ty = rt.store.signature(addr).ok_or(TrapKind::UndefinedElement)?;
+    rt.pending = Some(JitCallOutcome::Suspend { addr, args: decode(&rt.words, &ty.params), frames: Vec::new() });
+    ctx.status = SUSPEND;
     Ok(())
 }
 
@@ -329,7 +500,7 @@ fn finish_tail(ctx: &mut WasmJitCtx, rt: &mut Runtime<'_>) -> Result<()> {
         }
         Ok(())
     })();
-    bind(ctx, rt, owner);
+    if rt.owner != owner { bind(ctx, rt, owner)?; }
     ctx.inst_funcs = slots;
     ctx.native_stack_left = ns;
     result
@@ -346,7 +517,7 @@ fn nested(ctx: &mut WasmJitCtx, rt: &mut Runtime<'_>, addr: usize, live: u64) ->
     ctx.depth_left += 1;
     ctx.value_stack_left = vs;
     ctx.native_stack_left = ns;
-    bind(ctx, rt, owner);
+    if rt.owner != owner { bind(ctx, rt, owner)?; }
     ctx.inst_funcs = slots;
     result
 }
@@ -369,8 +540,39 @@ unsafe fn helper(ctx: *mut WasmJitCtx, f: impl FnOnce(&mut WasmJitCtx, &mut Runt
     // A Rust helper may have taken an exclusive scratch slice while native execution was
     // suspended. Publish a fresh pointer after that borrow ends and before native loads resume.
     ctx.io_words = rt.words.as_mut_ptr();
+    ctx.globals_ptr = rt.globals.as_ptr();
 }
 
+relax_backend::host_fn! {
+    unsafe fn save_frame(ctx: *mut WasmJitCtx, index: usize, pc: usize) {
+        helper(ctx, |_, rt| {
+            let guard;
+            let epoch = if rt.owner == rt.entry_owner {
+                rt.entry_epoch
+            } else {
+                let jit = rt.store.instances[rt.owner].jit_module()
+                    .and_then(|j| (j.as_ref() as &dyn Any).downcast_ref::<RelaxWasmJitModule>()).ok_or(TrapKind::HostException)?;
+                guard = jit.pin().ok_or(TrapKind::HostException)?;
+                &*guard
+            };
+            let tiers = &epoch.cache[index];
+            let code = tiers.kernel.get().and_then(Option::as_ref)
+                .or_else(|| tiers.baseline.get().and_then(Option::as_ref)).ok_or(TrapKind::HostException)?;
+            let point = code.resumes.iter().find(|p| p.pc == pc).unwrap();
+            let Some(JitCallOutcome::Suspend { frames, .. }) = &mut rt.pending else {
+                return Err(TrapKind::HostException.into());
+            };
+            frames.push(JitFrame { owner: rt.owner, index, pc, live: decode(&rt.words, &point.types[..point.live]),
+                resume_types: point.types.clone() });
+            Ok(())
+        });
+    }
+}
+relax_backend::host_fn! {
+    unsafe fn reserve_words(ctx: *mut WasmJitCtx, n: usize) {
+        helper(ctx, |_, rt| { rt.words.ensure(n, 0); Ok(()) });
+    }
+}
 relax_backend::host_fn! {
     unsafe fn helper_global_get(ctx: *mut WasmJitCtx, i: usize) {
         helper(ctx, |_, rt| {
@@ -394,8 +596,9 @@ relax_backend::host_fn! {
     unsafe fn helper_table_get(ctx: *mut WasmJitCtx, i: usize) {
         helper(ctx, |_, rt| {
             let addr = rt.store.instances[rt.owner].tables[i];
-            let value = rt.store.tables[addr].elements.get(rt.words[0] as u32 as usize)
-                .ok_or(TrapKind::TableOutOfBounds)?;
+            let table = &rt.store.tables[addr];
+            let idx = address(rt.words[0], table.ty.limits.addr) as usize;
+            let value = table.elements.get(idx).ok_or(TrapKind::TableOutOfBounds)?;
             encode(&mut rt.words, &[*value]);
             Ok(())
         });
@@ -403,11 +606,12 @@ relax_backend::host_fn! {
 }
 relax_backend::host_fn! {
     unsafe fn helper_table_set(ctx: *mut WasmJitCtx, i: usize) {
-        helper(ctx, |_, rt| {
+        helper(ctx, |ctx, rt| {
+            ctx.indirect.fill(IndirectEntry::default());
             let addr = rt.store.instances[rt.owner].tables[i];
             let table = &mut rt.store.tables[addr];
-            let element = table.elements.get_mut(rt.words[0] as u32 as usize)
-                .ok_or(TrapKind::TableOutOfBounds)?;
+            let idx = address(rt.words[0], table.ty.limits.addr) as usize;
+            let element = table.elements.get_mut(idx).ok_or(TrapKind::TableOutOfBounds)?;
             *element = read_value(&rt.words[1..], table.ty.element);
             Ok(())
         });
@@ -415,9 +619,10 @@ relax_backend::host_fn! {
 }
 relax_backend::host_fn! {
     unsafe fn helper_mem_size(ctx: *mut WasmJitCtx, i: usize) {
-        helper(ctx, |_, rt| {
+        helper(ctx, |ctx, rt| {
             let addr = rt.store.instances[rt.owner].memories[i];
-            rt.words[0] = (rt.store.memories[addr].bytes.len() / PAGE_SIZE) as u64;
+            rt.words[0] = (rt.store.memories[addr].byte_len() / PAGE_SIZE) as u64;
+            bind_memory(ctx, rt);
             Ok(())
         });
     }
@@ -426,9 +631,11 @@ relax_backend::host_fn! {
     unsafe fn helper_mem_grow(ctx: *mut WasmJitCtx, i: usize) {
         helper(ctx, |ctx, rt| {
             let addr = rt.store.instances[rt.owner].memories[i];
-            let old = rt.store.grow_memory(addr, rt.words[0] as u32, &mut *rt.allow_growth);
-            rt.words[0] = u64::from(old.unwrap_or(u32::MAX));
-            bind(ctx, rt, rt.owner);
+            let delta = address(rt.words[0], rt.store.memories[addr].limits.addr);
+            let old = u32::try_from(delta).ok()
+                .and_then(|n| rt.store.grow_memory(addr, n, &mut *rt.allow_growth));
+            rt.words[0] = old.map_or(u64::MAX, u64::from);
+            bind_memory(ctx, rt);
             Ok(())
         });
     }
@@ -437,13 +644,16 @@ relax_backend::host_fn! {
 fn shared_operation(ctx: &mut WasmJitCtx, rt: &mut Runtime<'_>, idx: usize, pc: usize) -> Result<()> {
     let module = &rt.store.instances[rt.owner].module;
     let ins = module.defined_funcs()[idx].code[pc];
-    let signature = makepad_web_wasm::jit::helper_signature(module, ins).ok_or(TrapKind::HostException)?;
+    if matches!(ins, jit::jit_ir::Instr::Bulk(12 | 14 | 15 | 17, ..)) {
+        ctx.indirect.fill(IndirectEntry::default());
+    }
+    let signature = threads::operation_signature(module, ins).ok_or(TrapKind::HostException)?;
     let mut args = [Val::I32(0); 3];
     for (dst, v) in args.iter_mut().zip(values(&rt.words, signature.params())) {
         *dst = v;
     }
     let result = jit_operation(rt.store, rt.owner, idx, pc, &args[..signature.params().len()], &mut ctx.fuel);
-    bind(ctx, rt, rt.owner);
+    bind_memory(ctx, rt);
     if let Some(v) = result? {
         encode(&mut rt.words, &[v]);
     }
@@ -461,6 +671,7 @@ macro_rules! operation_helper {
 }
 operation_helper!(helper_mem_at_load);
 operation_helper!(helper_mem_at_store);
+operation_helper!(helper_atomic);
 operation_helper!(helper_bulk);
 operation_helper!(helper_simd_op);
 operation_helper!(helper_numeric);
@@ -470,16 +681,31 @@ relax_backend::host_fn! {
     }
 }
 relax_backend::host_fn! {
-    unsafe fn helper_call_indirect(ctx: *mut WasmJitCtx, sig: usize, table: usize, elem: u64, live: u64) {
+    unsafe fn helper_call_indirect(ctx: *mut WasmJitCtx, sig: usize, table: i64, elem: u64, live: u64) {
         helper(ctx, |ctx, rt| {
             let addr = indirect(rt, sig, table, elem)?;
+            // A cache hit must prove the same table, signature and element in
+            // this instance. Cross-instance calls always go through bind.
+            if let Some((owner, idx, code)) = rt.store.wasm_body(addr) {
+                if owner == rt.owner {
+                    let bound = if table == REF_CALL { u64::MAX } else {
+                        let t = rt.store.instances[owner].tables[table as usize];
+                        rt.store.tables[t].elements.len() as u64
+                    };
+                    ctx.indirect[elem as usize % CACHE_LEN] = IndirectEntry {
+                        key: ((sig as u64) << 32) | u64::from(table as u32),
+                        elem, bound, slot: ctx.inst_funcs.wrapping_add(idx) as usize,
+                        need: (code.local_types.len() + code.max_operands) as u64,
+                    };
+                }
+            }
             pay(ctx)?;
             nested(ctx, rt, addr, live)
         });
     }
 }
 relax_backend::host_fn! {
-    unsafe fn resolve_tail(ctx: *mut WasmJitCtx, sig: usize, table: usize, elem: u64) {
+    unsafe fn resolve_tail(ctx: *mut WasmJitCtx, sig: usize, table: i64, elem: u64) {
         helper(ctx, |ctx, rt| {
             ctx.tail_addr = indirect(rt, sig, table, elem)? as u64;
             ctx.status = TAIL;
@@ -514,6 +740,8 @@ macro_rules! host_helpers {
 }
 
 host_helpers! {
+    SaveFrame => save_frame,
+    ReserveWords => reserve_words,
     GlobalGet => helper_global_get,
     GlobalSet => helper_global_set,
     TableGet => helper_table_get,
@@ -522,6 +750,7 @@ host_helpers! {
     MemGrow => helper_mem_grow,
     MemLoad => helper_mem_at_load,
     MemStore => helper_mem_at_store,
+    Atomic => helper_atomic,
     Bulk => helper_bulk,
     Simd => helper_simd_op,
     Numeric => helper_numeric,

@@ -2,6 +2,7 @@
 //! across 60 scroll positions on a 16,000-item / 75,000 px tall page with offscreen opacity layers).
 #![forbid(unsafe_code)]
 
+use makepad_web_types::{BorderData};
 use makepad_web_renderer::makepad_widgets;
 use makepad_web_renderer::painter::plan_paint_with;
 use makepad_web_renderer::wt::{
@@ -22,78 +23,50 @@ fn register(vm: &mut ScriptVm) {
 }
 
 fn build_long_layered_display_list(sections: usize, scroll_y: f32) -> DisplayList {
-    let mut items = Vec::with_capacity(sections * 10 + 8);
-    let body_font = FontSpec { families: vec!["sans-serif".into()], size_px: 14.0, weight: 400, ..Default::default() };
-    let head_font = FontSpec { families: vec!["sans-serif".into()], size_px: 16.0, weight: 700, ..Default::default() };
-    items.push(DisplayItem::PushScroll { id: ScrollId(0), offset: Point::new(0.0, scroll_y) });
+    let mut list = DisplayList::new(Size::new(1280.0, 800.0), Size::new(1280.0, 52.0 + (sections as f32) * 184.0), Color::WHITE);
+    list.items.reserve(sections * 10 + 8);
+    let body_font = FontSpec { families: FontSpec::families_from_strs(&["sans-serif"]), size_px: 14.0, weight: 400, ..Default::default() };
+    let head_font = FontSpec { families: FontSpec::families_from_strs(&["sans-serif"]), size_px: 16.0, weight: 700, ..Default::default() };
+    let plain = TextDecoration::default();
+    list.push(DisplayItem::PushScroll { id: ScrollId(0), offset: Point::new(0.0, scroll_y) });
     for i in 0..sections {
         let y = 52.0 + (i as f32) * 184.0;
         let card = Rect::new(140.0, y, 1000.0, 172.0);
-        items.push(DisplayItem::FillRect { rect: card, color: Color::rgb(246, 248, 250), radii: BorderRadii::all(6.0) });
-        items.push(DisplayItem::Border {
+        list.push(DisplayItem::FillRect { rect: card, color: Color::rgb(246, 248, 250), radii: BorderRadii::all(6.0) });
+        list.push(BorderData {
             rect: card,
             widths: EdgeSizes::all(1.0),
             colors: [Color::rgb(208, 215, 222); 4],
             styles: [BorderStyle::Solid; 4],
             radii: BorderRadii::all(6.0),
         });
-        items.push(DisplayItem::PushOpacity(0.75));
-        items.push(DisplayItem::FillRect {
+        list.push(DisplayItem::PushOpacity(0.75));
+        list.push(DisplayItem::FillRect {
             rect: Rect::new(152.0, y + 8.0, 80.0, 22.0),
             color: Color::rgb(221, 244, 255),
             radii: BorderRadii::all(4.0),
         });
-        items.push(DisplayItem::TextRun {
-            pos: Point::new(158.0, y + 11.0),
-            max_width: 68.0,
-            text: format!("tag-{}", i % 16),
-            font: body_font.clone(),
-            color: Color::rgb(9, 105, 218),
-            decoration: TextDecoration::default(),
-        });
-        items.push(DisplayItem::PopOpacity);
-        items.push(DisplayItem::TextRun {
-            pos: Point::new(244.0, y + 10.0),
-            max_width: 400.0,
-            text: format!("Section heading number {i}"),
-            font: head_font.clone(),
-            color: Color::rgb(31, 35, 40),
-            decoration: TextDecoration::default(),
-        });
+        let tag = format!("tag-{}", i % 16);
+        list.push_text_run(Point::new(158.0, y + 11.0), 68.0, &tag, &body_font, Color::rgb(9, 105, 218), plain);
+        list.push(DisplayItem::PopOpacity);
+        let heading = format!("Section heading number {i}");
+        list.push_text_run(Point::new(244.0, y + 10.0), 400.0, &heading, &head_font, Color::rgb(31, 35, 40), plain);
         for row in 0..3 {
-            items.push(DisplayItem::TextRun {
-                pos: Point::new(156.0, y + 46.0 + (row as f32) * 26.0),
-                max_width: 960.0,
-                text: format!("Body line {row} in section {i}: measuring real scroll render performance."),
-                font: body_font.clone(),
-                color: Color::rgb(31, 35, 40),
-                decoration: TextDecoration::default(),
-            });
+            let body = format!("Body line {row} in section {i}: measuring real scroll render performance.");
+            list.push_text_run(Point::new(156.0, y + 46.0 + (row as f32) * 26.0), 960.0, &body, &body_font, Color::rgb(31, 35, 40), plain);
         }
     }
     // Fixed toolbar at the top.
-    items.push(DisplayItem::PushTransform([1.0, 0.0, 0.0, 1.0, 0.0, scroll_y]));
-    items.push(DisplayItem::FillRect {
+    list.push(DisplayItem::PushTransform([1.0, 0.0, 0.0, 1.0, 0.0, scroll_y]));
+    list.push(DisplayItem::FillRect {
         rect: Rect::new(0.0, 0.0, 1280.0, 44.0),
         color: Color::rgb(36, 41, 47),
         radii: BorderRadii::ZERO,
     });
-    items.push(DisplayItem::TextRun {
-        pos: Point::new(16.0, 12.0),
-        max_width: 400.0,
-        text: "Fixed Header Toolbar".into(),
-        font: head_font,
-        color: Color::WHITE,
-        decoration: TextDecoration::default(),
-    });
-    items.push(DisplayItem::PopTransform);
-    items.push(DisplayItem::PopScroll);
-    DisplayList {
-        viewport: Size::new(1280.0, 800.0),
-        content_size: Size::new(1280.0, 52.0 + (sections as f32) * 184.0),
-        background: Color::WHITE,
-        items,
-    }
+    list.push_text_run(Point::new(16.0, 12.0), 400.0, "Fixed Header Toolbar", &head_font, Color::WHITE, plain);
+    list.push(DisplayItem::PopTransform);
+    list.push(DisplayItem::PopScroll);
+    list
 }
 
 #[test]
@@ -150,14 +123,14 @@ fn benchmark_renderer_long_layered_scroll() {
     on_test_cx(move || {
         let mut cx = checkout_test_cx(register);
         let mut painter = cx.with_vm(DisplayListPainter::script_new_with_default);
-        let store = WebResourceStore::new();
+        let mut store = WebResourceStore::new();
         let pass = DrawPass::new(&mut cx);
         let size = dvec2(1280.0, 800.0);
         pass.set_size(&mut cx, size);
         let mut draw_list = DrawList2d::new(&mut cx);
-        let paint_once = |cx: &mut Cx, painter: &mut DisplayListPainter, draw_list: &mut DrawList2d,
+        let mut paint_once = |cx: &mut Cx, painter: &mut DisplayListPainter, draw_list: &mut DrawList2d,
                           list: &DisplayList, idx: Option<&DisplayListSpatialIndex>| {
-            paint_frame(cx, painter, draw_list, &pass, list, idx, &store);
+            paint_frame(cx, painter, draw_list, &pass, list, idx, &mut store);
         };
 
         // Warm once.
@@ -195,7 +168,7 @@ fn benchmark_renderer_long_layered_scroll() {
 }
 
 fn paint_frame(cx: &mut Cx, painter: &mut DisplayListPainter, draw_list: &mut DrawList2d,
-               pass: &DrawPass, list: &DisplayList, index: Option<&DisplayListSpatialIndex>, store: &WebResourceStore) {
+               pass: &DrawPass, list: &DisplayList, index: Option<&DisplayListSpatialIndex>, store: &mut WebResourceStore) {
     let event = DrawEvent::default();
     let mut draw = CxDraw::new(cx, &event);
     let mut cx2d = Cx2d::new(&mut draw);
@@ -216,7 +189,7 @@ fn benchmark_web_surface_scroll_updates() {
     use std::time::Duration;
     on_test_cx(|| {
         let mut cx = checkout_test_cx(register);
-        let store = WebResourceStore::new();
+        let mut store = WebResourceStore::new();
         let mut prev = build_long_layered_display_list(1600, 0.);
         let mut next = prev.clone();
         let fixed = prev.items.len() - 5;
@@ -226,7 +199,7 @@ fn benchmark_web_surface_scroll_updates() {
             let mut draws = DrawList2d::new(&mut cx);
             let mut painter = cx.with_vm(DisplayListPainter::script_new_with_default);
             let idx = DisplayListSpatialIndex::build(&prev);
-            paint_frame(&mut cx, &mut painter, &mut draws, &pass, &prev, Some(&idx), &store);
+            paint_frame(&mut cx, &mut painter, &mut draws, &pass, &prev, Some(&idx), &mut store);
             (pass, draws, painter, idx)
         });
         let mut install = [Duration::ZERO; 2];
@@ -246,7 +219,7 @@ fn benchmark_web_surface_scroll_updates() {
                     index.apply_scroll_update(scroll, &next.items);
                 }
                 install[i] += t.elapsed();
-                paint_frame(&mut cx, painter, draws, pass, &next, Some(index), &store);
+                paint_frame(&mut cx, painter, draws, pass, &next, Some(index), &mut store);
                 total[i] += t.elapsed();
             }
             assert_eq!(arms[0].2.stats, arms[1].2.stats);

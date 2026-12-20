@@ -10,7 +10,8 @@ impl<'a> Grid<'a> {
             measurer: &mut makepad_web_types::FixedTextMeasurer,
             viewport: makepad_web_types::Size::ZERO,
             clamp: Default::default(),
-            fonts: Default::default(),
+            orthogonal_limit: None,
+            frame: None, counter: Default::default(), fonts: Default::default(), named_scopes: Default::default(),
         };
         Self::new_bounded(&mut ctx, b, width, height, (0.0, f32::INFINITY), (0.0, f32::INFINITY))
     }
@@ -28,15 +29,15 @@ fn grid_minmax_auto_fixed_grows_to_fixed_breadth_and_clamps_auto_min() {
 
     let mut grid = ComputedStyle::default();
     grid.box_style.display = Display::Grid;
-    grid.box_style.grid_auto_rows = vec![TrackSize::MinMax(
+    grid.box_style.grid_mut().grid_auto_rows = vec![TrackSize::MinMax(
         TrackBreadth::Auto,
         TrackBreadth::Length(LengthPercentage::Px(40.0)),
     )];
-    grid.box_style.row_gap = LengthPercentage::Px(10.0);
+    grid.box_style.limits_mut().row_gap = LengthPercentage::Px(10.0);
     let mut items = Vec::new();
     for (id, content_height, span) in [(1, 10.0, 1), (2, 100.0, 1), (3, 200.0, 2)] {
         let mut item = ComputedStyle::default();
-        item.box_style.grid_row_end = GridLine::Span(span);
+        item.box_style.grid_mut().grid_row_end = GridLine::Span(span);
         let mut content = ComputedStyle::default();
         content.box_style.height = LengthOrAuto::px(content_height);
         let content = LayoutInputNode::element(id + 3, "div", content, vec![]);
@@ -59,11 +60,11 @@ fn footer_spanning_full_row_follows_auto_items() {
     use makepad_web_css::{ComputedStyle, Display};
     let mut shell = ComputedStyle::default();
     shell.box_style.display = Display::Grid;
-    shell.box_style.grid_template_columns =
+    shell.box_style.grid_mut().grid_template_columns =
         vec![TrackEntry::Size(TrackSize::Single(TrackBreadth::Auto)); 2];
     let mut footer = ComputedStyle::default();
-    footer.box_style.grid_column_start = GridLine::Line(1);
-    footer.box_style.grid_column_end = GridLine::Line(-1);
+    footer.box_style.grid_mut().grid_column_start = GridLine::Line(1);
+    footer.box_style.grid_mut().grid_column_end = GridLine::Line(-1);
     let children = vec![
         LayoutInputNode::element(1, "aside", Default::default(), vec![]),
         LayoutInputNode::element(2, "main", Default::default(), vec![]),
@@ -112,8 +113,8 @@ fn used_explicit_tracks_after_auto_repeat_and_placement() {
         let mut s = ComputedStyle::default();
         s.box_style.display = Display::Grid;
         s.box_style.height = LengthOrAuto::px(60.0);
-        s.box_style.grid_template_columns = columns;
-        s.box_style.grid_template_rows = vec![TrackEntry::Size(TrackSize::Single(TrackBreadth::Fr(1.0)))];
+        s.box_style.grid_mut().grid_template_columns = columns;
+        s.box_style.grid_mut().grid_template_rows = vec![TrackEntry::Size(TrackSize::Single(TrackBreadth::Fr(1.0)))];
         let kids = placements
             .into_iter()
             .enumerate()
@@ -121,15 +122,15 @@ fn used_explicit_tracks_after_auto_repeat_and_placement() {
                 let mut s = ComputedStyle::default();
                 s.box_style.height = LengthOrAuto::px(12.0);
                 if column != 0 {
-                    s.box_style.grid_column_start = GridLine::Line(column);
-                    s.box_style.grid_row_start = GridLine::Line(row);
+                    s.box_style.grid_mut().grid_column_start = GridLine::Line(column);
+                    s.box_style.grid_mut().grid_row_start = GridLine::Line(row);
                 }
                 LayoutInputNode::element(i as u32 + 1, "div", s, vec![])
             })
             .collect();
         let grid = LayoutInputNode::element(0, "div", s, kids);
         let tree = compute_layout(&grid, Size::new(width, 100.0), &mut FixedTextMeasurer);
-        let (cols, rows) = tree.root().unwrap().grid_tracks.as_ref().unwrap();
+        let (cols, rows) = tree.root().unwrap().grid_tracks().unwrap();
         assert_eq!(cols, &expected_cols, "used explicit columns at width {width}");
         assert_eq!(rows, &[expected_row], "explicit row after implicit rows are sized");
     }
@@ -158,8 +159,8 @@ fn dense_unit_items_fill_in_order_and_overlapping_spans_use_sparse_rows() {
 
     let mut style = ComputedStyle::default();
     style.box_style.display = Display::Grid;
-    style.box_style.grid_auto_flow = GridAutoFlow::RowDense;
-    style.box_style.grid_template_columns =
+    style.box_style.grid_mut().grid_auto_flow = GridAutoFlow::RowDense;
+    style.box_style.grid_mut().grid_template_columns =
         vec![TrackEntry::Repeat(TrackRepeat::Count(7), vec![TrackSize::Single(TrackBreadth::Auto)])];
     let child = ComputedStyle::default();
     let children = (1..=35).map(|id| LayoutInputNode::element(id, "div", child.clone(), vec![])).collect();
@@ -201,7 +202,8 @@ fn context(measurer: &mut makepad_web_types::FixedTextMeasurer) -> Ctx<'_> {
         measurer,
         viewport: makepad_web_types::Size::new(300.0, 300.0),
         clamp: Default::default(),
-        fonts: Default::default(),
+        orthogonal_limit: None,
+        frame: None, counter: Default::default(), fonts: Default::default(), named_scopes: Default::default(),
     }
 }
 
@@ -228,7 +230,7 @@ fn grid_baseline_shims_grow_intrinsic_tracks_and_respect_cyclic_opt_out() {
     use crate::{box_tree::build_box_tree, LayoutInputNode as Node};
     let mut grid = grid_style();
     grid.box_style.align_items = AlignItems::Baseline;
-    grid.box_style.grid_template_columns = vec![fixed(20.0), fixed(20.0)];
+    grid.box_style.grid_mut().grid_template_columns = vec![fixed(20.0), fixed(20.0)];
     let cell = |id, padding_top, padding_bottom| {
         let mut style = makepad_web_css::ComputedStyle::default();
         style.box_style.padding.top = LengthPercentage::Px(padding_top);
@@ -244,9 +246,10 @@ fn grid_baseline_shims_grow_intrinsic_tracks_and_respect_cyclic_opt_out() {
 
     let mut cyclic = grid_style();
     cyclic.box_style.align_items = AlignItems::Baseline;
-    cyclic.box_style.grid_template_columns = vec![fixed(20.0); 2];
+    cyclic.box_style.grid_mut().grid_template_columns = vec![fixed(20.0); 2];
     let mut percentage = cell(2, 0.0, 15.0);
     if let Node::Element { style, .. } = &mut percentage {
+        let style = std::sync::Arc::make_mut(style);
         style.box_style.height = LengthOrAuto::Length(LengthPercentage::Percent(50.0));
         vertical(style);
     }
@@ -258,7 +261,7 @@ fn grid_baseline_shims_grow_intrinsic_tracks_and_respect_cyclic_opt_out() {
     // A row of the horizontal parent is a column of its orthogonal subgrid.
     let mut parent = grid_style();
     parent.box_style.align_items = AlignItems::Baseline;
-    parent.box_style.grid_template_columns = vec![fixed(20.0); 2];
+    parent.box_style.grid_mut().grid_template_columns = vec![fixed(20.0); 2];
     let mut sub = grid_style();
     vertical(&mut sub);
     let ext = sub.box_style.ext.get_or_insert_with(Default::default);
@@ -280,11 +283,11 @@ fn grid_baseline_shims_grow_intrinsic_tracks_and_respect_cyclic_opt_out() {
     let mut grid = grid_style();
     vertical(&mut grid);
     grid.box_style.align_items = AlignItems::Baseline;
-    grid.box_style.grid_template_rows = vec![fixed(50.0)];
+    grid.box_style.grid_mut().grid_template_rows = vec![fixed(50.0)];
     grid.box_style.ext.get_or_insert_with(Default::default).display_css = Some("grid-lanes");
     let child = |id, width| {
         let mut style = makepad_web_css::ComputedStyle::default();
-        style.box_style.grid_row_start = GridLine::Line(1);
+        style.box_style.grid_mut().grid_row_start = GridLine::Line(1);
         style.box_style.width = LengthOrAuto::px(width);
         style.box_style.height = LengthOrAuto::px(10.0);
         Node::element(id, "div", style, vec![])
@@ -301,12 +304,12 @@ fn grid_subgrid_orthogonal_axis_projection_and_smaller_gap() {
     use crate::{box_tree::build_box_tree, LayoutInputNode as Node};
     use makepad_web_css::PropId;
     let mut grid = grid_style();
-    grid.box_style.column_gap = LengthPercentage::Px(12.0);
-    grid.box_style.grid_template_columns = vec![fixed(20.0), fixed(20.0)];
+    grid.box_style.limits_mut().column_gap = LengthPercentage::Px(12.0);
+    grid.box_style.grid_mut().grid_template_columns = vec![fixed(20.0), fixed(20.0)];
     let mut child = grid_style();
     vertical(&mut child);
-    child.box_style.grid_column_end = GridLine::Span(2);
-    child.box_style.row_gap = LengthPercentage::Px(4.0);
+    child.box_style.grid_mut().grid_column_end = GridLine::Span(2);
+    child.box_style.limits_mut().row_gap = LengthPercentage::Px(4.0);
     child.box_style.padding.right = LengthPercentage::Px(3.0);
     child.box_style.ext.get_or_insert_with(Default::default).set_extra(PropId::GridTemplateRows, Some("subgrid".into()));
     let input = Node::element(0, "div", grid, vec![Node::element(1, "div", child, vec![])]);
@@ -319,12 +322,78 @@ fn grid_subgrid_orthogonal_axis_projection_and_smaller_gap() {
 }
 
 #[test]
+fn subgrid_reuses_row_contributions_until_the_parent_tracks_change() {
+    use crate::{box_tree::build_box_tree, measure_cache::MeasureVal, profile::ProfiledPass, LayoutInputNode as Node};
+    use makepad_web_css::{ComputedStyle, PropId};
+    let mut child = grid_style();
+    child.box_style.ext.get_or_insert_with(Default::default).set_extra(PropId::GridTemplateRows, Some("subgrid".into()));
+    let mut content = ComputedStyle::default();
+    content.box_style.height = LengthOrAuto::px(34.0);
+    let input = Node::element(0, "div", grid_style(), vec![Node::element(1, "div", child,
+        vec![Node::element(2, "div", content, vec![])])]);
+    let tree = build_box_tree(&input).unwrap();
+    let mut parent = Grid::new(&tree, Some(120.0), None);
+    let c = Constraint { cb_width: 120.0, cb_height: None, width: WidthMode::Forced(120.0), forced_height: None, independent: true };
+    let probe = |grid: &Grid<'_>| {
+        let item = &grid.items[0];
+        let profile = ProfiledPass::begin();
+        let (f, rows) = subgrid::layout_item(&mut context(&mut makepad_web_types::FixedTextMeasurer),
+            grid, item, &item.area, [None, None], &c, None);
+        (MeasureVal::of(&f), rows.unwrap(), profile.finish().grid_boxes)
+    };
+    let (a, first, cold) = probe(&parent);
+    let (b, second, hot) = probe(&parent);
+    assert!(cold > 0 && first.iter().any(|r| r.value.max >= 34.0));
+    assert!(a == b && first == second, "the hit replays all projected row contributions");
+    assert_eq!(hot, 0, "identical parent tracks need no new grid layout");
+    parent.tracks[1][0].base += 30.0;
+    assert!(probe(&parent).2 > 0, "track inputs changed at the same containing width");
+}
+
+#[test]
+fn repeated_grid_item_probes_cover_vertical_writing_size_containers_and_tables() {
+    use crate::{bfc::Pass, box_tree::build_box_tree, measure_cache::MeasureVal, profile::ProfiledPass, LayoutInputNode as Node};
+    use makepad_web_css::{ComputedStyle, ContainerType, Display};
+    let mut upright = grid_style();
+    vertical(&mut upright);
+    let mut container = ComputedStyle::default().anonymous_block();
+    container.box_style.fx_mut().container_type = ContainerType::Size;
+    let mut table = ComputedStyle::default();
+    table.box_style.display = Display::Table;
+    let c = Constraint { cb_width: 120.0, cb_height: None, width: WidthMode::Forced(120.0), forced_height: None, independent: true };
+    for mut style in [upright, container, table] {
+        style.box_style.height = LengthOrAuto::px(40.0);
+        let input = Node::element(1, "div", style, vec![Node::text(2, "cell")]);
+        let tree = build_box_tree(&input).unwrap();
+        // A box tree's interned font ids belong to the same layout pass as its probes.
+        let mut measurer = makepad_web_types::FixedTextMeasurer;
+        let mut ctx = context(&mut measurer);
+        let mut probe = |limit| {
+            ctx.orthogonal_limit = limit;
+            let profile = ProfiledPass::begin();
+            let f = crate::grid_wm::layout_grid_item_with_pass(&mut ctx, &tree, &c, 120.0,
+                Pass { measure_only: true, ..Default::default() });
+            let p = profile.finish();
+            (MeasureVal::of(&f), p.grid_boxes + p.bfc_boxes + p.ifc_boxes + p.table_boxes)
+        };
+        let (a, cold) = probe(None);
+        let (b, hot) = probe(None);
+        assert!(cold > 0);
+        assert_eq!(a, b);
+        assert_eq!(hot, 0);
+        assert!(probe(Some((80.0, false))).1 > 0, "orthogonal fallback entered the key");
+        assert!(probe(Some((80.0, true))).1 > 0, "scrollport fallback entered the key");
+        assert_eq!(probe(Some((80.0, true))).1, 0);
+    }
+}
+
+#[test]
 fn grid_lanes_fill_reverse_align_items_start_and_stretch_slack() {
     use crate::{box_tree::build_box_tree, LayoutInputNode as Node};
     use makepad_web_css::PropId;
     for (align, expected_height) in [(AlignItems::FlexStart, 0.0), (AlignItems::Stretch, 30.0)] {
         let mut grid = grid_style();
-        grid.box_style.grid_template_columns = vec![fixed(20.0), fixed(20.0)];
+        grid.box_style.grid_mut().grid_template_columns = vec![fixed(20.0), fixed(20.0)];
         grid.box_style.align_items = align;
         let ext = grid.box_style.ext.get_or_insert_with(Default::default);
         ext.display_css = Some("grid-lanes");
@@ -333,7 +402,7 @@ fn grid_lanes_fill_reverse_align_items_start_and_stretch_slack() {
         let mut tall = makepad_web_css::ComputedStyle::default();
         tall.box_style.height = LengthOrAuto::px(30.0);
         let mut spanning = tall.clone();
-        spanning.box_style.grid_column_end = GridLine::Span(2);
+        spanning.box_style.grid_mut().grid_column_end = GridLine::Span(2);
         let input = Node::element(0, "div", grid, vec![Node::element(1, "div", Default::default(), vec![]),
             Node::element(2, "div", tall, vec![]), Node::element(3, "div", spanning, vec![])]);
         let tree = build_box_tree(&input).unwrap();
@@ -348,7 +417,7 @@ fn grid_lanes_fill_reverse_align_items_start_and_stretch_slack() {
 fn grid_lanes_container_first_and_last_baseline_across_lanes() {
     use crate::{box_tree::build_box_tree, LayoutInputNode as Node};
     let mut grid = grid_style();
-    grid.box_style.grid_template_columns = vec![fixed(20.0), fixed(20.0)];
+    grid.box_style.grid_mut().grid_template_columns = vec![fixed(20.0), fixed(20.0)];
     grid.box_style.ext.get_or_insert_with(Default::default).display_css = Some("grid-lanes");
     let child = |id, height| {
         let mut s = makepad_web_css::ComputedStyle::default();
@@ -367,8 +436,8 @@ fn grid_vertical_items_resolve_percent_margins_against_inline_area() {
     use crate::{box_tree::build_box_tree, LayoutInputNode as Node};
     let mut grid = grid_style();
     vertical(&mut grid);
-    grid.box_style.grid_template_columns = vec![fixed(80.0)];
-    grid.box_style.grid_template_rows = vec![fixed(50.0)];
+    grid.box_style.grid_mut().grid_template_columns = vec![fixed(80.0)];
+    grid.box_style.grid_mut().grid_template_rows = vec![fixed(50.0)];
     let mut child = makepad_web_css::ComputedStyle::default();
     child.box_style.margin.top = LengthOrAuto::Length(LengthPercentage::Percent(25.0));
     let input = Node::element(0, "div", grid, vec![Node::element(1, "div", child, vec![])]);
@@ -382,8 +451,8 @@ fn grid_abspos_line_edges_vs_padding_edge_and_safe_outer_cb() {
     use crate::{box_tree::build_box_tree, LayoutInputNode as Node};
     use makepad_web_css::{Position, PropId};
     let mut grid = grid_style();
-    grid.box_style.grid_template_columns = vec![fixed(30.0)];
-    grid.box_style.grid_template_rows = vec![fixed(20.0)];
+    grid.box_style.grid_mut().grid_template_columns = vec![fixed(30.0)];
+    grid.box_style.grid_mut().grid_template_rows = vec![fixed(20.0)];
     grid.box_style.padding.left = LengthPercentage::Px(3.0);
     grid.box_style.padding.right = LengthPercentage::Px(5.0);
     let mut auto = makepad_web_css::ComputedStyle::default();
@@ -391,8 +460,8 @@ fn grid_abspos_line_edges_vs_padding_edge_and_safe_outer_cb() {
     auto.box_style.align_self = makepad_web_css::AlignSelf::FlexEnd;
     auto.box_style.ext.get_or_insert_with(Default::default).set_extra(PropId::AlignSelf, Some("safe end".into()));
     let mut explicit = auto.clone();
-    explicit.box_style.grid_column_start = GridLine::Line(1);
-    explicit.box_style.grid_column_end = GridLine::Line(-1);
+    explicit.box_style.grid_mut().grid_column_start = GridLine::Line(1);
+    explicit.box_style.grid_mut().grid_column_end = GridLine::Line(-1);
     let input = Node::element(0, "div", grid, vec![Node::element(1, "div", auto, vec![]),
         Node::element(2, "div", explicit, vec![])]);
     let tree = build_box_tree(&input).unwrap();
@@ -412,14 +481,14 @@ fn grid_lanes_fit_tolerance_and_negative_outer_size_advance() {
     use makepad_web_css::{ComputedStyle, PropId};
     for (tolerance, lane_x) in [("0", 40.0), ("0em", 40.0), ("1em", 0.0)] {
         let mut grid = grid_style();
-        grid.box_style.grid_template_columns = vec![fixed(40.0); 2];
-        grid.box_style.row_gap = LengthPercentage::Px(10.0);
+        grid.box_style.grid_mut().grid_template_columns = vec![fixed(40.0); 2];
+        grid.box_style.limits_mut().row_gap = LengthPercentage::Px(10.0);
         let ext = grid.box_style.ext.get_or_insert_with(Default::default);
         ext.display_css = Some("grid-lanes");
         ext.set_extra(PropId::FitTolerance, Some(tolerance.into()));
         let child = |id, column, height, margin| {
             let mut s = ComputedStyle::default();
-            if column != 0 { s.box_style.grid_column_start = GridLine::Line(column); }
+            if column != 0 { s.box_style.grid_mut().grid_column_start = GridLine::Line(column); }
             s.box_style.height = LengthOrAuto::px(height);
             s.box_style.margin.top = LengthOrAuto::px(margin);
             Node::element(id, "div", s, vec![])
@@ -438,7 +507,7 @@ fn grid_lanes_track_reverse_default_item_and_static_position() {
     use crate::{box_tree::build_box_tree, LayoutInputNode as Node};
     use makepad_web_css::{ComputedStyle, Position, PropId};
     let mut grid = grid_style();
-    grid.box_style.grid_template_columns = vec![fixed(60.0); 2];
+    grid.box_style.grid_mut().grid_template_columns = vec![fixed(60.0); 2];
     let ext = grid.box_style.ext.get_or_insert_with(Default::default);
     ext.display_css = Some("grid-lanes");
     ext.set_extra(PropId::GridLanesDirection, Some("column track-reverse".into()));
@@ -459,11 +528,11 @@ fn grid_lanes_block_min_content_keeps_indefinite_flex_fraction() {
     use crate::{box_tree::build_box_tree, LayoutInputNode as Node};
     let mut grid = grid_style();
     grid.box_style.height = LengthOrAuto::MinContent;
-    grid.box_style.grid_template_rows = [1.0, 2.0].into_iter()
+    grid.box_style.grid_mut().grid_template_rows = [1.0, 2.0].into_iter()
         .map(|fr| TrackEntry::Size(TrackSize::Single(TrackBreadth::Fr(fr)))).collect();
     grid.box_style.ext.get_or_insert_with(Default::default).display_css = Some("grid-lanes");
     let mut cell = makepad_web_css::ComputedStyle::default();
-    cell.box_style.grid_row_start = GridLine::Line(1);
+    cell.box_style.grid_mut().grid_row_start = GridLine::Line(1);
     cell.box_style.height = LengthOrAuto::px(10.0);
     let input = Node::element(0, "div", grid, vec![Node::element(1, "div", cell, vec![])]);
     let tree = build_box_tree(&input).unwrap();
@@ -476,10 +545,10 @@ fn grid_lanes_stacking_axis_subgrid_uses_implicit_rows() {
     use crate::{box_tree::build_box_tree, LayoutInputNode as Node};
     use makepad_web_css::PropId;
     let mut grid = grid_style();
-    grid.box_style.grid_template_columns = vec![fixed(20.0); 2];
+    grid.box_style.grid_mut().grid_template_columns = vec![fixed(20.0); 2];
     grid.box_style.ext.get_or_insert_with(Default::default).display_css = Some("grid-lanes");
     let mut sub = grid_style();
-    sub.box_style.grid_column_end = GridLine::Span(2);
+    sub.box_style.grid_mut().grid_column_end = GridLine::Span(2);
     let ext = sub.box_style.ext.get_or_insert_with(Default::default);
     ext.set_extra(PropId::GridTemplateColumns, Some("subgrid".into()));
     ext.set_extra(PropId::GridTemplateRows, Some("subgrid".into()));
@@ -493,6 +562,22 @@ fn grid_lanes_stacking_axis_subgrid_uses_implicit_rows() {
     let tree = build_box_tree(&input).unwrap();
     let result = inner(&tree, 40.0, None);
     assert_eq!(result.children[0].children[2].pos, Point::new(0.0, 30.0));
+}
+
+#[test]
+fn contained_percentage_rows_use_the_empty_grid_height() {
+    use crate::{box_tree::build_box_tree, LayoutInputNode as Node};
+    let mut grid = grid_style();
+    grid.box_style.ext.get_or_insert_with(Default::default).set_extra(makepad_web_css::PropId::Contain, Some("size".into()));
+    grid.box_style.grid_mut().grid_template_rows = vec![
+        TrackEntry::Size(TrackSize::Single(TrackBreadth::Length(LengthPercentage::Percent(50.0)))),
+    ];
+    let input = Node::element(1, "div", grid, vec![Node::text(2, "X")]);
+    let tree = build_box_tree(&input).unwrap();
+    let auto = inner(&tree, 100.0, None);
+    assert_eq!(auto.height, 0.0);
+    assert_eq!(auto.grid_tracks.unwrap().1, [0.0]);
+    assert_eq!(inner(&tree, 100.0, Some(80.0)).grid_tracks.unwrap().1, [40.0]);
 }
 
 #[test]
@@ -524,13 +609,13 @@ fn grid_lanes_normal_and_start_stacking_alignment_in_both_directions() {
         (Direction::Rtl, "normal", 0.0), (Direction::Ltr, "start", 80.0), (Direction::Rtl, "start", 200.0)] {
         let mut grid = grid_style();
         std::sync::Arc::make_mut(&mut grid.inherited).direction = direction;
-        grid.box_style.grid_template_rows = vec![fixed(20.0); 2];
+        grid.box_style.grid_mut().grid_template_rows = vec![fixed(20.0); 2];
         let ext = grid.box_style.ext.get_or_insert_with(Default::default);
         ext.display_css = Some("grid-lanes");
         ext.set_extra(PropId::JustifyContent, Some(content.into()));
         let mut small = ComputedStyle::default();
         small.box_style.width = LengthOrAuto::px(20.0);
-        small.box_style.justify_self = JustifySelf::End;
+        small.box_style.grid_mut().justify_self = JustifySelf::End;
         let mut large = ComputedStyle::default();
         large.box_style.width = LengthOrAuto::px(100.0);
         let input = Node::element(0, "div", grid, vec![Node::element(1, "div", small, vec![]),
@@ -546,7 +631,7 @@ fn grid_lanes_definite_minimum_and_container_text_baselines() {
     use makepad_web_css::ComputedStyle;
     let mut grid = grid_style();
     grid.box_style.ext.get_or_insert_with(Default::default).display_css = Some("grid-lanes");
-    grid.box_style.grid_template_rows = vec![TrackEntry::Size(TrackSize::MinMax(
+    grid.box_style.grid_mut().grid_template_rows = vec![TrackEntry::Size(TrackSize::MinMax(
         TrackBreadth::Auto, TrackBreadth::Length(LengthPercentage::Px(0.0))))];
     let mut definite = ComputedStyle::default();
     definite.box_style.height = LengthOrAuto::px(30.0);
@@ -554,8 +639,8 @@ fn grid_lanes_definite_minimum_and_container_text_baselines() {
     let tree = build_box_tree(&input).unwrap();
     assert_eq!(inner(&tree, 50.0, None).grid_tracks.unwrap().1, [30.0]);
 
-    grid.box_style.grid_template_rows.clear();
-    grid.box_style.grid_template_columns = vec![fixed(20.0); 2];
+    grid.box_style.grid_mut().grid_template_rows.clear();
+    grid.box_style.grid_mut().grid_template_columns = vec![fixed(20.0); 2];
     let input = Node::element(0, "div", grid, vec![Node::element(1, "div", definite, vec![]),
         Node::element(2, "div", Default::default(), vec![Node::text(3, "X")])]);
     let tree = build_box_tree(&input).unwrap();
@@ -570,8 +655,8 @@ fn grid_final_row_baseline_uses_the_resolved_orthogonal_height() {
     use crate::{box_tree::build_box_tree, LayoutInputNode as Node};
     let mut grid = grid_style();
     grid.box_style.align_items = AlignItems::Baseline;
-    grid.box_style.grid_template_rows = vec![fixed(40.0)];
-    grid.box_style.grid_template_columns = vec![fixed(60.0); 2];
+    grid.box_style.grid_mut().grid_template_rows = vec![fixed(40.0)];
+    grid.box_style.grid_mut().grid_template_columns = vec![fixed(60.0); 2];
     let mut ortho = makepad_web_css::ComputedStyle::default();
     vertical(&mut ortho);
     let input = Node::element(0, "div", grid, vec![
@@ -592,7 +677,7 @@ fn grid_subgrid_containment_and_inherited_axis_auto_margins() {
     for (contain, shares) in [("size", true), ("inline-size", true), ("paint", false),
         ("layout", false), ("strict", false), ("content", false)] {
         let mut grid = grid_style();
-        grid.box_style.grid_template_columns = vec![fixed(50.0)];
+        grid.box_style.grid_mut().grid_template_columns = vec![fixed(50.0)];
         let mut child = grid_style();
         let ext = child.box_style.ext.get_or_insert_with(Default::default);
         ext.set_extra(PropId::GridTemplateColumns, Some("subgrid".into()));
@@ -615,14 +700,14 @@ fn grid_nested_empty_subgrid_propagates_only_the_intervening_gutters() {
     use makepad_web_css::PropId;
     let mut grid = grid_style();
     grid.box_style.ext.get_or_insert_with(Default::default).display_css = Some("grid-lanes");
-    grid.box_style.grid_template_columns = vec![TrackEntry::Size(TrackSize::Single(TrackBreadth::Auto)); 3];
-    grid.box_style.column_gap = LengthPercentage::Px(20.0);
+    grid.box_style.grid_mut().grid_template_columns = vec![TrackEntry::Size(TrackSize::Single(TrackBreadth::Auto)); 3];
+    grid.box_style.limits_mut().column_gap = LengthPercentage::Px(20.0);
     let mut sub = grid_style();
-    sub.box_style.grid_column_end = GridLine::Span(3);
-    sub.box_style.column_gap = LengthPercentage::Px(100.0);
+    sub.box_style.grid_mut().grid_column_end = GridLine::Span(3);
+    sub.box_style.limits_mut().column_gap = LengthPercentage::Px(100.0);
     sub.box_style.ext.get_or_insert_with(Default::default).set_extra(PropId::GridTemplateColumns, Some("subgrid".into()));
     let mut padded = sub.clone();
-    padded.box_style.grid_column_start = GridLine::Line(1);
+    padded.box_style.grid_mut().grid_column_start = GridLine::Line(1);
     padded.box_style.padding.left = LengthPercentage::Px(8.0);
     padded.box_style.padding.right = LengthPercentage::Px(12.0);
     let input = Node::element(0, "div", grid.clone(), vec![Node::element(1, "div", padded, vec![])]);
@@ -651,12 +736,12 @@ fn grid_abspos_coincident_lines_span_one_track() {
     ] {
         let mut grid = grid_style();
         std::sync::Arc::make_mut(&mut grid.inherited).direction = dir;
-        grid.box_style.column_gap = LengthPercentage::Px(gap);
-        grid.box_style.grid_template_columns = widths.into_iter().map(fixed).collect();
+        grid.box_style.limits_mut().column_gap = LengthPercentage::Px(gap);
+        grid.box_style.grid_mut().grid_template_columns = widths.into_iter().map(fixed).collect();
         let mut child = makepad_web_css::ComputedStyle::default();
         child.box_style.position = makepad_web_css::Position::Absolute;
-        child.box_style.grid_column_start = GridLine::Line(start);
-        child.box_style.grid_column_end = end;
+        child.box_style.grid_mut().grid_column_start = GridLine::Line(start);
+        child.box_style.grid_mut().grid_column_end = end;
         let input = Node::element(0, "div", grid, vec![Node::element(1, "div", child, vec![])]);
         let tree = build_box_tree(&input).unwrap();
         let area = inner(&tree, widths[0] + gap + widths[1], None).grid_abspos.unwrap().area_for(&tree.children[0]);
@@ -668,9 +753,9 @@ fn grid_abspos_coincident_lines_span_one_track() {
 fn grid_orthogonal_row_estimate_maximizes_and_distributes_free_space_once() {
     use crate::{box_tree::build_box_tree, LayoutInputNode as Node};
     let mut grid = grid_style();
-    grid.box_style.grid_template_rows = vec![fixed(20.0), TrackEntry::Size(TrackSize::MinMax(
+    grid.box_style.grid_mut().grid_template_rows = vec![fixed(20.0), TrackEntry::Size(TrackSize::MinMax(
         TrackBreadth::Length(LengthPercentage::Px(30.0)), TrackBreadth::Length(LengthPercentage::Px(80.0))))];
-    grid.box_style.row_gap = LengthPercentage::Px(10.0);
+    grid.box_style.limits_mut().row_gap = LengthPercentage::Px(10.0);
     let input = Node::element(0, "div", grid, vec![]);
     let tree = build_box_tree(&input).unwrap();
     let g = Grid::new(&tree, Some(40.0), Some(90.0));
@@ -684,7 +769,7 @@ fn grid_lanes_reverse_track_overflow_and_replaced_stretch() {
     use crate::{box_tree::build_box_tree, LayoutInputNode as Node};
     use makepad_web_css::{AlignSelf, ComputedStyle, PropId};
     let mut grid = grid_style();
-    grid.box_style.grid_template_columns = vec![fixed(40.0); 2];
+    grid.box_style.grid_mut().grid_template_columns = vec![fixed(40.0); 2];
     let ext = grid.box_style.ext.get_or_insert_with(Default::default);
     ext.display_css = Some("grid-lanes");
     ext.set_extra(PropId::GridLanesDirection, Some("column track-reverse".into()));
@@ -693,10 +778,10 @@ fn grid_lanes_reverse_track_overflow_and_replaced_stretch() {
         for (align, height) in [(AlignSelf::Normal, 10.0), (AlignSelf::Stretch, 50.0)] {
             let mut s = ComputedStyle::default();
             s.box_style.align_self = align;
-            s.box_style.grid_column_start = GridLine::Line(1);
+            s.box_style.grid_mut().grid_column_start = GridLine::Line(1);
             let mut embedded = Node::element(1, "iframe", s, vec![]);
-            if let Node::Element { intrinsic_size, .. } = &mut embedded {
-                *intrinsic_size = Some(makepad_web_types::Size::new(10.0, 10.0));
+            if let Node::Element { replaced, .. } = &mut embedded {
+                replaced.intrinsic_size = Some(makepad_web_types::Size::new(10.0, 10.0));
             }
             let input = Node::element(0, "div", grid.clone(), vec![embedded]);
             let tree = build_box_tree(&input).unwrap();
@@ -714,8 +799,8 @@ fn grid_orthogonal_line_baselines_use_central_and_sideways_font_metrics() {
     for (orientation, expected) in [("mixed", 5.0), ("sideways", 8.0)] {
         let mut grid = grid_style();
         grid.box_style.ext.get_or_insert_with(Default::default).set_extra(PropId::JustifyItems, Some("baseline".into()));
-        grid.box_style.grid_template_columns = vec![fixed(50.0)];
-        grid.box_style.grid_template_rows = vec![fixed(30.0); 2];
+        grid.box_style.grid_mut().grid_template_columns = vec![fixed(50.0)];
+        grid.box_style.grid_mut().grid_template_rows = vec![fixed(30.0); 2];
         let child = |id, size| {
             let mut s = ComputedStyle::default();
             vertical(&mut s);
@@ -761,13 +846,13 @@ fn grid_intrinsic_width_reflows_orthogonal_text_into_resolved_rows() {
     use makepad_web_css::{ComputedStyle, LineHeight};
     let mut grid = grid_style();
     grid.box_style.height = LengthOrAuto::px(80.0);
-    grid.box_style.grid_template_rows = vec![fixed(50.0), TrackEntry::Size(TrackSize::Single(TrackBreadth::Auto))];
+    grid.box_style.grid_mut().grid_template_rows = vec![fixed(50.0), TrackEntry::Size(TrackSize::Single(TrackBreadth::Auto))];
     let mut child = ComputedStyle::default();
     vertical(&mut child);
     let inherited = std::sync::Arc::make_mut(&mut child.inherited);
     inherited.font_size = 10.0;
     inherited.line_height = LineHeight::Px(10.0);
-    child.box_style.grid_row_start = GridLine::Line(2);
+    child.box_style.grid_mut().grid_row_start = GridLine::Line(2);
     let input = Node::element(0, "div", grid, vec![Node::element(1, "div", child,
         vec![Node::text(2, "XXX XXX XXX")])]);
     let tree = build_box_tree(&input).unwrap();

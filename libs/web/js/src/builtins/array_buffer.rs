@@ -1,9 +1,9 @@
 //! `ArrayBuffer` and `DataView` (ECMA-262 §25.1, §25.3).
 use super::typed_array::{element_bits, index, properties, proto, require_new, KINDS};
-use super::{arg, constructor, getter, immutable, methods, relative_index, resizable};
-use crate::error::JsResult;
+use super::{arg, constructor, getter, immutable, methods, resizable};
+use crate::error::{try_resize, JsResult, BLOCK_FAILED};
 use crate::atom::Atom;
-use crate::object::{ObjectKind, PropFlags};
+use crate::object::ObjectKind;
 use crate::value::{JsValue, ObjId};
 use crate::vm::{JsContext, NativeCallback, Vm};
 
@@ -16,7 +16,7 @@ fn buffer(cx: &mut JsContext, _: JsValue, a: &[JsValue]) -> JsResult<JsValue> {
     }
     let p = proto(cx, cx.vm.realm.buffer_proto)?;
     cx.vm.check_block_len(max.unwrap_or(n))?;
-    let b = cx.vm.allocate_buffer(p, n)?;
+    let b = cx.allocate_buffer(p, n)?;
     if let Some(max) = max {
         cx.vm.heap.make_resizable(b, max);
     }
@@ -47,31 +47,31 @@ fn buffer_length(cx: &mut JsContext, t: JsValue, _: &[JsValue]) -> JsResult<JsVa
     }
     Err(cx.vm.type_error("Expected an ArrayBuffer"))
 }
+
+pub(super) fn buffer_species(cx: &mut JsContext, ctor: JsValue) -> JsResult<Option<JsValue>> {
+    super::species_override(cx, ctor, "object.constructor is not an object",
+        "object.constructor[Symbol.species] is not a constructor")
+}
+
+/// Construct a custom slice destination. The two buffer kinds allocate
+/// intrinsic results directly and validate custom results separately.
+pub(super) fn custom_slice(cx: &mut JsContext, t: JsValue, intrinsic: ObjId, len: usize) -> JsResult<Option<JsValue>> {
+    let ctor = cx.get_v(t, Atom::CONSTRUCTOR)?;
+    let Some(species) = buffer_species(cx, ctor)? else { return Ok(None) };
+    let species = cx.root(species);
+    if species.as_obj() == Some(intrinsic) {
+        return Ok(None);
+    }
+    let made = cx.construct(species, &[JsValue::number(len as f64)], species)?;
+    Ok(Some(cx.root(made)))
+}
+
 fn buffer_slice(cx: &mut JsContext, t: JsValue, a: &[JsValue]) -> JsResult<JsValue> {
     let (b, n) = require_unshared_buffer(cx, t)?;
-    let first = relative_index(cx, arg(a, 0), n, 0)?;
-    let last = relative_index(cx, arg(a, 1), n, n)?;
-    let len = last.saturating_sub(first);
-    // SpeciesConstructor(this, %ArrayBuffer%)
+    let range = super::slice_range(cx, a, n)?;
+    let len = range.len();
     let intrinsic = cx.vm.realm.buffer_ctor;
-    let ctor = cx.get_v(t, Atom::CONSTRUCTOR)?;
-    let mut species = JsValue::from_obj(intrinsic);
-    if ctor.is_object() {
-        let s = cx.get_v(ctor, Atom::SYM_SPECIES)?;
-        if !s.is_nullish() {
-            if !cx.is_constructor(s) {
-                return Err(cx.vm.type_error("object.constructor[Symbol.species] is not a constructor"));
-            }
-            species = cx.root(s);
-        }
-    } else if !ctor.is_undefined() {
-        return Err(cx.vm.type_error("object.constructor is not an object"));
-    }
-    let out = if species.as_obj() == Some(intrinsic) {
-        cx.vm.allocate_buffer(cx.vm.realm.buffer_proto, len)?
-    } else {
-        let made = cx.construct(species, &[JsValue::number(len as f64)], species)?;
-        cx.root(made);
+    let out = if let Some(made) = custom_slice(cx, t, intrinsic, len)? {
         let (out, made_len) = require_unshared_buffer(cx, made)?;
         if out == b {
             return Err(cx.vm.type_error("The species constructor returned the same ArrayBuffer"));
@@ -81,16 +81,18 @@ fn buffer_slice(cx: &mut JsContext, t: JsValue, a: &[JsValue]) -> JsResult<JsVal
             return Err(cx.vm.type_error("The constructed ArrayBuffer is too short"));
         }
         out
+    } else {
+        cx.allocate_buffer(cx.vm.realm.buffer_proto, len)?
     };
     // The constructor ran script, which may have detached or shrunk `this`.
     let (_, now) = require_unshared_buffer(cx, t)?;
-    let len = len.min(now.saturating_sub(first));
+    let len = len.min(now.saturating_sub(range.start));
     if len == 0 {
         return Ok(JsValue::from_obj(out));
     }
     cx.vm.charge_fuel(len as u64 / 64 + 1)?;
     let mut target = std::mem::take(&mut cx.vm.heap.obj_mut(out).kind.buffer_mut().unwrap().data);
-    target[..len].copy_from_slice(&cx.vm.bytes(b)[first..first + len]);
+    target[..len].copy_from_slice(&cx.vm.bytes(b)[range.start..range.start + len]);
     cx.vm.heap.obj_mut(out).kind.buffer_mut().unwrap().data = target;
     Ok(JsValue::from_obj(out))
 }
@@ -215,9 +217,12 @@ fn transfer<const MODE: u8>(cx: &mut JsContext, t: JsValue, a: &[JsValue]) -> Js
     // view over the result fits its `u32` range fields.
     cx.vm.check_block_len(new_len)?;
     let growth = new_len.saturating_sub(old_len);
-    cx.vm.check_alloc(growth.saturating_add(crate::gc::OBJECT_BYTES))?;
-    let Some(mut bytes) = cx.vm.take_transferable_array_buffer(b) else { unreachable!() };
-    bytes.resize(new_len, 0);
+    cx.reserve_block(growth)?;
+    // `this` keeps its bytes when there is no room for the longer copy.
+    if !try_resize(&mut cx.vm.heap.obj_mut(b).kind.buffer_mut().unwrap().data, new_len) {
+        return Err(cx.vm.range_error(BLOCK_FAILED));
+    }
+    let Some(bytes) = cx.vm.take_transferable_array_buffer(b) else { unreachable!() };
     // The moved bytes are already counted; only the growth is new.
     cx.vm.heap.note_alloc(growth);
     let proto = cx.vm.realm.buffer_proto;
@@ -266,8 +271,7 @@ pub(super) fn install(vm: &mut Vm) {
     let key = vm.atoms.intern("detached");
     getter(vm, bp, key, "get detached", detached);
     for (proto, tag) in [(bp, "ArrayBuffer"), (dv, "DataView")] {
-        let tag = vm.new_string(tag);
-        vm.define_value(proto, Atom::SYM_TO_STRING_TAG, tag, PropFlags(PropFlags::CONFIGURABLE));
+        vm.define_tag(proto, tag);
     }
     for (name, f) in ["buffer", "byteOffset", "byteLength"].into_iter().zip([properties::<0, true> as NativeCallback, properties::<1, true>, properties::<2, true>]) {
         let key = vm.atoms.intern(name);

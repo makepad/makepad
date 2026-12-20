@@ -3,7 +3,7 @@
 use super::lexer::{Atom, Sexpr};
 use super::num::{self, sleb, uleb};
 use super::opcodes::{self, Imm, Op};
-use super::wat::{encode_heap, heap_type, is_index, malformed, typeuse, unsupported, valtype, Features, Space, Spaces, Types, R};
+use super::wat::{encode_heap, heap_type, is_index, malformed, reference, typeuse, unsupported, valtype, Features, Space, Spaces, Types, R};
 
 /// Encoder state for one instruction sequence.
 pub struct Body<'c> {
@@ -18,7 +18,7 @@ pub struct Body<'c> {
     pub names_data: bool,
 }
 
-/// A block opened by a plain (linear) `block`/`loop`/`if`.
+/// A block opened by a linear structured instruction.
 struct Open { opcode: u8, seen_else: bool }
 
 fn take_label(items: &[Sexpr], i: &mut usize) -> Option<String> {
@@ -57,11 +57,7 @@ impl Body<'_> {
                     let op = self.op(w)?;
                     match op.imm {
                         Imm::Block => {
-                            let label = take_label(items, &mut i);
-                            let bt = self.block_type(items, &mut i)?;
-                            op.encode(&mut self.out);
-                            self.out.extend(bt);
-                            self.labels.push(label);
+                            self.open_block(op, items, &mut i)?;
                             open.push(Open { opcode: op.code as u8, seen_else: false });
                         }
                         Imm::Else => {
@@ -132,11 +128,7 @@ impl Body<'_> {
                 self.out.push(0x0b);
             }
             Imm::Block => {
-                let label = take_label(list, &mut i);
-                let bt = self.block_type(list, &mut i)?;
-                op.encode(&mut self.out);
-                self.out.extend(bt);
-                self.labels.push(label);
+                self.open_block(op, list, &mut i)?;
                 self.seq(&list[i..])?;
                 self.labels.pop();
                 self.out.push(0x0b);
@@ -153,6 +145,40 @@ impl Body<'_> {
                 self.out.extend(bytes);
             }
         }
+        Ok(())
+    }
+
+    fn open_block(&mut self, op: Op, items: &[Sexpr], i: &mut usize) -> R<()> {
+        let label = take_label(items, i);
+        let bt = self.block_type(items, i)?;
+        op.encode(&mut self.out);
+        self.out.extend(bt);
+        // Catch labels refer to enclosing blocks, before the try_table label is in scope.
+        if op.code == 0x1f {
+            let start = *i;
+            while matches!(items.get(*i).and_then(Sexpr::head), Some("catch" | "catch_all" | "catch_ref" | "catch_all_ref")) {
+                *i += 1;
+            }
+            uleb(&mut self.out, (*i - start) as u64);
+            for clause in &items[start..*i] {
+                let list = clause.list().unwrap();
+                let target = match clause.head() {
+                    Some("catch" | "catch_ref") if list.len() == 3 => {
+                        self.out.push(u8::from(clause.is("catch_ref")));
+                        uleb(&mut self.out, u64::from(self.sp.tags.resolve(list.get(1))?));
+                        &list[2]
+                    }
+                    Some("catch_all" | "catch_all_ref") if list.len() == 2 => {
+                        self.out.push(2 + u8::from(clause.is("catch_all_ref")));
+                        &list[1]
+                    }
+                    _ => return malformed("unexpected token in catch clause"),
+                };
+                let depth = self.label(Some(target))?;
+                uleb(&mut self.out, u64::from(depth));
+            }
+        }
+        self.labels.push(label);
         Ok(())
     }
 
@@ -229,7 +255,7 @@ impl Body<'_> {
     /// Encodes one non-structured instruction and its immediates.
     fn plain(&mut self, op: Op, items: &[Sexpr], i: &mut usize) -> R<Vec<u8>> {
         let mut b = vec![];
-        op.encode(&mut b);
+        if op.imm != Imm::Cast { op.encode(&mut b); }
         let sp = self.sp;
         match op.imm {
             Imm::None => {}
@@ -244,6 +270,7 @@ impl Body<'_> {
                 uleb(&mut b, u64::from(default));
             }
             Imm::Func => { let f = sp.funcs.resolve(items.get(*i))?; *i += 1; uleb(&mut b, u64::from(f)); }
+            Imm::Tag => { let t = sp.tags.resolve(items.get(*i))?; *i += 1; uleb(&mut b, u64::from(t)); }
             Imm::CallIndirect => {
                 let table = Self::opt_index(items, i, &sp.tables)?;
                 let tu = typeuse(items, i, &self.types.space, false, self.feats)?;
@@ -366,7 +393,41 @@ impl Body<'_> {
                 *i += 1;
                 encode_heap(heap, &mut b);
             }
-            Imm::Type => { let t = self.types.space.resolve(items.get(*i))?; *i += 1; uleb(&mut b, u64::from(t)); }
+            Imm::Type | Imm::Field | Imm::ArrayFixed | Imm::ArrayData | Imm::ArrayElem | Imm::ArrayCopy => {
+                let ty = self.types.space.resolve(items.get(*i))?;
+                uleb(&mut b, u64::from(ty));
+                *i += 1;
+                let arg = items.get(*i);
+                let idx = match op.imm {
+                    Imm::Type => return Ok(b),
+                    Imm::Field => self.types.field(ty, arg)?,
+                    Imm::ArrayFixed => word_at(items, *i, "array length").and_then(|w| {
+                        num::parse_u32(w).map_or_else(|| malformed(format!("constant out of range {w}")), Ok)
+                    })?,
+                    Imm::ArrayData => { self.names_data = true; sp.datas.resolve(arg)? }
+                    Imm::ArrayElem => sp.elems.resolve(arg)?,
+                    Imm::ArrayCopy => self.types.space.resolve(arg)?,
+                    _ => unreachable!(),
+                };
+                uleb(&mut b, u64::from(idx));
+                *i += 1;
+            }
+            Imm::Cast => {
+                let (nullable, heap) = reference(items.get(*i), &self.types.space, self.feats)?;
+                *i += 1;
+                Op { code: op.code + u32::from(nullable), ..op }.encode(&mut b);
+                encode_heap(heap, &mut b);
+            }
+            Imm::BrCast => {
+                let depth = self.label(items.get(*i))?;
+                let (src_null, src) = reference(items.get(*i + 1), &self.types.space, self.feats)?;
+                let (dst_null, dst) = reference(items.get(*i + 2), &self.types.space, self.feats)?;
+                *i += 3;
+                b.push(u8::from(src_null) | u8::from(dst_null) << 1);
+                uleb(&mut b, u64::from(depth));
+                encode_heap(src, &mut b);
+                encode_heap(dst, &mut b);
+            }
         }
         Ok(b)
     }

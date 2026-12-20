@@ -4,7 +4,7 @@ use super::CarouselTarget;
 use crate::interaction::carousel_active::{self, anchor_targets, current_anchor};
 use crate::tree_build::layout_id;
 use crate::{PageSession, RuntimeConfig};
-use makepad_web_css::PseudoElement;
+use makepad_web_css::{ComputedStyle, PseudoElement};
 use makepad_web_dom::NodeId;
 use makepad_web_layout::{LineItem, PaintNode};
 use makepad_web_types::{FixedTextMeasurer, PageCommand, Point, Rect, Size, WebInputEvent};
@@ -215,7 +215,7 @@ fn carousel_column_scroll_markers_activate_multicol_columns() {
         let tree = &mut p.host.paint_tree;
         let index = tree.index_of(layout_id(s)).expect("the scroll container");
         let origin = tree.nodes[index].padding_box;
-        tree.nodes[index].column_boxes = (0..3).map(|i| Rect::new(origin.x + 100. * i as f32, origin.y, 100., 50.)).collect();
+        tree.nodes[index].edit_rare(|r| r.column_boxes = (0..3).map(|i| Rect::new(origin.x + 100. * i as f32, origin.y, 100., 50.)).collect());
     };
     fragment(&mut p);
     // The frame's reconciliation sees the new columns and restyles, which makes their markers.
@@ -308,12 +308,12 @@ fn pseudo_containers_skip_originator_except_root() {
     assert_eq!(names("s"), ["outer"]);
     assert_eq!(names("t"), ["outer", "inner"]);
     let outer = node_id(&p, "c");
-    let mut base = p.host.styles.elements[&outer].clone();
-    base.box_style.container_names = vec!["base".into()];
+    let mut base = ComputedStyle::clone(&p.host.styles.elements[&outer]);
+    base.box_style.fx_mut().container_names = vec!["base".into()];
     p.host.base_styles.elements.insert(outer, base);
     let entry = entries(&p, "s").pop().unwrap();
     assert_eq!(entry.names, ["base"]);
-    assert_eq!(entry.size, p.host.styles.containers[&outer]);
+    assert_eq!(entry.size, p.host.styles.containers[&outer].size);
     let root = page("<html id=r><style>:root{container:rootbox / inline-size}</style></html>");
     let at_root = entries(&root, "r");
     assert_eq!(at_root.len(), 1);
@@ -361,12 +361,12 @@ fn column_boxes_of_uses_anonymous_content_box() {
     let tree = p.paint_tree();
     let node = |id| tree.find(layout_id(node_id(&p, id))).unwrap();
     let fieldset = node("f");
-    assert!(fieldset.column_boxes.is_empty());
+    assert!(fieldset.column_boxes().is_empty());
     assert_eq!(super::column_boxes_of(tree, fieldset), [5., 35., 65.].map(|x| Rect::new(x, 7., 30., 20.)));
     let mut own = fieldset.clone();
-    own.column_boxes = vec![Rect::new(1., 2., 3., 4.)];
-    assert_eq!(super::column_boxes_of(tree, &own), own.column_boxes);
-    assert!(!node("nested").column_boxes.is_empty());
+    own.edit_rare(|r| r.column_boxes = vec![Rect::new(1., 2., 3., 4.)]);
+    assert_eq!(super::column_boxes_of(tree, &own), own.column_boxes());
+    assert!(!node("nested").column_boxes().is_empty());
     assert!(super::column_boxes_of(tree, node("parent")).is_empty());
 }
 

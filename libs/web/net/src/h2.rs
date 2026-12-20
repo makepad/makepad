@@ -1,20 +1,27 @@
 //! One worker owns the TLS 1.3 session (`BrowserStream`) and both HPACK contexts. A socket watcher
 //! wakes it on incoming bytes, so it can also wake on a new multiplexed fetch.
+//!
+//! Every stream has the time limits of its own request. One that stands still is cancelled on the
+//! wire (`RST_STREAM`), and its siblings go on.
 #![forbid(unsafe_code)]
 use crate::timing::micros;
-use crate::{HttpProtocol, NetError, NetLimits, NetTiming, RawHttpRequest, RawHttpResponse};
+use crate::stream::{take_window, CancelToken, Frame, IncomingBody, StreamHead, StreamResponse};
+use crate::{Headers, HttpProtocol, NetError, NetLimits, RawHttpRequest, RawHttpResponse, ResponseMetadata};
 use crate::tls_stream::BrowserStream;
 use std::collections::VecDeque;
 use std::io::{self, Read, Write};
-use std::net::TcpStream;
+use std::net::{IpAddr, Shutdown, TcpStream};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
-use std::sync::{mpsc, Arc};
+use std::sync::{mpsc, Arc, OnceLock, Weak};
 use std::thread;
 use std::time::{Duration, Instant};
 
 mod protocol;
-use protocol::Protocol;
-pub(crate) use protocol::request_fields;
+use protocol::{
+    Protocol, CONTINUATION, CREDIT_BATCH, DATA, END_HEADERS, END_STREAM, FRAME_SIZE,
+    FRAME_SIZE_ERROR, HEADERS, MAX_ID, PUSH_PROMISE, RST_STREAM,
+};
+pub(crate) use protocol::{request_fields, Tunnel};
 
 /// HTTP/2 settings, receive windows and request framing used by a browser client.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -25,10 +32,10 @@ pub enum H2Profile {
 }
 
 impl H2Profile {
-    fn settings(self) -> [(u16, u32); 4] {
+    fn settings(self, max_head_bytes: usize) -> [(u16, u32); 4] {
         match self {
             Self::Safari => [(2, 0), (3, 100), (4, self.receive_stream_window()), (9, 1)],
-            Self::Chromium => [(1, self.header_table_size() as u32), (2, 0), (4, self.receive_stream_window()), (6, 262_144)],
+            Self::Chromium => [(1, self.header_table_size() as u32), (2, 0), (4, self.receive_stream_window()), (6, u32::try_from(max_head_bytes).unwrap_or(u32::MAX))],
         }
     }
 
@@ -60,86 +67,212 @@ pub(crate) enum Failure {
     Unprocessed,
     Error(NetError),
 }
-type Reply = mpsc::Sender<Result<RawHttpResponse, Failure>>;
+type Outcome = Result<RawHttpResponse, Failure>;
+enum Reply {
+    Complete(mpsc::Sender<Outcome>),
+    Streaming {
+        result: mpsc::Sender<Outcome>,
+        chunks: mpsc::Sender<Arc<[u8]>>,
+        received: usize,
+        /// Pull readers receive the head on `result`, then DATA on `chunks`,
+        /// then the trailers or a late failure on `result`. Only they owe credit.
+        unread: Option<u32>,
+        /// The reader also takes each `103` head on `result`, ahead of the final one.
+        hints: bool,
+    },
+    Tunnel,
+}
+impl From<mpsc::Sender<Outcome>> for Reply {
+    fn from(result: mpsc::Sender<Outcome>) -> Self {
+        Self::Complete(result)
+    }
+}
+impl Reply {
+    fn is_tunnel(&self) -> bool {
+        matches!(self, Self::Tunnel)
+    }
+
+    fn pulled(&self) -> bool {
+        matches!(self, Self::Streaming { unread: Some(_), .. })
+    }
+
+    /// Never runs the reader's callback here: the session's worker only queues the fields.
+    fn send_hints(&self, headers: Headers) {
+        if let Self::Streaming { result, hints: true, .. } = self {
+            let _ = result.send(Ok(RawHttpResponse { status: 103, status_text: None, headers, body: Vec::new() }));
+        }
+    }
+
+    fn send_head(&self, response: &mut RawHttpResponse) {
+        if let Self::Streaming { result, unread: Some(_), .. } = self {
+            let _ = result.send(Ok(RawHttpResponse {
+                status: response.status, status_text: response.status_text.take(),
+                headers: std::mem::take(&mut response.headers), body: Vec::new(),
+            }));
+        }
+    }
+
+    fn body_len(&self, body: &[u8]) -> usize {
+        match self {
+            Self::Streaming { received, .. } => *received,
+            _ => body.len(),
+        }
+    }
+
+    fn append(&mut self, body: &mut Vec<u8>, bytes: &[u8]) {
+        if bytes.is_empty() { return; }
+        if let Self::Streaming { chunks, received, unread, .. } = self {
+            // Never wait on a sibling's reader. The response limit or the advertised
+            // stream window bounds how much can be waiting on this channel.
+            *received += bytes.len();
+            if let Some(unread) = unread { *unread += bytes.len() as u32; }
+            let _ = chunks.send(Arc::from(bytes));
+        } else {
+            body.extend_from_slice(bytes);
+        }
+    }
+
+    fn send(&self, response: Outcome) -> Result<(), mpsc::SendError<Outcome>> {
+        match self {
+            Self::Complete(result) | Self::Streaming { result, .. } => result.send(response),
+            Self::Tunnel => Ok(()),
+        }
+    }
+}
 struct Request {
+    deadline: Option<Instant>,
+    cancel: Option<CancelToken>,
     request: RawHttpRequest,
     limits: NetLimits,
     reply: Reply,
-    marks: Option<Arc<StreamMarks>>,
+    marks: Arc<StreamMarks>,
 }
-/// What the session worker measures for one timed stream. It writes these before the frame
-/// that completes the response reaches the protocol, so the caller reads them after its reply.
+/// What the session worker notes of one stream. It writes these before the frame that completes
+/// the response reaches the protocol, so the caller reads them after its reply.
 #[derive(Default)]
 struct StreamMarks {
+    id: AtomicU32,
     /// From the request's HEADERS frame to the first response HEADERS frame.
     ttfb_us: AtomicU32,
     /// From there to the frame that ends the stream.
     download_us: AtomicU32,
     /// The stream's HEADERS, CONTINUATION and DATA frames as received, frame headers included.
     wire_bytes: AtomicUsize,
+    /// What the stream waited for too long, if that is how it ended.
+    expired: OnceLock<&'static str>,
 }
-/// A timed stream the worker is still waiting on.
-struct Timed {
+impl StreamMarks {
+    fn receive(&self, result: &mpsc::Receiver<Outcome>) -> Outcome {
+        result.recv().unwrap_or_else(|_| {
+            // GOAWAY may retire the worker while a new request is in its
+            // inbox. Only a request without a stream ID is safe to retry.
+            if self.id.load(Ordering::Acquire) == 0 { return Err(Failure::Unprocessed); }
+            Err(Failure::Error(io::Error::new(io::ErrorKind::UnexpectedEof, "HTTP/2 connection closed").into()))
+        }).map_err(|failure| match self.expired.get() {
+            Some(&what) => Failure::Error(io::Error::new(io::ErrorKind::TimedOut, what).into()),
+            None => failure,
+        })
+    }
+}
+
+/// A partly received or informational header block is not the final head.
+#[derive(Clone, Copy)]
+enum Waiting { Head, Body, Reader }
+
+/// A stream the worker is still waiting on.
+struct Awaited {
     id: u32,
     sent: Instant,
     head: Option<Instant>,
+    /// Last request write until the final head, then last body progress.
+    moved: Instant,
+    header_timeout: Duration,
+    idle_timeout: Duration,
+    waiting: Waiting,
     marks: Arc<StreamMarks>,
 }
-/// Notes one received frame of a timed stream. O(timed streams), and not called without any.
-fn mark(timed: &mut Vec<Timed>, kind: u8, flags: u8, id: u32, wire: usize) {
-    let Some(i) = timed.iter().position(|t| t.id == id) else { return };
-    let t = &mut timed[i];
-    if matches!(kind, 0 | 1 | 9) {
-        t.marks.wire_bytes.fetch_add(wire, Ordering::Relaxed);
+impl Awaited {
+    /// The instant to give up at; none when that is beyond what the clock can tell.
+    fn deadline(&self) -> Option<Instant> {
+        self.moved.checked_add(match self.waiting {
+            Waiting::Head => self.header_timeout,
+            Waiting::Body => self.idle_timeout,
+            Waiting::Reader => return None,
+        })
     }
-    if kind == 1 && t.head.is_none() {
+}
+/// Notes one received frame of a stream. O(open streams).
+fn mark(awaited: &mut [Awaited], kind: u8, flags: u8, id: u32, wire: usize) -> Option<usize> {
+    let i = awaited.iter().position(|t| t.id == id)?;
+    let t = &mut awaited[i];
+    if matches!(kind, DATA | HEADERS | CONTINUATION) {
+        t.marks.wire_bytes.fetch_add(wire, Ordering::Relaxed);
+        if !matches!(t.waiting, Waiting::Head) { t.moved = Instant::now(); }
+    }
+    if kind == HEADERS && t.head.is_none() {
         t.head = Some(Instant::now());
         t.marks.ttfb_us.store(micros(t.sent.elapsed()), Ordering::Relaxed);
     }
-    // END_STREAM on DATA or HEADERS, or RST_STREAM.
-    if (kind <= 1 && flags & 1 != 0) || kind == 3 {
+    if (matches!(kind, DATA | HEADERS) && flags & END_STREAM != 0) || kind == RST_STREAM
+        || kind == CONTINUATION && flags & END_HEADERS != 0 {
         if let Some(head) = t.head {
             t.marks.download_us.store(micros(head.elapsed()), Ordering::Relaxed);
         }
-        timed.swap_remove(i);
+    }
+    Some(i)
+}
+/// Ends the session, which is idle then, once its last client is gone.
+struct Session(Weak<TcpStream>);
+impl Drop for Session {
+    fn drop(&mut self) {
+        // The worker sees the end of its input, says goodbye and closes the rest.
+        if let Some(tcp) = self.0.upgrade() { let _ = tcp.shutdown(Shutdown::Read); }
     }
 }
 enum Event {
     Request(Request),
+    Cancel(Arc<StreamMarks>),
+    Taken { id: u32, bytes: u32 },
     Readable(io::Result<usize>),
 }
 
 #[derive(Clone)]
 pub(crate) struct Client {
     conn_id: u64,
+    peer_ip: IpAddr,
     tls_version: u16,
     tls_cipher: u16,
-    events: mpsc::SyncSender<Event>,
+    events: mpsc::Sender<Event>,
     accepting: Arc<AtomicBool>,
+    _session: Arc<Session>,
 }
 impl Client {
+    pub(crate) fn peer_ip(&self) -> IpAddr { self.peer_ip }
+
     pub(crate) fn accepting(&self) -> bool {
         self.accepting.load(Ordering::Acquire)
     }
 
     pub(crate) fn start(socket: BrowserStream) -> Result<Self, NetError> {
-        Self::start_protocol(socket, Protocol::new())
+        Self::start_protocol(socket, Protocol::new(), NetLimits::default().max_head_bytes)
     }
 
-    pub(crate) fn start_with_profile(socket: BrowserStream, profile: H2Profile) -> Result<Self, NetError> {
-        Self::start_protocol(socket, Protocol::with_profile(profile))
+    pub(crate) fn start_with_profile(socket: BrowserStream, profile: H2Profile, max_head_bytes: usize) -> Result<Self, NetError> {
+        Self::start_protocol(socket, Protocol::with_profile(profile), max_head_bytes)
     }
 
-    fn start_protocol(mut socket: BrowserStream, mut protocol: Protocol) -> Result<Self, NetError> {
+    fn start_protocol(mut socket: BrowserStream, mut protocol: Protocol, max_head_bytes: usize) -> Result<Self, NetError> {
         let (tls_version, tls_cipher) = socket.tls_info();
+        let peer_ip = socket.peer_ip()?;
         let tcp = Arc::new(socket.try_clone_tcp()?);
         let readiness = tcp.clone();
+        let session = Arc::new(Session(Arc::downgrade(&tcp)));
         let mut preface = Vec::new();
-        protocol.preface(&mut preface)?;
+        protocol.preface(&mut preface, max_head_bytes)?;
         socket.write_all(&preface)?;
         socket.flush()?;
 
-        let (events, incoming) = mpsc::sync_channel(0);
+        let (events, incoming) = mpsc::channel();
         let (rearm, armed) = mpsc::channel();
         let peer = events.clone();
         let accepting = Arc::new(AtomicBool::new(true));
@@ -147,7 +280,7 @@ impl Client {
         thread::Builder::new()
             .name("http2-readiness".into())
             .spawn(move || {
-                watch_socket(&readiness, armed, peer);
+                watch_socket(&readiness, armed, |ready| peer.send(Event::Readable(ready)).is_ok());
             })?;
         thread::Builder::new()
             .name("http2-session".into())
@@ -168,56 +301,150 @@ impl Client {
                         .into_replies()
                         .chain(pending.into_iter().map(|r| r.reply))
                     {
-                        // A transport failure can affect several simultaneous requests.
-                        let error = match &cause {
-                            NetError::InvalidHttp(msg) => NetError::InvalidHttp(msg),
-                            NetError::Io(e) => io::Error::new(e.kind(), e.to_string()).into(),
-                            _ => io::Error::other(cause.to_string()).into(),
-                        };
-                        let _ = reply.send(Err(Failure::Error(error)));
+                        let _ = reply.send(Err(Failure::Error(cause.for_observer())));
                     }
                 }
                 socket.shutdown();
             })?;
-        Ok(Self { events, accepting, conn_id: crate::diag::next_conn_id(), tls_version, tls_cipher })
+        Ok(Self { events, accepting, _session: session, conn_id: crate::diag::next_conn_id(), peer_ip, tls_version, tls_cipher })
     }
 
-    /// One request on a new stream of this session. With `timing` the worker also measures
+    /// One request on a new stream of this session. `metadata` takes what the worker measured:
     /// the stream's time to first byte, download time and received bytes.
     pub(crate) fn round_trip_timed(
         &self,
         request: &RawHttpRequest,
         limits: &NetLimits,
-        timing: Option<&mut NetTiming>,
+        metadata: Option<&mut ResponseMetadata>,
+        on_chunk: &mut Option<&mut dyn FnMut(&[u8])>,
+        cancel: Option<&CancelToken>,
     ) -> Result<RawHttpResponse, Failure> {
         if !self.accepting() {
             return Err(Failure::Unprocessed);
         }
-        let marks = timing.is_some().then(Arc::<StreamMarks>::default);
-        let (reply, result) = mpsc::channel();
+        let marks = Arc::<StreamMarks>::default();
+        let (sender, result) = mpsc::channel();
+        let (reply, chunks) = if let Some(callback) = on_chunk {
+            let (chunks, arriving) = mpsc::channel();
+            (Reply::Streaming { result: sender, chunks, received: 0, unread: None, hints: false }, Some((callback, arriving)))
+        } else {
+            (Reply::Complete(sender), None)
+        };
         self.events
             .send(Event::Request(Request {
+                deadline: Instant::now().checked_add(limits.header_timeout),
+                cancel: cancel.cloned(),
                 request: request.clone(),
                 limits: limits.clone(),
                 reply,
                 marks: marks.clone(),
             }))
             .map_err(|_| Failure::Unprocessed)?;
-        let response = result.recv().map_err(|_| {
-            Failure::Error(
-                io::Error::new(io::ErrorKind::UnexpectedEof, "HTTP/2 connection closed").into(),
-            )
-        })??;
-        if let (Some(timing), Some(marks)) = (timing, marks) {
-            timing.ttfb_us = marks.ttfb_us.load(Ordering::Relaxed);
-            timing.download_us = marks.download_us.load(Ordering::Relaxed);
-            timing.transfer_bytes = marks.wire_bytes.load(Ordering::Relaxed);
-            timing.conn_id = self.conn_id;
-            timing.tls_version = self.tls_version;
-            timing.tls_cipher = self.tls_cipher;
-            timing.protocol = HttpProtocol::Http2;
+        let _registration = cancel.map(|c| self.interrupt(c, &marks));
+        // The request thread alone runs the observer and assembles the final
+        // response. Dropping Reply closes the channel after the last chunk.
+        let mut body = Vec::new();
+        if let Some((callback, chunks)) = chunks {
+            while let Ok(chunk) = chunks.recv() {
+                let seen = body.len();
+                body.extend_from_slice(&chunk);
+                chunks.try_iter().for_each(|chunk| body.extend_from_slice(&chunk));
+                callback(&body[seen..]);
+            }
+        }
+        let mut response = marks.receive(&result)?;
+        if !body.is_empty() { response.body = body; }
+        if let Some(meta) = metadata {
+            meta.peer_ip = Some(self.peer_ip);
+            self.record(&marks, &mut meta.timing);
         }
         Ok(response)
+    }
+
+    // Tag the exchange even while it waits for a stream ID. Sending a
+    // cancellation must never block the caller or close the TLS socket.
+    fn interrupt(&self, cancel: &CancelToken, marks: &Arc<StreamMarks>) -> Arc<dyn Fn() + Send + Sync> {
+        let (events, tag) = (self.events.clone(), marks.clone());
+        cancel.on_cancel(move || { let _ = events.send(Event::Cancel(tag.clone())); })
+    }
+
+    fn record(&self, marks: &StreamMarks, timing: &mut crate::NetTiming) {
+        timing.ttfb_us = marks.ttfb_us.load(Ordering::Relaxed);
+        timing.download_us = marks.download_us.load(Ordering::Relaxed);
+        timing.transfer_bytes = marks.wire_bytes.load(Ordering::Relaxed);
+        timing.conn_id = self.conn_id;
+        timing.tls_version = self.tls_version;
+        timing.tls_cipher = self.tls_cipher;
+        timing.protocol = HttpProtocol::Http2;
+    }
+
+    pub(crate) fn round_trip_stream(
+        &self, request: &RawHttpRequest, limits: &NetLimits, window: usize, cancel: CancelToken, timing: &mut crate::NetTiming,
+        hints: Option<&crate::stream::EarlyHints>,
+    ) -> Result<StreamResponse, Failure> {
+        if !self.accepting() { return Err(Failure::Unprocessed); }
+        let marks = Arc::<StreamMarks>::default();
+        let (sender, result) = mpsc::channel();
+        let (chunks, arriving) = mpsc::channel();
+        let reply = Reply::Streaming { result: sender, chunks, received: 0, unread: Some(0), hints: hints.is_some() };
+        self.events.send(Event::Request(Request {
+            deadline: Instant::now().checked_add(limits.header_timeout),
+            cancel: Some(cancel.clone()),
+            request: request.clone(), limits: limits.clone(), reply, marks: marks.clone(),
+        })).map_err(|_| Failure::Unprocessed)?;
+        let registration = self.interrupt(&cancel, &marks);
+        let response = loop {
+            match (marks.receive(&result), hints) {
+                (Ok(early), Some(hints)) if early.status == 103 => hints(&early.headers),
+                (response, _) => break response,
+            }
+        };
+        cancel.check().map_err(Failure::Error)?;
+        let RawHttpResponse { status, status_text, headers, .. } = response?;
+        let head = StreamHead { status, status_text, headers, peer_ip: Some(self.peer_ip) };
+        self.record(&marks, timing);
+        // DATA may already be buffered by the time the caller sees the head.
+        timing.download_us = 0;
+        timing.transfer_bytes = crate::timing::header_bytes(&head.headers);
+        let id = marks.id.load(Ordering::Relaxed);
+        let client = self.clone();
+        let (mut partial, mut taken) = (None, 0);
+        let body = IncomingBody::new(cancel, move || {
+            let _keep = &registration;
+            let (chunk, mut offset) = if let Some(rest) = partial.take() {
+                rest
+            } else {
+                let arrived = arriving.try_recv().or_else(|_| {
+                    if taken != 0 {
+                        let _ = client.events.send(Event::Taken { id, bytes: std::mem::take(&mut taken) });
+                    }
+                    arriving.recv()
+                });
+                let Ok(next) = arrived else {
+                    return match marks.receive(&result) {
+                        Ok(end) => Ok(Frame::End(end.headers)),
+                        Err(Failure::Error(error)) => Err(error),
+                        Err(Failure::Unprocessed) => Err(NetError::PrematureEof),
+                    };
+                };
+                (next, 0)
+            };
+            // Move a whole DATA frame directly to the reader. Retain the
+            // frame only when the requested window splits it.
+            let bytes = if chunk.len() <= window {
+                chunk
+            } else {
+                let bytes = take_window(&chunk, &mut offset, window);
+                if offset < chunk.len() { partial = Some((chunk, offset)); }
+                bytes
+            };
+            taken += bytes.len() as u32;
+            if taken >= CREDIT_BATCH {
+                let _ = client.events.send(Event::Taken { id, bytes: std::mem::take(&mut taken) });
+            }
+            Ok(Frame::Data(bytes))
+        });
+        Ok(StreamResponse { head, body })
     }
 
     pub(crate) fn retire(&self) {
@@ -225,9 +452,10 @@ impl Client {
     }
 }
 
-// Peeking never consumes ciphertext. Only one readiness notification can be
-// outstanding. Socket shutdown wakes the watcher even when the peer is silent.
-fn watch_socket(tcp: &TcpStream, armed: mpsc::Receiver<()>, events: mpsc::SyncSender<Event>) {
+/// Calls `notify` once the socket has something to read or has ended, once for every `armed`,
+/// until it returns false or the socket has ended. Peeking never consumes ciphertext. Socket
+/// shutdown wakes the watcher even when the peer is silent.
+pub(crate) fn watch_socket(tcp: &TcpStream, armed: mpsc::Receiver<()>, mut notify: impl FnMut(io::Result<usize>) -> bool) {
     while armed.recv().is_ok() {
         let ready = loop {
             match tcp.peek(&mut [0]) {
@@ -245,51 +473,87 @@ fn watch_socket(tcp: &TcpStream, armed: mpsc::Receiver<()>, events: mpsc::SyncSe
             }
         };
         let ended = !matches!(ready, Ok(1..));
-        if events.send(Event::Readable(ready)).is_err() || ended {
+        if !notify(ready) || ended {
             break;
         }
     }
 }
 
-const FRAME_SIZE: usize = 16_384;
 const IDLE_TIMEOUT: Duration = Duration::from_secs(60);
-const IO_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Retain partial frame headers and payloads across reads. The largest
 /// incomplete prefix is bounded by the advertised maximum frame size.
 #[derive(Default)]
-struct Frames(Vec<u8>);
+struct Frames {
+    partial: Vec<u8>,
+    /// The protocol takes a frame of any kind next: the peer's SETTINGS have come, and no header
+    /// block is open.
+    between: bool,
+}
 impl Frames {
     fn feed(
         &mut self,
         data: &[u8],
         protocol: &mut Protocol,
         output: &mut Vec<u8>,
-        timed: &mut Vec<Timed>,
+        awaited: &mut Vec<Awaited>,
     ) -> Result<(), NetError> {
-        self.0.extend_from_slice(data);
+        self.partial.extend_from_slice(data);
         let mut offset = 0;
-        while self.0.len() - offset >= 9 {
-            let f = &self.0[offset..];
+        while self.partial.len() - offset >= 9 {
+            let f = &self.partial[offset..];
             let length = u32::from_be_bytes([0, f[0], f[1], f[2]]) as usize;
             if length > FRAME_SIZE {
                 // GOAWAY(FRAME_SIZE_ERROR), last peer-initiated stream = 0.
-                output.extend_from_slice(&[0, 0, 8, 7, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 6]);
+                protocol::send_goaway(output, 0, FRAME_SIZE_ERROR)?;
                 return Err(NetError::InvalidHttp("oversized HTTP/2 frame"));
             }
             if f.len() - 9 < length {
                 break;
             }
-            let id = u32::from_be_bytes(f[5..9].try_into().unwrap()) & 0x7fff_ffff;
-            if !timed.is_empty() {
-                mark(timed, f[3], f[4], id, 9 + length);
-            }
+            let id = frame_stream(f).unwrap();
+            let index = mark(awaited, f[3], f[4], id, 9 + length);
             protocol.frame(output, f[3], f[4], id, &f[9..9 + length])?;
+            // END_STREAM can precede the final CONTINUATION. Keep the deadline
+            // until the protocol actually releases this stream.
+            if let Some(i) = index {
+                if let Some(waiting) = protocol.waiting_for(id) {
+                    if matches!(awaited[i].waiting, Waiting::Head) && !matches!(waiting, Waiting::Head) {
+                        awaited[i].moved = Instant::now();
+                    }
+                    awaited[i].waiting = waiting;
+                } else {
+                    awaited.swap_remove(i);
+                }
+            }
+            // HEADERS, PUSH_PROMISE or CONTINUATION without END_HEADERS.
+            self.between = !(matches!(f[3], HEADERS | PUSH_PROMISE | CONTINUATION) && f[4] & END_HEADERS == 0);
             offset += 9 + length;
         }
-        self.0.drain(..offset);
+        self.partial.drain(..offset);
         Ok(())
     }
+}
+
+/// The stream of the first frame in `output`, if there is one.
+fn frame_stream(output: &[u8]) -> Option<u32> {
+    let id = output.get(5..9)?;
+    Some(u32::from_be_bytes(id.try_into().unwrap()) & MAX_ID)
+}
+
+/// Cancels the streams that stood still for too long, on the wire and for those who wait.
+fn expire(
+    awaited: &mut Vec<Awaited>, frames: &Frames, protocol: &mut Protocol, output: &mut Vec<u8>,
+) -> Result<(), NetError> {
+    let now = Instant::now();
+    while let Some(i) = awaited.iter().position(|t| t.deadline().is_some_and(|at| at <= now)) {
+        // The peer broke off where nothing else can follow: no other stream can move either.
+        if !frames.between { return Err(io::Error::new(io::ErrorKind::TimedOut, "HTTP/2 peer stalled").into()); }
+        let t = awaited.swap_remove(i);
+        let _ = t.marks.expired.set(if matches!(t.waiting, Waiting::Head) { "no response head in time" } else { "the response stalled" });
+        protocol.cancel(output, t.id)?;
+    }
+    Ok(())
 }
 
 fn run(
@@ -304,9 +568,13 @@ fn run(
     let mut input = [0; FRAME_SIZE];
     let mut frames = Frames::default();
     let mut output = Vec::new();
-    let mut timed: Vec<Timed> = Vec::new();
-    let mut watching = false;
+    let mut awaited: Vec<Awaited> = Vec::new();
+    // Once ready, drain to WouldBlock. The next turn can accept work and
+    // service deadlines between records without waking the socket watcher.
+    enum Input { Arm, Watching, Ready }
+    let mut input_state = if socket.buffered() != 0 { Input::Ready } else { Input::Arm };
     let mut last_busy = Instant::now();
+    let mut queue_deadline = None;
     loop {
         if protocol.draining() || !accepting.load(Ordering::Acquire) {
             accepting.store(false, Ordering::Release);
@@ -319,77 +587,117 @@ fn run(
                 return Ok(());
             }
         }
+        // A peer may forbid new streams while all open streams wait
+        // for their readers. A queued request still has its own deadline.
+        if pending.is_empty() {
+            queue_deadline = None;
+        } else if queue_deadline.is_some_and(|at| at <= Instant::now()) {
+            let now = Instant::now();
+            pending.retain(|r| {
+                if r.deadline.is_none_or(|at| at > now) { return true; }
+                let cause = io::Error::new(io::ErrorKind::TimedOut, "no HTTP/2 stream available in time");
+                let _ = r.reply.send(Err(Failure::Error(cause.into())));
+                false
+            });
+            queue_deadline = pending.iter().filter_map(|r| r.deadline).min();
+        }
         let mut progressed = false;
         if protocol.can_open() {
             if let Some(r) = pending.pop_front() {
+                // A cancellation can be queued behind the SETTINGS event
+                // which just freed a stream. Check before writing HEADERS.
+                if r.cancel.as_ref().is_some_and(CancelToken::is_cancelled) {
+                    let _ = r.reply.send(Err(Failure::Error(NetError::Aborted)));
+                    continue;
+                }
                 let at = output.len();
+                let NetLimits { header_timeout, idle_progress_timeout: idle_timeout, .. } = r.limits;
                 protocol.open(&mut output, r.request, r.limits, r.reply)?;
-                // A stream that opened wrote its HEADERS frame at `at`: its ID is in that frame.
-                if let (Some(marks), Some(f)) = (r.marks, output.get(at..at + 9)) {
-                    let id = u32::from_be_bytes([f[5], f[6], f[7], f[8]]) & 0x7fff_ffff;
-                    timed.push(Timed { id, sent: Instant::now(), head: None, marks });
+                // A stream that opened wrote its HEADERS frame at `at`.
+                if let Some(id) = frame_stream(&output[at..]) {
+                    let now = Instant::now();
+                    r.marks.id.store(id, Ordering::Release);
+                    awaited.push(Awaited { id, sent: now, head: None, moved: now, header_timeout, idle_timeout, waiting: Waiting::Head, marks: r.marks });
                 }
                 progressed = true;
             }
         }
-        if !timed.is_empty() && !protocol.active() {
-            timed.clear();
+        if !protocol.active() {
+            awaited.clear();
         }
+        let at = output.len();
         progressed |= protocol.write_data(&mut output)?;
+        if let Some(id) = frame_stream(&output[at..]) {
+            if let Some(t) = awaited.iter_mut().find(|t| t.id == id) { t.moved = Instant::now(); }
+        }
+        expire(&mut awaited, &frames, protocol, &mut output)?;
         if !output.is_empty() {
             socket.write_all(&output)?;
             socket.flush()?;
             output.clear();
         }
 
-        let buffered = socket.buffered() != 0;
-        if !buffered && !watching {
+        if matches!(input_state, Input::Arm) {
             rearm
                 .send(())
                 .map_err(|_| io::Error::from(io::ErrorKind::BrokenPipe))?;
-            watching = true;
+            input_state = Input::Watching;
         }
         let busy = protocol.active() || !pending.is_empty();
-        let event = if progressed || buffered {
+        let event = if progressed || matches!(input_state, Input::Ready) {
             incoming.try_recv().ok()
         } else {
             // Idle PING or SETTINGS frames do not keep an unused origin alive.
             let wait = if busy {
-                IO_TIMEOUT
+                let next = awaited.iter().filter_map(Awaited::deadline).chain(queue_deadline).min();
+                next.map_or(Duration::MAX, |at| at.saturating_duration_since(Instant::now()))
             } else {
                 IDLE_TIMEOUT.saturating_sub(last_busy.elapsed())
             };
             match incoming.recv_timeout(wait) {
                 Ok(event) => Some(event),
-                Err(mpsc::RecvTimeoutError::Timeout) if busy => {
-                    return Err(io::Error::from(io::ErrorKind::TimedOut).into())
-                }
+                Err(mpsc::RecvTimeoutError::Timeout) if busy => None,
                 Err(_) => return Ok(()),
             }
         };
-        if busy {
+        if protocol.active() || (busy && progressed) {
             last_busy = Instant::now();
         }
-        let mut read = buffered;
         match event {
             Some(Event::Request(r)) => {
                 if accepting.load(Ordering::Acquire) {
-                    pending.push_back(r);
+                    queue_deadline = queue_deadline.into_iter().chain(r.deadline).min();
+                    crate::http::queue_request(pending, r, |r| &r.request);
                 } else {
                     let _ = r.reply.send(Err(Failure::Unprocessed));
                 }
             }
+            Some(Event::Cancel(tag)) => {
+                if let Some(i) = pending.iter().position(|r| Arc::ptr_eq(&r.marks, &tag)) {
+                    let _ = pending.remove(i).unwrap().reply.send(Err(Failure::Error(NetError::Aborted)));
+                } else {
+                    let id = tag.id.load(Ordering::Relaxed);
+                    if let Some(i) = awaited.iter().position(|t| t.id == id) { awaited.swap_remove(i); }
+                    protocol.cancel(&mut output, id)?;
+                }
+            }
+            Some(Event::Taken { id, bytes }) => {
+                protocol.taken(&mut output, id, bytes)?;
+                if let Some(t) = awaited.iter_mut().find(|t| t.id == id) {
+                    t.waiting = protocol.waiting_for(id).unwrap_or(Waiting::Body);
+                    t.moved = Instant::now();
+                }
+            }
             Some(Event::Readable(ready)) => {
-                watching = false;
                 ready?;
-                read = true;
+                input_state = Input::Ready;
             }
             None => (),
         }
-        if read {
+        if matches!(input_state, Input::Ready) {
             // A readable TCP socket may contain only part of a TLS record or a
             // session ticket. Yield to queued requests until plaintext is ready.
-            let n = if buffered {
+            let n = if socket.buffered() != 0 {
                 socket.read(&mut input)?
             } else {
                 tcp.set_nonblocking(true)?;
@@ -402,6 +710,7 @@ fn run(
                             io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
                         ) =>
                     {
+                        input_state = Input::Arm;
                         continue
                     }
                     result => result?,
@@ -410,7 +719,7 @@ fn run(
             if n == 0 {
                 return Err(io::Error::from(io::ErrorKind::UnexpectedEof).into());
             }
-            if let Err(err) = frames.feed(&input[..n], protocol, &mut output, &mut timed) {
+            if let Err(err) = frames.feed(&input[..n], protocol, &mut output, &mut awaited) {
                 let _ = socket.write_all(&output);
                 let _ = socket.flush();
                 return Err(err);

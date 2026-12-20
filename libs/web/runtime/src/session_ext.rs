@@ -83,7 +83,7 @@ impl PageSession {
         (blocked, self.web_audio_running(), playing)
     }
 
-    fn web_audio_running(&self) -> bool {
+    pub(crate) fn web_audio_running(&self) -> bool {
         #[cfg(feature = "audio")]
         return self.host.sub.audio.ctxs.values().any(|c| !c.is_offline() && c.state == makepad_web_audio::AudioContextState::Running);
         #[cfg(not(feature = "audio"))]
@@ -152,11 +152,12 @@ impl PageSession {
             .chain(self.webaudio_next_wakeup())
             .chain(self.rtc_next_wakeup())
             .chain(self.host.sub.locks.has_pending_work().then_some(Duration::ZERO))
-            .chain(self.host.sub.view_transitions.has_pending_work().then_some(Duration::ZERO))
+            .chain(self.host.sub.view_transitions.next_wakeup(self.host.clock.now())
+                .filter(|delay| self.host.clock.schedules(*delay)))
             .chain(self.audio_signals_pending().then_some(Duration::ZERO))
-            // Load-blocking subresources still on the fetch worker: their completions are
-            // taken in a turn, so the page is not idle until they land (one frame apart).
-            .chain((self.outstanding > 0).then_some(Duration::from_millis(16)))
+            // A worker with a wake callback schedules a turn on delivery.
+            // Only a polling host needs a fallback while the network is idle.
+            .chain((self.outstanding > 0 && self.config.wake.is_none()).then_some(Duration::from_millis(16)))
             .min()
     }
 
@@ -216,7 +217,7 @@ impl PageSession {
         let _ = events;
     }
 
-    pub(crate) fn subresource_cors(&self, kind: ResourceKind, mode: RequestMode, cors: CorsSetting) -> (RequestMode, CredentialsMode) {
+    pub(crate) fn subresource_cors(&self, kind: ResourceKind, cors: CorsSetting) -> (RequestMode, CredentialsMode) {
         use CorsSetting::*;
         let node = match kind {
             ResourceKind::Media { media_id } => {
@@ -226,7 +227,7 @@ impl PageSession {
             }
             ResourceKind::Font { .. } => return Anonymous.mode_and_credentials(),
             ResourceKind::FrameDoc { .. } => return (RequestMode::Navigate, CredentialsMode::Include),
-            ResourceKind::Image { key } if cors == NoCors => {
+            ResourceKind::Image { key, .. } if cors == NoCors => {
                 let idx = key as usize;
                 self.host.media.img_waiters.get(&idx).and_then(|v| v.first()).copied()
                     .or_else(|| self.host.media.link_waiters.get(&idx).and_then(|v| v.first()).copied())
@@ -237,8 +238,8 @@ impl PageSession {
                 self.host.page.sheets.slots.get(slot).and_then(|s| s.origin),
             _ => None,
         };
-        let resolved = node.map_or(cors, |n| CorsSetting::from_attr(self.host.page.dom.get_attr(n, "crossorigin")));
-        if mode == RequestMode::Cors && resolved == NoCors { Anonymous } else { resolved }.mode_and_credentials()
+        node.map_or(cors, |n| CorsSetting::from_attr(self.host.page.dom.get_attr(n, "crossorigin")))
+            .mode_and_credentials()
     }
 }
 

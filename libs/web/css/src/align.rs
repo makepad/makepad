@@ -61,6 +61,27 @@ fn static_kw(w: &str) -> Option<&'static str> {
     })
 }
 
+/// The specified form of a keyword: `flex-start` / `flex-end` keep their spelling, which only
+/// the computed value maps to `flow-start` / `flow-end`.
+fn spec_kw(w: &str) -> Option<&'static str> {
+    match w {
+        "flex-start" => Some("flex-start"),
+        "flex-end" => Some("flex-end"),
+        _ => static_kw(w),
+    }
+}
+
+/// The computed form of a canonical specified value.
+fn computed_kw(canonical: String) -> String {
+    match canonical.rsplit_once(' ') {
+        Some((head, "flex-start")) => format!("{head} flow-start"),
+        Some((head, "flex-end")) => format!("{head} flow-end"),
+        None if canonical == "flex-start" => "flow-start".into(),
+        None if canonical == "flex-end" => "flow-end".into(),
+        _ => canonical,
+    }
+}
+
 /// Parses one alignment value from the start of `comps`, returning `(ParsedAlign, consumed_count)`.
 fn consume_align(id: PropId, comps: &[&[Token]]) -> Option<(ParsedAlign, usize)> {
     use PropId as P;
@@ -84,14 +105,17 @@ fn consume_align(id: PropId, comps: &[&[Token]]) -> Option<(ParsedAlign, usize)>
                 let ok = match id {
                     P::AlignContent => is_content_pos(&w1),
                     P::JustifyContent => is_content_pos(&w1) || is_lr(&w1),
-                    P::AlignItems | P::AlignSelf => is_self_pos(&w1),
-                    P::JustifyItems | P::JustifySelf => is_self_pos(&w1) || is_lr(&w1),
+                    P::AlignItems | P::JustifyItems | P::AlignSelf | P::JustifySelf => {
+                        w1 == "normal" || is_self_pos(&w1)
+                            || matches!(id, P::JustifyItems | P::JustifySelf) && is_lr(&w1)
+                            || matches!(id, P::AlignSelf | P::JustifySelf) && w1 == "anchor-center"
+                    }
                     _ => false,
                 };
                 if ok {
                     let base = static_kw(&w1)?;
                     return Some((ParsedAlign {
-                        canonical: format!("{ov} {base}"),
+                        canonical: format!("{ov} {}", spec_kw(&w1)?),
                         base,
                         last_baseline: false,
                     }, 2));
@@ -125,10 +149,10 @@ fn consume_align(id: PropId, comps: &[&[Token]]) -> Option<(ParsedAlign, usize)>
             w0 == "normal" || is_content_dist(&w0) || is_content_pos(&w0) || is_lr(&w0)
         }
         P::AlignItems => {
-            matches!(w0.as_str(), "normal" | "stretch" | "baseline" | "anchor-center") || is_self_pos(&w0)
+            matches!(w0.as_str(), "normal" | "stretch" | "baseline") || is_self_pos(&w0)
         }
         P::JustifyItems => {
-            matches!(w0.as_str(), "normal" | "stretch" | "baseline" | "legacy" | "anchor-center")
+            matches!(w0.as_str(), "normal" | "stretch" | "baseline" | "legacy")
                 || is_self_pos(&w0)
                 || is_lr(&w0)
         }
@@ -148,7 +172,7 @@ fn consume_align(id: PropId, comps: &[&[Token]]) -> Option<(ParsedAlign, usize)>
     }
     let base = static_kw(&w0)?;
     Some((ParsedAlign {
-        canonical: base.to_owned(),
+        canonical: spec_kw(&w0)?.to_owned(),
         base,
         last_baseline: false,
     }, 1))
@@ -177,20 +201,10 @@ pub(crate) fn serialize_specified_align(prop: &str, toks: &[Token]) -> Option<St
                 _ => (P::AlignSelf, P::JustifySelf),
             };
             let (a, j) = split_place(a_id, j_id, &split_components(toks))?;
-            Some(format_place(&a.canonical, &j.canonical, prop == "place-content"))
+            Some(crate::props_ext::format_pair(&a.canonical, &j.canonical))
         }
         _ => None,
     }
-}
-
-pub(crate) fn format_place(align: &str, justify: &str, is_content: bool) -> String {
-    if align == justify {
-        return align.to_owned();
-    }
-    if is_content && matches!(align, "baseline" | "last baseline") && justify == "start" {
-        return align.to_owned();
-    }
-    format!("{align} {justify}")
 }
 
 fn split_place(a_id: PropId, j_id: PropId, comps: &[&[Token]]) -> Option<(ParsedAlign, ParsedAlign)> {
@@ -208,17 +222,6 @@ fn split_place(a_id: PropId, j_id: PropId, comps: &[&[Token]]) -> Option<(Parsed
     (used_j == rest.len()).then_some((a, j))
 }
 
-fn tokens_from_str(s: &str) -> Vec<Token> {
-    let mut out = Vec::new();
-    for (i, part) in s.split(' ').enumerate() {
-        if i > 0 {
-            out.push(Token::Whitespace);
-        }
-        out.push(Token::Ident(part.to_owned()));
-    }
-    out
-}
-
 /// Expands `place-content`, `place-items`, or `place-self` into its two alignment longhands.
 pub(crate) fn expand_place(name: &str, comps: &[&[Token]], out: &mut Vec<Longhand>) -> bool {
     use PropId as P;
@@ -230,21 +233,46 @@ pub(crate) fn expand_place(name: &str, comps: &[&[Token]], out: &mut Vec<Longhan
     };
     let Some((a, j)) = split_place(a_id, j_id, comps) else { return false };
     // `place-items` does not accept `legacy` as a single value, and `place-content` rejects `left`/`right` in 1st slot (already enforced by `consume_align`).
-    out.push((a_id, tokens_from_str(&a.canonical)));
-    out.push((j_id, tokens_from_str(&j.canonical)));
+    out.push((a_id, crate::shorthand::keyword_tokens(&a.canonical)));
+    out.push((j_id, crate::shorthand::keyword_tokens(&j.canonical)));
     true
 }
 
+impl crate::style::BoxStyle {
+    pub(crate) fn legacy_justify_items(&self) -> Option<&'static str> {
+        match self.ext.as_ref()?.extra(PropId::JustifyItems)? {
+            "legacy left" => Some("legacy left"),
+            "legacy center" => Some("legacy center"),
+            "legacy right" => Some("legacy right"),
+            _ => None,
+        }
+    }
+}
+
 impl Builder<'_> {
+    /// The initial `legacy` takes a parent's legacy alignment, otherwise `normal`.
+    /// Resolve physical left and right in the child's own direction.
+    pub(crate) fn initial_justify_items(&mut self) {
+        let css = self.parent.box_style.legacy_justify_items();
+        let value = match css {
+            Some("legacy center") => JustifyItems::Center,
+            Some(side) if (side == "legacy left") == (self.inherited.direction == Direction::Ltr) => JustifyItems::Start,
+            Some(_) => JustifyItems::End,
+            None => JustifyItems::Normal,
+        };
+        if self.bx.grid.justify_items != value {
+            self.bx.grid_mut().justify_items = value;
+        }
+        self.bx.set_extra(PropId::JustifyItems, css.map(str::to_owned));
+    }
+
     pub(crate) fn apply_alignment(&mut self, id: PropId, v: &[Token]) -> bool {
         use PropId as P;
         let Some(parsed) = parse_full(id, v) else { return false };
         let rtl = self.inherited.direction == Direction::Rtl;
         let parent_rtl = self.parent.inherited.direction == Direction::Rtl;
         let set_css = |bx: &mut crate::style::BoxStyle, val: Option<String>| {
-            if val.is_some() || bx.ext.as_ref().is_some_and(|e| e.extra(id).is_some()) {
-                bx.ext.get_or_insert_with(Default::default).set_extra(id, val);
-            }
+            bx.set_extra(id, val.map(computed_kw));
         };
         match id {
             P::JustifyContent => {
@@ -286,7 +314,7 @@ impl Builder<'_> {
                     "stretch" => AlignItems::Stretch,
                     "flow-start" | "start" | "self-start" => AlignItems::FlexStart,
                     "flow-end" | "end" | "self-end" => AlignItems::FlexEnd,
-                    "center" | "anchor-center" => AlignItems::Center,
+                    "center" => AlignItems::Center,
                     "baseline" => AlignItems::Baseline,
                     _ => return false,
                 };
@@ -310,17 +338,8 @@ impl Builder<'_> {
                 set_css(&mut self.bx, css);
             }
             P::JustifyItems => {
-                if parsed.base == "legacy" && !parsed.canonical.contains(' ') {
-                    // Bare `legacy` inherits a parent's `legacy left/right/center` (Align 3 §7.1).
-                    if let Some(p_css) = self.parent.box_style.ext.as_ref().and_then(|e| e.extra(P::JustifyItems)) {
-                        if p_css.starts_with("legacy ") {
-                            self.bx.justify_items = self.parent.box_style.justify_items;
-                            set_css(&mut self.bx, Some(p_css.to_owned()));
-                            return true;
-                        }
-                    }
-                    self.bx.justify_items = JustifyItems::Normal;
-                    set_css(&mut self.bx, Some("legacy".to_owned()));
+                if parsed.base == "legacy" {
+                    self.initial_justify_items();
                     return true;
                 }
                 let j = match parsed.base {
@@ -330,11 +349,11 @@ impl Builder<'_> {
                     "end" | "flow-end" | "self-end" => JustifyItems::End,
                     "left" => if rtl { JustifyItems::End } else { JustifyItems::Start },
                     "right" => if rtl { JustifyItems::Start } else { JustifyItems::End },
-                    "center" | "anchor-center" => JustifyItems::Center,
+                    "center" => JustifyItems::Center,
                     "baseline" => if parsed.last_baseline { JustifyItems::End } else { JustifyItems::Start },
                     _ => return false,
                 };
-                self.bx.justify_items = j;
+                self.bx.grid_mut().justify_items = j;
                 let css = (parsed.canonical != "normal").then_some(parsed.canonical);
                 set_css(&mut self.bx, css);
             }
@@ -354,7 +373,7 @@ impl Builder<'_> {
                     "baseline" => if parsed.last_baseline { JustifySelf::End } else { JustifySelf::Start },
                     _ => return false,
                 };
-                self.bx.justify_self = j;
+                self.bx.grid_mut().justify_self = j;
                 let css = (parsed.canonical != "auto").then_some(parsed.canonical);
                 set_css(&mut self.bx, css);
             }
@@ -362,25 +381,25 @@ impl Builder<'_> {
         }
         true
     }
+}
 
+impl crate::style::BoxStyle {
     pub(crate) fn copy_alignment(&mut self, id: PropId, sb: &crate::style::BoxStyle) {
         use PropId as P;
         match id {
             P::JustifyContent => {
-                self.bx.justify_content = sb.justify_content;
-                self.bx.justify_content_stretch = sb.justify_content_stretch;
+                self.justify_content = sb.justify_content;
+                self.justify_content_stretch = sb.justify_content_stretch;
             }
-            P::AlignItems => self.bx.align_items = sb.align_items,
-            P::AlignSelf => self.bx.align_self = sb.align_self,
-            P::AlignContent => self.bx.align_content = sb.align_content,
-            P::JustifyItems => self.bx.justify_items = sb.justify_items,
-            P::JustifySelf => self.bx.justify_self = sb.justify_self,
+            P::AlignItems => self.align_items = sb.align_items,
+            P::AlignSelf => self.align_self = sb.align_self,
+            P::AlignContent => self.align_content = sb.align_content,
+            P::JustifyItems => self.grid_mut().justify_items = sb.grid.justify_items,
+            P::JustifySelf => self.grid_mut().justify_self = sb.grid.justify_self,
             _ => {}
         }
         let css = sb.ext.as_ref().and_then(|e| e.extra(id)).map(str::to_owned);
-        if css.is_some() || self.bx.ext.as_ref().is_some_and(|e| e.extra(id).is_some()) {
-            self.bx.ext.get_or_insert_with(Default::default).set_extra(id, css);
-        }
+        self.set_extra(id, css);
     }
 }
 
@@ -412,8 +431,8 @@ pub(crate) fn serialize_computed_align(b: &crate::style::BoxStyle, key: &str) ->
             }
             P::AlignItems => kw(b.align_items),
             P::AlignSelf => kw(b.align_self),
-            P::JustifyItems => kw(b.justify_items),
-            P::JustifySelf => kw(b.justify_self),
+            P::JustifyItems => kw(b.grid.justify_items),
+            P::JustifySelf => kw(b.grid.justify_self),
             _ => String::new(),
         }
     };
@@ -424,9 +443,67 @@ pub(crate) fn serialize_computed_align(b: &crate::style::BoxStyle, key: &str) ->
         "align-self" => get(P::AlignSelf),
         "justify-items" => get(P::JustifyItems),
         "justify-self" => get(P::JustifySelf),
-        "place-content" => format_place(&get(P::AlignContent), &get(P::JustifyContent), true),
-        "place-items" => format_place(&get(P::AlignItems), &get(P::JustifyItems), false),
-        "place-self" => format_place(&get(P::AlignSelf), &get(P::JustifySelf), false),
+        "place-content" => crate::props_ext::format_pair(&get(P::AlignContent), &get(P::JustifyContent)),
+        "place-items" => crate::props_ext::format_pair(&get(P::AlignItems), &get(P::JustifyItems)),
+        "place-self" => crate::props_ext::format_pair(&get(P::AlignSelf), &get(P::JustifySelf)),
         _ => return None,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::ua::tests::{read, El};
+    use crate::{parse_inline_style, StyleEngine};
+
+    #[test]
+    fn gaps_expose_computed_values_before_layout_resolution() {
+        let engine = StyleEngine::new();
+        let style = |css: &str| engine.compute_style(El("div"), None, &parse_inline_style(css), Default::default());
+        assert_eq!(read(&style(""), "grid-gap"), "normal");
+        let zoomed = style("zoom:10");
+        for parent in [None, Some(&zoomed)] {
+            for reset in ["", "gap:initial", "all:initial"] {
+                let s = engine.compute_style(El("div"), parent, &parse_inline_style(&format!("{reset};zoom:10")), Default::default());
+                assert_eq!(read(&s, "column-gap"), "normal");
+                assert_eq!(read(&s, "row-gap"), "normal");
+            }
+        }
+        assert_eq!(read(&style("gap: normal 0"), "gap"), "normal 0px");
+        assert_eq!(read(&style("gap: 25% 25%"), "gap"), "25%");
+        let s = style("gap: calc(20% + 10px) 25%");
+        assert_eq!(read(&s, "grid-row-gap"), "calc(20% + 10px)");
+        assert_eq!(read(&s, "column-gap"), "25%");
+        assert_eq!(read(&s, "gap"), "calc(20% + 10px) 25%");
+    }
+
+    #[test]
+    fn computed_alignment_expands_baseline_and_resolves_legacy() {
+        let engine = StyleEngine::new();
+        let style = |css: &str, parent| engine.compute_style(El("div"), parent, &parse_inline_style(css), Default::default());
+        let parent = style("place-items: unsafe normal legacy left", None);
+        assert_eq!(read(&parent, "place-items"), "unsafe normal legacy left");
+        let child = style("direction: rtl", Some(&parent));
+        assert_eq!(read(&child, "justify-items"), "legacy left");
+        assert_eq!(child.box_style.grid.justify_items, super::JustifyItems::End);
+        assert_eq!(read(&style("justify-items: normal", Some(&parent)), "justify-items"), "normal");
+        assert_eq!(read(&style("justify-items: end; justify-items: initial", Some(&parent)), "justify-items"), "legacy left");
+        assert_eq!(read(&style("justify-items: legacy", Some(&parent)), "justify-items"), "legacy left");
+        assert_eq!(read(&style("justify-items: legacy", None), "justify-items"), "normal");
+        assert_eq!(read(&style("place-content: baseline", None), "place-content"), "baseline start");
+    }
+
+    #[test]
+    fn self_alignment_takes_an_overflow_position_before_normal() {
+        let spec = |p: &str, v: &str| crate::cssom::get_inline_property(&format!("{p}: {v}"), p);
+        for p in ["align-self", "justify-self", "place-self", "align-items", "justify-items", "place-items"] {
+            assert_eq!(spec(p, "unsafe normal"), "unsafe normal", "{p}");
+            assert_eq!(spec(p, "safe normal"), "safe normal", "{p}");
+        }
+        assert_eq!(spec("align-content", "unsafe normal"), "");
+        assert_eq!(spec("place-items", "safe normal unsafe normal"), "safe normal unsafe normal");
+        assert_eq!(spec("place-items", "anchor-center"), "");
+        assert_eq!(spec("place-self", "anchor-center"), "anchor-center");
+        assert_eq!(spec("place-content", "first baseline"), "baseline start");
+        assert_eq!(spec("place-content", "last baseline start"), "last baseline start");
+    }
 }

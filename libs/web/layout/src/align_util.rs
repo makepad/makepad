@@ -5,6 +5,7 @@
 //! `flex-start`/`flex-end`, `self-start`/`self-end`, `left`/`right`), falling
 //! back to the compact `BoxStyle` enums when no extended string is present.
 
+use crate::box_tree::BoxNode;
 use crate::grid_size::Align;
 use crate::writing_flex_pos::{left_at_max, start_at_max, FlexAxes};
 use makepad_web_css::{
@@ -51,8 +52,7 @@ pub(crate) enum SelfKw {
 pub(crate) struct ContentAlign {
     pub kw: ContentKw,
     pub safe: bool,
-    /// The value named `unsafe` explicitly (a scroll container's default
-    /// safe overflow alignment then does not apply).
+    /// The value named `unsafe` explicitly, overriding default safe alignment.
     pub explicit_unsafe: bool,
 }
 
@@ -166,28 +166,17 @@ pub(crate) fn block_align_content_offset(
     bs: &BoxStyle,
     container_size: f32,
     subject_size: f32,
-    vertical: bool,
 ) -> f32 {
     let a = align_content(bs);
-    let (factor, fallback_safe) = match a.kw {
-        ContentKw::Normal => return 0.0,
-        ContentKw::Start | ContentKw::FlexStart | ContentKw::Stretch
-        | ContentKw::SpaceBetween | ContentKw::FirstBaseline
-        | ContentKw::Left | ContentKw::Right => (0.0, true),
-        ContentKw::Center => (0.5, false),
-        ContentKw::SpaceAround | ContentKw::SpaceEvenly => (0.5, true),
-        ContentKw::End | ContentKw::FlexEnd => (1.0, false),
-        ContentKw::LastBaseline => (1.0, true),
+    let factor = match a.kw {
+        ContentKw::Center | ContentKw::SpaceAround | ContentKw::SpaceEvenly => 0.5,
+        ContentKw::End | ContentKw::FlexEnd | ContentKw::LastBaseline => 1.0,
+        _ => return 0.0,
     };
     let free = container_size - subject_size;
-    if free.abs() <= crate::bfc::EPS {
-        return 0.0;
-    }
-    let block_overflow = if vertical { bs.overflow_x } else { bs.overflow_y };
-    let scroll_default_safe = !a.explicit_unsafe
-        && matches!(block_overflow, makepad_web_css::Overflow::Auto | makepad_web_css::Overflow::Scroll);
-    let use_safe = a.safe || fallback_safe || scroll_default_safe;
-    if free < 0.0 && use_safe {
+    // Blocks default to safe alignment. A scroll container likewise keeps
+    // overflowing content reachable from its initial scroll position.
+    if free.abs() <= crate::bfc::EPS || (free < 0.0 && !a.explicit_unsafe) {
         0.0
     } else {
         free * factor
@@ -217,7 +206,7 @@ pub(crate) fn justify_items(bs: &BoxStyle) -> SelfAlign {
             return a;
         }
     }
-    let kw = match bs.justify_items {
+    let kw = match bs.grid.justify_items {
         JustifyItems::Normal => SelfKw::Normal,
         JustifyItems::Stretch => SelfKw::Stretch,
         JustifyItems::Start => SelfKw::Start,
@@ -249,7 +238,7 @@ pub(crate) fn resolve_align_self(item: &BoxStyle, container: &BoxStyle) -> SelfA
 }
 
 pub(crate) fn resolve_justify_self(item: &BoxStyle, container: &BoxStyle) -> SelfAlign {
-    if item.justify_self == JustifySelf::Auto {
+    if item.grid.justify_self == JustifySelf::Auto {
         return justify_items(container);
     }
     if let Some(s) = item.ext.as_ref().and_then(|e| e.extra(PropId::JustifySelf)) {
@@ -257,7 +246,7 @@ pub(crate) fn resolve_justify_self(item: &BoxStyle, container: &BoxStyle) -> Sel
             return a;
         }
     }
-    let kw = match item.justify_self {
+    let kw = match item.grid.justify_self {
         JustifySelf::Auto => return justify_items(container),
         JustifySelf::Normal => SelfKw::Normal,
         JustifySelf::Stretch => SelfKw::Stretch,
@@ -266,6 +255,51 @@ pub(crate) fn resolve_justify_self(item: &BoxStyle, container: &BoxStyle) -> Sel
         JustifySelf::Center => SelfKw::Center,
     };
     SelfAlign { kw, safe: false }
+}
+
+/// CSS Align 3 §6.1 `justify-self` of an in-flow block-level element.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum BlockJustify {
+    /// `normal`: the box fills its containing block unless it is an orthogonal flow.
+    Normal,
+    /// An explicit `stretch`: an orthogonal flow fills the containing block too.
+    Stretch,
+    /// Any other value sizes an automatic width as fit-content and places the box at this
+    /// physical fraction of the free space along the container's inline axis, with the safe
+    /// fallback when it overflows. Auto inline margins still take the free space first.
+    Align(f32, Option<f32>),
+}
+
+/// Anonymous boxes keep filling, and `auto` on a block split out of an inline parent is
+/// `normal`: `justify-items` does not apply to inline boxes.
+pub(crate) fn block_justify_self(item: &BoxNode<'_>, container: &BoxNode<'_>) -> BlockJustify {
+    if item.id.is_none() || (item.inline_parent && item.style.box_style.grid.justify_self == JustifySelf::Auto) {
+        return BlockJustify::Normal;
+    }
+    let a = resolve_justify_self(&item.style.box_style, &container.style.box_style);
+    match a.kw {
+        SelfKw::Normal => BlockJustify::Normal,
+        SelfKw::Stretch => BlockJustify::Stretch,
+        _ => {
+            let cb = container.style.inherited.writing_space();
+            let (factor, safe) = self_factor(a, cb, item.style.inherited.writing_space(), !cb.inline_is_y(), false);
+            BlockJustify::Align(factor, safe)
+        }
+    }
+}
+
+/// The inline-axis offset of a block-level box's margin box in `free` space after
+/// [`BlockJustify::Align`]: auto margins share it, else the alignment places it.
+pub(crate) fn block_justify_offset(free: f32, auto_start: bool, auto_end: bool, factor: f32, safe: Option<f32>) -> f32 {
+    if free > 0.0 && (auto_start || auto_end) {
+        match (auto_start, auto_end) {
+            (true, true) => free / 2.0,
+            (true, false) => free,
+            _ => 0.0,
+        }
+    } else {
+        free * safe.filter(|_| free < 0.0).unwrap_or(factor)
+    }
 }
 
 /// Grid content-distribution alignment in logical start-to-end coordinates
@@ -357,7 +391,7 @@ pub(crate) fn abspos_self_in_cb(
     let is_unset = if block_axis {
         matches!(bs.align_self, AlignSelf::Auto | AlignSelf::Normal | AlignSelf::Stretch)
     } else {
-        matches!(bs.justify_self, JustifySelf::Auto | JustifySelf::Normal | JustifySelf::Stretch)
+        matches!(bs.grid.justify_self, JustifySelf::Auto | JustifySelf::Normal | JustifySelf::Stretch)
     };
     if is_unset {
         return None;
@@ -374,7 +408,7 @@ pub(crate) fn abspos_self_in_cb(
         })
     } else {
         bs.ext.as_ref().and_then(|e| e.extra(PropId::JustifySelf)).and_then(parse_self_str).unwrap_or(SelfAlign {
-            kw: match bs.justify_self {
+            kw: match bs.grid.justify_self {
                 JustifySelf::End => SelfKw::End,
                 JustifySelf::Center => SelfKw::Center,
                 _ => SelfKw::Start,
@@ -386,6 +420,15 @@ pub(crate) fn abspos_self_in_cb(
         return None;
     }
     Some(self_factor(raw, cb, item, !vertical, false))
+}
+
+/// CSS Position 3 §4.4 default overflow of an aligned absolutely positioned box along
+/// one axis: `Some(start_at_max)` unless the value says `unsafe`, in which case the box
+/// may overflow its containing block freely.
+pub(crate) fn abspos_keeps_in_cb(bs: &BoxStyle, cb: WritingSpace, vertical: bool) -> Option<bool> {
+    let prop = if vertical != cb.inline_is_y() { PropId::AlignSelf } else { PropId::JustifySelf };
+    let explicit_unsafe = bs.ext.as_ref().and_then(|e| e.extra(prop)).is_some_and(|s| s.starts_with("unsafe "));
+    (!explicit_unsafe).then(|| start_at_max(cb, !vertical))
 }
 
 /// Self-alignment as a physical fraction of free space. Flex-start uses

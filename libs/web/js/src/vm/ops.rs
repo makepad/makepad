@@ -4,57 +4,63 @@ pub(super) const TDZ_MESSAGE: &str = "Cannot access a lexical variable before in
 pub(super) const THIS_MESSAGE: &str =
     "Must call super constructor in derived class before accessing 'this' or returning from derived constructor";
 
-fn int_binop(op: Op, x: i32, y: i32) -> Option<JsValue> {
+#[inline]
+pub(crate) fn int_binop(op: Opcode, x: i32, y: i32) -> Option<JsValue> {
+    if op == Opcode::UShr {
+        return Some(JsValue::number(((x as u32) >> (y as u32 & 31)) as f64));
+    }
+    int_result(op, x, y).map(JsValue::from_i32)
+}
+
+#[inline(always)]
+pub(super) fn int_result(op: Opcode, x: i32, y: i32) -> Option<i32> {
     let v = match op {
-        Op::Add => x.checked_add(y)?,
-        Op::Sub => x.checked_sub(y)?,
-        Op::Mul => {
+        Opcode::Add => x.checked_add(y)?,
+        Opcode::Sub => x.checked_sub(y)?,
+        Opcode::Mul => {
             let r = x.checked_mul(y)?;
-            if r == 0 && (x < 0 || y < 0) {
+            if r == 0 && (x | y) < 0 {
                 return None; // -0
             }
             r
         }
-        Op::Rem => {
+        Opcode::Rem => {
             if y <= 0 || x < 0 {
                 return None;
             }
             x % y
         }
-        Op::BitAnd => x & y,
-        Op::BitOr => x | y,
-        Op::BitXor => x ^ y,
-        Op::Shl => x.wrapping_shl(y as u32 & 31),
-        Op::Shr => x >> (y as u32 & 31),
-        Op::UShr => {
-            let r = (x as u32) >> (y as u32 & 31);
-            return Some(JsValue::number(r as f64));
-        }
+        Opcode::BitAnd => x & y,
+        Opcode::BitOr => x | y,
+        Opcode::BitXor => x ^ y,
+        Opcode::Shl => x.wrapping_shl(y as u32 & 31),
+        Opcode::Shr => x >> (y as u32 & 31),
         _ => return None,
     };
-    Some(JsValue::from_i32(v))
+    Some(v)
 }
 
-pub(super) fn float_binop(op: Op, x: f64, y: f64) -> JsValue {
+#[inline]
+pub(super) fn float_binop(op: Opcode, x: f64, y: f64) -> JsValue {
     let int = |f: fn(i32, i32) -> i32| JsValue::from_i32(f(f64_to_int32(x), f64_to_int32(y)));
     match op {
-        Op::Add => JsValue::number(x + y),
-        Op::Sub => JsValue::number(x - y),
-        Op::Mul => JsValue::number(x * y),
-        Op::Div => JsValue::number(x / y),
-        Op::Rem => JsValue::number(x % y),
-        Op::Pow => {
+        Opcode::Add => JsValue::number(x + y),
+        Opcode::Sub => JsValue::number(x - y),
+        Opcode::Mul => JsValue::number(x * y),
+        Opcode::Div => JsValue::number(x / y),
+        Opcode::Rem => JsValue::number(x % y),
+        Opcode::Pow => {
             if y.is_nan() || (x.abs() == 1.0 && y.is_infinite()) {
                 JsValue::NAN
             } else {
                 JsValue::number(x.powf(y))
             }
         }
-        Op::BitAnd => int(|a, b| a & b),
-        Op::BitOr => int(|a, b| a | b),
-        Op::BitXor => int(|a, b| a ^ b),
-        Op::Shl => int(|a, b| a.wrapping_shl(b as u32 & 31)),
-        Op::Shr => int(|a, b| a >> (b as u32 & 31)),
+        Opcode::BitAnd => int(|a, b| a & b),
+        Opcode::BitOr => int(|a, b| a | b),
+        Opcode::BitXor => int(|a, b| a ^ b),
+        Opcode::Shl => int(|a, b| a.wrapping_shl(b as u32 & 31)),
+        Opcode::Shr => int(|a, b| a >> (b as u32 & 31)),
         _ => JsValue::number(((f64_to_int32(x) as u32) >> (f64_to_int32(y) as u32 & 31)) as f64),
     }
 }
@@ -113,121 +119,123 @@ impl JsContext<'_> {
         Ok(())
     }
 
-    /// Replaces the two operands on top of the stack with `op`'s result.
-    pub(super) fn binary(&mut self, op: Op) -> JsResult<()> {
-        let len = self.vm.stack.len();
-        let (a, b) = (self.vm.stack[len - 2], self.vm.stack[len - 1]);
+    /// `a op b` for an arithmetic or bitwise `op`. These value helpers serve
+    /// both the stack and the register interpreter; the caller keeps the
+    /// operands rooted (in stack slots or registers) while conversions run.
+    #[inline(always)]
+    pub(super) fn binary_vals(&mut self, op: Opcode, a: JsValue, b: JsValue) -> JsResult<JsValue> {
         let fast = match (a.as_int(), b.as_int()) {
             (Some(x), Some(y)) => int_binop(op, x, y),
             _ => None,
         };
-        let r = match fast {
+        Ok(match fast {
             Some(r) => r,
-            None if op == Op::Add => self.add_slow(a, b)?,
+            None if op == Opcode::Add => self.add_slow(a, b)?,
             None => match (a.as_number(), b.as_number()) {
                 (Some(x), Some(y)) => float_binop(op, x, y),
                 _ => self.binary_slow(op, a, b)?,
             },
-        };
-        self.vm.stack.truncate(len - 1);
-        self.vm.stack[len - 2] = r;
-        Ok(())
+        })
     }
 
-    pub(super) fn compare(&mut self, op: Op) -> JsResult<()> {
-        let len = self.vm.stack.len();
-        let (a, b) = (self.vm.stack[len - 2], self.vm.stack[len - 1]);
-        let r = if let (Some(x), Some(y)) = (a.as_int(), b.as_int()) {
-            match op {
-                Op::Lt => x < y,
-                Op::Le => x <= y,
-                Op::Gt => x > y,
+    /// `a op b` for `Lt`, `Le`, `Gt` or `Ge`, converting the operands left first.
+    #[inline(always)]
+    pub(super) fn compare_vals(&mut self, op: Opcode, a: JsValue, b: JsValue) -> JsResult<bool> {
+        if let (Some(x), Some(y)) = (a.as_int(), b.as_int()) {
+            return Ok(match op {
+                Opcode::Lt => x < y,
+                Opcode::Le => x <= y,
+                Opcode::Gt => x > y,
                 _ => x >= y,
-            }
-        } else {
-            match op {
-                Op::Lt => self.less_than(a, b, true)? == Some(true),
-                Op::Gt => self.less_than(b, a, false)? == Some(true),
-                Op::Le => self.less_than(b, a, false)? == Some(false),
-                _ => self.less_than(a, b, true)? == Some(false),
-            }
-        };
-        self.vm.stack.truncate(len - 1);
-        self.vm.stack[len - 2] = JsValue::from_bool(r);
-        Ok(())
+            });
+        }
+        Ok(match op {
+            Opcode::Lt => self.less_than(a, b, true)? == Some(true),
+            Opcode::Gt => self.less_than(b, a, false)? == Some(true),
+            Opcode::Le => self.less_than(b, a, false)? == Some(false),
+            _ => self.less_than(a, b, true)? == Some(false),
+        })
     }
 
-    pub(super) fn equality(&mut self, op: Op) -> JsResult<()> {
-        let len = self.vm.stack.len();
-        let (a, b) = (self.vm.stack[len - 2], self.vm.stack[len - 1]);
-        let r = match op {
-            Op::StrictEq => self.vm.strict_equals(a, b),
-            Op::StrictNeq => !self.vm.strict_equals(a, b),
-            Op::Eq => self.loose_equals(a, b)?,
+    /// `a op b` for `StrictEq`, `StrictNeq`, `Eq` or `Neq`.
+    #[inline(always)]
+    pub(super) fn equality_vals(&mut self, op: Opcode, a: JsValue, b: JsValue) -> JsResult<bool> {
+        Ok(match op {
+            Opcode::StrictEq => self.vm.strict_equals(a, b),
+            Opcode::StrictNeq => !self.vm.strict_equals(a, b),
+            Opcode::Eq => self.loose_equals(a, b)?,
             _ => !self.loose_equals(a, b)?,
-        };
-        self.vm.stack.truncate(len - 1);
-        self.vm.stack[len - 2] = JsValue::from_bool(r);
-        Ok(())
+        })
     }
 
-    /// `f` of the number on top of the stack; any other operand takes
-    /// `op`'s slow path.
-    pub(super) fn unary_number(&mut self, op: Op, f: fn(f64) -> f64) -> JsResult<()> {
-        let v = *self.vm.stack.last().expect("operand");
-        let Some(n) = v.as_number() else { return self.unary_numeric(op) };
-        *self.vm.stack.last_mut().expect("operand") = JsValue::number(f(n));
-        Ok(())
-    }
-
-    pub(super) fn get_elem(&mut self) -> JsResult<()> {
-        let len = self.vm.stack.len();
-        let (obj, key) = (self.vm.stack[len - 2], self.vm.stack[len - 1]);
-        let mut fast = None;
+    /// `obj[key]`
+    #[inline(always)]
+    pub(super) fn get_elem_val(&mut self, obj: JsValue, key: JsValue) -> JsResult<JsValue> {
         if let (Some(o), Some(i)) = (obj.as_obj(), key.as_int()) {
-            if let Some(a) = self.vm.heap.array(o) {
-                fast = a.elements.get(i as usize).copied().filter(|v| i >= 0 && !v.is_hole());
+            if let Some(v) = self.vm.heap.array(o).and_then(|a| a.elements.get(i as usize).copied()).filter(|v| i >= 0 && !v.is_hole()) {
+                return Ok(v);
             }
         }
-        let v = match fast {
-            Some(v) => v,
-            None => {
-                if obj.is_nullish() {
-                    return Err(self.nullish_base_error(obj, key, "read", "reading"));
-                } else if let Some(atom) = self.property_key_for(obj.as_obj().or_else(|| self.vm.proto_of_primitive(obj)).unwrap(), key, false)? {
-                    self.get_v(obj, atom)?
-                } else {
-                    JsValue::UNDEFINED
-                }
-            }
-        };
-        self.vm.stack.truncate(len - 1);
-        self.vm.stack[len - 2] = v;
-        Ok(())
+        if obj.is_nullish() {
+            return Err(self.nullish_base_error(obj, key, "read", "reading"));
+        }
+        match self.property_key_for(obj.as_obj().or_else(|| self.vm.proto_of_primitive(obj)).unwrap(), key, false)? {
+            Some(atom) => self.get_v(obj, atom),
+            None => Ok(JsValue::UNDEFINED),
+        }
     }
 
-    pub(super) fn set_elem(&mut self) -> JsResult<()> {
-        let len = self.vm.stack.len();
-        let (obj, key, val) = (self.vm.stack[len - 3], self.vm.stack[len - 2], self.vm.stack[len - 1]);
-        let mut done = false;
+    /// `obj[key] = val`
+    #[inline(always)]
+    pub(super) fn set_elem_val(&mut self, obj: JsValue, key: JsValue, val: JsValue) -> JsResult<()> {
         if let (Some(o), Some(i)) = (obj.as_obj(), key.as_int()) {
-            if let Some(a) = self.vm.heap.array_mut(o) {
+            if let Some(a) = self.vm.heap.array_mut_for_value(o, val) {
                 if let Some(slot) = a.elements.get_mut(i as usize).filter(|slot| !slot.is_hole()) {
                     *slot = val;
-                    done = true;
+                    return Ok(());
                 }
             }
         }
-        if !done {
-            if obj.is_nullish() {
-                return Err(self.nullish_base_error(obj, key, "set", "setting"));
-            }
-            let atom = self.to_property_key(key)?;
-            self.put(obj, atom, val)?;
+        if obj.is_nullish() {
+            return Err(self.nullish_base_error(obj, key, "set", "setting"));
         }
-        self.vm.stack.truncate(len - 2);
-        self.vm.stack[len - 3] = val;
-        Ok(())
+        let atom = self.to_property_key(key)?;
+        self.put(obj, atom, val)
+    }
+
+    /// `delete obj[key]`
+    pub(super) fn delete_elem_val(&mut self, obj: JsValue, key: JsValue) -> JsResult<bool> {
+        if obj.is_nullish() {
+            return Err(self.vm.type_error("Cannot convert undefined or null to object"));
+        }
+        let atom = match obj.as_obj() {
+            Some(o) => self.property_key_for(o, key, true)?,
+            None => self.lookup_property_key(key)?,
+        };
+        match atom {
+            Some(atom) => self.delete(obj, atom),
+            None => Ok(true),
+        }
+    }
+
+    /// `ToPropertyKey(key)` once for both halves of `obj[key] op= v` or
+    /// `obj[key]++`, after checking that `obj` is not null or undefined.
+    pub(super) fn to_elem_key_val(&mut self, obj: JsValue, key: JsValue) -> JsResult<JsValue> {
+        if obj.is_nullish() {
+            return Err(self.nullish_base_error(obj, key, "read", "reading"));
+        }
+        Ok(JsValue::private_key(self.to_property_key(key)?))
+    }
+
+    /// `key in obj`
+    pub(super) fn in_val(&mut self, key: JsValue, obj: JsValue) -> JsResult<bool> {
+        let Some(o) = obj.as_obj() else {
+            return Err(self.vm.type_error("Cannot use 'in' operator to search for a key in a non-object"));
+        };
+        match self.property_key_for(o, key, false)? {
+            Some(atom) => self.mop_has(o, atom),
+            None => Ok(false),
+        }
     }
 
     /// `null[key]` / `undefined[key]`: RequireObjectCoercible(base) throws
@@ -313,24 +321,24 @@ impl JsContext<'_> {
         vm.set_object_proto(ctor, Some(ctor_parent));
         vm.heap.set_closure_home(ctor, Some(proto));
         if has_super {
-            vm.stack.remove(len - 2);
+            vm.stack.remove_range(len - 2..len - 1);
         }
         vm.stack.push(JsValue::from_obj(proto));
         Ok(())
     }
 
-    /// `[target fn] -> [target]`
-    /// Defines a method or accessor; a class's `static ["prototype"]`
-    /// member meets the constructor's read-only `prototype` and throws.
-    pub(super) fn define_method(&mut self, key: Atom, kind: u8) -> JsResult<()> {
+    /// Defines method `f` (`kind` from `method_kind`) of `target`, or an
+    /// accessor; a class's `static ["prototype"]` member meets the
+    /// constructor's read-only `prototype` and throws. The caller keeps
+    /// `f` rooted until it is defined.
+    pub(super) fn define_method(&mut self, target: JsValue, key: Atom, f: JsValue, kind: u8) -> JsResult<()> {
+        use crate::reg_bytecode::method_kind;
         let vm = &mut *self.vm;
-        // The closure stays on the stack (rooted) until it is defined.
-        let f = *vm.stack.last().expect("method");
-        let target = vm.stack[vm.stack.len() - 2].as_obj().expect("method target");
+        let target = target.as_obj().expect("method target");
         let fid = f.as_obj().expect("method closure");
         vm.heap.set_closure_home(fid, Some(target));
-        let enumerable = kind & 0x80 != 0;
-        let kind = kind & 0x7f;
+        let enumerable = kind >= method_kind::ENUMERABLE;
+        let kind = kind % method_kind::ENUMERABLE;
         // A plain method compiled under its own key already carries that
         // name; only accessors, symbol and computed keys need a new string.
         let named = kind == 0 && !vm.atoms.is_symbol(key) && match &vm.heap.obj(fid).kind {
@@ -350,7 +358,6 @@ impl JsContext<'_> {
             _ => desc.set = Some(Some(fid)),
         }
         let ok = crate::builtins::object::ordinary_define_own_prop(self, target, key, desc);
-        self.vm.stack.pop();
         if !ok? {
             let name = self.vm.atoms.to_rc(key);
             return Err(self.vm.type_error(&format!("Cannot redefine property: {name}")));
@@ -367,22 +374,24 @@ impl JsContext<'_> {
         }
     }
 
-    pub(super) fn super_construct(&mut self, argc: usize) -> JsResult<()> {
+    /// `super(...)` on the stack as `[parent new.target a0 .. an-1]`; as `invoke`.
+    pub(super) fn super_construct(&mut self, argc: usize) -> JsResult<bool> {
         let start = self.vm.stack.len() - argc - 2;
         if !self.is_constructor(self.vm.stack[start]) {
             return Err(self.vm.type_error("Super constructor is not a constructor"));
         }
-        self.invoke(argc, Some(self.vm.stack[start + 1]))?;
-        Ok(())
+        self.invoke(argc, Some(self.vm.stack[start + 1]))
     }
 
-    /// The enumerable string keys of `v` and its prototypes, as an array.
+    /// Snapshot the enumerable names as GC-traced keys. Only surviving
+    /// entries need strings, and the loop may exit after its first key.
     pub(super) fn for_in_keys(&mut self, v: JsValue) -> JsResult<JsValue> {
-        self.with_roots(|cx| {
+        self.with_temp_roots(|cx| {
             let arr = cx.vm.new_array(Vec::new());
             cx.root(JsValue::from_obj(arr));
             if !v.is_nullish() {
-                let mut cur = Some(cx.to_object(v)?);
+                let first = cx.to_object(v)?;
+                let mut cur = Some(first);
                 let mut seen = std::collections::HashSet::new();
                 while let Some(o) = cur {
                     cx.vm.tick()?;
@@ -398,8 +407,7 @@ impl JsContext<'_> {
                             seen.insert(key);
                             new_seen.push(key);
                             if d.enumerable == Some(true) {
-                                let v = cx.vm.atom_to_value(key);
-                                cx.vm.push_literal_item(arr, v)?;
+                                cx.vm.push_literal_item(arr, JsValue::private_key(key))?;
                             }
                         }
                     }
@@ -412,13 +420,9 @@ impl JsContext<'_> {
         })
     }
 
-    pub(super) fn for_in_present(&mut self, o: ObjId, k: JsValue) -> JsResult<bool> {
-        if !self.vm.has_proxy_in_chain(o) {
-            let atom = k.as_str_id().and_then(|s| self.vm.atoms.lookup(self.vm.heap.str(s)));
-            return Ok(atom.is_some_and(|a| self.vm.has_property(o, a)));
-        }
-        self.with_roots(|cx| {
-            let key = cx.to_property_key(k)?;
+    pub(super) fn for_in_present(&mut self, o: ObjId, key: Atom) -> JsResult<bool> {
+        if let Some(present) = self.vm.plain_for_in_present(o, key) { return Ok(present); }
+        self.with_temp_roots(|cx| {
             cx.root_atom(key);
             let mut cur = Some(o);
             while let Some(obj) = cur {
@@ -442,7 +446,7 @@ impl JsContext<'_> {
 }
 
 pub(crate) fn build_frame_arguments(vm: &mut Vm, frame_idx: usize, unmapped: bool, strict_callee: bool) -> JsValue {
-    let (args, callee, base, func) = {
+    let (mut args, callee, base, func) = {
         let frame = &vm.frames[frame_idx];
         (vm.frame_args(frame).to_vec(), Some(frame.closure), frame.base as usize, frame.func)
     };
@@ -454,6 +458,8 @@ pub(crate) fn build_frame_arguments(vm: &mut Vm, frame_idx: usize, unmapped: boo
         for &pi in code.mapped_params() {
             if (pi as usize) < limit {
                 map[pi as usize] = Some(vm.capture_upvalue(base + pi as usize));
+                // Defining the element below writes the parameter too.
+                args[pi as usize] = vm.stack[base + pi as usize];
             }
         }
         vm.heap.note_alloc(map.len() * std::mem::size_of::<Option<UpvalueId>>());
@@ -476,6 +482,109 @@ pub(crate) fn build_frame_arguments(vm: &mut Vm, frame_idx: usize, unmapped: boo
 }
 
 impl Vm {
+    pub(super) fn define_computed_prop(&mut self, target: usize, field: usize, infer_name: bool) {
+        let obj = self.stack[target].as_obj().expect("literal object");
+        let key = self.stack[field].as_private_key().expect("property key");
+        let val = self.stack[field + 1];
+        if infer_name {
+            if let Some(fid) = val.as_obj().filter(|&f| self.has_empty_name(f)) {
+                set_function_name(self, fid, key, None);
+            }
+        }
+        self.define_value(obj, key, val, PropFlags::DEFAULT);
+    }
+
+    /// Spreading ordinary inline data into a fresh literal can reuse its
+    /// immutable layout. No property lookup or getter can observe the copy.
+    pub fn plain_spread(&mut self, target: JsValue, source: JsValue, excluded: u32, fuel: &mut u64) -> bool {
+        if source.is_nullish() { return true; }
+        let (Some(dst), Some(src)) = (target.as_obj(), source.as_obj()) else { return false };
+        let src = self.heap.obj(src);
+        if !matches!(src.kind, ObjectKind::Ordinary) { return false; }
+        let shape = src.shape();
+        let layout = self.heap.shapes.get(shape);
+        let count = layout.props.len();
+        if count == 0 { return true; }
+        let obj = self.heap.obj(dst);
+        if excluded != 0 || count > src.inline_slots.len() || layout.is_dictionary || !matches!(obj.kind, ObjectKind::Ordinary)
+            || obj.is_proto() || !obj.extensible() || obj.shape() != ShapeTable::ROOT
+            || *fuel < count as u64 || self.atoms.unbilled_bytes != 0 || self.tick_heap_exceeded()
+            || layout.props.iter().any(|p| p.flags != PropFlags::DEFAULT || self.atoms.is_private(p.atom))
+        {
+            return false;
+        }
+        let values = src.inline_slots;
+        *fuel -= count as u64;
+        let obj = self.heap.obj_mut(dst);
+        obj.set_shape(shape);
+        obj.inline_slots[..count].copy_from_slice(&values[..count]);
+        true
+    }
+
+    /// With no indexed keys and no enumerable prototype properties,
+    /// for-in needs neither sorting nor a set of shadowed names.
+    fn own_enumeration(&self, obj: ObjId) -> Option<(ShapeId, usize)> {
+        let o = self.heap.obj(obj);
+        if !matches!(o.kind, ObjectKind::Ordinary) { return None; }
+        let shape = o.shape();
+        if self.heap.shapes.get(shape).props.iter().any(|p| self.atoms.is_private(p.atom) || self.atoms.array_index(p.atom).is_some()) {
+            return None;
+        }
+        let Some(proto) = o.proto() else { return Some((shape, 0)) };
+        let p = self.heap.obj(proto);
+        if !matches!(p.kind, ObjectKind::Ordinary) || p.proto().is_some() { return None; }
+        let props = &self.heap.shapes.get(p.shape()).props;
+        if props.iter().any(|p| p.flags.enumerable() || self.atoms.is_private(p.atom)) { return None; }
+        Some((shape, 1 + props.len()))
+    }
+
+    /// Shape order is property order here. Charge hidden properties and
+    /// the unenumerated prototype too. Near a limit, use individual ticks.
+    pub fn plain_for_in_keys(&mut self, obj: JsValue, fuel: &mut u64) -> Option<JsValue> {
+        let (shape, inherited) = self.own_enumeration(obj.as_obj()?)?;
+        let props = &self.heap.shapes.get(shape).props;
+        let ticks = 1 + props.len() as u64 + inherited as u64;
+        let bytes = crate::gc::OBJECT_BYTES + crate::object_data::ARRAY_DATA_BYTES + props.len() * size_of::<JsValue>();
+        if ticks > *fuel || self.atoms.unbilled_bytes != 0
+            || self.heap.total_allocated_bytes().saturating_add(bytes) > self.budget.max_heap_bytes
+        { return None; }
+        let mut keys = Vec::with_capacity(props.len());
+        for prop in props.iter() {
+            if prop.flags.enumerable() && !self.atoms.is_symbol(prop.atom) {
+                keys.push(JsValue::private_key(prop.atom));
+            }
+        }
+        *fuel -= ticks;
+        Some(JsValue::from_obj(self.new_array(keys)))
+    }
+
+    fn plain_for_in_present(&self, obj: ObjId, key: Atom) -> Option<bool> {
+        if self.has_proxy_in_chain(obj) { return None; }
+        Some(self.has_property(obj, key))
+    }
+
+    /// Advance one surviving key or report exhaustion with undefined.
+    /// Deleted keys, coercions and traps restart with the original index
+    /// and fuel so that each candidate still pays exactly one tick.
+    pub fn plain_for_in_next(&mut self, obj: JsValue, keys: JsValue, index: JsValue, fuel: &mut u64) -> Option<JsValue> {
+        let obj = obj.as_obj()?;
+        let i = index.as_int()?;
+        if !(0..i32::MAX).contains(&i) || *fuel == 0 || self.atoms.unbilled_bytes != 0 || self.tick_heap_exceeded() {
+            return None;
+        }
+        let keys = self.dense_elements(keys.as_obj()?)?;
+        let value = match keys.get(i as usize).copied() {
+            None => JsValue::UNDEFINED,
+            Some(k) => {
+                let atom = k.as_private_key()?;
+                if !self.plain_for_in_present(obj, atom)? { return None; }
+                self.atom_to_value(atom)
+            }
+        };
+        *fuel -= 1;
+        Some(value)
+    }
+
     /// An anonymous function or class: its own `name` is the empty string
     /// (a class with a static `name` member keeps it).
     pub(super) fn has_empty_name(&mut self, f: ObjId) -> bool {
@@ -496,7 +605,7 @@ impl Vm {
 
 impl Vm {
     fn append_dense_literal(&mut self, arr: ObjId, val: JsValue) -> bool {
-        if let Some(a) = self.heap.array_mut(arr) {
+        if let Some(a) = self.heap.array_mut_for_value(arr, val) {
             if let Some(next) = a.len.checked_add(1) {
                 a.elements.push(val);
                 a.len = next;
@@ -517,68 +626,66 @@ impl Vm {
 }
 
 impl JsContext<'_> {
-    pub(super) fn copy_data_props(&mut self, count: usize) -> JsResult<()> {
-        let at = self.vm.stack.len() - count - 2;
-        let target = self.vm.stack[at].as_obj().unwrap();
-        let source = self.vm.stack[at + 1];
+    /// Copies the own enumerable properties of `source` but `excluded` to
+    /// `target` (object rest); the caller keeps the operands rooted.
+    pub(super) fn copy_data_props(&mut self, target: JsValue, source: JsValue, excluded: &[Atom]) -> JsResult<()> {
+        let target = target.as_obj().unwrap();
         if !source.is_nullish() {
-            let mark = self.root_mark();
-            let result = (|| {
-                let o = self.to_object(source)?;
-                self.root(JsValue::from_obj(o));
-                let keys = self.mop_own_keys(o)?;
-                self.root_atoms(&keys);
+            self.with_temp_roots(|cx| {
+                let o = cx.to_object(source)?;
+                cx.root(JsValue::from_obj(o));
+                let keys = cx.mop_own_keys(o)?;
+                cx.root_atoms(&keys);
                 for k in keys {
-                    self.vm.tick()?;
-                    if self.vm.stack[at + 2..].iter().any(|v| v.as_private_key() == Some(k)) {
+                    cx.vm.tick()?;
+                    if excluded.contains(&k) {
                         continue;
                     }
-                    if self.mop_get_own_prop(o, k)?.is_some_and(|d| d.enumerable == Some(true)) {
-                        let value = self.get_prop(o, k, source)?;
-                        self.vm.define_value(target, k, value, PropFlags::DEFAULT);
+                    if cx.mop_get_own_prop(o, k)?.is_some_and(|d| d.enumerable == Some(true)) {
+                        let value = cx.get_prop(o, k, source)?;
+                        cx.vm.define_value(target, k, value, PropFlags::DEFAULT);
                     }
                 }
                 Ok(())
-            })();
-            self.root_reset(mark);
-            result?;
+            })?;
         }
-        self.vm.stack.truncate(at + 1);
         Ok(())
     }
 }
 
 impl JsContext<'_> {
-    pub(super) fn private_property(&mut self, op: Op) -> JsResult<()> {
-        let n = self.vm.stack.len();
-        let base = n - if matches!(op, Op::GetPrivate) { 2 } else { 3 };
-        let receiver = self.vm.stack[base];
+    /// `PrivateOp` `sub` on `receiver[key]` with `value` (unused by a
+    /// read); the caller keeps the three rooted in registers.
+    pub(super) fn private_op(&mut self, sub: u8, receiver: JsValue, key: JsValue, value: JsValue) -> JsResult<JsValue> {
+        use crate::reg_bytecode::private_op as p;
+        if sub == p::HAS {
+            let obj = receiver.as_obj().ok_or_else(|| self.vm.type_error("Private brand check needs an object"))?;
+            let key = key.as_private_key().unwrap();
+            return Ok(JsValue::from_bool(self.vm.own_flags(obj, key).is_some()));
+        }
         let id = receiver.as_obj().ok_or_else(|| self.vm.type_error("Private member receiver must be an object"))?;
-        let key = self.vm.stack[base + 1].as_private_key().unwrap();
+        let key = key.as_private_key().unwrap();
         let existing = self.vm.get_own(id, key);
-        let value = self.vm.stack[n - 1];
-        let result = match op {
-            Op::GetPrivate | Op::SetPrivate => {
+        Ok(match sub {
+            p::GET | p::SET => {
                 let (slot, flags) =
                     existing.ok_or_else(|| self.vm.type_error("Receiver does not have this private member"))?;
-                match (op, slot) {
-                    (Op::GetPrivate, SlotValue::Data(v)) => v,
-                    (Op::GetPrivate, SlotValue::Accessor { get: Some(f), .. }) => {
-                        self.call(JsValue::from_obj(f), receiver, &[])?
-                    }
-                    (Op::SetPrivate, SlotValue::Data(_)) if flags.writable() => {
+                match (sub, slot) {
+                    (p::GET, SlotValue::Data(v)) => v,
+                    (p::GET, SlotValue::Accessor { get: Some(f), .. }) => self.call(JsValue::from_obj(f), receiver, &[])?,
+                    (p::SET, SlotValue::Data(_)) if flags.writable() => {
                         self.vm.define_value(id, key, value, flags);
                         value
                     }
-                    (Op::SetPrivate, SlotValue::Accessor { set: Some(f), .. }) => {
+                    (p::SET, SlotValue::Accessor { set: Some(f), .. }) => {
                         self.call(JsValue::from_obj(f), receiver, &[value])?;
                         value
                     }
                     _ => return Err(self.vm.type_error("Private member does not support this access")),
                 }
             }
-            Op::DefineField(named) => {
-                if named {
+            p::DEFINE_PUBLIC | p::DEFINE_PUBLIC_NAMED => {
+                if sub == p::DEFINE_PUBLIC_NAMED {
                     if let Some(fid) = value.as_obj().filter(|&f| self.vm.has_empty_name(f)) {
                         set_function_name(self.vm, fid, key, None);
                     }
@@ -588,12 +695,9 @@ impl JsContext<'_> {
                 receiver
             }
             _ => {
-                let accessor = matches!(op, Op::DefinePrivateAccessor(1 | 2));
-                let completing_accessor = accessor
-                    && ((op == Op::DefinePrivateAccessor(1)
-                        && matches!(existing, Some((SlotValue::Accessor { get: None, .. }, _))))
-                        || (op == Op::DefinePrivateAccessor(2)
-                            && matches!(existing, Some((SlotValue::Accessor { set: None, .. }, _)))));
+                let (getter, setter) = (sub == p::DEFINE_GETTER, sub == p::DEFINE_SETTER);
+                let completing_accessor = (getter && matches!(existing, Some((SlotValue::Accessor { get: None, .. }, _))))
+                    || (setter && matches!(existing, Some((SlotValue::Accessor { set: None, .. }, _))));
                 if !completing_accessor && !self.mop_is_extensible(id)? {
                     return Err(self.vm.type_error("Cannot add private member to non-extensible object"));
                 }
@@ -601,28 +705,15 @@ impl JsContext<'_> {
                 if existing.is_some() && !completing_accessor {
                     return Err(self.vm.type_error("Private member already initialized"));
                 }
-                if accessor {
-                    self.vm.define_accessor(
-                        id,
-                        key,
-                        value.as_obj().unwrap(),
-                        op == Op::DefinePrivateAccessor(1),
-                        PropFlags::NONE,
-                    );
+                if getter || setter {
+                    self.vm.define_accessor(id, key, value.as_obj().unwrap(), getter, PropFlags::NONE);
                 } else {
-                    self.vm.define_value(
-                        id,
-                        key,
-                        value,
-                        if op == Op::DefinePrivate { PropFlags(PropFlags::WRITABLE) } else { PropFlags::NONE },
-                    );
+                    let flags = if sub == p::DEFINE_FIELD { PropFlags(PropFlags::WRITABLE) } else { PropFlags::NONE };
+                    self.vm.define_value(id, key, value, flags);
                 }
                 receiver
             }
-        };
-        self.vm.stack.truncate(base);
-        self.vm.stack.push(result);
-        Ok(())
+        })
     }
 }
 
@@ -676,105 +767,86 @@ impl JsContext<'_> {
             4 => "field",
             _ => "accessor",
         };
-        let mark = self.root_mark();
-        let res = (|| {
+        let out = self.with_temp_roots(|cx| {
             let name_val = match raw_name.as_private_key() {
-                Some(a) => self.vm.atom_to_value(a),
+                Some(a) => cx.vm.atom_to_value(a),
                 None => raw_name,
             };
-            self.root(name_val);
-            let ctx = self.vm.new_object();
-            self.root(JsValue::from_obj(ctx));
-            let kv = self.vm.new_string(kind_str);
-            let k_kind = self.vm.atoms.intern("kind");
-            self.vm.define_value(ctx, k_kind, kv, PropFlags::DEFAULT);
-            self.vm.define_value(ctx, Atom::NAME, name_val, PropFlags::DEFAULT);
+            cx.root(name_val);
+            let ctx = cx.vm.new_object();
+            cx.root(JsValue::from_obj(ctx));
+            let kv = cx.vm.new_string(kind_str);
+            let k_kind = cx.vm.atoms.intern("kind");
+            cx.vm.define_value(ctx, k_kind, kv, PropFlags::DEFAULT);
+            cx.vm.define_value(ctx, Atom::NAME, name_val, PropFlags::DEFAULT);
             if kind_code != 0 {
-                self.vm.define_value(ctx, Atom::STATIC, JsValue::from_bool(is_static), PropFlags::DEFAULT);
-                let k_priv = self.vm.atoms.intern("private");
-                self.vm.define_value(ctx, k_priv, JsValue::from_bool(is_private), PropFlags::DEFAULT);
+                cx.vm.define_value(ctx, Atom::STATIC, JsValue::from_bool(is_static), PropFlags::DEFAULT);
+                let k_priv = cx.vm.atoms.intern("private");
+                cx.vm.define_value(ctx, k_priv, JsValue::from_bool(is_private), PropFlags::DEFAULT);
             }
-            let add_fn = self.vm.new_native_fn("addInitializer", 1, decor_add_initializer, false);
-            let bound = self.vm.alloc_object(
-                Some(self.vm.realm.function_proto),
+            let add_fn = cx.vm.new_native_fn("addInitializer", 1, decor_add_initializer, false);
+            let bound = cx.vm.alloc_object(
+                Some(cx.vm.realm.function_proto),
                 ObjectKind::new_bound_fn(add_fn, init_arr, Vec::new()),
             );
-            let k_add = self.vm.atoms.intern("addInitializer");
-            self.vm.define_value(ctx, k_add, JsValue::from_obj(bound), PropFlags::DEFAULT);
+            let k_add = cx.vm.atoms.intern("addInitializer");
+            cx.vm.define_value(ctx, k_add, JsValue::from_obj(bound), PropFlags::DEFAULT);
             let arg0 = if kind_code == 4 { JsValue::UNDEFINED } else { target_val };
-            let ret = self.call(dec, JsValue::UNDEFINED, &[arg0, JsValue::from_obj(ctx)])?;
-            self.root(ret);
-            let out = match kind_code {
-                0 => {
-                    if ret.is_undefined() {
-                        target_val
-                    } else if self.is_constructor(ret) {
-                        ret
-                    } else {
-                        return Err(self.vm.type_error("Class decorator must return a constructor or undefined"));
-                    }
+            let ret = cx.call(dec, JsValue::UNDEFINED, &[arg0, JsValue::from_obj(ctx)])?;
+            cx.root(ret);
+            if ret.is_undefined() {
+                return Ok(target_val);
+            }
+            match kind_code {
+                0 if !cx.is_constructor(ret) => {
+                    Err(cx.vm.type_error("Class decorator must return a constructor or undefined"))
                 }
-                1..=3 => {
-                    if ret.is_undefined() {
-                        target_val
-                    } else if self.vm.is_callable(ret) {
-                        ret
-                    } else {
-                        return Err(self.vm.type_error("Method decorator must return a function or undefined"));
-                    }
+                1..=3 if !cx.vm.is_callable(ret) => {
+                    Err(cx.vm.type_error("Method decorator must return a function or undefined"))
                 }
+                0..=3 => Ok(ret),
                 4 => {
-                    if !ret.is_undefined() {
-                        if !self.vm.is_callable(ret) {
-                            return Err(self.vm.type_error("Field decorator must return a function or undefined"));
-                        }
-                        if let Some(arr) = target_val.as_obj() {
-                            self.vm.push_literal_item(arr, ret)?;
-                        }
+                    if !cx.vm.is_callable(ret) {
+                        return Err(cx.vm.type_error("Field decorator must return a function or undefined"));
                     }
-                    target_val
+                    if let Some(arr) = target_val.as_obj() {
+                        cx.vm.push_literal_item(arr, ret)?;
+                    }
+                    Ok(target_val)
                 }
                 _ => {
-                    if !ret.is_undefined() {
-                        if !ret.is_object() {
-                            return Err(self.vm.type_error("Accessor decorator must return an object or undefined"));
+                    if !ret.is_object() {
+                        return Err(cx.vm.type_error("Accessor decorator must return an object or undefined"));
+                    }
+                    for (key, error) in [
+                        (Atom::GET, "Accessor decorator get must be a function"),
+                        (Atom::SET, "Accessor decorator set must be a function"),
+                    ] {
+                        let method = cx.get_v(ret, key)?;
+                        if method.is_undefined() {
+                            continue;
                         }
-                        let g = self.get_v(ret, Atom::GET)?;
-                        if !g.is_undefined() {
-                            if !self.vm.is_callable(g) {
-                                return Err(self.vm.type_error("Accessor decorator get must be a function"));
-                            }
-                            if let Some(t) = target_val.as_obj() {
-                                self.vm.define_value(t, Atom::GET, g, PropFlags::DEFAULT);
-                            }
+                        if !cx.vm.is_callable(method) {
+                            return Err(cx.vm.type_error(error));
                         }
-                        let s = self.get_v(ret, Atom::SET)?;
-                        if !s.is_undefined() {
-                            if !self.vm.is_callable(s) {
-                                return Err(self.vm.type_error("Accessor decorator set must be a function"));
-                            }
-                            if let Some(t) = target_val.as_obj() {
-                                self.vm.define_value(t, Atom::SET, s, PropFlags::DEFAULT);
-                            }
-                        }
-                        let k_init = self.vm.atoms.intern("init");
-                        let init = self.get_v(ret, k_init)?;
-                        if !init.is_undefined() {
-                            if !self.vm.is_callable(init) {
-                                return Err(self.vm.type_error("Accessor decorator init must be a function"));
-                            }
-                            if let Some(arr) = init_arr.as_obj() {
-                                self.vm.push_literal_item(arr, init)?;
-                            }
+                        if let Some(t) = target_val.as_obj() {
+                            cx.vm.define_value(t, key, method, PropFlags::DEFAULT);
                         }
                     }
-                    target_val
+                    let k_init = cx.vm.atoms.intern("init");
+                    let init = cx.get_v(ret, k_init)?;
+                    if !init.is_undefined() {
+                        if !cx.vm.is_callable(init) {
+                            return Err(cx.vm.type_error("Accessor decorator init must be a function"));
+                        }
+                        if let Some(arr) = init_arr.as_obj() {
+                            cx.vm.push_literal_item(arr, init)?;
+                        }
+                    }
+                    Ok(target_val)
                 }
-            };
-            Ok(out)
-        })();
-        self.root_reset(mark);
-        let out = res?;
+            }
+        })?;
         self.vm.stack.truncate(base);
         self.vm.stack.push(out);
         Ok(())
@@ -787,20 +859,17 @@ impl JsContext<'_> {
         let this_val = self.vm.stack[base + 1];
         let arr = self.vm.stack[base + 2];
         let fns = arr.as_obj().and_then(|o| self.vm.dense_elements(o)).cloned().unwrap_or_default();
-        let mark = self.root_mark();
-        self.root(this_val);
-        for &f in &fns {
-            self.root(f);
-        }
-        let res = (|| {
+        let val = self.with_temp_roots(|cx| {
+            cx.root(this_val);
+            for &f in &fns {
+                cx.root(f);
+            }
             for f in fns {
-                val = self.call(f, this_val, &[val])?;
-                self.root(val);
+                val = cx.call(f, this_val, &[val])?;
+                cx.root(val);
             }
             Ok(val)
-        })();
-        self.root_reset(mark);
-        let val = res?;
+        })?;
         self.vm.stack.truncate(base);
         self.vm.stack.push(val);
         Ok(())

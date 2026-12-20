@@ -22,7 +22,7 @@ fn count(req: &RawHttpRequest, k: &str) -> usize {
     req.headers.iter().filter(|(name, _)| name.eq_ignore_ascii_case(k)).count()
 }
 fn route(mock: &mut MockTransport, method: &str, address: &str, status: u16, fields: &[(&str, &str)], body: &[u8]) {
-    mock.insert(method, &url(address), RawHttpResponse { status, headers: headers(fields), body: body.into() });
+    mock.insert(method, &url(address), RawHttpResponse { status, status_text: None, headers: headers(fields), body: body.into() });
 }
 fn meta(destination: RequestDestination) -> FetchMetadata {
     FetchMetadata { destination, ..Default::default() }
@@ -47,6 +47,21 @@ fn read_head(reader: &mut impl BufRead) -> String {
         if &head[line..] == "\r\n" {
             return head;
         }
+    }
+}
+
+#[test]
+fn fetch_and_method_normalization_agree_for_standard_and_extension_methods() {
+    let address = "https://example.test/verbs";
+    for (method, normalized) in [("gET", "GET"), ("oPtIoNs", "OPTIONS"), ("pAtCh", "pAtCh")] {
+        assert_eq!(normalize_method(method).unwrap(), normalized);
+        let mut mock = MockTransport::default();
+        route(&mut mock, normalized, address, 200, &[], b"");
+        let mut client = FetchClient::new(mock);
+        let mut req = FetchRequest::get(url(address));
+        req.method = method.to_owned();
+        client.fetch(req).unwrap();
+        assert_eq!(client.transport.requests()[0].method, normalized);
     }
 }
 
@@ -195,6 +210,10 @@ fn referrer_policy_and_redirect_downgrade() {
         Some("https://www.example.com:8443/"),
         "origin keeps a non-default port"
     );
+    let prefix = "https://[2001:db8::1]:8443/p?";
+    let boundary = format!("{prefix}{}", "x".repeat(4096 - prefix.len()));
+    assert_eq!(compute_referrer(&url(&boundary), &cross, UnsafeUrl).as_ref(), Some(&boundary));
+    assert_eq!(compute_referrer(&url(&(boundary + "x")), &cross, UnsafeUrl).as_deref(), Some("https://[2001:db8::1]:8443/"));
     let long = url(&format!("https://www.example.com/{}", "a".repeat(4100)));
     assert_eq!(compute_referrer(&long, &same, UnsafeUrl), origin, "over 4096 bytes sends the origin");
     for source in ["data:text/html,hi", "file:///tmp/a.html", "about:blank"] {
@@ -244,6 +263,21 @@ fn referrer_policy_and_redirect_downgrade() {
         assert_eq!(header(sent.last().unwrap(), "sec-fetch-site"), Some("cross-site"), "returning home retains redirect history");
         assert_eq!(header(sent.last().unwrap(), "cookie"), None, "same-origin credentials stay omitted on an opaque redirect chain");
     }
+}
+
+#[test]
+fn a_redirect_the_document_forbids_is_not_requested() {
+    let mut client = SharedFetchClient::new(MockTransport::default(), NetLimits::default());
+    let (start, end) = ("https://www.example.com/go", "https://other.test/end");
+    route(&mut client.transport, "GET", start, 302, &[("Location", end)], b"");
+    route(&mut client.transport, "GET", end, 200, &[], b"end");
+    let fetch = |allow: &dyn Fn(&Url) -> bool| {
+        let meta = meta(RequestDestination::Document);
+        client.fetch_with_redirect_check_detailed(FetchRequest::get(url(start)), meta, fetch::CacheMode::NoStore, allow)
+    };
+    assert!(matches!(fetch(&|next| next.to_string() != end), Err(NetError::InvalidHttp(_))));
+    assert_eq!(client.transport.requests().len(), 1);
+    assert_eq!(fetch(&|_| true).unwrap().response.body, b"end");
 }
 
 #[test]
@@ -323,6 +357,7 @@ fn cross_host_navigation_redirect_cookie_flow() {
         let meta = FetchMetadata {
             referrer: Some(source.clone()), referrer_policy: ReferrerPolicy::NoReferrer,
             user_activated: nav, destination: if nav { RequestDestination::Document } else { RequestDestination::Image },
+            ..Default::default()
         };
         client.fetch_with_meta(req, meta).unwrap();
         let sent = client.transport.requests();
@@ -499,15 +534,15 @@ fn persistent_cookie_jar_atomic_roundtrip_excludes_session_cookies() {
         drop(jar);
         shared.flush_if_dirty().unwrap();
     }
-    let entries: Vec<_> = std::fs::read_dir(path.parent().unwrap()).unwrap().map(|e| e.unwrap().file_name()).collect();
-    assert_eq!(entries, ["cookies.json"], "no temp file left behind");
+    let root = path.parent().unwrap();
+    let mut entries: Vec<_> = std::fs::read_dir(root).unwrap().map(|e| e.unwrap().file_name()).collect();
+    entries.sort();
+    assert_eq!(entries, ["lock", "o"], "no snapshot or temporary file left behind");
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
+        assert_eq!(std::fs::metadata(root.join("lock")).unwrap().permissions().mode() & 0o777, 0o600);
     }
-    let text = std::fs::read_to_string(&path).unwrap();
-    assert!(text.starts_with("{\"version\":1,\"cookies\":[") && !text.contains("sess"), "{text}");
     let reloaded = SharedCookieJar::load_or_create(path.clone());
     {
         let jar = reloaded.lock().unwrap();
@@ -516,14 +551,20 @@ fn persistent_cookie_jar_atomic_roundtrip_excludes_session_cookies() {
         assert_eq!(jar.cookie_header(&url("https://consent.google.com/")), format!("SOCS={value}"), "host-only survives");
         assert_eq!(jar.cookie_header(&url("http://www.google.com/")), "brief=3", "Secure survives");
         assert_eq!(jar.cookie_header_for_request(&www, &url("https://other.test").origin()), "", "SameSite survives");
+        let text = jar.to_persistent_json(makepad_civil_time::now_secs());
+        assert!(text.starts_with("{\"version\":1,\"cookies\":[") && !text.contains("sess"), "{text}");
         let again = CookieJar::from_persistent_json(&text, makepad_civil_time::now_secs());
         assert_eq!(again.to_persistent_json(0), jar.to_persistent_json(0), "a reload is stable");
     }
     assert!(reloaded.lock().unwrap().set_cookie(&www, "SOCS=x; Domain=.google.com; Path=/; Max-Age=0"));
     reloaded.flush_if_dirty().unwrap();
+    drop(reloaded);
     let third = SharedCookieJar::load_or_create(path.clone());
     assert_eq!(third.lock().unwrap().cookie_header(&www), "pref=2; brief=3", "a deletion persists");
 
+    drop(third);
+    let path = dir.join("legacy").join("cookies.json");
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
     let now = makepad_civil_time::now_secs();
     let exp = now + 1000;
     let crafted = format!(concat!(
@@ -742,12 +783,14 @@ fn shared_cookie_jar_live_sync_http_and_js() {
     let page = url("https://www.example.com/home");
     tab_a.fetch(FetchRequest::get(url("https://www.example.com/login"))).unwrap();
     assert_eq!(tab_b.cookies.lock().unwrap().cookie_header_for_js(&page), "theme=dark", "tab B sees tab A's cookie");
-    assert!(std::fs::read_to_string(&path).unwrap().contains("\"theme\""), "a persistent Set-Cookie is written at once");
+    assert!(!jar.persistence_failed() && !path.exists());
+    assert_eq!(jar.durable_revision(), jar.lock().unwrap().persistent_revision(), "a persistent Set-Cookie is acknowledged at once");
     assert!(tab_b.cookies.lock().unwrap().set_cookie_from_js(&page, "js=1; Path=/; Max-Age=3600"));
     tab_b.cookies.flush_if_dirty().unwrap();
     tab_a.fetch(FetchRequest::get(page.clone())).unwrap();
     let sent = tab_a.transport.requests();
     assert_eq!(header(&sent[1], "cookie"), Some("sid=1; theme=dark; js=1"), "tab A sends tab B's script cookie");
+    drop((tab_a, tab_b, jar));
     let reloaded = SharedCookieJar::load_or_create(path);
     assert_eq!(reloaded.lock().unwrap().cookie_header(&page), "theme=dark; js=1", "persistent cookies only");
     std::fs::remove_dir_all(&dir).unwrap();

@@ -8,8 +8,9 @@ use super::{
 };
 use crate::{
     quic::{invalid, Connection, Event, Result},
-    Headers, NetError, NetLimits,
+    H2Profile, Headers, NetError, NetLimits,
 };
+use makepad_os_net::tls13::TlsHelloProfile;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 /// RFC 9114 §8.1: peer rejected the request before processing any part of it;
@@ -49,6 +50,7 @@ enum Kind {
     Ignore,
 }
 struct Incoming {
+    limits: NetLimits,
     kind: Kind,
     buf: Vec<u8>,
     frame: Option<(u64, u64)>,
@@ -58,11 +60,18 @@ struct Incoming {
     expected: Option<u64>,
     length: u64,
     withheld: u64,
+    /// The reader returns the credit for body bytes as it takes them.
+    paced: bool,
+    /// Body bytes handed to such a reader, for which it has returned none yet.
+    owed: u64,
     fin: bool,
+    /// The QPACK insert count the field section in `body` waits for.
+    blocked: Option<u64>,
 }
 impl Incoming {
-    fn new(kind: Kind) -> Self {
+    fn new(kind: Kind, limits: &NetLimits) -> Self {
         Self {
+            limits: limits.clone(),
             kind,
             buf: Vec::new(),
             frame: None,
@@ -72,9 +81,18 @@ impl Incoming {
             expected: None,
             length: 0,
             withheld: 0,
+            paced: false,
+            owed: 0,
             fin: false,
+            blocked: None,
         }
     }
+}
+/// One of our own critical streams. Its type goes out with its first bytes.
+struct Critical {
+    kind: u8,
+    id: u64,
+    typed: bool,
 }
 #[derive(Default)]
 struct SendMessage {
@@ -85,8 +103,12 @@ struct SendMessage {
 }
 pub struct H3Connection {
     settings: H3SettingsConfig,
+    pub(super) header_profile: H2Profile,
     grease_stream_sent: bool,
-    outgoing_critical: Vec<u64>,
+    outgoing_critical: Vec<Critical>,
+    fields: qpack::Decoder,
+    /// The peer offered a QPACK table and waits for our choice of its capacity.
+    capacity_due: bool,
     critical: [Option<u64>; 3],
     incoming: BTreeMap<u64, Incoming>,
     pub peer_settings: Option<BTreeMap<u64, u64>>,
@@ -112,14 +134,28 @@ impl Default for H3Connection {
 
 impl H3Connection {
     pub fn new(limits: NetLimits) -> Self {
-        Self::with_settings(limits, H3SettingsConfig::webtransport())
+        let mut settings = H3SettingsConfig::webtransport();
+        settings.max_field_section_size = Some(limits.max_head_bytes as u64);
+        Self::with_settings(limits, settings)
     }
     pub fn browser(limits: NetLimits) -> Self {
-        Self::with_settings(limits, H3SettingsConfig::browser())
+        Self::browser_for_profile(limits, TlsHelloProfile::Safari)
+    }
+    pub fn browser_for_profile(limits: NetLimits, profile: TlsHelloProfile) -> Self {
+        let (header_profile, mut settings) = if profile == TlsHelloProfile::Chromium {
+            (H2Profile::Chromium, H3SettingsConfig::chromium())
+        } else {
+            (H2Profile::Safari, H3SettingsConfig::browser())
+        };
+        settings.max_field_section_size = Some(limits.max_head_bytes as u64);
+        Self { header_profile, ..Self::with_settings(limits, settings) }
     }
     pub fn with_settings(limits: NetLimits, settings: H3SettingsConfig) -> Self {
+        let table = usize::try_from(settings.qpack_max_table_capacity).unwrap_or(usize::MAX);
         Self {
-            settings, limits, grease_stream_sent: false, outgoing_critical: Vec::new(), critical: [None; 3],
+            fields: qpack::Decoder::new(table),
+            settings, limits, header_profile: H2Profile::Safari, grease_stream_sent: false,
+            outgoing_critical: Vec::new(), capacity_due: false, critical: [None; 3],
             incoming: BTreeMap::new(), peer_settings: None, goaway: None, max_push: None,
             pending_sessions: BTreeSet::new(), sessions: BTreeSet::new(), capsules: BTreeMap::new(),
             ended: BTreeSet::new(), waiting: BTreeMap::new(), children: BTreeMap::new(), changed: Vec::new(),
@@ -130,25 +166,32 @@ impl H3Connection {
     /// Call once TLS completes. Safe to resume when uni-stream credit arrives.
     pub fn start(&mut self, c: &mut Connection) -> Result<()> {
         (self.local_datagrams, self.peer_datagrams) = c.datagram_support();
-        while self.outgoing_critical.len() < 3 {
-            let t = [0, 2, 3][self.outgoing_critical.len()];
-            let mut bytes = vec![t];
-            if t == 0 {
+        let chromium = self.header_profile == H2Profile::Chromium;
+        // Chromium reserves its QPACK streams here and types them when they have instructions.
+        let kinds = if chromium { [0, 3, 2] } else { [0, 2, 3] };
+        while let Some(&kind) = kinds.get(self.outgoing_critical.len()) {
+            let mut bytes = Vec::new();
+            if kind == 0 {
                 let mut effective = self.settings.clone();
                 effective.enable_datagram &= self.local_datagrams;
                 effective.enable_webtransport &= self.local_datagrams;
                 bytes.extend(frame::settings_with_config(&effective)?);
+                if chromium {
+                    // RFC 9114 §7.2.8: a reserved frame follows SETTINGS on the control stream.
+                    let seed = frame::random();
+                    bytes.extend(frame::encode(grease_id(seed & u64::from(u32::MAX)), &seed.to_le_bytes()[7..])?);
+                }
             }
-            let id = c.open_stream(true)?;
-            c.send_stream(id, &bytes, false)?;
-            self.outgoing_critical.push(id);
+            self.outgoing_critical.push(Critical { kind, id: c.open_stream(true)?, typed: false });
+            if kind == 0 || !chromium { self.send_critical(c, kind, &bytes)?; }
         }
-        if !self.grease_stream_sent {
-            if let Some(seed) = self.settings.grease_seed {
+        if !chromium && !self.grease_stream_sent {
+            if self.settings.grease.is_some() {
                 match c.open_stream(true) {
                     Ok(id) => {
+                        let seed = frame::random();
                         let mut bytes = Vec::new();
-                        crate::quic::wire::put(&mut bytes, grease_id(seed ^ 0x9e37_79b9_7f4a_7c15))?;
+                        crate::quic::wire::put(&mut bytes, grease_id(seed & 0x0fff_ffff))?;
                         bytes.extend_from_slice(&seed.to_le_bytes()[4..]);
                         c.send_stream(id, &bytes, false)?;
                     }
@@ -158,6 +201,24 @@ impl H3Connection {
             }
             self.grease_stream_sent = true;
         }
+        Ok(())
+    }
+    /// Sends on our critical stream of type `kind`. False while the peer gives no credit for it.
+    fn send_critical(&mut self, c: &mut Connection, kind: u8, bytes: &[u8]) -> Result<bool> {
+        let Some(stream) = self.outgoing_critical.iter_mut().find(|s| s.kind == kind) else { return Ok(false) };
+        if !stream.typed {
+            c.send_stream(stream.id, &[kind], false)?;
+            stream.typed = true;
+        }
+        c.send_stream(stream.id, bytes, false)?;
+        Ok(true)
+    }
+    fn send_feedback(&mut self, c: &mut Connection) -> Result<()> {
+        if !c.connected() { return Ok(()); }
+        if self.capacity_due { self.capacity_due = !self.send_critical(c, 2, &[0x20])?; }
+        if self.fields.feedback.is_empty() { return Ok(()); }
+        let bytes = std::mem::take(&mut self.fields.feedback);
+        if !self.send_critical(c, 3, &bytes)? { self.fields.feedback = bytes; }
         Ok(())
     }
     pub fn next_event(&mut self) -> Option<H3Event> {
@@ -176,6 +237,9 @@ impl H3Connection {
             })
     }
     pub fn request(&mut self, c: &mut Connection, fields: &Headers, fin: bool) -> Result<u64> {
+        self.request_with_limits(c, fields, fin, self.limits.clone())
+    }
+    pub(super) fn request_with_limits(&mut self, c: &mut Connection, fields: &Headers, fin: bool, limits: NetLimits) -> Result<u64> {
         if c.is_server() || self.goaway.is_some() {
             return Err(invalid("HTTP/3 connection cannot open requests"));
         }
@@ -187,10 +251,20 @@ impl H3Connection {
         if fin && desc.length.is_some_and(|n| n != 0) {
             return Err(invalid("incomplete request body"));
         }
-        let b = header_frame(fields)?;
+        let b = self.header_frame(fields)?;
         let id = c.open_stream(false)?;
+        if self.header_profile == H2Profile::Chromium {
+            // RFC 9218 §7.2 uses the same Priority field value on the control stream.
+            let priority = crate::http::values(fields, "priority").next().filter(|v| v.is_ascii());
+            if let Some(value) = priority {
+                let mut payload = Vec::new();
+                crate::quic::wire::put(&mut payload, id)?;
+                payload.extend_from_slice(value.as_bytes());
+                self.send_critical(c, 0, &frame::encode(0xf0700, &payload)?)?;
+            }
+        }
         c.send_stream(id, &b, fin)?;
-        self.incoming.insert(id, Incoming::new(Kind::Request));
+        self.incoming.insert(id, Incoming::new(Kind::Request, &limits));
         self.requests
             .insert(id, SendMessage { final_headers: true, remaining: desc.length, done: fin, peer_done: false });
         if desc.wt {
@@ -229,7 +303,7 @@ impl H3Connection {
         if fin && remaining.is_some_and(|n| n != 0) {
             return Err(invalid("incomplete response body"));
         }
-        c.send_stream(id, &header_frame(&section)?, fin)?;
+        c.send_stream(id, &self.header_frame(&section)?, fin)?;
         if status >= 200 {
             let tx = self.requests.get_mut(&id).unwrap();
             tx.final_headers = true;
@@ -246,6 +320,10 @@ impl H3Connection {
         }
         self.release_request(id);
         Ok(())
+    }
+    fn header_frame(&self, headers: &Headers) -> Result<Vec<u8>> {
+        let guard = self.header_profile != H2Profile::Chromium;
+        frame::encode(HEADERS, &qpack::encode_with(headers, guard).map_err(std::io::Error::other)?)
     }
     pub fn data(&mut self, c: &mut Connection, id: u64, data: &[u8], fin: bool) -> Result<()> {
         let tx = self
@@ -268,11 +346,28 @@ impl H3Connection {
         let _ = c.stop_sending(id, code);
         self.requests.remove(&id);
         self.head_requests.remove(&id);
-        if let Some(s) = self.incoming.get_mut(&id) {
-            s.kind = Kind::Ignore;
-            s.buf.clear();
-            s.body.clear();
-        }
+        let Some(s) = self.incoming.get_mut(&id).filter(|s| s.kind != Kind::Ignore) else { return };
+        s.kind = Kind::Ignore;
+        s.buf.clear();
+        s.body.clear();
+        self.fields.cancel(id);
+        s.blocked = None;
+        c.consumed(id, std::mem::take(&mut s.withheld) + std::mem::take(&mut s.owed), s.fin);
+        if s.fin { self.incoming.remove(&id); }
+        let _ = self.send_feedback(c);
+    }
+    /// Leaves it to the reader of stream `id` to let its body flow, with [`Self::taken`].
+    pub(super) fn pace(&mut self, id: u64) {
+        if let Some(s) = self.incoming.get_mut(&id) { s.paced = true; }
+    }
+    /// The reader of stream `id` has taken `bytes` of its body: the peer may send as much again.
+    pub(super) fn taken(&mut self, c: &mut Connection, id: u64, bytes: u64) {
+        let Some(s) = self.incoming.get_mut(&id) else { return };
+        let bytes = bytes.min(s.owed);
+        s.owed -= bytes;
+        let over = s.fin && s.owed == 0 && s.blocked.is_none();
+        c.consumed(id, bytes, over);
+        if over { self.incoming.remove(&id); }
     }
     fn release_request(&mut self, id: u64) {
         if self.requests.get(&id).is_some_and(|r| r.done && r.peer_done) {
@@ -284,8 +379,8 @@ impl H3Connection {
         if !matches!(kind, GOAWAY | MAX_PUSH_ID | CANCEL_PUSH) {
             return Err(invalid("invalid control frame"));
         }
-        let control = *self.outgoing_critical.first().ok_or_else(|| invalid("control stream not open"))?;
-        c.send_stream(control, &frame::id_frame(kind, id)?, false)
+        let control = self.outgoing_critical.first().ok_or_else(|| invalid("control stream not open"))?;
+        c.send_stream(control.id, &frame::id_frame(kind, id)?, false)
     }
     fn establish(&mut self, id: u64) -> Result<()> {
         self.pending_sessions.remove(&id);
@@ -304,7 +399,7 @@ impl H3Connection {
         let id = self.session(session)?.open(c, uni)?;
         self.children.entry(session).or_default().insert(id);
         if !uni {
-            self.incoming.insert(id, Incoming::new(Kind::WebTransport(session)));
+            self.incoming.insert(id, Incoming::new(Kind::WebTransport(session), &self.limits));
         }
         Ok(id)
     }
@@ -387,43 +482,24 @@ impl H3Connection {
                     }
                 }
                 Event::Stream { id, data, fin } => {
-                    let mut stream = self.incoming.remove(&id).unwrap_or_else(|| Incoming::new(Kind::Prefix));
+                    let mut stream = self.incoming.remove(&id).unwrap_or_else(|| Incoming::new(Kind::Prefix, &self.limits));
                     stream.withheld += data.len() as u64;
                     stream.fin = fin;
                     stream.buf.extend(data);
-                    if let Err(e) = self.receive(c.is_server(), id, &mut stream, fin) {
-                        let Some(abort) = error::stream_abort(&e) else { return Err(e) };
-                        // Message validation and field limits apply only to this exchange.
-                        let wire = abort.wire_code();
-                        c.reset_stream(id, wire)?;
-                        c.stop_sending(id, wire)?;
-                        match abort {
-                            StreamAbort::MessageError(reason) => {
-                                self.events.push_back(H3Event::MessageError { id, reason });
-                                self.finish_session(id, wire as u32, reason.to_owned());
-                            }
-                            StreamAbort::HeadersTooLarge => {
-                                self.events.push_back(H3Event::HeadersTooLarge(id));
-                                self.finish_session(id, wire as u32, "HTTP/3 headers too large".to_owned());
-                            }
+                    self.advance(c, id, stream)?;
+                    if self.critical[1] == Some(id) {
+                        // Inserts complete the field sections that overtook them.
+                        let inserted = self.fields.inserted();
+                        let ready: Vec<_> = self.incoming.iter()
+                            .filter(|(_, s)| s.blocked.is_some_and(|n| n <= inserted)).map(|(&id, _)| id).collect();
+                        for id in ready {
+                            let stream = self.incoming.remove(&id).unwrap();
+                            self.advance(c, id, stream)?;
                         }
-                        self.requests.remove(&id);
-                        self.head_requests.remove(&id);
-                        stream.kind = Kind::Ignore;
-                        stream.buf.clear();
-                        stream.body.clear();
                     }
-                    let waiting = matches!(stream.kind,Kind::WebTransport(session) if !self.ended.contains(&session) && !self.sessions.contains(&session));
-                    if !waiting {
-                        c.consumed(id, std::mem::take(&mut stream.withheld), fin);
-                    }
-                    if !fin || waiting {
-                        self.incoming.insert(id, stream);
-                    }
-                    self.dispatch_sessions(c)?;
                 }
                 Event::Reset { id, code } | Event::Stopped { id, code } => {
-                    if self.critical.contains(&Some(id)) || self.outgoing_critical.contains(&id) {
+                    if self.critical.contains(&Some(id)) || self.outgoing_critical.iter().any(|s| s.id == id) {
                         return Err(with_code(0x104, invalid("HTTP/3 critical stream closed")));
                     }
                     if matches!(e, Event::Reset { .. }) {
@@ -436,6 +512,7 @@ impl H3Connection {
                                     q.remove(&id);
                                 }
                             }
+                            if s.kind == Kind::Request { self.fields.cancel(id); }
                         }
                         self.finish_session(id, code as u32, String::new());
                         self.dispatch_sessions(c)?;
@@ -448,7 +525,45 @@ impl H3Connection {
                 }
             }
         }
-        Ok(())
+        self.send_feedback(c)
+    }
+    /// Reads what a stream has buffered, then releases its credit and keeps it if more is to come.
+    fn advance(&mut self, c: &mut Connection, id: u64, mut stream: Incoming) -> Result<()> {
+        let fin = stream.fin;
+        if let Err(e) = self.receive(c.is_server(), id, &mut stream, fin) {
+            let Some(abort) = error::stream_abort(&e) else { return Err(e) };
+            // Message validation and field limits apply only to this exchange.
+            let wire = abort.wire_code();
+            c.reset_stream(id, wire)?;
+            c.stop_sending(id, wire)?;
+            match abort {
+                StreamAbort::MessageError(reason) => {
+                    self.events.push_back(H3Event::MessageError { id, reason });
+                    self.finish_session(id, wire as u32, reason.to_owned());
+                }
+                StreamAbort::HeadersTooLarge => {
+                    self.events.push_back(H3Event::HeadersTooLarge(id));
+                    self.finish_session(id, wire as u32, "HTTP/3 headers too large".to_owned());
+                }
+            }
+            self.requests.remove(&id);
+            self.head_requests.remove(&id);
+            self.fields.cancel(id);
+            stream.kind = Kind::Ignore;
+            stream.buf.clear();
+            stream.body.clear();
+            stream.withheld += std::mem::take(&mut stream.owed);
+        }
+        let waiting = stream.blocked.is_some()
+            || matches!(stream.kind,Kind::WebTransport(session) if !self.ended.contains(&session) && !self.sessions.contains(&session));
+        let unread = waiting || stream.owed != 0;
+        if !waiting {
+            c.consumed(id, std::mem::take(&mut stream.withheld), fin && !unread);
+        }
+        if !fin || unread {
+            self.incoming.insert(id, stream);
+        }
+        self.dispatch_sessions(c)
     }
     fn receive(&mut self, server: bool, id: u64, s: &mut Incoming, fin: bool) -> Result<()> {
         if s.kind == Kind::Prefix {
@@ -510,12 +625,16 @@ impl H3Connection {
                 }
                 Ok(())
             }
-            Kind::Encoder | Kind::Decoder => {
-                qpack::instructions(s.kind == Kind::Encoder, &mut s.buf).map_err(|e| {
-                    with_code(if s.kind == Kind::Encoder { 0x201 } else { 0x202 }, std::io::Error::other(e))
-                })
+            Kind::Encoder => {
+                self.fields.instructions(&mut s.buf).map_err(|e| with_code(0x201, std::io::Error::other(e)))
             }
+            Kind::Decoder => qpack::feedback(&mut s.buf).map_err(|e| with_code(0x202, std::io::Error::other(e))),
             Kind::Request | Kind::Control => {
+                if let Some(n) = s.blocked {
+                    if n > self.fields.inserted() { return Ok(()); }
+                    s.blocked = None;
+                    self.frame_end(server, id, s, HEADERS)?;
+                }
                 let mut used = 0;
                 loop {
                     if s.frame.is_none() {
@@ -538,6 +657,10 @@ impl H3Connection {
                             self.capsule(id, bytes)?;
                         } else if !self.ended.contains(&id) {
                             self.events.push_back(H3Event::Data { id, bytes: bytes.to_vec() });
+                            if s.paced {
+                                s.withheld -= n as u64;
+                                s.owed += n as u64;
+                            }
                         }
                     } else if matches!(kind, HEADERS | SETTINGS | GOAWAY | CANCEL_PUSH | MAX_PUSH_ID) {
                         s.body.extend(bytes);
@@ -549,9 +672,10 @@ impl H3Connection {
                     }
                     s.frame = None;
                     self.frame_end(server, id, s, kind)?;
+                    if s.blocked.is_some() { break; }
                 }
                 s.buf.drain(..used);
-                if fin {
+                if fin && s.blocked.is_none() {
                     if !s.buf.is_empty() || s.frame.is_some() {
                         return Err(with_code(0x106, invalid("truncated HTTP/3 frame")));
                     }
@@ -589,7 +713,7 @@ impl H3Connection {
         {
             return Err(invalid("unexpected request stream frame"));
         }
-        if k == HEADERS && len > self.limits.max_head_bytes as u64 {
+        if k == HEADERS && len > s.limits.max_head_bytes as u64 {
             return Err(headers_too_large());
         }
         if k == SETTINGS && len > self.limits.max_head_bytes as u64
@@ -607,14 +731,34 @@ impl H3Connection {
                 if p.get(&H3_DATAGRAM) == Some(&1) && !self.peer_datagrams {
                     return Err(invalid("HTTP datagrams without QUIC DATAGRAM"));
                 }
+                if self.header_profile == H2Profile::Chromium && p.contains_key(&QPACK_MAX_TABLE_CAPACITY) {
+                    self.capacity_due = true;
+                }
                 self.peer_settings = Some(p);
                 self.events.push_back(H3Event::Settings);
             }
             HEADERS => {
-                let fields = qpack::decode(&body, &self.limits).map_err(|e| match e {
+                let section = self.fields.decode(id, &body, &s.limits).map_err(|e| match e {
                     NetError::HeadersTooLarge => headers_too_large(),
                     other => with_code(0x200, std::io::Error::other(other)),
                 })?;
+                let fields = match section {
+                    qpack::Section::Fields(fields, remaining) => {
+                        // Interim heads and trailers share the request's field budget.
+                        s.limits.max_head_bytes = remaining;
+                        s.limits.max_headers -= fields.len();
+                        fields
+                    }
+                    qpack::Section::Blocked(n) => {
+                        let blocked = self.incoming.values().filter(|s| s.blocked.is_some()).count() as u64;
+                        if blocked >= self.settings.qpack_blocked_streams {
+                            return Err(with_code(0x200, invalid("too many blocked HTTP/3 streams")));
+                        }
+                        s.body = body;
+                        s.blocked = Some(n);
+                        return Ok(());
+                    }
+                };
                 let desc = validate(&fields, server, s.headers).map_err(message_error)?;
                 if s.headers {
                     s.trailers = true;
@@ -689,6 +833,79 @@ impl H3Connection {
         Ok(())
     }
 }
-fn header_frame(headers: &Headers) -> Result<Vec<u8>> {
-    frame::encode(HEADERS, &qpack::encode(headers).map_err(std::io::Error::other)?)
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::quic::{QuicPair, TlsClientConfig, TlsServerConfig, TransportParams};
+    use crate::{RawHttpRequest, Url};
+    use makepad_os_net::crypto::{build_p256_x509_cert, p256_key_from_secret, sha256};
+
+    struct Peers {
+        pair: QuicPair,
+        client: H3Connection,
+        server: H3Connection,
+    }
+    impl Peers {
+        /// Lets time pass until one side tells of what `wanted` looks for.
+        fn until(&mut self, server: bool, wanted: impl Fn(&H3Event) -> bool) -> Result<()> {
+            for _ in 0..1000 {
+                self.pair.step(5)?;
+                if self.pair.client.connected() {
+                    self.client.start(&mut self.pair.client)?;
+                    self.client.poll(&mut self.pair.client)?;
+                }
+                if let Some(c) = self.pair.server.as_mut().filter(|c| c.connected()) {
+                    self.server.start(c)?;
+                    self.server.poll(c)?;
+                }
+                let side = if server { &mut self.server } else { &mut self.client };
+                let found = std::iter::from_fn(|| side.next_event()).any(|event| wanted(&event));
+                if found { return Ok(()); }
+            }
+            Err(std::io::ErrorKind::TimedOut.into())
+        }
+    }
+
+    #[test]
+    fn exchanges_that_are_over_leave_nothing_behind() -> Result<()> {
+        let key = p256_key_from_secret(&[7; 32]).unwrap();
+        let cert = build_p256_x509_cert(&key, "localhost", None);
+        let trust = TlsClientConfig::pinned(Some("localhost".into()), sha256(&cert));
+        // What each exchange sends has to be returned for all of them to fit.
+        let params = TransportParams { bidi_streams: 4, bidi_local: 2048, max_data: 8192, ..Default::default() };
+        let mut peers = Peers {
+            pair: QuicPair::new(trust, TlsServerConfig { cert_der: cert, key_x963: key }, params)?,
+            client: H3Connection::default(),
+            server: H3Connection::default(),
+        };
+        peers.until(false, |event| *event == H3Event::Settings)?;
+        let req = RawHttpRequest { method: "GET".into(), url: Url::parse("https://localhost/").unwrap(), headers: vec![], body: vec![] };
+        for n in 0..60 {
+            let id = peers.client.send_request_with_limits(&mut peers.pair.client, &req, &NetLimits::default())?;
+            let (collected, cancelled) = (n % 3 == 0, n % 3 == 1);
+            if !collected { peers.client.pace(id); }
+            peers.until(true, |event| *event == H3Event::Finished(id))?;
+            let c = peers.pair.server.as_mut().unwrap();
+            peers.server.respond(c, id, 200, &vec![], false)?;
+            peers.server.data(c, id, &[7; 1024], !cancelled)?;
+            if cancelled {
+                peers.until(false, |event| matches!(event, H3Event::Data { .. }))?;
+                peers.client.cancel_stream(&mut peers.pair.client, id, error::REQUEST_CANCELLED);
+                peers.until(true, |event| *event == H3Event::Stopped(id, error::REQUEST_CANCELLED))?;
+            } else {
+                peers.until(false, |event| *event == H3Event::Finished(id))?;
+                assert_eq!(peers.client.incoming.contains_key(&id), !collected, "what the reader has not taken is owed");
+                peers.client.taken(&mut peers.pair.client, id, 1024);
+            }
+        }
+        for _ in 0..20 {
+            peers.pair.step(5)?;
+            peers.client.poll(&mut peers.pair.client)?;
+        }
+        let open: Vec<_> = peers.client.incoming.keys().filter(|&id| id & 2 == 0).collect();
+        assert!(open.is_empty(), "{open:?}");
+        assert!(peers.client.requests.is_empty() && peers.client.head_requests.is_empty());
+        Ok(())
+    }
 }

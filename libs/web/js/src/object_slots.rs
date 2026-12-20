@@ -190,6 +190,85 @@ pub type SetData = MapData;
 
 /// Number of 8-byte property slots stored directly inside `JsObject`.
 pub const INLINE_SLOTS: usize = 4;
+/// Minimum initialized backing, including unused cells. Native transitions
+/// can fill these without changing a Rust vector or its allocation.
+pub const OVERFLOW_SLOTS: usize = 4;
+
+/// Overflow property slots with a C-ABI data pointer and length at known offsets
+/// so JIT code can load/store slots `>= INLINE_SLOTS` directly. `Cell` interior
+/// mutability keeps `ptr` (`SharedReadWrite`) valid across Rust slot reads/writes.
+#[repr(C)]
+pub struct OverflowSlots {
+    pub ptr: *mut JsValue,
+    pub len: u32,
+    vec: Vec<std::cell::Cell<JsValue>>,
+}
+
+impl Clone for OverflowSlots {
+    fn clone(&self) -> Self {
+        let vec = self.vec.clone();
+        Self { ptr: vec.as_ptr() as *mut JsValue, len: self.len, vec }
+    }
+}
+
+impl OverflowSlots {
+    #[inline]
+    pub fn with_capacity(cap: usize) -> Self {
+        let mut vec = Vec::with_capacity(cap.max(OVERFLOW_SLOTS));
+        vec.resize_with(OVERFLOW_SLOTS, || std::cell::Cell::new(JsValue::UNDEFINED));
+        Self { ptr: vec.as_ptr() as *mut JsValue, len: 0, vec }
+    }
+
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.len as usize
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    #[inline]
+    pub fn as_slice(&self) -> &[std::cell::Cell<JsValue>] {
+        &self.vec[..self.len()]
+    }
+
+    #[inline]
+    pub fn get(&self, idx: usize) -> JsValue {
+        debug_assert!(idx < self.len());
+        self.vec[idx].get()
+    }
+
+    #[inline]
+    pub fn set(&self, idx: usize, val: JsValue) {
+        debug_assert!(idx < self.len());
+        self.vec[idx].set(val);
+    }
+
+    #[inline]
+    pub fn push(&mut self, val: JsValue) {
+        if self.len() < OVERFLOW_SLOTS {
+            self.vec[self.len()].set(val);
+        } else {
+            self.vec.push(std::cell::Cell::new(val));
+            self.ptr = self.vec.as_ptr() as *mut JsValue;
+        }
+        self.len += 1;
+    }
+
+    #[inline]
+    pub fn remove(&mut self, idx: usize) -> JsValue {
+        assert!(idx < self.len());
+        let v = self.vec.remove(idx).into_inner();
+        self.len -= 1;
+        if self.vec.len() < OVERFLOW_SLOTS {
+            self.vec.push(std::cell::Cell::new(JsValue::UNDEFINED));
+        }
+        self.ptr = self.vec.as_ptr() as *mut JsValue;
+        v
+    }
+}
 
 /// Packed into `JsObject::shape_flags: u32`.
 pub const SHAPE_ID_MASK: u32 = 0x0FFF_FFFF; // low 28 bits (max 268M live shapes)
@@ -200,13 +279,11 @@ pub const OBJ_FLAG_DENSE_PACKED: u32 = 1 << 31;
 
 /// Combined mask for OwnData / SetOwnWritable IC fast-path check:
 /// `(obj.shape_flags & IC_OWN_MASK) == cached_shape.0` proves `shape == cached_shape && !EXOTIC`.
-#[allow(dead_code)]
 pub const IC_OWN_MASK: u32 = SHAPE_ID_MASK | OBJ_FLAG_EXOTIC;
 
 /// Combined mask for SetTransitionAdd IC fast-path check:
 /// `(obj.shape_flags & IC_ADD_MASK) == (old_shape.0 | OBJ_FLAG_EXTENSIBLE)` proves
 /// `shape == old_shape && extensible && !IS_PROTO && !EXOTIC` in ONE `u32` compare.
-#[allow(dead_code)]
 pub const IC_ADD_MASK: u32 = SHAPE_ID_MASK | OBJ_FLAG_EXTENSIBLE | OBJ_FLAG_IS_PROTO | OBJ_FLAG_EXOTIC;
 
 #[inline]
@@ -269,7 +346,6 @@ impl JsObject {
     }
 
     #[inline]
-    #[allow(dead_code)]
     pub fn is_proto(&self) -> bool {
         (self.shape_flags & OBJ_FLAG_IS_PROTO) != 0
     }
@@ -279,21 +355,43 @@ impl JsObject {
         (self.shape_flags & OBJ_FLAG_EXOTIC) != 0
     }
 
-    #[inline]
+    #[inline(always)]
     pub fn get_slot_raw(&self, idx: usize) -> JsValue {
         if idx < INLINE_SLOTS {
             self.inline_slots[idx]
         } else {
-            self.overflow.as_deref().expect("overflow")[idx - INLINE_SLOTS]
+            self.overflow.as_deref().expect("overflow").get(idx - INLINE_SLOTS)
         }
     }
 
-    #[inline]
+    /// `get_slot_raw`, or a hole for a slot the object does not have.
+    #[inline(always)]
+    pub(crate) fn slot_or_hole(&self, idx: usize) -> JsValue {
+        match self.inline_slots.get(idx) {
+            Some(&v) => v,
+            None => self.overflow.as_deref().filter(|o| idx - INLINE_SLOTS < o.len())
+                .map_or(JsValue::HOLE, |o| o.get(idx - INLINE_SLOTS)),
+        }
+    }
+
+    #[inline(always)]
     pub fn set_slot_raw(&mut self, idx: usize, val: JsValue) {
         if idx < INLINE_SLOTS {
             self.inline_slots[idx] = val;
         } else {
-            self.overflow.as_deref_mut().expect("overflow")[idx - INLINE_SLOTS] = val;
+            self.overflow.as_deref().expect("overflow").set(idx - INLINE_SLOTS, val);
+        }
+    }
+
+    /// Where slot `idx` lies until the object gains or loses a property.
+    pub(crate) fn slot_ptr(&mut self, idx: usize) -> *mut JsValue {
+        match idx.checked_sub(INLINE_SLOTS) {
+            None => &mut self.inline_slots[idx],
+            Some(idx) => {
+                let overflow = self.overflow.as_deref().expect("overflow");
+                assert!(idx < overflow.len());
+                overflow.ptr.wrapping_add(idx)
+            }
         }
     }
 
@@ -302,7 +400,7 @@ impl JsObject {
         if slot_count_before < INLINE_SLOTS {
             self.inline_slots[slot_count_before] = val;
         } else {
-            self.overflow.get_or_insert_with(|| Box::new(Vec::with_capacity(4))).push(val);
+            self.overflow.get_or_insert_with(|| Box::new(OverflowSlots::with_capacity(OVERFLOW_SLOTS))).push(val);
         }
     }
 
@@ -351,12 +449,30 @@ impl JsObject {
     }
 
     #[inline]
+    pub(crate) fn reserve_overflow(&mut self, slots: usize) {
+        debug_assert!(self.overflow.is_none());
+        self.overflow = Some(Box::new(OverflowSlots::with_capacity(slots)));
+    }
+
+    #[inline]
     pub(crate) fn overflow_len(&self) -> usize {
-        self.overflow.as_deref().map_or(0, Vec::len)
+        self.overflow.as_deref().map_or(0, OverflowSlots::len)
     }
 }
 
 impl Vm {
+    #[inline]
+    pub(crate) fn mark_proto(&mut self, p: ObjId) {
+        let po = self.heap.obj_mut(p);
+        po.shape_flags |= OBJ_FLAG_IS_PROTO;
+        match po.kind {
+            ObjectKind::BoxedPrimitive(v) if v.is_string() => self.index_guards = true,
+            ObjectKind::TypedArray { .. } | ObjectKind::ModuleNamespace(_) => self.index_guards = true,
+            ObjectKind::Proxy { .. } => self.has_proxy_proto = true,
+            _ => {}
+        }
+    }
+
     #[inline]
     pub fn object_proto(&self, id: ObjId) -> Option<ObjId> {
         self.heap.obj(id).proto()
@@ -366,7 +482,7 @@ impl Vm {
     pub fn set_object_proto(&mut self, id: ObjId, proto: Option<ObjId>) {
         let new_raw = proto.map_or(u32::MAX, |p| p.0);
         if let Some(p) = proto {
-            self.heap.obj_mut(p).shape_flags |= OBJ_FLAG_IS_PROTO;
+            self.mark_proto(p);
         }
         let obj = self.heap.obj_mut(id);
         if obj.proto_raw != new_raw {
@@ -388,16 +504,13 @@ impl Vm {
         let old = std::mem::replace(&mut self.heap.obj_mut(id).kind, ObjectKind::Ordinary);
         self.heap.free_side_data(&old);
         let obj = self.heap.obj_mut(id);
-        let was_proto = obj.is_proto();
         if exotic {
             obj.shape_flags |= OBJ_FLAG_EXOTIC;
         } else {
             obj.shape_flags &= !OBJ_FLAG_EXOTIC;
         }
         obj.kind = kind;
-        if was_proto {
-            self.bump_proto_epoch();
-        }
+        self.slots_changed(id);
     }
 
     /// Materializes a closure's lazy default `.prototype` object (stored as `JsValue::HOLE`).
@@ -456,14 +569,6 @@ impl Vm {
 }
 
 impl JsContext<'_> {
-    /// Release temporary roots on both normal and abrupt completion.
-    pub(crate) fn with_roots<T>(&mut self, f: impl FnOnce(&mut Self) -> JsResult<T>) -> JsResult<T> {
-        let mark = self.root_mark();
-        let result = f(self);
-        self.root_reset(mark);
-        result
-    }
-
     pub fn property_key_for(&mut self, obj: ObjId, key: JsValue, own_only: bool) -> JsResult<Option<Atom>> {
         let key = if key.is_object() { self.to_primitive(key, crate::value::Hint::String)? } else { key };
         if (self.vm.has_proxies || self.vm.has_deferred_ns)
@@ -500,6 +605,7 @@ impl JsContext<'_> {
                 return Ok(false);
             }
         }
+        if self.vm.always_extensible.contains(&obj) { return Ok(false); }
         self.vm.heap.obj_mut(obj).set_extensible(false);
         Ok(true)
     }

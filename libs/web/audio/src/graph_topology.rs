@@ -3,27 +3,45 @@
 
 use crate::graph_node::{EdgeTarget, GraphEdge, GraphNode, NodeId};
 
+/// Connection indices grouped by destination, with a final row for the listener.
+/// Every edit to the connection list invalidates the schedule. Keep insertion order
+/// within each row for both floating-point accumulation and worklet fan-in.
+pub(crate) struct Incoming {
+    head: Vec<usize>,
+    indices: Vec<usize>,
+}
+
+impl Incoming {
+    pub(crate) fn to<'a>(
+        &'a self, edges: &'a [GraphEdge], node: usize,
+    ) -> impl Iterator<Item = &'a GraphEdge> + Clone + 'a {
+        self.indices[self.head[node]..self.head[node + 1]].iter().map(move |&i| &edges[i])
+    }
+
+    pub(crate) fn listener<'a>(&'a self, edges: &'a [GraphEdge]) -> impl Iterator<Item = &'a GraphEdge> + 'a {
+        self.to(edges, self.head.len() - 2)
+    }
+}
+
 /// Pre-allocated scratch buffers for zero-allocation schedule rebuilds.
 pub(crate) struct TopologyScratch {
-    pub(crate) reachable: Vec<bool>,
-    pub(crate) muted_by_cycle: Vec<bool>,
+    upstream: Vec<bool>,
+    muted_by_cycle: Vec<bool>,
     pub(crate) is_cycle_delay: Vec<bool>,
     pub(crate) cycle_delays: Vec<u32>,
     pub(crate) topo_order: Vec<u32>,
+    /// Leading entries of `topo_order` that the listener's params depend on.
+    pub(crate) listener_prefix: usize,
     // CSR forward & reverse adjacency:
     adj_head: Vec<usize>,
     adj_to: Vec<u32>,
-    adj_is_audio: Vec<bool>,
-    rev_head: Vec<usize>,
-    rev_from: Vec<u32>,
+    pub(crate) incoming: Incoming,
     // Iterative Tarjan SCC state:
     index: Vec<u32>,
     lowlink: Vec<u32>,
-    on_stack: Vec<bool>,
     scc_id: Vec<u32>,
     tarjan_stack: Vec<u32>,
     dfs_stack: Vec<(u32, usize)>,
-    scc_members: Vec<u32>,
     // Reverse BFS & Kahn queue:
     queue: Vec<u32>,
     in_degree: Vec<u32>,
@@ -32,23 +50,23 @@ pub(crate) struct TopologyScratch {
 impl TopologyScratch {
     pub(crate) fn new(max_nodes: usize, max_edges: usize) -> Self {
         Self {
-            reachable: vec![false; max_nodes],
+            upstream: vec![false; max_nodes],
             muted_by_cycle: vec![false; max_nodes],
             is_cycle_delay: vec![false; max_nodes],
             cycle_delays: Vec::with_capacity(max_nodes),
             topo_order: Vec::with_capacity(max_nodes),
+            listener_prefix: 0,
             adj_head: vec![0; max_nodes + 1],
             adj_to: Vec::with_capacity(max_edges),
-            adj_is_audio: Vec::with_capacity(max_edges),
-            rev_head: vec![0; max_nodes + 1],
-            rev_from: Vec::with_capacity(max_edges),
+            incoming: Incoming {
+                head: vec![0; max_nodes + 2],
+                indices: Vec::with_capacity(max_edges),
+            },
             index: vec![u32::MAX; max_nodes],
             lowlink: vec![0; max_nodes],
-            on_stack: vec![false; max_nodes],
             scc_id: vec![u32::MAX; max_nodes],
             tarjan_stack: Vec::with_capacity(max_nodes),
             dfs_stack: Vec::with_capacity(max_nodes),
-            scc_members: Vec::with_capacity(max_nodes),
             queue: Vec::with_capacity(max_nodes),
             in_degree: vec![0; max_nodes],
         }
@@ -56,250 +74,54 @@ impl TopologyScratch {
 }
 
 #[inline]
-pub(crate) fn edge_dst_node(target: EdgeTarget) -> NodeId {
+pub(crate) fn edge_dst_node(target: EdgeTarget) -> Option<NodeId> {
     match target {
-        EdgeTarget::NodeInput { node, .. } | EdgeTarget::Param { node, .. } => node,
+        EdgeTarget::NodeInput { node, .. } | EdgeTarget::Param { node, .. } => Some(node),
+        EdgeTarget::Listener { .. } => None,
     }
 }
 
 /// Rebuild pull-reachability, Tarjan SCC cycle rules, and Kahn topological schedule (`O(V + E)`).
 pub(crate) fn rebuild_schedule(nodes: &mut [Option<Box<GraphNode>>], edges: &[GraphEdge], sc: &mut TopologyScratch) {
-    let n = nodes.len();
-
-    sc.reachable.fill(false);
     sc.muted_by_cycle.fill(false);
     sc.is_cycle_delay.fill(false);
     sc.cycle_delays.clear();
-    sc.topo_order.clear();
+    sc.build_adjacency(nodes, edges);
+    sc.mark_upstream(nodes, edges, false);
+    sc.mark_cycles(nodes, edges, false);
 
-    // 1. Build forward & reverse CSR adjacency arrays without allocating.
-    sc.adj_head.fill(0);
-    sc.rev_head.fill(0);
-    for e in edges {
-        let u = e.src_node.0 as usize;
-        let v = edge_dst_node(e.target).0 as usize;
-        if u < n && v < n && nodes[u].is_some() && nodes[v].is_some() {
-            sc.adj_head[u + 1] += 1;
-            sc.rev_head[v + 1] += 1;
-        }
-    }
-    for i in 0..n {
-        sc.adj_head[i + 1] += sc.adj_head[i];
-        sc.rev_head[i + 1] += sc.rev_head[i];
-    }
-    let total_e = sc.adj_head[n];
-    sc.adj_to.resize(total_e, 0);
-    sc.adj_is_audio.resize(total_e, false);
-    sc.rev_from.resize(total_e, 0);
-
-    // Reuse `in_degree` temporarily as per-node write cursor.
-    sc.in_degree.fill(0);
-    for e in edges {
-        let u = e.src_node.0 as usize;
-        let v = edge_dst_node(e.target).0 as usize;
-        if u < n && v < n && nodes[u].is_some() && nodes[v].is_some() {
-            let pos = sc.adj_head[u] + sc.in_degree[u] as usize;
-            sc.adj_to[pos] = v as u32;
-            sc.adj_is_audio[pos] = matches!(e.target, EdgeTarget::NodeInput { .. });
-            sc.in_degree[u] += 1;
-        }
-    }
-    sc.in_degree.fill(0);
-    for e in edges {
-        let u = e.src_node.0 as usize;
-        let v = edge_dst_node(e.target).0 as usize;
-        if u < n && v < n && nodes[u].is_some() && nodes[v].is_some() {
-            let pos = sc.rev_head[v] + sc.in_degree[v] as usize;
-            sc.rev_from[pos] = u as u32;
-            sc.in_degree[v] += 1;
-        }
+    // Cut outgoing edges from cycle delays. If a mixed SCC still contains a zero-delay
+    // cycle, mute only that cycle, preserving downstream nodes with other valid inputs.
+    sc.sort();
+    if sc.in_degree.iter().any(|&count| count > 0) {
+        sc.mark_cycles(nodes, edges, true);
+        sc.sort();
     }
 
-    // 2. Pull-reachability: reverse BFS from Destination(0), Analyser, MediaStreamDest,
-    // and any active scheduled sources (so onended always fires accurately).
-    sc.queue.clear();
-    for (i, slot) in nodes.iter().enumerate() {
-        if let Some(node) = slot {
-            if node.kind.is_sink() || node.kind.is_active_scheduled_source() {
-                sc.reachable[i] = true;
-                sc.queue.push(i as u32);
-            }
-        }
-    }
-    let mut q_head = 0usize;
-    while q_head < sc.queue.len() {
-        let v = sc.queue[q_head] as usize;
-        q_head += 1;
-        for ei in sc.rev_head[v]..sc.rev_head[v + 1] {
-            let u = sc.rev_from[ei] as usize;
-            if !sc.reachable[u] {
-                sc.reachable[u] = true;
-                sc.queue.push(u as u32);
-            }
-        }
-    }
-
-    // 3. Iterative Tarjan SCC on full directed graph (audio + param edges).
-    const UNVISITED: u32 = u32::MAX;
-    sc.index.fill(UNVISITED);
-    sc.lowlink.fill(0);
-    sc.on_stack.fill(false);
-    sc.scc_id.fill(UNVISITED);
-    sc.tarjan_stack.clear();
-    sc.dfs_stack.clear();
-    let mut next_idx = 0u32;
-    let mut cur_scc = 0u32;
-
-    for start in 0..n {
-        if nodes[start].is_none() || !sc.reachable[start] || sc.index[start] != UNVISITED {
-            continue;
-        }
-        sc.index[start] = next_idx;
-        sc.lowlink[start] = next_idx;
-        next_idx += 1;
-        sc.on_stack[start] = true;
-        sc.tarjan_stack.push(start as u32);
-        sc.dfs_stack.push((start as u32, sc.adj_head[start]));
-
-        while let Some(&mut (u, ref mut ei)) = sc.dfs_stack.last_mut() {
-            let uu = u as usize;
-            if *ei < sc.adj_head[uu + 1] {
-                let e_pos = *ei;
-                *ei += 1;
-                let v = sc.adj_to[e_pos] as usize;
-                if !sc.reachable[v] {
-                    continue;
-                }
-                if sc.index[v] == UNVISITED {
-                    sc.index[v] = next_idx;
-                    sc.lowlink[v] = next_idx;
-                    next_idx += 1;
-                    sc.on_stack[v] = true;
-                    sc.tarjan_stack.push(v as u32);
-                    sc.dfs_stack.push((v as u32, sc.adj_head[v]));
-                } else if sc.on_stack[v] {
-                    sc.lowlink[uu] = sc.lowlink[uu].min(sc.index[v]);
-                }
-            } else {
-                sc.dfs_stack.pop();
-                if let Some(&(parent, _)) = sc.dfs_stack.last() {
-                    sc.lowlink[parent as usize] =
-                        sc.lowlink[parent as usize].min(sc.lowlink[uu]);
-                }
-                if sc.lowlink[uu] == sc.index[uu] {
-                    sc.scc_members.clear();
-                    while let Some(w) = sc.tarjan_stack.pop() {
-                        sc.on_stack[w as usize] = false;
-                        sc.scc_id[w as usize] = cur_scc;
-                        sc.scc_members.push(w);
-                        if w == u {
-                            break;
-                        }
-                    }
-                    let is_cyclic = if sc.scc_members.len() > 1 {
-                        true
-                    } else {
-                        let w = sc.scc_members[0] as usize;
-                        (sc.adj_head[w]..sc.adj_head[w + 1]).any(|k| sc.adj_to[k] as usize == w)
-                    };
-                    if is_cyclic {
-                        let mut found_delay = false;
-                        // A DelayNode breaks a cycle only when the cycle enters via its
-                        // audio input (not purely via delayTime param) and leaves to the SCC.
-                        for &m in &sc.scc_members {
-                            let mi = m as usize;
-                            let is_d = nodes[mi]
-                                .as_ref()
-                                .is_some_and(|nd| nd.kind.is_delay());
-                            if !is_d {
-                                continue;
-                            }
-                            let has_out_in_scc = (sc.adj_head[mi]..sc.adj_head[mi + 1])
-                                .any(|k| sc.scc_id[sc.adj_to[k] as usize] == cur_scc);
-                            if !has_out_in_scc {
-                                continue;
-                            }
-                            let has_audio_in_from_scc = sc.scc_members.iter().any(|&src_m| {
-                                let si = src_m as usize;
-                                (sc.adj_head[si]..sc.adj_head[si + 1])
-                                    .any(|k| sc.adj_to[k] == m && sc.adj_is_audio[k])
-                            });
-                            if has_audio_in_from_scc {
-                                found_delay = true;
-                                sc.is_cycle_delay[mi] = true;
-                                sc.cycle_delays.push(m);
-                            }
-                        }
-                        if !found_delay {
-                            for &m in &sc.scc_members {
-                                sc.muted_by_cycle[m as usize] = true;
-                            }
-                        }
-                    }
-                    cur_scc += 1;
-                }
-            }
-        }
-    }
-
-    // 4. Kahn topological sort over reachable non-muted nodes (cutting outgoing edges from cycle delays).
-    for _pass in 0..2 {
-        sc.topo_order.clear();
-        sc.in_degree.fill(0);
-        for u in 0..n {
-            if !sc.reachable[u] || sc.muted_by_cycle[u] || sc.is_cycle_delay[u] {
-                continue;
-            }
-            for ei in sc.adj_head[u]..sc.adj_head[u + 1] {
-                let v = sc.adj_to[ei] as usize;
-                if sc.reachable[v] && !sc.muted_by_cycle[v] {
-                    sc.in_degree[v] += 1;
-                }
-            }
-        }
+    // Listener dependencies are closed under "feeds", so moving them first preserves
+    // topological order. A cycle delay already has its output at the start of the block.
+    sc.listener_prefix = 0;
+    if sc.incoming.listener(edges).next().is_some() {
+        sc.mark_upstream(nodes, edges, true);
         sc.queue.clear();
-        for v in 0..n {
-            if nodes[v].is_some()
-                && sc.reachable[v]
-                && !sc.muted_by_cycle[v]
-                && sc.in_degree[v] == 0
-            {
-                sc.queue.push(v as u32);
-            }
-        }
-        let mut kh = 0usize;
-        while kh < sc.queue.len() {
-            let u = sc.queue[kh];
-            kh += 1;
-            sc.topo_order.push(u);
-            let uu = u as usize;
-            if sc.is_cycle_delay[uu] {
-                continue;
-            }
-            for ei in sc.adj_head[uu]..sc.adj_head[uu + 1] {
-                let v = sc.adj_to[ei] as usize;
-                if sc.reachable[v] && !sc.muted_by_cycle[v] && sc.in_degree[v] > 0 {
-                    sc.in_degree[v] -= 1;
-                    if sc.in_degree[v] == 0 {
-                        sc.queue.push(v as u32);
-                    }
+        for wanted in [true, false] {
+            for &id in &sc.topo_order {
+                if sc.upstream[id as usize] == wanted {
+                    sc.queue.push(id);
                 }
             }
+            if wanted {
+                sc.listener_prefix = sc.queue.len();
+            }
         }
-        // If a zero-delay sub-cycle remained inside a mixed SCC, mute ONLY nodes that belong to
-        // an actual zero-delay cycle (preserving downstream nodes with independent valid inputs),
-        // then re-sort.
-        let found_residual_cycle = mark_residual_cycles(nodes, sc);
-        if !found_residual_cycle {
-            break;
-        }
+        std::mem::swap(&mut sc.topo_order, &mut sc.queue);
     }
 
-    // Zero outputs of any muted-by-cycle nodes right away.
+    // Muted nodes are outside the schedule, so silence their outputs immediately.
     for (i, slot) in nodes.iter_mut().enumerate() {
         if sc.muted_by_cycle[i] {
-            if let Some(nd) = slot {
-                for out in &mut nd.outputs {
+            if let Some(node) = slot {
+                for out in &mut node.outputs {
                     out.silence(1);
                 }
             }
@@ -307,98 +129,221 @@ pub(crate) fn rebuild_schedule(nodes: &mut [Option<Box<GraphNode>>], edges: &[Gr
     }
 }
 
-/// Find actual cyclic SCCs among Kahn-blocked nodes (`in_degree > 0`) when outgoing edges of
-/// `is_cycle_delay` nodes are cut, and mark only those cyclic nodes as `muted_by_cycle`.
-fn mark_residual_cycles(nodes: &[Option<Box<GraphNode>>], sc: &mut TopologyScratch) -> bool {
-    let n = nodes.len();
-    let has_blocked = (0..n).any(|v| {
-        nodes[v].is_some() && sc.reachable[v] && !sc.muted_by_cycle[v] && sc.in_degree[v] > 0
-    });
-    if !has_blocked {
-        return false;
-    }
-    const UNVISITED: u32 = u32::MAX;
-    sc.index.fill(UNVISITED);
-    sc.lowlink.fill(0);
-    sc.on_stack.fill(false);
-    sc.tarjan_stack.clear();
-    sc.dfs_stack.clear();
-    let mut next_idx = 0u32;
-    let mut found = false;
-
-    for start in 0..n {
-        if nodes[start].is_none()
-            || !sc.reachable[start]
-            || sc.muted_by_cycle[start]
-            || sc.in_degree[start] == 0
-            || sc.index[start] != UNVISITED
-        {
-            continue;
+impl TopologyScratch {
+    fn build_adjacency(&mut self, nodes: &[Option<Box<GraphNode>>], edges: &[GraphEdge]) {
+        let n = nodes.len();
+        let endpoints = |edge: &GraphEdge| {
+            let from = edge.src_node.0 as usize;
+            nodes.get(from)?.as_ref()?;
+            let to = match edge_dst_node(edge.target) {
+                Some(id) => {
+                    let i = id.0 as usize;
+                    nodes.get(i)?.as_ref()?;
+                    i
+                }
+                None => n,
+            };
+            Some((from, to))
+        };
+        // Build cumulative row ends, then fill backwards to turn the ends into starts.
+        // Listener inputs have no destination node and belong only in the reverse index.
+        self.adj_head.fill(0);
+        self.incoming.head.fill(0);
+        for (u, v) in edges.iter().filter_map(endpoints) {
+            if v < n {
+                self.adj_head[u] += 1;
+            }
+            self.incoming.head[v] += 1;
         }
-        sc.index[start] = next_idx;
-        sc.lowlink[start] = next_idx;
-        next_idx += 1;
-        sc.on_stack[start] = true;
-        sc.tarjan_stack.push(start as u32);
-        sc.dfs_stack.push((start as u32, sc.adj_head[start]));
+        for head in [&mut self.adj_head, &mut self.incoming.head] {
+            for i in 1..head.len() {
+                head[i] += head[i - 1];
+            }
+        }
+        self.adj_to.resize(self.adj_head[n], 0);
+        self.incoming.indices.resize(self.incoming.head[n + 1], 0);
+        for (i, edge) in edges.iter().enumerate().rev() {
+            let Some((u, v)) = endpoints(edge) else { continue };
+            if v < n {
+                self.adj_head[u] -= 1;
+                self.adj_to[self.adj_head[u]] = v as u32;
+            }
+            self.incoming.head[v] -= 1;
+            self.incoming.indices[self.incoming.head[v]] = i;
+        }
+    }
 
-        while let Some(&mut (u, ref mut ei)) = sc.dfs_stack.last_mut() {
-            let uu = u as usize;
-            if *ei < sc.adj_head[uu + 1] {
-                let e_pos = *ei;
-                *ei += 1;
-                if sc.is_cycle_delay[uu] {
-                    continue;
-                }
-                let v = sc.adj_to[e_pos] as usize;
-                if nodes[v].is_none()
-                    || !sc.reachable[v]
-                    || sc.muted_by_cycle[v]
-                    || sc.in_degree[v] == 0
-                {
-                    continue;
-                }
-                if sc.index[v] == UNVISITED {
-                    sc.index[v] = next_idx;
-                    sc.lowlink[v] = next_idx;
-                    next_idx += 1;
-                    sc.on_stack[v] = true;
-                    sc.tarjan_stack.push(v as u32);
-                    sc.dfs_stack.push((v as u32, sc.adj_head[v]));
-                } else if sc.on_stack[v] {
-                    sc.lowlink[uu] = sc.lowlink[uu].min(sc.index[v]);
-                }
-            } else {
-                sc.dfs_stack.pop();
-                if let Some(&(parent, _)) = sc.dfs_stack.last() {
-                    sc.lowlink[parent as usize] = sc.lowlink[parent as usize].min(sc.lowlink[uu]);
-                }
-                if sc.lowlink[uu] == sc.index[uu] {
-                    sc.scc_members.clear();
-                    while let Some(w) = sc.tarjan_stack.pop() {
-                        sc.on_stack[w as usize] = false;
-                        sc.scc_members.push(w);
-                        if w == u {
-                            break;
-                        }
+    /// Reverse BFS from all sinks and active sources, or just the listener.
+    fn mark_upstream(&mut self, nodes: &[Option<Box<GraphNode>>], edges: &[GraphEdge], listener_only: bool) {
+        self.upstream.fill(false);
+        self.queue.clear();
+        if !listener_only {
+            for (i, slot) in nodes.iter().enumerate() {
+                if let Some(node) = slot {
+                    // Scheduled sources must deliver their ended events even when disconnected.
+                    if node.kind.is_sink() || node.kind.is_active_scheduled_source() {
+                        self.upstream[i] = true;
+                        self.queue.push(i as u32);
                     }
-                    let is_cyclic = if sc.scc_members.len() > 1 {
-                        true
-                    } else {
-                        let w = sc.scc_members[0] as usize;
-                        !sc.is_cycle_delay[w]
-                            && (sc.adj_head[w]..sc.adj_head[w + 1])
-                                .any(|k| sc.adj_to[k] as usize == w)
-                    };
-                    if is_cyclic {
-                        found = true;
-                        for &m in &sc.scc_members {
-                            sc.muted_by_cycle[m as usize] = true;
-                        }
+                }
+            }
+        }
+        for edge in self.incoming.listener(edges) {
+            let source = edge.src_node.0;
+            if !self.upstream[source as usize] {
+                self.upstream[source as usize] = true;
+                self.queue.push(source);
+            }
+        }
+        let mut head = 0;
+        while head < self.queue.len() {
+            let v = self.queue[head] as usize;
+            head += 1;
+            if self.is_cycle_delay[v] {
+                continue;
+            }
+            for edge in self.incoming.to(edges, v) {
+                let source = edge.src_node.0;
+                if !self.upstream[source as usize] {
+                    self.upstream[source as usize] = true;
+                    self.queue.push(source);
+                }
+            }
+        }
+    }
+
+    fn discover(&mut self, node: usize, next: &mut u32) {
+        self.index[node] = *next;
+        self.lowlink[node] = *next;
+        *next += 1;
+        self.tarjan_stack.push(node as u32);
+        let first = if self.is_cycle_delay[node] { node + 1 } else { node };
+        self.dfs_stack.push((node as u32, self.adj_head[first]));
+    }
+
+    /// Iterative Tarjan on the full reachable graph, then only on nodes blocked by
+    /// residual cycles. Kahn leaves a positive in-degree exactly on those blocked nodes.
+    fn mark_cycles(&mut self, nodes: &[Option<Box<GraphNode>>], edges: &[GraphEdge], residual: bool) {
+        const UNVISITED: u32 = u32::MAX;
+        self.index.fill(UNVISITED);
+        self.scc_id.fill(UNVISITED);
+        self.tarjan_stack.clear();
+        self.dfs_stack.clear();
+        let mut next = 0;
+        let included = |sc: &Self, v: usize| {
+            if residual { sc.in_degree[v] > 0 } else { sc.upstream[v] }
+        };
+        for start in 0..nodes.len() {
+            if !included(self, start) || self.index[start] != UNVISITED {
+                continue;
+            }
+            self.discover(start, &mut next);
+            while let Some(&mut (node, ref mut edge)) = self.dfs_stack.last_mut() {
+                let u = node as usize;
+                if *edge < self.adj_head[u + 1] {
+                    let v = self.adj_to[*edge] as usize;
+                    *edge += 1;
+                    if !included(self, v) {
+                        continue;
+                    }
+                    if self.index[v] == UNVISITED {
+                        self.discover(v, &mut next);
+                    } else if self.scc_id[v] == UNVISITED {
+                        // A discovered vertex without a component is still on the stack.
+                        self.lowlink[u] = self.lowlink[u].min(self.index[v]);
+                    }
+                    continue;
+                }
+                self.dfs_stack.pop();
+                if let Some(&(parent, _)) = self.dfs_stack.last() {
+                    let p = parent as usize;
+                    self.lowlink[p] = self.lowlink[p].min(self.lowlink[u]);
+                }
+                if self.lowlink[u] == self.index[u] {
+                    self.finish_component(nodes, edges, node, residual);
+                }
+            }
+        }
+    }
+
+    fn finish_component(
+        &mut self, nodes: &[Option<Box<GraphNode>>], edges: &[GraphEdge], root: u32, residual: bool,
+    ) {
+        // A completed component is the stack suffix up to and including its root.
+        let mut start = self.tarjan_stack.len();
+        while start > 0 {
+            start -= 1;
+            let member = self.tarjan_stack[start];
+            self.scc_id[member as usize] = root;
+            if member == root { break; }
+        }
+        let members = &self.tarjan_stack[start..];
+        let r = root as usize;
+        let cyclic = members.len() > 1 || (!self.is_cycle_delay[r]
+            && self.adj_to[self.adj_head[r]..self.adj_head[r + 1]].contains(&root));
+        if cyclic {
+            let before = self.cycle_delays.len();
+            if !residual {
+                // In a cyclic SCC every node has an outgoing edge within it. A DelayNode
+                // breaks the cycle only if it also has an incoming audio edge from it,
+                // not just modulation of delayTime. Keep Tarjan pop order for pre-emission.
+                for &member in members.iter().rev() {
+                    let v = member as usize;
+                    if nodes[v].as_ref().is_some_and(|node| node.kind.is_delay())
+                        && self.incoming.to(edges, v).any(|edge| {
+                            matches!(edge.target, EdgeTarget::NodeInput { .. })
+                                && self.scc_id[edge.src_node.0 as usize] == root
+                        })
+                    {
+                        self.is_cycle_delay[v] = true;
+                        self.cycle_delays.push(member);
+                    }
+                }
+            }
+            if self.cycle_delays.len() == before {
+                for &member in members {
+                    self.muted_by_cycle[member as usize] = true;
+                }
+            }
+        }
+        self.tarjan_stack.truncate(start);
+    }
+
+    /// Kahn's queue is also the resulting schedule. Ignore muted nodes and edges
+    /// leaving delays whose output is read before the schedule.
+    fn sort(&mut self) {
+        self.topo_order.clear();
+        self.in_degree.fill(0);
+        for u in 0..self.upstream.len() {
+            if !self.upstream[u] || self.muted_by_cycle[u] || self.is_cycle_delay[u] {
+                continue;
+            }
+            for &to in &self.adj_to[self.adj_head[u]..self.adj_head[u + 1]] {
+                let v = to as usize;
+                if self.upstream[v] && !self.muted_by_cycle[v] {
+                    self.in_degree[v] += 1;
+                }
+            }
+        }
+        for v in 0..self.upstream.len() {
+            if self.upstream[v] && !self.muted_by_cycle[v] && self.in_degree[v] == 0 {
+                self.topo_order.push(v as u32);
+            }
+        }
+        let mut head = 0;
+        while head < self.topo_order.len() {
+            let u = self.topo_order[head] as usize;
+            head += 1;
+            if self.is_cycle_delay[u] { continue; }
+            for &to in &self.adj_to[self.adj_head[u]..self.adj_head[u + 1]] {
+                let v = to as usize;
+                if self.in_degree[v] > 0 {
+                    self.in_degree[v] -= 1;
+                    if self.in_degree[v] == 0 {
+                        self.topo_order.push(to);
                     }
                 }
             }
         }
     }
-    found
 }

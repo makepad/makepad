@@ -84,7 +84,7 @@ fn a_long_repeated_marker_keeps_each_clusters_joins_down_a_column() {
     let mut s = vertical("sideways-rl", "mixed", 300.0, 24.0, false);
     Arc::make_mut(&mut s.inherited).white_space = WhiteSpace::NoWrap;
     (s.box_style.overflow_x, s.box_style.overflow_y) = (Overflow::Hidden, Overflow::Hidden);
-    s.box_style.text_overflow = TextOverflow::Ellipsis;
+    s.box_style.misc_mut().text_overflow = TextOverflow::Ellipsis;
     s.box_style.ext.get_or_insert_with(Default::default).text_overflow_str = Some(BEH.repeat(n));
     let tree = layout(&Node::element(1, "div", s, vec![Node::text(2, &"abcdefghij".repeat(8))]), &mut Shaper::default());
     let cells: Vec<Option<String>> = tree.nodes.iter().flat_map(|n| &n.lines).flat_map(|l| &l.items).filter_map(|i| match i {

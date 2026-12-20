@@ -40,14 +40,21 @@ pub(crate) enum JsString {
     /// UTF-8 text of `0..=INLINE_STR_MAX` bytes, in the slot itself.
     Inline { byte_len: u8, utf16_len: u8, bytes: [u8; INLINE_STR_MAX] },
     Flat { utf16_len: u32, text: Rc<str> },
-    Rope { byte_len: u32, utf16_len: u32, rope_idx: u32 },
+    Rope {
+        byte_len: u32,
+        utf16_len: u32,
+        rope_idx: u32,
+        // The immutable edges fit in the two spare words on 64-bit.
+        #[cfg(target_pointer_width = "64")]
+        children: [StrId; 2],
+    },
 }
 
 // 24 bytes on a 64-bit target (an `Rc<str>` is two words); 16 on a 32-bit one.
 #[cfg(target_pointer_width = "64")]
 const _: () = assert!(std::mem::size_of::<JsString>() == 24 && std::mem::size_of::<Option<JsString>>() == 24);
 #[cfg(not(target_pointer_width = "64"))]
-const _: () = assert!(std::mem::size_of::<JsString>() <= 16 && std::mem::size_of::<Option<JsString>>() <= 16);
+const _: () = assert!(std::mem::size_of::<JsString>() == 16 && std::mem::size_of::<Option<JsString>>() == 16);
 
 /// A heap string's byte length as its `u32` field. Script strings stop at
 /// `MAX_STRING_BYTES`; a host string of 4 GiB or more panics here rather
@@ -130,25 +137,40 @@ impl JsString {
     /// The rope's halves while it is unflattened: once flat, the GC lets
     /// them go.
     #[inline]
-    pub fn unflattened_rope(&self, ropes: &PagedArena<RopeNode>) -> Option<(StrId, StrId)> {
-        let JsString::Rope { rope_idx, .. } = self else { return None };
-        let node = ropes.get_live(*rope_idx);
-        node.flat.get().is_none().then_some((node.left, node.right))
+    pub fn unflattened_rope(&self, ropes: &PagedArena<RopeNode>, check_flat: bool) -> Option<[StrId; 2]> {
+        match *self {
+            #[cfg(target_pointer_width = "64")]
+            Self::Rope { children, .. } if !check_flat => Some(children),
+            Self::Rope { rope_idx, .. } => {
+                let node = ropes.get_live(rope_idx);
+                (!check_flat || node.flat.get().is_none()).then_some([node.left, node.right])
+            }
+            _ => None,
+        }
     }
 
     /// The text, flattening a rope into its node on first access.
     #[inline]
-    pub fn as_str<'a>(&'a self, strings: &'a PagedArena<JsString>, ropes: &'a PagedArena<RopeNode>) -> &'a str {
+    pub fn as_str<'a>(&'a self, heap: &'a GcHeap) -> &'a str {
         match self {
             JsString::Inline { byte_len, bytes, .. } => inline_str(bytes, *byte_len),
             JsString::Flat { text, .. } => text,
             JsString::Rope { byte_len, rope_idx, .. } => {
-                let node = ropes.get_live(*rope_idx);
+                let node = heap.ropes.get_live(*rope_idx);
                 match node.flat.get() {
                     Some(text) => text,
-                    None => flatten_iterative(node, *byte_len as usize, strings, ropes),
+                    None => flatten_iterative(node, *byte_len as usize, heap),
                 }
             }
+        }
+    }
+
+    /// The text's UTF-8.
+    #[inline]
+    fn as_bytes<'a>(&'a self, heap: &'a GcHeap) -> &'a [u8] {
+        match self {
+            JsString::Inline { byte_len, bytes, .. } => &bytes[..*byte_len as usize],
+            _ => self.as_str(heap).as_bytes(),
         }
     }
 
@@ -172,20 +194,20 @@ impl JsString {
 fn flatten_iterative<'a>(
     node: &'a RopeNode,
     byte_len: usize,
-    strings: &PagedArena<JsString>,
-    ropes: &PagedArena<RopeNode>,
+    heap: &GcHeap,
 ) -> &'a Rc<str> {
     node.flat.get_or_init(|| {
+        heap.any_rope_flattened.set(true);
         let mut buf = String::with_capacity(byte_len);
         let mut stack = Vec::with_capacity(32);
         stack.push(node.right);
         stack.push(node.left);
         while let Some(id) = stack.pop() {
-            match strings.get(id.0).expect("live rope child") {
+            match heap.strings.get(id.0).expect("live rope child") {
                 JsString::Inline { byte_len, bytes, .. } => buf.push_str(inline_str(bytes, *byte_len)),
                 JsString::Flat { text, .. } => buf.push_str(text),
                 JsString::Rope { rope_idx, .. } => {
-                    let child = ropes.get_live(*rope_idx);
+                    let child = heap.ropes.get_live(*rope_idx);
                     match child.flat.get() {
                         Some(text) => buf.push_str(text),
                         None => {
@@ -260,7 +282,11 @@ impl GcHeap {
         self.has_ropes = true;
         self.note_alloc(charge);
         let rope_idx = self.ropes.insert(RopeNode { left, right, flat: std::cell::OnceCell::new() });
-        self.insert_string(JsString::Rope { byte_len, utf16_len, rope_idx })
+        self.insert_string(JsString::Rope {
+            byte_len, utf16_len, rope_idx,
+            #[cfg(target_pointer_width = "64")]
+            children: [left, right],
+        })
     }
 
     /// Allocates a string from UTF-16 code units: folds well-formed sequences
@@ -304,7 +330,26 @@ impl GcHeap {
     /// O(its length), once.
     #[inline]
     pub fn str(&self, id: StrId) -> &str {
-        self.str_entry(id).as_str(&self.strings, &self.ropes)
+        self.str_entry(id).as_str(self)
+    }
+
+    /// The UTF-8 of `str`.
+    #[inline]
+    pub(crate) fn str_bytes(&self, id: StrId) -> &[u8] {
+        self.str_entry(id).as_bytes(self)
+    }
+
+    /// The short string `a + b` in its slot, or None for a longer one.
+    #[inline]
+    pub(crate) fn concat_inline(&mut self, a: StrId, b: StrId) -> Option<StrId> {
+        let utf16_len = self.str_entry(a).utf16_len() + self.str_entry(b).utf16_len();
+        let (a, b) = (self.str_bytes(a), self.str_bytes(b));
+        let mut bytes = [0u8; INLINE_STR_MAX];
+        let (head, tail) = bytes.get_mut(..a.len() + b.len())?.split_at_mut(a.len());
+        head.copy_from_slice(a);
+        tail.copy_from_slice(b);
+        let byte_len = (a.len() + b.len()) as u8;
+        Some(self.insert_string(JsString::Inline { byte_len, utf16_len: utf16_len as u8, bytes }))
     }
 
     /// A string's text as an owned `Rc<str>`: shared for a flat string or
@@ -314,7 +359,7 @@ impl GcHeap {
             JsString::Flat { text, .. } => text.clone(),
             JsString::Inline { byte_len, bytes, .. } => Rc::from(inline_str(bytes, *byte_len)),
             s @ JsString::Rope { .. } => {
-                let _ = s.as_str(&self.strings, &self.ropes);
+                let _ = s.as_str(self);
                 let JsString::Flat { text, .. } = s.flattened_clone(&self.ropes) else { unreachable!() };
                 text
             }
@@ -355,101 +400,80 @@ pub(crate) fn init_string_caches(heap: &mut GcHeap) -> (StrId, [StrId; 128], [St
     (empty, ascii, small_ints)
 }
 
+// Keep each loop at the input's native integer width, including on wasm32.
+macro_rules! decimal_digits {
+    ($buf:ident, $magnitude:expr, $negative:expr) => {{
+        let mut mag = $magnitude;
+        let mut pos = $buf.len();
+        loop {
+            pos -= 1;
+            $buf[pos] = b'0' + (mag % 10) as u8;
+            mag /= 10;
+            if mag == 0 {
+                break;
+            }
+        }
+        if $negative {
+            pos -= 1;
+            $buf[pos] = b'-';
+        }
+        std::str::from_utf8(&$buf[pos..]).expect("ascii digits")
+    }};
+}
+
 /// Formats `n` in base 10 into a stack buffer with zero heap allocations.
 #[inline]
 pub(crate) fn format_i32_buf(n: i32, buf: &mut [u8; 16]) -> &str {
-    let neg = n < 0;
-    let mut mag = n.unsigned_abs();
-    let mut pos = buf.len();
-    loop {
-        pos -= 1;
-        buf[pos] = b'0' + (mag % 10) as u8;
-        mag /= 10;
-        if mag == 0 {
-            break;
-        }
-    }
-    if neg {
-        pos -= 1;
-        buf[pos] = b'-';
-    }
-    std::str::from_utf8(&buf[pos..]).expect("ascii digits")
+    decimal_digits!(buf, n.unsigned_abs(), n < 0)
 }
 
-/// Formats `n` in base 10 into a stack buffer with zero heap allocations.
 #[inline]
 pub(crate) fn format_i64_buf(n: i64, buf: &mut [u8; 24]) -> &str {
-    let neg = n < 0;
-    let mut mag = n.unsigned_abs();
-    let mut pos = buf.len();
-    loop {
-        pos -= 1;
-        buf[pos] = b'0' + (mag % 10) as u8;
-        mag /= 10;
-        if mag == 0 {
-            break;
-        }
-    }
-    if neg {
-        pos -= 1;
-        buf[pos] = b'-';
-    }
-    std::str::from_utf8(&buf[pos..]).expect("ascii digits")
+    decimal_digits!(buf, n.unsigned_abs(), n < 0)
 }
 
-/// Appends `Number::toString(10)` directly into `out`, avoiding temporary
-/// `String` allocations on integers and special values.
 #[inline]
-pub(crate) fn write_number_to_buf(n: f64, out: &mut String) {
-    if n.is_nan() {
-        out.push_str("NaN");
-        return;
-    }
-    if n == 0.0 {
-        out.push('0');
-        return;
-    }
-    if n.is_infinite() {
-        out.push_str(if n > 0.0 { "Infinity" } else { "-Infinity" });
-        return;
-    }
-    if n.fract() == 0.0 && n.abs() < 1e15 {
-        let mut buf = [0u8; 24];
-        out.push_str(format_i64_buf(n as i64, &mut buf));
-        return;
-    }
-    out.push_str(&crate::value::number_to_string(n));
+pub(crate) fn format_usize_buf(n: usize, buf: &mut [u8; 20]) -> &str {
+    decimal_digits!(buf, n, false)
 }
 
 impl Vm {
+    /// UTF-8 bytes and UTF-16 units share the same empty and ASCII strings.
+    #[inline]
+    pub(crate) fn cached_string<T: Copy + Into<usize>>(&self, units: &[T]) -> Option<StrId> {
+        match units {
+            [] => Some(self.empty_str),
+            [unit] => self.ascii_chars.get((*unit).into()).copied(),
+            _ => None,
+        }
+    }
+
     /// A string value of `s`; no heap allocation for one that fits inline.
     /// Panics when `s` is 4 GiB or longer (`len_u32`).
     pub fn new_string(&mut self, s: &str) -> crate::value::JsValue {
-        if s.is_empty() {
-            return crate::value::JsValue::from_str_id(self.empty_str);
+        let id = self.cached_string(s.as_bytes()).unwrap_or_else(|| self.heap.alloc_str(s));
+        crate::value::JsValue::from_str_id(id)
+    }
+
+    /// Reuse repeated host names within a collection interval. The index is
+    /// only a hint, and a collision simply replaces the previous name.
+    pub fn name_string(&mut self, name: &str) -> crate::value::JsValue {
+        let [first, .., last] = name.as_bytes() else { return self.new_string(name) };
+        let hash = name.len() ^ (usize::from(*first) << 2) ^ usize::from(*last);
+        let slot = hash % self.heap.recent_names.len();
+        if let Some(id) = self.heap.recent_names[slot] {
+            if self.heap.str(id) == name { return crate::value::JsValue::from_str_id(id); }
         }
-        if s.len() == 1 {
-            let b = s.as_bytes()[0];
-            if b < 128 {
-                return crate::value::JsValue::from_str_id(self.ascii_chars[b as usize]);
-            }
-        }
-        crate::value::JsValue::from_str_id(self.heap.alloc_str(s))
+        let id = self.heap.alloc_str(name);
+        self.heap.recent_names[slot] = Some(id);
+        crate::value::JsValue::from_str_id(id)
     }
 
     /// As `new_string`, sharing the caller's allocation when the text does
     /// not fit inline.
     pub fn new_string_rc(&mut self, s: Rc<str>) -> crate::value::JsValue {
-        if s.is_empty() {
-            return crate::value::JsValue::from_str_id(self.empty_str);
-        }
-        if s.len() == 1 {
-            let b = s.as_bytes()[0];
-            if b < 128 {
-                return crate::value::JsValue::from_str_id(self.ascii_chars[b as usize]);
-            }
-        }
-        crate::value::JsValue::from_str_id(self.heap.alloc_string(s))
+        let id = self.cached_string(s.as_bytes()).unwrap_or_else(|| self.heap.alloc_string(s));
+        crate::value::JsValue::from_str_id(id)
     }
 
     /// One UTF-16 code unit of a string as a string value (zero-alloc for ASCII).
@@ -458,7 +482,7 @@ impl Vm {
             let b = *self.heap.str(s).as_bytes().get(index)?;
             return Some(crate::value::JsValue::from_str_id(self.ascii_chars[b as usize]));
         }
-        let unit = self.js_str(s).code_unit_at(index)?;
+        let unit = self.heap.code_unit_at(s, index)?;
         Some(self.new_string_utf16(&[unit]))
     }
 
@@ -490,6 +514,7 @@ impl Vm {
 pub(crate) fn utf16_offset_to_utf8(s: &str, u16_off: usize) -> Result<usize, usize> {
     let mut u = 0usize;
     for (byte_idx, ch) in s.char_indices() {
+        note_scan(1);
         if u == u16_off {
             return Ok(byte_idx);
         }
@@ -502,57 +527,253 @@ pub(crate) fn utf16_offset_to_utf8(s: &str, u16_off: usize) -> Result<usize, usi
     Ok(s.len())
 }
 
-/// Zero-alloc UTF-16-indexed `indexOf` on well-formed UTF-8 strings.
-pub(crate) fn find_utf8(hay: &str, hay_ascii: bool, needle: &str, needle_ascii: bool, from_u16: usize, hay_u16_len: usize) -> Option<usize> {
-    if needle.is_empty() { return (from_u16 <= hay_u16_len).then_some(from_u16); }
-    if hay_ascii {
-        return (needle_ascii && from_u16 <= hay.len()).then(|| hay[from_u16..].find(needle).map(|rel| from_u16 + rel)).flatten();
-    }
-    let byte_from = match utf16_offset_to_utf8(hay, from_u16) { Ok(b) | Err(b) => b };
-    let rel = hay[byte_from..].find(needle)?;
-    Some(crate::object::utf16_len(&hay[..byte_from + rel]))
-}
-
-/// Zero-alloc UTF-16-indexed `lastIndexOf` on well-formed UTF-8 strings.
-pub(crate) fn rfind_utf8(hay: &str, hay_ascii: bool, needle: &str, needle_ascii: bool, from_u16: usize, hay_u16_len: usize, needle_u16_len: usize) -> Option<usize> {
-    if needle.is_empty() { return Some(from_u16.min(hay_u16_len)); }
-    if needle_u16_len > hay_u16_len { return None; }
-    if hay_ascii {
-        if !needle_ascii { return None; }
-        let last = from_u16.min(hay.len() - needle.len());
-        return hay[..last + needle.len()].rfind(needle);
-    }
-    let last_start_u16 = from_u16.min(hay_u16_len - needle_u16_len);
-    let max_start_byte = match utf16_offset_to_utf8(hay, last_start_u16) { Ok(b) => b, Err(next_b) => next_b - 4 };
-    let mut search_end = (max_start_byte + needle.len()).min(hay.len());
-    while search_end > 0 && !hay.is_char_boundary(search_end) { search_end -= 1; }
-    let byte_pos = hay[..search_end].rfind(needle)?;
-    Some(crate::object::utf16_len(&hay[..byte_pos]))
-}
-
-/// Zero-alloc UTF-16-indexed `startsWith` on well-formed UTF-8 strings.
-pub(crate) fn starts_with_utf8(hay: &str, hay_ascii: bool, needle: &str, needle_ascii: bool, from_u16: usize) -> bool {
-    if needle.is_empty() { return true; }
-    if hay_ascii { return needle_ascii && from_u16 <= hay.len() && hay[from_u16..].starts_with(needle); }
-    utf16_offset_to_utf8(hay, from_u16).is_ok_and(|b| hay[b..].starts_with(needle))
-}
-
-/// Zero-alloc UTF-16-indexed `endsWith` on well-formed UTF-8 strings.
-pub(crate) fn ends_with_utf8(hay: &str, hay_ascii: bool, needle: &str, needle_ascii: bool, end_u16: usize) -> bool {
-    if needle.is_empty() { return true; }
-    if hay_ascii { return needle_ascii && end_u16 <= hay.len() && hay[..end_u16].ends_with(needle); }
-    utf16_offset_to_utf8(hay, end_u16).is_ok_and(|b| hay[..b].ends_with(needle))
-}
-
-/// Converts UTF-16 slice `[start_u16..end_u16)` into UTF-8 byte bounds when
-/// neither endpoint splits a surrogate pair.
+/// `str::find`; a one-byte needle searches with `memchr`.
 #[inline]
-pub(crate) fn slice_utf8_bounds(s: &str, is_ascii: bool, start_u16: usize, end_u16: usize) -> Option<(usize, usize)> {
-    if is_ascii {
-        let end = end_u16.min(s.len());
-        return Some((start_u16.min(end), end));
+pub(crate) fn find_str(hay: &str, needle: &str) -> Option<usize> {
+    match needle.as_bytes() {
+        &[b] => hay.find(b as char),
+        _ => hay.find(needle),
     }
-    let b0 = utf16_offset_to_utf8(s, start_u16).ok()?;
-    let b1 = utf16_offset_to_utf8(s, end_u16).ok()?;
-    Some((b0, b1))
+}
+
+/// `str::rfind`; a one-byte needle searches with `memchr`.
+#[inline]
+fn rfind_str(hay: &str, needle: &str) -> Option<usize> {
+    match needle.as_bytes() {
+        &[b] => hay.rfind(b as char),
+        _ => hay.rfind(needle),
+    }
+}
+
+/// The UTF-16 units between two marks of a `UnitIndex`.
+const UNIT_STRIDE: usize = 128;
+
+/// Non-ASCII strings with a `UnitIndex`: enough for a loop over two or three.
+const UNIT_INDEXES: usize = 4;
+
+/// Where the UTF-16 units of a non-ASCII string lie in its UTF-8. Marks go as
+/// far as the reads went, so reads in any order scan the string once between
+/// them, and up to one stride each.
+pub(crate) struct UnitIndex {
+    id: StrId,
+    /// Entry `k`: first byte and first unit of the char holding unit
+    /// `k * UNIT_STRIDE`.
+    marks: Vec<(u32, u32)>,
+    /// The char a read ended at, where the next one often goes on.
+    last: (u32, u32),
+}
+
+impl UnitIndex {
+    /// Adds a mark; false at the end of `s`.
+    fn extend(&mut self, s: &str) -> bool {
+        let &(byte, unit) = self.marks.last().expect("the first mark");
+        let target = self.marks.len() * UNIT_STRIDE;
+        let mut unit = unit as usize;
+        for (i, c) in s[byte as usize..].char_indices() {
+            note_scan(1);
+            if unit + c.len_utf16() > target {
+                self.marks.push((byte + i as u32, unit as u32));
+                return true;
+            }
+            unit += c.len_utf16();
+        }
+        false
+    }
+
+    /// `utf16_offset_to_utf8(s, unit)`.
+    fn byte_of(&mut self, s: &str, unit: usize) -> Result<usize, usize> {
+        while self.marks.len() <= unit / UNIT_STRIDE && self.extend(s) {}
+        let mark = self.marks[(unit / UNIT_STRIDE).min(self.marks.len() - 1)];
+        let (byte, first) = if (mark.1..=unit as u32).contains(&self.last.1) { self.last } else { mark };
+        let (byte, first) = (byte as usize, first as usize);
+        let found = utf16_offset_to_utf8(&s[byte..], unit - first).map(|b| byte + b).map_err(|b| byte + b);
+        if let Ok(at) = found {
+            if at < s.len() { self.last = (at as u32, unit as u32); }
+        }
+        found
+    }
+
+    /// The unit that starts at `byte`, a char boundary of `s`.
+    fn unit_of(&mut self, s: &str, byte: usize) -> usize {
+        while self.marks.last().is_some_and(|m| m.0 as usize <= byte) && self.extend(s) {}
+        let (from, unit) = self.marks[self.marks.partition_point(|m| m.0 as usize <= byte) - 1];
+        let between = &s[from as usize..byte];
+        note_scan(between.len());
+        unit as usize + crate::object::utf16_len(between)
+    }
+}
+
+impl GcHeap {
+    fn with_unit_index<R>(&mut self, id: StrId, read: impl FnOnce(&mut UnitIndex, &str) -> R) -> R {
+        let mut index = match self.unit_indexes.iter().position(|index| index.id == id) {
+            Some(i) => self.unit_indexes.remove(i),
+            None => UnitIndex { id, marks: vec![(0, 0)], last: (0, 0) },
+        };
+        let result = read(&mut index, self.str(id));
+        self.unit_indexes.truncate(UNIT_INDEXES - 1);
+        self.unit_indexes.insert(0, index);
+        result
+    }
+
+    /// `utf16_offset_to_utf8` of a string that is not ill-formed.
+    pub(crate) fn unit_to_byte(&mut self, id: StrId, unit: usize) -> Result<usize, usize> {
+        let s = self.str_entry(id);
+        if s.is_ascii() {
+            Ok(unit.min(s.byte_len()))
+        } else if unit >= s.utf16_len() {
+            Ok(s.byte_len())
+        } else if unit < UNIT_STRIDE {
+            utf16_offset_to_utf8(self.str(id), unit)
+        } else {
+            self.with_unit_index(id, |index, s| index.byte_of(s, unit))
+        }
+    }
+
+    /// The UTF-16 offset of the char boundary `byte`, by `unit_to_byte`.
+    fn byte_to_unit(&mut self, id: StrId, byte: usize) -> usize {
+        if self.str_entry(id).is_ascii() {
+            byte
+        } else if byte < UNIT_STRIDE {
+            crate::object::utf16_len(&self.str(id)[..byte])
+        } else {
+            self.with_unit_index(id, |index, s| index.unit_of(s, byte))
+        }
+    }
+
+    /// The UTF-16 unit `index` of any string.
+    pub(crate) fn code_unit_at(&mut self, id: StrId, index: usize) -> Option<u16> {
+        if self.is_ill_formed(id) {
+            return self.ill_formed[&id.0].get(index).copied();
+        }
+        let mut units = [0; 2];
+        match self.unit_to_byte(id, index) {
+            Ok(at) => self.str(id)[at..].chars().next().map(|c| c.encode_utf16(&mut units)[0]),
+            Err(end) => self.str(id)[..end].chars().next_back().map(|c| c.encode_utf16(&mut units)[1]),
+        }
+    }
+
+    /// The code point that starts at UTF-16 unit `index` of any string.
+    pub(crate) fn code_point_at(&mut self, id: StrId, index: usize) -> Option<u32> {
+        let first = self.code_unit_at(id, index)?;
+        if crate::wtf16::is_high_surrogate(first) {
+            if let Some(low) = self.code_unit_at(id, index + 1).filter(|&low| crate::wtf16::is_low_surrogate(low)) {
+                return Some(crate::wtf16::combine_surrogates(first, low));
+            }
+        }
+        Some(first as u32)
+    }
+
+    /// `indexOf` from UTF-16 unit `from` on, of strings not ill-formed.
+    pub(crate) fn find_str(&mut self, hay: StrId, needle: StrId, from: usize) -> Option<usize> {
+        let (hay_entry, needle_entry) = (self.str_entry(hay), self.str_entry(needle));
+        if needle_entry.byte_len() == 0 { return (from <= hay_entry.utf16_len()).then_some(from); }
+        if hay_entry.is_ascii() && !needle_entry.is_ascii() || from > hay_entry.utf16_len() { return None; }
+        let (Ok(start) | Err(start)) = self.unit_to_byte(hay, from);
+        let at = start + find_str(&self.str(hay)[start..], self.str(needle))?;
+        Some(self.byte_to_unit(hay, at))
+    }
+
+    /// `lastIndexOf` from UTF-16 unit `from` back, of strings not ill-formed.
+    pub(crate) fn rfind_str(&mut self, hay: StrId, needle: StrId, from: usize) -> Option<usize> {
+        let (hay_entry, needle_entry) = (self.str_entry(hay), self.str_entry(needle));
+        let needle_bytes = needle_entry.byte_len();
+        if needle_bytes == 0 { return Some(from.min(hay_entry.utf16_len())); }
+        if hay_entry.is_ascii() && !needle_entry.is_ascii() { return None; }
+        let last = from.min(hay_entry.utf16_len().checked_sub(needle_entry.utf16_len())?);
+        let start = match self.unit_to_byte(hay, last) { Ok(at) => at, Err(end) => end - 4 };
+        let text = self.str(hay);
+        let mut end = (start + needle_bytes).min(text.len());
+        while !text.is_char_boundary(end) { end -= 1; }
+        let at = rfind_str(&text[..end], self.str(needle))?;
+        Some(self.byte_to_unit(hay, at))
+    }
+
+    /// `startsWith` at UTF-16 unit `from`, of strings not ill-formed.
+    pub(crate) fn starts_with_at(&mut self, hay: StrId, needle: StrId, from: usize) -> bool {
+        if self.str(needle).is_empty() { return true; }
+        self.unit_to_byte(hay, from).is_ok_and(|at| self.str(hay)[at..].starts_with(self.str(needle)))
+    }
+
+    /// `endsWith` up to UTF-16 unit `end`, of strings not ill-formed.
+    pub(crate) fn ends_with_at(&mut self, hay: StrId, needle: StrId, end: usize) -> bool {
+        if self.str(needle).is_empty() { return true; }
+        self.unit_to_byte(hay, end).is_ok_and(|at| self.str(hay)[..at].ends_with(self.str(needle)))
+    }
+}
+
+/// Counts the chars UTF-16 indexing walked over, for the tests of its cost.
+#[inline]
+fn note_scan(_chars: usize) {
+    #[cfg(test)]
+    SCANNED.with(|n| n.set(n.get() + _chars));
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(crate) static SCANNED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn scanned<R>(run: impl FnOnce() -> R) -> (R, usize) {
+        SCANNED.with(|n| n.set(0));
+        let result = run();
+        (result, SCANNED.with(std::cell::Cell::get))
+    }
+
+    /// Every way to index a long non-ASCII string agrees with its UTF-16
+    /// units and scans it once, plus at most one stride per read.
+    #[test]
+    fn non_ascii_indexing_is_linear() {
+        let text: String = (0..12_000).map(|i| ["漢", "😀", "a", "é"][(i * i + i / 7) % 4]).collect();
+        let units: Vec<u16> = text.encode_utf16().collect();
+        let mut rt = crate::JsRuntime::new();
+        let id = rt.vm.heap.alloc_str(&text);
+        rt.set_global("s", crate::JsValue::from_str_id(id));
+
+        let sum: f64 = units.iter().map(|&u| u as f64).sum();
+        let (got, forward) = scanned(|| {
+            rt.eval("let n = 0; for (let i = 0; i < s.length; i++) n += s.charCodeAt(i); n", "walk.js").unwrap()
+        });
+        assert_eq!(got.as_number(), Some(sum));
+        assert!(forward <= 6 * units.len(), "{forward} chars walked over {} units", units.len());
+
+        let reads = 4_000;
+        let ((), random) = scanned(|| {
+            for k in 0..reads {
+                let i = (k * 7919) % units.len();
+                assert_eq!(rt.vm.heap.code_unit_at(id, i), Some(units[i]), "unit {i}");
+            }
+        });
+        assert!(random <= text.chars().count() + reads * (UNIT_STRIDE + 2), "{random} chars walked for {reads} reads");
+        assert_eq!(rt.vm.heap.code_unit_at(id, units.len()), None);
+
+        let (got, search) = scanned(|| {
+            rt.eval("let hits = 0; for (let i = -1; (i = s.indexOf('漢', i + 1)) !== -1;) hits += s[i] === '漢'; hits", "find.js").unwrap()
+        });
+        let hits = text.matches('漢').count();
+        assert_eq!(got.as_number(), Some(hits as f64));
+        assert!(search <= 12 * UNIT_STRIDE * hits, "{search} chars walked for {hits} hits");
+    }
+
+    #[test]
+    fn unit_offsets_split_pairs_like_utf16() {
+        let text = "漢😀a".repeat(90);
+        let units: Vec<u16> = text.encode_utf16().collect();
+        let mut rt = crate::JsRuntime::new();
+        let id = rt.vm.heap.alloc_str(&text);
+        rt.set_global("s", crate::JsValue::from_str_id(id));
+        for (start, end) in [(0, 2), (1, 2), (2, 3), (129, 258), (130, 259), (258, 259), (300, 360), (359, 400)] {
+            let got = rt.eval(&format!("s.slice({start}, {end})"), "slice.js").unwrap().as_str_id().unwrap();
+            assert_eq!(*rt.vm.js_str(got).to_utf16(), units[start..end.min(units.len())], "{start}..{end}");
+        }
+        let got = rt.eval(
+            "[s.codePointAt(257), s.codePointAt(258), s.lastIndexOf('😀', 300), s.startsWith('😀', 301), s.endsWith('漢', 301), s.indexOf('b', 200)].join()",
+            "points.js",
+        ).unwrap();
+        let point = |i: usize| char::decode_utf16(units[i..].iter().copied()).next().unwrap().map_or_else(|e| e.unpaired_surrogate() as u32, u32::from);
+        assert_eq!(rt.to_rust_string(got).unwrap(), format!("{},{},297,true,true,-1", point(257), point(258)));
+    }
 }

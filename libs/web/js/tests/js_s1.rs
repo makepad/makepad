@@ -72,7 +72,7 @@ fn nan_boxing_roundtrip_and_negative_nan() {
     assert!(JsValue::number(2147483648.0).is_f64(), "2^31 does not fit int32");
     assert_eq!(JsValue::from_obj(ObjId(u32::MAX)).as_obj(), Some(ObjId(u32::MAX)), "a full 32-bit object id");
     assert_eq!(std::mem::size_of::<JsValue>(), 8, "a value is 8 bytes");
-    assert!(std::mem::size_of::<makepad_js::bytecode::Op>() <= 8, "an instruction is at most 8 bytes");
+    assert_eq!(std::mem::size_of::<makepad_js::reg_bytecode::RegOp>(), 4, "an instruction word is 4 bytes");
     check(&[
         ("1 / -0", "-Infinity"),
         ("Object.is(-(0 / 0), NaN)", "true"),
@@ -153,6 +153,142 @@ fn operators_and_coercion() {
         ("+'1 2'", "NaN"),
         ("Symbol() + ''", "Uncaught TypeError: Cannot convert a Symbol value to a string"),
     ]);
+}
+
+#[test]
+fn comparison_values_and_fused_branches() {
+    let mut rt = runtime();
+    for (op, above, same, unordered) in [
+        ("<", false, false, false), ("<=", false, true, false),
+        (">", true, false, false), (">=", true, true, false),
+        ("==", false, true, false), ("!=", true, false, true),
+        ("===", false, false, false), ("!==", true, true, true),
+    ] {
+        let src = format!("(function () {{
+            let calls = 0, left = {{ valueOf() {{ calls++; return 2 }} }};
+            function pair(a, b) {{
+                let value = a {op} b;
+                let branch = a {op} b ? true : false;
+                return value === branch ? value : 'mismatch';
+            }}
+            return [pair(left, 1), pair(left, 2), pair(left, NaN), calls].join();
+        }})()");
+        let calls = if op.len() == 3 { 0 } else { 6 };
+        assert_eq!(show(&mut rt, &src), format!("{above},{same},{unordered},{calls}"), "{op}");
+    }
+}
+
+#[test]
+fn assignment_references_and_binary_operands() {
+    check(&[
+        (
+            "let target = {}, original = target, log = '';
+             let src = { get x() { log += 'g'; target = {}; } };
+             ({ x: target[(log += 'k', 'v')] = (log += 'd', 8) } = src);
+             let env = { f: 0 };
+             with (env) {
+                 [f = function() {}] = [];
+                 for (f of [f.name + '!']) {}
+             }
+             [log, original.v, target.v, env.f].join()",
+            "kgd,8,,f!",
+        ),
+        (
+            "let log = '';
+             class Base { set x(v) { log += 's'; this.saved = v; } }
+             class Derived extends Base {
+                 #n;
+                 run() {
+                     let src = { get x() {
+                         log += 'g';
+                         Object.setPrototypeOf(Derived.prototype, { set x(v) { log += '!'; } });
+                         return 8;
+                     } };
+                     ({ x: super[(log += 'k', 'x')] } = src);
+                     [this.#n] = [this.saved + 1];
+                     for (this.#n of [this.#n + 1]) {}
+                     return [log, this.saved, this.#n].join();
+                 }
+             }
+             new Derived().run()",
+            "kgs,8,10",
+        ),
+        (
+            "let log = '', value = 1;
+             let key = { toString() { log += 'k'; return 'x' } };
+             let o = { get x() { log += 'g'; return value }, set x(v) { log += 's'; value = v } };
+             let old = o[key]++, next = ++o[key];
+             o[key] *= (log += 'r', 2);
+             o[key] ||= (log += '!', 0);
+             o[key] &&= (log += 'r', 7);
+             [old, next, value, log].join()",
+            "1,3,7,kgskgskgrskgkgrs",
+        ),
+        (
+            "class B { get x() { return this.v } set x(n) { this.v = n } }
+             class C extends B {
+                 #n = 2;
+                 run(k) {
+                     this.v = 3;
+                     let old = super[k]++;
+                     this.#n += super.x;
+                     super.x &&= this.#n;
+                     super[k] ??= 99;
+                     this.v += ++this.#n;
+                     return [old, this.v, this.#n].join();
+                 }
+             }
+             new C().run('x')",
+            "3,13,7",
+        ),
+        (
+            "let obj = {n: 1}, old, f;
+             with (obj) { old = n++; n += 3; n &&= n *= 2; f ||= function(){} }
+             [old, obj.n, f.name].join()",
+            "1,10,f",
+        ),
+        (
+            "function ops(n) { return [n + -128, n + 127, n + 128, n & 31, n & 32, n & 65536,
+                 n | 3, n ^ 7, n << 32, n >> 31, n >>> 31, n ** 2].join() }
+             ops(-1)",
+            "-129,126,127,31,32,65536,-1,-8,-1,-1,1,1",
+        ),
+    ]);
+}
+
+#[test]
+fn shadow_realm_wrappers_translate_errors_and_keep_the_caller() {
+    let mut rt = runtime();
+    let script = "
+        let realm = new ShadowRealm();
+        let call = realm.evaluate('(fn, n) => fn(n) + 1');
+        let object = realm.evaluate('() => ({})');
+        function throwsHere(action, C) {
+            try { action(); } catch (e) { return Object.getPrototypeOf(e) === C.prototype; }
+            return false;
+        }
+        [call.length, call(x => 2 * x, 20),
+         throwsHere(() => realm.evaluate('('), SyntaxError),
+         throwsHere(() => realm.evaluate('throw 1'), TypeError),
+         throwsHere(() => call({}, 1), TypeError),
+         throwsHere(() => call(() => { throw 1 }, 1), TypeError),
+         throwsHere(() => object(), TypeError), realm.evaluate('40 + 2')].join()";
+    assert_eq!(show(&mut rt, script), "2,41,true,true,true,true,true,42");
+    let metadata = r#"
+        let target = realm.evaluate(`
+            globalThis.reads = "";
+            Object.defineProperties(() => {}, {
+                length: {get() { reads += "L"; return 3.75; }},
+                name: {get() { reads += "N"; return "imported"; }}
+            })
+        `);
+        [target.name, target.length, realm.evaluate('reads'),
+         throwsHere(() => realm.evaluate('Object.defineProperty(() => {}, "name", {get() {throw 1}})'), TypeError)].join()
+    "#;
+    assert_eq!(show(&mut rt, metadata), "imported,3,LN,true");
+    rt.set_budget(JsBudget { ops_remaining: 256, ..rt.budget() });
+    assert!(matches!(rt.eval("realm.evaluate('while (true) {}')", "budget.js"), Err(JsException::BudgetExceeded)));
+    assert_eq!(show(&mut rt, "call(x => x, 41)"), "42");
 }
 
 #[test]
@@ -273,15 +409,45 @@ fn prototypes_and_es6_classes() {
         ("function F() { this.a = 1; return 5; } new F().a", "1"),
         ("var proto = { x: 1 }; var o = Object.create(proto); o.x = 2; proto.x + ',' + o.x", "1,2"),
         ("var a = {}; var b = Object.create(a); Object.setPrototypeOf(a, b)", "Uncaught TypeError: Cyclic __proto__ value"),
-        ("null.x", "Uncaught TypeError: Cannot read properties of null (reading 'x') [test.js:1]"),
-        ("undefined.x = 1", "Uncaught TypeError: Cannot set properties of undefined (setting 'x') [test.js:1]"),
-        ("var o = {}; o.f()", "Uncaught TypeError: o.f is not a function (it is undefined) [test.js:1]"),
-        ("var o = { a: { list: [] } };\no.a.list[0]?.run();\nnew o.a.Missing(1)", "Uncaught TypeError: o.a.Missing is not a constructor (it is undefined) [test.js:3]"),
-        ("var o = { a: { n: 5 } };\n\no.a?.n(...[1])", "Uncaught TypeError: o.a?.n is not a function (it is 5) [test.js:3]"),
-        ("function tag() {} var t = { s: 'x' }; t.s`a`", "Uncaught TypeError: t.s is not a function (it is the string \"x\") [test.js:1]"),
-        ("var call = Function.prototype.call;\ncall.call(null)", "Uncaught TypeError: null is not a function [test.js:2]"),
-        ("new (function () { 'use strict'; return () => 1; }())()", "Uncaught TypeError: object is not a constructor [test.js:1]"),
     ]);
+}
+
+fn check_type_error(rt: &mut JsRuntime, error: JsException, message: &str, location: &str) {
+    let JsException::Thrown(value) = error else { panic!("expected a thrown TypeError") };
+    rt.set_global("caught", value);
+    let header = format!("TypeError: {message}");
+    assert_eq!(rt.describe_exception(&error), header);
+    assert_eq!(show(rt, "caught instanceof TypeError && caught.message"), message);
+    let stack = show(rt, "caught.stack");
+    let mut lines = stack.lines();
+    assert_eq!(lines.next(), Some(header.as_str()));
+    assert!(lines.next().unwrap().ends_with(&format!(" ({location})")), "{stack}");
+}
+
+#[test]
+fn type_errors_keep_source_locations_in_the_stack() {
+    for (src, message, location) in [
+        ("null.x", "Cannot read properties of null (reading 'x')", "test.js:1"),
+        ("undefined.x = 1", "Cannot set properties of undefined (setting 'x')", "test.js:1"),
+        ("var o = {}; o.f()", "o.f is not a function (it is undefined)", "test.js:1"),
+        ("var o = { a: { list: [] } };\no.a.list[0]?.run();\nnew o.a.Missing(1)", "o.a.Missing is not a constructor (it is undefined)", "test.js:3"),
+        ("var o = { a: { n: 5 } };\n\no.a?.n(...[1])", "o.a?.n is not a function (it is 5)", "test.js:3"),
+        ("function tag() {} var t = { s: 'x' }; t.s`a`", "t.s is not a function (it is the string \"x\")", "test.js:1"),
+        ("var call = Function.prototype.call;\ncall.call(null)", "null is not a function", "test.js:2"),
+        ("new (function () { 'use strict'; return () => 1; }())()", "object is not a constructor", "test.js:1"),
+        ("a = 1; b = a\n(function () {})\n", "a is not a function (it is 1)", "test.js:2"),
+        ("'abc'.nope()", "\"abc\".nope is not a function (it is undefined)", "test.js:1"),
+        ("new (() => 1)()", "object is not a constructor", "test.js:1"),
+        ("new Math.max()", "Math.max is not a constructor (it is a function)", "test.js:1"),
+        ("null()", "null is not a function", "test.js:1"),
+        ("var x = 5; x()", "x is not a function (it is 5)", "test.js:1"),
+        ("({}).a.b", "Cannot read properties of undefined (reading 'b')", "test.js:1"),
+        ("eval('null.x')", "Cannot read properties of null (reading 'x')", "<eval>:1"),
+    ] {
+        let mut rt = runtime();
+        let error = rt.eval(src, "test.js").expect_err(src);
+        check_type_error(&mut rt, error, message, location);
+    }
 }
 
 #[test]
@@ -308,6 +474,25 @@ fn try_catch_finally_control_flow() {
         ("function f() { var fns = []; for (var i = 0; i < 2; i++) { try { let v = i * 10; fns.push(() => v); throw 0; } catch (e) { let w = i + 1; fns.push(() => w); } } return fns.map(g => g()).join(); } f()", "0,1,10,2"),
         ("var e = new Error('m', { cause: 'c' }); e.cause + ':' + String(e) + ':' + Object.keys(e).length", "c:Error: m:0"),
     ]);
+}
+
+#[test]
+fn sparse_array_copy_order_is_visible_to_proxy_traps() {
+    check(&[(r#"
+        function trace(method, ...args) {
+            let log = "";
+            let array = new Proxy({0: "a", 2: "c", length: 3}, {
+                has(t, k) { log += "h" + k; return k in t; },
+                get(t, k) { if (k !== "length") log += "g" + k; return t[k]; },
+                set(t, k, v) { if (k !== "length") log += "s" + k; t[k] = v; return true; },
+                deleteProperty(t, k) { log += "d" + k; return delete t[k]; }
+            });
+            Array.prototype[method].call(array, ...args);
+            return log;
+        }
+        [trace("shift"), trace("unshift", "x"), trace("splice", 0, 1, "x", "y"),
+         trace("splice", 0, 2, "x"), trace("copyWithin", 1, 0), trace("slice")].join("|")
+    "#, "g0h1d0h2g2s1d2|h2g2s3h1d2h0g0s1s0|h0g0h2g2s3h1d2s0s1|h0g0h1h2g2s1d2s0|h1d2h0g0s1|h0g0h1h2g2")]);
 }
 
 #[test]
@@ -350,6 +535,36 @@ fn arrays_and_shapes_sparse_dense() {
         ("function P(x, y) { this.x = x; this.y = y; } var ps = []; for (var i = 0; i < 50; i++) ps.push(new P(i, -i)); ps.reduce((s, p) => s + p.x + p.y, 0) + ':' + Object.keys(ps[49]).join()", "0:x,y"),
         ("var a = [3, 1, 2]; Object.freeze(a); var r; try { 'use strict'; a.push(4); r = 'pushed'; } catch (e) { r = e.name; } r + ':' + a.join() + ':' + Object.isFrozen(a)", "TypeError:3,1,2:true"),
     ]);
+}
+
+#[test]
+fn lone_surrogates_survive_string_conversions() {
+    check(&[
+        (
+            r#"JSON.stringify({ '\ud800é\udfff': '\udc00a\ud800😀\n\r\b\f\t"\\\0\u001f' })"#,
+            r#"{"\ud800é\udfff":"\udc00a\ud800😀\n\r\b\f\t\"\\\u0000\u001f"}"#,
+        ),
+        (
+            r#"var lone = '\ud800😀\udc00';
+               var decoded = decodeURI('%2f%3F%C3%A9' + lone + '%E2%9C%93');
+               var parsed = eval("'" + lone + "'");
+               JSON.stringify([decoded, parsed, new RegExp(lone + '[/]/\n').source, RegExp.escape(lone)])"#,
+            r#"["%2f%3Fé\ud800😀\udc00✓","\ud800😀\udc00","\ud800😀\udc00[/]\\/\\n","\\ud800😀\\udc00"]"#,
+        ),
+        (
+            r#"['%+1', '%1-', '%C0%80', '%E2\ud800%9C%93', '\udfff%F0%90', '%\ud8000'].every(s => {
+                 try { decodeURIComponent(s) } catch (e) { return e instanceof URIError }
+               })"#,
+            "true",
+        ),
+    ]);
+    runtime().with_context(None, |cx| {
+        let v = cx.vm.new_string_utf16(&[0xd800, b'k' as u16]);
+        assert_eq!(cx.lookup_property_key(v)?, None);
+        let key = cx.to_property_key(v)?;
+        assert_eq!(cx.lookup_property_key(v)?, Some(key));
+        Ok(())
+    }).unwrap();
 }
 
 #[test]
@@ -590,7 +805,6 @@ fn syntax_asi_and_errors() {
         (".5 + 5. + 0.5e1 + 1E1", "20.5"),
         ("1..toString() + 1.5.toFixed(0) + 2 .toString()", "122"),
         ("var o = { if: 1, class: 2, new: 3 }; o.if + o.class + o.new", "6"),
-        ("a = 1; b = a\n(function () {})\n", "Uncaught TypeError: a is not a function (it is 1) [test.js:2]"),
         ("let x = 1; { let x = 2; var y = x; } x + y", "3"),
         ("var v = (function () { 'use strict'; return this; })(); v === undefined", "true"),
         ("-2 ** 2", "Uncaught SyntaxError: Unary expression on the left of exponentiation (test.js:1)"),
@@ -639,6 +853,14 @@ fn syntax_asi_and_errors() {
 #[test]
 fn object_builtins_and_accessors() {
     check(&[
+        (
+            "[JSON, Math, BigInt.prototype, Object.getPrototypeOf(new Map().keys()),
+              Intl.Locale.prototype, Temporal.Now, Temporal.Instant.prototype].map(obj => {
+                 let d = Object.getOwnPropertyDescriptor(obj, Symbol.toStringTag);
+                 return !d.writable && !d.enumerable && d.configurable && d.value;
+             }).join()",
+            "JSON,Math,BigInt,Map Iterator,Intl.Locale,Temporal.Now,Temporal.Instant",
+        ),
         ("Object.keys({ a: 1, b: 2 }).join() + '|' + Object.values({ a: 1, b: 2 }).join() + '|' + Object.entries({ a: 1, b: 2 }).join(';')", "a,b|1,2|a,1;b,2"),
         ("var t = Object.assign({ a: 1 }, { b: 2 }, null, { a: 3 }); JSON.stringify(t)", "{\"a\":3,\"b\":2}"),
         ("var o = {}; Object.defineProperty(o, 'x', { value: 1 }); o.x = 2; delete o.x; Object.keys(o).length + ':' + o.x + ':' + JSON.stringify(Object.getOwnPropertyDescriptor(o, 'x'))", "0:1:{\"value\":1,\"writable\":false,\"enumerable\":false,\"configurable\":false}"),
@@ -675,6 +897,18 @@ fn object_builtins_and_accessors() {
 #[test]
 fn string_builtins() {
     check(&[
+        (
+            "let log = '';
+             let text = n => ({toString() { log += n; return n }});
+             let raw = {
+                 length: 3,
+                 get 0() { log += 'a'; return text('x') },
+                 get 1() { log += 'b'; return text('y') },
+                 get 2() { log += 'c'; return text('z') }
+             };
+             String.raw({raw}, text('1'), text('2'), text('3')) + '|' + log",
+            "x1y2z|ax1by2cz",
+        ),
         ("'abc'.length + 'héllo'.length + '😀'.length", "10"),
         ("'abc'.charAt(1) + 'abc'.charCodeAt(1) + 'abc'[2] + 'abc'.at(-1) + 'abc'.charAt(9) + 'abc'[9] + isNaN('abc'.charCodeAt(9))", "b98ccundefinedtrue"),
         ("'a-b-c'.split('-').join('+') + '|' + 'abc'.split('').length + '|' + 'a,b,c'.split(',', 2).join() + '|' + 'abc'.split().length + '|' + ''.split(',').length", "a+b+c|3|a,b|1|1"),
@@ -690,7 +924,6 @@ fn string_builtins() {
         ("var s = new String('abc'); typeof s + ':' + s.length + ':' + (s == 'abc') + ':' + (s === 'abc') + ':' + s.toUpperCase() + ':' + Object.prototype.toString.call(s)", "object:3:true:false:ABC:[object String]"),
         ("'a' < 'b' && 'a'.localeCompare('b') < 0 && 'b'.localeCompare('a') > 0 && 'a'.localeCompare('a') === 0", "true"),
         ("'héllo'.toUpperCase() + 'héllo'.slice(1, 3) + 'héllo'.indexOf('l') + 'a😀b'.slice(3) + 'a😀b'.length", "HÉLLOél2b4"),
-        ("'abc'.nope()", "Uncaught TypeError: \"abc\".nope is not a function (it is undefined) [test.js:1]"),
         ("String.prototype.trim.call(null)", "Uncaught TypeError: String.prototype method called on null or undefined"),
         ("'x'.repeat(-1)", "Uncaught RangeError: Invalid count value"),
         ("String.prototype.shout = function () { return this.toUpperCase() + '!'; }; 'hi'.shout()", "HI!"),
@@ -725,6 +958,71 @@ fn number_and_math_builtins() {
 }
 
 #[test]
+fn tail_calls_and_reentrant_argument_windows() {
+    check(&[
+        (
+            "var captured;
+             function receiver(x) {
+               return [this.tag, x, arguments.length, arguments[9], captured()].join('|');
+             }
+             var bound = receiver.bind({ tag: 'bound' }, 'first');
+             function tail(a) {
+               'use strict';
+               captured = () => a + arguments[1];
+               return bound(1, 2, 3, 4, 5, 6, 7, 8, 9);
+             }
+             tail(30, 12)",
+            "bound|first|10|9|42",
+        ),
+        (
+            "var f = new Proxy(function() {}, {
+               apply(target, receiver, args) {
+                 var max = Math.max(...args);
+                 return [args.length, args[0], args[args.length - 1], max].join(',');
+               }
+             });
+             f(1, 8, 3, 4, 5, 6, 7, 2) + '|' + f(4, 9, 8, 7, 6, 5, 4, 3, 2)",
+            "8,1,2,8|9,4,2,9",
+        ),
+        (
+            "class Base { constructor(x) { this.x = x; this.target = new.target } }
+             class Derived extends Base {}
+             var bad = new Proxy(Base, { get(t, k) { if (k === 'prototype') throw 7; return t[k] } });
+             var result;
+             try { Reflect.construct(Base, [1], bad) } catch (e) { result = e }
+             var d = new Derived(3);
+             [result, d.x, d.target === Derived, d instanceof Base].join(',')",
+            "7,3,true,true",
+        ),
+        (
+            "const outer = 1;
+             function direct(x, spread) {
+               'use strict';
+               let local = x + outer;
+               let saved = eval(...['local += 2']);
+               let sum = saved + eval('local');
+               return spread && eval(...['sum + 1']) || eval('sum - 1');
+             }
+             function tail(x) { 'use strict'; return eval(...['x * 3']); }
+             [direct(2, false), direct(2, true), tail(3)].join(',')",
+            "9,11,9",
+        ),
+        (
+            "class Base { constructor(a, b) { this.sum = a + b; } }
+             class Child extends Base {
+               #n;
+               constructor(...args) { super(...args); this.#n = args.length; }
+               result(other) { return #n in other && other.#n + this.sum; }
+             }
+             const c = new Child(...[2, 5]);
+             const f = function() { return c.result.apply(c, arguments); };
+             [f(c), c.result?.(...[{}])].join(',')",
+            "9,false",
+        ),
+    ]);
+}
+
+#[test]
 fn function_builtins_this_and_arguments() {
     check(&[
         ("function f(a, b) { return this.x + a + b; } f.call({ x: 1 }, 2, 3) + ':' + f.apply({ x: 10 }, [20, 30]) + ':' + f.bind({ x: 100 }, 200)(300)", "6:60:600"),
@@ -738,8 +1036,6 @@ fn function_builtins_this_and_arguments() {
         ("typeof Function.prototype.call + ':' + (function () {} instanceof Function) + ':' + (Math.max instanceof Function) + ':' + Math.max.name + ':' + Math.max.length", "function:true:true:max:2"),
         ("(function () {}).toString().indexOf('function') === 0", "true"),
         ("var f = function () {}; f.prop = 1; f.prop + typeof f.prototype + (f.prototype.constructor === f) + ((() => 1).prototype === undefined)", "1objecttruetrue"),
-        ("new (() => 1)()", "Uncaught TypeError: object is not a constructor [test.js:1]"),
-        ("new Math.max()", "Uncaught TypeError: Math.max is not a constructor (it is a function) [test.js:1]"),
         ("Math.max.apply(null, [1, 9, 3]) + Math.min.call(null, 4, 2)", "11"),
         ("Function('return 1')()", "1"),
         ("(function () { return typeof arguments; })() + (function (arguments) { return arguments; })(5)", "object5"),
@@ -770,9 +1066,6 @@ fn symbols_errors_and_globals() {
         ("var e = new Error('m'); e.name = 'Custom'; e.message = 'changed'; String(e)", "Custom: changed"),
         ("function thrower() { throw new Error('where'); }\ntry {\n  thrower();\n} catch (e) { e.stack.split('\\n').length >= 3 && e.stack.indexOf('at thrower (test.js:1)') > 0 && e.stack.indexOf('at <anonymous> (test.js:3)') > 0 }", "true"),
         ("decodeURIComponent('%')", "Uncaught URIError: URI malformed"),
-        ("null()", "Uncaught TypeError: null is not a function [test.js:1]"),
-        ("var x = 5; x()", "Uncaught TypeError: x is not a function (it is 5) [test.js:1]"),
-        ("({}).a.b", "Uncaught TypeError: Cannot read properties of undefined (reading 'b') [test.js:1]"),
         ("1 in 2", "Uncaught TypeError: Cannot use 'in' operator to search for a key in a non-object"),
         ("1 instanceof 2", "Uncaught TypeError: Right-hand side of 'instanceof' is not callable"),
         ("encodeURIComponent('a b&c/d?é') + '|' + encodeURI('http://x.y/a b?q=1&r=é#h') + '|' + decodeURIComponent('a%20b%26%C3%A9') + '|' + decodeURI('%41%2F%20')", "a%20b%26c%2Fd%3F%C3%A9|http://x.y/a%20b?q=1&r=%C3%A9#h|a b&é|A%2F "),
@@ -835,7 +1128,7 @@ fn host_api_natives_and_console() {
     assert_eq!(rt.to_rust_string(greeting).as_deref(), Ok("Hello, world!"));
     assert!(rt.get_global("missing").is_undefined(), "an absent global reads as undefined");
     let thrown = rt.call_function(greet, JsValue::NULL, &[], None).expect_err("`this` is null");
-    assert_eq!(rt.describe_exception(&thrown), "TypeError: Cannot read properties of null (reading 'greeting') [host.js:1]");
+    check_type_error(&mut rt, thrown, "Cannot read properties of null (reading 'greeting')", "host.js:1");
     let symbol = rt.eval("Symbol('s')", "host.js").expect("a symbol");
     assert_eq!(rt.to_rust_string(symbol).as_deref(), Ok("Symbol(s)"));
     let made = rt
@@ -885,7 +1178,7 @@ fn hostile_scripts_stay_within_the_budget() {
         ("var a = {}, b = Object.create(a); try { Object.setPrototypeOf(a, b); } catch (e) { e.name + ': ' + e.message }", "TypeError: Cyclic __proto__ value"),
         ("var a = {}, b = Object.create(a); try { a.__proto__ = b; } catch (e) { e.name }", "TypeError"),
         ("var a = []; a[0] = a; a.push([a]); '[' + a.join() + '][' + String([a, a]) + ']'", "[,][,,,]"),
-        ("var deep = []; for (var i = 0; i < 2000; i++) deep = [deep]; try { JSON.stringify(deep); } catch (e) { e.name }", "TypeError"),
+        ("var deep = []; for (var i = 0; i < 2000; i++) deep = [deep]; JSON.stringify(deep).length", "4002"),
         ("var text = ''; for (var i = 0; i < 2000; i++) text += '['; try { JSON.parse(text); } catch (e) { e.name }", "SyntaxError"),
         ("try { new Array(-1); } catch (e) { e.name + ': ' + e.message }", "RangeError: Invalid array length"),
         ("var a = [1, 2, 3]; var r = []; [1.5, -1, 4294967296, 'x', NaN].forEach(function (n) { try { a.length = n; } catch (e) { r.push(e.name); } }); try { Object.defineProperty(a, 'length', { value: -1 }); } catch (e) { r.push(e.name); } a.length = '2'; r.join() + ':' + a.join()", "RangeError,RangeError,RangeError,RangeError,RangeError,RangeError:1,2"),
@@ -911,15 +1204,22 @@ fn hostile_scripts_stay_within_the_budget() {
         "JSON.stringify({ length: 1e15 }, function (k, v) { return v; }) + JSON.parse('[[1], [2]]', function (k, v) { if (k === '0' && Array.isArray(this[1])) this[1].length = 4294967295; return v; })",
         "var s = 'x'; while (true) s += s;",
         "var s = 'xxxxxxxx'; s += s; s += s; s += s; s += s; s += s; s += s; s += s; s += s; s += s; s += s; s += s; s += s; s += s; s += s; s += s; s += s; s += s; s += s; s += s; s += s; s += s; s += s; s += s; s += s;",
-        "'x'.repeat(1 << 24)",
-        "'x'.padEnd(1 << 24)",
         "'x'.repeat(1 << 16).replaceAll('x', 'y'.repeat(1 << 16))",
         "new Array(1 << 16).join('x'.repeat(1 << 16))",
-        "var a = [1, 2, 3, 4, 5, 6, 7, 8]; a = a.concat(a, a, a, a, a, a, a); a = a.concat(a, a, a, a, a, a, a); a = a.concat(a, a, a, a, a, a, a); a = a.concat(a, a, a, a, a, a, a); a = a.concat(a, a, a, a, a, a, a); a = a.concat(a, a, a, a, a, a, a); a = a.concat(a, a, a, a, a, a, a); a = a.concat(a, a, a, a, a, a, a);",
         "var keep = []; while (true) keep.push({ a: keep.length });",
+        // One block too long for the heap is an error to catch, not the end.
+        "'x'.repeat(1 << 24)",
+        "'x'.padEnd(1 << 24)",
+        "var a = [1, 2, 3, 4, 5, 6, 7, 8]; a = a.concat(a, a, a, a, a, a, a); a = a.concat(a, a, a, a, a, a, a); a = a.concat(a, a, a, a, a, a, a); a = a.concat(a, a, a, a, a, a, a); a = a.concat(a, a, a, a, a, a, a); a = a.concat(a, a, a, a, a, a, a); a = a.concat(a, a, a, a, a, a, a); a = a.concat(a, a, a, a, a, a, a);",
     ] {
         let mut rt = JsRuntime::with_budget(small());
-        assert_eq!(rt.eval(src, "hostile.js").err(), Some(JsException::BudgetExceeded), "`{src}` ends with BudgetExceeded");
+        let error = rt.eval(src, "hostile.js").expect_err(src);
+        let caught = if src.starts_with("'x'.") && src.ends_with("(1 << 24)") { Some("RangeError: Invalid string length") }
+            else if src.contains("a.concat(a") { Some("RangeError: Invalid array length") } else { None };
+        match caught {
+            Some(text) => assert_eq!(rt.describe_exception(&error), text, "`{src}`"),
+            None => assert_eq!(error, JsException::BudgetExceeded, "`{src}` ends with BudgetExceeded"),
+        }
         assert_eq!(show(&mut rt, "[1, 2, 3].map(function (x) { return x * 2; }).join('') + 'x'.repeat(3)"), "246xxx", "the runtime works after `{src}` was stopped");
         rt.eval("var s, a, keep; s = a = keep = undefined;", "hostile.js").expect("drops what the script's globals still hold");
         rt.collect_garbage(None);

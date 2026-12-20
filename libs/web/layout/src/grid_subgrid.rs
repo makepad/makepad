@@ -7,6 +7,7 @@ use crate::box_tree::{BoxKind, BoxNode};
 use crate::grid::{lanes, Grid};
 use crate::grid_place::{Item, Request};
 use crate::grid_size::{column_value, Contribution, Maximum, Minimum, Positions, Track};
+use crate::measure_cache::{self, Entry, MeasureKey, MeasureVal};
 use crate::paintable::Frag;
 use makepad_web_css::{AlignContent, AlignItems, Direction, JustifyItems, PropId};
 use std::cell::{Cell, RefCell};
@@ -19,6 +20,7 @@ pub(crate) mod ortho;
 pub(crate) type SharedAxes = [Option<Rc<SubgridAxis>>; 2];
 type Baselines<'a> = (&'a [f32], &'a [f32]);
 
+#[derive(PartialEq)]
 pub(crate) struct SubgridAxis {
     pub tracks: Vec<Track>,
     pub positions: Option<Positions>,
@@ -33,12 +35,23 @@ pub(crate) struct SubgridAxis {
     measured_rows: RefCell<Vec<RowValue>>,
 }
 
+/// A row sizing pass returns projected tracks in addition to the item size.
+/// Keep the last result with its inherited axes, including line names, gaps,
+/// positions and baseline groups. The output buffers on those axes are drained.
+pub(crate) struct RowProbe {
+    key: MeasureKey,
+    axes: SharedAxes,
+    nested: bool,
+    value: MeasureVal,
+    rows: Vec<RowValue>,
+}
+
 pub(crate) fn template<'a>(node: &'a BoxNode<'_>, axis: usize) -> Option<&'a str> {
     if !matches!(node.kind, BoxKind::Grid) {
         return None;
     }
     let s = &node.style.box_style;
-    if node.is_out_of_flow() || s.is_query_container() {
+    if node.is_out_of_flow() || s.is_size_container() {
         return None;
     }
     let ext = s.ext.as_ref()?;
@@ -87,7 +100,7 @@ impl Drop for Restore {
 
 fn with_axes<R>(node: &BoxNode<'_>, axes: SharedAxes, f: impl FnOnce() -> R) -> R {
     let _restore = Restore(INHERITED.replace(Some((std::ptr::from_ref(node).addr(), axes))));
-    f()
+    crate::measure_cache::with_grid_axes(node, f)
 }
 
 pub(crate) fn current(node: &BoxNode<'_>) -> SharedAxes {
@@ -259,7 +272,7 @@ fn axes_for(
         let n = span.len();
         let (reverse, mbp) = (projection.reverse, projection.mbp);
         let s = &node.style.box_style;
-        let gap_value = if child_axis == 0 { &s.column_gap } else { &s.row_gap };
+        let gap_value = if child_axis == 0 { &s.limits.column_gap } else { &s.limits.row_gap };
         let parent_gap = parent.gaps[i];
         let basis = positions[i].map(|p| (p.size(&span) - mbp[0] - mbp[1]).max(0.0));
         let inherited_gap = projection.inherited_gap;
@@ -448,10 +461,27 @@ pub(crate) fn layout_item_for_axis<'a>(
         c.forced_height = Some(h + e.pb_height());
     }
     let measure = axes[ortho::child_axis(parent, node, measure_axis)].as_ref().filter(|a| a.positions.is_none()).cloned();
+    let nested = parent.shared[measure_axis].is_some();
+    // With unresolved inherited rows layout_grid_probe only computes height
+    // and contributions. The final pass with resolved positions needs fragments.
+    let probe = (measure.is_some() && measure_axis == 1 && !parent.vertical
+        && !node.style.inherited.writing_space().inline_is_y() && lanes::axis(&node.style.box_style).is_none()
+        && c.independent && measure_cache::enabled() && measure_cache::cacheable(node))
+        .then(|| MeasureKey::new(ctx, &c, Entry::GridItem, Some(cb_inline), Default::default()));
+    if let Some(key) = probe {
+        if let Some(old) = node.subgrid_rows.take() {
+            if old.key == key && old.nested == nested && old.axes == axes {
+                let result = (old.value.frag(node), Some(old.rows.clone()));
+                node.subgrid_rows.set(Some(old));
+                return result;
+            }
+        }
+    }
+    let save = probe.map(|key| (key, axes.clone()));
     let frag = with_axes(node, axes, || crate::grid_wm::layout_grid_item(ctx, node, &c, cb_inline));
     let rows = measure.map(|a| {
         let mut rows = a.measured_rows.take();
-        let extra = a.placeholders(rows.iter().map(|r| &r.value), parent.shared[measure_axis].is_some());
+        let extra = a.placeholders(rows.iter().map(|r| &r.value), nested);
         for r in &mut rows {
             let edges = a.project_value(&mut r.value);
             if let Some((last, metric)) = &mut r.baseline {
@@ -460,6 +490,11 @@ pub(crate) fn layout_item_for_axis<'a>(
             }
         }
         rows.extend(extra.into_iter().map(|value| RowValue { value, baseline: None }));
+        if let Some((key, axes)) = save {
+            node.subgrid_rows.set(Some(Box::new(RowProbe {
+                key, axes, nested, value: MeasureVal::of(&frag), rows: rows.clone(),
+            })));
+        }
         rows
     });
     (frag, rows)
@@ -514,7 +549,7 @@ fn collect_columns(
     if g.lane_axis != Some(0)
         && g.items
             .iter()
-            .all(|it| it.inline_baseline.is_none() && !matches!(it.node.kind, BoxKind::Grid))
+            .all(|it| crate::grid::baseline::inline_mode(it).is_none() && !matches!(it.node.kind, BoxKind::Grid))
     {
         return g
             .items
@@ -538,7 +573,7 @@ fn collect_columns(
             // `height`, else its definite row area (Grid 2 §9.1, §12.1).
             let e = box_edges(&it.node.style, 0.0);
             let h = resolved_rows.map(|p| p.size(&it.area[1])).or_else(|| {
-                crate::bfc::content_size(&s.height, None, e.pb_height(), s.box_sizing).or_else(|| {
+                crate::bfc::content_size(&s.height, None, e.pb_height(), s.limits.box_sizing).or_else(|| {
                     let area = crate::grid::definite_row_span_height(g, &it.area[1], grid_h, content)?;
                     Some((area - e.margin.vertical() - e.pb_height()).max(0.0))
                 })
@@ -552,7 +587,7 @@ fn collect_columns(
                     crate::grid_wm::intrinsic_rows(ctx, &mut child, it.node, h)
                 } else {
                     let child = Grid::new_bounded(ctx, it.node, None, h, bounds, bounds);
-                    collect_columns(ctx, &child, s.justify_items, s.align_items, h, s.align_content,
+                    collect_columns(ctx, &child, s.grid.justify_items, s.align_items, h, s.align_content,
                         None, Some(&mut nested))
                 }
             });
@@ -595,7 +630,7 @@ fn collect_columns(
         let v = measure_in_area(g, it, &it.area, [None, resolved_rows], || {
             column_value(ctx, g, it, justify, align, grid_h, content, resolved_rows)
         });
-        if it.inline_baseline.is_none() || g.lane_axis == Some(1) {
+        if crate::grid::baseline::inline_mode(it).is_none() || g.lane_axis == Some(1) {
             ordinary.push(Some(v));
             continue;
         }
@@ -680,7 +715,7 @@ fn collect_columns(
 mod baseline;
 pub(crate) use baseline::InlineGroups;
 
-#[derive(Clone)]
+#[derive(Clone, PartialEq)]
 pub(crate) struct RowValue {
     pub(crate) value: Contribution,
     pub(crate) baseline: Option<(bool, f32)>,

@@ -1360,8 +1360,19 @@ impl MainArgsStorage {
 /// the app (and its Alerts helper, which the synthetic bundle no longer
 /// carries) with the notification centre, and every differently named build
 /// is a new app there, so each one raised its own system banner.
+fn makepad_mute_active() -> bool {
+    env::var("MAKEPAD_MUTE").is_ok_and(|v| !v.is_empty() && v != "0")
+}
+
 fn chromium_switches() -> Vec<String> {
+    chromium_switches_with_mute(makepad_mute_active())
+}
+
+fn chromium_switches_with_mute(muted: bool) -> Vec<String> {
     let mut switches = Vec::new();
+    if muted {
+        switches.push("--mute-audio".to_string());
+    }
     if let Some(backend) = use_angle_backend() {
         switches.push(format!("--use-angle={backend}"));
     }
@@ -6091,6 +6102,12 @@ mod tests {
         // The ANGLE backend is a switch exactly when one is configured.
         let angle = switches.iter().filter(|s| s.starts_with("--use-angle=")).count();
         assert_eq!(angle, usize::from(use_angle_backend().is_some()));
+    }
+
+    #[test]
+    fn chromium_switches_honor_makepad_mute() {
+        assert!(chromium_switches_with_mute(true).iter().any(|s| s == "--mute-audio"));
+        assert!(!chromium_switches_with_mute(false).iter().any(|s| s == "--mute-audio"));
     }
 
     #[test]

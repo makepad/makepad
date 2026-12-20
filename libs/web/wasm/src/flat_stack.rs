@@ -1,4 +1,5 @@
 use crate::{Val, ValType, V128};
+use std::borrow::Cow;
 
 const SCALAR: u8 = 0;
 const VECTOR: u8 = 1;
@@ -16,9 +17,18 @@ pub(super) struct FlatStack {
 }
 
 impl FlatStack {
-    pub(super) fn with_capacity(slots: usize, tagged: usize, vectors: usize) -> Self {
-        Self { words: super::reserved(slots), tags: super::reserved(tagged),
-            wide: super::reserved(vectors) }
+    pub(super) fn reserve(&mut self, slots: usize, tagged: bool, vectors: bool) -> crate::Result<()> {
+        use crate::TrapKind::CallStackExhausted;
+        self.words.try_reserve(slots.saturating_sub(self.words.len())).map_err(|_| CallStackExhausted)?;
+        if tagged { self.tags.try_reserve(slots.saturating_sub(self.tags.len())).map_err(|_| CallStackExhausted)?; }
+        if vectors { self.wide.try_reserve(slots.saturating_sub(self.wide.len())).map_err(|_| CallStackExhausted)?; }
+        Ok(())
+    }
+
+    pub(super) fn clear(&mut self) {
+        self.words.clear();
+        self.tags.clear();
+        self.wide.clear();
     }
 
     fn tag(&self, slot: usize) -> u8 { self.tags.get(slot).copied().unwrap_or(SCALAR) }
@@ -81,11 +91,17 @@ impl FlatStack {
 
     // The validator proves this slot is scalar. Only trailing zero tags can
     // outlive their word, and the next tagged push resets that suffix.
+    #[inline]
     pub(super) fn pop_scalar(&mut self) -> u64 { self.words.pop().unwrap() }
-    pub(super) fn n(&mut self) -> usize { self.pop_scalar() as u32 as usize }
+    // i32 words are zero extended. An i64 that does not fit on a 32-bit host
+    // must fail the subsequent bounds check, never wrap into an allocation.
+    #[inline]
+    pub(super) fn n(&mut self) -> usize { usize::try_from(self.pop_scalar()).unwrap_or(usize::MAX) }
+
+    pub(super) fn ref_is_null(&self) -> bool { self.tag(self.words.len() - 1) == SCALAR }
 
     pub(super) fn pop_ref_is_null(&mut self) -> bool {
-        let null = self.tag(self.words.len() - 1) == SCALAR;
+        let null = self.ref_is_null();
         self.pop_bits();
         null
     }
@@ -101,9 +117,19 @@ impl FlatStack {
         v
     }
 
-    pub(super) fn peek_values(&self, types: &[ValType]) -> Vec<Val> {
+    fn values<'a>(&'a self, types: &'a [ValType]) -> impl Iterator<Item = Val> + 'a {
         let base = self.words.len() - types.len();
-        types.iter().enumerate().map(|(i, &ty)| self.value(base + i, ty)).collect()
+        types.iter().enumerate().map(move |(i, &ty)| self.value(base + i, ty))
+    }
+
+    pub(super) fn peek_values(&self, types: &[ValType]) -> Vec<Val> {
+        self.values(types).collect()
+    }
+
+    pub(super) fn call_args<'a>(&self, types: &[ValType], scratch: &'a mut [Val]) -> Cow<'a, [Val]> {
+        let Some(args) = scratch.get_mut(..types.len()) else { return Cow::Owned(self.peek_values(types)) };
+        for (dst, val) in args.iter_mut().zip(self.values(types)) { *dst = val; }
+        Cow::Borrowed(args)
     }
 
     pub(super) fn take_values(&mut self, types: &[ValType]) -> Vec<Val> {
@@ -195,8 +221,37 @@ impl FlatStack {
 
 #[cfg(test)]
 mod tests {
-    use crate::{compile, Invocation, Step, Val, WasmLimits, WasmStore};
+    use crate::{compile, wast, ExternVal, FuncType, Invocation, Step, Val, WasmLimits, WasmStore};
     use std::sync::Arc;
+
+    #[test]
+    fn suspended_calls_own_their_buffers_until_drop() {
+        let bytes = wast::wat_to_wasm(r#"(module (import "m" "host" (func $host))
+            (func (param v128 externref) (result v128 externref)
+                local.get 0 local.get 1 call $host))"#).unwrap();
+        let mut store = WasmStore::new(WasmLimits { max_call_depth: 4, max_value_stack: 16, ..WasmLimits::default() });
+        let host = store.add_host_func(FuncType::default(), 1);
+        let module = compile(&bytes, store.limits).unwrap();
+        let id = store.instantiate(Arc::new(module), &[ExternVal::Func(host)]).unwrap();
+        let addr = store.instances[id].funcs[1];
+        let args = [Val::V128([5; 16]), Val::ExternRef(Some(42))];
+        let mut outer = Invocation::new(&store, addr, &args).unwrap();
+        let mut inner = Invocation::new(&store, addr, &args).unwrap();
+        let mut fuel = 50;
+        for call in [&mut outer, &mut inner] {
+            assert!(matches!(call.run(&mut store, &mut fuel, |_| true), Ok(Step::Host { id: 1, .. })));
+        }
+        let buffers = |c: &Invocation| (c.frames.as_ptr(), c.stack.words.as_ptr(), c.stack.tags.as_ptr(), c.stack.wide.as_ptr());
+        let reusable = buffers(&inner);
+        drop(inner);
+        let next = Invocation::new(&store, addr, &[Val::V128([0; 16]), Val::ExternRef(None)]).unwrap();
+        assert_eq!(buffers(&next), reusable);
+        assert!(next.frames.is_empty());
+        assert_eq!(next.stack.wide.len(), 1);
+        next.visit_references(|_| panic!("stale reference"));
+        outer.resume(&[]).unwrap();
+        assert!(matches!(outer.run(&mut store, &mut fuel, |_| true), Ok(Step::Done(v)) if v == args));
+    }
 
     #[test]
     fn recursive_calls_reuse_all_four_stack_allocations() {

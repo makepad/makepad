@@ -233,3 +233,32 @@ fn hpack_decoder_accepts_64k_table_resize_when_advertised() {
     write_int(&mut too_large, 0x20, 5, MAX_TABLE_SIZE + 1);
     assert!(matches!(decoder.decode(&too_large, 6000, 1), Err(NetError::InvalidHttp(_))));
 }
+
+/// The first three header blocks of a Chrome 158 connection: a navigation, then two equal fetches
+/// with credentials.
+#[test]
+fn chromium_encoder_reproduces_captured_blocks() {
+    let mut encoder = Encoder::default();
+    encoder.chromium = true;
+    let mut decoder = Decoder::default();
+    for (block, cookies) in [
+        ("82418c1afe0d615749509b8f34d33f878440874148b1275ad1ffb8fe6f4f61e935b4ff3f7de0fe42dbdfcfd29fce93a57858\
+         bb60ea93f9fbef07f226bf9fa53f9c473cd4154bd3d87a4bfcfdf783f90b6f7f3f408b4148b1275ad1ad49e33505023f3040\
+         8d4148b1275ad1ad5d034ca7b29f07226d61634f53224092b6b9ac1c8558d520a4b6c2ad617b5a54251f01317aded07f66a2\
+         81b0dae053fad0321aa49d13fda992a49685340c8a6adca7e28104416e277fb521aeba0bc8b1e632586d975765c53facd8f7\
+         e8cff4a506ea5531149d4ffda98ca39282a117a7b0f49580b6f2e05c0b814dc394761986d975765c53ec497ca589d34d1f43\
+         aeba0c41a4c7a98f33a69a3fdf9a68fa1d75d0620d263d4c79a68fbed00177fe8d48e62b1d3cd1f46a4731581f734bf46a47\
+         3158f058ebfa352398ac0ebaa6faf963e7efb4005defa1d75d0620d263d4c20d35459162f924e3aa62fdf782367efb4005dd\
+         408a4148b4a549275906497f83a8f517408a4148b4a549275a93c85f86a87dcd30d25f408a4148b4a549275ad416cf023f31\
+         408a4148b4a549275a42a13f8690e4b692d49f50929bd9abfa5242cb40d25fa523b3e94f684c9f518b2d4b70ddf45abefb40\
+         05df4086aec31ec327d785b6007d286f", 0),
+        ("82cb8704022f78c85786ba51d85b14f3c7cbca53032a2f2a7f078840e92ac7b0d31aaf7f078321ec477f06842d35a7d77392\
+         9d29ad1718606bf835855d25426e3cd34cb1c6c5608441a4803f60884ce5a4b0483b3aff7f0785b600fd286f", 2),
+        ("82d48704022f78d1c6cfd3d2c5c4c3c2c1c9c8c0bfbe", 2),
+    ] {
+        let block = hex(block);
+        let fields = decoder.decode(&block, 65_536, 64).unwrap();
+        assert_eq!(fields.iter().filter(|(name, _)| name == b"cookie").count(), cookies);
+        assert_eq!(encoder.encode(&fields), block);
+    }
+}

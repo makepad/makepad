@@ -9,18 +9,18 @@ use std::sync::{Arc, Mutex};
 use makepad_hal::types::Id as HalId;
 
 use crate::compute_pass::ComputeSegment;
-use crate::pipeline::PreparedDraw;
+use crate::pipeline::PreparedPass;
 
 /// The last render pass: its sampling, attachments and the HAL resources of its last draw.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct RenderPassProbe {
     /// Samples per pixel the pass asked the HAL for.
     pub samples: u32,
-    /// HAL colour attachments (for a resolved attachment, its resolve target).
+    /// HAL colour attachments used for the pass.
     pub color: Vec<HalId>,
     /// Per colour attachment: rendered multisampled and resolved into its resolve target.
     pub resolved: Vec<bool>,
-    /// Resolved images copied back into multisampled textures whose store op is Store.
+    /// Resolve copies for attachments that also keep their samples with Store.
     pub msaa_store_copies: u32,
     pub draws: u32,
     /// The last draw's uniform buffers (`Draw.ubufs` then `DrawExt.ubufs_extra`).
@@ -31,13 +31,14 @@ pub struct RenderPassProbe {
 }
 
 impl RenderPassProbe {
-    pub fn record_last_draw(&mut self, prepared: &[PreparedDraw]) {
-        self.draws = prepared.len() as u32;
-        if let Some(d) = prepared.last() {
-            self.ubufs = d.draw.ubufs.iter().chain(d.ubufs_extra.iter()).copied().collect();
-            self.storage = d.storage.clone();
-            self.textures = d.textures.clone();
-            self.inline_uniforms = d.inline_uniforms.clone();
+    pub fn record_last_draw(&mut self, prepared: &mut PreparedPass<'_>) {
+        self.draws = prepared.draws.len() as u32;
+        if let Some(d) = prepared.draws.last() {
+            let data = &mut prepared.bindings;
+            self.ubufs = d.binds.ubufs.to_vec();
+            self.storage = data.storage[d.binds.storage.clone()].to_vec();
+            self.textures = data.textures[d.binds.textures.clone()].to_vec();
+            self.inline_uniforms = d.inline_uniforms(data).iter().map(|(slot, b)| (*slot, b.to_vec())).collect();
         }
     }
 }

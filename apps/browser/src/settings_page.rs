@@ -1,14 +1,16 @@
 //! The Settings card (Cmd/Ctrl+, or Settings in the ⋮ menu): smooth scrolling, the FPS graph,
-//! and WebGL, WebGPU and WebAudio for every site at once, each a real checkbox. The engine
-//! switches set the profile's shared permission stores, so every site thread sees a change on its
-//! next check (a page already holding a context keeps it until it reloads); a site's own grant or
-//! block from the site card still wins over the switch.
+//! WebGL, WebGPU and WebAudio, and the JIT for every site at once, each a real checkbox. The 3D
+//! and audio switches set the profile's shared permission stores, so every site thread sees a
+//! change on its next check (a page already holding a context keeps it until it reloads); a site's
+//! own grant or block from the site card still wins over the switch. The JIT switch (off by
+//! default) reaches every site thread at once: on, hot WebAssembly and JavaScript run natively;
+//! off, the pages drop their compiled code.
 //!
 //! A testing flag (`--disable-web-3d`, `--enable-web-audio`, ...) or a build without the feature
 //! locks a switch: its box is dimmed, checked when the flag forces it on. With Chromium showing the
 //! pages the engine switches only show what the native engine would start with.
 //!
-//! Cost: nothing per frame. Opening the card or pressing a box reads three atomics and sets five
+//! Cost: nothing per frame. Opening the card or pressing a box reads three atomics and sets six
 //! boxes; the action handler looks up two widgets while the card is closed.
 #![forbid(unsafe_code)]
 
@@ -21,6 +23,27 @@ use makepad_widgets::*;
 script_mod! {
     use mod.prelude.widgets_internal.*
     use mod.widgets.*
+
+    // The existing page overlay stays above the renderer and below menus.
+    mod.widgets.MpHoverLayer = MpHoverLayer{
+        flow: Overlay
+        caption_bar := View{
+            visible: false
+            width: Fill height: Fill
+            align: Align{x: 0.5 y: 1.0}
+            padding: Inset{left: 24 right: 24 bottom: 32}
+            RoundedView{
+                width: Fit height: Fit
+                align: Align{x: 0.5 y: 0.5}
+                padding: Inset{left: 14 right: 14 top: 8 bottom: 8}
+                draw_bg +: {color: #x101115ed border_radius: 7.0}
+                caption_text := Label{
+                    max_lines: 2 text_overflow: TextOverflow.Ellipsis
+                    draw_text +: {color: #fff text_style: theme.font_regular{font_size: 14}}
+                }
+            }
+        }
+    }
 
     // One switch: a checkbox row as wide as the card, in the browser theme's inks.
     let SettingsCheck = CheckBox{
@@ -86,7 +109,7 @@ script_mod! {
                 flow: Right
                 align: Align{x: 0.0 y: 0.5}
                 padding: Inset{left: 16 right: 8 top: 0 bottom: 0}
-                Label{
+                settings_title := Label{
                     width: Fill
                     text: "Settings"
                     draw_text +: {color: mod.browser_theme.tab_text text_style: theme.font_bold{font_size: 10.5}}
@@ -119,6 +142,18 @@ script_mod! {
             settings_webgl := SettingsCheck{text: "WebGL"}
             settings_webgpu := SettingsCheck{text: "WebGPU"}
             settings_webaudio := SettingsCheck{text: "WebAudio"}
+            settings_captions := SettingsCheck{visible: false text: "Live captions for this page"}
+            settings_jit := SettingsCheck{
+                text: "JIT (WebAssembly & JavaScript)"
+            }
+            // Starts where the box's label does: its 16 px padding and the label's 13 px margin.
+            settings_jit_note := Label{
+                width: Fill
+                margin: Inset{top: -4}
+                padding: Inset{left: 29 right: 16 top: 0 bottom: 8}
+                text: "Compiles hot WebAssembly and JavaScript to native code with the Relax backend. Off by default."
+                draw_text +: {color: mod.browser_theme.toolbar_icon_muted text_style: theme.font_regular{font_size: 8.6}}
+            }
         }
     }
 }
@@ -129,6 +164,8 @@ pub enum EngineSwitch {
     WebGl,
     WebGpu,
     WebAudio,
+    /// Relax native code for hot WebAssembly and JavaScript.
+    Jit,
 }
 
 /// A switch as its box shows it: on or off, and whether the person may change it.
@@ -151,13 +188,14 @@ impl SwitchState {
 }
 
 impl EngineSwitch {
-    pub const ALL: [Self; 3] = [Self::WebGl, Self::WebGpu, Self::WebAudio];
+    pub const ALL: [Self; 4] = [Self::WebGl, Self::WebGpu, Self::WebAudio, Self::Jit];
 
     fn path(self) -> &'static [LiveId] {
         match self {
             Self::WebGl => ids!(settings_webgl),
             Self::WebGpu => ids!(settings_webgpu),
             Self::WebAudio => ids!(settings_webaudio),
+            Self::Jit => ids!(settings_jit),
         }
     }
 
@@ -171,6 +209,7 @@ impl EngineSwitch {
                     && crate::gpu_permissions::parse_flags(&|name| std::env::var(name).ok(), &args).policy != WebGpuPolicy::Disabled
             }
             Self::WebAudio => cfg!(feature = "audio") && crate::media_perm::web_audio_from_process().0 != WebAudioPolicy::Disabled,
+            Self::Jit => cfg!(feature = "jit") && makepad_web_runtime::JIT_SUPPORTED && crate::launch::js_jit_enabled(),
         };
         SwitchState { on, editable: false }
     }
@@ -186,6 +225,7 @@ impl NativeBackend {
             EngineSwitch::WebGpu => gpu(self.web3d.store.webgpu_default_allow()),
             EngineSwitch::WebAudio => SwitchState::of(cfg!(feature = "audio"), *audio_policy == WebAudioPolicy::PromptPerOrigin,
                 *audio_policy == WebAudioPolicy::AllowAll, audio_store.default_allow()),
+            EngineSwitch::Jit => SwitchState::of(cfg!(feature = "jit") && makepad_web_runtime::JIT_SUPPORTED, true, false, self.jit_enabled),
         }
     }
 
@@ -198,6 +238,7 @@ impl NativeBackend {
             EngineSwitch::WebGl => self.web3d.store.set_webgl_default_allow(on),
             EngineSwitch::WebGpu => self.web3d.store.set_webgpu_default_allow(on),
             EngineSwitch::WebAudio => self.web_audio.1.set_default_allow(on),
+            EngineSwitch::Jit => self.set_jit_enabled(on),
         }
         // The omnibox chips and the site card read the stores.
         self.mark_changed();
@@ -265,8 +306,22 @@ impl crate::App {
 
     /// Every box as its switch is now.
     pub(crate) fn sync_settings(&mut self, cx: &mut Cx) {
+        let native = self.with_webview(cx, |_, wv| wv.native.is_some()).unwrap_or(false);
+        let title = match (native, self.profile.dir()) {
+            (true, None) if crate::persist::incognito() => "Settings · Incognito",
+            (true, None) => "Settings · Memory only",
+            _ => "Settings",
+        };
+        self.ui.label(cx, ids!(settings_title)).set_text(cx, title);
         self.ui.check_box(cx, ids!(settings_smooth_scroll)).set_active(cx, self.smooth_scroll_enabled, Animate::No);
         self.ui.check_box(cx, ids!(settings_fps_hud)).set_active(cx, self.fps_hud_enabled, Animate::No);
+        #[cfg(feature = "web-ai")]
+        if let Some(state) = self.with_webview(cx, |_, wv| wv.native.as_ref().map(|n| SwitchState {
+            on: n.captions_on(), editable: n.captions_available(),
+        })).flatten() {
+            self.ui.widget(cx, ids!(settings_captions)).set_visible(cx, true);
+            show_switch(cx, &self.ui, ids!(settings_captions), state);
+        }
         for switch in EngineSwitch::ALL {
             let state = self.with_webview(cx, |_, wv| wv.engine_switch(switch)).unwrap_or_else(|| switch.from_flags());
             show_switch(cx, &self.ui, switch.path(), state);
@@ -275,8 +330,8 @@ impl crate::App {
 
     pub(crate) fn set_smooth_scroll(&mut self, cx: &mut Cx, enabled: bool) {
         self.smooth_scroll_enabled = enabled;
-        self.with_webview(cx, |_, w| {
-            if w.smooth_scroll() != enabled { w.set_smooth_scroll(enabled); }
+        self.with_webview(cx, |cx, w| {
+            if w.smooth_scroll() != enabled { w.set_smooth_scroll(cx, enabled); }
         });
         self.ui.check_box(cx, ids!(settings_smooth_scroll)).set_active(cx, enabled, Animate::No);
     }
@@ -310,6 +365,13 @@ impl crate::App {
         }
         if let Some(on) = self.ui.check_box(cx, ids!(settings_fps_hud)).changed(actions) {
             self.set_fps_hud(cx, on);
+        }
+        #[cfg(feature = "web-ai")]
+        if let Some(on) = self.ui.check_box(cx, ids!(settings_captions)).changed(actions) {
+            self.with_webview(cx, |cx, wv| {
+                if let Some(n) = wv.native.as_mut() { n.set_live_captions(cx, on); }
+            });
+            self.sync_settings(cx);
         }
         for switch in EngineSwitch::ALL {
             let Some(on) = self.ui.check_box(cx, switch.path()).changed(actions) else { continue };
@@ -389,7 +451,7 @@ pub(crate) mod tests {
         cx.init_cx_os();
         let mut app = cx.with_vm(|vm| crate::App::from_script_mod(vm, <crate::App as AppMain>::script_mod));
         app.with_webview(&mut cx, |_, view| {
-            view.native = Some(NativeBackend::new_with_profile_dir(view.widget_uid(), false, None));
+            view.native = Some(NativeBackend::new(view.widget_uid(), false, Default::default()));
         }).unwrap();
         let check = |cx: &Cx, app: &crate::App, path: &[LiveId]| {
             let check = app.ui.check_box(cx, path);
@@ -425,9 +487,26 @@ pub(crate) mod tests {
             (ids!(settings_webaudio), cfg!(feature = "audio"))];
         assert_eq!(check(&cx, &app, ids!(settings_smooth_scroll)), (true, true), "smooth scrolling starts on");
         assert_eq!(check(&cx, &app, ids!(settings_fps_hud)), (false, true), "the FPS graph starts off");
+        assert_eq!(app.ui.widget(&cx, ids!(settings_captions)).visible(), cfg!(feature = "web-ai"));
+        assert!(!app.ui.widget(&cx, ids!(caption_bar)).visible());
+        #[cfg(feature = "web-ai")]
+        {
+            assert_eq!(check(&cx, &app, ids!(settings_captions)), (false, false));
+            toggle(&mut cx, &mut app, ids!(settings_captions), true);
+            assert!(!native(&mut cx, &mut app, &|n| n.captions_on()), "no active page");
+        }
         for (path, built) in web {
             assert_eq!(check(&cx, &app, path), (built, built), "{path:?} starts on where it is built");
         }
+        // The JIT starts off, unlocked where it is built, and its box turns it on and off again.
+        let jit = cfg!(feature = "jit") && makepad_web_runtime::JIT_SUPPORTED;
+        assert_eq!(check(&cx, &app, ids!(settings_jit)), (false, jit), "the JIT starts off");
+        toggle(&mut cx, &mut app, ids!(settings_jit), true);
+        assert!(native(&mut cx, &mut app, &|n| n.jit_enabled == jit), "the JIT goes on where it is built");
+        assert_eq!(check(&cx, &app, ids!(settings_jit)), (jit, jit), "and its box shows it");
+        toggle(&mut cx, &mut app, ids!(settings_jit), false);
+        assert!(native(&mut cx, &mut app, &|n| !n.jit_enabled), "and off again");
+        assert_eq!(check(&cx, &app, ids!(settings_jit)), (false, jit));
 
         // Each box sets its switch at once.
         toggle(&mut cx, &mut app, ids!(settings_smooth_scroll), false);

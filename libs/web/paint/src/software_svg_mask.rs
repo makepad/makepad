@@ -13,7 +13,7 @@ use makepad_web_css::{
     mul_affine, parse_inline_style, BackgroundImage, MaskMode, MaskStyle,
     PseudoState, SelectorElement, StyleEngine, ViewportCtx,
 };
-use makepad_web_types::{BorderRadii, Rect, Size, TextMeasurer, MASK_LUMINANCE};
+use makepad_web_types::{BorderRadii, DisplayList, Rect, Size, TextMeasurer, MASK_LUMINANCE};
 use std::sync::Arc;
 use crate::background::{image_layer, layer_tile, Layers};
 use makepad_svg::filter::decode_data_svg_url;
@@ -87,7 +87,7 @@ pub(crate) fn parse_svg_mask_ref(mask_ref: &SvgMaskRef) -> Option<SvgMaskSpec> {
     let decls = parse_inline_style(&decl_str);
     if decls.is_empty() { return None; }
     let computed = MASK_STYLE_ENGINE.with(|eng| eng.compute_style(DummySvgEl, None, &decls, ViewportCtx::default()));
-    let mask = computed.box_style.mask.as_ref()?;
+    let mask = computed.box_style.fx.mask.as_ref()?;
     if !mask.images.iter().any(|img| *img != BackgroundImage::None) { return None; }
     let composites = computed.box_style.ext.as_deref().and_then(|e| e.mask_composites_css.clone());
     let origins = origin_raw
@@ -198,9 +198,9 @@ impl Raster<'_> {
                             }
                         }
                     } else {
-                        let mut items = Vec::new();
-                        image_layer(layers, i, origin, clip, BorderRadii::ZERO, &mut items);
-                        for item in &items { sub.item(item); }
+                        let mut list = DisplayList::default();
+                        image_layer(layers, i, origin, clip, BorderRadii::ZERO, &mut list.items);
+                        for item in &list.items { sub.item(&list, item); }
                     }
                     let layer = sub.layers.pop().expect("mask image");
                     for y in y0..y1 {

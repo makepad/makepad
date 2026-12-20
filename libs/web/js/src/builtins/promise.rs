@@ -1,5 +1,5 @@
 //! Promise capabilities, reactions, and the realm's FIFO job queue.
-use super::{arg, constructor, getter, methods};
+use super::{arg, constructor, methods};
 use crate::atom::Atom;
 use crate::error::{ErrorKind, JsException, JsResult};
 use crate::gc::GcTracer;
@@ -87,6 +87,11 @@ impl Vm {
     pub(crate) fn pending_promise(&mut self, proto: ObjId) -> ObjId {
         self.alloc_object(Some(proto), ObjectKind::Promise(Default::default()))
     }
+    pub(crate) fn create_promise(&mut self) -> (ObjId, ObjId, ObjId) {
+        let promise = self.pending_promise(self.realm.promise_proto);
+        let (resolve, reject) = self.resolving_functions(promise);
+        (promise, resolve, reject)
+    }
     pub(crate) fn helper(&mut self, kind: ObjectKind, length: i32) -> ObjId {
         let o = self.alloc_object(Some(self.realm.function_proto), kind);
         let empty = self.new_string("");
@@ -118,22 +123,12 @@ impl Vm {
     }
 }
 
-/// Rejections queued for the host between two `take_promise_rejections`.
-/// Past this a flood of them is not recorded, so a script cannot grow the
-/// lists without bound.
-const MAX_PENDING_REJECTIONS: usize = 1024;
-
-fn push_rejection(list: &mut Vec<(ObjId, JsValue)>, o: ObjId, v: JsValue) {
-    if list.len() < MAX_PENDING_REJECTIONS {
-        list.push((o, v));
-    }
-}
-
 impl Vm {
     /// HostPromiseRejectionTracker: drains the rejections no handler saw
     /// (marking them reported) and those handled after their report.
     pub(crate) fn take_promise_rejections(&mut self) -> (Vec<(ObjId, JsValue)>, Vec<(ObjId, JsValue)>) {
         let mut unhandled = std::mem::take(&mut self.unhandled_rejections);
+        self.stale_rejections = 0;
         unhandled.retain(|&(o, _)| {
             let ObjectKind::Promise(d) = &mut self.heap.obj_mut(o).kind else { return false };
             if d.handled {
@@ -143,6 +138,20 @@ impl Vm {
             true
         });
         (unhandled, std::mem::take(&mut self.handled_rejections))
+    }
+    /// The queued rejection of `o` got a handler. The last one queued goes at
+    /// once, and the others together when they are half the list: O(1) each.
+    fn forget_rejection(&mut self, o: ObjId) {
+        if self.unhandled_rejections.last().is_some_and(|&(p, _)| p == o) {
+            self.unhandled_rejections.pop();
+            return;
+        }
+        self.stale_rejections += 1;
+        if self.stale_rejections * 2 > self.unhandled_rejections.len() {
+            let heap = &self.heap;
+            self.unhandled_rejections.retain(|&(p, _)| !matches!(&heap.obj(p).kind, ObjectKind::Promise(d) if d.handled));
+            self.stale_rejections = 0;
+        }
     }
     fn react(&mut self, r: Reaction, result: Result<JsValue, JsValue>) {
         let (handler, next, v) = match result {
@@ -163,9 +172,11 @@ impl Vm {
         d.result = Some(result);
         if let Err(v) = result {
             if !d.handled {
-                push_rejection(&mut self.unhandled_rejections, o, v);
+                self.unhandled_rejections.push((o, v));
+                self.heap.note_alloc(std::mem::size_of::<(ObjId, JsValue)>());
             }
         }
+        let ObjectKind::Promise(d) = &mut self.heap.obj_mut(o).kind else { unreachable!() };
         for r in std::mem::take(&mut d.reactions) {
             self.react(r, result);
         }
@@ -173,19 +184,21 @@ impl Vm {
     fn observe(&mut self, o: ObjId, r: Reaction) {
         let ObjectKind::Promise(d) = &mut self.heap.obj_mut(o).kind else { unreachable!() };
         let first = !std::mem::replace(&mut d.handled, true);
-        if let (true, Some(Err(v))) = (first, d.result) {
-            if std::mem::take(&mut d.reported_unhandled) {
-                push_rejection(&mut self.handled_rejections, o, v);
-            } else {
-                self.unhandled_rejections.retain(|&(p, _)| p != o);
-            }
-        }
-        if let Some(result) = d.result {
-            self.react(r, result)
-        } else {
+        let Some(result) = d.result else {
             d.reactions.push(r);
             self.heap.note_alloc(std::mem::size_of::<Reaction>());
+            return;
+        };
+        let reported = std::mem::take(&mut d.reported_unhandled);
+        if let (true, Err(v)) = (first, result) {
+            if reported {
+                self.handled_rejections.push((o, v));
+                self.heap.note_alloc(std::mem::size_of::<(ObjId, JsValue)>());
+            } else {
+                self.forget_rejection(o);
+            }
         }
+        self.react(r, result);
     }
 }
 impl JsContext<'_> {
@@ -193,7 +206,59 @@ impl JsContext<'_> {
         self.drain_jobs_bounded(usize::MAX, |_, e| Err(JsException::Thrown(e)))
     }
 
+    /// Whether the JavaScript execution context stack is empty: no script
+    /// frame is running. A native function sees `true` when the host called it
+    /// with no script below, and `false` when script did.
+    pub fn is_script_stack_empty(&self) -> bool {
+        self.vm.frames.is_empty()
+    }
+
+    /// HTML "perform a microtask checkpoint", for a host that has called back
+    /// into script and is about to do so again, as between two event listeners
+    /// ("clean up after running script"). Returns the number of jobs run, which
+    /// is zero while script is on the stack or a checkpoint is already running.
+    ///
+    /// Jobs run script and may collect garbage: values the caller holds across
+    /// this must be rooted. `max_jobs` and `on_throw` are as for
+    /// [`crate::JsRuntime::run_microtasks_bounded`].
+    pub fn microtask_checkpoint(
+        &mut self,
+        max_jobs: usize,
+        on_throw: impl FnMut(&mut JsContext<'_>, JsValue) -> JsResult<()>,
+    ) -> JsResult<usize> {
+        Ok(self.run_microtask_checkpoint(max_jobs, on_throw)?.unwrap_or(0))
+    }
+
+    /// Like [`Self::microtask_checkpoint`], distinguishing a suppressed checkpoint
+    /// (`None`) from an empty one (`Some(0)`) for host cleanup steps.
+    pub fn run_microtask_checkpoint(
+        &mut self,
+        max_jobs: usize,
+        on_throw: impl FnMut(&mut JsContext<'_>, JsValue) -> JsResult<()>,
+    ) -> JsResult<Option<usize>> {
+        if !self.is_script_stack_empty() || self.vm.draining_jobs {
+            return Ok(None);
+        }
+        self.drain_jobs_bounded(max_jobs, on_throw).map(Some)
+    }
+
     pub(crate) fn drain_jobs_bounded(
+        &mut self,
+        max_jobs: usize,
+        on_throw: impl FnMut(&mut JsContext<'_>, JsValue) -> JsResult<()>,
+    ) -> JsResult<usize> {
+        // Safepoints read the clock now and then; a host that runs checkpoint after checkpoint
+        // on what is left of one time budget is held to it here.
+        if self.vm.run_deadline.is_some_and(|deadline| std::time::Instant::now() >= deadline) {
+            return Err(self.vm.budget_exceeded(crate::error::BudgetLimit::RunTime));
+        }
+        let outer = std::mem::replace(&mut self.vm.draining_jobs, true);
+        let result = self.run_jobs(max_jobs, on_throw);
+        self.vm.draining_jobs = outer;
+        result
+    }
+
+    fn run_jobs(
         &mut self,
         max_jobs: usize,
         mut on_throw: impl FnMut(&mut JsContext<'_>, JsValue) -> JsResult<()>,
@@ -201,7 +266,7 @@ impl JsContext<'_> {
         let mut count = 0;
         while !self.vm.microtasks.is_empty() {
             if count >= max_jobs {
-                return Err(JsException::BudgetExceeded);
+                return Err(self.vm.budget_exceeded(crate::error::BudgetLimit::Microtasks));
             }
             self.vm.tick()?;
             self.safepoint()?;
@@ -297,8 +362,7 @@ fn capture(cx: &mut JsContext, t: JsValue, a: &[JsValue]) -> JsResult<JsValue> {
 }
 fn capability(cx: &mut JsContext, c: JsValue) -> JsResult<Capability> {
     let cap = if c.as_obj() == Some(cx.vm.realm.promise_ctor) {
-        let promise = cx.vm.pending_promise(cx.vm.realm.promise_proto);
-        let (resolve, reject) = cx.vm.resolving_functions(promise);
+        let (promise, resolve, reject) = cx.vm.create_promise();
         Capability { promise, resolve, reject }
     } else {
         if !cx.is_constructor(c) {
@@ -327,22 +391,9 @@ fn capability(cx: &mut JsContext, c: JsValue) -> JsResult<Capability> {
 }
 fn species(cx: &mut JsContext, t: JsValue) -> JsResult<ObjId> {
     let d = cx.vm.realm.promise_ctor;
-    let c = cx.get_v(t, Atom::CONSTRUCTOR)?;
-    if c.is_undefined() {
-        return Ok(d);
-    }
-    if !c.is_object() {
-        return Err(cx.vm.type_error("Invalid promise constructor"));
-    }
-    let s = cx.get_v(c, Atom::SYM_SPECIES)?;
-    if s.is_nullish() {
-        Ok(d)
-    } else if cx.is_constructor(s) {
-        cx.root(s);
-        Ok(s.as_obj().unwrap())
-    } else {
-        Err(cx.vm.type_error("Invalid promise species"))
-    }
+    let ctor = cx.get_v(t, Atom::CONSTRUCTOR)?;
+    let species = super::species_override(cx, ctor, "Invalid promise constructor", "Invalid promise species")?;
+    Ok(species.map_or(d, |s| cx.root(s).as_obj().unwrap()))
 }
 fn promise(cx: &mut JsContext, _: JsValue, a: &[JsValue]) -> JsResult<JsValue> {
     let nt = cx.vm.native_new_target;
@@ -651,9 +702,8 @@ pub(super) fn install(vm: &mut Vm) {
     let ctor = constructor(vm, "Promise", 1, promise, proto);
     vm.realm.promise_ctor = ctor;
     vm.realm.capability_executor = vm.new_native_fn("", 2, capture, false);
-    getter(vm, ctor, Atom::SYM_SPECIES, "get [Symbol.species]", |_, t, _| Ok(t));
-    let tag = vm.new_string("Promise");
-    vm.define_value(proto, Atom::SYM_TO_STRING_TAG, tag, PropFlags(PropFlags::CONFIGURABLE));
+    super::species(vm, ctor);
+    vm.define_tag(proto, "Promise");
     methods(vm, proto, &[("then", 2, then), ("catch", 1, catch), ("finally", 1, finally)]);
     methods(
         vm,
@@ -683,17 +733,28 @@ pub(super) fn install(vm: &mut Vm) {
 }
 
 impl JsContext<'_> {
+    /// Intrinsic promise, resolve and reject in the current realm, rooted for
+    /// this host call. Matches the native call limits of Promise.withResolvers.
+    pub fn promise_capability(&mut self) -> JsResult<(ObjId, ObjId, ObjId)> {
+        if self.vm.native_depth >= crate::vm::MAX_NATIVE_DEPTH || self.vm.native_stack_remaining() == 0 {
+            return Err(self.vm.range_error("Maximum call stack size exceeded"));
+        }
+        let ctor = JsValue::from_obj(self.vm.realm.promise_ctor);
+        let cap = capability(self, ctor)?;
+        self.vm.arm_pending_safepoint();
+        Ok((cap.promise, cap.resolve, cap.reject))
+    }
+
     pub(crate) fn promise_for_await(&mut self,v:JsValue)->JsResult<ObjId> {
         let c=JsValue::from_obj(self.vm.realm.promise_ctor);
         Ok(resolve(self,c,&[v])?.as_obj().unwrap())
     }
 
     pub(crate) fn await_handlers(&mut self,p:ObjId,yes:ObjId,no:Option<ObjId>)->JsValue {
-        let promise=self.vm.pending_promise(self.vm.realm.promise_proto);
+        let (promise,resolve,reject)=self.vm.create_promise();
         // Internal: nothing can attach to it, so a throwing handler is not
         // an unhandled rejection of its own.
         if let ObjectKind::Promise(d)=&mut self.vm.heap.obj_mut(promise).kind { d.handled=true; }
-        let (resolve,reject)=self.vm.resolving_functions(promise);
         self.vm.observe(p,Reaction{yes:Some(yes),no,next:Capability{promise,resolve,reject}});
         JsValue::from_obj(promise)
     }

@@ -10,12 +10,7 @@ use crate::values::comp_ident;
 use crate::{ShadowStyleCtx, StyleEngine};
 
 pub(crate) fn revert_kind(v: &[Token]) -> Option<RevertKind> {
-    match comp_ident(trim(v))? {
-        w if w.eq_ignore_ascii_case("revert") => Some(RevertKind::Origin),
-        w if w.eq_ignore_ascii_case("revert-layer") => Some(RevertKind::Layer),
-        w if w.eq_ignore_ascii_case("revert-rule") => Some(RevertKind::Rule),
-        _ => None,
-    }
+    crate::prepared_fast::CssWideKeyword::from_word(comp_ident(trim(v))?)?.revert_kind()
 }
 
 /// Which rollback boundary a CSS-wide revert keyword targets.
@@ -68,7 +63,8 @@ impl StyleEngine {
     pub fn compute_ua_property_style<E: SelectorElement>(&self, el: E, parent: Option<&ComputedStyle>, vp: ViewportCtx) -> ComputedStyle {
         with_scratch(|scratch| {
             let shadow = ShadowStyleCtx::default();
-            let flags = self.collect_cascade(el, None, vp, None, None, &shadow, ContainerScope::EMPTY, None, scratch)
+            let queries = ContainerScope::EMPTY.queries(vp, parent, el.parent_element());
+            let flags = self.collect_cascade(el, None, queries, None, None, &shadow, None, scratch)
                 .expect("an ordinary element always has a computed style");
             scratch.seq.retain(|entry| entry.1.context == 0);
             self.compute(el, None, parent, None, vp, None, &shadow, ContainerScope::EMPTY, flags, scratch)

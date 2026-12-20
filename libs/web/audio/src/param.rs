@@ -23,11 +23,31 @@
 //! Rendering drops events once a later one is due. The last due event stays, so a ramp
 //! scheduled later still starts from it.
 //!
-//! Zero audio-thread heap deallocations: removed `SetValueCurve` `Arc<[f32]>` payloads are
-//! handed back to a caller-supplied retirement sink instead of being dropped in place.
+//! On the audio thread a timeline neither allocates nor frees. Curves it is done with go to a
+//! caller-supplied [`CurveSink`], and the control thread sends larger [`EventStore`]s ahead of the
+//! events that need them.
 
-use crate::{AudioError, RENDER_QUANTUM_FRAMES};
+use crate::detmath::DetMath;
+use crate::{AudioError, Refusal};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
+
+/// Takes the curves a timeline is done with. A closure (such as `drop`) always has room; the
+/// realtime graph hands them to the control thread while its ring does.
+pub trait CurveSink {
+    /// How many more curves can be taken now. A timeline keeps a passed curve until there is room.
+    fn room(&self) -> usize {
+        usize::MAX
+    }
+
+    fn take(&mut self, curve: Arc<[f32]>);
+}
+
+impl<F: FnMut(Arc<[f32]>)> CurveSink for F {
+    fn take(&mut self, curve: Arc<[f32]>) {
+        self(curve)
+    }
+}
 
 /// W3C `AutomationRate`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -161,6 +181,63 @@ impl Entry {
     }
 }
 
+/// Events a new timeline has storage for.
+const INITIAL_EVENTS: usize = 64;
+
+/// What the audio thread says of one timeline: how many of the control thread's event commands it
+/// has applied, and how many events it holds. One word, so the two belong together.
+#[derive(Debug, Default)]
+struct EventGauge(AtomicU64);
+
+impl EventGauge {
+    fn publish(&self, applied: u32, held: usize) {
+        self.0.store(u64::from(applied) << 32 | held as u64, Ordering::Release);
+    }
+
+    fn read(&self) -> (u32, usize) {
+        let word = self.0.load(Ordering::Acquire);
+        ((word >> 32) as u32, word as u32 as usize)
+    }
+}
+
+/// Event storage for one timeline, allocated on the control thread.
+pub struct EventStore {
+    entries: Vec<Entry>,
+    gauge: Option<Arc<EventGauge>>,
+}
+
+fn event_storage(events: usize) -> Vec<Entry> {
+    // `cancelAndHoldAtTime` may close a full timeline with one event more.
+    Vec::with_capacity(events + 1)
+}
+
+/// The control thread's account of one live timeline: it sends larger storage before the events
+/// that could outgrow what the timeline has.
+#[derive(Default)]
+pub(crate) struct EventLedger {
+    /// Event commands sent so far.
+    sent: u32,
+    /// Events the storage sent last holds; 0 while the timeline has its initial storage.
+    capacity: usize,
+    gauge: Option<Arc<EventGauge>>,
+}
+
+impl EventLedger {
+    /// Count one more event command, and answer the storage to send ahead of it if it needs any.
+    pub(crate) fn reserve(&mut self, max_events: usize) -> Option<EventStore> {
+        self.sent = self.sent.wrapping_add(1);
+        let (applied, held) = self.gauge.as_ref().map_or((0, 0), |g| g.read());
+        // A ramp after a `setTargetAtTime` also inserts the point it starts from.
+        let most = (held + 2 * self.sent.wrapping_sub(applied) as usize).min(max_events);
+        if most <= self.capacity.max(INITIAL_EVENTS) {
+            return None;
+        }
+        self.capacity = most.next_power_of_two().min(max_events);
+        let gauge = self.gauge.get_or_insert_with(Default::default).clone();
+        Some(EventStore { entries: event_storage(self.capacity), gauge: Some(gauge) })
+    }
+}
+
 /// Complete state of a single `AudioParam`.
 #[derive(Clone, Debug)]
 pub struct AudioParamState {
@@ -173,10 +250,17 @@ pub struct AudioParamState {
     pub rate_fixed: bool,
     events: Vec<Entry>,
     max_events: usize,
+    /// Event commands applied, told to the control thread's ledger once it has sent storage.
+    applied: u32,
+    gauge: Option<Arc<EventGauge>>,
     /// The intrinsic value at `now`: what the `value` attribute reads.
     last_computed: f32,
     /// The end of the last rendered quantum: this param's current time.
     now: f64,
+    /// Frames in the context's render quantum: how long a k-rate value holds.
+    pub(crate) quantum: u64,
+    /// A k-rate value and the first frame of the quantum it was computed for.
+    held: (u64, f32),
 }
 
 impl AudioParamState {
@@ -196,19 +280,30 @@ impl AudioParamState {
             current_value: default_value,
             automation_rate,
             rate_fixed,
-            events: Vec::with_capacity(cap.min(64)),
+            events: event_storage(cap.min(INITIAL_EVENTS)),
             max_events: cap,
+            applied: 0,
+            gauge: None,
             last_computed: default_value,
             now: 0.0,
+            quantum: crate::RENDER_QUANTUM_FRAMES as u64,
+            held: (u64::MAX, default_value),
         }
     }
 
+    pub(crate) fn full_range(default_value: f32, max_events: usize) -> Self {
+        Self::new(default_value, -f32::MAX, f32::MAX, AutomationRate::ARate, false, max_events)
+    }
+
+    /// The a-rate detune range shared by BiquadFilter and Oscillator nodes.
+    pub(crate) fn detune_a_rate(max_events: usize) -> Self {
+        Self::new(0.0, -153_600.0, 153_600.0, AutomationRate::ARate, false, max_events)
+    }
+
     /// Set automation rate, rejecting changes when `rate_fixed` is true.
-    pub fn set_automation_rate(&mut self, rate: AutomationRate) -> Result<(), AudioError> {
+    pub fn set_automation_rate(&mut self, rate: AutomationRate) -> Result<(), Refusal> {
         if self.rate_fixed && rate != self.automation_rate {
-            return Err(AudioError::InvalidState(
-                "automationRate is fixed for this AudioParam".into(),
-            ));
+            return Err(Refusal::InvalidState("automationRate is fixed for this AudioParam"));
         }
         self.automation_rate = rate;
         Ok(())
@@ -218,27 +313,57 @@ impl AudioParamState {
     /// `setValueAtTime(v, currentTime)`. A value inside a running curve is refused, as
     /// that call would be.
     pub fn set_value(&mut self, value: f32) {
-        let _ = self.try_set_value(value);
+        let _ = self.assign(value);
     }
 
     /// [`Self::set_value`], answering `NotSupported` when `currentTime` lies inside a
     /// `setValueCurveAtTime` interval (W3C: the setter's `setValueAtTime` would throw).
     pub fn try_set_value(&mut self, value: f32) -> Result<(), AudioError> {
+        Ok(self.assign(value)?)
+    }
+
+    fn assign(&mut self, value: f32) -> Result<(), Refusal> {
         if !value.is_finite() {
             return Ok(());
         }
         if self.events.is_empty() {
             self.current_value = value;
-            self.last_computed = value;
         } else {
-            self.insert(ParamEvent::SetValue { value, time: self.now }, self.now)?;
-            self.last_computed = value;
+            self.insert(ParamEvent::SetValue { value, time: self.now }, self.now, &mut drop)?;
         }
+        self.last_computed = value;
         Ok(())
     }
 
+    /// Go on in `store`, which holds at least what this timeline does, and give back the old one.
+    pub(crate) fn adopt(&mut self, mut store: EventStore) -> EventStore {
+        store.entries.append(&mut self.events);
+        std::mem::swap(&mut self.events, &mut store.entries);
+        std::mem::swap(&mut self.gauge, &mut store.gauge);
+        self.publish();
+        store
+    }
+
+    /// One more of the commands [`EventLedger::reserve`] counted has been applied.
+    pub(crate) fn count_command(&mut self) {
+        self.applied = self.applied.wrapping_add(1);
+        self.publish();
+    }
+
+    /// Curves the timeline holds.
+    pub(crate) fn curve_count(&self) -> usize {
+        self.events.iter().filter(|e| e.is_curve()).count()
+    }
+
+    fn publish(&self) {
+        if let Some(gauge) = &self.gauge {
+            gauge.publish(self.applied, self.events.len());
+        }
+    }
+
+    /// The intrinsic value as the `value` attribute reads it: inside the nominal range.
     pub fn value(&self) -> f32 {
-        self.last_computed
+        self.last_computed.max(self.min_value).min(self.max_value)
     }
 
     pub fn event_count(&self) -> usize {
@@ -251,12 +376,28 @@ impl AudioParamState {
         event: ParamEvent,
         current_context_time: f64,
     ) -> Result<(), AudioError> {
-        validate_event(&event)?;
+        Ok(self.schedule(event, current_context_time, &mut drop)?)
+    }
+
+    /// [`Self::schedule_event`] on the audio thread. The curve of a refused event goes to `retire`
+    /// like one that is done with.
+    pub(crate) fn schedule(
+        &mut self,
+        event: ParamEvent,
+        current_context_time: f64,
+        retire: &mut impl CurveSink,
+    ) -> Result<(), Refusal> {
         let now = current_context_time.max(self.now);
-        if let ParamEvent::CancelAndHold { cancel_time } = event {
-            return self.cancel_and_hold_at_time(cancel_time.max(now), &mut |_| {});
+        match (validate_event(&event), event) {
+            (Ok(()), ParamEvent::CancelAndHold { cancel_time }) => {
+                self.cancel_and_hold_at_time(cancel_time.max(now), retire)
+            }
+            (Ok(()), event) => self.insert(event.clamped_to(now), now, retire),
+            (Err(refusal), event) => {
+                retire_event(event, retire);
+                Err(refusal)
+            }
         }
-        self.insert(event.clamped_to(now), now)
     }
 
     pub fn set_value_at_time(&mut self, value: f32, start_time: f64) -> Result<(), AudioError> {
@@ -300,8 +441,11 @@ impl AudioParamState {
     }
 
     /// Inserts an already validated and clamped event.
-    fn insert(&mut self, event: ParamEvent, now: f64) -> Result<(), AudioError> {
-        self.check_overlap(&event)?;
+    fn insert(&mut self, event: ParamEvent, now: f64, retire: &mut impl CurveSink) -> Result<(), Refusal> {
+        if let Err(refusal) = self.check_overlap(&event) {
+            retire_event(event, retire);
+            return Err(refusal);
+        }
         let t = event.event_time();
         let from = Some((now, self.last_computed));
         let idx = self.events.partition_point(|e| e.time() <= t);
@@ -315,10 +459,8 @@ impl AudioParamState {
         };
         let needed = 1 + anchor.is_some() as usize;
         if self.events.len() + needed > self.max_events {
-            return Err(AudioError::QuotaExceeded(format!(
-                "AudioParam automation queue reached limit {}",
-                self.max_events
-            )));
+            retire_event(event, retire);
+            return Err(Refusal::QuotaExceeded("AudioParam automation events", self.max_events));
         }
         let mut entry = Entry::new(event);
         if idx == 0 && entry.ev.is_ramp() {
@@ -339,10 +481,10 @@ impl AudioParamState {
     pub fn cancel_scheduled_values(
         &mut self,
         cancel_time: f64,
-        retire_curve: &mut impl FnMut(Arc<[f32]>),
-    ) -> Result<(), AudioError> {
+        retire_curve: &mut impl CurveSink,
+    ) -> Result<(), Refusal> {
         if !cancel_time.is_finite() || cancel_time < 0.0 {
-            return Err(AudioError::Range(format!("invalid cancelTime {cancel_time}")));
+            return Err(Refusal::Range("cancelTime must be finite and >= 0"));
         }
         let c = cancel_time.max(self.now);
         let i = self
@@ -360,10 +502,10 @@ impl AudioParamState {
     pub fn cancel_and_hold_at_time(
         &mut self,
         cancel_time: f64,
-        retire_curve: &mut impl FnMut(Arc<[f32]>),
-    ) -> Result<(), AudioError> {
+        retire_curve: &mut impl CurveSink,
+    ) -> Result<(), Refusal> {
         if !cancel_time.is_finite() || cancel_time < 0.0 {
-            return Err(AudioError::Range(format!("invalid cancelTime {cancel_time}")));
+            return Err(Refusal::Range("cancelTime must be finite and >= 0"));
         }
         let c = cancel_time.max(self.now);
         let i = self.events.partition_point(|e| e.time() <= c);
@@ -403,15 +545,14 @@ impl AudioParamState {
         Ok(())
     }
 
-    fn truncate(&mut self, keep: usize, retire_curve: &mut impl FnMut(Arc<[f32]>)) {
+    fn truncate(&mut self, keep: usize, retire_curve: &mut impl CurveSink) {
         for e in self.events.drain(keep.min(self.events.len())..) {
-            if let ParamEvent::SetValueCurve { values, .. } = e.ev {
-                retire_curve(values);
-            }
+            retire_event(e.ev, retire_curve);
         }
+        self.publish();
     }
 
-    fn check_overlap(&self, ev: &ParamEvent) -> Result<(), AudioError> {
+    fn check_overlap(&self, ev: &ParamEvent) -> Result<(), Refusal> {
         let clash = match ev {
             ParamEvent::SetValueCurve { start_time, duration, .. } => {
                 let (s, e) = (*start_time, *start_time + *duration);
@@ -432,9 +573,7 @@ impl AudioParamState {
             }
         };
         if clash {
-            return Err(AudioError::NotSupported(
-                "AudioParam event overlaps a setValueCurveAtTime interval".into(),
-            ));
+            return Err(Refusal::NotSupported("AudioParam event overlaps a setValueCurveAtTime interval"));
         }
         Ok(())
     }
@@ -525,25 +664,34 @@ impl AudioParamState {
         }
     }
 
-    /// Compute 128 samples for the quantum starting at `start_frame` at `sample_rate`.
+    /// Compute the block of `out.len()` samples starting at `start_frame` at `sample_rate`. A
+    /// k-rate param holds the value of its render quantum's first frame through the quantum.
     ///
     /// Adds `modulation` (the param's connected inputs), flushes NaN to `defaultValue` and
     /// clamps to `[min_value, max_value]`. Returns `true` when the quantum holds one value
     /// (k-rate, or a-rate with no input and no automation changing inside it).
+    /// Set the context's render quantum, which a k-rate value holds for.
+    pub fn set_quantum(&mut self, frames: usize) {
+        self.quantum = frames.max(1) as u64;
+    }
+
     pub fn compute_quantum(
         &mut self,
         start_frame: u64,
         sample_rate: f32,
-        modulation: Option<&[f32; RENDER_QUANTUM_FRAMES]>,
-        out: &mut [f32; RENDER_QUANTUM_FRAMES],
-        retire_curve: &mut impl FnMut(Arc<[f32]>),
+        modulation: Option<&[f32]>,
+        out: &mut [f32],
+        retire_curve: &mut impl CurveSink,
     ) -> bool {
         let sr = sample_rate as f64;
         let t_start = start_frame as f64 / sr;
-        let t_end = (start_frame + RENDER_QUANTUM_FRAMES as u64) as f64 / sr;
+        let t_end = (start_frame + out.len() as u64) as f64 / sr;
         let constant = if self.automation_rate == AutomationRate::KRate {
-            let v = self.computed(self.value_at(t_start), modulation.map_or(0.0, |m| m[0]));
-            out.fill(v);
+            let into = start_frame % self.quantum;
+            if into == 0 || self.held.0 != start_frame - into {
+                self.held = (start_frame - into, self.computed(self.value_at(t_start), modulation.map_or(0.0, |m| m[0])));
+            }
+            out.fill(self.held.1);
             true
         } else if modulation.is_none() && self.is_constant_over(t_start, t_end) {
             out.fill(self.computed(self.value_at(t_start), 0.0));
@@ -559,15 +707,28 @@ impl AudioParamState {
         constant
     }
 
+    /// A live worklet may mix its input on the worker. Send intrinsic values before
+    /// clamping, but advance the timeline on the mixer along with all other params.
+    pub(crate) fn intrinsic_quantum(
+        &mut self, frame: u64, sample_rate: f32, out: &mut [f32],
+        retire_curve: &mut impl CurveSink,
+    ) -> usize {
+        let len = if self.automation_rate == AutomationRate::KRate { 1 } else { out.len() };
+        for (i, value) in out[..len].iter_mut().enumerate() {
+            *value = self.value_at((frame + i as u64) as f64 / sample_rate as f64);
+        }
+        self.advance((frame + out.len() as u64) as f64 / sample_rate as f64, retire_curve);
+        len
+    }
+
     /// W3C computedValue: intrinsic value plus input; NaN becomes `defaultValue`.
     #[inline]
     fn computed(&self, intrinsic: f32, input: f32) -> f32 {
-        let v = intrinsic + input;
-        if v.is_nan() {
-            self.default_value
-        } else {
-            v.max(self.min_value).min(self.max_value)
-        }
+        Self::constrain(intrinsic + input, self.default_value, self.min_value, self.max_value)
+    }
+
+    pub(crate) fn constrain(value: f32, default: f32, min: f32, max: f32) -> f32 {
+        if value.is_nan() { default } else { value.max(min).min(max) }
     }
 
     /// True if no automation changes the value inside `[t_start, t_end)`.
@@ -587,8 +748,9 @@ impl AudioParamState {
     }
 
     /// Moves the param's time to `t_done`: fixes the start value of every due `SetTarget`,
-    /// drops each event a later due event supersedes, and updates `value`.
-    fn advance(&mut self, t_done: f64, retire_curve: &mut impl FnMut(Arc<[f32]>)) {
+    /// drops each event a later due event supersedes, and updates `value`. A superseded event no
+    /// longer shapes the value, so one whose curve finds no room stays until there is some.
+    fn advance(&mut self, t_done: f64, retire_curve: &mut impl CurveSink) {
         for i in 0..self.events.len() {
             if self.events[i].time() > t_done {
                 break;
@@ -599,36 +761,51 @@ impl AudioParamState {
             }
         }
         let mut done = 0;
+        let mut room = None;
         while done + 1 < self.events.len() && self.events[done + 1].time() < t_done {
+            if self.events[done].is_curve() {
+                let room = room.get_or_insert_with(|| retire_curve.room());
+                if *room == 0 {
+                    break;
+                }
+                *room -= 1;
+            }
             done += 1;
         }
-        for e in self.events.drain(..done) {
-            if let ParamEvent::SetValueCurve { values, .. } = e.ev {
-                retire_curve(values);
+        if done > 0 {
+            for e in self.events.drain(..done) {
+                retire_event(e.ev, retire_curve);
             }
+            self.publish();
         }
         self.now = t_done;
         self.last_computed = self.value_at(t_done);
     }
 }
 
-fn validate_event(event: &ParamEvent) -> Result<(), AudioError> {
+/// Hand over what a removed event owns.
+pub(crate) fn retire_event(event: ParamEvent, retire: &mut impl CurveSink) {
+    if let ParamEvent::SetValueCurve { values, .. } = event {
+        retire.take(values);
+    }
+}
+
+fn validate_event(event: &ParamEvent) -> Result<(), Refusal> {
     match event {
         ParamEvent::SetValue { value, time } => {
             if !value.is_finite() || !time.is_finite() || *time < 0.0 {
-                return Err(AudioError::Range("invalid SetValue arguments".into()));
+                return Err(Refusal::Range("invalid SetValue arguments"));
             }
         }
         ParamEvent::LinearRamp { value, end_time } => {
             if !value.is_finite() || !end_time.is_finite() || *end_time < 0.0 {
-                return Err(AudioError::Range("invalid LinearRamp arguments".into()));
+                return Err(Refusal::Range("invalid LinearRamp arguments"));
             }
         }
         ParamEvent::ExponentialRamp { value, end_time } => {
             if !value.is_finite() || *value == 0.0 || !end_time.is_finite() || *end_time < 0.0 {
-                return Err(AudioError::Range(
-                    "invalid ExponentialRamp arguments (value must be finite non-zero, endTime >= 0)"
-                        .into(),
+                return Err(Refusal::Range(
+                    "invalid ExponentialRamp arguments (value must be finite non-zero, endTime >= 0)",
                 ));
             }
         }
@@ -643,7 +820,7 @@ fn validate_event(event: &ParamEvent) -> Result<(), AudioError> {
                 || !time_constant.is_finite()
                 || *time_constant < 0.0
             {
-                return Err(AudioError::Range("invalid SetTarget arguments".into()));
+                return Err(Refusal::Range("invalid SetTarget arguments"));
             }
         }
         ParamEvent::SetValueCurve {
@@ -652,9 +829,7 @@ fn validate_event(event: &ParamEvent) -> Result<(), AudioError> {
             duration,
         } => {
             if values.len() < 2 {
-                return Err(AudioError::InvalidState(
-                    "SetValueCurve requires at least 2 values".into(),
-                ));
+                return Err(Refusal::InvalidState("SetValueCurve requires at least 2 values"));
             }
             if !start_time.is_finite()
                 || *start_time < 0.0
@@ -662,12 +837,12 @@ fn validate_event(event: &ParamEvent) -> Result<(), AudioError> {
                 || *duration <= 0.0
                 || values.iter().any(|v| !v.is_finite())
             {
-                return Err(AudioError::Range("invalid SetValueCurve arguments".into()));
+                return Err(Refusal::Range("invalid SetValueCurve arguments"));
             }
         }
         ParamEvent::CancelAndHold { cancel_time } => {
             if !cancel_time.is_finite() || *cancel_time < 0.0 {
-                return Err(AudioError::Range("invalid CancelAndHold time".into()));
+                return Err(Refusal::Range("invalid CancelAndHold time"));
             }
         }
     }
@@ -694,7 +869,7 @@ fn eval_exponential_ramp(v0: f32, t0: f64, v1: f32, t1: f64, t: f64) -> f32 {
         return v0;
     }
     let frac = ((t - t0) / (t1 - t0)).clamp(0.0, 1.0);
-    ((v0 as f64) * (v1 as f64 / v0 as f64).powf(frac)) as f32
+    ((v0 as f64) * (v1 as f64 / v0 as f64).det_powf(frac)) as f32
 }
 
 #[inline]
@@ -702,7 +877,7 @@ fn eval_target(v0: f32, target: f32, start: f64, time_constant: f64, t: f64) -> 
     if time_constant == 0.0 {
         return target;
     }
-    let decay = (-(t - start) / time_constant).exp();
+    let decay = (-(t - start) / time_constant).det_exp();
     (target as f64 + (v0 as f64 - target as f64) * decay) as f32
 }
 
@@ -732,6 +907,7 @@ mod tests {
     use super::*;
 
     const SR: f32 = 128.0;
+    use crate::RENDER_QUANTUM_FRAMES;
     const Q: u64 = RENDER_QUANTUM_FRAMES as u64;
 
     fn param(default: f32) -> AudioParamState {
@@ -796,13 +972,13 @@ mod tests {
 
         // setTarget after setTarget inside one quantum keeps V0 across the quantum boundary.
         let mut p = param(0.0);
-        let target1 = 1.0 / (1.0 - (-1.0f64).exp()) as f32;
+        let target1 = 1.0 / (1.0 - (-1.0f64).det_exp()) as f32;
         let tc = 1.0 / SR as f64;
         p.set_target_at_time(target1, at(125), tc).unwrap();
         p.set_target_at_time(0.0, at(126), tc).unwrap();
         let (out, _) = render(&mut p, 0, 2 * Q);
         assert!((out[126] - 1.0).abs() < 1e-6, "V0 of the second target is the first one's value");
-        assert!((out[128] - out[126] * (-2.0f32).exp()).abs() < 1e-6, "V0 survives the prune");
+        assert!((out[128] - out[126] * (-2.0f32).det_exp()).abs() < 1e-6, "V0 survives the prune");
     }
 
     #[test]
@@ -830,7 +1006,7 @@ mod tests {
         let mut p = param(1.0);
         p.set_target_at_time(0.0, 0.0, 1.0).unwrap();
         p.cancel_and_hold_at_time(1.0, &mut drop).unwrap();
-        let held = (-1.0f64).exp() as f32;
+        let held = (-1.0f64).det_exp() as f32;
         assert_eq!((p.intrinsic_value_at(1.0), p.intrinsic_value_at(5.0)), (held, held));
 
         // NaN input flushes to the default; infinities clamp.

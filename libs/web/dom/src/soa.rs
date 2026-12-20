@@ -1,6 +1,11 @@
 //! Hot per-slot arrays beside the node arena (structure of arrays): each
-//! slot's interned tag atom and its restyle dirty bits, read without touching
-//! the cold `Node`. Also the arena's shrinking after bulk frees.
+//! slot's interned tag atom and its dirty bits, read without touching the
+//! cold `Node`. Also the arena's shrinking after bulk frees.
+//!
+//! A slot's 16 dirty bits hold two independent sets: the low byte is the
+//! restyle bits of [`node_dirty`], the high byte the change journal's
+//! traversal bits of [`node_journal`]. Each set has its own writers and its
+//! own clearing, so neither pass can erase the other's marks.
 //!
 //! Invariant: `tag_atoms.len() == dirty_bits.len() == nodes.len()`; slot 0
 //! and every free slot hold `AtomId::NONE` and no dirty bits.
@@ -31,7 +36,31 @@ pub mod node_dirty {
     pub const DIRTY_PSEUDO: u8 = 1 << 4;
 }
 
+/// The change journal's traversal bits ([`Dom::journal_bits`]), in the high
+/// byte of a slot's dirty bits. A node with a change in its document's open
+/// journal epoch has [`node_journal::OPEN_SELF`], and every shadow-including
+/// ancestor [`node_journal::OPEN_DESCENDANTS`]; sealing an epoch turns its
+/// marks into the `SEALED_*` pair, which accepting it clears. A pass over the
+/// sealed epoch skips clean subtrees while later mutations mark the open pair.
+pub mod node_journal {
+    /// The node changed in the open epoch.
+    pub const OPEN_SELF: u16 = 1 << 8;
+    /// A node below it (through shadow roots to their hosts) changed in the open epoch.
+    pub const OPEN_DESCENDANTS: u16 = 1 << 9;
+    /// The node changed in the sealed epoch.
+    pub const SEALED_SELF: u16 = 1 << 10;
+    /// A node below it changed in the sealed epoch.
+    pub const SEALED_DESCENDANTS: u16 = 1 << 11;
+    pub(crate) const OPEN: u16 = OPEN_SELF | OPEN_DESCENDANTS;
+    pub(crate) const SEALED: u16 = SEALED_SELF | SEALED_DESCENDANTS;
+    /// Every journal bit.
+    pub const MASK: u16 = 0xFF00;
+}
+
 use node_dirty::*;
+
+/// The low byte of a slot's dirty bits: the restyle bits.
+const RESTYLE_MASK: u16 = 0x00FF;
 
 /// A container is sparse when it has room for more than four times what it
 /// holds, past a floor below which shrinking is not worth a reallocation.
@@ -78,14 +107,19 @@ pub(crate) type NodeIdHashBuilder = BuildHasherDefault<NodeIdHasher>;
 pub(crate) struct DomSoa {
     /// The interned tag of each element slot; `AtomId::NONE` elsewhere.
     pub(crate) tag_atoms: Vec<AtomId>,
-    /// The [`node_dirty`] bits of each slot.
-    pub(crate) dirty_bits: Vec<u8>,
+    /// The [`node_dirty`] bits (low byte) and [`node_journal`] bits (high byte) of each slot.
+    pub(crate) dirty_bits: Vec<u16>,
 }
 
 impl DomSoa {
     /// The arrays of an arena holding only slot 0.
     pub(crate) fn new() -> Self {
         Self { tag_atoms: vec![AtomId::NONE], dirty_bits: vec![0] }
+    }
+
+    pub(crate) fn try_reserve(&mut self, additional: usize) -> Result<(), std::collections::TryReserveError> {
+        self.tag_atoms.try_reserve(additional)?;
+        self.dirty_bits.try_reserve(additional)
     }
 
     /// A slot appended to the arena.
@@ -169,7 +203,13 @@ impl Dom {
     /// The [`node_dirty`] bits of a node; 0 for ids that name no live node.
     #[inline]
     pub fn dirty_bits(&self, id: NodeId) -> u8 {
-        self.soa.dirty_bits.get(id.index()).copied().unwrap_or(0)
+        (self.soa.dirty_bits.get(id.index()).copied().unwrap_or(0) & RESTYLE_MASK) as u8
+    }
+
+    /// The [`node_journal`] bits of a node; 0 for ids that name no live node.
+    #[inline]
+    pub fn journal_bits(&self, id: NodeId) -> u16 {
+        self.soa.dirty_bits.get(id.index()).copied().unwrap_or(0) & node_journal::MASK
     }
 
     #[inline]
@@ -182,17 +222,18 @@ impl Dom {
     /// invariant for later marks below it.
     pub fn clear_dirty_bits(&mut self, id: NodeId) {
         if let Some(bits) = self.soa.dirty_bits.get_mut(id.index()) {
-            *bits = 0;
+            *bits &= !RESTYLE_MASK;
         }
     }
 
+    /// Clears every node's [`node_dirty`] bits; the journal bits stay.
     pub fn clear_all_dirty_bits(&mut self) {
-        self.soa.dirty_bits.fill(0);
+        self.soa.dirty_bits.iter_mut().for_each(|b| *b &= !RESTYLE_MASK);
     }
 
     /// The parent, or for a shadow root its host.
     #[inline]
-    fn composed_parent(&self, id: NodeId) -> Option<NodeId> {
+    pub(crate) fn composed_parent(&self, id: NodeId) -> Option<NodeId> {
         let node = self.node(id)?;
         match (node.parent, &node.data) {
             (Some(parent), _) => Some(parent),
@@ -208,16 +249,22 @@ impl Dom {
         if self.node(id).is_none() {
             return;
         }
+        self.mark_up(id, u16::from(bits), u16::from(DIRTY_DESCENDANTS));
+    }
+
+    /// Sets `own` on a live node and `above` up its shadow-including
+    /// ancestors, stopping at the first that has every bit of `above`.
+    pub(crate) fn mark_up(&mut self, id: NodeId, own: u16, above: u16) {
         if let Some(b) = self.soa.dirty_bits.get_mut(id.index()) {
-            *b |= bits;
+            *b |= own;
         }
         let mut at = self.composed_parent(id);
         while let Some(p) = at {
             let Some(b) = self.soa.dirty_bits.get_mut(p.index()) else { break };
-            if *b & DIRTY_DESCENDANTS != 0 {
+            if *b & above == above {
                 break;
             }
-            *b |= DIRTY_DESCENDANTS;
+            *b |= above;
             at = self.composed_parent(p);
         }
     }
@@ -235,6 +282,7 @@ impl Dom {
         }
         let len = self.nodes.len();
         if len < old_len {
+            // Generation history, including retired slots, outlives the cold arena.
             self.soa.truncate(len);
             self.in_doc.truncate(len);
             self.free.retain(|id| id.index() < len);
@@ -251,6 +299,9 @@ impl Dom {
             self.id_index.values_mut().for_each(shrink_vec_if_sparse);
             self.id_index.shrink_to_fit();
         }
+        if is_sparse(self.named_slots.capacity(), self.named_slots.len()) {
+            self.named_slots.shrink_to_fit();
+        }
         if is_sparse(self.manual_slots.capacity(), self.manual_slots.len()) {
             self.manual_slots.retain(|_, v| !v.is_empty());
             self.manual_slots.shrink_to_fit();
@@ -258,6 +309,8 @@ impl Dom {
         if is_sparse(self.manual_slot_of.capacity(), self.manual_slot_of.len()) {
             self.manual_slot_of.shrink_to_fit();
         }
+        self.index.shrink_if_sparse();
+        self.aspects.shrink_if_sparse();
         self.element_snapshots.shrink_if_sparse();
     }
 

@@ -7,12 +7,18 @@ use crate::style::*;
 use crate::values::{LengthOrAuto, LengthPercentage};
 
 /// Serializes a per-layer property's own computed list (CSS Backgrounds 3 §3.1).
-pub(crate) fn list_layers<T>(list: &[T], f: impl Fn(&T) -> String) -> String {
-    list.iter().map(f).collect::<Vec<_>>().join(", ")
+pub(crate) fn list_layers<T>(list: impl IntoIterator<Item = T>, f: impl Fn(T) -> String) -> String {
+    let mut layers = list.into_iter().map(f);
+    let mut out = layers.next().unwrap_or_default();
+    for layer in layers {
+        out.push_str(", ");
+        out.push_str(&layer);
+    }
+    out
 }
 
 pub(crate) fn images(list: &[BackgroundImage]) -> String {
-    if list.is_empty() { "none".into() } else { list.iter().map(image).collect::<Vec<_>>().join(", ") }
+    if list.is_empty() { "none".into() } else { list_layers(list, image) }
 }
 
 pub(crate) fn bg_size(s: &BackgroundSize) -> String {
@@ -44,60 +50,33 @@ pub(crate) fn bg_repeat(r: &BackgroundRepeat) -> String {
 
 /// A mask longhand or the canonical `mask` shorthand.
 pub(crate) fn mask(b: &BoxStyle, m: &MaskStyle, key: &str) -> String {
-    let img_s = || {
-        b.ext
-            .as_ref()
-            .and_then(|e| e.extra(PropId::MaskImage))
-            .map(str::to_owned)
-            .unwrap_or_else(|| images(&m.images))
-    };
-    let orig_s = || {
-        b.ext
-            .as_ref()
-            .and_then(|e| e.extra(PropId::MaskOrigin))
-            .map(str::to_owned)
-            .unwrap_or_else(|| list_layers(&m.origins, |o| keyword(*o)))
-    };
-    let clip_s = || {
-        b.ext
-            .as_ref()
-            .and_then(|e| e.extra(PropId::MaskClip))
-            .map(str::to_owned)
-            .unwrap_or_else(|| list_layers(&m.clips, |c| c.map_or_else(|| "no-clip".into(), keyword)))
-    };
-    let comp_s = || {
-        b.ext
-            .as_ref()
-            .and_then(|e| e.mask_composites_css.as_ref())
-            .map(|v| v.join(", "))
-            .unwrap_or_else(|| list_layers(&m.composites, |c| keyword(*c)))
-    };
-    match key {
-        "mask" => {
-            let mut vals = vec![
-                img_s(),
-                list_layers(&m.positions, position),
-                list_layers(&m.sizes, bg_size),
-                list_layers(&m.repeats, bg_repeat),
-                orig_s(),
-                clip_s(),
-                comp_s(),
-                list_layers(&m.modes, |md| keyword(*md)),
-            ];
-            let border = crate::mask_border::LONGHANDS.iter().zip(crate::mask_border::INITIAL);
-            vals.extend(border.map(|(id, init)| b.ext.as_ref().and_then(|e| e.extra(*id)).unwrap_or(init).to_owned()));
-            let s = crate::mask::rebuild_mask(&vals);
-            if s.is_empty() { img_s() } else { s }
-        }
-        "mask-image" => img_s(),
+    let ext = b.ext.as_deref();
+    let extra = |id| ext.and_then(|e| e.extra(id)).map(str::to_owned);
+    let longhand = |key: &str| match key {
+        "mask-image" => extra(PropId::MaskImage).unwrap_or_else(|| images(&m.images)),
         "mask-size" => list_layers(&m.sizes, bg_size),
         "mask-position" => list_layers(&m.positions, position),
         "mask-repeat" => list_layers(&m.repeats, bg_repeat),
-        "mask-origin" => orig_s(),
-        "mask-clip" => clip_s(),
+        "mask-origin" => extra(PropId::MaskOrigin)
+            .unwrap_or_else(|| list_layers(&m.origins, |o| keyword(*o))),
+        "mask-clip" => extra(PropId::MaskClip)
+            .unwrap_or_else(|| list_layers(&m.clips, |c| c.map_or_else(|| "no-clip".into(), keyword))),
         "mask-mode" => list_layers(&m.modes, |md| keyword(*md)),
-        _ => comp_s(),
+        _ => ext.and_then(|e| e.mask_composites_css.as_ref())
+            .map(|v| v.join(", "))
+            .unwrap_or_else(|| list_layers(&m.composites, |c| keyword(*c))),
+    };
+    if key != "mask" {
+        return longhand(key);
     }
+    let ids = crate::prop_id::shorthand_longhands("mask").unwrap();
+    let (layers, border) = ids.split_at(ids.len() - crate::mask_border::INITIAL.len());
+    let mut values = Vec::with_capacity(ids.len());
+    values.extend(layers.iter().map(|id| longhand(id.name())));
+    values.extend(border.iter().zip(crate::mask_border::INITIAL)
+        .map(|(id, initial)| extra(*id).unwrap_or_else(|| initial.to_owned())));
+    let css = crate::extra_props::rebuild_layers(key, &values);
+    if css.is_empty() { values.remove(0) } else { css }
 }
 
 pub(crate) fn image(i: &BackgroundImage) -> String {
@@ -190,17 +169,25 @@ pub fn basic_shape_css(c: &ClipPath, omit_at: bool) -> String {
     }
 }
 
+/// A shape coordinate, its pixels at six significant digits.
+pub(crate) fn coordinate(v: &LengthPercentage) -> String {
+    match v {
+        LengthPercentage::Px(p) => format!("{}px", crate::cssom_serialize::num(*p)),
+        other => lp_computed(other),
+    }
+}
+
 /// A basic shape in its computed form (CSS Shapes 1 §3.2).
 pub(crate) fn clip_path(c: &ClipPath) -> String {
     match c {
         ClipPath::None => "none".into(),
         ClipPath::Inset { edges, radii } => {
-            let offsets = sides(std::array::from_fn(|s| lp_computed(edges.side(s))));
+            let offsets = sides(std::array::from_fn(|s| coordinate(edges.side(s))));
             if radii.iter().all(|r| *r == LengthPercentage::ZERO) {
                 return format!("inset({offsets})");
             }
             // Corners shorten like sides: top-left, top-right, bottom-right, bottom-left.
-            format!("inset({offsets} round {})", sides(std::array::from_fn(|s| lp_computed(&radii[s]))))
+            format!("inset({offsets} round {})", sides(std::array::from_fn(|s| coordinate(&radii[s]))))
         }
         ClipPath::Circle { r: ShapeRadius::ClosestSide, at } => format!("circle(at {})", position(at)),
         ClipPath::Circle { r, at } => format!("circle({} at {})", shape_radius(r), position(at)),
@@ -211,7 +198,7 @@ pub(crate) fn clip_path(c: &ClipPath) -> String {
             format!("ellipse({} {} at {})", shape_radius(rx), shape_radius(ry), position(at))
         }
         ClipPath::Polygon { even_odd, points } => {
-            let list = points.iter().map(|(x, y)| format!("{} {}", lp_computed(x), lp_computed(y)));
+            let list = points.iter().map(|(x, y)| format!("{} {}", coordinate(x), coordinate(y)));
             let rule = if *even_odd { "evenodd, " } else { "" };
             format!("polygon({rule}{})", list.collect::<Vec<_>>().join(", "))
         }

@@ -17,9 +17,9 @@ use crate::structured_wire::{PortId, WirePayload, WireValue};
 use crate::WakeFn;
 use makepad_web_net::h3::{webtransport, H3Connection, H3Event};
 use makepad_web_net::quic::{QuicEndpoint, TlsClientConfig, TransportParams};
-use makepad_web_net::NetLimits;
+use makepad_web_net::{reachable_addrs, AddressSpace, NetLimits};
 use std::collections::{BTreeSet, HashMap, VecDeque};
-use std::net::{SocketAddr, ToSocketAddrs, UdpSocket};
+use std::net::{SocketAddr, UdpSocket};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex};
@@ -60,6 +60,8 @@ pub(crate) struct Target {
     pub authority: String,
     pub path: String,
     pub origin: String,
+    /// Where the document that connects came from.
+    pub initiator: AddressSpace,
     /// `serverCertificateHashes`: SHA-256 pins of the leaf; empty means Web PKI verification.
     pub hashes: Vec<[u8; 32]>,
 }
@@ -102,7 +104,7 @@ impl Inbox {
     fn push(&self, note: Note) {
         self.notes.lock().unwrap_or_else(|e| e.into_inner()).push_back(note);
         if !self.rung.swap(true, Ordering::AcqRel) {
-            let payload = WirePayload { root: WireValue::Int(0), nodes: Vec::new(), ports: Vec::new() };
+            let payload = WirePayload { root: WireValue::Int(0), nodes: Vec::new(), ports: Vec::new(), stream_ports: 0 };
             self.hub.post(self.port, PortEnvelope::new(payload, String::new()));
         }
     }
@@ -208,6 +210,9 @@ impl WebTransportHost {
         }
     }
 
+    /// Whether script still has a session.
+    pub(crate) fn has_open(&self) -> bool { !self.sessions.is_empty() }
+
     /// Navigation or host drop: close every session and join its thread, each bounded by one
     /// poll interval. Idempotent.
     pub(crate) fn shutdown(&mut self) {
@@ -303,10 +308,10 @@ fn run(target: Target, rx: Receiver<Cmd>, inbox: &Inbox) {
 
 fn resolve(target: &Target) -> Result<SocketAddr, String> {
     let host = target.host.trim_start_matches('[').trim_end_matches(']');
-    (host, target.port)
-        .to_socket_addrs()
-        .map_err(|e| format!("cannot resolve {host}: {e}"))?
-        .next()
+    reachable_addrs(host, target.port, target.initiator)
+        .map_err(|e| format!("cannot connect to {host}: {e}"))?
+        .first()
+        .copied()
         .ok_or_else(|| format!("no address for {host}"))
 }
 

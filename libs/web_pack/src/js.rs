@@ -1,7 +1,8 @@
 //! The platform's web runtime as ONE JavaScript module for a packed app,
 //! taken from the source tree at build time (never a copy kept here): the
-//! wasm bridge, the accessibility tree (`a11y.js`), the browser host (`web.js`) and its WebGL backend
-//! (`web_gl.js`) concatenated with their imports and exports resolved,
+//! wasm bridge, the accessibility tree (`a11y.js`), the browser host (`web.js`), its WebGPU
+//! driver (`web_gpu.js`) and its WebGL backend (`web_gl.js`) concatenated with their imports
+//! and exports resolved,
 //! minus the marked sections the app does not use (`// @section <name>`
 //! ... `// @end <name>` in those files; [`SECTIONS`]), plus the audio
 //! worklet as an inline module and the app's start (`start_app`: fetch the
@@ -9,16 +10,19 @@
 //! otherwise). Not minified: brotli takes the slack, and it stays readable.
 //! [`peer_host_js`] is the same runtime for a peer-shipped app: its start
 //! (`start_peer_app`) takes the wasm's bytes in hand and nothing in it
-//! evaluates strings or reaches the network.
+//! evaluates strings or reaches the network, threaded or not.
 
 use std::path::Path;
 
 /// The platform's JavaScript, in concatenation order (path from the
 /// source root).
-pub const RUNTIME_JS: [&str; 4] = ["libs/wasm_bridge/src/wasm_bridge.js", "platform/src/os/web/a11y.js", "platform/src/os/web/web.js", "platform/src/os/web/web_gl.js"];
+pub const RUNTIME_JS: [&str; 5] = ["libs/wasm_bridge/src/wasm_bridge.js", "platform/src/os/web/a11y.js", "platform/src/os/web/web.js", "platform/src/os/web/web_gpu.js", "platform/src/os/web/web_gl.js"];
 pub const AUDIO_WORKLET_JS: &str = "platform/src/os/web/audio_worklet.js";
-/// The worker a threaded build's threads run in (a module without imports).
+/// The worker a threaded build's threads run in (a classic script: it imports nothing).
 pub const WEB_WORKER_JS: &str = "platform/src/os/web/web_worker.js";
+/// The constant that carries [`WEB_WORKER_JS`] in a runtime that keeps its threads: its
+/// presence is how [`check_exports`] tells threaded glue from single-thread glue.
+const WEB_WORKER_SOURCE: &str = "MAKEPAD_WEB_WORKER_SOURCE";
 
 /// Every marked section of the runtime, by what it serves (the manifest's
 /// list).
@@ -33,51 +37,68 @@ pub const PLAYBACK_JS_STRIPPED: [&str; 13] = [
     "text-input", "clipboard", "file-dialog", "midi", "xr", "websocket", "live-reload", "storage", "crash-upload", "history", "geolocation", "legacy-http", "permissions",
 ];
 
-/// The sections a peer-shipped app's host strips ([`peer_host_js`]): it runs
-/// single-threaded in an opaque-origin sandboxed frame with `connect-src
-/// 'none'`, so threads, MIDI, XR, websockets, live reload, crash uploads,
-/// browser history, geolocation, the legacy XHR path and permission prompts
-/// go. Text input, the clipboard, file dialogs, storage and video playback
-/// stay.
+/// The sections a single-thread peer-shipped app's host strips ([`peer_host_js`]):
+/// it runs on one unshared memory in an opaque-origin sandboxed frame with
+/// `connect-src 'none'`, so threads, MIDI, XR, websockets, live reload, crash
+/// uploads, browser history, geolocation, the legacy XHR path and permission
+/// prompts go. Text input, the clipboard, file dialogs, storage and video
+/// playback stay.
 pub const PEER_HOST_STRIPPED: &[&str] = &[
     "threads", "midi", "xr", "websocket", "live-reload",
     "crash-upload", "history", "geolocation", "legacy-http", "permissions",
 ];
 
-/// What a peer host strips whatever it is asked: the threads (one unshared
-/// memory) and the message bridge's Function-constructor path (`legacy-eval`
-/// in `wasm_bridge.js`; `start_peer_app` imports the bridge from a blob).
-const PEER_HOST_ALWAYS_STRIPPED: [&str; 2] = ["threads", "legacy-eval"];
+/// [`PEER_HOST_STRIPPED`] for a threaded app (one shared memory,
+/// [`wasm_uses_shared_memory`]): its threads stay, their worker and the audio
+/// worklet run from blobs, and the frame must be cross-origin isolated.
+pub const PEER_HOST_THREADED_STRIPPED: &[&str] = &[
+    "midi", "xr", "websocket", "live-reload",
+    "crash-upload", "history", "geolocation", "legacy-http", "permissions",
+];
+
+/// What a peer host strips whatever it is asked: the message bridge's
+/// Function-constructor path (`legacy-eval` in `wasm_bridge.js`;
+/// `start_peer_app` imports the bridge from a blob), wasm-bindgen's threads
+/// and the threads' own HTTP (`fetch` in the worker, which the page's
+/// refusal does not reach).
+const PEER_HOST_ALWAYS_STRIPPED: [&str; 3] = ["legacy-eval", "bindgen", "worker-http"];
 
 /// Removes the sections named in `strip` (`// @section <name>` through
-/// `// @end <name>`, both lines included). Unbalanced markers are an error:
-/// a half-stripped runtime would fail in the browser instead of here.
+/// `// @end <name>`, both lines included, with every section inside). Sections
+/// nest (`bindgen` inside `threads`). Unbalanced markers are an error: a
+/// half-stripped runtime would fail in the browser instead of here.
 pub fn strip_sections(source: &str, strip: &[&str], file: &str) -> Result<String, String> {
     let mut out = String::with_capacity(source.len());
-    let mut skipping: Option<String> = None;
+    // The open sections, innermost last, each with whether it goes.
+    let mut open: Vec<(&str, bool)> = Vec::new();
     for (i, line) in source.lines().enumerate() {
         let t = line.trim();
+        let skipping = open.iter().any(|(_, gone)| *gone);
         if let Some(name) = t.strip_prefix("// @section ") {
             let name = name.trim();
-            if skipping.is_some() {
-                return Err(format!("{file}:{}: section `{name}` starts inside another", i + 1));
-            }
-            if strip.contains(&name) {
-                skipping = Some(name.to_string());
+            let gone = strip.contains(&name);
+            open.push((name, gone));
+            if skipping || gone {
                 continue;
             }
         } else if let Some(name) = t.strip_prefix("// @end ") {
-            if skipping.as_deref() == Some(name.trim()) {
-                skipping = None;
-                continue;
+            let name = name.trim();
+            if let Some(at) = open.iter().rposition(|(open_name, _)| *open_name == name) {
+                if at + 1 != open.len() {
+                    return Err(format!("{file}:{}: section `{name}` ends inside section `{}`", i + 1, open[open.len() - 1].0));
+                }
+                open.pop();
+                if skipping {
+                    continue;
+                }
             }
         }
-        if skipping.is_none() {
+        if !skipping {
             out.push_str(line);
             out.push('\n');
         }
     }
-    if let Some(name) = skipping {
+    if let Some((name, _)) = open.last() {
         return Err(format!("{file}: section `{name}` has no `// @end {name}`"));
     }
     Ok(out)
@@ -135,12 +156,12 @@ pub fn runtime_body(source_root: &Path, stripped: &[&str]) -> Result<String, Str
         js.push_str(&unmodule(&source));
     }
     if !stripped.contains(&"threads") {
-        let worklet = read(AUDIO_WORKLET_JS)?;
+        let worklet = strip_sections(&read(AUDIO_WORKLET_JS)?, stripped, AUDIO_WORKLET_JS)?;
         js.push_str("\n// ---- the audio worklet, loaded from a blob (one file)\n");
         js.push_str(&format!("const MAKEPAD_AUDIO_WORKLET_SOURCE = {};\n", js_string(&worklet)));
-        let worker = read(WEB_WORKER_JS)?;
+        let worker = strip_sections(&read(WEB_WORKER_JS)?, stripped, WEB_WORKER_JS)?;
         js.push_str("\n// ---- the threads' worker, loaded from a blob (threaded builds)\n");
-        js.push_str(&format!("const MAKEPAD_WEB_WORKER_SOURCE = {};\n", js_string(&worker)));
+        js.push_str(&format!("const {WEB_WORKER_SOURCE} = {};\n", js_string(&worker)));
     }
     Ok(js)
 }
@@ -173,9 +194,10 @@ const APP_START: &str = "export async function start_app";
 /// Exports `start_peer_app(wasmBytes, canvas, hostBridge, opts = {})` — zero fetch(),
 /// zero new Function(), zero /api/crash beacons.
 ///
-/// The runtime without the sections in `stripped` (normally [`PEER_HOST_STRIPPED`])
-/// and without [`PEER_HOST_ALWAYS_STRIPPED`]; a `fetch(` the remaining runtime
-/// would call (the network backend's HTTP) is refused before it is tried.
+/// The runtime without the sections in `stripped` ([`PEER_HOST_STRIPPED`] for an app
+/// on one unshared memory, [`PEER_HOST_THREADED_STRIPPED`] for a threaded one) and
+/// without [`PEER_HOST_ALWAYS_STRIPPED`]; a `fetch(` the remaining runtime would call
+/// (the network backend's HTTP) is refused before it is tried.
 pub fn peer_host_js(source_root: &Path, stripped: &[&str]) -> Result<String, String> {
     let mut stripped = stripped.to_vec();
     for name in PEER_HOST_ALWAYS_STRIPPED {
@@ -185,7 +207,7 @@ pub fn peer_host_js(source_root: &Path, stripped: &[&str]) -> Result<String, Str
     }
     let mut js = String::from("// host.js: Makepad's web runtime for a peer-shipped app (packed by makepad-web-pack).\n");
     js.push_str(&runtime_body(source_root, &stripped)?);
-    js.push_str(PEER_START_JS);
+    js.push_str(&strip_sections(PEER_START_JS, &stripped, "peer startup")?);
     Ok(refuse_bare_calls(&js, "fetch(", "makepad_peer_no_network("))
 }
 
@@ -223,6 +245,15 @@ function makepad_peer_no_network(resource) {
     return Promise.reject(new TypeError("makepad: a peer-shipped app has no network (" + String(resource) + ")"));
 }
 
+// Whether this host keeps its threads: their worker and the audio worklet
+// start from blobs, never fetched (`worker-src blob:`).
+let makepad_peer_threads = false;
+// @section threads
+makepad_peer_threads = true;
+globalThis.makepad_audio_worklet_url = URL.createObjectURL(new Blob([MAKEPAD_AUDIO_WORKLET_SOURCE], { type: "text/javascript" }));
+globalThis.makepad_web_worker_url = URL.createObjectURL(new Blob([MAKEPAD_WEB_WORKER_SOURCE], { type: "text/javascript" }));
+// @end threads
+
 // Starts a peer-shipped app. `wasmBytes`: the module (an ArrayBuffer or a typed
 // array, as it came over the data channel), compiled in place. `canvas`: its
 // drawable. `hostBridge`: the MessagePort to the page that hosts it, carrying
@@ -235,13 +266,23 @@ function makepad_peer_no_network(resource) {
 // ("compiling", "starting", "resources"); `opts.onFirstFrame()`: the first frame
 // is up, so the page can fade its loader. The message bridge comes from a
 // blob: module, never the Function constructor, so the frame's CSP needs only
-// `script-src blob: 'wasm-unsafe-eval'` and `worker-src blob:` (the audio worklet).
+// `script-src blob: 'wasm-unsafe-eval'` and `worker-src blob:` (the audio worklet,
+// and a threaded app's workers). A threaded app (one shared memory) needs a host
+// that keeps its threads and a cross-origin isolated frame, which alone can share
+// its memory with workers: without one it throws an error whose `code` is
+// "cross_origin_isolated_required", before anything is compiled.
 export async function start_peer_app(wasmBytes, canvas, hostBridge, opts = {}) {
     opts = opts || {};
     const on_phase = typeof opts.onPhase === "function" ? opts.onPhase : null;
+    if (WasmBridge.parse_wasm_memory_limits(wasmBytes)?.shared) {
+        if (!makepad_peer_threads) throw new Error("a single-thread peer host cannot run a shared-memory wasm module");
+        if (typeof SharedArrayBuffer === "undefined" || globalThis.crossOriginIsolated !== true) {
+            throw Object.assign(new Error("This app needs a cross-origin isolated page (COOP/COEP headers) for multicore WebAssembly."),
+                { code: "cross_origin_isolated_required" });
+        }
+    }
     on_phase?.("compiling");
     const wasm = await WasmBridge.instantiate_wasm_bytes(wasmBytes, { _post_signal: _ => { } }, opts);
-    if (wasm._has_thread_support) throw new Error("a peer-shipped app runs on an unshared wasm memory");
     makepad_crash_reporter.set_wasm(wasm);
     // The panic hook first, as the host's constructor would: the app is made before it.
     wasm.exports.wasm_init_panic_hook();
@@ -280,9 +321,20 @@ pub fn export_references(js: &str) -> Result<std::collections::BTreeSet<String>,
     Ok(names)
 }
 
-/// Check every static glue access against the linked module before writing a
-/// page. Thread-only accesses have already been removed for this profile.
-pub fn check_exports(js: &str, wasm: &[u8]) -> Result<(), String> {
+/// The exports a page's glue reads as globals (`WebAssembly.Global`): a threaded
+/// build's stack pointer and thread-local block, and the flag that makes its
+/// waits spin where it may not block (`__makepad_cannot_block`).
+const GLOBAL_EXPORTS: [&str; 5] = ["__stack_pointer", "__tls_size", "__tls_align", "__tls_base", "__makepad_cannot_block"];
+
+/// What a page's glue relies on in a module: its memories (each imported or
+/// defined, shared or not) and its exports by kind.
+struct ModuleContract {
+    /// `(imported, shared)` for each memory.
+    memories: Vec<(bool, bool)>,
+    exports: std::collections::BTreeMap<String, u8>,
+}
+
+fn module_contract(wasm: &[u8]) -> Result<ModuleContract, String> {
     fn leb(bytes: &[u8], at: &mut usize) -> Result<usize, String> {
         let mut value = 0usize;
         for shift in (0..35).step_by(7) {
@@ -294,37 +346,95 @@ pub fn check_exports(js: &str, wasm: &[u8]) -> Result<(), String> {
         }
         Err("invalid wasm u32".into())
     }
+    fn byte(bytes: &[u8], at: &mut usize) -> Result<u8, String> {
+        let b = *bytes.get(*at).ok_or("truncated wasm export contract")?;
+        *at += 1;
+        Ok(b)
+    }
+    fn name<'a>(bytes: &'a [u8], at: &mut usize) -> Result<&'a str, String> {
+        let len = leb(bytes, at)?;
+        let end = at.checked_add(len).ok_or("invalid wasm name length")?;
+        let name = std::str::from_utf8(bytes.get(*at..end).ok_or("truncated wasm name")?).map_err(|e| e.to_string())?;
+        *at = end;
+        Ok(name)
+    }
+    /// Limits: whether they are shared.
+    fn limits(bytes: &[u8], at: &mut usize) -> Result<bool, String> {
+        let flags = byte(bytes, at)?;
+        leb(bytes, at)?;
+        if flags & 1 != 0 { leb(bytes, at)?; }
+        Ok(flags & 2 != 0)
+    }
     if wasm.get(..8) != Some(b"\0asm\x01\0\0\0") { return Err("invalid wasm header".into()); }
-    let mut exports = std::collections::BTreeMap::new();
+    let mut module = ModuleContract { memories: Vec::new(), exports: Default::default() };
     let mut at = 8;
     while at < wasm.len() {
         let section = wasm[at]; at += 1;
         let size = leb(wasm, &mut at)?;
         let end = at.checked_add(size).filter(|end| *end <= wasm.len()).ok_or("truncated wasm section")?;
-        if section == 5 {
-            let mut p = at;
-            if leb(wasm, &mut p)? != 1 || leb(wasm, &mut p)? & 2 != 0 {
-                return Err("single-thread page requires one unshared wasm memory".into());
-            }
-        }
-        if section == 7 {
-            let bytes = &wasm[at..end];
-            let mut p = 0;
-            for _ in 0..leb(bytes, &mut p)? {
-                let len = leb(bytes, &mut p)?;
-                let name_end = p.checked_add(len).ok_or("invalid export name length")?;
-                let name = std::str::from_utf8(bytes.get(p..name_end).ok_or("truncated export name")?).map_err(|e| e.to_string())?;
-                p = name_end;
-                let kind = *bytes.get(p).ok_or("missing export kind")?; p += 1;
+        let bytes = &wasm[at..end];
+        let mut p = 0;
+        match section {
+            2 => for _ in 0..leb(bytes, &mut p)? {
+                name(bytes, &mut p)?;
+                name(bytes, &mut p)?;
+                match byte(bytes, &mut p)? {
+                    0 => { leb(bytes, &mut p)?; }
+                    1 => { byte(bytes, &mut p)?; limits(bytes, &mut p)?; }
+                    2 => { let shared = limits(bytes, &mut p)?; module.memories.push((true, shared)); }
+                    3 => { byte(bytes, &mut p)?; byte(bytes, &mut p)?; }
+                    4 => { byte(bytes, &mut p)?; leb(bytes, &mut p)?; }
+                    kind => return Err(format!("unknown wasm import kind {kind}")),
+                }
+            },
+            5 => for _ in 0..leb(bytes, &mut p)? {
+                let shared = limits(bytes, &mut p)?;
+                module.memories.push((false, shared));
+            },
+            7 => for _ in 0..leb(bytes, &mut p)? {
+                let export = name(bytes, &mut p)?.to_string();
+                let kind = byte(bytes, &mut p)?;
                 leb(bytes, &mut p)?;
-                exports.insert(name.to_string(), kind);
-            }
+                module.exports.insert(export, kind);
+            },
+            _ => {}
         }
         at = end;
     }
+    Ok(module)
+}
+
+/// Whether a module is a threaded build's: its memory shared (imported as
+/// `env.memory`, or defined). Its peer host keeps its threads
+/// ([`PEER_HOST_THREADED_STRIPPED`]).
+pub fn wasm_uses_shared_memory(wasm: &[u8]) -> Result<bool, String> {
+    Ok(module_contract(wasm)?.memories.iter().any(|&(_, shared)| shared))
+}
+
+/// Check every static glue access against the linked module before writing a
+/// page. Thread-only accesses have already been removed for this profile: glue
+/// without its threads runs one unshared memory; glue with them (the workers'
+/// source) one shared memory the module imports, which the page creates and
+/// hands each worker. The memory the glue reads is the module's export or its
+/// import; the stack pointer, the thread-local block and the wait flag are
+/// globals ([`GLOBAL_EXPORTS`]), the function table a table, the rest functions.
+pub fn check_exports(js: &str, wasm: &[u8]) -> Result<(), String> {
+    let module = module_contract(wasm)?;
+    let threaded = js.contains(WEB_WORKER_SOURCE);
+    let memory_imported = match module.memories[..] {
+        [(imported, false)] if !threaded => imported,
+        [(true, true)] if threaded => true,
+        _ if threaded => return Err("threaded page requires one shared wasm memory, imported (env.memory)".into()),
+        _ => return Err("single-thread page requires one unshared wasm memory".into()),
+    };
     for name in export_references(js)? {
-        let kind = if name == "memory" { 2 } else if name == "__indirect_function_table" { 1 } else { 0 };
-        if exports.get(&name) != Some(&kind) {
+        let kind = match name.as_str() {
+            "memory" => 2,
+            "__indirect_function_table" => 1,
+            name if GLOBAL_EXPORTS.contains(&name) => 3,
+            _ => 0,
+        };
+        if module.exports.get(&name) != Some(&kind) && !(name == "memory" && memory_imported) {
             return Err(format!("packaged glue requires missing wasm export {name} (kind {kind})"));
         }
     }
@@ -454,6 +564,15 @@ mod tests {
         let src = "a\n// @section midi\nmidi()\n// @end midi\nb\n// @section xr\nxr()\n// @end xr\n";
         assert_eq!(strip_sections(src, &["midi"], "t.js").unwrap(), "a\nb\n// @section xr\nxr()\n// @end xr\n");
         assert!(strip_sections("// @section midi\nx\n", &["midi"], "t.js").is_err());
+        assert!(strip_sections("// @section midi\nx\n", &[], "t.js").is_err(), "unbalanced, also when kept");
+        // Sections nest: the outer one goes whole, the inner one alone.
+        let nested = "a\n// @section threads\nt\n// @section bindgen\nb\n// @end bindgen\nu\n// @end threads\nc\n";
+        assert_eq!(strip_sections(nested, &["threads"], "t.js").unwrap(), "a\nc\n");
+        assert_eq!(strip_sections(nested, &["threads", "bindgen"], "t.js").unwrap(), "a\nc\n");
+        assert_eq!(strip_sections(nested, &["bindgen"], "t.js").unwrap(), "a\n// @section threads\nt\nu\n// @end threads\nc\n");
+        assert_eq!(strip_sections(nested, &[], "t.js").unwrap(), nested);
+        let crossed = "// @section a\n// @section b\n// @end a\n// @end b\n";
+        assert!(strip_sections(crossed, &[], "t.js").is_err() && strip_sections(crossed, &["b"], "t.js").is_err(), "crossed sections");
     }
 
     #[test]
@@ -464,10 +583,12 @@ mod tests {
         assert!(!js.contains("app.wasm.br"));
     }
 
-    /// A single-threaded module (one unshared memory) exporting `names`: the
-    /// memory and the function table with their own kinds, the rest as
-    /// functions `() -> ()` (`check_exports` reads only the export section).
-    fn single_thread_module(names: &std::collections::BTreeSet<String>) -> Vec<u8> {
+    /// A module exporting `names` (`check_exports` reads only its imports,
+    /// memories and exports): the function table as a table, those in
+    /// `globals` as globals, the rest as functions `() -> ()`. Single-threaded
+    /// (`shared` false) it defines and exports one unshared memory; threaded it
+    /// imports one shared memory as `env.memory`.
+    fn module(names: &std::collections::BTreeSet<String>, shared: bool, globals: &[&str]) -> Vec<u8> {
         fn leb(mut v: usize, out: &mut Vec<u8>) {
             loop {
                 let b = (v & 127) as u8;
@@ -481,27 +602,52 @@ mod tests {
             leb(body.len(), out);
             out.extend(body);
         }
-        let funcs: Vec<&String> = names.iter().filter(|n| *n != "memory" && *n != "__indirect_function_table").collect();
+        let is_global = |n: &String| globals.contains(&n.as_str());
+        let funcs: Vec<&String> = names.iter().filter(|n| *n != "memory" && *n != "__indirect_function_table" && !is_global(n)).collect();
+        let vars: Vec<&String> = names.iter().filter(|n| is_global(n)).collect();
         let mut wasm = b"\0asm\x01\0\0\0".to_vec();
         section(1, vec![1, 0x60, 0, 0], &mut wasm);
+        if shared {
+            // one import, env.memory: limits with a maximum (1), shared (2), of one page
+            let mut import = vec![1u8, 3];
+            import.extend(b"env");
+            import.push(6);
+            import.extend(b"memory");
+            import.extend([2, 3, 1, 1]);
+            section(2, import, &mut wasm);
+        }
         let mut func_section = Vec::new();
         leb(funcs.len(), &mut func_section);
         func_section.extend(std::iter::repeat(0).take(funcs.len()));
         section(3, func_section, &mut wasm);
         section(4, vec![1, 0x70, 0, 0], &mut wasm);
-        section(5, vec![1, 0, 1], &mut wasm);
+        if !shared {
+            section(5, vec![1, 0, 1], &mut wasm);
+        }
+        let mut global_section = Vec::new();
+        leb(vars.len(), &mut global_section);
+        for _ in &vars {
+            // mutable i32, i32.const 0
+            global_section.extend([0x7f, 1, 0x41, 0, 0x0b]);
+        }
+        section(6, global_section, &mut wasm);
         let mut exports = Vec::new();
-        leb(funcs.len() + 2, &mut exports);
+        leb(funcs.len() + vars.len() + if shared { 1 } else { 2 }, &mut exports);
         let mut export = |name: &str, kind: u8, index: usize| {
             leb(name.len(), &mut exports);
             exports.extend(name.as_bytes());
             exports.push(kind);
             leb(index, &mut exports);
         };
-        export("memory", 2, 0);
+        if !shared {
+            export("memory", 2, 0);
+        }
         export("__indirect_function_table", 1, 0);
         for (i, name) in funcs.iter().enumerate() {
             export(name, 0, i);
+        }
+        for (i, name) in vars.iter().enumerate() {
+            export(name, 3, i);
         }
         section(7, exports, &mut wasm);
         let mut code = Vec::new();
@@ -513,18 +659,27 @@ mod tests {
         wasm
     }
 
+    /// What no peer host may hold, threaded or not: string evaluation, crash
+    /// beacons, any request (XHR, sockets, worker imports) and bare calls of
+    /// `fetch`, `eval` or `Function`.
+    fn assert_offline_host(case: &str, js: &str) {
+        for banned in [
+            "new Function(", "/api/crash", "/$report_error", "sendBeacon", "XMLHttpRequest", "WebSocket(", "importScripts",
+        ] {
+            assert!(!js.contains(banned), "the {case} peer host contains `{banned}`");
+        }
+        for call in ["fetch(", "eval(", "Function("] {
+            assert_eq!(bare_call_offsets(js, call), Vec::<usize>::new(), "the {case} peer host calls `{call}`");
+        }
+    }
+
     #[test]
     fn peer_host_js_has_no_eval_no_crash_beacon_no_fetch() {
         let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
         let js = peer_host_js(&root, PEER_HOST_STRIPPED).unwrap();
-        for banned in [
-            "new Function(", "/api/crash", "/$report_error", "audio_worklet.js", "web_worker.js",
-            "sendBeacon", "XMLHttpRequest", "WebSocket(", "importScripts", "MAKEPAD_WEB_WORKER_SOURCE",
-        ] {
-            assert!(!js.contains(banned), "the peer host contains `{banned}`");
-        }
-        for call in ["fetch(", "eval(", "Function("] {
-            assert_eq!(bare_call_offsets(&js, call), Vec::<usize>::new(), "the peer host calls `{call}`");
+        assert_offline_host("single-thread", &js);
+        for banned in ["audio_worklet.js", "web_worker.js", WEB_WORKER_SOURCE, "@section threads", "makepad_peer_threads = true"] {
+            assert!(!js.contains(banned), "the single-thread peer host contains `{banned}`");
         }
         // One module, one export: the start, which compiles bytes in hand and imports the bridge.
         let exports: Vec<&str> = js.lines().filter(|l| l.starts_with("export ")).collect();
@@ -539,14 +694,53 @@ mod tests {
         // Its glue accesses only static exports a single-threaded module has.
         let names = export_references(&js).unwrap();
         assert!(names.contains("wasm_get_js_message_bridge") && names.contains("wasm_create_app"));
-        check_exports(&js, &single_thread_module(&names)).unwrap();
-        let mut shared = single_thread_module(&names);
+        let single = module(&names, false, &[]);
+        check_exports(&js, &single).unwrap();
+        assert!(!wasm_uses_shared_memory(&single).unwrap());
+        let mut shared = single.clone();
         let memory = shared.windows(4).position(|w| w == [5, 3, 1, 0]).unwrap();
         shared[memory + 3] = 2;
+        assert!(wasm_uses_shared_memory(&shared).unwrap());
         assert!(check_exports(&js, &shared).is_err(), "a shared memory is refused");
+        assert!(check_exports(&js, &module(&names, true, &GLOBAL_EXPORTS)).is_err(), "so is a threaded module");
         // The full runtime keeps its synchronous bridge.
         let all = runtime_body(&root, &[]).unwrap();
         assert!(all.contains("new Function(\"ToWasmMsg\", \"FromWasmMsg\", code)"));
+    }
+
+    /// A threaded peer host keeps its threads, offline: the worker and the
+    /// worklet go in as sources, stripped of their sockets, their HTTP and
+    /// wasm-bindgen, and start from blobs. Its glue pairs with a threaded
+    /// module alone: one imported shared memory, the stack pointer, the
+    /// thread-local block and the wait flag as globals.
+    #[test]
+    fn threaded_peer_host_runs_workers_from_blobs_and_needs_a_shared_memory() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let js = peer_host_js(&root, PEER_HOST_THREADED_STRIPPED).unwrap();
+        assert_offline_host("threaded", &js);
+        assert!(js.contains(&format!("const {WEB_WORKER_SOURCE} = ")) && js.contains("const MAKEPAD_AUDIO_WORKLET_SOURCE = "));
+        assert!(js.contains("makepad_peer_threads = true;") && js.contains("globalThis.makepad_web_worker_url = URL.createObjectURL("));
+        assert!(js.contains("code: \"cross_origin_isolated_required\""), "a frame that cannot share memory is told so");
+        assert!(!js.contains("a peer-shipped app runs on an unshared wasm memory"));
+        for name in ["bindgen", "worker-http", "websocket"] {
+            let worker = strip_sections(&std::fs::read_to_string(root.join(WEB_WORKER_JS)).unwrap(), &[name], WEB_WORKER_JS).unwrap();
+            assert!(worker.len() < std::fs::read_to_string(root.join(WEB_WORKER_JS)).unwrap().len(), "the worker has a `{name}` section");
+        }
+        let names = export_references(&js).unwrap();
+        for name in ["wasm_thread_entrypoint", "__wasm_init_tls", "__stack_pointer", "__tls_size", "__makepad_cannot_block", "wasm_thread_alloc_tls_and_stack"] {
+            assert!(names.contains(name), "the threaded glue reads {name}");
+        }
+        for name in &names {
+            assert!(!name.starts_with("__wbindgen") && !name.starts_with("wasm_web_socket_") && !name.starts_with("wasm_network_ws_"), "stripped glue reads {name}");
+        }
+        let threaded = module(&names, true, &GLOBAL_EXPORTS);
+        assert!(wasm_uses_shared_memory(&threaded).unwrap());
+        check_exports(&js, &threaded).unwrap();
+        assert!(check_exports(&js, &module(&names, false, &GLOBAL_EXPORTS)).is_err(), "an unshared memory is refused");
+        let error = check_exports(&js, &module(&names, true, &[])).unwrap_err();
+        assert!(error.ends_with("(kind 3)"), "a global the glue reads must be a global: {error}");
+        // The full runtime keeps wasm-bindgen's threads; no peer host does.
+        assert!(runtime_body(&root, &[]).unwrap().contains("__wbindgen_start"));
     }
 
     #[test]
@@ -559,6 +753,37 @@ mod tests {
     fn modules_become_one_scope() {
         let src = "import { A,\n  B } from \"./a.js\";\nexport class C {}\nexport function f() {}\nconst x = import(\"y\");\n";
         assert_eq!(unmodule(src), "class C {}\nfunction f() {}\nconst x = import(\"y\");\n");
+    }
+
+    /// Every packed page picks its GPU API by what its module draws (`wasm_gpu_backends`, asked
+    /// with its app: a build without the shader compiler draws its shader pack with WebGPU only
+    /// when every entry has WGSL), what the page asks (`window.makepadWebBackend`) and whether
+    /// the browser rejected its WGSL earlier in the tab session, however it is stripped; a
+    /// module without the export is refused at pack time.
+    #[test]
+    fn every_packed_runtime_picks_its_gpu_by_what_the_module_draws() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        for (case, js) in [
+            ("full", runtime_js(&root, &[], "app")),
+            ("everything stripped", runtime_js(&root, &SECTIONS, "app")),
+            ("playback", runtime_js(&root, &PLAYBACK_JS_STRIPPED, "app")),
+            ("one wasm", one_wasm_js(&root, &PLAYBACK_JS_STRIPPED, "app")),
+            ("peer", peer_host_js(&root, PEER_HOST_STRIPPED)),
+            ("threaded peer", peer_host_js(&root, PEER_HOST_THREADED_STRIPPED)),
+        ] {
+            let js = js.unwrap();
+            assert!(js.contains("drawable: this.gpu_backends_drawn(),"), "{case}");
+            assert!(js.contains("this.exports.wasm_gpu_backends(this.wasm_app)"), "{case}");
+            assert!(js.contains("page_backend: window.makepadWebBackend,"), "{case}");
+            assert!(js.contains("fell_back: makepad_webgpu_fell_back(makepad_session_storage()),"), "{case}");
+            assert!(export_references(&js).unwrap().contains("wasm_gpu_backends"), "{case}");
+        }
+        let js = peer_host_js(&root, PEER_HOST_STRIPPED).unwrap();
+        let mut names = export_references(&js).unwrap();
+        check_exports(&js, &module(&names, false, &[])).unwrap();
+        names.remove("wasm_gpu_backends");
+        let error = check_exports(&js, &module(&names, false, &[])).unwrap_err();
+        assert_eq!(error, "packaged glue requires missing wasm export wasm_gpu_backends (kind 0)");
     }
 
     #[test]
@@ -578,6 +803,7 @@ mod tests {
         for (case, source) in [
             ("playback", runtime_js(&root, &PLAYBACK_JS_STRIPPED, "app")),
             ("peer", peer_host_js(&root, PEER_HOST_STRIPPED)),
+            ("threaded peer", peer_host_js(&root, PEER_HOST_THREADED_STRIPPED)),
             ("text-input", runtime_js(&root, &["text-input"], "app")),
             ("clipboard", runtime_js(&root, &["clipboard"], "app")),
         ] {
@@ -588,6 +814,15 @@ mod tests {
             let output = node.wait_with_output().unwrap();
             assert!(output.status.success(), "{case}: {}", String::from_utf8_lossy(&output.stderr));
         }
+        // The threaded peer host's worker, as its blob holds it: a classic script.
+        let mut stripped = PEER_HOST_THREADED_STRIPPED.to_vec();
+        stripped.extend(PEER_HOST_ALWAYS_STRIPPED);
+        let worker = strip_sections(&std::fs::read_to_string(root.join(WEB_WORKER_JS)).unwrap(), &stripped, WEB_WORKER_JS).unwrap();
+        let mut node = Command::new("node").args(["--input-type=commonjs", "--check"])
+            .stdin(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
+        node.stdin.take().unwrap().write_all(worker.as_bytes()).unwrap();
+        let output = node.wait_with_output().unwrap();
+        assert!(output.status.success(), "peer worker: {}", String::from_utf8_lossy(&output.stderr));
     }
 
     /// A top-level function or constant a section defines is used only

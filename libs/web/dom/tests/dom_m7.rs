@@ -171,6 +171,38 @@ fn is_connected_subtree_root_and_composed_root() {
 }
 
 #[test]
+fn nested_fallback_preserves_order_and_filters_non_slottable_nodes() {
+    let (mut dom, _, html) = document();
+    let host = el(&mut dom, html, "div");
+    let shadow = dom.attach_shadow(host, ShadowMode::Open, false).unwrap();
+    let outer = el(&mut dom, shadow, "slot");
+    let left = text(&mut dom, outer, "left");
+    let inner = el(&mut dom, outer, "slot");
+    dom.set_attr(inner, "name", "inner");
+    let fallback = el(&mut dom, inner, "i");
+    let comment = dom.create_comment("hidden");
+    dom.append_child(outer, comment).unwrap();
+    let right = text(&mut dom, outer, "right");
+    assert_eq!(dom.assigned_nodes(outer, true), [left, fallback, right]);
+    assert_eq!(dom.flat_children(outer), [left, inner, comment, right]);
+    let a = el(&mut dom, host, "b");
+    let b = el(&mut dom, host, "em");
+    assert_eq!(dom.assigned_nodes(outer, true), [a, b]);
+    for n in [a, b] { dom.set_attr(n, "slot", "inner"); }
+    assert!(dom.assigned_nodes(outer, false).is_empty());
+    assert_eq!(dom.assigned_nodes(outer, true), [left, a, b, right]);
+    assert_eq!(dom.flat_children(inner), [a, b]);
+    assert!(dom.assigned_nodes(host, true).is_empty());
+    assert!(dom.has_assigned_nodes(inner));
+    assert!(!dom.has_assigned_nodes(outer));
+    assert_eq!(dom.flat_tree_parent(a), Some(inner));
+    assert_eq!(dom.flat_tree_parent(inner), Some(outer));
+    assert_eq!(dom.flat_tree_parent(shadow), Some(host));
+    dom.set_attr(a, "slot", "missing");
+    assert_eq!(dom.flat_tree_parent(a), Some(host));
+}
+
+#[test]
 fn slot_assignment_named_default_and_flatten() {
     let (mut dom, _, html) = document();
     let host = el(&mut dom, html, "div");
@@ -276,6 +308,65 @@ fn composed_event_path_retargeting_and_closed_shadow_hiding() {
         (html, light, false), (doc, light, false)]);
     assert_eq!(composed_path_for(&path, Some(light)), [light, host, html, doc]);
     assert_eq!(composed_path_for(&path, Some(slot)), [light, slot, shadow, host, html, doc]);
+}
+
+#[test]
+fn nested_slots_retarget_only_on_leaving_the_targets_tree() {
+    let (mut dom, doc, html) = document();
+    let host = el(&mut dom, html, "div");
+    let outer = dom.attach_shadow(host, ShadowMode::Open, false).unwrap();
+    let container = el(&mut dom, outer, "div");
+    let nested = dom.attach_shadow(container, ShadowMode::Closed, false).unwrap();
+    let slot = el(&mut dom, nested, "slot");
+    let target = el(&mut dom, container, "span");
+    let peer = el(&mut dom, nested, "p");
+
+    let short = compute_composed_event_path(&dom, target, false);
+    assert_eq!(short.iter().map(|s| s.node).collect::<Vec<_>>(), [target, slot, nested, container, outer]);
+    assert!(short.iter().all(|s| s.target == target));
+    assert_eq!(composed_path_for(&short, Some(target)), [target, container, outer]);
+
+    let mut event = Event::new("click", false, false);
+    event.composed = true;
+    event.related_target = Some(peer);
+    let (_, path) = EventDispatch::new_composed(&dom, target, &mut event);
+    assert_eq!(path.iter().map(|s| (s.node, s.related_target.unwrap())).collect::<Vec<_>>(),
+        [(target, container), (slot, peer), (nested, peer), (container, container), (outer, container)]);
+    assert!(path.iter().all(|s| s.target == target));
+
+    listen_all(&mut dom, &[doc, host, outer, container, nested, slot, target]);
+    event.related_target = None;
+    let (mut dispatch, _) = EventDispatch::new_composed(&dom, target, &mut event);
+    let mut calls = Vec::new();
+    while let Some(call) = dispatch.next(&mut dom, &mut event) {
+        calls.push(call.listener.0);
+    }
+    assert_eq!(calls, [0, 2, 4, 6, 8, 10, 12, 13, 3]);
+    assert_eq!(event.target, Some(host));
+}
+
+#[test]
+fn listener_snapshot_survives_removals_reinsertion_and_type_changes() {
+    let (mut dom, _, target) = document();
+    let plain = ListenerOptions::default();
+    for id in 0..6 {
+        let once = id == 0 || id == 3;
+        dom.add_event_listener(target, "before", ListenerId(id), ListenerOptions { once, ..plain });
+    }
+    let mut event = Event::new("before", true, false);
+    let mut dispatch = EventDispatch::new(&dom, target, &mut event);
+    assert_eq!(dispatch.next(&mut dom, &mut event).unwrap().listener, ListenerId(0));
+    assert!(!dom.remove_event_listener(target, "before", ListenerId(0), false));
+    dom.remove_event_listener(target, "before", ListenerId(2), false);
+    dom.add_event_listener(target, "before", ListenerId(2), plain);
+    dom.add_event_listener(target, "after", ListenerId(6), plain);
+    event.event_type = "after".to_string();
+    let mut calls = Vec::new();
+    while let Some(call) = dispatch.next(&mut dom, &mut event) {
+        calls.push(call.listener.0);
+    }
+    assert_eq!(calls, [1, 3, 4, 5]);
+    assert_eq!(dom.listener_ids(target), [1, 4, 5, 2, 6].map(ListenerId));
 }
 
 #[test]
@@ -422,6 +513,33 @@ fn normalize_merges_and_prunes_text_nodes_with_mutations() {
     assert!(records.iter().any(|r| r.kind == MutationKind::CharacterData && r.target == t1));
     assert!(records.iter().any(|r| r.kind == MutationKind::ChildList && r.target == div && r.removed_nodes == [t3]));
     assert!(records.iter().any(|r| r.kind == MutationKind::ChildList && r.target == span && r.removed_nodes == [t4]));
+}
+
+#[test]
+fn document_listener_roots_follow_hosts_and_template_contents() {
+    let (mut dom, doc, html) = document();
+    let host = el(&mut dom, html, "div");
+    let shadow = dom.attach_shadow(host, ShadowMode::Closed, false).unwrap();
+    let template = el(&mut dom, shadow, "template");
+    let content = dom.template_content(template).unwrap();
+    let target = el(&mut dom, content, "p");
+    for (node, id) in [(shadow, 1), (target, 2), (target, 3)] {
+        dom.add_event_listener(node, "click", ListenerId(id), ListenerOptions::default());
+    }
+    let other = dom.create_document();
+    for root in [doc, other] {
+        let ids = |dom: &Dom| {
+            let mut ids: Vec<_> = dom.listeners_in_document(root).map(|id| id.0).collect();
+            ids.sort_unstable();
+            ids
+        };
+        assert_eq!(ids(&dom), [1, 2, 3]);
+        dom.refresh_in_document_cache(root);
+        assert_eq!(ids(&dom), [1, 2, 3]);
+        dom.detach(host);
+        assert!(ids(&dom).is_empty());
+        dom.append_child(other, host).unwrap();
+    }
 }
 
 #[test]

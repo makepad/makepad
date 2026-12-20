@@ -18,14 +18,14 @@ impl<'a> Builder<'a> {
         if let Some(replacement) = self.content_replacement(style) {
             return Some(element_node(b.id, tag, self.cx.pictures.used_style(style), vec![], replacement, None));
         }
-        let text = self.content_text(&style.box_style.content).unwrap_or_default();
+        let text = self.content_text(&style.box_style.misc.content).unwrap_or_default();
         // A scroll button lays out as a `<button>` does: a native face unless `appearance: none`
         // drops it or its display asks for its contents as boxes.
-        let structured = style.box_style.appearance_none || matches!(style.box_style.display,
+        let structured = style.box_style.paint.appearance_none || matches!(style.box_style.display,
             Display::Contents | Display::Grid | Display::InlineGrid | Display::Flex | Display::InlineFlex);
         if matches!(b.target, CarouselTarget::ScrollButton { .. }) && !structured {
             let form = makepad_web_types::FormControlKind::Button { label: crate::form_build::collapsed(&text), pressed: false };
-            let replacement = Replacement { form: Some(form), ..Replacement::default() };
+            let replacement = Replacement { content: Some(makepad_web_layout::PaintContent::Form(form.into())), ..Replacement::default() };
             return Some(element_node(b.id, tag, self.cx.pictures.used_style(style), vec![], replacement, None));
         }
         // Flattening display:contents removes the marker's element box. Its text fragment

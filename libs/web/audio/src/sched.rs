@@ -3,7 +3,7 @@
 //! A frame `k` (context time `k / sampleRate`) plays when `start <= k < stop`. A source that plays
 //! for part of a quantum is actively processing for that quantum (W3C §AudioNode lifetime).
 
-use crate::{AudioError, RENDER_QUANTUM_FRAMES};
+use crate::Refusal;
 
 /// A context time in frames. `n / sampleRate` rarely round-trips exactly, so a time within a
 /// millionth of a frame of an integer frame is that frame.
@@ -39,23 +39,23 @@ pub(crate) struct Schedule {
 }
 
 impl Schedule {
-    pub(crate) fn start(&mut self, when: f64, node: &str) -> Result<(), AudioError> {
+    pub(crate) fn start(&mut self, when: f64) -> Result<(), Refusal> {
         if !when.is_finite() || when < 0.0 {
-            return Err(AudioError::Range(format!("{node}.start time must be >= 0")));
+            return Err(Refusal::Range("start time must be >= 0"));
         }
         if self.start.is_some() {
-            return Err(AudioError::InvalidState(format!("{node} cannot be started more than once")));
+            return Err(Refusal::InvalidState("a source cannot be started more than once"));
         }
         self.start = Some(when);
         Ok(())
     }
 
-    pub(crate) fn stop(&mut self, when: f64) -> Result<(), AudioError> {
+    pub(crate) fn stop(&mut self, when: f64) -> Result<(), Refusal> {
         if !when.is_finite() || when < 0.0 {
-            return Err(AudioError::Range("stop time must be >= 0".into()));
+            return Err(Refusal::Range("stop time must be >= 0"));
         }
         if self.start.is_none() {
-            return Err(AudioError::InvalidState("cannot call stop() before start()".into()));
+            return Err(Refusal::InvalidState("cannot call stop() before start()"));
         }
         self.stop = Some(when);
         Ok(())
@@ -72,14 +72,14 @@ impl Schedule {
 
     /// The frames of the quantum at `frame` the schedule allows, or `None` when nothing plays
     /// in it. A stop time at or before the start time ends the source once its start arrives.
-    pub(crate) fn window(&mut self, frame: u64, sample_rate: f64) -> Option<Window> {
+    pub(crate) fn window(&mut self, frame: u64, sample_rate: f64, frames: usize) -> Option<Window> {
         self.playing = false;
         let start = self.start?;
         if self.ended {
             return None;
         }
         let q0 = frame as f64;
-        let q1 = q0 + RENDER_QUANTUM_FRAMES as f64;
+        let q1 = q0 + frames as f64;
         let start_f = time_to_frame(start, sample_rate);
         let first_abs = start_f.ceil().max(q0);
         let stop_f = self.stop.map(|s| time_to_frame(s, sample_rate));
@@ -116,29 +116,29 @@ mod tests {
         let sr = 48_000.0;
         let mut s = Schedule::default();
         assert!(s.stop(0.0).is_err(), "stop before start");
-        s.start(10.0 / sr, "Source").unwrap();
+        s.start(10.0 / sr).unwrap();
         s.stop(300.0 / sr).unwrap();
-        assert!(s.start(0.0, "Source").is_err(), "start twice");
-        let w = s.window(0, sr).unwrap();
+        assert!(s.start(0.0).is_err(), "start twice");
+        let w = s.window(0, sr, 128).unwrap();
         assert_eq!((w.first, w.end, w.lead, w.stops), (10, 128, Some(0.0), false));
         assert!(!s.finish_quantum(true, w.stops));
-        let w = s.window(256, sr).unwrap();
+        let w = s.window(256, sr, 128).unwrap();
         assert_eq!((w.first, w.end, w.lead, w.stops), (0, 44, None, true));
         assert!(s.finish_quantum(true, w.stops), "the stop quantum fires ended");
-        assert!(s.window(384, sr).is_none() && !s.is_active_or_pending());
+        assert!(s.window(384, sr, 128).is_none() && !s.is_active_or_pending());
 
         let mut s = Schedule::default();
-        s.start(33.1 / 32768.0, "Source").unwrap();
-        let w = s.window(0, 32768.0).unwrap();
+        s.start(33.1 / 32768.0).unwrap();
+        let w = s.window(0, 32768.0, 128).unwrap();
         assert_eq!(w.first, 34);
         assert!((w.lead.unwrap() - 0.9).abs() < 1e-9);
 
         // Stop before start: nothing plays, and the source ends once its start arrives.
         let mut s = Schedule::default();
-        s.start(200.0 / sr, "Source").unwrap();
+        s.start(200.0 / sr).unwrap();
         s.stop(31.0 / sr).unwrap();
-        assert!(s.window(0, sr).is_none());
-        assert_eq!(s.window(128, sr).map(|w| (w.first, w.end)), Some((0, 0)));
+        assert!(s.window(0, sr, 128).is_none());
+        assert_eq!(s.window(128, sr, 128).map(|w| (w.first, w.end)), Some((0, 0)));
         assert!(s.ended);
     }
 }

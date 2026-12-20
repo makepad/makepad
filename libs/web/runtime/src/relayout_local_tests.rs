@@ -7,7 +7,6 @@ use crate::{PageSession, RuntimeConfig};
 use makepad_web_dom::NodeId;
 use makepad_web_layout::{LineItem, PaintNode, PaintableTree};
 use makepad_web_types::{FixedTextMeasurer, FontSpec, PageCommand, Size};
-use std::sync::Arc;
 use std::time::Duration;
 
 const TOC: &str = "<!doctype html><style>body{margin:0} #intro{color:#123456} .t.active{font-weight:bold} .t.wide{letter-spacing:20px}</style>\
@@ -25,22 +24,38 @@ fn canon(tree: &PaintableTree) -> Vec<(PaintNode, Vec<FontSpec>)> {
     tree.nodes.iter().map(|n| {
         let mut n = n.clone();
         let mut fonts = Vec::new();
-        let frags = n.marker.iter_mut().chain(n.lines.iter_mut().flat_map(|l| &mut l.items)
+        let mut marker = n.marker().cloned();
+        let frags = marker.as_mut().into_iter().chain(n.lines.iter_mut().flat_map(|l| &mut l.items)
             .filter_map(|i| if let LineItem::Text(t) = i { Some(t) } else { None }));
         for t in frags {
             fonts.push(tree.font_table[t.font_id as usize].clone());
             t.font_id = 0;
         }
+        if let Some(m) = marker { n.edit_rare(|r| r.marker = Some(m)); }
         (n, fonts)
     }).collect()
 }
 
+fn frame_pixels(p: &mut PageSession) -> Vec<u8> {
+    p.host.build_frame_display_list();
+    makepad_web_paint::rasterize_display_list(p.display_list().unwrap(), &Default::default()).rgba
+}
+
+fn assert_full_pixels(p: &PageSession, current: &[u8], what: &str) {
+    let tree = p.paint_tree();
+    let list = makepad_web_paint::build_display_list(tree, tree.viewport);
+    let full = makepad_web_paint::rasterize_display_list(&list, &Default::default());
+    assert!(full.rgba == current, "{what}: incremental pixels differ from the full frame");
+}
+
 /// Asserts that the laid-out tree equals what a full layout of the same styles gives.
 fn assert_matches_full_layout(p: &mut PageSession, what: &str) {
+    let pixels = frame_pixels(p);
     let spliced = canon(p.paint_tree());
     let content_size = p.paint_tree().content_size;
-    p.host.dirty.layout = true;
+    p.invalidate_render_tree();
     p.host.flush_layout(&mut FixedTextMeasurer);
+    assert_full_pixels(p, &pixels, what);
     let full = canon(p.paint_tree());
     assert_eq!(spliced.len(), full.len(), "{what}: box count");
     for (i, (a, b)) in spliced.iter().zip(&full).enumerate() {
@@ -54,24 +69,293 @@ fn set_class(p: &mut PageSession, node: NodeId, class: &str) {
     p.advance_time(Duration::ZERO, true, &mut FixedTextMeasurer);
 }
 
-/// What full passes would replace: an unrelated element's computed style and its box's style.
-struct Witness {
-    node: NodeId,
-    inherited: Arc<makepad_web_css::InheritedStyle>,
-    boxed: Arc<makepad_web_css::ComputedStyle>,
+#[test]
+fn ordinary_scroll_button_classes_keep_progress_updates_local() {
+    let mut p = page(&format!("<!doctype html><style>
+        .player-scroll-button{{color:red}} #bar{{height:5px;background:blue}} #bar.active{{background:green}}
+        </style><div class=player-scroll-button></div><div id=bar></div>{}", "<div></div>".repeat(100)));
+    let bar = by_id(&p, "bar");
+    let start = start_work(&mut p);
+    for class in ["active", "", "active", "", "active"] {
+        set_class(&mut p, bar, class);
+    }
+    assert_work(&mut p, start, 5, 0, "progress bar color changes");
+    assert_matches_full_layout(&mut p, "progress bar with ordinary scroll buttons");
 }
 
-impl Witness {
-    fn of(p: &PageSession, node: NodeId) -> Self {
-        let boxed = p.paint_tree().find(layout_id(node)).expect("a box").style.clone();
-        Witness { node, inherited: p.host.styles.elements[&node].inherited.clone(), boxed }
+#[test]
+fn moving_an_absolute_progress_overlay_reuses_layout_while_its_ink_fits() {
+    let mut p = page("<!doctype html><style>
+        body{margin:0} #track{position:relative;width:180px;height:7px;left:8.25px}
+        #bar{position:absolute;left:0;bottom:0;width:100%;height:100%;background:red;transform:scaleX(.25);transform-origin:0 0}
+        #bar.a{left:10.3px} #bar.b{left:51.49px} #bar.c{left:150px}
+        </style><div id=track><div id=bar></div></div>");
+    let bar = by_id(&p, "bar");
+    let track = layout_id(by_id(&p, "track"));
+    let start = start_work(&mut p);
+    set_class(&mut p, bar, "a");
+    set_class(&mut p, bar, "b");
+    assert_work(&mut p, start, 2, 0, "moves within the track");
+    assert_eq!(p.paint_tree().find(layout_id(bar)).unwrap().border_box.x, 8.25 + 51.49);
+    assert_matches_full_layout(&mut p, "moving a fractionally positioned layer");
+    set_class(&mut p, bar, "c");
+    assert_eq!(p.paint_tree().find(track).unwrap().overflow_rect.width, 195.);
+    assert_matches_full_layout(&mut p, "the layer extends the scroll range");
+}
+
+#[test]
+fn local_box_updates_and_hidden_descendants_keep_unrelated_fragments_reusable() {
+    let mut p = page("<!doctype html><style>
+        main{position:relative;width:120px;height:40px}
+        #fill{position:absolute;left:2px;top:3px;width:50px;height:10px;background:red}
+        #fill.wide{width:80px} aside{display:flow-root} article{height:20px}
+        </style><main><div id=fill></div></main><section hidden><div id=child></div></section>
+        <aside id=stable><article>untouched</article></aside>");
+    let [fill, child, stable] = ["fill", "child", "stable"].map(|id| by_id(&p, id));
+    let before = p.host.page.work.boxes_laid_out;
+    set_class(&mut p, fill, "wide");
+    assert_eq!(p.host.page.work.boxes_laid_out, before);
+    assert_eq!(p.paint_tree().find(layout_id(fill)).unwrap().border_box.width, 80.);
+    p.host.page.note_layout_changes(std::iter::once(child));
+    assert!(p.host.run_layout(false, &mut FixedTextMeasurer).is_none());
+    let cache = &p.host.page.layout_reuse.as_ref().unwrap().cache;
+    assert!(cache.reused(layout_id(stable)));
+    assert_eq!(p.paint_tree().find(layout_id(fill)).unwrap().border_box.width, 80.);
+    assert_matches_full_layout(&mut p, "fragment after a local positioned box changed");
+}
+
+#[test]
+fn replacing_a_positioned_subtree_retires_only_its_own_fragments() {
+    let mut p = page("<!doctype html><style>
+        main{position:relative;width:200px;height:60px}
+        #layer{position:absolute;left:2px;top:3px;width:62px;height:42px}
+        #layer.wide{width:120px} #cut{position:absolute;right:5px;top:3px;width:10px;height:10px}
+        #child,aside{display:flow-root} #child::before{display:block;content:'X'}
+        </style><main><div id=layer><div id=child>one two three</div><div id=cut></div></div></main>
+        <aside id=stable>untouched</aside>");
+    let [layer, child, stable] = ["layer", "child", "stable"].map(|id| by_id(&p, id));
+    assert!(p.host.page.layout_reuse.as_ref().unwrap().cache.contains(layout_id(child)));
+    let before = p.host.page.work.boxes_laid_out;
+    set_class(&mut p, layer, "wide");
+    assert_eq!(p.host.page.work.boxes_laid_out, before);
+    assert!(!p.host.page.layout_reuse.as_ref().unwrap().cache.contains(layout_id(child)));
+    assert_eq!(p.paint_tree().find(layout_id(layer)).unwrap().border_box.width, 120.);
+    assert!(p.host.run_layout(false, &mut FixedTextMeasurer).is_none());
+    assert!(p.host.page.layout_reuse.as_ref().unwrap().cache.reused(layout_id(stable)));
+    assert_matches_full_layout(&mut p, "text and positioned descendants after overlay replacement");
+}
+
+#[test]
+fn media_dimensions_update_hints_without_replacing_an_unchanged_picture() {
+    let mut p = page("<!doctype html><style>
+        main{position:relative;display:flex;width:240px;aspect-ratio:16/9}
+        main>*{position:absolute;inset:0;width:100%;height:100%}
+        video[width='201']+img{opacity:.5}
+        </style><main><video id=v></video><img id=i></main>
+        <video id=natural width=20 height=25></video><img id=photo width=14 height=16>");
+    let [v, i, video, photo] = ["v", "i", "natural", "photo"].map(|id| by_id(&p, id));
+    let before = p.render_work().boxes_laid_out;
+    for width in ["200", "201", "202"] {
+        for n in [v, i] {
+            p.host.page.dom.set_attr(n, "width", width);
+            p.host.page.dom.set_attr(n, "height", width);
+        }
+        p.host.ensure_layout_for_js();
+        for n in [v, i] {
+            let r = p.paint_tree().find(layout_id(n)).unwrap().border_box;
+            assert_eq!((r.width, r.height), (240., 135.));
+        }
+        assert_eq!(p.host.styles.elements[&i].box_style.fx.opacity, if width == "201" { 0.5 } else { 1. });
+        assert_eq!(p.render_work().boxes_laid_out, before);
     }
-    fn restyled(&self, p: &PageSession) -> bool {
-        !Arc::ptr_eq(&p.host.styles.elements[&self.node].inherited, &self.inherited)
+    for n in [video, photo] {
+        p.host.page.dom.set_attr(n, "width", "111");
+        p.host.page.dom.set_attr(n, "height", "66");
+        p.host.ensure_layout_for_js();
+        let r = p.paint_tree().find(layout_id(n)).unwrap().border_box;
+        assert_eq!((r.width, r.height), (111., 66.));
     }
-    fn relaid_out(&self, p: &PageSession) -> bool {
-        !Arc::ptr_eq(&p.paint_tree().find(layout_id(self.node)).expect("a box").style, &self.boxed)
-    }
+    assert_clean_cascade_and_rects(&mut p);
+}
+
+#[test]
+fn hidden_children_answer_scroll_size_while_visible_siblings_wait_for_layout() {
+    use crate::page::frame_view::tests::{load, run};
+    let mut p = load("<!doctype html><style>
+        body{margin:0} #list{height:30px} #items{display:none} #items>div{height:22px;width:50px}
+        </style><main id=list></main><section id=items></section>");
+    run(&mut p, "document.body.offsetHeight");
+    let start = p.render_work().boxes_laid_out;
+    let mut events = Vec::new();
+    p.eval_command(1, "
+        const sizes=[];
+        for(let i=0;i<5;i++){
+            list.style.height=(50+i)+'px';
+            const row=document.createElement('div');
+            items.appendChild(row);
+            sizes.push(row.scrollHeight, row.scrollWidth);
+        }
+        sizes.join(',')", &mut events);
+    assert!(events.iter().any(|e| matches!(e, crate::RuntimeEvent::Page(
+        makepad_web_types::PageEvent::EvalResult { ok: true, value, .. }) if value == "0,0,0,0,0,0,0,0,0,0")), "{events:?}");
+    assert_eq!(p.render_work().boxes_laid_out, start);
+    assert_eq!(run(&mut p, "items.style.display='block';[list.offsetHeight,items.lastChild.scrollHeight,items.firstChild.scrollWidth].join(',')"), "54,22,50");
+    assert_matches_full_layout(&mut p, "revealed after size reads");
+}
+
+#[test]
+fn a_scroll_size_read_can_reveal_a_box_through_a_container_query() {
+    use crate::page::frame_view::tests::{load, run};
+    let mut p = load("<!doctype html><style>
+        main{container-type:inline-size;width:100px} section{display:none} div{height:29px}
+        @container (width > 200px){section{display:block}}
+        </style><main id=box><section><div id=kid></div></section></main>");
+    assert_eq!(run(&mut p, "kid.scrollHeight"), "0");
+    assert_eq!(run(&mut p, "box.style.width='250px';kid.scrollHeight"), "29");
+}
+
+#[test]
+fn outer_box_reads_defer_layout_inside_positioned_controls() {
+    let html = format!("<!doctype html><style>
+        #player{{position:relative;width:320px;height:180px;border:2px solid;padding:4px;overflow:hidden}}
+        #controls{{position:absolute;bottom:0;left:0;width:100%;height:28px}}
+        #label{{display:block;width:40px;height:12px;background:blue}}
+        </style><div id=player><div id=controls><span id=label></span></div></div>{}", "<div></div>".repeat(100));
+    let mut p = PageSession::new(Size::new(900., 300.), RuntimeConfig::default());
+    p.handle_command(PageCommand::LoadHtml { base_url: "https://t.test/".into(), html }, &mut FixedTextMeasurer);
+    p.advance_time(Duration::from_millis(16), true, &mut FixedTextMeasurer);
+    let start = start_work(&mut p);
+    let mut events = Vec::new();
+    p.eval_command(1, "
+        const player = document.getElementById('player'), label = document.getElementById('label');
+        let sizes = [];
+        for (const width of [60, 70, 400]) {
+            label.style.width = width + 'px';
+            sizes.push(getComputedStyle(player).display, player.offsetWidth, player.offsetHeight,
+                player.clientWidth, player.clientHeight);
+        }
+        sizes.join(',')", &mut events);
+    let expected = ["block,332,192,328,188"; 3].join(",");
+    assert!(events.iter().any(|e| matches!(e, crate::RuntimeEvent::Page(
+        makepad_web_types::PageEvent::EvalResult { ok: true, value, .. }) if value == &expected)), "{events:?}");
+    assert_work(&mut p, start, 8, 0, "outer sizes stay independent of the controls");
+    events.clear();
+    p.eval_command(2, "[player.scrollWidth, label.offsetWidth].join(',')", &mut events);
+    assert!(events.iter().any(|e| matches!(e, crate::RuntimeEvent::Page(
+        makepad_web_types::PageEvent::EvalResult { ok: true, value, .. }) if value == "400,400")), "{events:?}");
+    assert_matches_full_layout(&mut p, "scroll size flushes pending controls");
+}
+
+#[test]
+fn outer_box_reads_defer_direct_and_nested_overlay_changes_with_unrelated_queries() {
+    let html = "<!doctype html><style>
+        #panel{position:relative;width:320px;overflow:hidden}
+        #row{position:relative;height:60px}
+        #bar{position:absolute;top:0;left:0;width:30px;height:2px}
+        #side{container-type:inline-size;width:120px}
+        @container (width > 160px){#text{display:none}}
+        </style><div id=panel><div id=row><div id=bar></div></div></div><div id=side><div id=text></div></div>";
+    let mut p = PageSession::new(Size::new(700., 300.), RuntimeConfig::default());
+    p.handle_command(PageCommand::LoadHtml { base_url: "https://t.test/".into(), html: html.into() }, &mut FixedTextMeasurer);
+    p.advance_time(Duration::from_millis(16), true, &mut FixedTextMeasurer);
+    let start = start_work(&mut p);
+    let mut events = Vec::new();
+    p.eval_command(1, "
+        const sizes = [];
+        for (const w of [120, 400, 220]) {
+            bar.style.width = w+'px';
+            sizes.push(row.offsetWidth, getComputedStyle(panel).display, panel.clientHeight);
+        }
+        sizes.join(',')", &mut events);
+    let expected = ["320,block,60"; 3].join(",");
+    assert!(events.iter().any(|e| matches!(e, crate::RuntimeEvent::Page(
+        makepad_web_types::PageEvent::EvalResult { ok: true, value, .. }) if value == &expected)), "{events:?}");
+    assert_work(&mut p, start, 8, 0, "an overlay cannot size its parent or grandparent");
+    events.clear();
+    p.eval_command(2, "
+        const first = getComputedStyle(text).display;
+        side.style.width='200px';
+        [first,getComputedStyle(text).display,bar.offsetWidth].join(',')", &mut events);
+    assert!(events.iter().any(|e| matches!(e, crate::RuntimeEvent::Page(
+        makepad_web_types::PageEvent::EvalResult { ok: true, value, .. }) if value == "block,none,220")), "{events:?}");
+    assert_matches_full_layout(&mut p, "size queries still observe the changed container");
+}
+
+#[test]
+fn outer_box_reads_resolve_scroll_state_queries_after_an_overlay_moves() {
+    use crate::page::frame_view::tests::{load, run};
+    let mut p = load("<!doctype html><style>
+        main{height:40px;width:160px;overflow:auto;scrollbar-width:none;container-type:scroll-state}
+        section{position:relative} #row{height:8px} #layer{position:absolute;top:0;width:10px;height:8px}
+        @container scroll-state(scrollable: block-end){#row{height:20px}}
+        </style><main><section id=panel><div id=row></div><div id=layer></div></section></main>");
+    assert_eq!(run(&mut p, "panel.offsetHeight"), "8");
+    assert_eq!(run(&mut p, "layer.style.height='80px';panel.offsetHeight"), "20");
+    assert_eq!(run(&mut p, "layer.style.height='8px';panel.clientHeight"), "8");
+}
+
+#[test]
+fn outer_box_reads_account_for_conditional_scrollbar_gutters() {
+    let html = "<!doctype html><style>
+        #wrap{position:relative;width:200px;height:100px;overflow:auto;scrollbar-width:thin}
+        #child{position:absolute;top:0;left:0;width:5px;height:20px}
+        </style><div id=wrap><div id=child></div></div>";
+    let mut p = PageSession::new(Size::new(700., 300.), RuntimeConfig::default());
+    p.handle_command(PageCommand::LoadHtml { base_url: "https://t.test/".into(), html: html.into() }, &mut FixedTextMeasurer);
+    let mut events = Vec::new();
+    p.eval_command(1, "
+        const widths = [wrap.clientWidth];
+        child.style.height='140px';
+        widths.push(wrap.clientWidth);
+        child.style.height='20px';
+        widths.push(wrap.clientWidth);
+        widths.join(',')", &mut events);
+    assert!(events.iter().any(|e| matches!(e, crate::RuntimeEvent::Page(
+        makepad_web_types::PageEvent::EvalResult { ok: true, value, .. }) if value == "200,194,200")), "{events:?}");
+    assert_matches_full_layout(&mut p, "the auto scrollbar disappears");
+}
+
+#[test]
+fn outer_box_reads_flush_flow_and_position_changes() {
+    let html = "<!doctype html><style>
+        #player{position:relative;width:320px} #controls{position:absolute} #label{height:20px}
+        #caption{height:10px}
+        </style><div id=player><div id=controls><div id=label></div></div><div id=caption></div></div>";
+    let mut p = PageSession::new(Size::new(900., 300.), RuntimeConfig::default());
+    p.handle_command(PageCommand::LoadHtml { base_url: "https://t.test/".into(), html: html.into() }, &mut FixedTextMeasurer);
+    p.advance_time(Duration::from_millis(16), true, &mut FixedTextMeasurer);
+    let mut events = Vec::new();
+    p.eval_command(1, "
+        const player = document.getElementById('player'), label = document.getElementById('label');
+        const controls = label.parentElement, sizes = [];
+        label.style.height = '35px';
+        sizes.push(player.clientHeight);
+        document.getElementById('caption').style.height = '22px';
+        sizes.push(player.clientHeight, label.getBoundingClientRect().height);
+        controls.style.position = 'relative';
+        sizes.push(player.offsetHeight);
+        label.style.height = '12px';
+        sizes.push(player.clientHeight);
+        sizes.join(',')", &mut events);
+    assert!(events.iter().any(|e| matches!(e, crate::RuntimeEvent::Page(
+        makepad_web_types::PageEvent::EvalResult { ok: true, value, .. }) if value == "10,22,35,57,34")), "{events:?}");
+    assert_matches_full_layout(&mut p, "mixed flow and positioned changes");
+}
+
+/// Count style updates across submitted frames and layout work including abandoned attempts.
+fn start_work(p: &mut PageSession) -> usize {
+    p.devtools_start_perf_recording();
+    p.host.sub.devtools.frame_accum.style_dirty_count = 0;
+    p.render_work().boxes_laid_out
+}
+
+fn assert_work(p: &mut PageSession, start: usize, style_budget: u32, box_budget: usize, what: &str) {
+    let trace = p.devtools_stop_perf_recording();
+    let styled = p.host.sub.devtools.frame_accum.style_dirty_count
+        + trace.frames.iter().map(|frame| frame.style_dirty_count).sum::<u32>();
+    let boxes = p.render_work().boxes_laid_out - start;
+    assert!(styled <= style_budget && boxes <= box_budget,
+        "{what}: styled {styled} (budget {style_budget}), laid out {boxes} boxes (budget {box_budget})");
 }
 
 fn weights(p: &PageSession, node: NodeId) -> Vec<u16> {
@@ -96,18 +380,17 @@ fn line_count(p: &PageSession, node: NodeId) -> usize {
 #[test]
 fn toc_bold_class_toggle_matches_full_layout_bit_for_bit() {
     let mut p = toc("");
-    let (a2, intro) = (by_id(&p, "a2"), by_id(&p, "intro"));
+    let a2 = by_id(&p, "a2");
     assert_eq!(weights(&p, a2), vec![400], "regular before");
     for round in 0..2 {
         for (class, weight) in [("t active", 700), ("t", 400)] {
             // Taken after the last comparison's full layout.
-            let witness = Witness::of(&p, intro);
+            let work = start_work(&mut p);
             let fonts = p.paint_tree().font_table.len();
             set_class(&mut p, a2, class);
             assert!(p.paint_tree().font_table.len() <= fonts + 1, "a splice adds at most the one new font");
             assert!(p.host.dirty.attr_nodes.is_empty() && p.host.dirty.local_layout_roots.is_empty(), "nothing left pending");
-            assert!(!witness.restyled(&p), "round {round}, {class}: no full restyle");
-            assert!(!witness.relaid_out(&p), "round {round}, {class}: no full layout");
+            assert_work(&mut p, work, 2, 10, "toc class toggle");
             assert_eq!(weights(&p, a2), vec![weight], "round {round}, {class}: weight");
             assert_matches_full_layout(&mut p, class);
         }
@@ -117,30 +400,231 @@ fn toc_bold_class_toggle_matches_full_layout_bit_for_bit() {
 #[test]
 fn wrapping_toc_item_climbs_to_scroll_container_and_matches_full_layout() {
     let mut p = toc("style='width:180px;height:120px;overflow:auto'");
-    let (a2, i3, intro) = (by_id(&p, "a2"), by_id(&p, "i3"), by_id(&p, "intro"));
-    let witness = Witness::of(&p, intro);
+    let (a2, i3) = (by_id(&p, "a2"), by_id(&p, "i3"));
+    let work = start_work(&mut p);
     let i3_y = p.paint_tree().find(layout_id(i3)).expect("i3").border_box.y;
     assert_eq!(line_count(&p, a2), 1);
     set_class(&mut p, a2, "t wide");
-    assert!(!witness.restyled(&p), "no full restyle");
-    assert!(!witness.relaid_out(&p), "no full layout: the scroll container keeps its size");
+    assert_work(&mut p, work, 2, 26, "wrapping item");
     assert_eq!(line_count(&p, a2), 2, "the item wraps");
     assert!(p.paint_tree().find(layout_id(i3)).expect("i3").border_box.y > i3_y, "the next item moves down");
     assert_matches_full_layout(&mut p, "wrapped");
 }
 
 #[test]
-fn height_change_without_bounded_ancestor_falls_back_to_full_layout() {
+fn height_change_without_bounded_ancestor_repositions_following_content() {
     let mut p = toc("style='width:180px'");
-    let (a2, after, intro) = (by_id(&p, "a2"), by_id(&p, "after"), by_id(&p, "intro"));
-    let witness = Witness::of(&p, intro);
+    let (a2, after) = (by_id(&p, "a2"), by_id(&p, "after"));
+    let work = start_work(&mut p);
     let after_y = p.paint_tree().find(layout_id(after)).expect("after").border_box.y;
     set_class(&mut p, a2, "t wide");
-    assert!(!witness.restyled(&p), "the styles were already exact: no full restyle");
-    assert!(witness.relaid_out(&p), "the height change reaches the page: a full layout");
+    assert_work(&mut p, work, 2, 32, "wrapping item in normal flow");
     assert_eq!(line_count(&p, a2), 2, "the item wraps");
     assert!(p.paint_tree().find(layout_id(after)).expect("after").border_box.y > after_y, "later content moves down");
     assert_matches_full_layout(&mut p, "fallback");
+}
+
+/// A picture that arrives lays out only the boxes that show it: a favicon of fixed size keeps
+/// the page in place with no full layout, and a thumbnail taking its natural size moves what
+/// follows, both where a full layout puts them.
+#[test]
+fn arriving_pictures_lay_out_only_the_boxes_that_show_them() {
+    let html = "<!doctype html><style>body{margin:0}</style><body><p id=other>other</p>\
+        <div><img id=fav src=fav.png width=16 height=16> Result one</div>\
+        <div><img id=thumb src=thumb.png alt='' style='display:block'></div><p id=after>after</p></body>";
+    let config = RuntimeConfig { enable_js: false, ..RuntimeConfig::default() };
+    let mut p = PageSession::with_transport(Size::new(400., 300.), config, makepad_web_net::MockTransport::default());
+    p.handle_command(PageCommand::LoadHtml { base_url: "https://t.test/".into(), html: html.into() }, &mut FixedTextMeasurer);
+    p.advance_time(Duration::ZERO, true, &mut FixedTextMeasurer);
+    let [fav, thumb, after] = ["fav", "thumb", "after"].map(|id| by_id(&p, id));
+    // Both pictures are loading, whatever the mock (which serves no route) answered so far.
+    for img in [fav, thumb] {
+        let idx = p.host.page.pictures.images[&img];
+        p.host.page.pictures.states[idx] = crate::tree_build::ImageState::Pending;
+    }
+    p.host.dirty.layout = true;
+    p.host.flush_layout(&mut FixedTextMeasurer);
+    let work = start_work(&mut p);
+    arrive(&mut p, fav, (16, 16));
+    assert_work(&mut p, work, 0, 4, "favicon");
+    assert!(shows(&p, fav), "the favicon shows");
+    assert_matches_full_layout(&mut p, "favicon arrived");
+    let after_y = p.paint_tree().find(layout_id(after)).expect("after").border_box.y;
+    arrive(&mut p, thumb, (40, 30));
+    let thumb_box = p.paint_tree().find(layout_id(thumb)).expect("thumb").border_box;
+    assert!(shows(&p, thumb) && (thumb_box.width, thumb_box.height) == (40., 30.), "the thumbnail shows at its size: {thumb_box:?}");
+    assert_eq!(p.paint_tree().find(layout_id(after)).expect("after").border_box.y, after_y + 30., "what follows moves down");
+    assert_matches_full_layout(&mut p, "thumbnail arrived");
+}
+
+#[test]
+fn percentage_block_updates_use_only_a_definite_parent_height() {
+    for (basis, expected) in [("height:125.5px", 62.75), ("min-height:125.5px", 20.)] {
+        let mut p = page(&format!("<!doctype html><style>
+            section{{width:200px;{basis};overflow:hidden}}
+            #panel{{position:relative;width:100%;height:50%;overflow:hidden;line-height:20px}}
+            </style><section><div id=panel>ready</div></section>{}", "<p>Other text</p>".repeat(50)));
+        let panel = by_id(&p, "panel");
+        let before = p.host.page.work.boxes_laid_out;
+        let start = start_work(&mut p);
+        p.host.page.dom.set_text_content(panel, "playing");
+        p.advance_time(Duration::ZERO, true, &mut FixedTextMeasurer);
+        let height = p.paint_tree().find(layout_id(panel)).unwrap().border_box.height;
+        assert_eq!(height, expected);
+        if expected == 62.75 {
+            assert_eq!(p.host.page.work.boxes_laid_out, before);
+            assert_work(&mut p, start, 2, 6, "percentage block");
+        } else {
+            p.devtools_stop_perf_recording();
+        }
+        assert_matches_full_layout(&mut p, basis);
+    }
+}
+
+#[test]
+fn percentage_pictures_use_definite_boxes_but_keep_their_natural_auto_height() {
+    let html = "<!doctype html><style>
+        img{display:block;width:100%;height:100%}
+        #tile{display:inline-block;width:36px;height:36px}
+        #card{position:relative;width:120px;height:0;padding-top:68px}
+        #cover{position:absolute;left:0;top:0;width:100%;height:100%}
+        #fluid{width:90px}
+        </style><div id=tile><img src=a.png id=a></div>
+        <div id=card><div id=cover><img src=b.png id=b></div></div>
+        <div id=fluid><img src=c.png id=c></div>";
+    let config = RuntimeConfig { enable_js: false, ..RuntimeConfig::default() };
+    let mut p = PageSession::with_transport(Size::new(400., 300.), config, makepad_web_net::MockTransport::default());
+    p.handle_command(PageCommand::LoadHtml { base_url: "https://t.test/".into(), html: html.into() }, &mut FixedTextMeasurer);
+    p.advance_time(Duration::ZERO, true, &mut FixedTextMeasurer);
+    let ids = ["a", "b", "c"].map(|id| by_id(&p, id));
+    for img in ids {
+        let idx = p.host.page.pictures.images[&img];
+        p.host.page.pictures.states[idx] = crate::tree_build::ImageState::Pending;
+    }
+    p.host.dirty.layout = true;
+    p.host.flush_layout(&mut FixedTextMeasurer);
+    for (img, size) in ids.into_iter().zip([(36.,36.), (120.,68.), (90.,60.)]) {
+        let start = start_work(&mut p);
+        arrive(&mut p, img, (45, 30));
+        if img != ids[2] { assert_work(&mut p, start, 0, 4, "definite picture"); }
+        else { p.devtools_stop_perf_recording(); }
+        let r = p.paint_tree().find(layout_id(img)).unwrap().border_box;
+        assert_eq!((r.width, r.height), size);
+        assert!(shows(&p, img));
+        assert_matches_full_layout(&mut p, "percentage picture");
+    }
+}
+
+#[test]
+fn revealing_a_definite_picture_keeps_the_surrounding_page_in_place() {
+    let html = "<!doctype html><style>
+        img { width:100%;height:100%;visibility:hidden }
+        img[ready] { visibility:visible }
+        #tile { width:24px;height:24px;overflow:hidden }
+        #avatar { display:block }
+        #card { position:relative;width:215.875px;height:0;padding-top:121.43px }
+        #cover { position:absolute;left:0;top:0;width:100%;height:100% }
+        #photo { display:inline-block;min-width:1px;min-height:1px }
+        </style><main><p>above</p><button><div id=tile><img id=avatar></div></button>
+        <div id=card><div id=cover><img id=photo></div></div><p>below</p></main>";
+    let mut p = PageSession::with_transport(Size::new(400., 300.),
+        RuntimeConfig { enable_js: false, ..Default::default() }, makepad_web_net::MockTransport::default());
+    p.handle_command(PageCommand::LoadHtml { base_url: "https://t.test/".into(), html: html.into() }, &mut FixedTextMeasurer);
+    p.advance_time(Duration::ZERO, true, &mut FixedTextMeasurer);
+    for id in ["avatar", "photo"] {
+        let n = by_id(&p, id);
+        let old = p.paint_tree().find(layout_id(n)).unwrap().border_box;
+        let work = start_work(&mut p);
+        p.host.page.dom.set_attr(n, "src", &format!("{id}.png"));
+        p.host.page.dom.set_attr(n, "ready", "");
+        p.host.flush_layout(&mut FixedTextMeasurer);
+        let image = p.paint_tree().find(layout_id(n)).unwrap();
+        assert_eq!(image.style.inherited.visibility, makepad_web_css::Visibility::Visible);
+        assert_eq!(image.border_box, old);
+        assert_work(&mut p, work, 2, 4, "revealed picture");
+        assert_matches_full_layout(&mut p, "revealed picture");
+        let work = start_work(&mut p);
+        arrive(&mut p, n, (300, 180));
+        assert_work(&mut p, work, 0, 4, "painted picture");
+        assert!(shows(&p, n));
+        assert_matches_full_layout(&mut p, "painted picture");
+    }
+}
+
+/// A lazy loader's `src` swap and the picture's arrival lay out only a fixed-size thumbnail,
+/// under an absolutely positioned badge in a shrink-to-fit carousel card.
+#[test]
+fn lazy_carousel_thumbnail_lays_out_only_its_box() {
+    let html = "<!doctype html><style>body{margin:0} .car{display:flex;overflow-x:auto} .card{flex:none}\
+        .tw{position:relative} .tw img{width:40px;height:30px;display:block} .dur{position:absolute;left:2px;bottom:2px}</style>\
+        <body><p id=other>other</p><div class=car><div class=card><div class=tw><img id=lz alt=''><span class=dur>3:15</span></div>\
+        </div><div class=card>next</div></div></body>";
+    let config = RuntimeConfig { enable_js: false, ..RuntimeConfig::default() };
+    let mut p = PageSession::with_transport(Size::new(400., 300.), config, makepad_web_net::MockTransport::default());
+    p.handle_command(PageCommand::LoadHtml { base_url: "https://t.test/".into(), html: html.into() }, &mut FixedTextMeasurer);
+    p.advance_time(Duration::ZERO, true, &mut FixedTextMeasurer);
+    let lz = by_id(&p, "lz");
+    let work = start_work(&mut p);
+    p.host.page.dom.set_attr(lz, "src", "v.png");
+    crate::media_js::picture_attr_changed(&mut p.host, lz, "src");
+    assert!(!p.host.dirty.layout && p.host.dirty.local_layout_roots == [lz], "the swap lays out only the thumbnail");
+    let idx = p.host.page.pictures.images[&lz];
+    p.host.page.pictures.states[idx] = crate::tree_build::ImageState::Pending;
+    p.host.flush_layout(&mut FixedTextMeasurer);
+    assert_work(&mut p, work, 2, 4, "lazy source swap");
+    assert_matches_full_layout(&mut p, "lazy src swap");
+    let work = start_work(&mut p);
+    arrive(&mut p, lz, (80, 60));
+    assert!(shows(&p, lz), "the thumbnail shows without a full layout");
+    assert_work(&mut p, work, 0, 4, "picture arrival");
+    assert_matches_full_layout(&mut p, "carousel thumbnail arrived");
+    // A source only the reconcile walk reads (no attribute hook ran) lays out the same box.
+    let work = start_work(&mut p);
+    p.host.page.dom.set_attr(lz, "src", "w.png");
+    p.host.flush_layout(&mut FixedTextMeasurer);
+    assert_ne!(p.host.page.pictures.images[&lz], idx, "the walk loads the new picture");
+    assert!(!shows(&p, lz), "it shows in place, loading");
+    assert_work(&mut p, work, 2, 4, "walked source swap");
+    assert_matches_full_layout(&mut p, "walked src swap");
+}
+
+/// Answers the load of `img`'s picture with a `width` by `height` raster, which only the
+/// box that shows it lays out for.
+fn arrive(p: &mut PageSession, img: NodeId, (width, height): (u32, u32)) {
+    let idx = p.host.page.pictures.images[&img];
+    let rgba = vec![128; (width * height * 4) as usize];
+    let encoded = makepad_image_decode::encode_qoi_rgba(width, height, &rgba).unwrap();
+    let payload = crate::fetch_worker::DecodedPayload::ImageRgba {
+        width, height, intrinsic: (width, height), encoded, rgba, samples: Default::default(), exif_orientation: 1, opaque: false,
+    };
+    let url = makepad_web_net::Url::parse("https://t.test/picture.png").expect("url");
+    p.image_arrived(idx as u64, url, Ok(payload), &mut Vec::new());
+    assert!(!p.host.dirty.layout && p.host.dirty.local_layout_roots == [img], "only the picture's box lays out");
+    p.host.flush_layout(&mut FixedTextMeasurer);
+}
+
+fn shows(p: &PageSession, n: NodeId) -> bool {
+    matches!(p.paint_tree().find(layout_id(n)).expect("a box").content, makepad_web_layout::PaintContent::Image(_))
+}
+
+/// A sticky header that gains a shadow class on scroll, and fades it in, repaints in place,
+/// inline `<svg>` icons and all: no full restyle and no layout.
+#[test]
+fn sticky_header_class_toggle_over_svg_icons_repaints_in_place() {
+    let mut p = page("<!doctype html><style>body{margin:0} .hdr{position:sticky;top:0;height:40px;color:#333;transition:box-shadow .2s}\
+        .hdr.scrolled{box-shadow:0 1px 6px rgba(32,33,36,.28)} section{height:900px}</style>\
+        <body><header id=hdr class=hdr><svg width=16 height=16><path d='M0 0h16v16z' fill=currentColor /></svg> Search\
+        <svg width=16 height=16><circle cx=8 cy=8 r=6 /></svg></header><section id=other>results</section></body>");
+    let hdr = by_id(&p, "hdr");
+    let work = start_work(&mut p);
+    set_class(&mut p, hdr, "hdr scrolled");
+    assert!(p.host.dirty.local_layout_roots.is_empty(), "no layout");
+    for _ in 1..=15 {
+        p.advance_time(Duration::from_millis(16), true, &mut FixedTextMeasurer);
+    }
+    assert!(!p.paint_tree().find(layout_id(hdr)).expect("header").style.box_style.paint.box_shadow.is_empty(), "the shadow shows");
+    assert_work(&mut p, work, 4, 0, "header fade");
+    assert_matches_full_layout(&mut p, "header shadow");
 }
 
 #[test]
@@ -157,18 +641,17 @@ fn intersection_observer_toc_toggle_avoids_full_restyle_and_layout() {
     for _ in 0..3 {
         p.advance_time(Duration::from_millis(16), true, &mut FixedTextMeasurer);
     }
-    let (l1, l3, s4) = (by_id(&p, "l1"), by_id(&p, "l3"), by_id(&p, "s4"));
+    let (l1, l3) = (by_id(&p, "l1"), by_id(&p, "l3"));
     assert_eq!(weights(&p, l1), vec![700], "the first section starts in view");
     assert_eq!(weights(&p, l3), vec![400]);
-    let witness = Witness::of(&p, s4);
+    let work = start_work(&mut p);
     p.scroll_viewport_to(0., 1000., &mut FixedTextMeasurer);
     for _ in 0..3 {
         p.advance_time(Duration::from_millis(16), true, &mut FixedTextMeasurer);
     }
     assert_eq!(weights(&p, l1), vec![400], "the first section left the viewport");
     assert_eq!(weights(&p, l3), vec![700], "the third section came into view");
-    assert!(!witness.restyled(&p), "the observer's class toggles restyle no whole page");
-    assert!(!witness.relaid_out(&p), "and lay out no whole page");
+    assert_work(&mut p, work, 4, 10, "observer toggles");
     assert_matches_full_layout(&mut p, "observer toggles");
 }
 
@@ -181,14 +664,13 @@ fn first_post_parse_attr_toggle_after_inline_script_avoids_reconcile_walk() {
         <script>document.getElementById('li').getBoundingClientRect();</script></body>";
     let mut p = PageSession::new(Size::new(400., 300.), RuntimeConfig::default());
     p.handle_command(PageCommand::LoadHtml { base_url: "https://t.test/".into(), html: html.into() }, &mut FixedTextMeasurer);
-    let (li, link, other) = (by_id(&p, "li"), by_id(&p, "link"), by_id(&p, "other"));
+    let (li, link) = (by_id(&p, "li"), by_id(&p, "link"));
     let walks = p.host.page.reconcile_walks;
-    let witness = Witness::of(&p, other);
+    let work = start_work(&mut p);
     set_class(&mut p, li, "a");
     assert_eq!(p.host.page.reconcile_walks, walks, "no post-parse meta-refresh reconcile walk on first attr change");
-    assert!(!witness.restyled(&p), "no full restyle on first post-parse attr toggle");
-    assert!(!witness.relaid_out(&p), "no full layout on first post-parse attr toggle");
     assert_eq!(weights(&p, link), vec![700]);
+    assert_work(&mut p, work, 4, 5, "first post-parse toggle");
     assert_matches_full_layout(&mut p, "first post-parse attr toggle");
 }
 
@@ -211,12 +693,14 @@ fn assert_live_geometry_matches_full_layout(p: &mut PageSession, what: &str) {
         }
         map
     };
+    let pixels = frame_pixels(p);
     let spliced_live = collect(p.paint_tree());
     let spliced_content_size = p.paint_tree().content_size;
     p.host.dirty.style = true;
     p.host.dirty.layout = true;
     p.host.flush_layout(&mut FixedTextMeasurer);
     let tree = p.paint_tree();
+    assert_full_pixels(p, &pixels, what);
     let full_live = collect(tree);
     assert_eq!(spliced_live.len(), full_live.len(), "{what}: live-ID count mismatch");
     for (id, (bb, cb, ov)) in spliced_live {
@@ -236,6 +720,85 @@ fn assert_live_geometry_matches_full_layout(p: &mut PageSession, what: &str) {
 }
 
 #[test]
+fn text_edits_inside_nested_flex_rows_stay_local() {
+    let cards = "<section><div class=art></div><div class=row><i></i><div class=info>\
+        <h2>Field recording</h2><small>Nature</small></div></div></section>".repeat(24);
+    let html = format!("<!doctype html><style>
+        body{{margin:12px}} main{{display:flex;flex-wrap:wrap}}
+        section{{margin:4px;padding:8px;width:184px;background:#223746}}
+        .art{{height:64px}} .row{{display:flex;align-items:center;margin-top:8px}}
+        i{{width:24px;height:24px;margin-right:8px;background:#cb7a45}}
+        .info{{flex:1}} h2{{font-size:13px;margin:0}} small{{font-size:11px}}
+        </style><main>{cards}</main>");
+    let mut p = PageSession::new(Size::new(900., 300.), RuntimeConfig::default());
+    p.handle_command(PageCommand::LoadHtml { base_url: "https://t.test/".into(), html }, &mut FixedTextMeasurer);
+    p.advance_time(Duration::from_millis(16), true, &mut FixedTextMeasurer);
+    let start = start_work(&mut p);
+    let mut events = Vec::new();
+    p.eval_command(1, "
+        const cards = document.querySelectorAll('section');
+        let total = 0;
+        for (let j = 0; j < 3; j++) {
+            const title = cards[j].querySelector('h2');
+            title.textContent = 'Updated field ' + j;
+            total += title.getBoundingClientRect().width;
+        }
+        total", &mut events);
+    assert!(events.iter().any(|e| matches!(e, crate::RuntimeEvent::Page(
+        makepad_web_types::PageEvent::EvalResult { ok: true, value, .. }) if value == "456")), "{events:?}");
+    // Three six-box rows plus their local wrappers. A font cache miss also
+    // revisits the affected rows when the renderer supplies exact metrics.
+    assert_work(&mut p, start, 0, 3 * 7, "synchronous title edits");
+    let exact = start_work(&mut p);
+    p.host.flush_layout(&mut FixedTextMeasurer);
+    assert_work(&mut p, exact, 0, 3 * 7, "measured titles");
+    assert_live_geometry_matches_full_layout(&mut p, "title edits in flex rows");
+}
+
+#[test]
+fn direct_flex_label_edits_reposition_siblings_inside_the_row() {
+    let mut p = page(&format!("<!doctype html><style>
+        #controls{{display:flex;align-items:center}} #elapsed{{white-space:nowrap}}
+        </style><div id=controls><div id=elapsed>0:10</div><div id=next>Next</div></div>{}",
+        "<div>Other content</div>".repeat(40)));
+    let [elapsed, next] = ["elapsed", "next"].map(|id| by_id(&p, id));
+    let next_x = |p: &PageSession| p.paint_tree().find(layout_id(next)).unwrap().border_box.x;
+    let x = next_x(&p);
+    let start = start_work(&mut p);
+    p.host.page.dom.set_text_content(elapsed, "1:23:45");
+    p.advance_time(Duration::ZERO, true, &mut FixedTextMeasurer);
+    assert!(next_x(&p) > x);
+    assert_work(&mut p, start, 0, 4, "elapsed time");
+    assert_live_geometry_matches_full_layout(&mut p, "flex label width");
+}
+
+#[test]
+fn shrinking_flex_row_uses_new_text_minimum_after_gap_change() {
+    let mut p = page("<!doctype html><style>
+        main{display:flex;width:390px} main.narrow{column-gap:150px}
+        section{width:180px} #next{min-width:0}
+        #title{margin:0;white-space:nowrap;font-size:12px}
+        </style><main id=row><section id=first><div id=title>unbreakableunbreakableunbreakable</div></section>
+        <section id=next>Next</section></main><p>Other content</p>");
+    let [row, first, title, next] = ["row", "first", "title", "next"].map(|id| by_id(&p, id));
+    let first_box = |p: &PageSession| p.paint_tree().find(layout_id(first)).unwrap().border_box;
+    let next_x = |p: &PageSession| p.paint_tree().find(layout_id(next)).unwrap().border_box.x;
+    assert_eq!(first_box(&p).width, 180.);
+    let start = start_work(&mut p);
+    set_class(&mut p, row, "narrow");
+    assert_work(&mut p, start, 4, 5, "row gap");
+    // The automatic minimum clamps the item to its original width even though
+    // the line now shrinks. Shorter text must release that clamp.
+    assert_eq!(first_box(&p).width, 180.);
+    let x = next_x(&p);
+    p.host.page.dom.set_text_content(title, "x");
+    p.advance_time(Duration::ZERO, true, &mut FixedTextMeasurer);
+    assert_eq!(first_box(&p).width, 120.);
+    assert_eq!(x - next_x(&p), 60.);
+    assert_live_geometry_matches_full_layout(&mut p, "shrinking flex line");
+}
+
+#[test]
 fn textarea_focus_and_typing_in_flex_row_uses_local_relayout() {
     let html = "<!doctype html><style>body{margin:0}.bar{display:flex;width:400px;padding:6px}\
         textarea{flex:1;height:28px;border:none;font-size:14px}</style>\
@@ -243,8 +806,8 @@ fn textarea_focus_and_typing_in_flex_row_uses_local_relayout() {
     let mut p = PageSession::new(Size::new(500., 300.), RuntimeConfig::default());
     p.handle_command(PageCommand::LoadHtml { base_url: "https://t.test/".into(), html: html.into() }, &mut FixedTextMeasurer);
     p.advance_time(Duration::from_millis(16), true, &mut FixedTextMeasurer);
-    let (q, other) = (by_id(&p, "q"), by_id(&p, "other"));
-    let witness = Witness::of(&p, other);
+    let q = by_id(&p, "q");
+    let work = start_work(&mut p);
     let pt = crate::hover_fast::tests::center(&p, q);
     for ev in [
         makepad_web_types::WebInputEvent::MouseMove { x: pt.x, y: pt.y },
@@ -255,9 +818,173 @@ fn textarea_focus_and_typing_in_flex_row_uses_local_relayout() {
         p.handle_command(PageCommand::Input(ev), &mut FixedTextMeasurer);
     }
     p.advance_time(Duration::from_millis(16), true, &mut FixedTextMeasurer);
-    assert!(!witness.restyled(&p), "textarea focus + typing skips full restyle");
-    assert!(!witness.relaid_out(&p), "textarea focus + typing in flex-row skips full layout");
+    assert_work(&mut p, work, 3, 8, "textarea typing");
     assert_live_geometry_matches_full_layout(&mut p, "textarea local relayout");
+}
+
+fn hydrate_cards(display: &str) -> (PageSession, NodeId, NodeId) {
+    let rows = "<div class=row><span>Title</span><span>Details</span></div>".repeat(10);
+    let card = format!("<x-card class=card>{rows}</x-card>");
+    let mut p = page(&format!("<!doctype html><style>
+        body {{ margin:0 }} #list {{ display:{display}; flex-direction:column }}
+        .card {{ display:block; --ink:#234; font:12px/16px sans-serif }}
+        .row {{ height:16px; color:var(--ink) }}
+        .card:nth-child(even) {{ --ink:#456 }}
+        .card:nth-last-child(2) {{ background:#abc }}
+        .card:last-child {{ padding-bottom:3px }}
+        .card:only-child {{ padding-top:2px }}
+        .card:has(> .hot) {{ --ink:red }}
+        .selected + .card {{ padding-left:4px }}
+        .selected ~ .card {{ background:lime }}
+        .row[data-open] {{ height:20px }}
+    </style><aside>{}</aside><section id=list>{card}</section><footer>End</footer>", card.repeat(40)));
+    let list = by_id(&p, "list");
+    let first = p.host.page.dom.first_child(list).unwrap();
+    assert!(p.host.page.dom.node_count() > 2000);
+    assert_eq!(p.paint_tree().find(layout_id(first)).unwrap().border_box.height, 165.);
+    let restyles = p.host.page.full_restyles;
+    let full_boxes = p.host.page.work.boxes_laid_out;
+    let mut last = first;
+    for i in 0..25 {
+        let dom = &mut p.host.page.dom;
+        let next = dom.clone_node(first, true, usize::MAX).unwrap();
+        dom.append_child(list, next).unwrap();
+        let before = p.host.sub.devtools.frame_accum.style_dirty_count;
+        p.host.ensure_layout_for_js();
+        let styled = p.host.sub.devtools.frame_accum.style_dirty_count - before;
+        // The list and its direct children, plus ten three-element rows
+        // each for the new, former last and former penultimate cards.
+        assert!(styled <= i + 3 + 3 * 30, "append {i} restyled {styled} elements");
+        let height = |n| p.paint_tree().find(layout_id(n)).unwrap().border_box.height;
+        assert_eq!(height(last), if last == first { 160. } else { 164. }, "former last, append {i}");
+        assert_eq!(height(next), 163.);
+        let row = p.host.page.dom.first_child(next).unwrap();
+        p.host.page.dom.set_attr(row, "data-open", "");
+        p.host.ensure_box_size_for_js(next, crate::relayout_local::SizeQuery::Outer);
+        assert_eq!(p.paint_tree().find(layout_id(next)).unwrap().border_box.height, 167.);
+        p.host.page.dom.set_attr(row, "class", "row hot");
+        p.host.ensure_layout_for_js();
+        assert_eq!(p.host.styles.elements[&row].inherited.color, makepad_web_types::Color::rgb(255, 0, 0));
+        p.host.page.dom.set_attr(row, "style", "background:blue");
+        p.host.ensure_layout_for_js();
+        let boxes = p.render_work().boxes_laid_out;
+        p.host.ensure_box_size_for_js(list, crate::relayout_local::SizeQuery::Outer);
+        assert_eq!(p.render_work().boxes_laid_out, boxes, "a second read repeated layout");
+        last = next;
+    }
+    let second = p.host.page.dom.next_sibling(first).unwrap();
+    p.host.page.dom.set_attr(first, "class", "card selected");
+    p.host.ensure_layout_for_js();
+    assert_eq!(p.paint_tree().find(layout_id(second)).unwrap().content_box.x, 4.);
+    assert_eq!(p.host.styles.elements[&last].box_style.paint.background_color, makepad_web_types::Color::rgb(0, 255, 0));
+    assert_eq!(p.host.page.full_restyles - restyles, 0, "{display} full restyles");
+    assert_eq!(p.host.page.work.boxes_laid_out - full_boxes, 0, "{display} boxes in full layouts");
+    (p, list, last)
+}
+
+fn assert_clean_cascade_and_rects(p: &mut PageSession) {
+    let rects = |tree: &PaintableTree| {
+        let bits = |r: makepad_web_types::Rect| [r.x, r.y, r.width, r.height].map(f32::to_bits);
+        let mut stack = vec![0];
+        let mut boxes = Vec::new();
+        while let Some(i) = stack.pop() {
+            let n = &tree.nodes[i];
+            boxes.push((n.id, [n.border_box, n.padding_box, n.content_box, n.overflow_rect].map(bits)));
+            stack.extend(n.children.iter().rev().copied());
+        }
+        boxes
+    };
+    let styles = &p.host.styles;
+    let old = [styles.elements.clone(), styles.before.clone(), styles.after.clone(), styles.marker.clone()];
+    let boxes = rects(p.paint_tree());
+    let size = p.paint_tree().content_size;
+    p.host.dirty.style = true;
+    p.host.flush_layout(&mut FixedTextMeasurer);
+    let styles = &p.host.styles;
+    for (cached, clean) in old.iter().zip([&styles.elements, &styles.before, &styles.after, &styles.marker]) {
+        assert!(cached == clean, "computed styles differ from a clean cascade");
+    }
+    let clean = rects(p.paint_tree());
+    assert_eq!(boxes.len(), clean.len());
+    for (cached, fresh) in boxes.iter().zip(clean) { assert_eq!(*cached, fresh); }
+    assert_eq!(size, p.paint_tree().content_size);
+}
+
+#[test]
+fn hydration_block_cards_match_clean_cascade_and_geometry() {
+    let (mut p, _, _) = hydrate_cards("block");
+    assert_clean_cascade_and_rects(&mut p);
+}
+
+#[test]
+fn hydration_flex_cards_and_sibling_changes_stay_local() {
+    let (mut p, list, last) = hydrate_cards("flex");
+    let restyles = p.host.page.full_restyles;
+    let full_boxes = p.host.page.work.boxes_laid_out;
+    let first = p.host.page.dom.first_child(list).unwrap();
+    p.host.page.dom.set_attr(first, "class", "card");
+    p.host.ensure_layout_for_js();
+    assert_ne!(p.host.styles.elements[&last].box_style.paint.background_color, makepad_web_types::Color::rgb(0, 255, 0));
+    crate::dom_replace::detach(&mut p.host, last);
+    p.host.ensure_layout_for_js();
+    let next = p.host.page.dom.last_child(list).unwrap();
+    assert_eq!(p.paint_tree().find(layout_id(next)).unwrap().border_box.height, 167.);
+    assert_eq!(p.host.page.full_restyles - restyles, 0);
+    assert_eq!(p.host.page.work.boxes_laid_out - full_boxes, 0);
+    assert_clean_cascade_and_rects(&mut p);
+}
+
+#[test]
+fn list_growth_keeps_fixed_and_independently_positioned_siblings_in_place() {
+    for insets in ["bottom:10px", ""] {
+        let mut p = page(&format!("<!doctype html><style>
+            body{{margin:0}} header{{position:fixed;left:0;top:0;height:20px}}
+            section,article{{position:relative;height:40px}} i{{position:absolute;bottom:2px;height:5px}}
+            main{{padding:4px 0}} main article{{height:44px;margin-bottom:8px}}
+            footer{{height:8px}} aside{{position:fixed;left:0;{insets};height:10px}}
+            </style><header></header><section><i id=label></i></section><main id=list><article><i></i></article></main>
+            <footer id=foot></footer><aside id=overlay></aside>"));
+        let [list, label, foot, overlay] = ["list", "label", "foot", "overlay"].map(|id| by_id(&p, id));
+        let before = p.host.page.work.boxes_laid_out;
+        let dom = &mut p.host.page.dom;
+        let copy = dom.clone_node(dom.first_child(list).unwrap(), true, usize::MAX).unwrap();
+        dom.append_child(list, copy).unwrap();
+        p.host.ensure_layout_for_js();
+        let y = |n| p.paint_tree().find(layout_id(n)).unwrap().border_box.y;
+        assert_eq!(y(label), 33.);
+        assert_eq!(y(foot), 152.);
+        assert_eq!(y(overlay), if insets.is_empty() { 160. } else { p.paint_tree().viewport.height - 20. });
+        if !insets.is_empty() { assert_eq!(p.host.page.work.boxes_laid_out, before); }
+        assert_clean_cascade_and_rects(&mut p);
+    }
+}
+
+#[test]
+fn empty_list_geometry_reads_respect_collapsing_margins() {
+    for (margins, positions) in [("", "0,400,24,24,0"), ("header{margin-bottom:8px}footer{margin-top:5px}", "8,400,24,37,8")] {
+        let html = format!("<!doctype html><style>body{{margin:0}}footer{{height:10px}}
+            section:empty{{background:red}}section div{{height:24px}}{margins}</style>
+            <header></header><section></section><footer></footer>");
+        let mut p = PageSession::new(Size::new(400., 300.), RuntimeConfig::default());
+        p.handle_command(PageCommand::LoadHtml { base_url: "https://t.test/".into(), html }, &mut FixedTextMeasurer);
+        p.advance_time(Duration::ZERO, true, &mut FixedTextMeasurer);
+        let full = p.host.page.work.boxes_laid_out;
+        let mut events = Vec::new();
+        p.eval_command(1, "
+            const list = document.querySelector('section'), footer = document.querySelector('footer');
+            const topOfFooter = () => footer.getBoundingClientRect().top;
+            const result = [topOfFooter()];
+            const item = document.createElement('div');
+            list.appendChild(item);
+            result.push(list.clientWidth, list.offsetHeight, topOfFooter());
+            list.removeChild(item);
+            result.push(topOfFooter());
+            result.join(',')", &mut events);
+        assert!(events.iter().any(|e| matches!(e, crate::RuntimeEvent::Page(
+            makepad_web_types::PageEvent::EvalResult { ok: true, value, .. }) if value == positions)), "{events:?}");
+        if margins.is_empty() { assert_eq!(p.host.page.work.boxes_laid_out, full); }
+        assert_clean_cascade_and_rects(&mut p);
+    }
 }
 
 #[test]
@@ -280,9 +1007,9 @@ fn structural_dropdown_append_and_vertical_shift_matches_full_layout_with_zero_f
     p.handle_command(PageCommand::LoadHtml { base_url: "https://t.test/".into(), html }, &mut FixedTextMeasurer);
     p.advance_time(Duration::from_millis(16), true, &mut FixedTextMeasurer);
 
-    let (q, main, r119) = (by_id(&p, "q"), by_id(&p, "main"), by_id(&p, "r119"));
+    let (q, main) = (by_id(&p, "q"), by_id(&p, "main"));
     let main_y_before = p.paint_tree().find(layout_id(main)).expect("main").border_box.y;
-    let witness = Witness::of(&p, r119);
+    let work = start_work(&mut p);
     let pt = crate::hover_fast::tests::center(&p, q);
     for ev in [
         makepad_web_types::WebInputEvent::MouseMove { x: pt.x, y: pt.y },
@@ -294,8 +1021,7 @@ fn structural_dropdown_append_and_vertical_shift_matches_full_layout_with_zero_f
     p.advance_time(Duration::from_millis(16), true, &mut FixedTextMeasurer);
     let main_y_after = p.paint_tree().find(layout_id(main)).expect("main").border_box.y;
     assert!(main_y_after > main_y_before + 80.0, "dropdown growth pushed <main> down: {main_y_before} -> {main_y_after}");
-    assert!(!witness.restyled(&p), "SERP dropdown append + aria-* caused 0 full restyles");
-    assert!(!witness.relaid_out(&p), "SERP dropdown append + vertical shift caused 0 full layouts");
+    assert_work(&mut p, work, 128, 144, "dropdown rows");
     assert_live_geometry_matches_full_layout(&mut p, "SERP dropdown vertical shift");
 }
 
@@ -309,7 +1035,7 @@ fn abspos_dropdown_mutation_matches_full_layout_without_full_restyle_or_layout()
     p.advance_time(Duration::from_millis(16), true, &mut FixedTextMeasurer);
     let (below, pop) = (by_id(&p, "below"), by_id(&p, "pop"));
     let below_y = p.paint_tree().find(layout_id(below)).expect("below").border_box.y;
-    let witness = Witness::of(&p, below);
+    let work = start_work(&mut p);
     p.handle_command(PageCommand::EvalJs {
         id: 1,
         source: "const pop=document.getElementById('pop');for(let i=0;i<4;i++){const d=document.createElement('div');d.textContent='row '+i;pop.appendChild(d);} pop.offsetHeight".into(),
@@ -317,8 +1043,7 @@ fn abspos_dropdown_mutation_matches_full_layout_without_full_restyle_or_layout()
     p.advance_time(Duration::from_millis(16), true, &mut FixedTextMeasurer);
     assert_eq!(p.paint_tree().find(layout_id(below)).expect("below").border_box.y, below_y, "abspos popup does not move normal flow");
     assert!(p.paint_tree().find(layout_id(pop)).expect("pop").border_box.height > 60.0);
-    assert!(!witness.restyled(&p), "abspos popup append skips full restyle");
-    assert!(!witness.relaid_out(&p), "abspos popup append skips full layout");
+    assert_work(&mut p, work, 8, 20, "absolute popup");
     assert_live_geometry_matches_full_layout(&mut p, "abspos popup");
 }
 
@@ -350,6 +1075,7 @@ fn audit_regression_textarea_resize_flex_shrink_scroller_shadow_movebefore_and_z
                 _ => None,
             }).expect("eval ok")
     };
+    {
     // 1. Textarea size change on `:focus` and inline `style.height` must update painted box.
     let html1 = "<!doctype html><style>body{margin:0}textarea{box-sizing:border-box;width:120px;height:30px}textarea:focus{width:240px}</style>\
         <body><textarea id=q>hi</textarea></body>";
@@ -413,7 +1139,7 @@ fn audit_regression_textarea_resize_flex_shrink_scroller_shadow_movebefore_and_z
     assert_eq!(eval(&mut p5, "document.elementFromPoint(40,40)?.id"), "lo");
 
     // 6. Local shrink must take the local path, clamp viewport_scroll, and queue a scroll event.
-    let html6 = "<!doctype html><style>body{margin:0}#box{display:flow-root;border:1px solid #000}\
+    let html6 = "<!doctype html><style>html{overflow-anchor:none}body{margin:0}#box{display:flow-root;border:1px solid #000}\
         #big{display:flow-root;height:400px}#tail{height:300px}</style>\
         <body><div id=box><div id=big></div></div>\
         <div id=tail></div><script>window.__sc=0;addEventListener('scroll',()=>{window.__sc++;});</script></body>";
@@ -423,10 +1149,10 @@ fn audit_regression_textarea_resize_flex_shrink_scroller_shadow_movebefore_and_z
     p6.scroll_viewport_to(0.0, 500.0, &mut FixedTextMeasurer);
     let sy_before = p6.paint_tree().viewport_scroll.y;
     assert!(sy_before >= 490.0, "scrolled to bottom: {sy_before}");
-    let w6 = Witness::of(&p6, by_id(&p6, "tail"));
+    let work = start_work(&mut p6);
     eval(&mut p6, "window.__sc=0;document.getElementById('big').style.height='50px';document.getElementById('box').offsetHeight");
     p6.advance_time(Duration::from_millis(16), true, &mut FixedTextMeasurer);
-    assert!(!w6.relaid_out(&p6), "local shrink shifts #tail without full layout");
+    assert_work(&mut p6, work, 2, 4, "local shrink");
     let max_y = (p6.paint_tree().content_size.height - 200.0).max(0.0);
     assert!((p6.paint_tree().viewport_scroll.y - max_y).abs() < 1.0,
         "viewport_scroll clamped after local shrink: {} vs max {max_y}", p6.paint_tree().viewport_scroll.y);
@@ -451,9 +1177,9 @@ fn audit_regression_textarea_resize_flex_shrink_scroller_shadow_movebefore_and_z
     let mut p8 = PageSession::new(Size::new(300., 300.), RuntimeConfig::default());
     p8.handle_command(PageCommand::LoadHtml { base_url: "https://t.test/".into(), html: html8.into() }, &mut FixedTextMeasurer);
     p8.advance_time(Duration::from_millis(16), true, &mut FixedTextMeasurer);
-    let w8 = Witness::of(&p8, by_id(&p8, "other"));
+    let work = start_work(&mut p8);
     assert_eq!(eval(&mut p8, "document.getElementById('s').textContent='bb';Math.round(document.getElementById('p').getBoundingClientRect().height)"), "80");
-    assert!(!w8.relaid_out(&p8), "abspos content-box edit uses local relayout");
+    assert_work(&mut p8, work, 2, 8, "absolute content box");
     assert_live_geometry_matches_full_layout(&mut p8, "abspos content-box height");
 
     // 9. Nested :is(.a:has(.on) + .b) + .c and :is(.a + .b) + .c update .c on add and remove.
@@ -480,6 +1206,8 @@ fn audit_regression_textarea_resize_flex_shrink_scroller_shadow_movebefore_and_z
     p10.advance_time(Duration::from_millis(16), true, &mut FixedTextMeasurer);
     assert_eq!(eval(&mut p10, "document.elementFromPoint(10,10)?.id"), "outer", "removed abspos ::before box no longer hit-tests");
 
+    }
+    {
     // 11. Removing a named-counter element inside a flow-root updates later counter(s) text (R3-B2).
     let html11 = "<!doctype html><style>body{margin:0;counter-reset:s}.sec{counter-increment:s}h2::before{content:counter(s)}</style>\
         <body><div id=box style='display:flow-root'><p id=a class=sec>A</p><p id=b>B</p></div><h2 id=h>H</h2></body>";
@@ -549,7 +1277,7 @@ fn audit_regression_textarea_resize_flex_shrink_scroller_shadow_movebefore_and_z
     p16.handle_command(PageCommand::LoadHtml { base_url: "https://t.test/".into(), html: html16.into() }, &mut FixedTextMeasurer);
     p16.advance_time(Duration::from_millis(16), true, &mut FixedTextMeasurer);
     let marker_text = |p: &PageSession| -> String {
-        p.paint_tree().nodes.iter().filter_map(|n| n.marker.as_ref().map(|m| m.text.as_str())).collect::<Vec<_>>().join("|")
+        p.paint_tree().nodes.iter().filter_map(|n| n.marker().map(|m| m.text.as_str())).collect::<Vec<_>>().join("|")
     };
     assert!(marker_text(&p16).contains('2'), "decimal marker before: {}", marker_text(&p16));
     eval(&mut p16, "document.getElementById('inc').remove();document.getElementById('fr').offsetHeight");
@@ -593,6 +1321,8 @@ fn audit_regression_textarea_resize_flex_shrink_scroller_shadow_movebefore_and_z
     assert_eq!(eval(&mut p20, "Math.round(document.getElementById('q').getBoundingClientRect().height)"), "40");
     assert_eq!(eval(&mut p20, "const q=document.getElementById('q');q.style.containIntrinsicHeight='80px';Math.round(q.getBoundingClientRect().height)"), "80");
 
+    }
+    {
     // 21. Appending nonempty option to optgroup inside red select updates select label, width, and inherited option color (Astra R5 #5, R6 #1 / Opus B1).
     let html21 = "<!doctype html><style>#sel{color:rgb(255,0,0)}</style>\
         <body><select id=sel><optgroup id=og label=G></optgroup></select></body>";
@@ -603,8 +1333,8 @@ fn audit_regression_textarea_resize_flex_shrink_scroller_shadow_movebefore_and_z
     let sel_w_after: f32 = eval(&mut p21, "const o=document.createElement('option');o.id='o';o.textContent='LongOptionLabelValue';document.getElementById('og').appendChild(o);document.getElementById('sel').getBoundingClientRect().width").parse().unwrap();
     assert!(sel_w_after > sel_w_before + 30.0, "select width grew with option label: {sel_w_before} -> {sel_w_after}");
     let sel_label = |p: &PageSession| -> String {
-        p.paint_tree().find(layout_id(by_id(p, "sel"))).and_then(|n| match &n.content {
-            makepad_web_layout::PaintContent::Form(makepad_web_types::FormControlKind::Select { selected_label }) => Some(selected_label.clone()),
+        p.paint_tree().find(layout_id(by_id(p, "sel"))).and_then(|n| match n.content.form() {
+            Some(makepad_web_types::FormControlKind::Select { selected_label }) => Some(selected_label.clone()),
             _ => None,
         }).unwrap_or_default()
     };
@@ -631,11 +1361,10 @@ fn audit_regression_textarea_resize_flex_shrink_scroller_shadow_movebefore_and_z
     let mut p23 = PageSession::new(Size::new(400., 300.), RuntimeConfig::default());
     p23.handle_command(PageCommand::LoadHtml { base_url: "https://t.test/".into(), html: html23.into() }, &mut FixedTextMeasurer);
     p23.advance_time(Duration::from_millis(16), true, &mut FixedTextMeasurer);
-    let (a2, intro) = (by_id(&p23, "a2"), by_id(&p23, "intro"));
-    let w23 = Witness::of(&p23, intro);
+    let a2 = by_id(&p23, "a2");
+    let work = start_work(&mut p23);
     set_class(&mut p23, a2, "t active");
-    assert!(!w23.restyled(&p23), "unrelated <ol> does not disable incremental restyle");
-    assert!(!w23.relaid_out(&p23), "unrelated <ol> does not disable local relayout");
+    assert_work(&mut p23, work, 2, 5, "numbered list");
     assert_eq!(weights(&p23, a2), vec![700]);
 
     // 24. First newly inserted decimal <li> inherits body counter-reset:list-item 40 -> 41. (Astra R6 #2 / Opus B2).
@@ -646,7 +1375,7 @@ fn audit_regression_textarea_resize_flex_shrink_scroller_shadow_movebefore_and_z
     p24.advance_time(Duration::from_millis(16), true, &mut FixedTextMeasurer);
     eval(&mut p24, "const li=document.createElement('div');li.style.cssText='display:list-item;list-style-type:decimal;margin-left:30px';li.textContent='x';document.getElementById('fr').appendChild(li);document.getElementById('fr').offsetHeight");
     p24.advance_time(Duration::from_millis(16), true, &mut FixedTextMeasurer);
-    let m24: String = p24.paint_tree().nodes.iter().filter_map(|n| n.marker.as_ref().map(|m| m.text.as_str())).collect::<Vec<_>>().join("|");
+    let m24: String = p24.paint_tree().nodes.iter().filter_map(|n| n.marker().map(|m| m.text.as_str())).collect::<Vec<_>>().join("|");
     assert!(m24.contains("41"), "first inserted decimal marker starts at 41: {m24}");
 
     // 25. Flex textarea with justify-content:flex-end preserves inner alignment on typing (Astra R6 #3).
@@ -682,7 +1411,7 @@ fn audit_regression_textarea_resize_flex_shrink_scroller_shadow_movebefore_and_z
     let has_visible_caret = |p: &PageSession| -> bool {
         p.paint_tree().nodes.iter().any(|n| n.id.is_some_and(|id| id.0 >= crate::tree_build::PSEUDO_ID_BASE)
             && (n.border_box.width - 1.0).abs() < 0.1
-            && n.style.box_style.background_color.a > 0)
+            && n.style.box_style.paint.background_color.a > 0)
     };
     assert!(has_visible_caret(&p26), "red caret visible when focused");
     eval(&mut p26, "document.getElementById('q').style.caretColor='transparent';0");
@@ -735,10 +1464,12 @@ fn audit_regression_textarea_resize_flex_shrink_scroller_shadow_movebefore_and_z
         }
     }
     assert!(p29.host.owners.len() <= owners_before + 2, "owners did not leak: {owners_before} -> {}", p29.host.owners.len());
-    let w29 = Witness::of(&p29, by_id(&p29, "o"));
+    let work = start_work(&mut p29);
     eval(&mut p29, "document.getElementById('q').blur();0");
     p29.advance_time(Duration::from_millis(16), true, &mut FixedTextMeasurer);
-    assert!(!w29.restyled(&p29), "scripted blur() skips full restyle");
+    assert_work(&mut p29, work, 2, 4, "scripted blur");
+    assert_eq!(eval(&mut p29, "document.activeElement !== document.getElementById('q')"), "true");
+    assert_live_geometry_matches_full_layout(&mut p29, "scripted blur");
 
     // 30. Block textarea under display:contents underlined ancestor preserves text-decoration on typing (Astra R7 #5, R8 #2).
     let html30 = "<!doctype html><style>body{margin:0}#u{display:contents;text-decoration:underline}#q{display:block;width:120px;height:30px}</style>\
@@ -760,6 +1491,8 @@ fn audit_regression_textarea_resize_flex_shrink_scroller_shadow_movebefore_and_z
         .any(|it| matches!(it, LineItem::Text(t) if t.decoration.underline));
     assert!(has_underline, "block textarea kept display:contents ancestor underline after typing");
 
+    }
+    {
     // 31. Animated color on focused textarea with caret-color:auto updates caret background color (Astra R7 #1).
     let html31 = "<!doctype html><style>body{margin:0}@keyframes c{from{color:rgb(255,0,0)}to{color:rgb(0,0,255)}}\
         #q{width:120px;height:30px;color:rgb(255,0,0);animation:c 100ms linear forwards}</style>\
@@ -771,7 +1504,7 @@ fn audit_regression_textarea_resize_flex_shrink_scroller_shadow_movebefore_and_z
     p31.advance_time(Duration::from_millis(50), true, &mut FixedTextMeasurer);
     let caret_b = p31.paint_tree().nodes.iter().find_map(|n| {
         (n.id.is_some_and(|id| id.0 >= crate::tree_build::PSEUDO_ID_BASE) && (n.border_box.width - 1.0).abs() < 0.1)
-            .then_some(n.style.box_style.background_color.b)
+            .then_some(n.style.box_style.paint.background_color.b)
     }).unwrap_or(0);
     assert!(caret_b > 50, "animated color updated auto caret blue channel: b={caret_b}");
 
@@ -904,6 +1637,8 @@ fn audit_regression_textarea_resize_flex_shrink_scroller_shadow_movebefore_and_z
     assert_eq!(eval(&mut p39, "document.getElementById('a').style.order='1';Math.round(document.getElementById('b').getBoundingClientRect().top)"), "0");
     assert_eq!(eval(&mut p39, "Math.round(document.getElementById('a').getBoundingClientRect().top)"), "20");
 
+    }
+    {
     // 40. Paint-only :focus color change inside underlined display:contents wrapper keeps underline (Astra R10 #4).
     let html40 = "<!doctype html><style>body{margin:0}#u{display:contents;text-decoration:underline}\
         #f{color:black}#f:focus{color:red}</style><body><div id=u><div id=f tabindex=0>hi</div></div></body>";
@@ -1017,6 +1752,8 @@ fn audit_regression_textarea_resize_flex_shrink_scroller_shadow_movebefore_and_z
     }
     assert_eq!(p46.host.owners.len(), base_owners, "toggling display:contents ::before leaks 0 owners");
 
+    }
+    {
     // 47. Ancestor ::first-letter stays blue when fixed-height flow-root child changes color (Astra R14 #1).
     let html47 = "<!doctype html><style>body{margin:0}#outer::first-letter{color:rgb(0,0,255)}\
         #fr{display:flow-root;height:40px;color:rgb(0,0,0)}#fr.on{color:rgb(0,128,0)}</style>\
@@ -1120,6 +1857,8 @@ fn audit_regression_textarea_resize_flex_shrink_scroller_shadow_movebefore_and_z
     assert_eq!(eval(&mut p56, "Math.round(document.getElementById('pop').getBoundingClientRect().left)"), "0");
     assert_eq!(eval(&mut p56, "document.getElementById('pop').classList.add('c2');Math.round(document.getElementById('pop').getBoundingClientRect().left)"), "100");
 
+    }
+    {
     // 57. Changing textarea direction from LTR to RTL with align-self:self-start in flex column moves left 0 -> 200 (Astra R16 #3).
     let html57 = "<!doctype html><style>body{margin:0}#col{display:flex;flex-direction:column;width:300px;direction:ltr}\
         #ta{box-sizing:border-box;width:100px;height:30px;margin:0;align-self:self-start}#ta.rtl{direction:rtl}</style>\
@@ -1277,6 +2016,8 @@ fn audit_regression_textarea_resize_flex_shrink_scroller_shadow_movebefore_and_z
     assert_eq!(eval(&mut p66, "Math.round(document.getElementById('fr2').getBoundingClientRect().left)"), "80");
     assert_eq!(eval(&mut p66, "const fr=document.getElementById('fr1');const n=document.createElement('div');n.style.height='80px';fr.replaceChildren(n);Math.round(document.getElementById('fr2').getBoundingClientRect().left)"), "0");
 
+    }
+    {
     // 67. Textarea with flex:0 0 50% in auto-height flex column grows from 1 to 3 lines and shifts sibling down by 40px (Astra R20 #1).
     let html67 = "<!doctype html><style>body{margin:0}#col{display:flex;flex-direction:column}\
         #ta{display:block;flex:0 0 50%;width:120px;height:30px;line-height:20px;border:0;padding:0}\
@@ -1332,16 +2073,16 @@ fn audit_regression_textarea_resize_flex_shrink_scroller_shadow_movebefore_and_z
     p70.handle_command(PageCommand::LoadHtml { base_url: "https://t.test/".into(), html: html70.into() }, &mut FixedTextMeasurer);
     p70.advance_time(Duration::from_millis(16), true, &mut FixedTextMeasurer);
     let pop70 = by_id(&p70, "pop");
-    let op_before = p70.paint_tree().find(layout_id(pop70)).expect("pop").style.box_style.opacity;
+    let op_before = p70.paint_tree().find(layout_id(pop70)).expect("pop").style.box_style.fx.opacity;
     eval(&mut p70, "document.getElementById('pop').textContent='y';0");
     p70.advance_time(Duration::from_millis(16), true, &mut FixedTextMeasurer);
-    let op_text = p70.paint_tree().find(layout_id(pop70)).expect("pop").style.box_style.opacity;
+    let op_text = p70.paint_tree().find(layout_id(pop70)).expect("pop").style.box_style.fx.opacity;
     eval(&mut p70, "document.getElementById('pop').focus();0");
     p70.advance_time(Duration::from_millis(16), true, &mut FixedTextMeasurer);
-    let op_focus = p70.paint_tree().find(layout_id(pop70)).expect("pop").style.box_style.opacity;
+    let op_focus = p70.paint_tree().find(layout_id(pop70)).expect("pop").style.box_style.fx.opacity;
     eval(&mut p70, "document.getElementById('pop').blur();0");
     p70.advance_time(Duration::from_millis(16), true, &mut FixedTextMeasurer);
-    let op_blur = p70.paint_tree().find(layout_id(pop70)).expect("pop").style.box_style.opacity;
+    let op_blur = p70.paint_tree().find(layout_id(pop70)).expect("pop").style.box_style.fx.opacity;
     assert!([op_before, op_text, op_focus, op_blur].into_iter().all(|o| (o - 0.5).abs() < 0.01),
         "clamped-out abspos preserved opacity 0.5 across text/focus/blur: {op_before} -> {op_text} -> {op_focus} -> {op_blur}");
 
@@ -1358,12 +2099,12 @@ fn audit_regression_textarea_resize_flex_shrink_scroller_shadow_movebefore_and_z
         let pop70c = by_id(&p70c, "pop");
         eval(&mut p70c, "document.getElementById('pop').focus();0");
         p70c.advance_time(Duration::from_millis(16), true, &mut FixedTextMeasurer);
-        let op_f = p70c.paint_tree().find(layout_id(pop70c)).expect("pop").style.box_style.opacity;
+        let op_f = p70c.paint_tree().find(layout_id(pop70c)).expect("pop").style.box_style.fx.opacity;
         assert!((op_f - 0.4).abs() < 0.01, "focus opacity {start_op} -> 0.8 under clamped 0.5 painted 0.4, got {op_f}");
         eval(&mut p70c, "const e=document.getElementById('pop');e.blur();e.classList.add('anim');0");
         p70c.advance_time(Duration::from_millis(50), true, &mut FixedTextMeasurer);
         p70c.advance_time(Duration::from_millis(150), true, &mut FixedTextMeasurer);
-        let op_a = p70c.paint_tree().find(layout_id(pop70c)).expect("pop").style.box_style.opacity;
+        let op_a = p70c.paint_tree().find(layout_id(pop70c)).expect("pop").style.box_style.fx.opacity;
         assert!((op_a - 0.4).abs() < 0.01, "anim opacity {start_op} -> 0.8 under clamped 0.5 painted 0.4, got {op_a}");
     }
 
@@ -1413,11 +2154,12 @@ fn audit_regression_textarea_resize_flex_shrink_scroller_shadow_movebefore_and_z
     let mut p74b = PageSession::new(Size::new(300., 200.), RuntimeConfig::default());
     p74b.handle_command(PageCommand::LoadHtml { base_url: "https://t.test/".into(), html: html74b.into() }, &mut FixedTextMeasurer);
     p74b.advance_time(Duration::from_millis(16), true, &mut FixedTextMeasurer);
-    let other74b = by_id(&p74b, "other");
-    let w74b = Witness::of(&p74b, other74b);
+    let work = start_work(&mut p74b);
     eval(&mut p74b, "document.getElementById('q').focus();0");
     p74b.advance_time(Duration::from_millis(16), true, &mut FixedTextMeasurer);
-    assert!(!w74b.restyled(&p74b), "unrelated shadow root without authored focus rules keeps fast focus path active");
+    assert_work(&mut p74b, work, 2, 5, "shadow focus");
+    assert_eq!(eval(&mut p74b, "document.activeElement === document.getElementById('q')"), "true");
+    assert_live_geometry_matches_full_layout(&mut p74b, "shadow focus");
 
     // 74c. Shadow :host(:is(.peer:empty + #h)) updates when preceding sibling .peer gains a child (Astra R23 #2).
     let html74c = "<!doctype html><style>body{margin:0}</style>\
@@ -1430,6 +2172,8 @@ fn audit_regression_textarea_resize_flex_shrink_scroller_shadow_movebefore_and_z
     assert_eq!(eval(&mut p74c, "Math.round(document.getElementById('h').getBoundingClientRect().width)"), "80");
     assert_eq!(eval(&mut p74c, "document.getElementById('peer').appendChild(document.createElement('span'));Math.round(document.getElementById('h').getBoundingClientRect().width)"), "40");
 
+    }
+    {
     // 75. Shadow @scope (:host(:focus)) prelude restyles .indicator when host is focused (Astra R23 #3).
     let html75 = "<!doctype html><style>body{margin:0}</style>\
         <body><div id=sh tabindex=0></div><script>\
@@ -1455,7 +2199,7 @@ fn audit_regression_textarea_resize_flex_shrink_scroller_shadow_movebefore_and_z
     let iframe76 = by_id(&p76, "f");
     let frame_render = &p76.host.frames.by_iframe.get(&iframe76).expect("iframe").render;
     let urls76: Vec<String> = frame_render.styles.elements.values()
-        .flat_map(|s| s.box_style.background_images.iter())
+        .flat_map(|s| s.box_style.paint.background_images.iter())
         .filter_map(|bg| match bg { makepad_web_css::BackgroundImage::Url(u) => Some(u.clone()), _ => None })
         .collect();
     assert!(urls76.iter().any(|u| u == "https://t.test/b/icon.png"), "iframe base change rebased identical inline sheet url(): {urls76:?}");
@@ -1469,19 +2213,20 @@ fn audit_regression_textarea_resize_flex_shrink_scroller_shadow_movebefore_and_z
     p77.advance_time(Duration::from_millis(16), true, &mut FixedTextMeasurer);
     eval(&mut p77, "document.getElementById('b').focus();0");
     p77.advance_time(Duration::from_millis(16), true, &mut FixedTextMeasurer);
-    let (b77, other77) = (by_id(&p77, "b"), by_id(&p77, "other"));
-    let w77 = Witness::of(&p77, other77);
+    let b77 = by_id(&p77, "b");
+    let work = start_work(&mut p77);
     let pt77 = crate::hover_fast::tests::center(&p77, b77);
     let btn_pressed = |p: &PageSession| {
-        match &p.paint_tree().find(layout_id(b77)).expect("btn").content {
-            makepad_web_layout::PaintContent::Form(makepad_web_types::FormControlKind::Button { pressed, .. }) => *pressed,
-            other => panic!("expected native Button, got {other:?}"),
+        let content = &p.paint_tree().find(layout_id(b77)).expect("btn").content;
+        match content.form() {
+            Some(makepad_web_types::FormControlKind::Button { pressed, .. }) => *pressed,
+            _ => panic!("expected native Button, got {content:?}"),
         }
     };
     p77.handle_command(PageCommand::Input(makepad_web_types::WebInputEvent::MouseDown { x: pt77.x, y: pt77.y, button: 0, clicks: 1 }), &mut FixedTextMeasurer);
     p77.advance_time(Duration::from_millis(16), true, &mut FixedTextMeasurer);
     assert!(btn_pressed(&p77), "button painted pressed=true while mouse is down alongside sibling local relayout");
-    assert!(!w77.restyled(&p77) && !w77.relaid_out(&p77), "Scenario 77 stayed on fast :active + local relayout path");
+    assert_work(&mut p77, work, 2, 4, "button press");
     p77.handle_command(PageCommand::Input(makepad_web_types::WebInputEvent::MouseUp { x: pt77.x, y: pt77.y, button: 0 }), &mut FixedTextMeasurer);
     p77.advance_time(Duration::from_millis(16), true, &mut FixedTextMeasurer);
     assert!(!btn_pressed(&p77), "button painted pressed=false after mouse up");
@@ -1499,7 +2244,7 @@ fn audit_regression_textarea_resize_flex_shrink_scroller_shadow_movebefore_and_z
         let mut p78 = PageSession::new(Size::new(300., 200.), RuntimeConfig::default());
         p78.handle_command(PageCommand::LoadHtml { base_url: "https://t.test/".into(), html: html78 }, &mut FixedTextMeasurer);
         p78.advance_time(Duration::from_millis(16), true, &mut FixedTextMeasurer);
-        let w78 = Witness::of(&p78, by_id(&p78, "sib"));
+        let work = start_work(&mut p78);
         for step in 1..=128 {
             let h = 20.0 + (step as f64) / 128.0;
             eval(&mut p78, &format!("(()=>{{const fr=document.getElementById('fr');const n=document.createElement('div');n.style.height='{h}px';fr.replaceChildren(n);return fr.offsetHeight;}})()"));
@@ -1507,9 +2252,8 @@ fn audit_regression_textarea_resize_flex_shrink_scroller_shadow_movebefore_and_z
         let expected = 21.0 + spacer_h as f64;
         let y78: f64 = eval(&mut p78, "document.getElementById('sib').getBoundingClientRect().top").parse().unwrap();
         assert_eq!(y78, expected, "Scenario 78 ({label}): 128x 1/128px increments expected {expected}, got {y78}");
-        if spacer_h == 0 {
-            assert!(!w78.relaid_out(&p78), "Scenario 78 ({label}): exact grid 1/128px shifts stayed on fast path");
-        }
+        let boxes_per_edit = if spacer_h == 0 { 4 } else { 12 };
+        assert_work(&mut p78, work, 3 * 128, boxes_per_edit * 128, "repeated subpixel shifts");
         assert_live_geometry_matches_full_layout(&mut p78, &format!("Scenario 78 ({label}) 128x 1/128px"));
     }
 
@@ -1527,10 +2271,10 @@ fn audit_regression_textarea_resize_flex_shrink_scroller_shadow_movebefore_and_z
         eval(&mut p78b, "const fr=document.getElementById('fr');const n=document.createElement('div');n.style.height='20.484375px';fr.replaceChildren(n);fr.offsetHeight");
         let y78b: f64 = eval(&mut p78b, "document.getElementById('sib').getBoundingClientRect().top").parse().unwrap();
         assert_eq!(y78b, 262164.5, "Scenario 78b ({label}): expected exact 262164.5, got {y78b}");
-        let spliced_edges: Vec<_> = p78b.paint_tree().nodes.iter().flat_map(|n| n.collapsed_edges.iter().map(|s| s.rect)).collect();
+        let spliced_edges: Vec<_> = p78b.paint_tree().nodes.iter().flat_map(|n| n.collapsed_edges().iter().map(|s| s.rect)).collect();
         assert!(!spliced_edges.is_empty(), "Scenario 78b ({label}): table emitted collapsed_edges");
         assert_live_geometry_matches_full_layout(&mut p78b, &format!("Scenario 78b ({label}) 262144px rounding tie"));
-        let full_edges: Vec<_> = p78b.paint_tree().nodes.iter().flat_map(|n| n.collapsed_edges.iter().map(|s| s.rect)).collect();
+        let full_edges: Vec<_> = p78b.paint_tree().nodes.iter().flat_map(|n| n.collapsed_edges().iter().map(|s| s.rect)).collect();
         assert_eq!(spliced_edges, full_edges, "Scenario 78b ({label}): collapsed_edges rectangles match full layout bit-for-bit");
     }
 
@@ -1607,6 +2351,8 @@ fn audit_regression_textarea_resize_flex_shrink_scroller_shadow_movebefore_and_z
     assert_eq!(sy82, 4.0, "Scenario 82: following sibling stayed at 4px, got {sy82}");
     assert_live_geometry_matches_full_layout(&mut p82, "Scenario 82 negative-margin zero clamp");
 
+    }
+    {
     // 83. Growing an empty flow-root before text inside a disc list item moves the ancestor's
     // outside marker down by exact 10px with the first baseline (Astra R28 #3).
     let html83 = "<!doctype html><style>body{margin:0;padding-left:40px}li{list-style-type:disc;font-size:20px;line-height:20px}\
@@ -1615,9 +2361,9 @@ fn audit_regression_textarea_resize_flex_shrink_scroller_shadow_movebefore_and_z
     p83.handle_command(PageCommand::LoadHtml { base_url: "https://t.test/".into(), html: html83.into() }, &mut FixedTextMeasurer);
     p83.advance_time(Duration::from_millis(16), true, &mut FixedTextMeasurer);
     let li83 = by_id(&p83, "li");
-    let marker_y_before = p83.paint_tree().find(layout_id(li83)).expect("li").marker.as_ref().expect("marker").rect.y;
+    let marker_y_before = p83.paint_tree().find(layout_id(li83)).expect("li").marker().expect("marker").rect.y;
     eval(&mut p83, "const fr=document.getElementById('fr');const n=document.createElement('div');n.style.height='30px';fr.replaceChildren(n);fr.offsetHeight");
-    let marker_y_after = p83.paint_tree().find(layout_id(li83)).expect("li").marker.as_ref().expect("marker").rect.y;
+    let marker_y_after = p83.paint_tree().find(layout_id(li83)).expect("li").marker().expect("marker").rect.y;
     assert_eq!(marker_y_after, marker_y_before + 10.0, "Scenario 83: list-item marker moved down 10px: {marker_y_before} -> {marker_y_after}");
     assert_matches_full_layout(&mut p83, "Scenario 83 list-item ancestor marker");
 
@@ -1703,15 +2449,15 @@ fn audit_regression_textarea_resize_flex_shrink_scroller_shadow_movebefore_and_z
     p81e.host.flush_layout(&mut FixedTextMeasurer);
     let li81e = by_id(&p81e, "li");
     assert!(
-        p81e.paint_tree().find(layout_id(li81e)).expect("li").marker_image.is_some(),
+        p81e.paint_tree().find(layout_id(li81e)).expect("li").marker_image().is_some(),
         "Scenario 81e setup: marker_image loaded (style={:?}, marker={:?}, bg_urls={:?}, state={:?})",
         p81e.host.styles.elements.get(&li81e).map(|s| (&s.box_style.display, s.inherited.ext.as_ref().and_then(|e| e.extra(makepad_web_css::PropId::ListStyleImage)))),
-        p81e.host.styles.marker.get(&li81e).map(|m| &m.box_style.content),
+        p81e.host.styles.marker.get(&li81e).map(|m| &m.box_style.misc.content),
         p81e.host.page.pictures.background_urls,
         p81e.host.page.pictures.states[img_idx],
     );
     eval(&mut p81e, "const fr=document.getElementById('fr');const n=document.createElement('div');n.style.height='2097136px';fr.replaceChildren(n);fr.offsetHeight");
-    let img_y = p81e.paint_tree().find(layout_id(li81e)).expect("li").marker_image.expect("marker_image").1.y;
+    let img_y = p81e.paint_tree().find(layout_id(li81e)).expect("li").marker_image().expect("marker_image").1.y;
     assert_eq!(img_y, 2097136.125, "Scenario 81e: marker_image top landed at exact 2097136.125, got {img_y}");
     assert_matches_full_layout(&mut p81e, "Scenario 81e outside list-style-image strut");
 
@@ -1752,6 +2498,8 @@ fn audit_regression_textarea_resize_flex_shrink_scroller_shadow_movebefore_and_z
     assert_eq!(p88.paint_tree().content_size.width, 300.0, "Scenario 88: 0x0 block at x=1000 kept content_size.width=300");
     assert_live_geometry_matches_full_layout(&mut p88, "Scenario 88 empty-rect overflow union");
 
+    }
+    {
     // 89a. Enabling column-count:2 or line-clamp:2 on a non-isolated block establishes a new BFC,
     // stopping its child's margin-top:10px from collapsing out (Opus R31 #A).
     for (label, js_edit) in [
@@ -1845,4 +2593,162 @@ fn audit_regression_textarea_resize_flex_shrink_scroller_shadow_movebefore_and_z
     eval(&mut p92, "document.getElementById('abs').remove();document.getElementById('fr').offsetHeight");
     assert_ne!(eval(&mut p92, "document.elementFromPoint(130,130)?.id || ''"), "abs", "Scenario 92: removed newly-abspos box is gone");
     assert_live_geometry_matches_full_layout(&mut p92, "Scenario 92 newly-abspos remap out_of_flow_nodes");
+    }
+}
+
+#[test]
+fn an_item_that_comes_or_goes_renumbers_the_items_after_it() {
+    let mut p = PageSession::new(Size::new(400., 300.), RuntimeConfig::default());
+    p.handle_command(PageCommand::LoadHtml { base_url: "https://t.test/".into(), html: "<!doctype html><style>body{margin:0} ol{width:200px;margin:0}</style>
+        <ol id=list><li>one</li><li id=b>two</li><li>three<ol id=inner><li>in</li></ol></li></ol><p>after</p>".into() }, &mut FixedTextMeasurer);
+    let numbers = |p: &PageSession| {
+        let tree = p.paint_tree();
+        let (mut live, mut i) = (vec![0], 0);
+        while i < live.len() { live.extend(&tree.nodes[live[i]].children); i += 1; }
+        let mut shown: Vec<_> = live.iter().filter_map(|&i| Some((tree.nodes[i].id?.0, tree.nodes[i].marker()?.text.to_string()))).collect();
+        shown.sort();
+        shown
+    };
+    assert_eq!(numbers(&p).len(), 4);
+    for step in ["b.before(Object.assign(document.createElement('li'), { id: 'new', textContent: 'new' }))", "inner.prepend(document.createElement('li'))",
+        "b.remove()", "list.prepend(b)", "list.start = 5", "b.value = 20", "inner.replaceChildren()"] {
+        p.eval_command(1, step, &mut Vec::new());
+        p.advance_time(Duration::ZERO, true, &mut FixedTextMeasurer);
+        let shown = numbers(&p);
+        assert_live_geometry_matches_full_layout(&mut p, step);
+        assert_eq!(shown, numbers(&p), "{step}");
+    }
+}
+
+#[test]
+fn replacing_a_nonempty_label_keeps_selector_matches_until_it_empties() {
+    let mut p = page("<style>:has(> :empty){color:red} #bar{position:absolute;top:10px;width:180px}</style>
+        <div id=bar><span id=t>0:10</span></div><p>Unchanged</p>");
+    let label = by_id(&p, "t");
+    let original = p.host.page.dom.first_child(label).unwrap();
+    let start = start_work(&mut p);
+    p.host.page.dom.set_text_content(label, "1:23:45");
+    p.advance_time(Duration::ZERO, true, &mut FixedTextMeasurer);
+    assert_work(&mut p, start, 0, 30, "nonempty text replacement");
+    // A replacement gets a new text node and the splice can use a new
+    // storage slot. Compare every live box and pixel, independent of slots.
+    assert_ne!(p.host.page.dom.first_child(label), Some(original));
+    assert_live_geometry_matches_full_layout(&mut p, "label with wider text");
+    let start = start_work(&mut p);
+    let text = p.host.page.dom.first_child(label).unwrap();
+    p.host.page.dom.set_character_data(text, "1:24");
+    p.advance_time(Duration::ZERO, true, &mut FixedTextMeasurer);
+    assert_work(&mut p, start, 0, 30, "nonempty character data");
+    assert_eq!(p.host.page.dom.first_child(label), Some(text));
+    assert_live_geometry_matches_full_layout(&mut p, "label with shorter text");
+    p.host.page.dom.set_text_content(label, "");
+    p.advance_time(Duration::ZERO, true, &mut FixedTextMeasurer);
+    let bar = by_id(&p, "bar");
+    assert_eq!(p.host.styles.elements[&bar].inherited.color, makepad_web_types::Color::rgb(255, 0, 0));
+}
+
+#[test]
+fn fading_a_leaf_rebuilds_stacking_without_relaying_out_the_row() {
+    let mut p = page("<!doctype html><style>
+        #row{display:flex;flex-wrap:wrap}
+        section{width:128px;padding:4px}
+        .art{height:55px;background:red}
+        .label{height:20px;background:black;margin-top:-8px}
+        .active .label{background:blue}
+        .active .art{opacity:.6}
+        .tall .art{height:77px;opacity:.6}
+        </style><div id=row><section id=card><div id=art class=art></div><div class=label></div></section>
+        <section><div class=art></div></section></div>");
+    let card = by_id(&p, "card");
+    let art = layout_id(by_id(&p, "art"));
+    for (class, opacity) in [("active", 0.6), ("", 1.0)] {
+        let start = start_work(&mut p);
+        set_class(&mut p, card, class);
+        assert_work(&mut p, start, 2, 0, "changing a leaf's stacking context");
+        assert_eq!(p.paint_tree().find(art).unwrap().style.box_style.fx.opacity, opacity);
+        assert_matches_full_layout(&mut p, "overlapping siblings across a stacking change");
+    }
+    set_class(&mut p, card, "tall");
+    assert_eq!(p.paint_tree().find(art).unwrap().border_box.height, 77.);
+    assert_matches_full_layout(&mut p, "opacity and size changed together");
+}
+
+#[test]
+fn an_absolute_overlay_toggles_its_transform_beside_a_transformed_sibling() {
+    let mut p = page(&format!("<!doctype html><style>
+        body {{margin:0}} #rail {{position:relative;width:180px;height:12px}}
+        #base, #mark {{position:absolute;left:0;top:0;width:40px;height:12px}}
+        #base {{background:blue;transform:scaleX(1.5)}}
+        #mark {{background:red}} #mark.active {{transform:translateX(80px)}}
+        #mark.beyond {{transform:translateX(170px)}}
+        </style><div id=rail><div id=base></div><div id=mark></div></div>{}",
+        "<div style='height:2px'></div>".repeat(150)));
+    let mark = by_id(&p, "mark");
+    let at = makepad_web_types::Point::new(95., 6.);
+    assert_ne!(p.host.hit_test_fast(at).map(|h| h.node), Some(layout_id(mark)));
+    for class in ["active", ""] {
+        let start = start_work(&mut p);
+        set_class(&mut p, mark, class);
+        assert_eq!(p.host.hit_test_fast(at).map(|h| h.node) == Some(layout_id(mark)), class == "active");
+        assert_work(&mut p, start, 1, 0, "a contained overlay gained or lost a transform");
+        assert_matches_full_layout(&mut p, "the layer moves inside a transformed group");
+    }
+    set_class(&mut p, mark, "beyond");
+    let overflow = p.paint_tree().find(layout_id(by_id(&p, "rail"))).unwrap().overflow_rect;
+    assert_eq!((overflow.x, overflow.right()), (-10., 210.));
+    assert_matches_full_layout(&mut p, "the layer adds overflow");
+}
+
+#[test]
+fn a_batch_removing_all_transforms_restores_flow_height_overflow() {
+    let mut p = page("<!doctype html><style>
+        body{margin:0} #rail{position:relative;width:120px;height:20px}
+        #flow{height:5px;margin-bottom:50px}
+        .layer{position:absolute;top:0;left:0;width:10px;height:10px;transform:translateX(10px)}
+        #rail.off .layer{transform:none}
+        </style><div id=rail><div id=flow></div><div class=layer></div><div class=layer></div></div>");
+    let rail = by_id(&p, "rail");
+    let height = |p: &PageSession| p.paint_tree().find(layout_id(rail)).unwrap().overflow_rect.height;
+    assert_eq!(height(&p), 20.);
+    set_class(&mut p, rail, "off");
+    assert_eq!(height(&p), 55.);
+    assert_matches_full_layout(&mut p, "both overlays lost their transforms in the same restyle");
+}
+
+/// A box's own size places it on a `ray()` offset path, so a local relayout that resizes it
+/// moves it as a full layout does.
+#[test]
+fn moving_an_absolute_box_recomputes_its_motion_path() {
+    let mut p = page("<!doctype html><style>
+        body{margin:0} #box{position:relative;width:200px;height:100px}
+        #mover{position:absolute;left:0;top:0;width:100px;height:20px;
+            offset-path:ray(90deg closest-side);offset-position:50% 50%;offset-distance:0}
+        #mover.moved{left:10px}
+        </style><div id=box><div id=mover></div></div>");
+    let mover = by_id(&p, "mover");
+    let left = |p: &PageSession| p.paint_tree().bounding_client_rect(layout_id(mover)).unwrap().x;
+    assert_eq!(left(&p), 50.);
+    set_class(&mut p, mover, "moved");
+    assert_eq!(p.paint_tree().find(layout_id(mover)).unwrap().border_box.x, 10.);
+    assert_eq!(left(&p), 50.);
+    assert_matches_full_layout(&mut p, "the anchor stays at its offset position");
+}
+
+#[test]
+fn resizing_a_box_on_an_offset_path_moves_it() {
+    let mut p = page(&format!("<!doctype html><style>
+        body{{margin:0}} #box{{width:200px;height:100px;overflow:hidden}}
+        #mover{{width:100px;height:20px;offset-path:ray(90deg closest-side);offset-position:50% 50%;offset-distance:0}}
+        #mover.wide{{width:200px}}
+        </style><div id=box><div id=mover></div></div>{}", "<div style='height:2px'></div>".repeat(100)));
+    let mover = by_id(&p, "mover");
+    let left = |p: &PageSession| p.paint_tree().bounding_client_rect(layout_id(mover)).unwrap().x;
+    assert_eq!(left(&p), 50.);
+    for (class, x) in [("wide", 0.), ("", 50.)] {
+        let start = start_work(&mut p);
+        set_class(&mut p, mover, class);
+        assert_work(&mut p, start, 1, 4, "an offset path box changed width");
+        assert_eq!(left(&p), x, "its anchor stays at the offset position");
+        assert_matches_full_layout(&mut p, "the offset path places the resized box");
+    }
 }

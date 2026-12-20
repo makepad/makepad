@@ -409,3 +409,28 @@ fn devtools_perf_recording_captures_phases_slowest_hot_selectors_and_thrash() {
          s.layout_thrash[0].forced_layouts >= 3].join()"#),
         format!("true,true,true,true,{BASE},{},true,true,true", trace.frames.len()));
 }
+
+#[test]
+fn elements_reads_one_level_and_reveals_only_ancestors() {
+    use makepad_web_runtime::DevToolsDomSnapshot as Snapshot;
+    let html = format!("<main><article><em id=found>ok</em></article>{}</main>", "<section><i>other</i></section>".repeat(128));
+    let tab = tab(&[], &html);
+    let doc = tab.page.devtools_dom_snapshot(Snapshot::children_of(0));
+    assert_eq!(doc.nodes.iter().map(|n| n.tag.as_str()).collect::<Vec<_>>(), ["html", "head", "body"]);
+    let body = tab.page.devtools_dom_snapshot(Snapshot::children_of(doc.nodes[2].node_id));
+    assert_eq!(body.nodes.len(), 1);
+    assert_eq!(body.nodes[0].child_count, 129);
+    let main = tab.page.devtools_dom_snapshot(Snapshot::children_of(body.nodes[0].node_id));
+    assert_eq!(main.nodes.len(), 129);
+    assert!(main.nodes.iter().all(|n| n.depth == 3 && n.child_count == 1));
+    let path = tab.page.devtools_dom_snapshot(Snapshot::path_to(tab.node("found").unwrap()));
+    assert_eq!(path.nodes.iter().map(|n| n.tag.as_str()).collect::<Vec<_>>(), ["html", "body", "main", "article", "em"]);
+    assert_eq!(path.nodes.iter().filter(|n| n.tag == "section").count(), 0);
+    let first = tab.page.devtools_dom_snapshot(Snapshot::page_after(0));
+    let second = tab.page.devtools_dom_snapshot(Snapshot::page_after(first.nodes.last().unwrap().node_id));
+    assert!(!first.nodes.is_empty() && !second.nodes.is_empty());
+    let last = second.nodes.last().unwrap().node_id;
+    assert!(tab.page.devtools_dom_snapshot(Snapshot::page_after(last)).nodes.is_empty());
+    let whole = tab.page.devtools_dom_snapshot(usize::MAX);
+    assert_eq!(first.nodes.into_iter().chain(second.nodes).collect::<Vec<_>>(), whole.nodes);
+}

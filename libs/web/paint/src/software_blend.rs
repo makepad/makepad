@@ -91,7 +91,10 @@ impl Raster<'_> {
         let layered = backdrop_root && self.hidden == 0 && within_cap;
         let backdrop_host = !backdrop_root && self.hidden == 0 && within_cap;
         if backdrop_host {
-            self.backdrop_hosts.push(Some(self.layers.len() - 1));
+            // A host inside an unread one (a shape clip's inside an opacity's) reads what that
+            // one would have read, not the still empty layer between them.
+            let outer = self.backdrop_hosts.last_mut().and_then(Option::take);
+            self.backdrop_hosts.push(Some(outer.unwrap_or(self.layers.len() - 1)));
         }
         if layered {
             let parent = self.layers.last().expect("base layer");
@@ -157,7 +160,7 @@ mod tests {
     fn isolated_group_bounds_the_backdrop() {
         let fill = |x: f32, color| DisplayItem::FillRect { rect: Rect::new(x, 0., 1., 1.), color, radii: BorderRadii::ZERO };
         let row = |items: Vec<DisplayItem>| {
-            let list = DisplayList { viewport: Size::new(3., 1.), content_size: Size::new(3., 1.), background: Color::rgb(0, 0, 255), items };
+            let list = DisplayList { viewport: Size::new(3., 1.), content_size: Size::new(3., 1.), background: Color::rgb(0, 0, 255), items, ..Default::default() };
             let fb = rasterize_display_list(&list, &Default::default());
             [fb.pixel(0, 0), fb.pixel(1, 0), fb.pixel(2, 0)]
         };

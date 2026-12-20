@@ -176,13 +176,8 @@ fn list(page: &PageSession) -> &DisplayList {
 /// The painted text with its spaces taken out.
 fn text(page: &PageSession) -> String {
     list(page)
-        .items
-        .iter()
-        .filter_map(|item| match item {
-            DisplayItem::TextRun { text, .. } => Some(text.as_str()),
-            _ => None,
-        })
-        .flat_map(str::chars)
+        .text_runs()
+        .flat_map(|run| run.text.chars())
         .filter(|c| !c.is_whitespace())
         .collect()
 }
@@ -211,6 +206,9 @@ fn http_html_css_image_svg_and_pseudos_pipeline() {
         events.iter().any(|e| matches!(
             e,
             RuntimeEvent::Resource(ResourceOp::PutImageRgba { width: 4, height: 4, rgba, .. }) if rgba.len() == 64
+        ) || matches!(
+            e,
+            RuntimeEvent::Resource(ResourceOp::PutImageEncoded { width: 4, height: 4, rgba: Some(rgba), .. }) if rgba.len() == 64
         )),
         "the picture is decoded off the page's thread"
     );
@@ -219,7 +217,7 @@ fn http_html_css_image_svg_and_pseudos_pipeline() {
         "the inline svg is registered"
     );
     let items = &list(&page).items;
-    assert!(items.iter().any(|i| matches!(i, DisplayItem::FillGradient { .. })), "gradient header");
+    assert!(items.iter().any(|i| matches!(i, DisplayItem::FillGradient(_))), "gradient header");
     assert!(text(&page).contains("★Hi"), "generated content before the text: {}", text(&page));
     let image = items
         .iter()
@@ -259,12 +257,10 @@ fn stylesheet_order_deterministic_under_out_of_order_delivery() {
     hits.sort();
     assert_eq!(hits, ["/", "/a.css", "/b.css", "/imp.css"], "a sheet importing itself is asked once");
     let items = &list(&page).items;
-    let (color, size) = items
-        .iter()
-        .find_map(|i| match i {
-            DisplayItem::TextRun { color, font, text, .. } if text.contains('x') => Some((*color, font.size_px)),
-            _ => None,
-        })
+    let (color, size) = list(&page)
+        .text_runs()
+        .find(|run| run.text.contains('x'))
+        .map(|run| (run.color, run.font.size_px))
         .expect("the paragraph's text");
     assert_eq!(color, Color { r: 0, g: 255, b: 0, a: 255 }, "the importer wins over its import");
     assert_eq!(size, 30.0, "the import applies");
@@ -349,12 +345,19 @@ fn wheel_scroll_container_and_viewport_clamping() {
     assert!(!events.iter().any(|e| matches!(e, RuntimeEvent::StatsUpdated(_))), "a scroll lays nothing out");
     wheel(&mut page, 10.0, 10.0, 1000.0);
     assert_eq!(offset(&page), 300.0, "clamped to the content");
+    // The box takes its remaining 240 px and chains the rest of the same wheel to the page.
+    assert_eq!(page.paint_tree().viewport_scroll, Point::new(0.0, 760.0));
+    wheel(&mut page, 400.0, 300.0, -760.0);
+    assert_eq!(page.paint_tree().viewport_scroll, Point::ZERO);
+    assert_eq!(offset(&page), 300.0, "scrolling outside the box leaves it at the end");
     wheel(&mut page, 400.0, 300.0, 120.0);
     assert_eq!(page.paint_tree().viewport_scroll, Point::new(0.0, 120.0), "outside the box the page scrolls");
     wheel(&mut page, 400.0, 300.0, -1000.0);
+    assert_eq!(page.paint_tree().viewport_scroll, Point::ZERO, "clamped at the top");
     wheel(&mut page, 10.0, 10.0, 50.0);
     assert_eq!(page.paint_tree().viewport_scroll.y, 50.0, "a box at its end passes the wheel on");
     key(&mut page, "End");
+    page.advance_time(Duration::from_millis(300), true, &mut FixedTextMeasurer);
     assert_eq!(page.paint_tree().viewport_scroll.y, 1500.0, "the end of the document");
     assert_eq!(boxes, page.paint_tree().nodes.iter().map(|n| n.border_box).collect::<Vec<_>>());
 }
@@ -381,9 +384,10 @@ fn form_input_typing_checkbox_radio_and_get_submission() {
     input(&mut page, WebInputEvent::TextInput { text: "z".to_string() });
     let field = |page: &PageSession| {
         list(page).items.iter().find_map(|i| match i {
-            DisplayItem::FormControl { kind: FormControlKind::TextInput { value, focused: true, caret, .. }, .. } => {
-                Some((value.clone(), *caret))
-            }
+            DisplayItem::FormControl(c) => match &c.kind {
+                FormControlKind::TextInput { value, focused: true, caret, .. } => Some((value.clone(), *caret)),
+                _ => None,
+            },
             _ => None,
         })
     };
@@ -397,10 +401,10 @@ fn form_input_typing_checkbox_radio_and_get_submission() {
             .items
             .iter()
             .filter_map(|i| match i {
-                DisplayItem::FormControl {
-                    kind: FormControlKind::Checkbox { checked } | FormControlKind::Radio { checked },
-                    ..
-                } => Some(*checked),
+                DisplayItem::FormControl(c) => match &c.kind {
+                    FormControlKind::Checkbox { checked } | FormControlKind::Radio { checked } => Some(*checked),
+                    _ => None,
+                },
                 _ => None,
             })
             .collect::<Vec<_>>()

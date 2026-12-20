@@ -4,7 +4,7 @@
 //! gradient when their stops line up, else drawn as nested opacity groups.
 
 use makepad_web_css::{BackgroundImage, CrossFade, CrossFadeSource};
-use makepad_web_types::{BorderRadii, Color, DisplayItem, GradientFill, Rect, Size};
+use makepad_web_types::{BorderRadii, Color, DisplayItem, FillGradientData, GradientFill, Rect, Size};
 
 /// CSS Images 4 distributes the unassigned percentage equally, normalizes an
 /// overfull sum and leaves an underfull sum transparent. Nested blends use
@@ -40,7 +40,7 @@ pub(super) fn fade_layer(fade: &CrossFade, tile: Rect, pitch: Size, rect: Rect, 
     if fills.is_empty() { return true; }
     let solid = |f: &GradientFill| f.stops.first().is_some_and(|s| f.stops.iter().all(|t| t.color == s.color));
     let template = fills.iter().find(|(f, _)| !solid(f)).unwrap_or(&fills[0]);
-    let draw = |fill| DisplayItem::FillGradient { rect, radii, tile, pitch, fill };
+    let draw = |fill| DisplayItem::from(FillGradientData { rect, radii, tile, pitch, fill });
     let aligned = fills.iter().all(|(f, _)| solid(f) || (f.kind == template.0.kind && f.repeating == template.0.repeating
         && f.stops.len() == template.0.stops.len() && f.stops.iter().zip(&template.0.stops).all(|(a,b)| a.offset == b.offset)));
     let constant_alpha = fills.iter().all(|(f, _)| f.stops.first().is_some_and(|s| f.stops.iter().all(|t| t.color.a == s.color.a)));
@@ -88,7 +88,7 @@ pub(super) fn fade_layer(fade: &CrossFade, tile: Rect, pitch: Size, rect: Rect, 
         for stop in &mut fill.stops { stop.color.a = 255; }
         sum += w;
         out.push(DisplayItem::PushOpacity((w / sum) as f32));
-        out.push(DisplayItem::FillGradient { rect, radii: BorderRadii::ZERO, tile, pitch, fill });
+        out.push(DisplayItem::from(FillGradientData { rect, radii: BorderRadii::ZERO, tile, pitch, fill }));
         out.push(DisplayItem::PopOpacity);
     }
     out.push(DisplayItem::PopOpacity);

@@ -58,14 +58,14 @@ impl Raster<'_> {
 #[cfg(test)]
 mod tests {
     use crate::rasterize_display_list;
-    use makepad_web_types::{BorderRadii, Color, DisplayItem, DisplayList, GradientFill, GradientKind, GradientStop, Rect, Size};
+    use makepad_web_types::{BorderRadii, Color, DisplayItem, DisplayList, FillGradientData, GradientFill, GradientKind, GradientStop, Rect, Size};
 
     fn fill(rect: Rect, color: Color) -> DisplayItem {
         DisplayItem::FillRect { rect, color, radii: BorderRadii::ZERO }
     }
 
     fn row(items: Vec<DisplayItem>) -> Vec<u8> {
-        let list = DisplayList { viewport: Size::new(4., 1.), content_size: Size::new(4., 1.), background: Color::BLACK, items };
+        let list = DisplayList { viewport: Size::new(4., 1.), content_size: Size::new(4., 1.), background: Color::BLACK, items, ..Default::default() };
         let fb = rasterize_display_list(&list, &Default::default());
         (0..4).map(|x| fb.pixel(x, 0).r).collect()
     }
@@ -73,9 +73,9 @@ mod tests {
     #[test]
     fn alpha_and_luminance_masks_scale_the_group() {
         let view = Rect::new(0., 0., 4., 1.);
-        let fade = |from: Color, to: Color| DisplayItem::FillGradient { rect: view, radii: BorderRadii::ZERO, tile: view, pitch: Size::ZERO,
+        let fade = |from: Color, to: Color| DisplayItem::from(FillGradientData { rect: view, radii: BorderRadii::ZERO, tile: view, pitch: Size::ZERO,
             fill: GradientFill { kind: GradientKind::Linear { angle_deg: 90. }, repeating: false,
-                stops: vec![GradientStop { offset: 0., color: from }, GradientStop { offset: 1., color: to }] } };
+                stops: vec![GradientStop { offset: 0., color: from }, GradientStop { offset: 1., color: to }] } });
         let masked = |luminance, source: Vec<DisplayItem>| {
             let mut items = vec![DisplayItem::PushMask { bounds: view }, fill(view, Color::WHITE), DisplayItem::MaskSource { luminance }];
             items.extend(source);

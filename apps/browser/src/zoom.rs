@@ -66,45 +66,63 @@ pub fn page_viewport((w, h, dpi): (f32, f32, f32), z: f32) -> (f32, f32, f32) {
     (w / z, h / z, dpi * z)
 }
 
-/// Whether `items` is one root `PushScroll` .. `PopScroll` around everything (the paint
-/// crate's shape for every page).
-fn root_scroll_wraps(items: &[wt::DisplayItem]) -> bool {
-    if !matches!(items.first(), Some(wt::DisplayItem::PushScroll { .. })) {
-        return false;
-    }
+/// The viewport's closing scroll. Styled tracks can follow outside it.
+fn root_scroll_end(items: &[wt::DisplayItem]) -> Option<usize> {
+    if !matches!(items.first(), Some(wt::DisplayItem::PushScroll { id: wt::ScrollId(0), .. })) { return None; }
     let mut depth = 0usize;
     for (i, item) in items.iter().enumerate() {
         match item {
             wt::DisplayItem::PushScroll { .. } => depth += 1,
             wt::DisplayItem::PopScroll => {
-                depth = match depth.checked_sub(1) { Some(d) => d, None => return false };
-                if depth == 0 { return i + 1 == items.len(); }
+                depth = depth.checked_sub(1)?;
+                if depth == 0 { return Some(i); }
             }
             _ => {}
         }
     }
-    false
+    None
 }
 
-/// `list` as the surface draws it at zoom `z` (in the surface's points).
+/// `list` as the surface draws it at zoom `z` (in the surface's points). The text runs keep
+/// their indices, so the font table and text arena come along unchanged.
 pub fn zoomed_list(list: &wt::DisplayList, z: f32) -> wt::DisplayList {
-    let mut items = Vec::with_capacity(list.items.len() + 2);
-    let body = match list.items.first() {
-        Some(wt::DisplayItem::PushScroll { id, offset }) if root_scroll_wraps(&list.items) => {
-            items.push(wt::DisplayItem::PushScroll { id: *id, offset: wt::Point::new(offset.x * z, offset.y * z) });
-            &list.items[1..list.items.len() - 1]
-        }
-        _ => &list.items[..],
+    rezoom_snapshot(list, 1., z)
+}
+
+/// A hibernated scene keeps only its visible list, already scaled. Replace
+/// that scale rather than wrapping the previous snapshot on every zoom step.
+pub(crate) fn rezoom_snapshot(list: &wt::DisplayList, from: f32, to: f32) -> wt::DisplayList {
+    let ratio = (if is_default(to) { 1. } else { to }) / (if is_default(from) { 1. } else { from });
+    let append = |items: &mut Vec<wt::DisplayItem>, body: &[wt::DisplayItem]| {
+        let body = match body {
+            [wt::DisplayItem::PushTransform(m), inner @ .., wt::DisplayItem::PopTransform]
+                if !is_default(from) && *m == [from, 0., 0., from, 0., 0.] => inner,
+            _ => body,
+        };
+        if !is_default(to) { items.push(wt::DisplayItem::PushTransform([to, 0., 0., to, 0., 0.])); }
+        items.extend(body.iter().cloned());
+        if !is_default(to) { items.push(wt::DisplayItem::PopTransform); }
     };
-    let wrapped = items.len() == 1;
-    items.push(wt::DisplayItem::PushTransform([z, 0.0, 0.0, z, 0.0, 0.0]));
-    items.extend(body.iter().cloned());
-    items.push(wt::DisplayItem::PopTransform);
-    if wrapped {
+    let mut items = Vec::with_capacity(list.items.len() + 4);
+    if let (Some(wt::DisplayItem::PushScroll { id, offset }), Some(end)) = (list.items.first(), root_scroll_end(&list.items)) {
+        items.push(wt::DisplayItem::PushScroll { id: *id, offset: wt::Point::new(offset.x * ratio, offset.y * ratio) });
+        append(&mut items, &list.items[1..end]);
         items.push(wt::DisplayItem::PopScroll);
+        let tail = &list.items[end + 1..];
+        if !tail.is_empty() { append(&mut items, tail); }
+    } else {
+        append(&mut items, &list.items);
     }
-    let scale = |s: wt::Size| wt::Size::new(s.width * z, s.height * z);
-    wt::DisplayList { viewport: scale(list.viewport), content_size: scale(list.content_size), background: list.background, items }
+    let scale = |s: wt::Size| wt::Size::new(s.width * ratio, s.height * ratio);
+    wt::DisplayList {
+        viewport: scale(list.viewport),
+        content_size: scale(list.content_size),
+        background: list.background,
+        items,
+        fonts: list.fonts.clone(),
+        text_arena: list.text_arena.clone(),
+        ..Default::default()
+    }
 }
 
 /// An input event from the surface (its points) in the page's CSS px.
@@ -146,17 +164,24 @@ mod tests {
     #[test]
     fn zoomed_list_scales_under_the_root_scroll_and_input_maps_back() {
         let text = wt::DisplayItem::FillRect { rect: wt::Rect::new(10.0, 20.0, 30.0, 40.0), color: wt::Color::WHITE, radii: wt::BorderRadii::ZERO };
-        let list = wt::DisplayList {
-            viewport: wt::Size::new(400.0, 300.0), content_size: wt::Size::new(400.0, 900.0), background: wt::Color::WHITE,
-            items: vec![wt::DisplayItem::PushScroll { id: wt::ScrollId(0), offset: wt::Point::new(0.0, 50.0) }, text.clone(), wt::DisplayItem::PopScroll],
-        };
+        let font = wt::FontSpec::with_families(&["ZoomFace"]);
+        let mut list = wt::DisplayList::new(wt::Size::new(400.0, 300.0), wt::Size::new(400.0, 900.0), wt::Color::WHITE);
+        let run = list.text_run(wt::Point::new(10.0, 70.0), 60.0, "zoom", &font, wt::Color::BLACK, Default::default());
+        list.items = vec![wt::DisplayItem::PushScroll { id: wt::ScrollId(0), offset: wt::Point::new(0.0, 50.0) }, text.clone(), run.clone(),
+            wt::DisplayItem::PopScroll];
         let z = zoomed_list(&list, 2.0);
         assert_eq!((z.viewport, z.content_size), (wt::Size::new(800.0, 600.0), wt::Size::new(800.0, 1800.0)), "bars see the zoomed page");
         assert_eq!(z.items, vec![
             wt::DisplayItem::PushScroll { id: wt::ScrollId(0), offset: wt::Point::new(0.0, 100.0) },
-            wt::DisplayItem::PushTransform([2.0, 0.0, 0.0, 2.0, 0.0, 0.0]), text, wt::DisplayItem::PopTransform,
+            wt::DisplayItem::PushTransform([2.0, 0.0, 0.0, 2.0, 0.0, 0.0]), text, run, wt::DisplayItem::PopTransform,
             wt::DisplayItem::PopScroll,
         ], "the scroll offset is in surface points, the content scaled under it");
+        assert!(z.text_runs().map(|r| (r.text, r.font)).eq([("zoom", &font)]), "runs still resolve in the zoomed list");
+        list.items.push(wt::DisplayItem::FillRect { rect: wt::Rect::new(394., 0., 6., 300.),
+            color: wt::Color::BLACK, radii: wt::BorderRadii::ZERO });
+        let styled = zoomed_list(&list, 2.);
+        assert_eq!(&styled.items[..z.items.len()], &z.items);
+        assert_eq!(rezoom_snapshot(&styled, 2., 1.), list);
         assert_eq!(unzoom_input(wt::WebInputEvent::MouseDown { x: 40.0, y: 60.0, button: 0, clicks: 1 }, 2.0),
             wt::WebInputEvent::MouseDown { x: 20.0, y: 30.0, button: 0, clicks: 1 });
         assert_eq!(unzoom_input(wt::WebInputEvent::Wheel { x: 8.0, y: 8.0, dx: 0.0, dy: 40.0 }, 2.0),

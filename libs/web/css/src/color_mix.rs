@@ -6,15 +6,219 @@ use crate::color::{ColorArg, ColorCtx, ColorValue, HueMethod, Space};
 use crate::color_rcs::{parse_full, ParsedColor, SerialSpace};
 use crate::tokenizer::Token;
 use makepad_web_types::BlendMode;
-use crate::values::{comp_ident, split_commas, split_components};
+use crate::values::{comma_items, comp_ident, components, split_components};
 
-fn parse_mix_stop(
-    tokens: &[Token],
+/// The interpolation space can differ from the space used for serialization.
+/// HSL and HWB normally serialize in sRGB. Extended RGB profiles have no core Space.
+#[derive(Clone, Copy)]
+pub(crate) struct InterpMethod {
+    core: Option<Space>,
+    serial: SerialSpace,
+    hue: HueMethod,
+}
+
+enum Output { Gradient, ColorMix(f64) }
+
+impl InterpMethod {
+    pub(crate) const OKLAB: Self = Self {
+        core: Some(Space::Oklab),
+        serial: SerialSpace::Oklab,
+        hue: HueMethod::Shorter,
+    };
+
+    /// Parse the components after "in". A gradient can continue after the method.
+    pub(crate) fn parse(comps: &[&[Token]]) -> Option<(Self, usize)> {
+        let space = comp_ident(comps.first()?)?.to_ascii_lowercase();
+        let mut method = Self {
+            core: Space::parse(&space),
+            serial: SerialSpace::from_mix_space(&space)?,
+            hue: HueMethod::Shorter,
+        };
+        if !method.is_polar() {
+            return Some((method, 1));
+        }
+        let name = comps.get(1).and_then(|c| comp_ident(c)).map(str::to_ascii_lowercase);
+        method.hue = match name.as_deref() {
+            Some("shorter") => HueMethod::Shorter,
+            Some("longer") => HueMethod::Longer,
+            Some("increasing") => HueMethod::Increasing,
+            Some("decreasing") => HueMethod::Decreasing,
+            _ => return Some((method, 1)),
+        };
+        comp_ident(comps.get(2)?)?.eq_ignore_ascii_case("hue").then_some((method, 3))
+    }
+
+    pub(crate) fn css(self, default: &str) -> String {
+        let space = match self.core {
+            Some(Space::Hsl) => "hsl",
+            Some(Space::Hwb) => "hwb",
+            _ => self.serial.css_name(),
+        };
+        let hue = match self.hue {
+            HueMethod::Shorter if space == default => return String::new(),
+            HueMethod::Shorter => "",
+            HueMethod::Longer => " longer hue",
+            HueMethod::Increasing => " increasing hue",
+            HueMethod::Decreasing => " decreasing hue",
+        };
+        format!("in {space}{hue}")
+    }
+
+    fn hue_index(self) -> Option<usize> {
+        match self.core {
+            Some(Space::Hsl | Space::Hwb) => Some(0),
+            Some(Space::Lch | Space::Oklch) => Some(2),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn is_polar(self) -> bool {
+        self.hue_index().is_some()
+    }
+
+    pub(crate) fn is_srgb(self) -> bool {
+        self.core == Some(Space::Srgb)
+    }
+
+    fn channels(self, color: ParsedColor) -> [f64; 3] {
+        if let Some(core) = self.core {
+            return color.value.for_mix(core);
+        }
+        let coords = self.serial.coords_of(color.value);
+        std::array::from_fn(|i| {
+            if color.serial_space == self.serial && color.serial_missing[i] { f64::NAN } else { coords[i] }
+        })
+    }
+
+    pub(crate) fn pair(self, a: ParsedColor, b: ParsedColor) -> ColorPair {
+        let alpha = fill_missing(a.value.alpha, b.value.alpha);
+        let mut a = self.channels(a);
+        let mut b = self.channels(b);
+        for i in 0..3 {
+            (a[i], b[i]) = fill_missing(a[i], b[i]);
+        }
+        ColorPair { method: self, a, b, alpha }
+    }
+
+    fn finish(self, channels: [f64; 3], alpha: f64, output: Output) -> ParsedColor {
+        let alpha = match output {
+            Output::ColorMix(scale) if !alpha.is_nan() => alpha * scale,
+            _ => alpha,
+        };
+        let Some(core) = self.core else {
+            return ParsedColor::from_space(self.serial, channels, alpha, false);
+        };
+        let value = ColorValue::new(core, channels, alpha);
+        let serial_missing = channels.map(f64::is_nan);
+        let mut serial_space = self.serial;
+        let mut serial_ch = channels;
+        if matches!(output, Output::ColorMix(_)) && matches!(core, Space::Hsl | Space::Hwb) {
+            if serial_missing.contains(&true) || alpha.is_nan() {
+                serial_space = if core == Space::Hsl { SerialSpace::Hsl } else { SerialSpace::Hwb };
+            } else {
+                serial_ch = value.coordinates(Space::Srgb);
+            }
+        }
+        ParsedColor {
+            value,
+            serial_space,
+            serial_ch: serial_ch.map(|v| if v.is_nan() { 0.0 } else { v }),
+            serial_missing,
+            is_legacy: false,
+        }
+    }
+}
+
+fn fill_missing(a: f64, b: f64) -> (f64, f64) {
+    (if a.is_nan() { b } else { a }, if b.is_nan() { a } else { b })
+}
+
+/// Convert both stops once, even when a gradient needs many samples on the arc.
+pub(crate) struct ColorPair {
+    method: InterpMethod,
+    a: [f64; 3],
+    b: [f64; 3],
+    alpha: (f64, f64),
+}
+
+impl ColorPair {
+    pub(crate) fn sample(&self, t: f64) -> ParsedColor {
+        self.mix(1.0 - t, t, Output::Gradient)
+    }
+
+    fn mix(&self, p: f64, q: f64, output: Output) -> ParsedColor {
+        let (a, b) = self.alpha;
+        let (ap, bq) = if a.is_nan() { (p, q) } else { (a * p, b * q) };
+        let alpha = ap + bq;
+        let hue = self.method.hue_index();
+        let channels = std::array::from_fn(|i| {
+            let (x, y) = (self.a[i], self.b[i]);
+            if hue == Some(i) {
+                if x.is_nan() { x } else { self.method.hue.interpolate(x, y, q) }
+            } else if x.is_nan() || alpha == 0.0 {
+                x * alpha
+            } else {
+                (ap * x + bq * y) / alpha
+            }
+        });
+        self.method.finish(channels, if a.is_nan() { f64::NAN } else { alpha }, output)
+    }
+
+    /// True when the hue arc in LCH or Oklch exceeds 180 degrees.
+    pub(crate) fn long_arc(&self) -> bool {
+        if !matches!(self.method.core, Some(Space::Lch | Space::Oklch)) {
+            return false;
+        }
+        let (h1, h2) = (self.a[2].rem_euclid(360.0), self.b[2].rem_euclid(360.0));
+        match self.method.hue {
+            HueMethod::Longer => true,
+            HueMethod::Shorter => false,
+            HueMethod::Increasing => (h2 - h1).rem_euclid(360.0) > 180.0,
+            HueMethod::Decreasing => (h1 - h2).rem_euclid(360.0) > 180.0,
+        }
+    }
+}
+
+/// A color or palette mix allows an optional interpolation method, then stops
+/// whose percentage can come before or after their value.
+pub(crate) fn mix_items<T, W>(
+    args: &[Token],
+    percentage: impl Fn(&[Token]) -> Option<W>,
+    item: impl Fn(&[Token], Option<W>) -> Option<T>,
+) -> Option<(InterpMethod, Vec<T>)> {
+    let mut parts = comma_items(args).peekable();
+    let first = split_components(parts.peek()?);
+    let method = if first.first().is_some_and(|c| crate::shorthand::ident_in(c, &["in"])) {
+        let (method, len) = InterpMethod::parse(&first[1..])?;
+        if len + 1 != first.len() { return None; }
+        parts.next();
+        method
+    } else {
+        InterpMethod::OKLAB
+    };
+    let mut items = Vec::new();
+    for p in parts {
+        let mut comps = components(p);
+        let a = comps.next()?;
+        let (value, weight) = match comps.next() {
+            None => (a, None),
+            Some(_) if comps.next().is_some() => return None,
+            Some(b) => match percentage(b) {
+                Some(w) => (a, Some(w)),
+                None => (b, Some(percentage(a)?)),
+            },
+        };
+        items.push(item(value, weight)?);
+    }
+    (!items.is_empty()).then_some((method, items))
+}
+
+pub(crate) fn parse_color_mix(
+    args: &[Token],
     ctx: ColorCtx,
     current_origin: Option<ParsedColor>,
     depth: usize,
-) -> Option<(ParsedColor, Option<f64>)> {
-    let comps = split_components(tokens);
+) -> Option<ParsedColor> {
     let pct_val = |p: &[Token]| -> Option<f64> {
         let is_fn = matches!(p, [Token::Function(_), ..]);
         let ColorArg::Percent(v) = ColorArg::of(p)? else { return None };
@@ -24,113 +228,13 @@ fn parse_mix_stop(
             (0.0..=100.0).contains(&v).then_some(v)
         }
     };
-    let (c, weight) = match comps.as_slice() {
-        [c] => (*c, None),
-        [a, b] => {
-            if let Some(w) = pct_val(b) {
-                (*a, Some(w))
-            } else if let Some(w) = pct_val(a) {
-                (*b, Some(w))
-            } else {
-                return None;
-            }
-        }
-        _ => return None,
-    };
-    Some((parse_full(c, ctx, current_origin, depth)?, weight))
-}
-
-fn finish_core_mix(core_space: Space, serial_space: SerialSpace, channels: [f64; 3], final_alpha: f64) -> ParsedColor {
-    let val = ColorValue::new(core_space, channels, final_alpha);
-    let keep_polar = matches!(core_space, Space::Hsl | Space::Hwb)
-        && (channels.iter().any(|v| v.is_nan()) || final_alpha.is_nan());
-    if keep_polar {
-        let sp = if core_space == Space::Hsl { SerialSpace::Hsl } else { SerialSpace::Hwb };
-        return ParsedColor {
-            value: val,
-            serial_space: sp,
-            serial_ch: channels.map(|v| if v.is_nan() { 0.0 } else { v }),
-            serial_missing: channels.map(f64::is_nan),
-            is_legacy: false,
-        };
-    }
-    let ser_ch = if matches!(core_space, Space::Hsl | Space::Hwb) {
-        val.coordinates(Space::Srgb)
-    } else {
-        channels
-    };
-    let ser_miss = if matches!(core_space, Space::Hsl | Space::Hwb) {
-        [false; 3]
-    } else {
-        channels.map(f64::is_nan)
-    };
-    ParsedColor {
-        value: val,
-        serial_space,
-        serial_ch: ser_ch.map(|v| if v.is_nan() { 0.0 } else { v }),
-        serial_missing: ser_miss,
-        is_legacy: false,
-    }
-}
-
-pub(crate) fn parse_color_mix(
-    args: &[Token],
-    ctx: ColorCtx,
-    current_origin: Option<ParsedColor>,
-    depth: usize,
-) -> Option<ParsedColor> {
-    let parts = split_commas(args);
-    if parts.is_empty() {
-        return None;
-    }
-    let first_comps = split_components(parts[0]);
-    let has_in = first_comps.first().is_some_and(|w| comp_ident(w).is_some_and(|s| s.eq_ignore_ascii_case("in")));
-    let (space_name, serial_space, polar_hue_idx, hue_mode, stop_parts) = if has_in {
-        if parts.len() < 2 {
-            return None;
-        }
-        let [_, name, hue_method @ ..] = first_comps.as_slice() else { return None };
-        let space_name = comp_ident(name)?.to_ascii_lowercase();
-        let serial_space = SerialSpace::from_mix_space(&space_name)?;
-        let polar_hue_idx: Option<usize> = match space_name.as_str() {
-            "hsl" | "hwb" => Some(0),
-            "lch" | "oklch" => Some(2),
-            _ => None,
-        };
-        let hue_mode = match hue_method {
-            [] => HueMethod::Shorter,
-            [m, h] if polar_hue_idx.is_some() && comp_ident(h)?.eq_ignore_ascii_case("hue") => {
-                match comp_ident(m)?.to_ascii_lowercase().as_str() {
-                    "shorter" => HueMethod::Shorter,
-                    "longer" => HueMethod::Longer,
-                    "increasing" => HueMethod::Increasing,
-                    "decreasing" => HueMethod::Decreasing,
-                    _ => return None,
-                }
-            }
-            _ => return None,
-        };
-        (space_name, serial_space, polar_hue_idx, hue_mode, &parts[1..])
-    } else {
-        ("oklab".to_owned(), SerialSpace::Oklab, None, HueMethod::Shorter, parts.as_slice())
-    };
-    let mut stops = Vec::with_capacity(stop_parts.len());
-    for p in stop_parts {
-        stops.push(parse_mix_stop(p, ctx, current_origin, depth)?);
-    }
+    let (method, stops) = mix_items(args, pct_val, |color, weight| {
+        Some((parse_full(color, ctx, current_origin, depth)?, weight))
+    })?;
     if stops.len() == 1 {
         let (a, aw) = stops[0];
         let alpha_mul = (aw.unwrap_or(100.0) / 100.0).min(1.0);
-        let final_alpha = if a.value.alpha.is_nan() { f64::NAN } else { a.value.alpha * alpha_mul };
-        if let Some(core_space) = Space::parse(&space_name) {
-            let channels = a.value.for_mix(core_space);
-            return Some(finish_core_mix(core_space, serial_space, channels, final_alpha));
-        }
-        let ac = serial_space.coords_of(a.value);
-        let channels = std::array::from_fn(|i| {
-            if a.serial_space == serial_space && a.serial_missing[i] { f64::NAN } else { ac[i] }
-        });
-        return Some(ParsedColor::from_space(serial_space, channels, final_alpha, false));
+        return Some(method.finish(method.channels(a), a.value.alpha, Output::ColorMix(alpha_mul)));
     }
     // 2-stop classic CSS Color 5 color-mix (handles polar hue methods & missing components exactly).
     if stops.len() == 2 {
@@ -142,52 +246,11 @@ pub(crate) fn parse_color_mix(
         // Percentages summing to zero mix evenly with an alpha multiplier of zero.
         let (p, q) = if sum == 0.0 { (0.5, 0.5) } else { (aw / sum, bw / sum) };
         let alpha_mul = (sum / 100.0).min(1.0);
-        if let Some(core_space) = Space::parse(&space_name) {
-            let fill = |x: f64, y: f64| if x.is_nan() { y } else { x };
-            let alpha_a = fill(a.value.alpha, b.value.alpha);
-            let alpha_b = fill(b.value.alpha, a.value.alpha);
-            let (ap, bq) = if alpha_a.is_nan() { (p, q) } else { (alpha_a * p, alpha_b * q) };
-            let alpha = ap + bq;
-            let (ac, bc) = (a.value.for_mix(core_space), b.value.for_mix(core_space));
-            let channels = std::array::from_fn(|i| {
-                let x = fill(ac[i], bc[i]);
-                let y = fill(bc[i], ac[i]);
-                if polar_hue_idx == Some(i) {
-                    if x.is_nan() { x } else { hue_mode.interpolate(x, y, q) }
-                } else if x.is_nan() || alpha == 0.0 {
-                    x * alpha
-                } else {
-                    (ap * x + bq * y) / alpha
-                }
-            });
-            let final_alpha = if alpha_a.is_nan() { f64::NAN } else { alpha * alpha_mul };
-            return Some(finish_core_mix(core_space, serial_space, channels, final_alpha));
-        }
-        // Extended rectangular spaces: display-p3, display-p3-linear, a98-rgb, prophoto-rgb, rec2020.
-        let ac = serial_space.coords_of(a.value);
-        let bc = serial_space.coords_of(b.value);
-        let fill = |x: f64, y: f64| if x.is_nan() { y } else { x };
-        let alpha_a = fill(a.value.alpha, b.value.alpha);
-        let alpha_b = fill(b.value.alpha, a.value.alpha);
-        let (ap, bq) = if alpha_a.is_nan() { (p, q) } else { (alpha_a * p, alpha_b * q) };
-        let alpha = ap + bq;
-        let channels = std::array::from_fn(|i| {
-            let x = if a.serial_space == serial_space && a.serial_missing[i] { f64::NAN } else { ac[i] };
-            let y = if b.serial_space == serial_space && b.serial_missing[i] { f64::NAN } else { bc[i] };
-            let x = fill(x, y);
-            let y = fill(y, x);
-            if x.is_nan() || alpha == 0.0 { x * alpha } else { (ap * x + bq * y) / alpha }
-        });
-        let final_alpha = if alpha_a.is_nan() { f64::NAN } else { alpha * alpha_mul };
-        return Some(ParsedColor::from_space(serial_space, channels, final_alpha, false));
+        return Some(method.pair(a, b).mix(p, q, Output::ColorMix(alpha_mul)));
     }
 
     // Variadic CSS Color 5 `color-mix()` (3+ items, rectangular spaces).
-    let explicit_sum: f64 = stops.iter().filter_map(|(_, w)| *w).sum();
-    let missing_cnt = stops.iter().filter(|(_, w)| w.is_none()).count();
-    let default_w = if missing_cnt > 0 { ((100.0 - explicit_sum).max(0.0)) / missing_cnt as f64 } else { 0.0 };
-    let weights: Vec<f64> = stops.iter().map(|(_, w)| w.unwrap_or(default_w)).collect();
-    let total_w: f64 = weights.iter().sum();
+    let (weights, total_w) = crate::calc::mix_weights(&stops, |w| Some(*w))?;
     let n = stops.len();
     let alpha_mul = (total_w / 100.0).min(1.0);
     let mut sum_a = 0.0;
@@ -203,102 +266,19 @@ pub(crate) fn parse_color_mix(
             0.5_f64.powi((n - idx) as i32)
         };
         let a = if col.value.alpha.is_nan() { 1.0 } else { col.value.alpha };
-        let coords = serial_space.coords_of(col.value);
+        let coords = method.serial.coords_of(col.value);
         sum_a += a * p;
         for i in 0..3 {
             sum_ch[i] += coords[i] * a * p;
         }
     }
     let ch = if sum_a == 0.0 { [0.0; 3] } else { sum_ch.map(|v| v / sum_a) };
-    Some(ParsedColor::from_space(serial_space, ch, sum_a * alpha_mul, false))
-}
-
-/// Interpolates two un-gamut-mapped `ParsedColor`s in `space` (and optional polar `hue` method)
-/// at `t` in `[0, 1]` for CSS Images 4 gradients. Preserves wide-gamut & missing channels until
-/// final sRGB display mapping.
-pub(crate) fn mix_parsed_in_space(
-    a: ParsedColor,
-    b: ParsedColor,
-    space: &str,
-    hue: Option<&str>,
-    t: f64,
-) -> Option<ParsedColor> {
-    let serial_space = SerialSpace::from_mix_space(space)?;
-    let (p, q) = (1.0 - t, t);
-    let polar_hue_idx: Option<usize> = match space {
-        "hsl" | "hwb" => Some(0),
-        "lch" | "oklch" => Some(2),
-        _ => None,
-    };
-    let hue_mode = match hue {
-        None | Some("shorter") => HueMethod::Shorter,
-        Some("longer") => HueMethod::Longer,
-        Some("increasing") => HueMethod::Increasing,
-        Some("decreasing") => HueMethod::Decreasing,
-        _ => return None,
-    };
-    let fill = |x: f64, y: f64| if x.is_nan() { y } else { x };
-    let alpha_a = fill(a.value.alpha, b.value.alpha);
-    let alpha_b = fill(b.value.alpha, a.value.alpha);
-    let (ap, bq) = if alpha_a.is_nan() { (p, q) } else { (alpha_a * p, alpha_b * q) };
-    let alpha = ap + bq;
-    let final_alpha = if alpha_a.is_nan() { f64::NAN } else { alpha };
-    if let Some(core_space) = Space::parse(space) {
-        let (ac, bc) = (a.value.for_mix(core_space), b.value.for_mix(core_space));
-        let channels = std::array::from_fn(|i| {
-            let x = fill(ac[i], bc[i]);
-            let y = fill(bc[i], ac[i]);
-            if polar_hue_idx == Some(i) {
-                if x.is_nan() { x } else { hue_mode.interpolate(x, y, q) }
-            } else if x.is_nan() || alpha == 0.0 {
-                x * alpha
-            } else {
-                (ap * x + bq * y) / alpha
-            }
-        });
-        let val = ColorValue::new(core_space, channels, final_alpha);
-        return Some(ParsedColor {
-            value: val,
-            serial_space,
-            serial_ch: channels.map(|v| if v.is_nan() { 0.0 } else { v }),
-            serial_missing: channels.map(f64::is_nan),
-            is_legacy: false,
-        });
-    }
-    let (ac, bc) = (serial_space.coords_of(a.value), serial_space.coords_of(b.value));
-    let channels = std::array::from_fn(|i| {
-        let x = if a.serial_space == serial_space && a.serial_missing[i] { f64::NAN } else { ac[i] };
-        let y = if b.serial_space == serial_space && b.serial_missing[i] { f64::NAN } else { bc[i] };
-        let (x, y) = (fill(x, y), fill(y, x));
-        if x.is_nan() || alpha == 0.0 { x * alpha } else { (ap * x + bq * y) / alpha }
-    });
-    Some(ParsedColor::from_space(serial_space, channels, final_alpha, false))
-}
-
-/// True when polar hue interpolation between `a` and `b` in `lch`/`oklch` spans > 180°.
-pub(crate) fn polar_arc_gt_180(a: ParsedColor, b: ParsedColor, space: &str, hue: Option<&str>) -> bool {
-    if !matches!(space, "lch" | "oklch") {
-        return false;
-    }
-    if hue == Some("longer") {
-        return true;
-    }
-    let Some(core) = Space::parse(space) else { return false };
-    let (h1, h2) = (a.value.for_mix(core)[2], b.value.for_mix(core)[2]);
-    if h1.is_nan() || h2.is_nan() {
-        return false;
-    }
-    let (h1, h2) = (h1.rem_euclid(360.0), h2.rem_euclid(360.0));
-    match hue {
-        Some("increasing") => (h2 - h1).rem_euclid(360.0) > 180.0,
-        Some("decreasing") => (h1 - h2).rem_euclid(360.0) > 180.0,
-        _ => false,
-    }
+    Some(ParsedColor::from_space(method.serial, ch, sum_a * alpha_mul, false))
 }
 
 /// Optional blend mode followed by the colors, topmost first.
 pub(crate) fn layer_args(args: &[Token]) -> Option<(BlendMode, Vec<&[Token]>)> {
-    let mut parts = split_commas(args).into_iter().map(crate::shorthand::trim);
+    let mut parts = comma_items(args).map(crate::shorthand::trim);
     let first = parts.next()?;
     let (mode, colors) = if let Some(mode) = crate::effects::parse_blend_mode(first) {
         (mode, parts.collect::<Vec<_>>())

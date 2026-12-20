@@ -13,6 +13,10 @@ struct TestSite {
 
 impl TestSite {
     fn new(name: &str, measurer: Box<dyn SiteTextMeasurerOps>) -> Self {
+        Self::with_release(name, measurer, None)
+    }
+
+    fn with_release(name: &str, measurer: Box<dyn SiteTextMeasurerOps>, release_heap: Option<fn()>) -> Self {
         let (wake, signal) = mpsc::sync_channel(1);
         let config = SiteTransportConfig {
             site_key: SiteKey(name.into()), unresponsive_threshold: Duration::from_millis(25),
@@ -20,11 +24,12 @@ impl TestSite {
                 script_ops_budget: u64::MAX, turn_ops_budget: u64::MAX, fetch_workers: 1, ..Default::default()
             }),
             ui_wake: Some(Arc::new(move || { let _ = wake.try_send(()); })),
+            release_heap,
             ..Default::default()
         };
         let transport = ThreadSiteTransport::spawn(config, measurer).unwrap();
         let site = Self { transport, signal };
-        site.send(SiteCommand::OpenTab { tab_id: 1, url: "about:blank".into(), viewport: VIEW, dpi: 1., dark: false });
+        site.send(SiteCommand::OpenTab { tab_id: 1, url: "about:blank".into(), viewport: VIEW, dpi: 1., dark: false, network_tools_open: false });
         site.load("<p>ready</p>");
         site.query(SiteQuery::A11yPageState).unwrap();
         while site.transport.try_recv().is_some() {}
@@ -63,6 +68,139 @@ fn eval(source: &str) -> PageCommand {
 }
 
 #[test]
+fn frozen_page_deadlines_wait_for_the_control_clock() {
+    let m = &mut wt::FixedTextMeasurer;
+    let mut page = PageSession::new(VIEW, crate::RuntimeConfig { deterministic_clock: true, ..Default::default() });
+    page.handle_command(load(r#"<script>
+        var ticks = [];
+        setTimeout(() => ticks.push(performance.now()), 10);
+        requestAnimationFrame(t => ticks.push(t));
+    </script>"#), m);
+    page.advance_time(Duration::from_millis(9), true, m);
+    assert_eq!(js(&mut page, "ticks.join(',')"), "9");
+    assert_eq!(page.next_wakeup(), None);
+    page.advance_time(Duration::from_millis(1), true, m);
+    assert_eq!(js(&mut page, "ticks.join(',')"), "9,10");
+}
+
+#[test]
+fn visible_site_samples_the_animation_timeline_once_per_display_frame() {
+    let site = TestSite::fixed("timeline");
+    site.load("<script>function animate(t) { window.frameTime = t; requestAnimationFrame(animate) } requestAnimationFrame(animate)</script>");
+    let check = |source: &str| {
+        site.eval(source);
+        let result = site.until(|e| matches!(e, SiteEvent::Page { event: PageEvent::EvalResult { .. }, .. }));
+        assert!(matches!(&result, SiteEvent::Page { event: PageEvent::EvalResult { ok: true, value, .. }, .. }
+            if value == "true"), "{source}: {result:?}");
+    };
+    site.send(SiteCommand::RenderOpportunity { tab_id: 1, cycle_id: 1, vsync_ns: 1 });
+    check("window.sample = document.timeline.currentTime; window.start = performance.now(); frameTime === sample");
+    // `performance.now()` is coarsened, so two evals can read one tick: wait for it to move.
+    check("while (performance.now() - start < 2) {} document.timeline.currentTime === sample");
+    site.send(SiteCommand::RenderOpportunity { tab_id: 1, cycle_id: 2, vsync_ns: 2 });
+    check("document.timeline.currentTime > sample && frameTime === document.timeline.currentTime");
+    site.send(SiteCommand::SetVisible { tab_id: 1, visible: false });
+    check("window.hiddenSample = document.timeline.currentTime; true");
+    check("const hidden = performance.now(); while (performance.now() - hidden < 2) {} document.timeline.currentTime > hiddenSample");
+}
+
+#[test]
+fn w2int_site_wakes_at_animation_boundaries_and_for_script() {
+    let sink = TestSite::fixed("animation-demand");
+    let mut tab = TabState::new(PageSession::new(VIEW, crate::RuntimeConfig::default()));
+    let m = &mut wt::FixedTextMeasurer;
+    let events = tab.session.handle_command(load(r#"<!doctype html><style>
+        @keyframes fade { from { opacity:.25 } to { opacity:.75 } }
+        div { width:80px; height:40px; background:red; animation:fade 60s linear 30s 2 both }
+        </style><div></div><script>
+        var log = [];
+        for (const k of ['animationstart','animationiteration','animationend'])
+            document.addEventListener(k, e => log.push(e.type));
+        </script>"#), m);
+    tab.publish(2, events, false, m, &sink.transport.shared);
+    assert_eq!(tab.last_frame.as_ref().unwrap().display_list.compositor_anims.len(), 1);
+    let events = tab.session.advance_time(Duration::ZERO, true, m);
+    tab.publish(2, events, true, m, &sink.transport.shared);
+    for (limit, expected) in [(30, "animationstart"), (60, "animationiteration"), (60, "animationend")] {
+        assert!(matches!(tab.last_render, Some((false, Some(_)))) && tab.deadline.is_some());
+        let due = tab.session.next_wakeup().unwrap();
+        assert!(due > Duration::from_secs(limit - 1) && due <= Duration::from_secs(limit) + Duration::from_nanos(1));
+        let events = tab.session.advance_time(due, false, m);
+        tab.publish(2, events, false, m, &sink.transport.shared);
+        assert_eq!(js(&mut tab.session, "log.splice(0).join(',')"), expected);
+    }
+    assert_eq!(tab.last_render, Some((false, None)));
+    assert!(tab.last_frame.as_ref().unwrap().display_list.compositor_anims.is_empty());
+
+    let events = tab.session.handle_command(eval(r#"
+        var a = document.querySelector('div').animate([{opacity:1},{opacity:.2}], {duration:1000,iterations:30});
+        a.finished.then(() => log.push('finished'));
+        requestAnimationFrame(() => log.push('frame'));
+    "#), m);
+    tab.publish(2, events, false, m, &sink.transport.shared);
+    assert_eq!(tab.last_render, Some((true, None)));
+    let events = tab.session.advance_time(Duration::ZERO, true, m);
+    tab.publish(2, events, true, m, &sink.transport.shared);
+    let frame = tab.last_frame.as_ref().unwrap();
+    assert_eq!(frame.display_list.compositor_anims.len(), 1, "promote even at opacity one");
+    assert_eq!(tab.last_render, Some((false, Some(30_000))));
+    assert_eq!(js(&mut tab.session, "log.join(',')"), "frame");
+    assert!(!tab.session.has_pending_raf());
+    let due = tab.session.next_wakeup().unwrap();
+    assert_eq!(due, Duration::from_secs(30));
+    let events = tab.session.advance_time(due, false, m);
+    tab.publish(2, events, false, m, &sink.transport.shared);
+    assert_eq!(js(&mut tab.session, "log.join(',')"), "frame,finished");
+    assert_eq!(tab.last_render, Some((false, None)));
+}
+
+#[test]
+fn committed_fades_share_their_base_and_replay_after_a_skipped_frame() {
+    let sink = TestSite::fixed("opacity");
+    let mut tab = TabState::new(PageSession::new(VIEW, crate::RuntimeConfig::default()));
+    let m = &mut wt::FixedTextMeasurer;
+    let events = tab.session.handle_command(load("<style>body{margin:0;height:1000px}div{opacity:.2;height:20px;background:red}</style>
+        <div></div><div></div>"), m);
+    tab.publish(2, events, false, m, &sink.transport.shared);
+    let frame = || {
+        let SiteEvent::Frame(f) = sink.until(|e| matches!(e, SiteEvent::Frame(f) if f.tab_id == 2)) else { unreachable!() };
+        f
+    };
+    let base = frame();
+    let window = tab.session.host.paint_cache.windowed().unwrap();
+    let slots: Vec<_> = (0..tab.session.paint_tree().nodes.len())
+        .filter_map(|n| Some((n, window.opacity_slot(n)?))).collect();
+    assert_eq!(slots.len(), 2);
+    for (step, (i, opacity)) in [(0, 0.4), (1, 0.7), (0, 0.2)].into_iter().enumerate() {
+        let host = &mut tab.session.host;
+        assert!(host.paint_cache.queue_opacity(slots[i].0, opacity));
+        host.dirty.paint = true;
+        let mut events = Vec::new();
+        tab.session.flush(m, &mut events);
+        assert!(!events.iter().any(|e| matches!(e, RuntimeEvent::Page(PageEvent::Frame(_)))));
+        tab.publish(2, events, false, m, &sink.transport.shared);
+        let update = frame();
+        assert!(Arc::ptr_eq(&base.display_list, &update.display_list));
+        assert_eq!(update.frame_rev, base.frame_rev + 1 + step as u64);
+        assert_eq!(update.opacity.len(), (step + 1).min(2));
+        let mut replayed = (*base.display_list).clone();
+        for &(index, value) in &update.opacity { replayed.items[index] = wt::DisplayItem::PushOpacity(value); }
+        assert_eq!(Some(&replayed), tab.session.display_list());
+    }
+    let host = &mut tab.session.host;
+    assert!(host.paint_cache.queue_opacity(slots[0].0, 0.6));
+    host.paint_tree.viewport_scroll.y = 0.25;
+    host.dirty.paint = true;
+    let mut events = Vec::new();
+    tab.session.flush(m, &mut events);
+    tab.publish(2, events, false, m, &sink.transport.shared);
+    let scrolled = frame();
+    assert!(!Arc::ptr_eq(&base.display_list, &scrolled.display_list));
+    assert!(scrolled.opacity.is_empty());
+    assert_eq!(Some(scrolled.display_list.as_ref()), tab.session.display_list());
+}
+
+#[test]
 fn page_session_abort_handle_stops_infinite_js_loop() {
     let (arm, handle) = mpsc::channel();
     let (done, result) = mpsc::channel();
@@ -92,6 +230,25 @@ fn page_session_abort_handle_stops_infinite_js_loop() {
     assert!(events.iter().any(|e| matches!(e, RuntimeEvent::Page(PageEvent::EvalResult { ok: false, value, .. })
         if value.contains("Script aborted"))), "the interrupted script returned its termination error");
     thread.join().unwrap();
+}
+
+/// The site-wide JIT switch reaches every open tab at once and each tab opened after it; off,
+/// every tab's backends go.
+#[test]
+fn site_jit_switch_reaches_open_and_later_tabs() {
+    let site = TestSite::fixed("jit");
+    let stats = |tab: u64| match site.transport.query_sync(tab, SiteQuery::JitStats, WAIT) {
+        Ok(SiteReply::JitStats(s)) => (s.enabled, s.js_backend_active, s.wasm_backend_active),
+        other => panic!("tab {tab}: {other:?}"),
+    };
+    let (js, wasm) = (crate::JIT_SUPPORTED, crate::JIT_SUPPORTED && cfg!(feature = "wasm"));
+    assert_eq!(stats(1), (false, false, false), "off by default");
+    site.send(SiteCommand::SetJitEnabled(true));
+    assert_eq!(stats(1), (true, js, wasm), "the open tab switches at once");
+    site.send(SiteCommand::OpenTab { tab_id: 2, url: "about:blank".into(), viewport: VIEW, dpi: 1., dark: false, network_tools_open: false });
+    assert_eq!(stats(2), (true, js, wasm), "a tab opened later starts with it");
+    site.send(SiteCommand::SetJitEnabled(false));
+    assert_eq!((stats(1), stats(2)), ((false, false, false), (false, false, false)), "off, both drop it");
 }
 
 #[test]
@@ -142,6 +299,29 @@ impl SiteTextMeasurerOps for TestMeasurer {
 }
 
 #[test]
+fn first_script_geometry_read_uses_the_sites_live_font_metrics() {
+    struct Wide;
+    impl TextMeasurer for Wide {
+        fn font_metrics(&mut self, font: &wt::FontSpec) -> wt::FontMetrics { wt::FixedTextMeasurer.font_metrics(font) }
+        fn measure_width(&mut self, _: &wt::FontSpec, text: &str) -> f32 { 23. * text.len() as f32 }
+    }
+    impl SiteTextMeasurerOps for Wide {
+        fn put_web_font(&mut self, _: String, _: u16, _: bool, _: Arc<[u8]>) {}
+        fn clear_web_fonts(&mut self) {}
+    }
+    let site = TestSite::new("measure", Box::new(Wide));
+    for _ in 0..2 {
+        site.load("<!doctype html><span id=label style='display:inline-block;font:10px sans-serif'>a</span>");
+        for script in ["label.textContent='abcd';label.offsetWidth", "label.offsetWidth"] {
+            site.eval(script);
+            let result = site.until(|e| matches!(e, SiteEvent::Page { event: PageEvent::EvalResult { .. }, .. }));
+            assert!(matches!(&result, SiteEvent::Page { event: PageEvent::EvalResult { ok: true, value, .. }, .. }
+                if value == "92"), "{result:?}");
+        }
+    }
+}
+
+#[test]
 fn site_thread_panic_is_contained_to_single_site() {
     let armed = Arc::new(AtomicBool::new(false));
     let bad = TestSite::new("recover", Box::new(TestMeasurer { panic_on_measure: armed.clone(), ..Default::default() }));
@@ -175,6 +355,10 @@ fn site_thread_watchdog_aborts_infinite_loop() {
     assert!(!a.transport.is_alive());
     drop(a);
     assert!(start.elapsed() < Duration::from_millis(100), "abort and join took {:?}", start.elapsed());
+    // Detached, a transport keeps no thread to wait for: dropping it never joins.
+    let mut b = TestSite::fixed("watchdog-detached");
+    b.transport.terminate_detached();
+    assert!(!b.transport.is_alive() && b.transport.worker.is_none() && b.transport.watchdog.is_none());
 }
 
 #[test]
@@ -211,12 +395,12 @@ fn resource_ops_always_precede_committed_frame() {
     let mut canvases = HashSet::new();
     let mut images = HashSet::new();
     a.until(|event| match event {
-        SiteEvent::Resources { tab_id: 1, ops } => {
+        SiteEvent::Resources { tab_id: 1, ops, .. } => {
             for op in ops {
                 match op {
                     ResourceOp::Clear => { cleared = true; canvases.clear(); images.clear(); }
-                    ResourceOp::PutCanvasRgba { handle, .. } => { canvases.insert(*handle); }
-                    ResourceOp::PutImageRgba { handle, .. } => { images.insert(*handle); }
+                    ResourceOp::PutCanvasRgba { handle, .. } | ResourceOp::PutCanvasGpu { handle, .. } => { canvases.insert(*handle); }
+                    ResourceOp::PutImageRgba { handle, .. } | ResourceOp::PutImageEncoded { handle, rgba: Some(_), .. } => { images.insert(*handle); }
                     _ => {}
                 }
             }
@@ -258,7 +442,7 @@ fn resource_ops_always_precede_committed_frame() {
     assert_eq!(measurer.last_font, Some(("Article".into(), 200, 800, true, Arc::from([1, 2, 3]))));
     let mut uploaded = false;
     a.until(|event| match event {
-        SiteEvent::Resources { tab_id: 2, ops } => {
+        SiteEvent::Resources { tab_id: 2, ops, .. } => {
             uploaded |= ops.iter().any(|op| matches!(op, ResourceOp::PutFont { handle: h, .. } if *h == handle));
             false
         }
@@ -287,6 +471,31 @@ fn site_keys_follow_schemeful_public_suffix_and_opaque_rules() {
 }
 
 #[test]
+fn a_site_timer_wakes_the_ui_when_demand_changes() {
+    let sink = TestSite::fixed("timer-demand");
+    let mut tab = TabState::new(PageSession::new(VIEW, crate::RuntimeConfig::default()));
+    let m = &mut wt::FixedTextMeasurer;
+    let demand = || std::iter::from_fn(|| sink.transport.try_recv()).filter_map(|event| match event {
+        SiteEvent::NeedsRender { tab_id: 2, has_raf, next_wakeup_ms } => Some((has_raf, next_wakeup_ms)),
+        _ => None,
+    }).collect::<Vec<_>>();
+    let events = tab.session.handle_command(load("<script>setTimeout(() => document.title = 'done', 5000)</script>"), m);
+    tab.publish(2, events, false, m, &sink.transport.shared);
+    let events = tab.session.advance_time(Duration::ZERO, true, m);
+    tab.publish(2, events, true, m, &sink.transport.shared);
+    assert!(matches!(demand().last(), Some((false, Some(_)))));
+    for _ in 0..3 {
+        let events = tab.session.advance_time(Duration::from_millis(100), false, m);
+        tab.publish(2, events, false, m, &sink.transport.shared);
+        assert!(tab.deadline.is_some() && demand().is_empty());
+    }
+    let events = tab.session.advance_time(Duration::from_secs(5), false, m);
+    tab.publish(2, events, false, m, &sink.transport.shared);
+    assert_eq!(tab.session.title(), "done");
+    assert_eq!(demand(), [(false, None)]);
+}
+
+#[test]
 fn site_timer_wakes_without_a_compositor_command() {
     let a = TestSite::fixed("timer");
     a.eval("setTimeout(() => { document.title = 'timer fired' }, 15)");
@@ -297,18 +506,251 @@ fn site_timer_wakes_without_a_compositor_command() {
     a.until(|event| matches!(event, SiteEvent::ChromeSnapshot { title, .. } if title == "frame fired"));
 }
 
+fn queued(commands: Vec<SiteCommand>, wire: bool) -> Vec<QueuedRequest> {
+    let mut batch = Vec::new();
+    for cmd in commands {
+        let mut next = QueuedRequest::new(cmd, false, wire).unwrap();
+        coalesce_tail(&mut batch, &mut next);
+        batch.push(next);
+    }
+    batch
+}
+
+fn check_queues(commands: Vec<SiteCommand>, check: impl Fn(&[SiteCommand])) {
+    let mut retry = std::collections::VecDeque::new();
+    for cmd in &commands { cmd.clone().queue_for_retry(&mut retry); }
+    check(retry.make_contiguous());
+    for wire in [false, true] {
+        let batch = queued(commands.clone(), wire);
+        check(&batch.into_iter().map(|r| r.unpack().unwrap().cmd).collect::<Vec<_>>());
+    }
+}
+
+#[test]
+fn site_busy_wheels_sum_at_the_same_point_and_preserve_observation_order() {
+    use SiteCommand::*;
+    let wheel = |tab_id, wheel_seq, dy| Wheel { tab_id, nav_epoch: 2, doc_incarnation: 4, wheel_seq,
+        dispatch: WheelDispatch::Continue, prediction: None, x: 23., y: 17., dx: 0.5, dy };
+    let mut commands: Vec<_> = (1..=300).map(|seq| wheel(1, seq, 2.)).collect();
+    commands.extend([
+        wheel(2, 1, 1.), wheel(1, 301, 1.), wheel(1, 302, -7.), wheel(1, 303, -1.),
+        RenderOpportunity { tab_id: 1, cycle_id: 1, vsync_ns: 5 }, wheel(1, 304, -4.),
+        Query { tab_id: 1, req_id: 2, query: SiteQuery::A11yPageState }, wheel(1, 305, -1.),
+        Page { tab_id: 1, cmd: PageCommand::Reload }, wheel(1, 306, -3.), wheel(1, 305, -3.),
+        Wheel { tab_id: 1, nav_epoch: 2, doc_incarnation: 4, wheel_seq: 307,
+            dispatch: WheelDispatch::Continue, prediction: None, x: 23., y: 200., dx: 0.5, dy: -1. },
+    ]);
+    check_queues(commands, |batch| assert!(matches!(batch, [
+        Wheel { wheel_seq: 300, x: 23., y: 17., dx: 150., dy: 600., .. },
+        Wheel { tab_id: 2, .. }, Wheel { wheel_seq: 301, dy: 1., .. }, Wheel { wheel_seq: 303, dy: -8., .. },
+        RenderOpportunity { .. }, Wheel { wheel_seq: 304, .. }, Query { .. }, Wheel { wheel_seq: 305, .. },
+        Page { .. }, Wheel { wheel_seq: 306, .. }, Wheel { wheel_seq: 305, dy: -3., .. },
+        Wheel { wheel_seq: 307, y: 200., dy: -1., .. },
+    ]), "{batch:?}"));
+}
+
+#[test]
+fn wheel_merging_preserves_target_boundaries_even_at_the_same_point() {
+    use SiteCommand::Wheel;
+    use WheelDispatch::*;
+    let wheel = |wheel_seq, dispatch| Wheel { tab_id: 1, nav_epoch: 2, doc_incarnation: 4, wheel_seq, dispatch,
+        prediction: (wheel_seq == 2).then_some((4, wt::Point::new(0., 25.))), x: 10., y: 20., dx: 0., dy: 5. };
+    check_queues(vec![wheel(1, Continue), wheel(2, Start), wheel(3, Continue), wheel(4, Chained), wheel(5, Continue)],
+        |batch| assert!(matches!(batch, [
+            Wheel { wheel_seq: 1, dispatch: Continue, .. }, Wheel { wheel_seq: 3, dispatch: Start, prediction: Some((4, _)), dy: 10., .. },
+            Wheel { wheel_seq: 4, dispatch: Chained, .. }, Wheel { wheel_seq: 5, dispatch: Continue, .. },
+        ]), "{batch:?}"));
+    for (first, next) in [(ContinueSeparate, ContinueProjected), (ChainedSeparate, Chained)] {
+        check_queues(vec![wheel(1, next), wheel(2, first), wheel(3, next)], |batch| {
+            assert!(matches!(batch, [
+                Wheel { wheel_seq: 1, dy: 5., .. },
+                Wheel { wheel_seq: 3, dy: 10., dispatch, .. },
+            ] if *dispatch == first), "{batch:?}");
+        });
+    }
+}
+
+#[test]
+fn a_delayed_wheel_is_acknowledged_without_scrolling_the_new_document() {
+    let site = TestSite::fixed("wheel navigation");
+    let load = || {
+        site.load("<body style='margin:0;height:1200px'><script>
+            var calls=0; addEventListener('wheel',()=>calls++,{passive:false})</script>");
+        let SiteEvent::Frame(f) = site.until(|e| matches!(e, SiteEvent::Frame(_))) else { unreachable!() };
+        (f.nav_epoch, f.doc_incarnation)
+    };
+    let (old, _) = load();
+    let (nav, doc) = load();
+    assert_ne!(old, nav);
+    let at = |nav_epoch, doc_incarnation, wheel_seq| SiteCommand::Wheel {
+        tab_id: 1, nav_epoch, doc_incarnation, wheel_seq, dispatch: WheelDispatch::Continue, prediction: None, x: 10., y: 20., dx: 0., dy: 80.,
+    };
+    let wheels = vec![at(old, doc, 1), at(nav, doc + 1, 2), at(nav, doc, 3)];
+    check_queues(wheels.clone(), |batch| assert_eq!(batch.len(), 3));
+    for cmd in wheels {
+        site.send(cmd);
+    }
+    let SiteEvent::Frame(f) = site.until(|e| matches!(e, SiteEvent::Frame(f) if f.ack_wheel_seq == 3)) else { unreachable!() };
+    assert_eq!(f.scroll_offset.y, 80.);
+    site.eval("calls");
+    let result = site.until(|e| matches!(e, SiteEvent::Page { event: PageEvent::EvalResult { .. }, .. }));
+    assert!(matches!(result, SiteEvent::Page { event: PageEvent::EvalResult { ok: true, ref value, .. }, .. } if value == "1"));
+}
+
+#[test]
+fn passive_wheel_cannot_scroll_a_document_opened_by_its_listener() {
+    use SiteCommand::*;
+    let site = TestSite::fixed("passive replacement");
+    site.load("<!doctype html><body style='margin:0;height:1200px'><script>
+        addEventListener('wheel',()=>{
+            document.open();
+            document.write('<!doctype html><body style=margin:0;height:900px>next');
+            document.close();
+        },{passive:true})</script>");
+    let SiteEvent::Frame(first) = site.until(|e| matches!(e, SiteEvent::Frame(_))) else { unreachable!() };
+    let (nav_epoch, doc_incarnation) = (first.nav_epoch, first.doc_incarnation);
+    site.send(ObserveWheel { tab_id: 1, nav_epoch, doc_incarnation, dispatch: WheelDispatch::Start, x: 20., y: 30., dx: 0., dy: 80. });
+    let root = |doc_incarnation, scroll_seq| SyncScroll {
+        tab_id: 1, nav_epoch, doc_incarnation, scroll_seq, x: 0., y: 80.,
+    };
+    let layer = |doc_incarnation, scroll_seq| SyncLayerScrolls {
+        tab_id: 1, nav_epoch, doc_incarnation, scroll_seq, root: Some(wt::Point::new(0., 160.)), layers: vec![(3, 0., 20.)],
+    };
+    site.send(root(doc_incarnation, 1));
+    site.send(layer(doc_incarnation, 2));
+    let SiteEvent::Frame(next) = site.until(|e| matches!(e, SiteEvent::Frame(f) if f.ack_scroll_seq == 2)) else { unreachable!() };
+    assert_eq!(next.nav_epoch, nav_epoch);
+    assert_ne!(next.doc_incarnation, doc_incarnation);
+    assert_eq!(next.scroll_offset.y, 0.);
+    check_queues(vec![root(doc_incarnation, 1), root(next.doc_incarnation, 2),
+        layer(doc_incarnation, 3), layer(next.doc_incarnation, 4)], |batch| assert_eq!(batch.len(), 4));
+    site.send(layer(next.doc_incarnation, 3));
+    let SiteEvent::Frame(moved) = site.until(|e| matches!(e, SiteEvent::Frame(f) if f.ack_scroll_seq == 3)) else { unreachable!() };
+    assert_eq!(moved.scroll_offset.y, 160.);
+}
+
+#[test]
+fn site_coalesces_layer_offsets_per_node_without_losing_the_document_scroll() {
+    use SiteCommand::*;
+    let layer = |nav_epoch, scroll_seq, node| SyncLayerScrolls { tab_id: 1, nav_epoch, doc_incarnation: 14, root: None, scroll_seq,
+        layers: vec![(node, 0., scroll_seq as f32)] };
+    let mut commands = Vec::new();
+    for seq in 1..=300 {
+        commands.push(SyncScroll { tab_id: 1, nav_epoch: 7, doc_incarnation: 14, scroll_seq: seq, x: 0., y: seq as f32 });
+        commands.push(layer(7, seq, (seq % 2) as u32));
+    }
+    commands.push(layer(8, 301, 1));
+    check_queues(commands, |batch| {
+        let [SyncScroll { scroll_seq: 300, .. }, SyncLayerScrolls { scroll_seq: 300, layers, .. },
+                SyncLayerScrolls { nav_epoch: 8, .. }] = batch else { panic!("{batch:?}") };
+        assert_eq!(layers, &[(0, 0., 300.), (1, 0., 299.)]);
+    });
+}
+
+#[test]
+fn site_coalesces_both_resize_paths_without_crossing_input() {
+    use SiteCommand::*;
+    let mut commands = Vec::new();
+    for width in 640..=720 {
+        commands.push(Resize { tab_id: 1, width: width as f32, height: 480., dpi: 1. });
+        commands.push(Page { tab_id: 1, cmd: PageCommand::Input(WebInputEvent::Resize {
+            width: width as f32, height: 490., dpi: 2.,
+        }) });
+    }
+    commands.push(Page { tab_id: 1, cmd: PageCommand::Input(WebInputEvent::MouseDown { x: 4., y: 7., button: 0, clicks: 1 }) });
+    commands.push(Resize { tab_id: 1, width: 900., height: 540., dpi: 1. });
+    check_queues(commands, |batch| assert!(matches!(batch, [
+        Page { cmd: PageCommand::Input(WebInputEvent::Resize { width: 720., height: 490., dpi: 2. }), .. },
+        Page { cmd: PageCommand::Input(WebInputEvent::MouseDown { .. }), .. },
+        Resize { width: 900., .. },
+    ]), "{batch:?}"));
+}
+
+#[test]
+fn a_held_resize_samples_the_latest_adjacent_viewport_before_animation_and_observation() {
+    use SiteCommand::*;
+    for wire in [false, true] {
+        let site = TestSite::fixed("resize-frame");
+        site.load(r#"<style>body{margin:0}div{height:20px}</style><div></div><script>
+            window.seen = [];
+            const box = document.querySelector("div");
+            new ResizeObserver(() => seen.push("box" + box.offsetWidth)).observe(box);
+            let pending = false;
+            addEventListener("resize", () => {
+                seen.push("resize" + innerWidth);
+                if (!pending) {
+                    pending = true;
+                    requestAnimationFrame(() => { pending = false; seen.push("frame" + box.offsetWidth); });
+                }
+            });
+        </script>"#);
+        site.eval("seen.length = 0");
+        site.until(|e| matches!(e, SiteEvent::Page { event: PageEvent::EvalResult { ok: true, .. }, .. }));
+        let resize = |width| Resize { tab_id: 1, width, height: 140., dpi: 1. };
+        let render = |cycle_id| RenderOpportunity { tab_id: 1, cycle_id, vsync_ns: cycle_id };
+        let page = |source| Page { tab_id: 1, cmd: eval(source) };
+        let batch = queued(vec![resize(320.), render(1), resize(420.), page("seen.join(',')"),
+            resize(520.), render(2), page("seen.join(',')"), resize(620.)], wire);
+        let shared = &site.transport.shared;
+        shared.inbox.lock().unwrap().commands.extend(batch);
+        shared.ready.notify_one();
+        let mut cycles = Vec::new();
+        for (cycle, expected) in [(1, "resize320,resize420,frame420,box420"),
+            (2, "resize320,resize420,frame420,box420,resize520,frame520,box520")]
+        {
+            let event = site.until(|e| {
+                match e {
+                    SiteEvent::Frame(f) if f.cycle_id > 0 => cycles.push((f.cycle_id, f.viewport.width)),
+                    SiteEvent::RenderAck { cycle_id, .. } => cycles.push((*cycle_id, 0.)),
+                    _ => {}
+                }
+                matches!(e, SiteEvent::Page { event: PageEvent::EvalResult { .. }, .. })
+            });
+            assert!(matches!(&event, SiteEvent::Page { event: PageEvent::EvalResult { ok: true, value, .. }, .. }
+                if value == expected), "{event:?}");
+            assert_eq!(cycles, [(cycle, if cycle == 1 { 420. } else { 520. })]);
+            cycles.clear();
+        }
+    }
+}
+
+#[test]
+fn site_preserves_the_geometry_observed_by_pointer_moves() {
+    use SiteCommand::*;
+    let mv = |x| Page { tab_id: 1, cmd: PageCommand::Input(WebInputEvent::MouseMove { x, y: 7. }) };
+    let resize = |width| Resize { tab_id: 1, width, height: 480., dpi: 1. };
+    let layer = |seq| SyncLayerScrolls { tab_id: 1, nav_epoch: 7, doc_incarnation: 14, root: None, scroll_seq: seq, layers: vec![(3, 0., seq as f32)] };
+    let root = |seq| SyncScroll { tab_id: 1, nav_epoch: 7, doc_incarnation: 14, scroll_seq: seq, x: 0., y: seq as f32 };
+    let render = RenderOpportunity { tab_id: 1, cycle_id: 1, vsync_ns: 1 };
+    check_queues(vec![resize(640.), render.clone(), resize(720.)], |batch| assert_eq!(batch.len(), 3));
+    check_queues(vec![layer(1), render.clone(), layer(2)], |batch| assert_eq!(batch.len(), 3));
+    check_queues(vec![root(1), render.clone(), root(2)], |batch| assert!(matches!(batch, [
+        SyncScroll { scroll_seq: 1, .. }, RenderOpportunity { cycle_id: 1, .. }, SyncScroll { scroll_seq: 2, .. },
+    ]), "{batch:?}"));
+    let later = RenderOpportunity { tab_id: 1, cycle_id: 2, vsync_ns: 2 };
+    check_queues(vec![root(1), render.clone(), root(2), later.clone()], |batch| assert!(matches!(batch, [
+        SyncScroll { scroll_seq: 2, .. }, RenderOpportunity { cycle_id: 2, .. },
+    ]), "{batch:?}"));
+    check_queues(vec![resize(640.), render, resize(720.), later], |batch| assert!(matches!(batch, [
+        Resize { width: 720., .. }, RenderOpportunity { cycle_id: 2, .. },
+    ]), "{batch:?}"));
+    check_queues(vec![mv(1.), resize(640.), mv(2.), resize(720.), mv(3.), layer(1), mv(4.),
+        layer(2), mv(5.), root(3), mv(6.), root(4), mv(7.)], |batch| {
+        assert_eq!(batch.len(), 13, "{batch:?}");
+    });
+}
+
 #[test]
 fn site_coalesces_scroll_and_render_without_crossing_query_or_tab_lifetime() {
-    let scroll = |tab_id, scroll_seq| SiteCommand::SyncScroll { tab_id, nav_epoch: 0, scroll_seq, x: 0., y: scroll_seq as f32 };
+    let scroll = |tab_id, scroll_seq| SiteCommand::SyncScroll { tab_id, nav_epoch: 0, doc_incarnation: 0, scroll_seq, x: 0., y: scroll_seq as f32 };
     let render = |cycle_id| SiteCommand::RenderOpportunity { tab_id: 1, cycle_id, vsync_ns: cycle_id };
     let commands = vec![
         scroll(1, 1), render(1), scroll(2, 1), scroll(1, 2), render(2),
         SiteCommand::Query { req_id: 7, tab_id: 1, query: SiteQuery::A11yPageState },
         scroll(1, 3), scroll(2, 2), SiteCommand::CloseTab { tab_id: 1 }, scroll(1, 1),
     ];
-    let mut batch = commands.into_iter().map(|cmd| Request { cmd, sync: false }).collect();
-    coalesce(&mut batch);
-    let compact: Vec<_> = batch.into_iter().map(|r| r.cmd).collect();
+    let batch = queued(commands, false);
+    let compact: Vec<_> = batch.into_iter().map(|r| r.unpack().unwrap().cmd).collect();
     assert!(matches!(compact.as_slice(), [
         SiteCommand::SyncScroll { tab_id: 1, scroll_seq: 2, .. }, SiteCommand::RenderOpportunity { cycle_id: 2, .. },
         SiteCommand::Query { req_id: 7, .. }, SiteCommand::SyncScroll { tab_id: 1, scroll_seq: 3, .. },
@@ -318,29 +760,68 @@ fn site_coalesces_scroll_and_render_without_crossing_query_or_tab_lifetime() {
 }
 
 #[test]
+fn site_coalesces_pointer_moves_up_to_a_press() {
+    let input = |tab_id, input| SiteCommand::Page { tab_id, cmd: PageCommand::Input(input) };
+    let mv = |tab_id, x| input(tab_id, WebInputEvent::MouseMove { x, y: 0. });
+    let render = |cycle_id| SiteCommand::RenderOpportunity { tab_id: 1, cycle_id, vsync_ns: cycle_id };
+    let commands = vec![
+        mv(1, 1.), mv(2, 1.), render(1), mv(1, 2.), mv(1, 3.), input(1, WebInputEvent::MouseDown { x: 3., y: 0., button: 0, clicks: 1 }),
+        mv(1, 4.), mv(1, 5.), mv(2, 2.), render(2), mv(1, 6.),
+    ];
+    let batch = queued(commands, false);
+    let xs: Vec<_> = batch.into_iter().map(|r| r.unpack().unwrap()).filter_map(|r| match &r.cmd {
+        SiteCommand::Page { tab_id, cmd: PageCommand::Input(WebInputEvent::MouseMove { x, .. }) } => Some((*tab_id, *x)),
+        SiteCommand::Page { cmd: PageCommand::Input(WebInputEvent::MouseDown { .. }), .. } => Some((1, -1.)),
+        _ => None,
+    }).collect();
+    assert_eq!(xs, [(1, 3.), (1, -1.), (2, 2.), (1, 6.)], "per tab, the newest move before the press and the newest after it");
+}
+
+#[test]
 fn site_inbox_coalesces_on_enqueue_and_close_aborts_hung_tab_when_full() {
     let a = TestSite::fixed("full");
     a.eval("while(true){}");
     a.unresponsive();
     // Repeated SyncScroll / RenderOpportunity coalesce without filling INBOX_CAPACITY, each
-    // newest one at the tail: `Render1, Scroll1, Render2` keeps `Scroll1, Render2`, as `coalesce`.
+    // newest one at the tail: `Render1, Scroll1, Render2` keeps `Scroll1, Render2`.
     for seq in 1..=300 {
-        a.send(SiteCommand::SyncScroll { tab_id: 1, nav_epoch: 0, scroll_seq: seq, x: 0., y: seq as f32 });
+        a.send(SiteCommand::SyncScroll { tab_id: 1, nav_epoch: 0, doc_incarnation: 0, scroll_seq: seq, x: 0., y: seq as f32 });
         a.send(SiteCommand::RenderOpportunity { tab_id: 1, cycle_id: seq, vsync_ns: seq });
     }
-    let inbox: Vec<_> = a.transport.shared.inbox.lock().unwrap_or_else(|e| e.into_inner()).commands.iter().map(|r| r.cmd.clone()).collect();
-    assert!(matches!(inbox.as_slice(), [SiteCommand::SyncScroll { scroll_seq: 300, .. }, SiteCommand::RenderOpportunity { cycle_id: 300, .. }]),
-        "the newest scroll, then the newest render: {inbox:?}");
+    let inbox = || a.transport.shared.inbox.lock().unwrap_or_else(|e| e.into_inner()).commands.iter().map(|r| match &r.cmd {
+        Packet::Native(cmd) => cmd.clone(), Packet::Bytes(bytes) => crate::site_wire::codec::decode_command(bytes).unwrap(),
+    }).collect::<Vec<_>>();
+    let pending = inbox();
+    assert!(matches!(pending.as_slice(), [SiteCommand::SyncScroll { scroll_seq: 300, .. }, SiteCommand::RenderOpportunity { cycle_id: 300, .. }]),
+        "the newest scroll, then the newest render: {pending:?}");
+    for wheel_seq in 1..=300 {
+        a.send(SiteCommand::Wheel { tab_id: 1, nav_epoch: 2, doc_incarnation: 4, wheel_seq,
+            dispatch: WheelDispatch::Continue, prediction: None, x: 16., y: 29., dx: 0., dy: 2. });
+    }
+    for width in 901..=960 {
+        a.send(SiteCommand::Resize { tab_id: 1, width: width as f32, height: 640., dpi: 1. });
+    }
+    for scroll_seq in 1..=300 {
+        a.send(SiteCommand::SyncLayerScrolls { tab_id: 1, nav_epoch: 0, doc_incarnation: 0, root: None, scroll_seq, layers: vec![(3, 0., scroll_seq as f32)] });
+    }
+    assert!(matches!(inbox().as_slice(), [_, _,
+        SiteCommand::Wheel { wheel_seq: 300, dy: 600., .. }, SiteCommand::Resize { width: 960., .. },
+        SiteCommand::SyncLayerScrolls { scroll_seq: 300, layers, .. }] if layers == &[(3, 0., 300.)]),
+        "one pending command per burst while the site cannot take any");
     // Fill inbox with non-coalescable barrier commands, then ensure CloseTab still aborts and succeeds.
     for i in 0..INBOX_CAPACITY {
         let _ = a.transport.send(SiteCommand::SetVisible { tab_id: 1, visible: i % 2 == 0 });
     }
     assert!(matches!(a.transport.send(SiteCommand::SetVisible { tab_id: 1, visible: true }), Err(SiteError::Busy)));
+    while a.signal.try_recv().is_ok() {}
     a.send(SiteCommand::CloseTab { tab_id: 1 });
     let deadline = Instant::now() + WAIT;
+    a.signal.recv_timeout(WAIT).expect("a full inbox wakes the UI as it drains");
     loop {
         match a.transport.query_sync(1, SiteQuery::InspectedNode, WAIT) {
-            Err(SiteError::Busy) if Instant::now() < deadline => thread::yield_now(),
+            Err(SiteError::Busy) if Instant::now() < deadline => {
+                a.signal.recv_timeout(deadline.saturating_duration_since(Instant::now())).expect("site made room");
+            }
             other => {
                 assert!(matches!(other, Err(SiteError::TabNotFound(1))), "expected TabNotFound(1), got {other:?}");
                 break;
@@ -369,9 +850,220 @@ fn wheel_at(s: &mut PageSession, x: f32, y: f32, dy: f32) {
     s.handle_command(PageCommand::Input(WebInputEvent::Wheel { x, y, dx: 0., dy }), &mut wt::FixedTextMeasurer);
 }
 
+#[test]
+fn a_delayed_child_remainder_neither_claims_nor_ends_the_physical_wheel_target() {
+    let mut s = wheel_page("<body style='margin:0;height:700px'>
+        <div id=a style='height:50px'></div><div id=b style='height:80px'></div><script>
+        var calls='';
+        for (let id of ['a','b']) document.getElementById(id).addEventListener('wheel',e=>{
+            calls+=id; e.preventDefault();
+        }, {passive:false})</script>");
+    WheelDispatch::Start.deliver(&mut s, |s| wheel_at(s, 10., 20., 10.));
+    js(&mut s, "scrollTo(0,50)");
+    WheelDispatch::Chained.deliver(&mut s, |s| wheel_at(s, 10., 20., 10.));
+    // Both physical wheels arrived together but the site spent a long
+    // time in script before taking the second one off the wire.
+    s.host.clock.advance(Duration::from_millis(600));
+    WheelDispatch::Continue.deliver(&mut s, |s| wheel_at(s, 10., 20., 10.));
+    assert_eq!(js(&mut s, "calls"), "aba");
+    s.host.clock.advance(Duration::from_millis(600));
+    WheelDispatch::ContinueProjected.deliver(&mut s, |s| wheel_at(s, 10., 20., 10.));
+    s.host.clock.advance(Duration::from_millis(600));
+    wheel_at(&mut s, 10., 20., 10.);
+    assert_eq!(js(&mut s, "calls"), "abaab", "direct input still expires on the page clock");
+}
+
 /// What the page's next frame tells the compositor to leave to the page.
 fn wheel_rects(s: &PageSession) -> Vec<wt::Rect> {
     ScrollRegions::default().non_passive(s, VIEW)
+}
+
+#[test]
+fn list_wheels_respect_viewport_locks_and_inner_scrollers() {
+    let prepared = |s: &PageSession| {
+        let win = s.host.paint_cache.windowed().unwrap();
+        assert!(win.can_compositor_shift());
+        let mut list = win.list.clone();
+        let shift = ScrollRegions::default().prepare_list(s, &mut list).0;
+        (shift, list.content_size.height)
+    };
+    for selector in ["html", "body"] {
+        let mut s = wheel_page(&format!("<!doctype html><style>{selector}{{overflow:hidden}}body{{margin:0;height:1000px}}
+            #pane{{width:100px;height:80px;overflow:auto}}</style><div id=pane><div style='height:400px'></div></div>"));
+        assert_eq!(prepared(&s), (false, VIEW.height), "no thumb for the locked axis");
+        assert_eq!(js(&mut s, "scrollTo(0,20); scrollY"), "20");
+        wheel_at(&mut s, 10., 10., 30.);
+        wheel_at(&mut s, 180., 110., 50.);
+        assert_eq!(js(&mut s, "document.getElementById('pane').scrollTop + ' ' + scrollY"), "30 20");
+    }
+    let open = wheel_page("<!doctype html><body style='margin:0;height:1000px;overflow-x:hidden'>open</body>");
+    assert_eq!(prepared(&open), (true, 1000.), "no overflow along the locked axis");
+}
+
+#[test]
+fn coalesced_wheels_chain_each_axis_after_partial_consumption() {
+    for (behavior, expected) in [("auto", "20,100,20,10"), ("contain", "20,100,0,10"), ("none", "20,100,0,10")] {
+        let mut s = wheel_page(&format!("<!doctype html><style>
+            body{{margin:0;width:500px;height:420px}}
+            #pane{{width:80px;height:80px;overflow:auto;overscroll-behavior-x:{behavior}}}
+            </style><div id=pane><div style='width:100px;height:180px'></div></div>
+            <script>pane.scrollTop=90</script>"));
+        let read = "[pane.scrollLeft,pane.scrollTop,scrollX,scrollY].join()";
+        assert_eq!(js(&mut s, read), "0,90,0,0");
+        js(&mut s, "var calls=[], count=0;
+            pane.addEventListener('wheel',e=>{ if (++count == 1) e.preventDefault() },{passive:false});
+            pane.onscroll=()=>calls.push('inner'); onscroll=()=>calls.push('outer'); 0");
+        let delta = PageCommand::Input(WebInputEvent::Wheel { x: 10., y: 10., dx: 40., dy: 20. });
+        s.handle_command(delta.clone(), &mut wt::FixedTextMeasurer);
+        assert_eq!(js(&mut s, read), "0,90,0,0");
+        assert_eq!(s.host.input.wheel_remainder, wt::Point::ZERO);
+        s.handle_command(delta, &mut wt::FixedTextMeasurer);
+        assert_eq!(js(&mut s, read), expected, "{behavior}");
+        assert_eq!(js(&mut s, "[count,...calls].join()"), "2,inner,outer");
+        assert_eq!(s.host.input.wheel_remainder, wt::Point::ZERO);
+    }
+}
+
+#[test]
+fn site_wheel_projects_partial_deltas_through_scaled_and_turned_scrollports() {
+    for (transform, size, expected) in [
+        ("scale(2)", "width:80px;height:85px", "1,0,5,20"),
+        ("matrix(0,1,-1,0,80,0)", "width:90px;height:80px", "1,10,0,20"),
+    ] {
+        let mut s = wheel_page(&format!("<!doctype html><style>
+            body{{margin:0;height:420px}}#pane{{width:80px;height:80px;overflow:auto}}
+            #wrap{{transform-origin:0 0;transform:{transform}}}</style>
+            <div id=wrap><div id=pane><div style='{size}'></div></div></div>
+            <script>var calls=0; pane.addEventListener('wheel',()=>calls++,{{passive:false}})</script>"));
+        wheel_at(&mut s, 25., 20., 30.);
+        assert_eq!(js(&mut s, "[calls,pane.scrollLeft,pane.scrollTop,scrollY].join()"), expected, "{transform}");
+        assert_eq!(s.host.input.wheel_remainder, wt::Point::ZERO);
+    }
+}
+
+#[test]
+fn site_wheel_projects_a_change_of_heading_before_adding_deltas() {
+    use WheelDispatch::*;
+    let wheel = |wheel_seq, dispatch, dx, dy| SiteCommand::Wheel { tab_id: 1, nav_epoch: 2, doc_incarnation: 4,
+        wheel_seq, dispatch, prediction: None, x: 80., y: 40., dx, dy };
+    check_queues(vec![wheel(1, Start, 5., 0.), wheel(2, ContinueProjected, 5., 0.),
+        wheel(3, ContinueProjected, 0., 10.)], |batch| {
+        assert_eq!(batch.len(), 2);
+        let mut s = wheel_page("<!doctype html><style>
+            body{margin:0}#pane{width:80px;height:80px;overflow:auto;overscroll-behavior:contain}
+            #wrap{transform-origin:0 0;transform:matrix(1,1,-1,1,80,0)}</style>
+            <div id=wrap><div id=pane><div style='height:160px'></div></div></div>");
+        for cmd in batch {
+            let SiteCommand::Wheel { dispatch, x, y, dx, dy, .. } = *cmd else { panic!() };
+            dispatch.deliver(&mut s, |s| s.handle_command(
+                PageCommand::Input(WebInputEvent::Wheel { x, y, dx, dy }), &mut wt::FixedTextMeasurer));
+        }
+        // The first leg hits the top and the second moves away from it.
+        assert_eq!(js(&mut s, "pane.scrollTop"), "5");
+    });
+}
+
+#[test]
+fn projected_wheel_handoffs_keep_the_steps_that_reverse_at_the_parent() {
+    use WheelDispatch::*;
+    // Both wheels have exactly the same heading. The first fills the
+    // pane and its remainder hits a root limit. The second leaves it.
+    for (matrix, size, x, y, dx, dy, expected) in [
+        ("1,1,-1,1,80,0", "100px;height:80px", 80., 40., 10., 30., "20,0,10,40"),
+        ("1,1,1,2,0,0", "80px;height:90px", 40., 60., 0., 10., "0,10,0,10"),
+    ] {
+        let wheel = |wheel_seq, dispatch| SiteCommand::Wheel { tab_id: 1, nav_epoch: 2, doc_incarnation: 4,
+            wheel_seq, dispatch, prediction: None, x, y, dx, dy };
+        let next = WheelDispatch::continuation(wt::input::WheelCoalescing::Separate);
+        check_queues(vec![wheel(1, Start), wheel(2, next)], |batch| {
+            assert_eq!(batch.len(), 2);
+            let mut s = wheel_page(&format!("<!doctype html><style>
+                body{{margin:0;width:500px;height:420px}}#pane{{width:80px;height:80px;overflow:auto}}
+                #wrap{{transform-origin:0 0;transform:matrix({matrix})}}</style>
+                <div id=wrap><div id=pane><div style='width:{size}'></div></div></div>"));
+            for cmd in batch {
+                let SiteCommand::Wheel { dispatch, .. } = *cmd else { panic!() };
+                dispatch.deliver(&mut s, |s| s.handle_command(
+                    PageCommand::Input(WebInputEvent::Wheel { x, y, dx, dy }), &mut wt::FixedTextMeasurer));
+            }
+            assert_eq!(js(&mut s, "[pane.scrollLeft,pane.scrollTop,scrollX,scrollY].join()"), expected, "{matrix}");
+        });
+        check_queues(vec![wheel(1, ChainedSeparate), wheel(2, ChainedSeparate)], |batch| assert_eq!(batch.len(), 2));
+    }
+}
+
+#[test]
+fn wheel_and_scene_scroll_handlers_see_all_offsets_before_they_can_change_them() {
+    for scene in [false, true] {
+        let mut s = wheel_page("<!doctype html><body style='margin:0;height:420px'>
+            <div id=pane style='width:80px;height:80px;overflow:auto'><div style='height:90px'></div></div>
+            <script>var seen=-1; pane.onscroll=()=>{seen=scrollY; scrollTo(0,35)}</script>");
+        if scene {
+            let pane = s.dom().get_element_by_id(s.host.page.doc, "pane").unwrap();
+            let moves = [(crate::tree_build::layout_id(pane).0 + 1, wt::Point::new(0., 10.)), (0, wt::Point::new(0., 20.))];
+            compositor_scrolls(&mut s, &mut SceneLane::new(), moves.into_iter(), &mut wt::FixedTextMeasurer);
+        } else {
+            wheel_at(&mut s, 25., 20., 30.);
+        }
+        assert_eq!(js(&mut s, "[seen,pane.scrollTop,scrollY].join()"), "20,10,35", "scene={scene}");
+    }
+}
+
+#[test]
+fn document_open_during_a_wheel_stops_default_scrolling_and_old_notifications() {
+    for listener in ["wheel", "scroll"] {
+        let mut s = wheel_page("<!doctype html><body style='margin:0;height:420px'>
+            <div id=pane style='width:80px;height:80px;overflow:auto'><div style='height:90px'></div></div>");
+        let before = (s.document, s.host.document_incarnation());
+        js(&mut s, &format!("var calls=0; pane.addEventListener('{listener}',()=>{{
+            document.open(); document.write('<!doctype html><body style=margin:0;height:500px>new'); document.close();
+            document.body.offsetHeight; onscroll=()=>calls++;
+        }},{{passive:false}}); 0"));
+        wheel_at(&mut s, 25., 20., 30.);
+        assert_eq!(before.0, s.document);
+        assert_ne!(before.1, s.host.document_incarnation());
+        assert_eq!(js(&mut s, "calls"), "0", "{listener}");
+        if listener == "wheel" { assert_eq!(js(&mut s, "scrollY"), "0"); }
+    }
+}
+
+#[test]
+fn a_frame_wheel_can_fill_two_viewports_and_return_the_unused_delta() {
+    for (behavior, scale, left) in [("auto", 1, 80.), ("auto", 2, 70.), ("contain", 1, 0.)] {
+        let mut s = wheel_page(&format!("<!doctype html><style>
+            html{{overscroll-behavior-y:{behavior}}}body{{margin:0;height:420px}}
+            iframe{{display:block;border:0;width:100px;height:80px;transform-origin:0 0;transform:scale({scale})}}</style>
+            <iframe id=f srcdoc='<!doctype html><body style=margin:0;height:90px>inside'></iframe>"));
+        wheel_at(&mut s, 25., 20., 370.);
+        assert_eq!(s.host.input.wheel_remainder, wt::Point::new(0., left));
+        assert_eq!(js(&mut s, "[f.contentWindow.scrollY,scrollY].join()"), "10,280");
+    }
+}
+
+#[test]
+fn wheel_rects_are_reused_until_a_dependency_changes() {
+    let mut s = wheel_page("<body style='margin:0;height:2000px'><div id=pad style='height:100px'>pad</div></body>");
+    let mut regions = ScrollRegions::default();
+    assert_eq!(regions.non_passive(&s, VIEW), Vec::new());
+    regions.wheel_rects.as_mut().unwrap().1.push(wt::Rect::new(1., 2., 3., 4.));
+    assert_eq!(regions.non_passive(&s, VIEW), vec![wt::Rect::new(1., 2., 3., 4.)], "nothing changed: the cached rects are returned");
+    js(&mut s, "document.getElementById('pad').addEventListener('wheel', e => e.preventDefault(), { passive: false }); 0");
+    assert_eq!(regions.non_passive(&s, VIEW), vec![wt::Rect::new(0., 0., 240., 100.)], "a new listener recomputes");
+    js(&mut s, "scrollTo(0, 20); 0");
+    assert_eq!(regions.non_passive(&s, VIEW), vec![wt::Rect::new(0., -20., 240., 100.)], "a scroll recomputes");
+}
+
+#[test]
+fn intersection_callbacks_rearm_only_when_geometry_moved() {
+    let page = |callback: &str| wheel_page(&format!("<body style='margin:0'><div id=t style='height:10px'>t</div><script>
+        var calls = 0;
+        new IntersectionObserver(() => {{ calls++; {callback} }}).observe(t);</script>"));
+    let mut quiet = page("");
+    assert_eq!(js(&mut quiet, "calls"), "1");
+    assert!(!quiet.host.intersection_pending, "a callback that changed nothing leaves no wakeup behind");
+    let mut moving = page("if (calls == 1) t.style.marginTop = '5000px';");
+    assert_eq!(js(&mut moving, "calls"), "2", "a callback that moved its target is followed by another evaluation");
+    assert!(!moving.host.intersection_pending);
 }
 
 #[test]
@@ -448,4 +1140,178 @@ fn wheel_rects_cover_unqualified_iframe_fixed_child_transform_box_and_contents_p
     assert!(rects.contains(&wt::Rect::new(150., 90., 50., 30.)), "fixed descendant inside wrapper covered: {rects:?}");
     assert!(rects.contains(&wt::Rect::new(40., 40., 60., 20.)), "transform-box:content-box uses content width (40px): {rects:?}");
     assert!(!rects.contains(&wt::Rect::new(0., 0., VIEW.width, VIEW.height)), "did not fall back to full viewport: {rects:?}");
+}
+
+/// Heap releases of the one site that counts them.
+static HEAP_RELEASES: AtomicU64 = AtomicU64::new(0);
+
+fn count_heap_release() { HEAP_RELEASES.fetch_add(1, Ordering::Relaxed); }
+
+/// A hidden tab hibernates: its last frame, scroll regions, paint index and lists and text
+/// measures go, its script heap is collected and the allocator gives pages back, while its
+/// page (script state and DOM) lives on, building no frame for its changes. Shown again it
+/// paints a fresh frame of the page as it is at once. A late hibernation of a shown tab does
+/// nothing; closing a tab gives pages back too.
+#[test]
+fn site_hibernation_sheds_frame_caches_keeps_page_and_repaints_on_show() {
+    let page = "<body style='height:2000px'><p id=p>kept</p><script>window.state = { n: 41 };\
+        document.getElementById('p').dataset.mark = 'y'; for (let i = 0; i < 20000; i++) ({ junk: [i] });</script>";
+    let grow = "Object.assign(document.body.appendChild(document.createElement('div')).style, { height: '9px', background: 'red' })";
+    let sink = TestSite::fixed("hibernate-sink");
+    let mut tab = TabState::new(PageSession::new(VIEW, crate::RuntimeConfig::default()));
+    let m = &mut TestMeasurer::default();
+    let events = tab.session.handle_command(load(page), m);
+    tab.publish(2, events, false, m, &sink.transport.shared);
+    assert!(tab.last_frame.is_some() && tab.session.display_list().is_some() && tab.regions.plan.is_some());
+    assert!(!tab.hibernate() && tab.last_frame.is_some(), "a shown tab keeps everything");
+
+    tab.visible = false;
+    tab.session.set_visibility(false, m);
+    let runs = tab.session.js_heap_stats().map(|h| h.gc_runs);
+    assert!(tab.hibernate() && tab.session.hibernated);
+    let host = &mut tab.session.host;
+    assert!(tab.last_frame.is_none() && tab.regions.plan.is_none() && tab.regions.nested.is_none());
+    assert!(host.paint_cache.frame_list().is_none() && host.paint_cache.take_index().is_none());
+    assert!(tab.session.js_heap_stats().map(|h| h.gc_runs) > runs, "the script heap was collected");
+    let alive = js(&mut tab.session, "window.state.n + 1 + document.getElementById('p').dataset.mark");
+    assert_eq!(alive, "42y", "script state and DOM survive");
+    let events = tab.session.handle_command(eval(grow), m);
+    tab.publish(2, events, false, m, &sink.transport.shared);
+    assert!(tab.last_frame.is_none() && tab.session.display_list().is_none(), "a change while hibernated paints nothing");
+
+    // Through the site's thread: hidden and hibernated, then shown with a fresh frame.
+    let site = TestSite::with_release("hibernate", Box::new(wt::FixedTextMeasurer), Some(count_heap_release));
+    site.load(page);
+    let shown = |e: &SiteEvent| matches!(e, SiteEvent::Frame(f) if f.tab_id == 1);
+    let SiteEvent::Frame(before) = site.until(shown) else { unreachable!() };
+    let released = HEAP_RELEASES.load(Ordering::Relaxed);
+    site.send(SiteCommand::SetVisible { tab_id: 1, visible: false });
+    site.send(SiteCommand::HibernateTab { tab_id: 1 });
+    site.query(SiteQuery::A11yPageState).unwrap();
+    assert_eq!(HEAP_RELEASES.load(Ordering::Relaxed), released + 1, "hibernation gives pages back");
+    while site.transport.try_recv().is_some() {}
+    site.eval(grow);
+    site.query(SiteQuery::A11yPageState).unwrap();
+    while let Some(event) = site.transport.try_recv() { assert!(!shown(&event), "no frame while hibernated"); }
+    site.send(SiteCommand::SetVisible { tab_id: 1, visible: true });
+    let SiteEvent::Frame(after) = site.until(shown) else { unreachable!() };
+    assert_ne!(after.structure_gen, before.structure_gen, "a fresh list, painted on show");
+    assert!(after.display_list.items.len() > before.display_list.items.len(), "of the page changed while hidden");
+    site.send(SiteCommand::HibernateTab { tab_id: 1 });
+    site.eval("document.title = String(window.state.n + 1)");
+    site.until(|e| matches!(e, SiteEvent::ChromeSnapshot { title, .. } if title == "42"));
+    assert_eq!(HEAP_RELEASES.load(Ordering::Relaxed), released + 1, "a late hibernation of a shown tab does nothing");
+    site.send(SiteCommand::CloseTab { tab_id: 1 });
+    assert!(matches!(site.query(SiteQuery::A11yPageState), Err(SiteError::TabNotFound(1))));
+    assert_eq!(HEAP_RELEASES.load(Ordering::Relaxed), released + 2, "closing a tab gives pages back");
+}
+
+#[test]
+fn thread_site_transport_trace_recorder_verifies_live_scroll_render_and_navigation_traffic() {
+    let site = TestSite::fixed("trace-check");
+    site.transport.enable_trace_check();
+    let tall = format!("<body style='margin:0'>{}</body>", "<div style='height:40px'>row</div>".repeat(60));
+    site.load(&tall);
+    let SiteEvent::Frame(first) = site.until(|e| matches!(e, SiteEvent::Frame(f) if f.tab_id == 1)) else { unreachable!() };
+    site.transport.record_trace_event(crate::protocol_check::ProtocolEvent::Vsync { tab_id: 1 });
+    site.transport.record_trace_event(crate::protocol_check::ProtocolEvent::DeadlinePresent {
+        tab_id: 1,
+        nav_epoch: Some(first.nav_epoch),
+        scroll_y: first.scroll_offset.y,
+        resources: crate::protocol_check::display_list_resources(&first.display_list),
+    });
+    site.transport.record_trace_event(crate::protocol_check::ProtocolEvent::GpuFrameDone { tab_id: 1 });
+
+    // Multi-turn scroll + render cycle exchange.
+    site.send(SiteCommand::SyncScroll { tab_id: 1, nav_epoch: first.nav_epoch, doc_incarnation: first.doc_incarnation, scroll_seq: 1, x: 0.0, y: 120.0 });
+    site.send(SiteCommand::RenderOpportunity { tab_id: 1, cycle_id: 1, vsync_ns: 16_000_000 });
+    let SiteEvent::Frame(scrolled) = site.until(|e| matches!(e, SiteEvent::Frame(f) if f.tab_id == 1 && f.ack_scroll_seq == 1 && f.cycle_id == 1)) else { unreachable!() };
+    site.transport.record_trace_event(crate::protocol_check::ProtocolEvent::Vsync { tab_id: 1 });
+    site.transport.record_trace_event(crate::protocol_check::ProtocolEvent::DeadlinePresent {
+        tab_id: 1,
+        nav_epoch: Some(scrolled.nav_epoch),
+        scroll_y: 120.0,
+        resources: crate::protocol_check::display_list_resources(&scrolled.display_list),
+    });
+    site.transport.record_trace_event(crate::protocol_check::ProtocolEvent::GpuFrameDone { tab_id: 1 });
+    site.transport.record_trace_event(crate::protocol_check::ProtocolEvent::Quiescent { tab_id: 1 });
+
+    let events = site.transport.trace_events();
+    assert!(events.iter().any(|e| matches!(e, crate::protocol_check::ProtocolEvent::SendScroll { scroll_seq: 1, .. })));
+    assert!(events.iter().any(|e| matches!(e, crate::protocol_check::ProtocolEvent::SendRenderOpp { cycle_id: 1, .. })));
+    assert!(events.iter().any(|e| matches!(e, crate::protocol_check::ProtocolEvent::SiteCommit { ack_scroll_seq: 1, cycle_id: 1, .. })));
+    assert_eq!(site.transport.check_protocol_trace(), Ok(()), "live transport trace must pass with 0 violations");
+}
+
+#[test]
+fn w2a_sync_layer_scrolls_and_iframe_media_perm() {
+    // The browser's native_backend_tests covers the permission response on the original wire.
+    use crate::site_wire::codec::{decode_command, encode_command};
+    let markup = "<div id='port' style='height:60px;overflow:auto'><div style='height:480px'>inside</div></div>";
+    let layout = wheel_page(markup);
+    let node = layout.paint_tree().nodes.iter().find(|n| n.max_scroll().y >= 120.).unwrap().id.unwrap();
+    let site = TestSite::fixed("layer-scroll");
+    site.load(markup);
+    let SiteEvent::Frame(frame) = site.until(|e| matches!(e, SiteEvent::Frame(_))) else { unreachable!() };
+    for (seq, epoch, y, expected) in [(1, frame.nav_epoch, 120., "120"), (2, frame.nav_epoch + 1, 200., "120"),
+        (0, frame.nav_epoch, 30., "120")] {
+        let wire = encode_command(&SiteCommand::SyncLayerScrolls { tab_id: 1, nav_epoch: epoch, doc_incarnation: frame.doc_incarnation, root: None, scroll_seq: seq,
+            layers: vec![(node.0, 0., y)] }).unwrap();
+        site.send(decode_command(&wire).unwrap());
+        site.eval("document.getElementById('port').scrollTop");
+        let result = site.until(|e| matches!(e, SiteEvent::Page { event: PageEvent::EvalResult { .. }, .. }));
+        assert!(matches!(&result, SiteEvent::Page { event: PageEvent::EvalResult { ok: true, value, .. }, .. }
+            if value == expected), "{result:?}");
+    }
+}
+
+#[test]
+fn frozen_placement_waits_for_its_thaw() {
+    use crate::site_wire::codec::{decode_command, decode_event, encode_command, encode_event};
+    let site = TestSite::fixed("freeze");
+    let page = "<p>kept</p><script>window.seen = [];
+        onpagehide = e => seen.push('hide:' + e.persisted); onpageshow = e => seen.push('show:' + e.persisted);</script>";
+    site.send(SiteCommand::PlaceTab { tab_id: 2, site: SiteKey("freeze".into()), history: Arc::new(crate::History::default().for_site(|_| true)),
+        documents: 0, load: crate::site_wire::SiteLoad::Html { base_url: "https://example.test/".into(), html: page.into() },
+        viewport: VIEW, dpi: 1., dark: false, network_tools_open: false });
+    let mut history = crate::History::default();
+    site.until(|e| {
+        if let SiteEvent::History { tab_id: 2, updates, .. } = e { for update in updates.clone() { history.apply(update); } }
+        matches!(e, SiteEvent::Frame(f) if f.tab_id == 2)
+    });
+    let document = history.current().expect("the page's entry").document;
+    site.send(SiteCommand::FreezeTab { tab_id: 2 });
+    let outcome = site.until(|e| matches!(e, SiteEvent::FreezeOutcome { tab_id: 2, .. }));
+    assert!(matches!(outcome, SiteEvent::FreezeOutcome { eligible: true, approx_bytes, document: d, .. } if approx_bytes > 0 && d == document), "{outcome:?}");
+
+    // Frozen: a render cycle is answered without a frame, queries find no page, and its commands wait for nobody.
+    site.send(SiteCommand::RenderOpportunity { tab_id: 2, cycle_id: 1, vsync_ns: 0 });
+    site.until(|e| matches!(e, SiteEvent::RenderAck { tab_id: 2, cycle_id: 1, .. }));
+    assert!(matches!(site.transport.query_sync(2, SiteQuery::A11yPageState, WAIT), Err(SiteError::TabNotFound(2))));
+    site.send(SiteCommand::Page { tab_id: 2, cmd: eval("seen.push('ran')") });
+    site.send(SiteCommand::ThawTab { tab_id: 2, history: Arc::new(history.for_site(|_| true)), documents: document,
+        index: history.cursor(), viewport: VIEW, dpi: 1., dark: false, visible: true, network_tools_open: false });
+    site.send(SiteCommand::Page { tab_id: 2, cmd: eval("seen.join()") });
+    let result = site.until(|e| matches!(e, SiteEvent::Page { tab_id: 2, event: PageEvent::EvalResult { .. }, .. }));
+    assert!(matches!(&result, SiteEvent::Page { event: PageEvent::EvalResult { ok: true, value, .. }, .. }
+        if value.ends_with("hide:true,show:true")), "the same realm goes on: {result:?}");
+
+    // News it cannot take while frozen lets the page go.
+    site.send(SiteCommand::FreezeTab { tab_id: 2 });
+    site.until(|e| matches!(e, SiteEvent::FreezeOutcome { tab_id: 2, eligible: true, .. }));
+    site.send(SiteCommand::DeliverStorageEvent { tab_id: 2, origin: "https://example.test".into(), key: Some("k".into()),
+        old_value: None, new_value: Some("v".into()), url: "https://example.test/".into() });
+    site.until(|e| matches!(e, SiteEvent::FreezeOutcome { tab_id: 2, eligible: false, approx_bytes: 0, .. }));
+    site.send(SiteCommand::CloseTab { tab_id: 2 });
+    assert!(matches!(site.transport.query_sync(2, SiteQuery::A11yPageState, WAIT), Err(SiteError::TabNotFound(2))));
+
+    // The wire carries all three.
+    let thaw = SiteCommand::ThawTab { tab_id: 2, history: Arc::new(history), documents: 3, index: 1, viewport: VIEW, dpi: 2.,
+        dark: true, visible: false, network_tools_open: true };
+    assert!(matches!(decode_command(&encode_command(&thaw).unwrap()).unwrap(), SiteCommand::ThawTab { tab_id: 2, documents: 3, index: 1,
+        dpi, dark: true, visible: false, network_tools_open: true, .. } if dpi == 2.));
+    assert!(matches!(decode_command(&encode_command(&SiteCommand::FreezeTab { tab_id: 7 }).unwrap()).unwrap(), SiteCommand::FreezeTab { tab_id: 7 }));
+    let outcome = SiteEvent::FreezeOutcome { tab_id: 2, document: 5, eligible: true, approx_bytes: 1 << 20 };
+    assert!(matches!(decode_event(&encode_event(&outcome).unwrap()).unwrap(),
+        SiteEvent::FreezeOutcome { tab_id: 2, document: 5, eligible: true, approx_bytes: 1048576 }));
 }

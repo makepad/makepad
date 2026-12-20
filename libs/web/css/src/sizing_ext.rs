@@ -11,9 +11,9 @@
 use crate::calc::parse_length_percentage;
 use crate::cssom_serialize::{lp_computed, px};
 use crate::cssom_specified::ser_lp;
-use crate::props_ext::{length, Val};
+use crate::props_ext::{length, one_of, same, Val};
 use crate::prop_id::PropId;
-use crate::style::{BoxStyle, InheritedStyle};
+use crate::style::{BoxStyle, Display, InheritedStyle};
 use crate::tokenizer::{tokenize, Token};
 use crate::values::{comp_function, comp_ident, split_components, CalcNode, LengthCtx, LengthPercentage};
 use std::sync::Arc;
@@ -176,20 +176,14 @@ pub enum VisualBox {
     BorderBox,
 }
 
-fn words(c: &[&[Token]]) -> Option<Vec<String>> {
-    c.iter().map(|t| comp_ident(t).map(str::to_ascii_lowercase)).collect()
-}
-
 /// `margin-trim: none | block | [block-start || block-end]` (the inline values
 /// are not part of the current grammar).
 pub(crate) fn margin_trim(c: &[&[Token]], _: &LengthCtx) -> Option<Val> {
-    let ws = words(c)?;
-    let s = match ws.iter().map(String::as_str).collect::<Vec<_>>().as_slice() {
-        [w @ ("none" | "block" | "block-start" | "block-end")] => (*w).to_owned(),
-        ["block-start", "block-end"] | ["block-end", "block-start"] => "block".to_owned(),
-        _ => return None,
-    };
-    Some(Val { spec: s.clone(), comp: s })
+    if let Some(value) = one_of(c, &["none", "block", "block-start", "block-end"]) {
+        return same(value);
+    }
+    if !crate::shorthand::keyword_pair(c, "block-start", "block-end") { return None; }
+    same("block".to_owned())
 }
 
 /// Splits `contain-intrinsic-size` components into per-axis values (`auto` binds to the next value).
@@ -199,10 +193,7 @@ pub(crate) fn split_intrinsic_values(c: &[&[Token]]) -> Vec<Vec<Token>> {
     while i < c.len() {
         let auto = comp_ident(c[i]).is_some_and(|w| w.eq_ignore_ascii_case("auto"));
         if auto && i + 1 < c.len() {
-            let mut v = c[i].to_vec();
-            v.push(Token::Whitespace);
-            v.extend_from_slice(c[i + 1]);
-            out.push(v);
+            out.push(c[i..=i + 1].join(&Token::Whitespace));
             i += 2;
         } else {
             out.push(c[i].to_vec());
@@ -256,14 +247,11 @@ pub(crate) fn overflow_clip_margin(c: &[&[Token]], ctx: &LengthCtx) -> Option<Va
 
 /// `auto | stable && both-edges?`.
 pub(crate) fn scrollbar_gutter(c: &[&[Token]], _: &LengthCtx) -> Option<Val> {
-    let ws = words(c)?;
-    let s = match ws.iter().map(String::as_str).collect::<Vec<_>>().as_slice() {
-        ["auto"] => "auto",
-        ["stable"] => "stable",
-        ["stable", "both-edges"] | ["both-edges", "stable"] => "stable both-edges",
-        _ => return None,
-    };
-    Some(Val { spec: s.to_owned(), comp: s.to_owned() })
+    if let Some(value) = one_of(c, &["auto", "stable"]) {
+        return same(value);
+    }
+    if !crate::shorthand::keyword_pair(c, "stable", "both-edges") { return None; }
+    same("stable both-edges".to_owned())
 }
 
 /// `none | inset() | rect() | xywh()`.
@@ -317,48 +305,101 @@ fn lp_of(s: &str) -> Option<LengthPercentage> {
 
 /// `100% - a - b` for `xywh()` right/bottom insets.
 fn remaining(a: &LengthPercentage, b: &LengthPercentage) -> LengthPercentage {
-    let parts = |l: &LengthPercentage| match l {
-        LengthPercentage::Px(v) => Some((*v, 0.0)),
-        LengthPercentage::Percent(p) => Some((0.0, *p)),
-        LengthPercentage::Calc(n) => match n.as_ref() {
-            CalcNode::Value { px, percent } => Some((*px, *percent)),
-            _ => None,
-        },
-    };
-    match (parts(a), parts(b)) {
-        (Some((ap, aq)), Some((bp, bq))) => {
-            let (px, percent) = (-ap - bp, 100.0 - aq - bq);
-            match (px == 0.0, percent == 0.0) {
-                (_, true) => LengthPercentage::Px(px),
-                (true, false) => LengthPercentage::Percent(percent),
-                _ => LengthPercentage::Calc(Arc::new(CalcNode::Value { px, percent })),
-            }
-        }
-        _ => LengthPercentage::ZERO,
+    match a.remaining_parts(b) {
+        None => LengthPercentage::ZERO,
+        Some((px, percent)) if percent == 0.0 => LengthPercentage::Px(px),
+        Some((px, percent)) if px == 0.0 => LengthPercentage::Percent(percent),
+        Some((px, percent)) => LengthPercentage::Calc(Arc::new(CalcNode::Value { px, percent })),
     }
 }
 
 impl BoxStyle {
+    /// Block stepping establishes an independent formatting context even
+    /// when the step is zero and there is no space to insert.
+    pub fn has_block_step(&self) -> bool {
+        box_extra(self, PropId::BlockStepSize).is_some_and(|s| s != "none")
+            && matches!(self.display, Display::Block | Display::FlowRoot | Display::ListItem
+                | Display::Flex | Display::Grid | Display::Table)
+            && self.float == crate::Float::None
+            && !matches!(self.position, crate::Position::Absolute | crate::Position::Fixed)
+    }
+
+    /// CSS Rhythm §3. The margin box is rounded after sizing, before
+    /// adjoining margins collapse. Return the used block-start and end margins.
+    pub fn block_step_margins(&self, size: f32, start: f32, end: f32) -> Option<(f32, f32)> {
+        if !self.has_block_step() || box_extra(self, PropId::BlockStepInsert).unwrap_or("margin-box") != "margin-box" {
+            return None;
+        }
+        let step = box_extra(self, PropId::BlockStepSize)?.strip_suffix("px")?.parse::<f32>().ok()?;
+        if step <= 0.0 { return None; }
+        let outer = size + start + end;
+        let steps = outer / step;
+        let count = match box_extra(self, PropId::BlockStepRound) {
+            Some("down") => steps.floor(),
+            Some("nearest") => steps.round(),
+            _ => steps.ceil().max(1.0),
+        };
+        let space = count * step - outer;
+        let before = match box_extra(self, PropId::BlockStepAlign) {
+            Some("start") => 0.0,
+            Some("end") => space,
+            _ => space * 0.5,
+        };
+        Some((start + before, end + (space - before)))
+    }
+
     pub fn transform_style_preserve_3d(&self) -> bool {
         box_extra(self, PropId::TransformStyle) == Some("preserve-3d")
     }
 
+    fn contain_has(&self, words: &[&str]) -> bool {
+        box_extra(self, PropId::Contain).is_some_and(|v| v.split_ascii_whitespace().any(|w| words.contains(&w)))
+    }
+
+    /// Whether layout and paint containment can apply to this principal box
+    /// (Containment 2 §3.2-3.3): not to internal table boxes other than
+    /// cells, nor to internal ruby boxes. A non-atomic inline is exempt too,
+    /// which only the box tree knows.
+    pub fn takes_layout_containment(&self) -> bool {
+        !matches!(self.display, Display::TableRow | Display::TableRowGroup | Display::TableHeaderGroup
+            | Display::TableFooterGroup | Display::TableColumn | Display::TableColumnGroup)
+            && !self.ext.as_deref().and_then(|e| e.display_css).is_some_and(|s| s.starts_with("ruby-"))
+    }
+
+    /// Size containment (§3.1) also leaves tables and their cells alone.
+    pub(crate) fn takes_size_containment(&self) -> bool {
+        self.takes_layout_containment()
+            && !matches!(self.display, Display::Table | Display::InlineTable | Display::TableCell)
+    }
+
     pub fn skips_contents(&self) -> bool {
-        box_extra(self, PropId::ContentVisibility) == Some("hidden")
+        box_extra(self, PropId::ContentVisibility) == Some("hidden") && self.takes_layout_containment()
+    }
+
+    /// `content-visibility: auto | hidden`, which turns on layout, style and
+    /// paint containment.
+    fn content_visibility_contains(&self) -> bool {
+        matches!(box_extra(self, PropId::ContentVisibility), Some("auto" | "hidden"))
+            && self.takes_layout_containment()
     }
 
     pub fn has_paint_containment(&self) -> bool {
-        box_extra(self, PropId::ContentVisibility).is_some_and(|v| matches!(v, "auto" | "hidden"))
-            || box_extra(self, PropId::Contain).is_some_and(|v|
-                v.split_ascii_whitespace().any(|w| matches!(w, "strict" | "content" | "paint")))
+        self.content_visibility_contains()
+            || self.contain_has(&["strict", "content", "paint"]) && self.takes_layout_containment()
     }
 
     /// Layout containment (Containment 2 §3.2): `contain: layout | content |
     /// strict`, or the layout containment `content-visibility: auto | hidden` adds.
     pub fn has_layout_containment(&self) -> bool {
-        box_extra(self, PropId::ContentVisibility).is_some_and(|v| matches!(v, "auto" | "hidden"))
-            || box_extra(self, PropId::Contain).is_some_and(|v|
-                v.split_ascii_whitespace().any(|w| matches!(w, "strict" | "content" | "layout")))
+        self.content_visibility_contains()
+            || self.contain_has(&["strict", "content", "layout"]) && self.takes_layout_containment()
+    }
+
+    /// Style containment (§3.4): counters and quotes are scoped to the subtree.
+    /// It applies to every element that generates a box.
+    pub fn has_style_containment(&self) -> bool {
+        !matches!(self.display, Display::None | Display::Contents)
+            && (self.fx.anchored_container || self.content_visibility_contains() || self.contain_has(&["strict", "content", "style"]))
     }
 
     /// `perspective` other than `none` (CSS Transforms 2 §5), a zero length included.
@@ -398,10 +439,10 @@ impl BoxStyle {
     pub fn contained_intrinsic_size(&self, width: bool, inline_axis: bool) -> Option<f32> {
         use crate::style::ContainerType;
         let skipped = self.skips_contents();
-        let contained = self.container_type == ContainerType::Size
-            || (inline_axis && self.container_type == ContainerType::InlineSize)
-            || skipped || box_extra(self, PropId::Contain).is_some_and(|s| s.split_ascii_whitespace()
-                .any(|w| matches!(w, "strict" | "size") || (inline_axis && w == "inline-size")));
+        let contained = self.takes_size_containment() && (self.fx.container_type == ContainerType::Size
+            || (inline_axis && self.fx.container_type == ContainerType::InlineSize)
+            || skipped || self.contain_has(&["strict", "size"])
+            || (inline_axis && self.contain_has(&["inline-size"])));
         if !contained { return None; }
         match self.contain_intrinsic(width) {
             ContainIntrinsicAxis::AutoLength(_) | ContainIntrinsicAxis::AutoNone if skipped => None,

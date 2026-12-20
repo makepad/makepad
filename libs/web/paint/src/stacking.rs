@@ -4,79 +4,64 @@
 //! painter turns the list into display items and the hit tester walks the
 //! same list, so a hit is always the topmost thing painted.
 
-use crate::inline_tree::{assign_members, group_of, in_effect_group, merge_later, own_decor, Later, split_nested, Ancestry, Chains};
-use makepad_web_css::Display;
+use crate::inline_tree::{assign_members, group_of, merge_later, own_decor, Later, split_nested, Ancestry, Chains};
+use crate::spatial::{collect_hoisted, PaintIndex, FLAG_FIXED, FLAG_FLOAT_SUBTREE};
 use makepad_web_layout::{LineItem, PaintContent, PaintableTree};
 use makepad_web_types::Rect;
-use std::collections::HashMap;
+use makepad_web_css::FastMap;
 pub(crate) use crate::stacking_order::{
     compute_paint_order, creates_backdrop_root, has_inline_effects, is_context, is_flex_or_grid, is_float, is_hoisted,
-    is_hoisted_inline, is_viewport_fixed, line_clamp_float_owner, z_of, Op,
+    is_hoisted_inline, is_viewport_fixed, line_clamp_float_owner, stack_key, unclipped_legend, z_of, Op, StickyOps,
 };
 
-struct Builder<'t> {
-    tree: &'t PaintableTree,
-    reparented: HashMap<usize, Vec<usize>>,
-    /// True for each node that has at least one descendant with a non-empty `backdrop-filter`.
-    backdrop_descendant: Vec<bool>,
-    /// CSS Flexbox 1 §5.4 / Grid 1 §5.4 `order`-modified document order for z-index tie-breaking.
-    paint_order: Vec<u32>,
-    ops: Vec<Op>,
-    outlines: Vec<Op>,
+/// Ranges of atomic in-flow items in stacking order. The scene can
+/// replay a range when layout certifies that its sources are intact.
+pub(crate) struct SceneFlows<'p> {
+    pub replay: &'p mut dyn FnMut(usize, &mut Vec<Op>) -> bool,
+    pub ranges: Vec<(u32, std::ops::Range<u32>)>,
 }
 
-impl<'t> Builder<'t> {
+struct Builder<'t, 'p> {
+    tree: &'t PaintableTree,
+    index: Option<&'t PaintIndex>,
+    reparented: &'t FastMap<usize, Vec<usize>>,
+    /// True for each node that has at least one descendant with a non-empty `backdrop-filter`.
+    backdrop_descendant: &'t [bool],
+    /// CSS Flexbox 1 §5.4 / Grid 1 §5.4 `order`-modified document order for z-index tie-breaking.
+    paint_order: &'t [u32],
+    anchors: bool,
+    sticky: StickyOps,
+    ops: Vec<Op>,
+    outlines: Vec<Op>,
+    flows: Option<&'t mut SceneFlows<'p>>,
+    hidden: usize,
+}
+
+impl<'t, 'p> Builder<'t, 'p> {
+    /// True when box `i` paints under an [`Op::PushSticky`].
+    fn sticks(&self, i: usize) -> bool {
+        let n = &self.tree.nodes[i];
+        if self.sticky == StickyOps::All {
+            if n.parent.is_some() && n.style.box_style.position == makepad_web_css::Position::Sticky { return true; }
+            if !self.anchors { return false; }
+        }
+        crate::effects::sticky_offset(self.tree, i) != makepad_web_types::Point::ZERO
+    }
+
     /// True when the box forms a stacking context.
     fn is_context(&self, i: usize) -> bool { is_context(self.tree, i) }
     fn is_hoisted_inline(&self, i: usize) -> bool { is_hoisted_inline(self.tree, i) }
     fn is_hoisted(&self, i: usize) -> bool { is_hoisted(self.tree, i) }
     fn z(&self, i: usize) -> i32 { z_of(self.tree, i) }
 
-    /// The hoisted boxes of the stacking context `i`, without those of
-    /// the stacking contexts nested in it.
-    fn collect(&self, i: usize, out: &mut Vec<usize>) {
-        for &c in &self.tree.nodes[i].children {
-            if self.tree.nodes[c].stacking_parent.is_some() {
-                continue;
-            }
-            // A sticky inline inside an effect box paints in that box's group.
-            if self.is_hoisted(c) && !in_effect_group(self.tree, c) {
-                out.push(c);
-            }
-            if !self.is_context(c) {
-                self.collect(c, out);
-            }
-        }
-    }
-
     /// Opens the clip and the scroll offset of a box; returns how many
     /// operations to pop.
     fn push_clip(&mut self, i: usize) -> usize {
         let n = &self.tree.nodes[i];
-        // A form control is one native face, border and outline. It has no
-        // child content to wrap in its own overflow clip.
-        // CSS 2.1 §11.1.1 / Overflow 3 §3.1: `overflow` does not apply to internal
-        // table row/row-group/column boxes or non-replaced inline boxes.
-        if i == 0
-            || !crate::painter_box::clips_contents(&n.style.box_style)
-            || matches!(n.content, PaintContent::Form(_) | PaintContent::Inline)
-            || matches!(
-                n.style.box_style.display,
-                Display::TableRow
-                    | Display::TableRowGroup
-                    | Display::TableHeaderGroup
-                    | Display::TableFooterGroup
-                    | Display::TableColumn
-                    | Display::TableColumnGroup
-            )
-        {
-            return 0;
-        }
+        if !crate::spatial::node_clips_overflow(i, n) { return 0; }
         self.ops.push(Op::PushClip(i));
-        let max = n.max_scroll();
         let scroll = crate::painter::effective_scroll_offset(n);
-        if n.style.box_style.is_scroll_container()
-            && (max.x > 0.0 || max.y > 0.0 || scroll.x != 0.0 || scroll.y != 0.0) {
+        if crate::windowed_shift::needs_scroll_state(n, scroll) {
             self.ops.push(Op::PushScroll(i));
             return 2;
         }
@@ -89,9 +74,9 @@ impl<'t> Builder<'t> {
         }
     }
 
-    /// Runs `f` inside the clip of box `c`; drops the clip when `f`
-    /// painted nothing.
-    fn clipped(&mut self, c: usize, f: impl FnOnce(&mut Self)) {
+    /// Keep a scrollport in decoration order even with no child ink.
+    /// Its boundary can still stop a wheel over its background.
+    fn clipped(&mut self, c: usize, decor: bool, f: impl FnOnce(&mut Self)) {
         let mark = self.ops.len();
         let pushed = self.push_clip(c);
         let inner = self.ops.len();
@@ -100,7 +85,7 @@ impl<'t> Builder<'t> {
         if pushed > 0 {
             self.flush_outlines(frame);
         }
-        if self.ops.len() == inner {
+        if self.ops.len() == inner && !(decor && pushed == 2) {
             self.ops.truncate(mark);
         } else {
             self.pop(pushed);
@@ -110,8 +95,11 @@ impl<'t> Builder<'t> {
     fn queue_outline(&mut self, node: usize, rect: Rect) {
         let n = &self.tree.nodes[node];
         // An `auto` outline is the UA's focus look, which a native face draws itself.
-        let in_face = n.style.box_style.outline_auto
+        let in_face = n.style.box_style.paint.outline_auto
             && matches!(&n.content, PaintContent::Form(kind) if crate::painter::has_face(&n.style.box_style, kind));
+        if node != 0 && n.style.box_style.is_scroll_container() && crate::painter_box::styled_scrollbar(n) {
+            self.outlines.push(Op::Scrollbars(node));
+        }
         if !in_face && crate::background::has_outline(&n.style) {
             self.outlines.push(Op::Outline { node, rect });
         }
@@ -141,13 +129,27 @@ impl<'t> Builder<'t> {
         None
     }
 
+    /// A float paints apart from the lines, still inside the opacity, filter and other
+    /// effects of the inline boxes around it. Returns how many ops to pop.
+    fn push_enclosing_inline_effects(&mut self, block: usize, float: usize) -> usize {
+        if self.tree.nodes[float].inline_parent_id.is_none() { return 0 }
+        let ancestry = Ancestry::new(self.tree, block);
+        let around: Vec<usize> = std::iter::successors(ancestry.parent(float), |&u| ancestry.parent(u))
+            .filter(|&u| has_inline_effects(&self.tree.nodes[u].style.box_style))
+            .collect();
+        around.into_iter().rev().map(|u| self.push_inline_effects(u, false, &[])).sum()
+    }
+
     fn floats(&mut self, i: usize) {
-        if is_flex_or_grid(self.tree.nodes[i].style.box_style.display) {
+        if self.index.is_some_and(|index| index.flags[i] & FLAG_FLOAT_SUBTREE == 0)
+            || is_flex_or_grid(self.tree.nodes[i].style.box_style.display) {
             return;
         }
+        let legend = unclipped_legend(self.tree, i);
         for &c in &self.tree.nodes[i].children {
-            if self.is_hoisted(c) { continue }
+            if self.is_hoisted(c) || legend == Some(c) { continue }
             if self.is_float(c) {
+                let pushed = self.push_enclosing_inline_effects(i, c);
                 if let Some(lc) = self.line_clamp_float_owner(c) {
                     self.ops.push(Op::PushLineClampFloatClip(lc));
                     self.paint(c, false, &[]);
@@ -155,8 +157,9 @@ impl<'t> Builder<'t> {
                 } else {
                     self.paint(c, false, &[]);
                 }
+                self.pop(pushed);
             } else if self.tree.nodes[i].lines.is_empty() {
-                self.clipped(c, |s| s.floats(c));
+                self.clipped(c, false, |s| s.floats(c));
             }
         }
     }
@@ -167,14 +170,18 @@ impl<'t> Builder<'t> {
         if !tree.nodes[i].lines.is_empty() || is_flex_or_grid(tree.nodes[i].style.box_style.display) {
             return;
         }
+        let legend = unclipped_legend(tree, i);
         for &c in &tree.nodes[i].children {
-            if tree.nodes[c].content == PaintContent::Inline || self.is_hoisted(c) || self.is_float(c) {
+            if tree.nodes[c].content == PaintContent::Inline || self.is_hoisted(c) || self.is_float(c) || legend == Some(c) {
                 continue;
             }
             self.ops.push(Op::Decor(c));
-            self.clipped(c, |s| s.block_decor(c));
+            if let Some(legend) = unclipped_legend(tree, c) {
+                self.paint(legend, false, &[]);
+            }
+            self.clipped(c, true, |s| s.block_decor(c));
         }
-        if !tree.nodes[i].collapsed_edges.is_empty() {
+        if !tree.nodes[i].collapsed_edges().is_empty() {
             self.ops.push(Op::TableEdges(i));
         }
     }
@@ -182,8 +189,8 @@ impl<'t> Builder<'t> {
     fn push_inline_effects(&mut self, u: usize, include_mask: bool, frags: &[(usize, Rect)]) -> usize {
         let bs = &self.tree.nodes[u].style.box_style;
         let mut pushed = 0;
-        let has_blend = bs.mix_blend_mode != makepad_web_types::BlendMode::Normal;
-        let has_opacity = bs.opacity < 1.0;
+        let has_blend = bs.fx.mix_blend_mode != makepad_web_types::BlendMode::Normal;
+        let has_opacity = bs.fx.opacity < 1.0;
         if has_blend {
             self.ops.push(Op::PushBlend(u));
             pushed += 1;
@@ -214,7 +221,7 @@ impl<'t> Builder<'t> {
         let own_layer = has_blend || has_opacity || (include_mask && bs.mask().is_some())
             || crate::software::svg_defs_bridge::has_filter(bs);
         let blends = self.reparented.get(&u).is_some_and(|cs| {
-            cs.iter().any(|&c| self.tree.nodes[c].style.box_style.mix_blend_mode != makepad_web_types::BlendMode::Normal)
+            cs.iter().any(|&c| self.tree.nodes[c].style.box_style.fx.mix_blend_mode != makepad_web_types::BlendMode::Normal)
         });
         if (!own_layer && creates_backdrop_root(bs) && self.backdrop_descendant[u]) || (!has_blend && blends) {
             self.ops.push(Op::PushIsolate);
@@ -230,10 +237,10 @@ impl<'t> Builder<'t> {
         for &c in self.reparented.get(&u).map(Vec::as_slice).unwrap_or(&[]) {
             hoisted.push(c);
             if !self.is_context(c) {
-                self.collect(c, &mut hoisted);
+                collect_hoisted(self.tree, c, &mut hoisted);
             }
         }
-        hoisted.sort_by_key(|&c| (self.z(c), self.paint_order[c]));
+        hoisted.sort_by_key(|&c| (stack_key(self.tree, c), self.paint_order[c]));
         let split = hoisted.iter().position(|&c| self.z(c) >= 0).unwrap_or(hoisted.len());
         let positive = hoisted.split_off(split);
         (hoisted, positive)
@@ -276,7 +283,7 @@ impl<'t> Builder<'t> {
         let frags: Vec<(usize, Rect)> = near.iter().filter(|f| list.binary_search(&(f.0, f.1)).is_ok()).map(|f| (f.0, f.2)).collect();
         let frame = self.outlines.len();
         let mut pushed = 0;
-        if with_sticky && crate::effects::sticky_offset(tree, u) != makepad_web_types::Point::ZERO {
+        if with_sticky && self.sticks(u) {
             self.ops.push(Op::PushSticky(u));
             pushed += 1;
         }
@@ -368,7 +375,7 @@ impl<'t> Builder<'t> {
     fn inline_content(&mut self, i: usize) {
         let tree = self.tree;
         let n = &tree.nodes[i];
-        if n.marker.is_some() || n.marker_image.is_some() {
+        if n.marker().is_some() || n.marker_image().is_some() {
             self.ops.push(Op::Marker(i));
         }
         if !matches!(n.content, PaintContent::Box | PaintContent::Inline) {
@@ -392,7 +399,7 @@ impl<'t> Builder<'t> {
             // atomically.
             let chains = self.effect_chains(i);
             let mut item_group: Vec<Vec<Option<usize>>> = Vec::with_capacity(chains.len());
-            let mut group_items: HashMap<usize, Vec<(usize, usize)>> = HashMap::new();
+            let mut group_items: FastMap<usize, Vec<(usize, usize)>> = FastMap::default();
             for (line, l) in chains.iter().enumerate() {
                 let groups = l.iter().enumerate().map(|(item, c)| {
                     let g = group_of(tree, c);
@@ -403,7 +410,7 @@ impl<'t> Builder<'t> {
                 }).collect();
                 item_group.push(groups);
             }
-            let mut emitted_groups = HashMap::<usize, bool>::new();
+            let mut emitted_groups = FastMap::<usize, bool>::default();
             for (line, l) in n.lines.iter().enumerate() {
                 for item in 0..l.items.len() {
                     match item_group[line][item] {
@@ -422,27 +429,52 @@ impl<'t> Builder<'t> {
         if !n.lines.is_empty() {
             return;
         }
+        let legend = unclipped_legend(tree, i);
         // CSS Flexbox 1 §5.4 / Grid 1 §5.4: in-flow flex/grid items paint atomically as
         // pseudo-stacking contexts (like inline-blocks) in `order`-modified document order.
         if is_flex_or_grid(n.style.box_style.display) {
-            let mut items: Vec<usize> = n
-                .children
-                .iter()
-                .copied()
-                .filter(|&c| tree.nodes[c].content != PaintContent::Inline && !self.is_hoisted(c))
-                .collect();
-            items.sort_by_key(|&c| (tree.nodes[c].style.box_style.order, tree.nodes[c].tree_order));
-            for c in items {
-                self.paint(c, false, &[]);
+            let (start, hidden) = (self.ops.len(), self.hidden);
+            if !self.flows.as_mut().is_some_and(|flows| (flows.replay)(i, &mut self.ops)) {
+                self.flow_items(i, legend);
+            }
+            if let Some(flows) = self.flows.as_mut().filter(|_| hidden == self.hidden && start < self.ops.len()) {
+                if let (Ok(node), Ok(end)) = (u32::try_from(i), u32::try_from(self.ops.len())) {
+                    flows.ranges.push((node, start as u32..end));
+                }
             }
             return;
         }
         for &c in &n.children {
-            if tree.nodes[c].content == PaintContent::Inline || self.is_hoisted(c) || self.is_float(c) {
+            if tree.nodes[c].content == PaintContent::Inline || self.is_hoisted(c) || self.is_float(c) || legend == Some(c) {
                 continue;
             }
-            self.clipped(c, |s| s.inline_content(c));
+            self.clipped(c, false, |s| s.inline_content(c));
             self.queue_outline(c, tree.nodes[c].border_box);
+        }
+    }
+
+    fn flow_items(&mut self, i: usize, legend: Option<usize>) {
+        let tree = self.tree;
+        if let Some(items) = self.index.and_then(|index| index.flex_order.get(&i)) {
+            for &c in items {
+                if legend != Some(c) { self.paint(c, false, &[]); }
+            }
+            return;
+        }
+        let key = |&c: &usize| (tree.nodes[c].style.box_style.pos.order, tree.nodes[c].tree_order);
+        let children = &tree.nodes[i].children;
+        if children.is_sorted_by_key(key) {
+            for &c in children {
+                if tree.nodes[c].content != PaintContent::Inline && !self.is_hoisted(c) && legend != Some(c) {
+                    self.paint(c, false, &[]);
+                }
+            }
+        } else {
+            let mut items: Vec<usize> = children.iter().copied()
+                .filter(|&c| tree.nodes[c].content != PaintContent::Inline && !self.is_hoisted(c) && legend != Some(c))
+                .collect();
+            items.sort_by_key(key);
+            for c in items { self.paint(c, false, &[]); }
         }
     }
 
@@ -473,7 +505,7 @@ impl<'t> Builder<'t> {
                 }
                 break;
             }
-            if self.tree.nodes[child].stacking_parent == Some(root) {
+            if self.tree.nodes[child].stacking_parent() == Some(root) {
                 break;
             }
             chain.push(a);
@@ -483,6 +515,12 @@ impl<'t> Builder<'t> {
         // passes through `root`, not to boxes reparented into `root` from outside those clips.
         if reached_root && !root_extra_clips.is_empty() {
             chain.extend_from_slice(root_extra_clips);
+        } else if !reached_root {
+            // A box reparented into `root` still scrolls with, and is clipped by, those of the
+            // deferred ancestors that are on its own containing block chain.
+            let up = |a: &usize| self.tree.nodes[*a].parent;
+            chain.extend(root_extra_clips.iter().copied()
+                .filter(|clip| std::iter::successors(up(&c), up).any(|a| a == *clip)));
         }
         let real = self.is_context(c);
         // When `c` owns reparented out-of-flow descendants whose containing blocks lie outside
@@ -517,19 +555,22 @@ impl<'t> Builder<'t> {
         let bs = &n.style.box_style;
         // `backface-visibility: hidden` on a box turned away, or a singular 3D transform:
         // it and what it contains go unpainted. A plane's facing is the rasterizer's to judge.
-        let role = crate::software::transform_3d::role(self.tree, i);
-        if (!role.plane && bs.backface_hidden && bs.backface_culled(crate::effects::transform_reference_box(n)))
+        let role = self.index.map_or_else(|| crate::software::transform_3d::role(self.tree, i),
+            |index| index.planes.get(&i).copied().unwrap_or_default());
+        if (!role.plane && bs.fx.backface_hidden && bs.backface_culled(crate::effects::transform_reference_box(n)))
             || crate::effects::is_singular_3d_transform(n)
+            || (self.anchors && crate::anchor_scroll::hidden(self.tree, i))
         {
+            self.hidden += 1;
             return;
         }
         let frame = self.outlines.len();
         let mut pushed = 0;
-        if i != 0 && is_viewport_fixed(self.tree, i) {
+        if self.index.map_or_else(|| i != 0 && is_viewport_fixed(self.tree, i), |index| index.flags[i] & FLAG_FIXED != 0) {
             self.ops.push(Op::PushFixed);
             pushed += 1;
         }
-        if crate::effects::sticky_offset(self.tree, i) != makepad_web_types::Point::ZERO {
+        if self.sticks(i) {
             self.ops.push(Op::PushSticky(i));
             pushed += 1;
         }
@@ -543,8 +584,8 @@ impl<'t> Builder<'t> {
         }
         // Outermost to innermost (CSS Masking 1 §7.2, Filter Effects 1 §2, Compositing 1 §3):
         // mix-blend-mode -> opacity -> mask -> clip-path/clip -> filter -> isolation.
-        let has_blend = bs.mix_blend_mode != makepad_web_types::BlendMode::Normal;
-        let has_opacity = bs.opacity < 1.0;
+        let has_blend = bs.fx.mix_blend_mode != makepad_web_types::BlendMode::Normal;
+        let has_opacity = bs.fx.opacity < 1.0;
         let has_mask = bs.mask().is_some();
         let has_clip = crate::software::svg_defs_bridge::has_clip(bs);
         let has_filter = crate::software::svg_defs_bridge::has_filter(bs);
@@ -583,40 +624,48 @@ impl<'t> Builder<'t> {
         }
         let decor_clip = self.push_ancestor_clips(usize::MAX, extra_clips);
         self.ops.push(Op::Decor(i));
-        if bs.skips_contents() && n.content != PaintContent::Inline {
+        if crate::skips_node_contents(n) {
             self.queue_outline(i, n.border_box);
             self.flush_outlines(frame);
             self.pop(decor_clip + pushed);
             return;
         }
         self.pop(decor_clip);
-        let mut hoisted = Vec::new();
-        if real {
-            self.collect(i, &mut hoisted);
+        if let Some(legend) = unclipped_legend(self.tree, i) {
+            self.paint(legend, false, &[]);
+        }
+        let mut ordered = Vec::new();
+        let (hoisted, split, blends) = if !real {
+            (&[][..], 0, false)
+        } else if let Some(index) = self.index {
+            index.stacking.get(&i).map_or((&[][..], 0, false), |e| (&e.hoisted[..], e.split, e.hoisted_blends))
+        } else {
+            collect_hoisted(self.tree, i, &mut ordered);
             if let Some(children) = self.reparented.get(&i) {
                 for &c in children {
-                    hoisted.push(c);
+                    ordered.push(c);
                     if !self.is_context(c) {
-                        self.collect(c, &mut hoisted);
+                        collect_hoisted(self.tree, c, &mut ordered);
                     }
                 }
             }
-            hoisted.sort_by_key(|&c| (self.z(c), self.paint_order[c]));
-            // A stacking context is an isolated group (Compositing 1 §9.1): a box blending in it
-            // sees no further than its content. The root's group is the page, and a context that
-            // blends has its own.
-            let blends = |c: &usize| self.tree.nodes[*c].style.box_style.mix_blend_mode != makepad_web_types::BlendMode::Normal;
-            if i != 0 && !isolated && !has_blend && hoisted.iter().any(blends) {
-                self.ops.insert(isolate, Op::PushIsolate);
-                pushed += 1;
-            }
+            ordered.sort_by_key(|&c| (stack_key(self.tree, c), self.paint_order[c]));
+            let split = ordered.iter().position(|&c| self.z(c) >= 0).unwrap_or(ordered.len());
+            let blends = ordered.iter().any(|&c| self.tree.nodes[c].style.box_style.fx.mix_blend_mode != makepad_web_types::BlendMode::Normal);
+            (&ordered[..], split, blends)
+        };
+        // A stacking context is an isolated group (Compositing 1 §9.1): a box blending in it
+        // sees no further than its content. The root's group is the page, and a context that
+        // blends has its own.
+        if i != 0 && !isolated && !has_blend && blends {
+            self.ops.insert(isolate, Op::PushIsolate);
+            pushed += 1;
         }
         // Usually one overflow clip covers every phase. With reparented
         // boxes, the containing-block walk selects the clip for each hoist.
         // Opacity and transforms still enclose the entire stacking context.
         let shared_clip = (!real || !self.reparented.contains_key(&i)) && extra_clips.is_empty();
         let shared = if shared_clip { self.push_clip(i) } else { 0 };
-        let split = hoisted.iter().position(|&c| self.z(c) >= 0).unwrap_or(hoisted.len());
         for &c in &hoisted[..split] {
             self.paint_hoisted(i, c, shared_clip, extra_clips);
         }
@@ -638,15 +687,29 @@ impl<'t> Builder<'t> {
         self.pop(outline_extra);
         self.pop(pushed);
     }
+
+    fn build(mut self) -> Vec<Op> {
+        if !self.tree.nodes.is_empty() {
+            self.ops.push(Op::PushRootScroll);
+            self.paint(0, true, &[]);
+            self.ops.push(Op::Pop);
+        }
+        self.ops
+    }
 }
 
 /// The whole tree in paint order, back to front.
 pub(crate) fn build_ops(tree: &PaintableTree) -> Vec<Op> {
-    let mut reparented = HashMap::<usize, Vec<usize>>::new();
+    build_ops_with(tree, StickyOps::Displaced)
+}
+
+/// [`build_ops`] with the sticky boxes of `sticky` under their ops.
+pub(crate) fn build_ops_with(tree: &PaintableTree, sticky: StickyOps) -> Vec<Op> {
+    let mut reparented = FastMap::<usize, Vec<usize>>::default();
     let mut backdrop_descendant = vec![false; tree.nodes.len()];
     let paint_order = compute_paint_order(tree);
     for (i, n) in tree.nodes.iter().enumerate() {
-        if let Some(sc) = n.stacking_parent {
+        if let Some(sc) = n.stacking_parent() {
             reparented.entry(sc).or_default().push(i);
         }
     }
@@ -660,24 +723,35 @@ pub(crate) fn build_ops(tree: &PaintableTree) -> Vec<Op> {
         if let Some(p) = tree.nodes[i].parent {
             backdrop_descendant[p] = true;
         }
-        if let Some(sc) = tree.nodes[i].stacking_parent {
+        if let Some(sc) = tree.nodes[i].stacking_parent() {
             backdrop_descendant[sc] = true;
         }
     }
-    let mut b = Builder { tree, reparented, backdrop_descendant, paint_order, ops: Vec::new(), outlines: Vec::new() };
-    if tree.nodes.is_empty() {
-        return b.ops;
+    Builder { tree, index: None, reparented: &reparented, backdrop_descendant: &backdrop_descendant,
+        paint_order: &paint_order, anchors: true, sticky, ops: Vec::new(), outlines: Vec::new(), flows: None, hidden: 0 }.build()
+}
+
+/// Scene layout already classified each plane and sorted each stacking
+/// context. Inline reparenting can split a context into separate groups
+/// that each need the unrestricted ordering walk.
+pub(crate) fn build_scene_ops(tree: &PaintableTree, index: &PaintIndex, flows: Option<&mut SceneFlows<'_>>) -> (Vec<Op>, bool) {
+    // A hidden anchor can start painting after its scroller moves. No
+    // item or transform in the first scene would reveal that dependency.
+    let anchors = tree.out_of_flow_nodes.iter().any(|&i| crate::anchor_scroll::is_anchored(&tree.nodes[i]));
+    if index.node_count != tree.nodes.len() || !index.reparented.is_empty() {
+        return (build_ops_with(tree, StickyOps::All), anchors);
     }
-    b.ops.push(Op::PushRootScroll);
-    b.paint(0, true, &[]);
-    b.ops.push(Op::Pop);
-    b.ops
+    let flows = flows.filter(|_| !anchors && index.planes.is_empty());
+    let ops = Builder { tree, index: Some(index), reparented: &index.reparented, backdrop_descendant: &index.backdrop_descendant,
+        flows, hidden: 0,
+        paint_order: &[], anchors, sticky: StickyOps::All, ops: Vec::with_capacity(tree.nodes.len()), outlines: Vec::new() }.build();
+    (ops, anchors)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use makepad_web_css::{BoxStyle, ComputedStyle, LengthOrAuto, Overflow, Position};
+    use makepad_web_css::{BoxStyle, ComputedStyle, Display, LengthOrAuto, Overflow, Position};
     use makepad_web_layout::{compute_layout, LayoutInputNode, LayoutNodeId};
     use makepad_web_types::{FixedTextMeasurer, Size};
 
@@ -687,10 +761,10 @@ mod tests {
             LayoutInputNode::element(id, "div", ComputedStyle { box_style: style, ..Default::default() }, children)
         };
         let block = BoxStyle { display: Display::Block, height: LengthOrAuto::px(10.0), ..Default::default() };
-        let negative = element(4, BoxStyle { position: Position::Absolute, z_index: Some(-1), ..block.clone() }, vec![]);
+        let negative = element(4, BoxStyle { position: Position::Absolute, ..block.clone() }.with_pos(|g| g.z_index = Some(-1)), vec![]);
         let outside = element(3, BoxStyle { position: Position::Absolute, ..block.clone() }, vec![negative]);
         let inside = element(5, BoxStyle { position: Position::Relative, ..block.clone() }, vec![]);
-        let sc = element(2, BoxStyle { opacity: 0.999, overflow_x: Overflow::Hidden, ..block.clone() }, vec![outside, inside]);
+        let sc = element(2, BoxStyle { overflow_x: Overflow::Hidden, ..block.clone() }.with_fx(|g| g.opacity = 0.999), vec![outside, inside]);
         let root = element(1, BoxStyle { position: Position::Relative, ..block }, vec![sc]);
         let tree = compute_layout(&root, Size::new(100.0, 100.0), &mut FixedTextMeasurer);
         let index = |id| tree.index_of(LayoutNodeId(id)).unwrap();
@@ -713,12 +787,38 @@ mod tests {
         assert!(scopes.is_empty());
     }
 
+    /// A box under a stacking context that does not contain it scrolls with its containing block.
+    #[test]
+    fn a_reparented_box_keeps_the_scroll_of_a_containing_block_above_its_stacking_parent() {
+        let element = |id, style, children| {
+            LayoutInputNode::element(id, "div", ComputedStyle { box_style: style, ..Default::default() }, children)
+        };
+        let block = BoxStyle { display: Display::Block, height: LengthOrAuto::px(10.0), ..Default::default() };
+        let inner = element(4, BoxStyle { position: Position::Absolute, ..block.clone() }, vec![]);
+        let layer = element(3, block.clone().with_fx(|g| g.opacity = 0.999), vec![inner]);
+        let scroller = element(2, BoxStyle { position: Position::Relative, overflow_y: Overflow::Hidden, ..block.clone() }, vec![layer]);
+        let tree = compute_layout(&element(1, block, vec![scroller]), Size::new(100.0, 100.0), &mut FixedTextMeasurer);
+        let index = |id| tree.index_of(LayoutNodeId(id)).unwrap();
+        let mut scopes = Vec::new();
+        let mut clipped = false;
+        for op in build_ops(&tree) {
+            match op {
+                Op::Decor(i) if i == index(4) => clipped = scopes.contains(&Op::PushClip(index(2))),
+                Op::Pop => { scopes.pop().unwrap(); }
+                Op::PushRootScroll | Op::PushClip(_) | Op::PushOpacity(_) | Op::PushScroll(_)
+                | Op::PushFixed | Op::PushSticky(_) | Op::PushTransform(_) => scopes.push(op),
+                _ => {}
+            }
+        }
+        assert!(clipped);
+    }
+
     #[test]
     fn backface_hidden_culls_flipped_boxes() {
         use makepad_web_css::TransformOp;
         let turned = |id, deg: f32, backface_hidden, children| {
             let transform = vec![TransformOp::RotateAxis { axis: [0.0, 1.0, 0.0], angle: deg.to_radians() }];
-            let bs = BoxStyle { display: Display::Block, height: LengthOrAuto::px(10.0), transform, backface_hidden, ..Default::default() };
+            let bs = BoxStyle { display: Display::Block, height: LengthOrAuto::px(10.0), ..Default::default() }.with_fx(|g| { g.transform = transform; g.backface_hidden = backface_hidden; });
             LayoutInputNode::element(id, "div", ComputedStyle { box_style: bs, ..Default::default() }, children)
         };
         let inner = LayoutInputNode::element(3, "div", ComputedStyle { box_style: BoxStyle { display: Display::Block, ..Default::default() }, ..Default::default() }, vec![]);
@@ -736,11 +836,37 @@ mod tests {
     }
 
     #[test]
+    fn top_layer_boxes_paint_and_hit_above_every_z_index_with_their_backdrop_below() {
+        let el = |id, style: BoxStyle, children| {
+            LayoutInputNode::element(id, "div", ComputedStyle { box_style: style, ..Default::default() }, children)
+        };
+        let sized = |w: f32, h: f32| BoxStyle { display: Display::Block, width: LengthOrAuto::px(w), height: LengthOrAuto::px(h), ..Default::default() };
+        let top_layer = |w, h| {
+            let mut bs = BoxStyle { position: Position::Fixed, ..sized(w, h) }.with_pos(|g| g.z_index = Some(-3));
+            bs.ext.get_or_insert_with(Default::default).set_extra(makepad_web_css::PropId::Overlay, Some("auto".into()));
+            bs
+        };
+        // The dialog (3) and its backdrop (5) sit in a context with z-index 1, under a later box at z-index 9.
+        let context = el(2, BoxStyle { position: Position::Relative, ..sized(100.0, 10.0) }.with_pos(|g| g.z_index = Some(1)),
+            vec![el(5, top_layer(100.0, 100.0), vec![]), el(3, top_layer(20.0, 10.0), vec![])]);
+        let above = el(4, BoxStyle { position: Position::Relative, ..sized(100.0, 100.0) }.with_pos(|g| g.z_index = Some(9)), vec![]);
+        let root = el(1, BoxStyle { display: Display::Block, ..Default::default() }, vec![context, above]);
+        let tree = compute_layout(&root, Size::new(100.0, 100.0), &mut FixedTextMeasurer);
+        let painted: Vec<u32> = build_ops(&tree).into_iter().filter_map(|op| match op {
+            Op::Decor(i) => tree.nodes[i].id.map(|id| id.0),
+            _ => None,
+        }).collect();
+        assert_eq!(painted, [1, 2, 4, 5, 3], "the top layer paints last, each backdrop right below its box");
+        let hit = |x, y| crate::hit_test::hit_test(&tree, makepad_web_types::Point::new(x, y)).map(|hit| hit.node.0);
+        assert_eq!([hit(5.0, 5.0), hit(50.0, 50.0)], [Some(3), Some(5)], "the dialog, then its backdrop, take the pointer");
+    }
+
+    #[test]
     fn flex_items_paint_atomically_in_order_and_static_z_index_is_ignored() {
         let el = |id, style, children| {
             LayoutInputNode::element(id, "div", ComputedStyle { box_style: style, ..Default::default() }, children)
         };
-        let item = |order| BoxStyle { display: Display::Block, width: LengthOrAuto::px(20.0), height: LengthOrAuto::px(10.0), order, ..Default::default() };
+        let item = |order| BoxStyle { display: Display::Block, width: LengthOrAuto::px(20.0), height: LengthOrAuto::px(10.0), ..Default::default() }.with_pos(|g| g.order = order);
         let a = el(2, item(2), vec![LayoutInputNode::text(3, "a")]);
         let b = el(4, item(1), vec![LayoutInputNode::text(5, "b")]);
         let flex = el(1, BoxStyle { display: Display::Flex, width: LengthOrAuto::px(60.0), ..Default::default() }, vec![a, b]);
@@ -754,8 +880,8 @@ mod tests {
         assert_eq!(seq, [1, 4, 40, 2, 20]);
 
         // Static box with opacity < 1 creates a stacking context at z = 0, ignoring z-index: -1.
-        let s1 = el(2, BoxStyle { display: Display::Block, opacity: 0.5, z_index: Some(-1), height: LengthOrAuto::px(10.0), ..Default::default() }, vec![]);
-        let s2 = el(3, BoxStyle { display: Display::Block, position: Position::Relative, z_index: Some(-1), height: LengthOrAuto::px(10.0), ..Default::default() }, vec![]);
+        let s1 = el(2, BoxStyle { display: Display::Block, height: LengthOrAuto::px(10.0), ..Default::default() }.with_pos(|g| g.z_index = Some(-1)).with_fx(|g| g.opacity = 0.5), vec![]);
+        let s2 = el(3, BoxStyle { display: Display::Block, position: Position::Relative, height: LengthOrAuto::px(10.0), ..Default::default() }.with_pos(|g| g.z_index = Some(-1)), vec![]);
         let root = el(1, BoxStyle { display: Display::Block, ..Default::default() }, vec![s1, s2]);
         let tree2 = compute_layout(&root, Size::new(100.0, 100.0), &mut FixedTextMeasurer);
         let painted: Vec<u32> = build_ops(&tree2).into_iter().filter_map(|op| match op {

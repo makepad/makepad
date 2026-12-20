@@ -1,5 +1,6 @@
 //! Interned property keys: strings, symbols and inline array indices.
 
+use crate::token::Kw;
 use std::collections::HashMap;
 use std::rc::Rc;
 
@@ -61,6 +62,7 @@ predefined_atoms! {
         VALUE => "value",
         DONE => "done",
         APPLY => "apply",
+        CALL => "call",
         CONSTRUCT => "construct",
         DEFINE_PROPERTY => "defineProperty",
         DELETE_PROPERTY => "deleteProperty",
@@ -178,21 +180,34 @@ predefined_atoms! {
 #[derive(Clone)]
 enum AtomEntry {
     Str(Rc<str>),
+    Keyword(Kw),
     Utf16(Rc<[u16]>),
     Symbol(Option<Rc<str>>),
     Private(Rc<str>),
 }
 
+#[derive(Clone)]
+struct Keyword {
+    text: Rc<str>,
+    atom: Atom,
+}
+
 /// Interned names, symbols, and class-private keys in the realm.
 #[derive(Clone)]
 pub struct AtomTable {
-    entries: Vec<Option<AtomEntry>>,
+    // Pristine snapshots can share the names and index until the first
+    // insertion or collection. Mutable accounting and GC state stay local.
+    entries: Rc<Vec<Option<AtomEntry>>>,
+    keywords: Vec<Keyword>,
+    /// Weak identifier slots shared by lookahead, subsequent scripts and
+    /// every lazy reparse using this table. No slot keeps an atom alive.
+    identifiers: Box<[Atom]>,
     free: Vec<u32>,
     text_bytes: usize,
     /// Non-zero whenever new atoms have been interned since the last `charge_atoms()`.
     pub(crate) unbilled_bytes: usize,
     pub(crate) safepoint_threshold: Rc<std::cell::Cell<u32>>,
-    map: HashMap<Rc<str>, u32>,
+    map: Rc<HashMap<Rc<str>, u32>>,
     map_utf16: HashMap<Rc<[u16]>, u32>,
     /// `Symbol.for` registry (weak-valued: unmarked registered symbols are
     /// unobservable to script and are collected during `sweep`).
@@ -207,42 +222,63 @@ impl Default for AtomTable {
 
 impl AtomTable {
     pub fn new() -> Self {
-        let mut t = AtomTable { entries: Vec::new(), free: Vec::new(), text_bytes: 0, unbilled_bytes: 0, safepoint_threshold: Default::default(), map: HashMap::new(), map_utf16: HashMap::new(), registry: HashMap::new() };
-        for s in PREDEFINED_STRINGS {
-            let rc: Rc<str> = Rc::from(*s);
-            t.intern_new(rc);
+        let keywords = Kw::WORDS.iter().map(|&word| Keyword { text: Rc::from(word), atom: Atom::EMPTY }).collect();
+        let mut t = AtomTable { entries: Rc::default(), keywords, identifiers: Box::default(), free: Vec::new(), text_bytes: 0, unbilled_bytes: 0, safepoint_threshold: Default::default(), map: Rc::default(), map_utf16: HashMap::new(), registry: HashMap::new() };
+        for &s in PREDEFINED_STRINGS {
+            if let Some(kw) = Kw::from_str(s) {
+                let atom = t.intern_new(t.keywords[kw as usize].text.clone());
+                t.keywords[kw as usize].atom = atom;
+            } else {
+                t.intern_new(Rc::from(s));
+            }
         }
+        // Other keywords already have text but acquire slots in source order.
+        for kw in &t.keywords {
+            debug_assert!(!kw.text.is_empty());
+            if kw.atom == Atom::EMPTY {
+                t.text_bytes += kw.text.len();
+                t.unbilled_bytes += kw.text.len();
+            }
+        }
+        t.unbilled_bytes += t.keywords.len() * std::mem::size_of::<Keyword>();
         for s in PREDEFINED_SYMBOLS {
             t.new_symbol(Some(Rc::from(*s)));
         }
         t
     }
 
+    pub(crate) fn keyword(&mut self, kw: Kw) -> Atom {
+        let atom = self.keywords[kw as usize].atom;
+        if atom != Atom::EMPTY { return atom; }
+        self.unbilled_bytes += std::mem::size_of::<Option<AtomEntry>>();
+        let atom = self.alloc_slot(AtomEntry::Keyword(kw));
+        self.keywords[kw as usize].atom = atom;
+        atom
+    }
+
     /// The atom of the property key `s`; a canonical array index such as
     /// `"42"` becomes the inline index atom.
     pub fn intern(&mut self, s: &str) -> Atom {
-        if let Some(idx) = parse_array_index(s) {
-            if let Some(a) = Atom::from_index(idx) {
-                return a;
-            }
-        }
-        if let Some(&i) = self.map.get(s) {
-            return Atom(i);
-        }
-        self.intern_new(Rc::from(s))
+        self.intern_with(s, || Rc::from(s))
     }
 
     /// As `intern`, sharing the caller's allocation when the key is new.
     pub fn intern_rc(&mut self, s: &Rc<str>) -> Atom {
-        if let Some(idx) = parse_array_index(s) {
-            if let Some(a) = Atom::from_index(idx) {
-                return a;
-            }
+        self.intern_with(s, || s.clone())
+    }
+
+    #[inline]
+    fn inline_or_interned(&self, s: &str) -> Option<Atom> {
+        parse_array_index(s).and_then(Atom::from_index).or_else(|| self.map.get(s).copied().map(Atom))
+    }
+
+    #[inline]
+    fn intern_with(&mut self, s: &str, text: impl FnOnce() -> Rc<str>) -> Atom {
+        if let Some(atom) = self.inline_or_interned(s) {
+            return atom;
         }
-        if let Some(&i) = self.map.get(&**s) {
-            return Atom(i);
-        }
-        self.intern_new(s.clone())
+        if let Some(kw) = Kw::from_str(s) { return self.keyword(kw); }
+        self.intern_new(text())
     }
 
     fn intern_new(&mut self, rc: Rc<str>) -> Atom {
@@ -250,7 +286,7 @@ impl AtomTable {
         self.text_bytes += len;
         self.unbilled_bytes += len + std::mem::size_of::<Option<AtomEntry>>() + std::mem::size_of::<(Rc<str>, u32)>();
         let atom = self.alloc_slot(AtomEntry::Str(rc.clone()));
-        self.map.insert(rc, atom.0);
+        Rc::make_mut(&mut self.map).insert(rc, atom.0);
         atom
     }
 
@@ -274,6 +310,13 @@ impl AtomTable {
         self.map_utf16.get(units).copied().map(Atom)
     }
 
+    pub(crate) fn lookup_js(&self, s: crate::wtf16::JsStr<'_>) -> Option<Atom> {
+        match s {
+            crate::wtf16::JsStr::Utf8(text) => self.lookup(text),
+            crate::wtf16::JsStr::Utf16(units) => self.lookup_utf16(units),
+        }
+    }
+
     pub(crate) fn as_utf16(&self, a: Atom) -> Option<&Rc<[u16]>> {
         match self.entry(a) {
             Some(AtomEntry::Utf16(u)) => Some(u),
@@ -281,11 +324,34 @@ impl AtomTable {
         }
     }
 
+    /// The lexer has already recognized keywords. A slot can be swept or
+    /// reused between parses, so a hit must still name this entire string.
+    #[inline]
+    pub(crate) fn intern_identifier(&mut self, text: &str) -> Atom {
+        const BITS: u32 = 12;
+        if self.identifiers.is_empty() {
+            self.identifiers = vec![Atom::EMPTY; 1 << BITS].into_boxed_slice();
+            self.unbilled_bytes += std::mem::size_of_val(&*self.identifiers);
+            self.safepoint_threshold.set(u32::MAX);
+        }
+        let mut prefix = [0; 8];
+        let n = text.len().min(8);
+        prefix[..n].copy_from_slice(&text.as_bytes()[..n]);
+        let key = u64::from_le_bytes(prefix) ^ (text.len() as u64).rotate_left(32);
+        let index = (key.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> (64 - BITS)) as usize;
+        let atom = self.identifiers[index];
+        if matches!(self.entries.get(atom.0 as usize), Some(Some(AtomEntry::Str(s))) if &**s == text) { return atom; }
+        let atom = self.intern(text);
+        self.identifiers[index] = atom;
+        atom
+    }
+
     /// Borrowed UTF-8 text of an ordinary interned string atom (zero-alloc).
     #[inline]
     pub(crate) fn as_str(&self, a: Atom) -> Option<&str> {
         match self.entry(a) {
             Some(AtomEntry::Str(s)) => Some(s),
+            Some(AtomEntry::Keyword(kw)) => Some(&self.keywords[*kw as usize].text),
             _ => None,
         }
     }
@@ -313,14 +379,18 @@ impl AtomTable {
     /// Whether `a` is one of the atoms every realm starts with, which are never swept.
     pub(crate) fn is_predefined(a: Atom) -> bool { (a.0 as usize) < Self::PREDEFINED_COUNT }
 
+    /// The text of every predefined atom in id order, symbols last: what
+    /// gives a predefined id the same meaning in every table of this build.
+    pub(crate) fn predefined_names() -> impl Iterator<Item = &'static str> {
+        PREDEFINED_STRINGS.iter().chain(PREDEFINED_SYMBOLS).copied()
+    }
+
     /// Looks up an inline index or already-interned string without allocating.
     pub fn lookup(&self, s: &str) -> Option<Atom> {
-        if let Some(idx) = parse_array_index(s) {
-            if let Some(a) = Atom::from_index(idx) {
-                return Some(a);
-            }
-        }
-        self.map.get(s).copied().map(Atom)
+        self.inline_or_interned(s).or_else(|| {
+            let atom = self.keywords[Kw::from_str(s)? as usize].atom;
+            (atom != Atom::EMPTY).then_some(atom)
+        })
     }
 
     /// Zero-allocation lookup for an array index of any size.
@@ -329,17 +399,7 @@ impl AtomTable {
             return Some(a);
         }
         let mut buf = [0u8; 20];
-        let mut n = index;
-        let mut pos = buf.len();
-        loop {
-            pos -= 1;
-            buf[pos] = b'0' + (n % 10) as u8;
-            n /= 10;
-            if n == 0 {
-                break;
-            }
-        }
-        let s = std::str::from_utf8(&buf[pos..]).expect("ascii digits");
+        let s = crate::js_string::format_usize_buf(index, &mut buf);
         self.map.get(s).copied().map(Atom)
     }
 
@@ -351,18 +411,22 @@ impl AtomTable {
     pub fn estimated_bytes(&self) -> usize {
         self.text_bytes
             + self.len() * std::mem::size_of::<Option<AtomEntry>>()
+            + self.keywords.len() * std::mem::size_of::<Keyword>()
+            + std::mem::size_of_val(&*self.identifiers)
             + (self.map.len() + self.registry.len()) * std::mem::size_of::<(Rc<str>, u32)>()
             + self.map_utf16.len() * std::mem::size_of::<(Rc<[u16]>, u32)>()
     }
 
     pub(crate) fn sweep(&mut self, is_live: &dyn Fn(usize) -> bool) {
-        for (i, slot) in self.entries.iter_mut().enumerate().skip(Self::PREDEFINED_COUNT) {
+        let entries = Rc::make_mut(&mut self.entries);
+        for (i, slot) in entries.iter_mut().enumerate().skip(Self::PREDEFINED_COUNT) {
             if is_live(i) { continue; }
             match slot.take() {
                 Some(AtomEntry::Str(s)) => {
                     self.text_bytes -= s.len();
-                    self.map.remove(&s);
+                    Rc::make_mut(&mut self.map).remove(&s);
                 }
+                Some(AtomEntry::Keyword(kw)) => self.keywords[kw as usize].atom = Atom::EMPTY,
                 Some(AtomEntry::Utf16(u)) => {
                     self.text_bytes -= u.len() * 2;
                     self.map_utf16.remove(&u);
@@ -372,15 +436,15 @@ impl AtomTable {
             }
         }
         self.registry.retain(|_, a| (a.0 as usize) < Self::PREDEFINED_COUNT || is_live(a.0 as usize));
-        while self.entries.len() > Self::PREDEFINED_COUNT && self.entries.last().is_some_and(Option::is_none) {
-            self.entries.pop();
+        while entries.len() > Self::PREDEFINED_COUNT && entries.last().is_some_and(Option::is_none) {
+            entries.pop();
         }
         self.free.clear();
-        for (i, slot) in self.entries.iter().enumerate().skip(Self::PREDEFINED_COUNT) {
+        for (i, slot) in entries.iter().enumerate().skip(Self::PREDEFINED_COUNT) {
             if slot.is_none() { self.free.push(i as u32); }
         }
-        if self.entries.capacity() > (self.entries.len() * 4).max(512) { self.entries.shrink_to_fit(); }
-        if self.map.capacity() > (self.map.len() * 4).max(512) { self.map.shrink_to_fit(); }
+        if entries.capacity() > (entries.len() * 4).max(512) { entries.shrink_to_fit(); }
+        if self.map.capacity() > (self.map.len() * 4).max(512) { Rc::make_mut(&mut self.map).shrink_to_fit(); }
         if self.free.capacity() > (self.free.len() * 4).max(256) { self.free.shrink_to_fit(); }
         if self.registry.capacity() > (self.registry.len() * 4).max(64) { self.registry.shrink_to_fit(); }
         if self.map_utf16.capacity() > (self.map_utf16.len() * 4).max(64) { self.map_utf16.shrink_to_fit(); }
@@ -401,12 +465,12 @@ impl AtomTable {
     fn alloc_slot(&mut self, entry: AtomEntry) -> Atom {
         self.safepoint_threshold.set(u32::MAX);
         if let Some(i) = self.free.pop() {
-            self.entries[i as usize] = Some(entry);
+            Rc::make_mut(&mut self.entries)[i as usize] = Some(entry);
             return Atom(i);
         }
         let i = self.entries.len();
         debug_assert!(i < Atom::INDEX_BIT as usize);
-        self.entries.push(Some(entry));
+        Rc::make_mut(&mut self.entries).push(Some(entry));
         Atom(i as u32)
     }
 
@@ -458,6 +522,7 @@ impl AtomTable {
         }
         match self.entry(a) {
             Some(AtomEntry::Str(s) | AtomEntry::Private(s)) => s.clone(),
+            Some(AtomEntry::Keyword(kw)) => self.keywords[*kw as usize].text.clone(),
             Some(AtomEntry::Utf16(u)) => Rc::from(String::from_utf16_lossy(u)),
             Some(AtomEntry::Symbol(d)) => d.clone().unwrap_or_else(|| Rc::from("")),
             None => Rc::from(""),
@@ -499,4 +564,21 @@ pub fn parse_array_index(s: &str) -> Option<u32> {
     } else {
         None
     }
+}
+
+#[test]
+fn cloned_names_detach_on_insertion_and_sweep() {
+    let mut origin = AtomTable::new();
+    let live = origin.intern("sharedName");
+    let mut clone = origin.clone();
+    assert!(Rc::ptr_eq(&origin.entries, &clone.entries));
+    assert!(Rc::ptr_eq(&origin.map, &clone.map));
+    clone.sweep(&|_| false);
+    assert_eq!(clone.lookup("sharedName"), None);
+    assert_eq!(origin.lookup("sharedName"), Some(live));
+    let mut other = origin.clone();
+    let local = other.intern("otherName");
+    assert_eq!(origin.lookup("otherName"), None);
+    assert_eq!(other.as_str(local), Some("otherName"));
+    assert_eq!(origin.as_str(live), Some("sharedName"));
 }

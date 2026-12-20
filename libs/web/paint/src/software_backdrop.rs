@@ -9,9 +9,9 @@ pub(crate) fn establishes_backdrop_root(item: &DisplayItem) -> bool {
     match item {
         DisplayItem::PushOpacity(alpha) => alpha.is_finite() && *alpha < 1.0,
         DisplayItem::PushGroup { blend, isolate } => *isolate || *blend != BlendMode::Normal,
-        DisplayItem::PushFilter { ops, .. } => !ops.is_empty(),
-        DisplayItem::PushMask { .. } | DisplayItem::PushSvgMask { .. } | DisplayItem::PushSvgFilter { .. }
-            | DisplayItem::PushSvgClipPath { .. } | DisplayItem::PushClipShape(_) => true,
+        DisplayItem::PushFilter(f) => !f.ops.is_empty(),
+        DisplayItem::PushMask { .. } | DisplayItem::PushSvgMask(_) | DisplayItem::PushSvgFilter(_)
+            | DisplayItem::PushSvgClipPath(_) | DisplayItem::PushClipShape(_) => true,
         _ => false,
     }
 }

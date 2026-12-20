@@ -1,10 +1,11 @@
 //! Per-layout interning of `FontSpec`s, so inline segments and text fragments share one
-//! copy of each distinct font (its `families: Vec<String>` included) instead of cloning
-//! it per box, per segment and per fragment.
+//! copy of each distinct font instead of cloning it per box, per segment and per fragment.
+//! The family list is shared with the computed style it came from.
 
 use makepad_web_css::ComputedStyle;
+use makepad_web_types::text::FontFamilies;
 use makepad_web_types::FontSpec;
-use std::collections::HashMap;
+use makepad_web_css::FastMap;
 use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 
@@ -12,9 +13,11 @@ use std::sync::Arc;
 #[derive(Default)]
 pub(crate) struct FontSpecCache {
     table: Vec<Arc<FontSpec>>,
-    /// Content hash to the ids that share it; a lookup hashes and compares in place and
-    /// clones the families only on a miss.
-    by_hash: HashMap<u64, Vec<u32>>,
+    // Replay even fonts used only by intrinsic probes, in first-use order.
+    pub record: bool,
+    pub trace: Vec<u32>,
+    /// Content hash to the ids that share it; a lookup hashes and compares in place.
+    by_hash: FastMap<u64, Vec<u32>>,
 }
 
 /// The numeric fields of a `FontSpec`, compared by bits so interning never merges two
@@ -27,7 +30,7 @@ fn nums(f: &FontSpec) -> FontNums {
 
 impl FontSpecCache {
     /// The id of the font with these fields, interning it on first sight.
-    pub(crate) fn intern_parts(&mut self, families: &[String], size_px: f32, weight: u16, italic: bool,
+    pub(crate) fn intern_parts(&mut self, families: &FontFamilies, size_px: f32, weight: u16, italic: bool,
                                letter_spacing: f32, word_spacing: f32) -> u32 {
         let key = (size_px.to_bits(), weight, italic, letter_spacing.to_bits(), word_spacing.to_bits());
         let mut h = std::collections::hash_map::DefaultHasher::new();
@@ -36,13 +39,14 @@ impl FontSpecCache {
         let ids = self.by_hash.entry(h.finish()).or_default();
         if let Some(&id) = ids.iter().find(|&&id| {
             let f = &self.table[id as usize];
-            nums(f) == key && f.families == families
+            nums(f) == key && f.families == *families
         }) {
+            if self.record { self.trace.push(id); }
             return id;
         }
         let id = self.table.len() as u32;
         self.table.push(Arc::new(FontSpec {
-            families: families.to_vec(),
+            families: Arc::clone(families),
             size_px,
             weight,
             italic,
@@ -50,6 +54,7 @@ impl FontSpecCache {
             word_spacing,
         }));
         ids.push(id);
+        if self.record { self.trace.push(id); }
         id
     }
 
@@ -70,7 +75,7 @@ impl FontSpecCache {
                 ws = lp.resolve(inh.font_size);
             }
         }
-        self.intern_parts(&inh.font_family, inh.font_size, inh.font_weight, inh.font_italic, ls, ws)
+        self.intern_parts(&inh.font_family, inh.used_font_size(), inh.font_weight, inh.font_italic, ls, ws)
     }
 
     pub(crate) fn get(&self, id: u32) -> &FontSpec {
@@ -97,7 +102,7 @@ mod tests {
     fn style(display: Display, size: f32, families: &[&str], weight: u16, italic: bool, letter_spacing: f32) -> ComputedStyle {
         let mut s = ComputedStyle { box_style: BoxStyle { display, ..Default::default() }, ..Default::default() };
         let inh = Arc::make_mut(&mut s.inherited);
-        inh.font_family = families.iter().map(|f| f.to_string()).collect();
+        inh.font_family = makepad_web_types::FontSpec::families_from_strs(families);
         (inh.font_size, inh.font_weight, inh.font_italic, inh.letter_spacing) = (size, weight, italic, letter_spacing);
         s
     }

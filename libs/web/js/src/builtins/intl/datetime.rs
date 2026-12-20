@@ -2,23 +2,19 @@
 //! `resolvedOptions`, legacy `FallbackSymbol`, `format`, `formatToParts`, `formatRange`,
 //! `formatRangeToParts`, and `Date`/`Temporal` `toLocale*String` entry points.
 
-use super::data::{
-    canonical_calendar, default_calendars_for_region, default_hour_cycles, number_symbols,
-    numbering_digits,
-};
-use super::datetime_fmt::{format_range_values, format_value_parts, DtfInput};
-use super::locale_tag::{is_valid_unicode_type, locale_list, resolve_locale, ParsedLocale};
+use super::data::{canonical_calendar, default_calendars_for_region, default_hour_cycles, numbering_zero};
+use super::datetime_fmt::{format_range_values, format_value_parts, spelled_pattern, DtfInput};
+use super::locale_tag::{locale_list, resolve_formatter_locale, ParsedLocale};
+use super::locales::{self, Locale};
+use super::patterns::Patterns;
 use super::tz_rules::{lookup_tz, parse_offset_tz, TzRecord};
 use super::{
     get_number_option, get_option, option_value, options_object, parts_result, record,
-    supported_locales_of, unwrap_legacy_this, wrap_legacy_this, IntlData, IntlObject, Props,
-    DATETIME,
+    this_data, IntlData, Props, DATETIME,
 };
-use crate::atom::Atom;
 use crate::builtins::temporal::TemporalObj;
 use crate::builtins::{arg, getter, methods};
 use crate::error::JsResult;
-use crate::object::{ObjectKind, PropFlags};
 use crate::value::{JsValue, ObjId};
 use crate::vm::{JsContext, Vm};
 
@@ -53,6 +49,25 @@ pub struct DateTimeFormat {
     pub time_style: Option<&'static str>,
     /// Whether any explicit component or dateStyle/timeStyle option was supplied.
     pub has_explicit_fields: bool,
+    /// The tables behind `data_locale`.
+    pub tables: &'static Locale,
+    /// The hour cycle for times whose options name no hour, such as those of `Temporal` objects.
+    pub default_cycle: &'static str,
+}
+
+impl DateTimeFormat {
+    pub(crate) fn cycle(&self) -> &'static str {
+        self.hour_cycle.unwrap_or(self.default_cycle)
+    }
+
+    pub(crate) fn patterns(&self) -> Patterns {
+        let calendar = match self.calendar.as_str() {
+            "gregory" => None,
+            "islamic-civil" | "islamic-tbla" | "islamic-umalqura" | "islamic-rgsa" | "islamic" => Some("islamic"),
+            other => canonical_calendar(other),
+        };
+        Patterns { tables: self.tables, calendar, era: self.era.is_some() }
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -71,16 +86,7 @@ pub(crate) enum DtfDefaults {
 }
 
 pub(super) fn install(vm: &mut Vm, intl: ObjId) {
-    let proto = vm.new_object();
-    vm.realm.intl_protos[DATETIME] = proto;
-    let ctor = vm.new_native_fn("DateTimeFormat", 0, construct, true);
-    vm.realm.intl_ctors[1] = ctor;
-    vm.define_value(ctor, Atom::PROTOTYPE, JsValue::from_obj(proto), PropFlags::NONE);
-    vm.define_value(proto, Atom::CONSTRUCTOR, JsValue::from_obj(ctor), PropFlags::HIDDEN);
-    let key = vm.atoms.intern("DateTimeFormat");
-    vm.define_value(intl, key, JsValue::from_obj(ctor), PropFlags::HIDDEN);
-
-    methods(vm, ctor, &[("supportedLocalesOf", 1, supported_locales_of)]);
+    let proto = super::install_ctor::<DATETIME>(vm, intl, 0);
     vm.realm.intl_bound[2] = vm.new_native_fn("", 1, format_impl::<false>, false);
     let fmt_key = vm.atoms.intern("format");
     getter(vm, proto, fmt_key, "get format", |cx, this, _| {
@@ -96,8 +102,7 @@ pub(super) fn install(vm: &mut Vm, intl: ObjId) {
             ("resolvedOptions", 0, resolved_options),
         ],
     );
-    let tag = vm.new_string("Intl.DateTimeFormat");
-    vm.define_value(proto, Atom::SYM_TO_STRING_TAG, tag, PropFlags(PropFlags::CONFIGURABLE));
+    vm.define_tag(proto, "Intl.DateTimeFormat");
 }
 
 fn default_host_tz(vm: &Vm) -> (String, ResolvedTz) {
@@ -128,29 +133,10 @@ pub(crate) fn create_dtf(
     // Step 4: localeMatcher, calendar, numberingSystem
     get_option(cx, o, "localeMatcher", &["lookup", "best fit"], Some("best fit"))?;
 
-    let cal_val = option_value(cx, o, "calendar")?;
-    let opt_ca = if cal_val.is_undefined() {
-        None
-    } else {
-        let s = cx.to_string(cal_val)?.to_string();
-        if !is_valid_unicode_type(&s) {
-            return Err(cx.vm.range_error("Invalid calendar option"));
-        }
-        Some(s.to_ascii_lowercase())
-    };
+    let opt_ca = super::unicode_type_option(cx, o, "calendar")?;
     let valid_opt_ca = opt_ca.as_deref().and_then(canonical_calendar);
-
-    let nu_val = option_value(cx, o, "numberingSystem")?;
-    let opt_nu = if nu_val.is_undefined() {
-        None
-    } else {
-        let s = cx.to_string(nu_val)?.to_string();
-        if !is_valid_unicode_type(&s) {
-            return Err(cx.vm.range_error("Invalid numberingSystem option"));
-        }
-        Some(s.to_ascii_lowercase())
-    };
-    let valid_opt_nu = opt_nu.as_deref().filter(|s| numbering_digits(s).is_some());
+    let opt_nu = super::unicode_type_option(cx, o, "numberingSystem")?.map(|s| s.to_ascii_lowercase());
+    let valid_opt_nu = opt_nu.as_deref().filter(|s| numbering_zero(s).is_some());
 
     // Step 12-13: hour12, hourCycle
     let h12_val = option_value(cx, o, "hour12")?;
@@ -159,12 +145,13 @@ pub(crate) fn create_dtf(
 
     // Resolve locale with relevant keys `ca`, `hc`, `nu` (in alphabetical order!)
     let hc_for_resolve = if hour12_opt.is_some() { None } else { opt_hc };
-    let res = resolve_locale(
+    let res = resolve_formatter_locale(
+        cx.vm.default_locale,
         &requested,
         &[
             ("ca", valid_opt_ca, |s| canonical_calendar(s).is_some()),
             ("hc", hc_for_resolve, |s| matches!(s, "h11" | "h12" | "h23" | "h24")),
-            ("nu", valid_opt_nu, |s| numbering_digits(s).is_some()),
+            ("nu", valid_opt_nu, |s| numbering_zero(s).is_some()),
         ],
     );
 
@@ -176,23 +163,12 @@ pub(crate) fn create_dtf(
         .and_then(|p| p.region.as_deref())
         .unwrap_or_else(|| if lang == "en" { "US" } else { "" });
     let default_cal = default_calendars_for_region(region)[0];
-    let calendar = res
-        .ext
-        .iter()
-        .find(|(k, _)| *k == "ca")
-        .and_then(|(_, v)| canonical_calendar(v))
-        .unwrap_or(default_cal)
-        .to_string();
-    let default_ns = number_symbols(&res.data_locale).default_ns;
-    let numbering_system = res
-        .ext
-        .iter()
-        .find(|(k, _)| *k == "nu")
-        .map(|(_, v)| v.clone())
-        .unwrap_or_else(|| default_ns.to_string());
+    let calendar = res.extension("ca").and_then(canonical_calendar).unwrap_or(default_cal).to_string();
+    let numbering_system = res.numbering_system();
 
-    let default_hc = default_hour_cycles(lang, region)[0];
-    let hc_from_ext = res.ext.iter().find(|(k, _)| *k == "hc").map(|(_, v)| match v.as_str() {
+    let tables = locales::find(&res.data_locale);
+    let default_hc = tables.date("hc").filter(|_| tables.language().starts_with(lang)).unwrap_or(default_hour_cycles(lang, region)[0]);
+    let hc_from_ext = res.extension("hc").map(|v| match v {
         "h11" => "h11",
         "h12" => "h12",
         "h23" => "h23",
@@ -320,12 +296,12 @@ pub(crate) fn create_dtf(
     }
 
     let has_hour = eff_hour.is_some() || time_style.is_some();
+    let hc: &'static str = match hour12_opt {
+        Some(true) => if lang == "ja" || default_hc == "h11" { "h11" } else { "h12" },
+        Some(false) => if default_hc == "h24" { "h24" } else { "h23" },
+        None => opt_hc.or(hc_from_ext).unwrap_or(default_hc),
+    };
     let (hour_cycle, hour12) = if has_hour {
-        let hc: &'static str = match hour12_opt {
-            Some(true) => if lang == "ja" || default_hc == "h11" { "h11" } else { "h12" },
-            Some(false) => if default_hc == "h24" { "h24" } else { "h23" },
-            None => opt_hc.or(hc_from_ext).unwrap_or(default_hc),
-        };
         let h12 = matches!(hc, "h11" | "h12");
         (Some(hc), Some(h12))
     } else {
@@ -333,6 +309,8 @@ pub(crate) fn create_dtf(
     };
 
     Ok(DateTimeFormat {
+        tables,
+        default_cycle: hc,
         locale: resolved_locale,
         data_locale: res.data_locale,
         calendar,
@@ -358,26 +336,26 @@ pub(crate) fn create_dtf(
     })
 }
 
-fn construct(cx: &mut JsContext<'_>, this: JsValue, args: &[JsValue]) -> JsResult<JsValue> {
-    let nt = cx.vm.native_new_target;
-    let default = cx.vm.realm.intl_protos[DATETIME];
-    let proto = if nt.is_undefined() { default } else { cx.prototype_for_new(nt, default)? };
-    cx.root(JsValue::from_obj(proto));
-
-    let dtf = create_dtf(cx, arg(args, 0), arg(args, 1), DtfRequired::Any, DtfDefaults::Date, None)?;
-    let data = IntlData::DateTime(dtf);
-    cx.vm.heap.note_alloc(std::mem::size_of::<IntlObject>());
-    let created = cx.vm.alloc_object(Some(proto), ObjectKind::Intl(Box::new(IntlObject { data, bound: None })));
-    if nt.is_undefined() {
-        let ctor = cx.vm.realm.intl_ctors[1];
-        return wrap_legacy_this(cx, this, ctor, created);
-    }
-    Ok(JsValue::from_obj(created))
-}
+/// The fields `resolvedOptions` looks for in the pattern in use, widest first. Like other engines it
+/// finds them in the words of a pattern too: the `de` of "janeiro de 2026" makes a numeric day.
+const PATTERN_FIELDS: [(&str, &[(&str, &str)]); 10] = [
+    ("weekday", &[("EEEEE", "narrow"), ("EEEE", "long"), ("EEE", "short"), ("ccccc", "narrow"), ("cccc", "long"), ("ccc", "short")]),
+    ("era", &[("GGGGG", "narrow"), ("GGGG", "long"), ("GGG", "short")]),
+    ("year", &[("yy", "2-digit"), ("y", "numeric")]),
+    ("month", &[("MMMMM", "narrow"), ("MMMM", "long"), ("MMM", "short"), ("MM", "2-digit"), ("M", "numeric"),
+        ("LLLLL", "narrow"), ("LLLL", "long"), ("LLL", "short"), ("LL", "2-digit"), ("L", "numeric")]),
+    ("day", &[("dd", "2-digit"), ("d", "numeric")]),
+    ("dayPeriod", &[("BBBBB", "narrow"), ("bbbbb", "narrow"), ("BBBB", "long"), ("bbbb", "long"), ("B", "short"), ("b", "short")]),
+    ("hour", &[("HH", "2-digit"), ("H", "numeric"), ("hh", "2-digit"), ("h", "numeric"),
+        ("kk", "2-digit"), ("k", "numeric"), ("KK", "2-digit"), ("K", "numeric")]),
+    ("minute", &[("mm", "2-digit"), ("m", "numeric")]),
+    ("second", &[("ss", "2-digit"), ("s", "numeric")]),
+    ("timeZoneName", &[("zzzz", "long"), ("z", "short"), ("OOOO", "longOffset"), ("O", "shortOffset"),
+        ("vvvv", "longGeneric"), ("v", "shortGeneric")]),
+];
 
 fn resolved_options(cx: &mut JsContext<'_>, this: JsValue, _: &[JsValue]) -> JsResult<JsValue> {
-    let ctor = cx.vm.realm.intl_ctors[1];
-    let (_, IntlData::DateTime(dtf)) = unwrap_legacy_this(cx, this, DATETIME, ctor)? else { unreachable!() };
+    let IntlData::DateTime(dtf) = this_data(cx, this, DATETIME)? else { unreachable!() };
     let mut props: Props = vec![
         ("locale", cx.vm.new_string(&dtf.locale)),
         ("calendar", cx.vm.new_string(&dtf.calendar)),
@@ -391,26 +369,16 @@ fn resolved_options(cx: &mut JsContext<'_>, this: JsValue, _: &[JsValue]) -> JsR
         props.push(("hour12", JsValue::from_bool(h12)));
     }
     if dtf.date_style.is_none() && dtf.time_style.is_none() {
-        let opt_fields: [(&str, Option<&str>); 10] = [
-            ("weekday", dtf.weekday),
-            ("era", dtf.era),
-            ("year", dtf.year),
-            ("month", dtf.month),
-            ("day", dtf.day),
-            ("dayPeriod", dtf.day_period),
-            ("hour", dtf.hour),
-            ("minute", dtf.minute),
-            ("second", dtf.second),
-            ("timeZoneName", dtf.time_zone_name),
-        ];
-        for (name, val) in opt_fields {
+        let pattern = spelled_pattern(&dtf);
+        for (name, widths) in PATTERN_FIELDS {
             if name == "timeZoneName" {
-                if let Some(fsd) = dtf.fractional_second_digits {
-                    props.push(("fractionalSecondDigits", JsValue::from_i32(fsd as i32)));
+                let digits = pattern.matches('S').count().min(3);
+                if digits > 0 {
+                    props.push(("fractionalSecondDigits", JsValue::from_i32(digits as i32)));
                 }
             }
-            if let Some(v) = val {
-                props.push((name, cx.vm.new_string(v)));
+            if let Some((_, width)) = widths.iter().find(|(letters, _)| pattern.contains(letters)) {
+                props.push((name, cx.vm.new_string(width)));
             }
         }
     } else {
@@ -425,16 +393,14 @@ fn resolved_options(cx: &mut JsContext<'_>, this: JsValue, _: &[JsValue]) -> JsR
 }
 
 fn format_impl<const PARTS: bool>(cx: &mut JsContext<'_>, this: JsValue, args: &[JsValue]) -> JsResult<JsValue> {
-    let ctor = cx.vm.realm.intl_ctors[1];
-    let (_, IntlData::DateTime(dtf)) = unwrap_legacy_this(cx, this, DATETIME, ctor)? else { unreachable!() };
+    let IntlData::DateTime(dtf) = this_data(cx, this, DATETIME)? else { unreachable!() };
     let input = DtfInput::from_js(cx, arg(args, 0), true)?;
     let parts = format_value_parts(cx, &dtf, &input)?;
     Ok(parts_result(cx.vm, &parts, PARTS, None))
 }
 
 fn format_range_impl<const PARTS: bool>(cx: &mut JsContext<'_>, this: JsValue, args: &[JsValue]) -> JsResult<JsValue> {
-    let ctor = cx.vm.realm.intl_ctors[1];
-    let (_, IntlData::DateTime(dtf)) = unwrap_legacy_this(cx, this, DATETIME, ctor)? else { unreachable!() };
+    let IntlData::DateTime(dtf) = this_data(cx, this, DATETIME)? else { unreachable!() };
     let start_arg = arg(args, 0);
     let end_arg = arg(args, 1);
     if start_arg.is_undefined() || end_arg.is_undefined() {
@@ -443,22 +409,7 @@ fn format_range_impl<const PARTS: bool>(cx: &mut JsContext<'_>, this: JsValue, a
     let start = DtfInput::from_js(cx, start_arg, false)?;
     let end = DtfInput::from_js(cx, end_arg, false)?;
     let parts = format_range_values(cx, &dtf, &start, &end)?;
-    if !PARTS {
-        let s: String = parts.iter().map(|(_, v, _)| v.as_str()).collect();
-        return Ok(cx.vm.new_string(&s));
-    }
-    let list = cx.vm.new_array(Vec::new());
-    cx.root(JsValue::from_obj(list));
-    for (kind, text, source) in parts {
-        let props = [
-            ("type", cx.vm.new_string(kind)),
-            ("value", cx.vm.new_string(&text)),
-            ("source", cx.vm.new_string(source)),
-        ];
-        let part = record(cx.vm, &props);
-        cx.push_literal_item(list, part)?;
-    }
-    Ok(JsValue::from_obj(list))
+    super::range_result::<PARTS>(cx, parts)
 }
 
 /// Entry point for `Date.prototype.toLocale{,Date,Time}String`.

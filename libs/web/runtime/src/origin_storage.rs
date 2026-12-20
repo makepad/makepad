@@ -1,169 +1,475 @@
 #![forbid(unsafe_code)]
 
-use std::collections::{BTreeMap, HashMap};
+use crate::storage_broker::{StorageError, StorageOp, StorageValue};
+use makepad_web_net::storage::{self, paged::{self, Direction, Durability, PagedDb}};
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::ops::Bound::Unbounded;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{LockResult, Mutex, MutexGuard};
+use std::sync::mpsc::{sync_channel, SyncSender, TrySendError};
+use std::sync::{Arc, LazyLock, LockResult, Mutex, MutexGuard, Weak};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
 
-pub const MAX_PERSIST_ORIGINS: usize = 512;
 pub const MAX_ORIGIN_PERSIST_BYTES: usize = 5 * 1024 * 1024;
-pub const MAX_TOTAL_PERSIST_BYTES: usize = 32 * 1024 * 1024;
-const MAX_FILE_BYTES: usize = 34 * 1024 * 1024;
-const EMPTY_JSON: &str = r#"{"version":1,"origins":{}}"#;
+
+enum WriteRequest {
+    Dirty,
+    Flush(SyncSender<io::Result<()>>),
+}
+
+/// One pending wake covers all revisions of the state owned by the callback.
+/// The first wake starts a fixed window so continuous edits cannot starve the writer.
+#[derive(Debug)]
+pub(crate) struct DebouncedWriter {
+    tx: Option<SyncSender<WriteRequest>>,
+    worker: Option<JoinHandle<()>>,
+}
+
+impl DebouncedWriter {
+    pub(crate) fn new(name: &'static str, mut persist: impl FnMut() -> io::Result<()> + Send + 'static) -> Self {
+        let (tx, rx) = sync_channel(1);
+        let worker = thread::Builder::new().name(name.into()).spawn(move || {
+            while let Ok(mut request) = rx.recv() {
+                let deadline = Instant::now() + Duration::from_millis(40);
+                while matches!(request, WriteRequest::Dirty) {
+                    let Some(wait) = deadline.checked_duration_since(Instant::now()) else { break };
+                    let Ok(next) = rx.recv_timeout(wait) else { break };
+                    request = next;
+                }
+                let result = persist();
+                if let Err(e) = &result { eprintln!("{name}: could not persist profile data: {e}"); }
+                if let WriteRequest::Flush(reply) = request { let _ = reply.send(result); }
+            }
+        }).map_err(|e| eprintln!("{name}: could not start persistence worker: {e}")).ok();
+        Self { tx: Some(tx), worker }
+    }
+
+    fn stopped() -> io::Error { io::Error::new(io::ErrorKind::BrokenPipe, "profile writer stopped") }
+
+    pub(crate) fn schedule(&self) -> io::Result<()> {
+        match self.tx.as_ref().ok_or_else(Self::stopped)?.try_send(WriteRequest::Dirty) {
+            Ok(()) | Err(TrySendError::Full(_)) => Ok(()),
+            Err(TrySendError::Disconnected(_)) => Err(Self::stopped()),
+        }
+    }
+
+    /// Dedicated worker barrier, never used by a SiteHost turn.
+    pub(crate) fn flush(&self) -> io::Result<()> {
+        let (tx, rx) = sync_channel(1);
+        self.tx.as_ref().ok_or_else(Self::stopped)?.send(WriteRequest::Flush(tx)).map_err(|_| Self::stopped())?;
+        rx.recv().map_err(|_| Self::stopped())?
+    }
+}
+
+impl Drop for DebouncedWriter {
+    fn drop(&mut self) {
+        // Disconnect interrupts the debounce wait and drains the final pending revision.
+        self.tx.take();
+        if let Some(worker) = self.worker.take() {
+            if worker.join().is_err() { eprintln!("profile writer failed during shutdown"); }
+        }
+    }
+}
+
+pub(crate) fn read_bounded(path: &Path, limit: usize) -> io::Result<String> {
+    let file = File::open(path)?;
+    if file.metadata()?.len() > limit as u64 { return Err(io::Error::new(io::ErrorKind::InvalidData, "profile file too large")); }
+    let mut text = String::new();
+    file.take(limit as u64 + 1).read_to_string(&mut text)?;
+    if text.len() > limit { return Err(io::Error::new(io::ErrorKind::InvalidData, "profile file too large")); }
+    Ok(text)
+}
+
+/// Create a private sibling with exclusive creation, even across concurrent profile writers.
+pub(crate) fn atomic_write(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    if let Some(dir) = path.parent().filter(|p| !p.as_os_str().is_empty()) { fs::create_dir_all(dir)?; }
+    let mut options = OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let (tmp, mut file) = loop {
+        let tmp = path.with_file_name(format!("~write-{}-{}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed)));
+        match options.open(&tmp) {
+            Ok(file) => break (tmp, file),
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        }
+    };
+    let result = file.write_all(bytes).and_then(|_| file.sync_all());
+    drop(file);
+    if let Err(e) = result.and_then(|_| fs::rename(&tmp, path)) {
+        let _ = fs::remove_file(tmp);
+        return Err(e);
+    }
+    Ok(())
+}
 
 type Entries = BTreeMap<String, String>;
 type Origins = HashMap<String, Entries>;
 
+#[derive(Debug, Default)]
+struct Changes {
+    bytes: HashMap<String, usize>,
+    // None means clear then replace (clear() or an embedder's raw edit).
+    areas: HashMap<String, Option<HashSet<String>>>,
+    rescan: bool,
+}
+
+#[derive(Default, Debug)]
+struct StorageData {
+    observers: Mutex<HashMap<String, Vec<Weak<crate::storage_broker::StorageObserver>>>>,
+    origins: Mutex<Origins>,
+    changes: Mutex<Changes>,
+    revision: AtomicU64,
+    flushed: AtomicU64,
+}
+
+struct LocalDisk {
+    owner: Arc<paged::Profile>,
+    catalog: PagedDb,
+    known: HashSet<String>,
+}
+
+fn text(bytes: Vec<u8>) -> paged::Result<String> {
+    String::from_utf8(bytes).map_err(|_| paged::StoreError::Corrupt("localStorage text"))
+}
+
+impl LocalDisk {
+    fn area(&self, origin: &str) -> paged::Result<PagedDb> {
+        storage::database(&self.owner, format!("local\0{origin}").as_bytes(), b"values")
+    }
+
+    fn open(path: &Path) -> paged::Result<(Self, Origins)> {
+        let owner = storage::profile(path.parent().unwrap_or(Path::new(".")))?;
+        let catalog = storage::database(&owner, b"local", b"origins")?;
+        let mut disk = Self { owner, catalog, known: HashSet::new() };
+        // Finish each origin before publishing the directory. Until the marker
+        // commits, replaying the immutable source is safe, even after a crash.
+        if disk.catalog.snapshot()?.app_header().app_version == 0 {
+            let origins = match fs::read_to_string(path) {
+                Ok(json) => parse(&json).ok_or(paged::StoreError::Corrupt("localStorage import"))?,
+                Err(e) if e.kind() == io::ErrorKind::NotFound => Origins::new(),
+                Err(e) => return Err(e.into()),
+            };
+            let mut index = disk.catalog.write()?;
+            for (origin, entries) in &origins {
+                disk.save(origin, None, entries)?;
+                index.put(origin.as_bytes(), b"")?;
+            }
+            index.set_app_header(paged::AppMetaHeader { app_version: 1, ..Default::default() })?;
+            index.commit(if origins.is_empty() && !path.try_exists()? { Durability::Relaxed } else { Durability::Strict })?;
+        }
+        if path.try_exists()? { fs::remove_file(path)?; }
+        let mut origins = Origins::new();
+        let index = disk.catalog.snapshot()?;
+        let mut cursor = index.scan(Unbounded, Unbounded, Direction::Next)?.keys_only();
+        while let Some((origin, _)) = cursor.next_row(&index)? {
+            let origin = text(origin)?;
+            let view = disk.area(&origin)?.snapshot()?;
+            let mut rows = view.scan(Unbounded, Unbounded, Direction::Next)?;
+            let mut entries = Entries::new();
+            while let Some((k, v)) = rows.next_row(&view)? { entries.insert(text(k)?, text(v)?); }
+            disk.known.insert(origin.clone());
+            if !entries.is_empty() { origins.insert(origin, entries); }
+        }
+        Ok((disk, origins))
+    }
+
+    fn save(&self, origin: &str, keys: Option<&HashSet<String>>, entries: &Entries) -> paged::Result<()> {
+        let db = self.area(origin)?;
+        let mut tx = db.write()?;
+        if let Some(keys) = keys {
+            for k in keys {
+                if !entries.contains_key(k) { tx.delete(k.as_bytes())?; }
+            }
+        } else {
+            let mut rows = tx.scan(Unbounded, Unbounded, Direction::Next)?.keys_only();
+            while let Some((k, _)) = rows.next_row(&tx)? { tx.delete(&k)?; }
+        }
+        for (k, v) in entries { tx.put(k.as_bytes(), v.as_bytes())?; }
+        tx.commit(Durability::Strict)?;
+        storage::maintain(&db);
+        Ok(())
+    }
+
+    fn flush(&mut self, data: &StorageData) -> io::Result<()> {
+        let (revision, areas) = {
+            let origins = data.origins.lock().unwrap_or_else(|e| e.into_inner());
+            let mut changes = data.changes.lock().unwrap_or_else(|e| e.into_inner());
+            let revision = data.revision.load(Ordering::Acquire);
+            if std::mem::take(&mut changes.rescan) {
+                for origin in origins.keys().chain(self.known.iter()) {
+                    changes.areas.insert(origin.clone(), None);
+                }
+            }
+            (revision, std::mem::take(&mut changes.areas))
+        };
+        let mut error = None;
+        for (origin, keys) in areas {
+            // A crash before publishing a new catalog row may leave an older
+            // unpublished database. Replace it in full on first publication.
+            let keys = keys.filter(|_| self.known.contains(&origin));
+            // Copy just the affected values. Readers never share a lock with I/O.
+            let (entries, empty) = {
+                let origins = data.origins.lock().unwrap_or_else(|e| e.into_inner());
+                let current = origins.get(&origin);
+                let entries = match (&keys, current) {
+                    (Some(keys), Some(map)) => keys.iter().filter_map(|k| map.get(k).map(|v| (k.clone(), v.clone()))).collect(),
+                    _ => current.cloned().unwrap_or_default(),
+                };
+                (entries, current.is_none_or(Entries::is_empty))
+            };
+            let result = (|| -> io::Result<()> {
+                if keys.is_none() && entries.iter().map(|(k, v)| k.len() + v.len()).sum::<usize>() > MAX_ORIGIN_PERSIST_BYTES {
+                    return Err(too_large());
+                }
+                self.save(&origin, keys.as_ref(), &entries).map_err(io::Error::other)?;
+                if self.known.contains(&origin) == empty {
+                    let mut tx = self.catalog.write().map_err(io::Error::other)?;
+                    if empty { tx.delete(origin.as_bytes()).map_err(io::Error::other)?; }
+                    else { tx.put(origin.as_bytes(), b"").map_err(io::Error::other)?; }
+                    tx.commit(Durability::Strict).map_err(io::Error::other)?;
+                    if empty { self.known.remove(&origin); } else { self.known.insert(origin.clone()); }
+                    storage::maintain(&self.catalog);
+                }
+                Ok(())
+            })();
+            if let Err(e) = result {
+                data.changes.lock().unwrap_or_else(|e| e.into_inner()).areas.insert(origin, None);
+                error = Some(e);
+            }
+        }
+        if let Some(e) = error { return Err(e); }
+        data.flushed.store(revision, Ordering::Release);
+        Ok(())
+    }
+}
+
 #[derive(Debug)]
 struct PersistSink {
     path: PathBuf,
-    io_lock: Mutex<()>,
-    flushed_rev: AtomicU64,
+    writer: DebouncedWriter,
 }
 
-/// Origin-scoped key/value storage shared across tabs in a profile.
-#[derive(Debug)]
-pub struct OriginStorage {
-    data: Mutex<Origins>,
-    revision: AtomicU64,
+#[derive(Debug, Default)]
+struct Profile {
+    data: Arc<StorageData>,
     persist: Option<PersistSink>,
 }
 
-impl Default for OriginStorage {
-    fn default() -> Self { Self::in_memory() }
+impl Drop for Profile {
+    fn drop(&mut self) {
+        let Some(sink) = &self.persist else { return };
+        // Shutdown retries any dirty revision left behind by a failed write.
+        if self.data.revision.load(Ordering::Acquire) != self.data.flushed.load(Ordering::Acquire) {
+            if let Err(e) = sink.writer.schedule() { eprintln!("localStorage: could not drain changes: {e}"); }
+        }
+    }
 }
 
-impl Drop for OriginStorage {
-    fn drop(&mut self) { let _ = self.flush_if_dirty(); }
+/// Origin-scoped key/value storage shared across tabs in a profile.
+#[derive(Debug, Default)]
+pub struct OriginStorage {
+    profile: Arc<Profile>,
 }
 
 impl OriginStorage {
     pub fn new() -> Self { Self::in_memory() }
 
-    pub fn in_memory() -> Self {
-        Self { data: Mutex::default(), revision: AtomicU64::new(0), persist: None }
-    }
+    pub fn in_memory() -> Self { Self::default() }
 
-    /// Missing, unreadable, oversized and corrupt profiles start empty.
+    pub fn profile(root: &Path) -> Self { Self::load_or_create(root.join("local_storage.json")) }
+
+    /// The legacy filename identifies the profile and is only read during import.
     pub fn load_or_create(path: PathBuf) -> Self {
-        let data = File::open(&path).ok().and_then(|file| {
-            if file.metadata().ok()?.len() > MAX_FILE_BYTES as u64 { return None; }
-            let mut json = String::new();
-            file.take(MAX_FILE_BYTES as u64 + 1).read_to_string(&mut json).ok()?;
-            parse(&json)
-        }).unwrap_or_default();
-        Self { data: Mutex::new(data), revision: AtomicU64::new(0),
-            persist: Some(PersistSink { path, io_lock: Mutex::new(()), flushed_rev: AtomicU64::new(0) }) }
+        static OPEN: LazyLock<Mutex<HashMap<PathBuf, Weak<Profile>>>> = LazyLock::new(Mutex::default);
+        let mut open = OPEN.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(profile) = open.get(&path).and_then(Weak::upgrade) { return Self { profile }; }
+        open.retain(|_, entry| entry.strong_count() > 0);
+        let (mut disk, origins) = match LocalDisk::open(&path) {
+            Ok((disk, origins)) => (Ok(disk), origins),
+            Err(e) => {
+                eprintln!("localStorage open failed: {e}");
+                (Err(e.to_string()), Origins::new())
+            }
+        };
+        let data = Arc::new(StorageData { origins: Mutex::new(origins), ..Default::default() });
+        let snapshot = data.clone();
+        let writer = DebouncedWriter::new("web-local-storage", move || {
+            disk.as_mut().map_err(|e| io::Error::other(e.clone()))?.flush(&snapshot)
+        });
+        let profile = Arc::new(Profile { data, persist: Some(PersistSink { path: path.clone(), writer }) });
+        open.insert(path, Arc::downgrade(&profile));
+        Self { profile }
     }
 
-    pub fn path(&self) -> Option<&Path> { self.persist.as_ref().map(|s| s.path.as_path()) }
-    pub fn lock(&self) -> LockResult<MutexGuard<'_, Origins>> { self.data.lock() }
+    pub(crate) fn fork(&self, parent: crate::StorageNamespace, child: crate::StorageNamespace) -> Self {
+        let prefix = |namespace| match namespace {
+            crate::StorageNamespace::Persistent(makepad_web_net::origin::ProfileTag(tag)) => format!("profile {tag:032x}\n"),
+            crate::StorageNamespace::Transient(id) => format!("transient {id:032x}\n"),
+        };
+        let (old, new) = (prefix(parent), prefix(child));
+        let copy = Self::in_memory();
+        *copy.lock().unwrap() = self.lock().unwrap().iter().filter_map(|(key, values)| {
+            let key = if let Some(area) = key.strip_prefix(&old) { format!("{new}{area}") }
+                else if key.starts_with("profile ") || key.starts_with("transient ") { return None }
+                else { key.clone() };
+            Some((key, values.clone()))
+        }).collect();
+        copy
+    }
+
+    pub fn path(&self) -> Option<&Path> { self.profile.persist.as_ref().map(|s| s.path.as_path()) }
+    pub fn lock(&self) -> LockResult<MutexGuard<'_, Origins>> { self.profile.data.origins.lock() }
+
+    pub(crate) fn access(&self, key: &str, op: StorageOp, quota: usize) -> Result<StorageValue, StorageError> {
+        self.access_from(key, op, quota, None)
+    }
+
+    pub(crate) fn observe(&self, key: &str, observer: &Arc<crate::storage_broker::StorageObserver>) {
+        let mut observers = self.profile.data.observers.lock().unwrap();
+        observers.retain(|_, list| {
+            list.retain(|weak| weak.strong_count() != 0);
+            !list.is_empty()
+        });
+        observers.entry(key.to_string()).or_default().push(Arc::downgrade(observer));
+    }
+
+    pub(crate) fn access_from(&self, key: &str, op: StorageOp, quota: usize,
+        source: Option<&Arc<crate::storage_broker::StorageObserver>>) -> Result<StorageValue, StorageError> {
+        let mut origins = self.lock().unwrap_or_else(|e| e.into_inner());
+        // Sample the previous value under the same lock as the mutation.
+        let change = source.and_then(|source| {
+            let (item, new) = match &op {
+                StorageOp::Set(k, v) => (Some(k.clone()), Some(v.clone())),
+                StorageOp::Remove(k) => (Some(k.clone()), None),
+                StorageOp::Clear => (None, None),
+                _ => return None,
+            };
+            let old = item.as_ref().and_then(|k| origins.get(key)?.get(k)).cloned();
+            Some((source, item, old, new))
+        });
+        let mut changes = self.profile.data.changes.lock().unwrap_or_else(|e| e.into_inner());
+        let mut bytes = changes.bytes.get(key).copied();
+        let persistent = self.profile.persist.is_some();
+        let quota = if persistent { quota.min(MAX_ORIGIN_PERSIST_BYTES) } else { quota };
+        let changed_key = match &op {
+            StorageOp::Set(k, _) | StorageOp::Remove(k) if persistent => Some(k.clone()),
+            _ => None,
+        };
+        let value = match origins.get_mut(key) {
+            Some(map) => op.apply(map, quota, &mut bytes)?,
+            None => {
+                let mut map = BTreeMap::new();
+                let result = op.apply(&mut map, quota, &mut bytes)?;
+                if !map.is_empty() { origins.insert(key.to_owned(), map); }
+                result
+            }
+        };
+        if matches!(value, StorageValue::Changed(true)) {
+            if origins.get(key).is_none_or(Entries::is_empty) {
+                origins.remove(key);
+                changes.bytes.remove(key);
+            } else if let Some(bytes) = bytes { changes.bytes.insert(key.to_owned(), bytes); }
+            if persistent {
+                if let Some(k) = changed_key {
+                    if let Some(keys) = changes.areas.entry(key.into()).or_insert_with(|| Some(HashSet::new())) {
+                        keys.insert(k);
+                    }
+                } else { changes.areas.insert(key.into(), None); }
+                if let Err(e) = self.changed() { eprintln!("localStorage: could not queue changes: {e}"); }
+            }
+        }
+        if let (StorageValue::Changed(true), Some((source, item, old, new))) = (&value, change) {
+            let mut wakes = Vec::new();
+            if let Some(list) = self.profile.data.observers.lock().unwrap().get(key) {
+                for peer in list.iter().filter_map(Weak::upgrade).filter(|p| !Arc::ptr_eq(p, source)) {
+                    let event = crate::SiteCommand::DeliverStorageEvent {
+                        tab_id: peer.wire, origin: source.origin.clone(), url: source.url.clone(),
+                        key: item.clone(), old_value: old.clone(), new_value: new.clone(),
+                    };
+                    if peer.tx.send(event).is_ok() { wakes.push(peer.wake.clone()); }
+                }
+            }
+            drop(changes);
+            drop(origins);
+            for wake in wakes { wake(); }
+        }
+        Ok(value)
+    }
+
+    fn changed(&self) -> io::Result<()> {
+        self.profile.data.revision.fetch_add(1, Ordering::Release);
+        self.flush_if_dirty()
+    }
 
     /// Call while holding the data lock after a mutation.
     pub fn mark_dirty(&self) {
-        if self.persist.is_some() { self.revision.fetch_add(1, Ordering::Release); }
+        if self.profile.persist.is_some() {
+            let mut changes = self.profile.data.changes.lock().unwrap_or_else(|e| e.into_inner());
+            changes.bytes.clear();
+            changes.rescan = true;
+            if let Err(e) = self.changed() { eprintln!("localStorage: could not queue changes: {e}"); }
+        }
     }
 
     pub fn is_dirty(&self) -> bool {
-        self.persist.as_ref().is_some_and(|s| s.flushed_rev.load(Ordering::Acquire) != self.revision.load(Ordering::Acquire))
+        let data = &self.profile.data;
+        data.flushed.load(Ordering::Acquire) != data.revision.load(Ordering::Acquire)
     }
 
-    /// A snapshot and its revision are taken under the same lock. Concurrent flushes may
-    /// finish in either order; only a newer revision may replace the file.
+    /// Queue the current revision without waiting for disk. The last owner drains the writer.
     pub fn flush_if_dirty(&self) -> io::Result<()> {
-        let Some(sink) = &self.persist else { return Ok(()) };
-        let (revision, json) = {
-            let origins = self.lock().unwrap_or_else(|e| e.into_inner());
-            let revision = self.revision.load(Ordering::Acquire);
-            if revision == sink.flushed_rev.load(Ordering::Acquire) { return Ok(()); }
-            match serialize(&origins) {
-                Ok(json) => (revision, json),
-                Err(err) => {
-                    // Advance flushed_rev so after_turn does not re-serialize on every frame;
-                    // the existing on-disk file stays intact until the next mutating change.
-                    sink.flushed_rev.store(revision, Ordering::Release);
-                    eprintln!("makepad-web-runtime: skipping localStorage flush: {err}");
-                    return Err(err);
-                }
-            }
-        };
-        let _io = sink.io_lock.lock().unwrap_or_else(|e| e.into_inner());
-        if revision <= sink.flushed_rev.load(Ordering::Acquire) { return Ok(()); }
-        if let Some(dir) = sink.path.parent().filter(|p| !p.as_os_str().is_empty()) { fs::create_dir_all(dir)?; }
-        let mut tmp = sink.path.as_os_str().to_os_string();
-        tmp.push(format!(".tmp.{}.{revision}", std::process::id()));
-        let tmp = PathBuf::from(tmp);
-        let mut options = OpenOptions::new();
-        options.write(true).create(true).truncate(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            options.mode(0o600);
+        if let Some(sink) = &self.profile.persist {
+            if self.is_dirty() { return sink.writer.schedule(); }
         }
-        let mut file = options.open(&tmp)?;
-        let written = file.write_all(json.as_bytes()).and_then(|()| file.sync_all());
-        drop(file);
-        if let Err(err) = written.and_then(|()| fs::rename(&tmp, &sink.path)) {
-            let _ = fs::remove_file(tmp);
-            return Err(err);
-        }
-        sink.flushed_rev.store(revision, Ordering::Release);
         Ok(())
     }
 
     pub fn clear_origin(&self, origin: &str) -> io::Result<bool> {
-        let changed = {
-            let mut origins = self.lock().unwrap_or_else(|e| e.into_inner());
-            let changed = origins.remove(origin).is_some_and(|entries| !entries.is_empty());
-            if changed { self.mark_dirty(); }
-            changed
-        };
-        self.flush_if_dirty()?;
+        let mut origins = self.lock().unwrap_or_else(|e| e.into_inner());
+        let changed = origins.remove(origin).is_some_and(|entries| !entries.is_empty());
+        let mut changes = self.profile.data.changes.lock().unwrap_or_else(|e| e.into_inner());
+        changes.bytes.remove(origin);
+        if changed && self.profile.persist.is_some() {
+            changes.areas.insert(origin.into(), None);
+            self.changed()?;
+        }
         Ok(changed)
     }
 
-    /// A bounded version-1 document. An unrepresentable in-memory profile yields an
-    /// empty document here; flushing it instead returns an error and preserves the disk copy.
+    /// Version-1 export for embedders. The persistence worker never calls it.
     pub fn to_persistent_json(&self) -> String {
-        serialize(&self.lock().unwrap_or_else(|e| e.into_inner())).unwrap_or_else(|_| EMPTY_JSON.into())
+        let mut out = String::from(r#"{"version":1,"origins":{"#);
+        for (i, (origin, entries)) in self.lock().unwrap_or_else(|e| e.into_inner()).iter().enumerate() {
+            if i > 0 { out.push(','); }
+            quote(&mut out, origin, usize::MAX).unwrap();
+            out.push_str(":{");
+            for (j, (key, value)) in entries.iter().enumerate() {
+                if j > 0 { out.push(','); }
+                quote(&mut out, key, usize::MAX).unwrap();
+                out.push(':');
+                quote(&mut out, value, usize::MAX).unwrap();
+            }
+            out.push('}');
+        }
+        out.push_str("}}");
+        out
     }
 
     pub fn from_persistent_json(json: &str) -> Origins { parse(json).unwrap_or_default() }
 }
 
-fn too_large() -> io::Error { io::Error::new(io::ErrorKind::InvalidData, "origin storage exceeds persistence limits") }
+fn too_large() -> io::Error { io::Error::new(io::ErrorKind::InvalidData, "storage quota exceeded") }
 
-fn serialize(origins: &Origins) -> io::Result<String> {
-    let mut sorted = BTreeMap::new();
-    for (origin, entries) in origins.iter().filter(|(_, entries)| !entries.is_empty()) {
-        if sorted.len() == MAX_PERSIST_ORIGINS { return Err(too_large()); }
-        sorted.insert(origin, entries);
-    }
-    let mut total = 0usize;
-    let mut out = String::from(r#"{"version":1,"origins":{"#);
-    for (i, (origin, entries)) in sorted.into_iter().enumerate() {
-        let bytes: usize = entries.iter().map(|(k, v)| k.len() + v.len()).sum();
-        total = total.saturating_add(origin.len()).saturating_add(bytes);
-        if bytes > MAX_ORIGIN_PERSIST_BYTES || total > MAX_TOTAL_PERSIST_BYTES { return Err(too_large()); }
-        if i > 0 { out.push(','); }
-        quote(&mut out, origin)?;
-        out.push_str(":{");
-        for (j, (key, value)) in entries.iter().enumerate() {
-            if j > 0 { out.push(','); }
-            quote(&mut out, key)?;
-            out.push(':');
-            quote(&mut out, value)?;
-        }
-        out.push('}');
-    }
-    out.push_str("}}");
-    if out.len() > MAX_FILE_BYTES { return Err(too_large()); }
-    Ok(out)
-}
-
-fn quote(out: &mut String, s: &str) -> io::Result<()> {
+pub(crate) fn quote(out: &mut String, s: &str, limit: usize) -> io::Result<()> {
     out.push('"');
     let hex = b"0123456789abcdef";
     for ch in s.chars() {
@@ -179,17 +485,17 @@ fn quote(out: &mut String, s: &str) -> io::Result<()> {
             }
             c => out.push(c),
         }
-        if out.len() > MAX_FILE_BYTES { return Err(too_large()); }
+        if out.len() > limit { return Err(too_large()); }
     }
     out.push('"');
     Ok(())
 }
 
-// The version-1 grammar has exactly three object levels. Unexpected containers are
-// rejected at their opening token, so untrusted input never controls recursion depth.
-struct Reader<'a>(&'a str);
+// Both profile grammars reject unexpected containers at their opening token,
+// so untrusted input never controls recursion depth.
+pub(crate) struct Reader<'a>(pub(crate) &'a str);
 impl Reader<'_> {
-    fn token(&mut self, token: char) -> bool {
+    pub(crate) fn token(&mut self, token: char) -> bool {
         self.0 = self.0.trim_start_matches([' ', '\n', '\r', '\t']);
         if let Some(rest) = self.0.strip_prefix(token) { self.0 = rest; true } else { false }
     }
@@ -202,7 +508,7 @@ impl Reader<'_> {
         Some(n)
     }
 
-    fn string(&mut self) -> Option<String> {
+    pub(crate) fn string(&mut self) -> Option<String> {
         if !self.token('"') { return None; }
         let mut out = String::new();
         loop {
@@ -234,7 +540,7 @@ impl Reader<'_> {
         }
     }
 
-    fn object(&mut self, mut member: impl FnMut(&mut Self, String) -> Option<()>) -> Option<()> {
+    pub(crate) fn object(&mut self, mut member: impl FnMut(&mut Self, String) -> Option<()>) -> Option<()> {
         if !self.token('{') { return None; }
         if self.token('}') { return Some(()); }
         loop {
@@ -248,23 +554,10 @@ impl Reader<'_> {
 
     fn origins(&mut self) -> Option<Origins> {
         let mut origins = Origins::new();
-        let mut total = 0;
         self.object(|r, origin| {
-            if origins.len() == MAX_PERSIST_ORIGINS || origins.contains_key(&origin) { return None; }
             let mut entries = Entries::new();
-            let mut bytes = 0;
-            total += origin.len();
-            if total > MAX_TOTAL_PERSIST_BYTES { return None; }
-            r.object(|r, key| {
-                let value = r.string()?;
-                let size = key.len() + value.len();
-                bytes += size;
-                total += size;
-                if bytes > MAX_ORIGIN_PERSIST_BYTES || total > MAX_TOTAL_PERSIST_BYTES || entries.insert(key, value).is_some() { return None; }
-                Some(())
-            })?;
-            origins.insert(origin, entries);
-            Some(())
+            r.object(|r, key| entries.insert(key, r.string()?).is_none().then_some(()))?;
+            origins.insert(origin, entries).is_none().then_some(())
         })?;
         origins.retain(|_, entries| !entries.is_empty());
         Some(origins)
@@ -272,7 +565,6 @@ impl Reader<'_> {
 }
 
 fn parse(json: &str) -> Option<Origins> {
-    if json.len() > MAX_FILE_BYTES { return None; }
     let mut reader = Reader(json);
     let mut version = false;
     let mut origins = None;
@@ -308,37 +600,142 @@ mod tests {
         store.lock().unwrap().entry("https://a.test".into()).or_default().insert(key.into(), value.into());
         store.mark_dirty();
         store.flush_if_dirty().unwrap();
+        store.profile.persist.as_ref().unwrap().writer.flush().unwrap();
         assert!(!store.is_dirty());
-        let json = fs::read_to_string(&path).unwrap();
+        let json = store.to_persistent_json();
+        drop(store);
         assert!(json.contains(r"\u0000") && json.contains(r"\u007f"));
         assert_eq!(OriginStorage::load_or_create(path.clone()).lock().unwrap()["https://a.test"][key], value);
         assert_eq!(OriginStorage::from_persistent_json(&json.replace('🚀', r"\uD83D\uDE80"))["https://a.test"][key], value);
-        assert_eq!(fs::read_dir(path.parent().unwrap()).unwrap().count(), 1, "only the completed snapshot remains");
+        assert!(!path.exists());
+        let root = path.parent().unwrap();
+        assert!(fs::read_dir(root).unwrap().all(|e| !e.unwrap().file_name().to_string_lossy().contains("~write")));
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            assert_eq!(fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
+            assert_eq!(fs::metadata(root.join("lock")).unwrap().permissions().mode() & 0o777, 0o600);
         }
         fs::remove_dir_all(path.parent().unwrap()).unwrap();
     }
 
     #[test]
-    fn origin_storage_corrupt_truncated_and_oversized_files_start_empty() {
+    fn origin_storage_invalid_import_is_preserved_and_quota_rejection_is_local() {
         let path = test_path("corrupt");
         for bad in [r#"{"version":1,"origins":{"a":{"k":"v"}"#, r#"{"version":2,"origins":{"a":{"k":"v"}}}"#,
             r#"{"version":1,"origins":{"a":{"k":"\uD800"}}}"#, r#"{"version":1,"origins":{"a":{"k":2}}}"#] {
             fs::write(&path, bad).unwrap();
             assert!(OriginStorage::load_or_create(path.clone()).lock().unwrap().is_empty(), "{bad}");
         }
-        File::create(&path).unwrap().set_len(MAX_FILE_BYTES as u64 + 1).unwrap();
+        let json = r#"{"version":1,"origins":{"old":{"k":"legacy"}}}"#;
+        fs::write(&path, json).unwrap();
         let store = OriginStorage::load_or_create(path.clone());
-        assert!(store.lock().unwrap().is_empty());
-        fs::write(&path, EMPTY_JSON).unwrap();
+        assert_eq!(store.lock().unwrap()["old"]["k"], "legacy");
+        assert!(!path.exists());
+        store.clear_origin("old").unwrap();
         store.lock().unwrap().entry("a".into()).or_default().insert("k".into(), "x".repeat(MAX_ORIGIN_PERSIST_BYTES));
         store.mark_dirty();
-        assert!(store.flush_if_dirty().is_err());
-        assert_eq!(fs::read_to_string(&path).unwrap(), EMPTY_JSON, "a rejected snapshot preserves the file");
+        store.flush_if_dirty().unwrap();
+        assert!(store.profile.persist.as_ref().unwrap().writer.flush().is_err());
+        assert!(!path.exists());
+        store.lock().unwrap().entry("b".into()).or_default().insert("k".into(), "still writable".into());
+        store.mark_dirty();
         drop(store);
+        fs::write(&path, json).unwrap(); // crash between publication and legacy cleanup
+        let reopened = OriginStorage::load_or_create(path.clone());
+        let kept = reopened.lock().unwrap();
+        assert!(!kept.contains_key("old"));
+        assert_eq!(kept["b"]["k"], "still writable");
+        assert!(!kept.contains_key("a"));
+        drop(kept);
+        drop(reopened);
+        fs::remove_dir_all(path.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn pending_writes_coalesce_while_disk_is_busy_and_drain_on_drop() {
+        let (start, started) = sync_channel(1);
+        let (release, resume) = sync_channel(1);
+        let writes = Arc::new(AtomicU64::new(0));
+        let count = writes.clone();
+        let writer = DebouncedWriter::new("web-storage-test", move || {
+            if count.fetch_add(1, Ordering::Relaxed) == 0 {
+                start.send(thread::current().id()).unwrap();
+                resume.recv_timeout(Duration::from_millis(500)).unwrap();
+            }
+            Ok(())
+        });
+        writer.schedule().unwrap();
+        assert_ne!(started.recv_timeout(Duration::from_millis(500)).unwrap(), thread::current().id());
+        for _ in 0..1000 { writer.schedule().unwrap(); }
+        release.send(()).unwrap();
+        drop(writer);
+        assert_eq!(writes.load(Ordering::Relaxed), 2);
+    }
+
+    #[test]
+    fn origin_storage_shares_unflushed_revisions_and_restarts_above_40_mib() {
+        let path = test_path("multi-origin");
+        let store = OriginStorage::load_or_create(path.clone());
+        let other = OriginStorage::load_or_create(path.clone());
+        assert_eq!(other.access("new", StorageOp::Set("k".into(), "v".into()), 1), Err(StorageError::Quota));
+        let mut written_entries = 0;
+        let mut total_bytes = 0;
+        let value = |n, k| format!("{n}-{k}-{}", "x".repeat(35 * 1024));
+        for n in 0..600 {
+            let origin = format!("https://site{n}.test");
+            for k in ["first", "second"] {
+                let v = value(n, k);
+                total_bytes += v.len();
+                assert_eq!(store.access(&origin, StorageOp::Set(k.into(), v.clone()), MAX_ORIGIN_PERSIST_BYTES),
+                    Ok(StorageValue::Changed(true)), "quota error while writing {origin} {k}");
+                assert_eq!(other.access(&origin, StorageOp::Get(k.into()), MAX_ORIGIN_PERSIST_BYTES), Ok(StorageValue::Text(Some(v))));
+                written_entries += 1;
+            }
+        }
+        store.profile.persist.as_ref().unwrap().writer.flush().unwrap();
+        drop((store, other));
+        let reopened = OriginStorage::load_or_create(path.clone());
+        let mut verified_entries = 0;
+        {
+            let map = reopened.lock().unwrap();
+            assert_eq!(map.len(), 600);
+            for n in 0..600 {
+                let entries = &map[&format!("https://site{n}.test")];
+                assert_eq!(entries.len(), 2);
+                for k in ["first", "second"] {
+                    assert_eq!(entries[k], value(n, k));
+                    verified_entries += 1;
+                }
+            }
+        }
+        assert!(verified_entries == written_entries && total_bytes >= 40 * 1024 * 1024);
+        drop(reopened);
+        fs::remove_dir_all(path.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn origin_storage_delete_and_clear_do_not_replay_stale_keys() {
+        let path = test_path("clear");
+        // Simulate a crash after a first write, before the catalog commit.
+        let (disk, _) = LocalDisk::open(&path).unwrap();
+        disk.save("origin", None, &Entries::from([("unpublished".into(), "stale".into())])).unwrap();
+        drop(disk);
+        let store = OriginStorage::load_or_create(path.clone());
+        for key in ["", "b", "c"] {
+            store.access("origin", StorageOp::Set(key.into(), "v".into()), 100).unwrap();
+        }
+        store.profile.persist.as_ref().unwrap().writer.flush().unwrap();
+        drop(store);
+        let store = OriginStorage::load_or_create(path.clone());
+        assert_eq!(store.lock().unwrap()["origin"].len(), 3);
+        store.access("origin", StorageOp::Remove("b".into()), 100).unwrap();
+        store.profile.persist.as_ref().unwrap().writer.flush().unwrap();
+        store.access("origin", StorageOp::Clear, 100).unwrap();
+        store.access("origin", StorageOp::Set("new".into(), "value".into()), 100).unwrap();
+        drop(store);
+        let reopened = OriginStorage::load_or_create(path.clone());
+        assert_eq!(reopened.lock().unwrap()["origin"], Entries::from([("new".into(), "value".into())]));
+        drop(reopened);
         fs::remove_dir_all(path.parent().unwrap()).unwrap();
     }
 

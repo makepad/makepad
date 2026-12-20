@@ -127,7 +127,7 @@ fn find_sticky_cb(tree: &PaintableTree, mut parent: usize) -> usize {
     loop {
         let p = &tree.nodes[parent];
         let skip_inline = p.content == PaintContent::Inline;
-        let skip_anon_wrapper = (p.id.is_none() || p.is_ib_wrapper)
+        let skip_anon_wrapper = (p.id.is_none() || p.is_ib_wrapper())
             && p.content == PaintContent::Box
             && p.style.box_style.display == Display::Block
             && matches!(
@@ -196,7 +196,7 @@ fn build_root_clamp(tree: &PaintableTree, index: usize, parent: usize) -> Sticky
     let (x0, y0) = (raw.x + sticky_margin(&bm.left, cb_w), raw.y + sticky_margin(&bm.top, cb_w));
     let (x1, y1) = (raw.right() - sticky_margin(&bm.right, cb_w), raw.bottom() - sticky_margin(&bm.bottom, cb_w));
     let port_size = tree.viewport;
-    let inset = &n.style.box_style.inset;
+    let inset = &n.style.box_style.pos.inset;
     let ws = cb.style.inherited.writing_space();
     let b = n.border_box;
     StickyClamp {
@@ -215,30 +215,65 @@ fn build_root_clamp(tree: &PaintableTree, index: usize, parent: usize) -> Sticky
     }
 }
 
-fn axis_dep(tree: &PaintableTree, index: usize, parent: usize, vertical: bool) -> AxisDep {
-    let inset = &tree.nodes[index].style.box_style.inset;
-    let (before, after) = if vertical { (&inset.top, &inset.bottom) } else { (&inset.left, &inset.right) };
-    if before.resolve(0.0).is_none() && after.resolve(0.0).is_none() {
-        return AxisDep::Constant;
-    }
+/// What scrolls a sticky box on one axis.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Port {
+    /// The root viewport.
+    Viewport,
+    /// A nested scroll container, by output index.
+    Scroller(usize),
+    /// A viewport-fixed ancestor: the box sticks within the viewport, which it does not scroll with.
+    Pinned,
+}
+
+/// Walks up from `parent` to the nearest scrollport on one axis. Returns that port and the
+/// sticky ancestors met on the way, nearest first.
+fn axis_chain(tree: &PaintableTree, parent: usize, vertical: bool) -> (Port, Vec<usize>) {
+    let mut ancestors = Vec::new();
     let mut ancestor = Some(parent);
-    let mut saw_sticky = false;
     while let Some(i) = ancestor {
         let a = &tree.nodes[i];
         let bs = &a.style.box_style;
         let ov = if vertical { bs.overflow_y } else { bs.overflow_x };
         if i != 0 && axis_is_scrollport(ov) {
-            return AxisDep::Constant;
+            return (Port::Scroller(i), ancestors);
         }
         if tree.is_viewport_fixed(i) {
-            return AxisDep::Constant;
+            return (Port::Pinned, ancestors);
         }
         if bs.position == Position::Sticky && a.parent.is_some() {
-            saw_sticky = true;
+            ancestors.push(i);
         }
         ancestor = a.parent;
     }
-    if saw_sticky { AxisDep::Complex } else { AxisDep::RootViewport }
+    (Port::Viewport, ancestors)
+}
+
+/// The scrollport's start and extent on one axis, at its current scroll position.
+fn port_span(tree: &PaintableTree, port: Port, vertical: bool) -> (f32, f32) {
+    let pick = |r: Rect| if vertical { (r.y, r.height) } else { (r.x, r.width) };
+    match port {
+        Port::Viewport => pick(Rect::new(tree.viewport_scroll.x, tree.viewport_scroll.y, tree.viewport.width, tree.viewport.height)),
+        Port::Pinned => pick(Rect::new(0.0, 0.0, tree.viewport.width, tree.viewport.height)),
+        Port::Scroller(i) => pick(shift(tree.nodes[i].content_box, tree.nodes[i].scroll_offset)),
+    }
+}
+
+fn has_axis_inset(n: &PaintNode, vertical: bool) -> bool {
+    let inset = &n.style.box_style.pos.inset;
+    let (before, after) = if vertical { (&inset.top, &inset.bottom) } else { (&inset.left, &inset.right) };
+    before.resolve(0.0).is_some() || after.resolve(0.0).is_some()
+}
+
+fn axis_dep(tree: &PaintableTree, index: usize, parent: usize, vertical: bool) -> AxisDep {
+    if !has_axis_inset(&tree.nodes[index], vertical) {
+        return AxisDep::Constant;
+    }
+    match axis_chain(tree, parent, vertical) {
+        (Port::Viewport, ancestors) if ancestors.is_empty() => AxisDep::RootViewport,
+        (Port::Viewport, _) => AxisDep::Complex,
+        _ => AxisDep::Constant,
+    }
 }
 
 pub(crate) fn sticky_scroll_dep(tree: &PaintableTree, index: usize) -> StickyScrollDep {
@@ -287,40 +322,25 @@ fn scrollport_containing(cb: &crate::paintable::PaintNode) -> Rect {
     Rect::new(x, y, (r - x).max(0.0), (bot - y).max(0.0))
 }
 
+/// The rectangle sticky box `index` stays inside, in document coordinates, before its
+/// margins come off: its table for a table part, else its containing block's content box,
+/// or the scrolled content of the scrollport when that is the containing block.
+fn raw_containing(tree: &PaintableTree, index: usize, cbi: usize, scrollport: Option<usize>) -> (Rect, Option<usize>) {
+    let table = sticky_table(tree, &tree.nodes[index], cbi);
+    let rect = match table {
+        Some(t) => tree.nodes[t].border_box,
+        None if Some(cbi) == scrollport => scrollport_containing(&tree.nodes[cbi]),
+        None => tree.nodes[cbi].content_box,
+    };
+    (rect, table)
+}
+
 fn sticky_offset_axis(tree: &PaintableTree, index: usize, vertical: bool) -> f32 {
     let n = &tree.nodes[index];
     let Some(parent) = n.parent else { return 0.0 };
-    let (mut port_start, mut port_extent) = if vertical {
-        (tree.viewport_scroll.y, tree.viewport.height)
-    } else {
-        (tree.viewport_scroll.x, tree.viewport.width)
-    };
-    let mut scrollport = None;
-    let mut ancestors = Vec::new();
-    let mut ancestor = Some(parent);
-    while let Some(i) = ancestor {
-        let a = &tree.nodes[i];
-        let bs = &a.style.box_style;
-        let ov = if vertical { bs.overflow_y } else { bs.overflow_x };
-        if i != 0 && axis_is_scrollport(ov) {
-            let shifted = shift(a.content_box, a.scroll_offset);
-            (port_start, port_extent) = if vertical {
-                (shifted.y, shifted.height)
-            } else {
-                (shifted.x, shifted.width)
-            };
-            scrollport = Some(i);
-            break;
-        }
-        if tree.is_viewport_fixed(i) {
-            port_start = 0.0;
-            break;
-        }
-        if bs.position == Position::Sticky && a.parent.is_some() {
-            ancestors.push(i);
-        }
-        ancestor = a.parent;
-    }
+    let (port, ancestors) = axis_chain(tree, parent, vertical);
+    let (port_start, port_extent) = port_span(tree, port, vertical);
+    let scrollport = match port { Port::Scroller(i) => Some(i), _ => None };
 
     let mut carried = 0.0f32;
     let mut offset = 0.0f32;
@@ -330,36 +350,18 @@ fn sticky_offset_axis(tree: &PaintableTree, index: usize, vertical: bool) -> f32
         let n = &tree.nodes[i];
         let parent = find_sticky_cb(tree, n.parent.unwrap());
         let cb = &tree.nodes[parent];
-        let table = sticky_table(tree, n, parent);
+        let (raw, table) = raw_containing(tree, i, parent, scrollport);
         let shared_cb = table.or(Some(parent));
-        let same_cb = previous_cb == shared_cb;
-        if !same_cb {
+        if previous_cb != shared_cb {
             cb_origin = carried;
         }
-        let containing = if let Some(t) = table {
-            let r = tree.nodes[t].border_box;
-            if vertical {
-                (r.y + cb_origin - carried, r.bottom() + cb_origin - carried)
-            } else {
-                (r.x + cb_origin - carried, r.right() + cb_origin - carried)
-            }
-        } else {
-            let raw = if Some(parent) == scrollport {
-                scrollport_containing(cb)
-            } else {
-                cb.content_box
-            };
-            let delta = if same_cb { cb_origin - carried } else { 0.0 };
-            if vertical {
-                (raw.y + delta, raw.bottom() + delta)
-            } else {
-                (raw.x + delta, raw.right() + delta)
-            }
-        };
         previous_cb = shared_cb;
+        // A containing block shared with an outer sticky box stays put while that box moves.
+        let delta = cb_origin - carried;
+        let containing = if vertical { (raw.y + delta, raw.bottom() + delta) } else { (raw.x + delta, raw.right() + delta) };
         let (b, bm, cb_w) = (n.border_box, &n.style.box_style.margin, sticky_margin_basis(cb));
         let m = |v: &makepad_web_css::LengthOrAuto| sticky_margin(v, cb_w);
-        let inset = &n.style.box_style.inset;
+        let inset = &n.style.box_style.pos.inset;
         let reversed = start_at_max(cb.style.inherited.writing_space(), !vertical);
         offset = if vertical {
             let (mt, mb) = (m(&bm.top), m(&bm.bottom));
@@ -391,6 +393,105 @@ fn sticky_offset_axis(tree: &PaintableTree, index: usize, vertical: bool) -> f32
         carried += offset;
     }
     offset
+}
+
+/// A sticky box's clamp as a compositor evaluates it while its scrollports move, in
+/// document coordinates. The box's space already carries the displacement of `sticky_parent`
+/// and of that box's own sticky ancestors.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct StickyAxes {
+    /// What scrolls the box on each axis (x, y); `None` leaves the axis at `const_offset`.
+    pub ports: [Option<Port>; 2],
+    pub natural_rect: Rect,
+    /// Where the box stays on each axis, `[start, end]`, margins already off.
+    pub containing: [[f32; 2]; 2],
+    pub insets: StickyInsets,
+    pub sticky_parent: Option<usize>,
+    /// The offset of an axis no port moves.
+    pub const_offset: Point,
+    /// The clamp depends on more than the ports and the parent's displacement: an outer
+    /// sticky box moves inside the same containing block, or an anchored ancestor follows
+    /// another scroller. Such a box keeps its current offset until the next layout.
+    pub held: bool,
+}
+
+/// The compositor's view of sticky box `index`; `None` when it is not sticky.
+pub(crate) fn sticky_axes(tree: &PaintableTree, index: usize) -> Option<StickyAxes> {
+    let n = &tree.nodes[index];
+    let parent = n.parent?;
+    if n.style.box_style.position != Position::Sticky {
+        return None;
+    }
+    let cbi = find_sticky_cb(tree, parent);
+    let cb = &tree.nodes[cbi];
+    let ws = cb.style.inherited.writing_space();
+    let (bm, cb_w) = (&n.style.box_style.margin, sticky_margin_basis(cb));
+    let m = |v: &makepad_web_css::LengthOrAuto| sticky_margin(v, cb_w);
+    let inset = &n.style.box_style.pos.inset;
+    let mut axes = StickyAxes {
+        ports: [None; 2],
+        natural_rect: n.border_box,
+        containing: [[n.border_box.x, n.border_box.right()], [n.border_box.y, n.border_box.bottom()]],
+        insets: StickyInsets { end_wins_x: start_at_max(ws, true), end_wins_y: start_at_max(ws, false), ..Default::default() },
+        sticky_parent: None,
+        const_offset: Point::ZERO,
+        held: false,
+    };
+    let mut parents = [None; 2];
+    for vertical in [false, true] {
+        let axis = usize::from(vertical);
+        if !has_axis_inset(n, vertical) {
+            continue;
+        }
+        let (port, ancestors) = axis_chain(tree, parent, vertical);
+        let scrollport = match port {
+            Port::Pinned => {
+                let offset = sticky_offset_axis(tree, index, vertical);
+                if vertical { axes.const_offset.y = offset } else { axes.const_offset.x = offset }
+                continue;
+            }
+            Port::Scroller(i) => Some(i),
+            Port::Viewport => None,
+        };
+        let (_, extent) = port_span(tree, port, vertical);
+        let (raw, _) = raw_containing(tree, index, cbi, scrollport);
+        axes.ports[axis] = Some(port);
+        if vertical {
+            axes.containing[1] = [raw.y + m(&bm.top), raw.bottom() - m(&bm.bottom)];
+            axes.insets.top = inset.top.resolve(extent);
+            axes.insets.bottom = inset.bottom.resolve(extent);
+        } else {
+            axes.containing[0] = [raw.x + m(&bm.left), raw.right() - m(&bm.right)];
+            axes.insets.left = inset.left.resolve(extent);
+            axes.insets.right = inset.right.resolve(extent);
+        }
+        if let Some(&nearest) = ancestors.first() {
+            parents[axis] = Some(nearest);
+            // The containing block must move with the outer sticky box, and that box must
+            // itself be compositional.
+            let moves_with = std::iter::successors(Some(cbi), |&a| tree.nodes[a].parent)
+                .take_while(|&a| Some(a) != scrollport)
+                .any(|a| a == nearest);
+            let outer_held = sticky_axes(tree, nearest).is_none_or(|outer| outer.held);
+            axes.held |= !moves_with || outer_held;
+        }
+        // An anchored ancestor that follows another scroller moves this box's space too.
+        axes.held |= std::iter::successors(Some(parent), |&a| tree.nodes[a].parent)
+            .take_while(|&a| Some(a) != scrollport)
+            .any(|a| tree.nodes[a].anchor_scroll().is_some_and(|s| s.reads.iter().any(|r| *r != crate::AnchorReads::No)));
+    }
+    match parents {
+        [Some(x), Some(y)] if x != y => axes.held = true,
+        [x, y] => axes.sticky_parent = x.or(y),
+    }
+    Some(axes)
+}
+
+/// One axis of a sticky clamp: the box spans `natural` (start, size), its scrollport
+/// `port` (start, extent) moved back by what outer sticky boxes carry, and it stays within
+/// `containing`.
+pub(crate) fn sticky_axis_offset(natural: [f32; 2], port: [f32; 2], containing: [f32; 2], insets: [Option<f32>; 2], end_wins: bool) -> f32 {
+    clamp_axis(natural[0], natural[1], port[0], port[1], containing[0], containing[1], insets[0], insets[1], end_wins)
 }
 
 pub(crate) fn sticky_offset(tree: &PaintableTree, index: usize) -> Point {
@@ -425,8 +526,9 @@ mod tests {
     fn sticky(id: u32, top: f32, children: Vec<LayoutInputNode>) -> LayoutInputNode {
         let mut node = element(id, "div", Display::Block, 100.0, children);
         if let LayoutInputNode::Element { style, .. } = &mut node {
+            let style = Arc::make_mut(style);
             style.box_style.position = Position::Sticky;
-            style.box_style.inset.top = LengthOrAuto::px(top);
+            style.box_style.pos_mut().inset.top = LengthOrAuto::px(top);
             style.box_style.width = LengthOrAuto::px(80.0);
         }
         node
@@ -437,6 +539,7 @@ mod tests {
         let port = |id, x, y, children| {
             let mut node = element(id, "div", Display::Block, 800.0, children);
             if let LayoutInputNode::Element { style, .. } = &mut node {
+                let style = Arc::make_mut(style);
                 style.box_style.overflow_x = x;
                 style.box_style.overflow_y = y;
             }
@@ -444,15 +547,17 @@ mod tests {
         };
         let mut th = element(13, "th", Display::TableCell, 60.0, vec![]);
         if let LayoutInputNode::Element { style, .. } = &mut th {
+            let style = Arc::make_mut(style);
             style.box_style.position = Position::Sticky;
-            style.box_style.inset.top = LengthOrAuto::px(50.0);
+            style.box_style.pos_mut().inset.top = LengthOrAuto::px(50.0);
         }
         let row = element(12, "tr", Display::TableRow, 60.0, vec![th]);
         let head = element(11, "thead", Display::TableHeaderGroup, 60.0, vec![row]);
         let table = element(10, "table", Display::Table, 300.0, vec![head]);
         let mut mixed = sticky(21, 20.0, vec![]);
         if let LayoutInputNode::Element { style, .. } = &mut mixed {
-            style.box_style.inset.left = LengthOrAuto::px(10.0);
+            let style = Arc::make_mut(style);
+            style.box_style.pos_mut().inset.left = LengthOrAuto::px(10.0);
         }
         let root = element(1, "div", Display::Block, 12000.0, vec![
             port(2, Overflow::Hidden, Overflow::Auto, vec![sticky(3, 62.0, vec![sticky(4, 8.0, vec![])])]),
@@ -506,8 +611,8 @@ mod tests {
             cb.pos = Point::new(-200., if negative_y { -120. } else { 0. });
             cb.size = Size::new(300., 200.);
             style.box_style.position = Position::Sticky;
-            style.box_style.inset.right = LengthOrAuto::px(0.);
-            style.box_style.inset.bottom = LengthOrAuto::px(0.);
+            style.box_style.pos_mut().inset.right = LengthOrAuto::px(0.);
+            style.box_style.pos_mut().inset.bottom = LengthOrAuto::px(0.);
             let mut item = Frag::bare(Some(LayoutNodeId(2)), 2, Arc::new(style));
             item.pos = Point::new(280., if negative_y { 180. } else { 60. });
             item.size = Size::new(20., 20.);
@@ -559,10 +664,10 @@ mod tests {
             if rtl {
                 bs.width = LengthOrAuto::px(80.);
                 bs.height = LengthOrAuto::px(80.);
-                bs.inset.right = LengthOrAuto::px(0.0);
-                bs.inset.bottom = LengthOrAuto::px(0.0);
+                bs.pos_mut().inset.right = LengthOrAuto::px(0.0);
+                bs.pos_mut().inset.bottom = LengthOrAuto::px(0.0);
             } else {
-                bs.inset.top = LengthOrAuto::px(10.0);
+                bs.pos_mut().inset.top = LengthOrAuto::px(10.0);
             }
             let child = LayoutInputNode::element(2, "div", child, vec![]);
             let port = LayoutInputNode::element(1, "div", port, vec![child]);

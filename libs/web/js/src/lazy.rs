@@ -1,23 +1,10 @@
-//! Lazy inner-function compilation (DOD-10).
-//!
-//! The parse-time compile of a script, module or eval still compiles every
-//! function in it: every early error (parser and compiler alike) fires before
-//! anything runs, and every enclosing function learns exactly which of its
-//! bindings a closure captures. An inner function that qualifies then keeps
-//! only a stub (`FunctionBytecode` with no `ops`): its call metadata, its
-//! exact `upvalue_descs`, its children and a `LazyBody` saying how to parse
-//! and compile its body again on its first call (`Vm::compile_lazy`).
-//!
-//! The deferred compile reads the function's own source span again, seeds
-//! its scope with the upvalue names the eager compile resolved (so every
-//! name binds where it did), and does not compile its children: it replays
-//! their recorded captures against its own scopes and reuses their ids. Each
-//! function body is so compiled at most twice: once at parse time, once on
-//! its first call.
+//! A cold function keeps its validated header and lexical dependencies.
+//! Its first call parses its own source, seeks past validated children and
+//! installs code in the original slot, shared by all of its closures.
 
 use crate::atom::{Atom, AtomTable};
 use crate::bytecode::{BindingKind, FunctionBytecode};
-use crate::error::{ErrorKind, JsException, JsResult};
+use crate::error::{ErrorKind, JsResult};
 use crate::gc::GcHeap;
 use crate::value::FuncId;
 use crate::vm::Vm;
@@ -46,6 +33,8 @@ pub const LP_NO_IN: u8 = 1 << 2;
 pub const LP_MODULE: u8 = 1 << 3;
 /// Not an arrow: `FuncNode::name` is `Some` (`FunctionBytecode::name`).
 pub const LP_OWN_NAME: u8 = 1 << 4;
+/// The source is available to the compiler only, including after a reparse.
+pub(crate) const LP_HIDDEN_SOURCE: u8 = 1 << 5;
 
 /// A named function expression's own name binding (`Compiler::closure`).
 pub const LC_SELF_BINDING: u8 = 1 << 0;
@@ -54,35 +43,52 @@ pub const LC_ALLOW_SUPER_CALL: u8 = 1 << 2;
 pub const LC_CLASS_INITIALIZER: u8 = 1 << 3;
 
 /// A function's upvalue names and binding kinds, in `upvalue_descs` order.
-pub type Seed = Rc<[(Atom, BindingKind)]>;
+pub type Seed = Box<[(Atom, BindingKind)]>;
 
-/// What the deferred compile of a function needs about one direct child.
-pub struct LazyKid {
-    pub seed: Seed,
-    /// The child's source span start (`u32::MAX`: none), to check that the
-    /// compile meets its children in the same order.
-    pub span_start: u32,
+/// The part of a validated function that survives dropping its syntax tree.
+#[derive(Debug)]
+pub struct PreFunc {
+    pub parse: LazyParse,
+    pub start: u32,
+    pub end: u32,
+    pub end_line: u32,
+    pub name: Option<Atom>,
+    pub kind: crate::bytecode::FuncKind,
+    pub param_count: u16,
+    pub formal_length: u16,
+    pub has_rest: bool,
+    /// The call flags known before any code is emitted.
+    pub flags: u8,
+    /// Lexical context (`LC_*`) at the function boundary.
+    pub ctx: u8,
+    pub arrow_uses_arguments: bool,
+    pub arrow_captures_receiver: bool,
+    pub free: Box<[Atom]>,
+    /// Disjoint spans in source order, including parameter defaults.
+    pub kids: Box<[Rc<PreFunc>]>,
 }
 
-/// How to compile a stub's body on its first call.
+impl PreFunc {
+    fn own_bytes(&self) -> u32 {
+        self.end - self.parse.resume_at - self.kids.iter().map(|k| k.end - k.parse.resume_at).sum::<u32>()
+    }
+
+    fn bytes(&self) -> usize {
+        use std::mem::{size_of, size_of_val};
+        size_of::<Self>() + 2 * size_of::<usize>() + size_of_val(&self.free[..])
+            + size_of_val(&self.kids[..]) + self.kids.iter().map(|kid| kid.bytes()).sum::<usize>()
+    }
+}
+
 pub struct LazyBody {
-    pub parse: LazyParse,
+    pub pre: Rc<PreFunc>,
     pub seed: Seed,
-    /// One per entry of `FunctionBytecode::children`, in the same order.
-    pub kids: Box<[LazyKid]>,
-    /// `LC_*` bits.
-    pub flags: u8,
 }
 
 impl LazyBody {
-    /// What the body holds. A child's seed is the child's own while the
-    /// child is a stub (its `LazyBody::seed` is the same allocation), so it
-    /// is counted here only while this body is its one owner.
     pub(crate) fn bytes(&self) -> usize {
-        use std::mem::size_of;
-        let seed = |s: &Seed| 2 * size_of::<usize>() + std::mem::size_of_val(&s[..]);
-        let kid = |k: &LazyKid| size_of::<LazyKid>() + if Rc::strong_count(&k.seed) == 1 { seed(&k.seed) } else { 0 };
-        size_of::<Self>() + seed(&self.seed) + self.kids.iter().map(kid).sum::<usize>()
+        use std::mem::{size_of, size_of_val};
+        size_of::<Self>() + size_of_val(&self.seed[..]) + self.pre.bytes()
     }
 }
 
@@ -125,31 +131,36 @@ impl Vm {
     #[inline(never)]
     pub(crate) fn compile_lazy(&mut self, func: FuncId) -> JsResult<()> {
         let stub = self.heap.func(func).clone();
-        let (Some(body), Some(source)) = (stub.lazy(), stub.source()) else { return Ok(()) };
-        // The parse reads the whole span, children included: one op per 32
-        // bytes of it, and room for its AST and code, about twice its text.
-        let len = (source.end - source.start) as usize;
+        let (Some(body), Some(source)) = (stub.lazy(), stub.compilation_source()) else { return Ok(()) };
+        // A seek skips the child's parameters and body. Its key or name
+        // (including a computed expression) still belongs to this parse.
+        let len = body.pre.own_bytes() as usize;
         self.charge_fuel(len as u64 / 32 + 1)?;
         self.check_alloc(len.saturating_mul(2))?;
         let cancel = self.wait_cancel.clone();
         let cancelled = || cancel.as_ref().is_some_and(|f| f.load(std::sync::atomic::Ordering::Relaxed));
         if cancelled() {
             self.fuel = 0;
-            return Err(JsException::BudgetExceeded);
+            return Err(self.budget_exceeded(crate::error::BudgetLimit::Stopped));
         }
+        let start = crate::StatsTimer::start();
+        self.heap.parse_stats.lazy_compiles += 1;
+        self.heap.parse_stats.lazy_reparsed_bytes += len as u64;
         let text: Rc<str> = self.heap.str_rc(source.text);
         let compiled = crate::parser::parse_lazy(&text, source.start, &stub, body, &mut self.atoms, cancel.as_deref())
             .and_then(|(ast, root)| crate::compiler::compile_lazy(&ast, root, &self.atoms, &mut self.heap, &stub, body));
+        self.heap.parse_stats.lazy_compile_ns += start.elapsed().as_nanos() as u64;
         self.charge_atoms();
         match compiled {
             Ok(code) => {
+                self.heap.parse_stats.funcs_compiled += 1;
                 self.heap.install_compiled(func, code);
                 Ok(())
             }
             // The parse stopped for the host's abort flag.
             Err(_) if cancelled() => {
                 self.fuel = 0;
-                Err(JsException::BudgetExceeded)
+                Err(self.budget_exceeded(crate::error::BudgetLimit::Stopped))
             }
             Err(e) => {
                 let name = self.atoms.to_rc(stub.name);
@@ -160,14 +171,19 @@ impl Vm {
     }
 }
 
-/// The non-index, non-predefined atoms of a stub: its name and the upvalue
-/// names its deferred compile and its children's replays look up.
-pub(crate) fn stub_gc_atoms(name: Atom, seed: &Seed, kids: &[LazyKid]) -> Box<[Atom]> {
-    let mut atoms: Vec<Atom> = std::iter::once(name)
-        .chain(seed.iter().map(|&(a, _)| a))
-        .chain(kids.iter().flat_map(|k| k.seed.iter().map(|&(a, _)| a)))
-        .filter(|&a| a.as_index().is_none() && !AtomTable::is_predefined(a))
-        .collect();
+/// A descendant has no heap function of its own until its parent compiles.
+/// Keep its names alive even if none of them escape into the parent's seed.
+pub(crate) fn stub_gc_atoms(name: Atom, pre: &PreFunc) -> Box<[Atom]> {
+    fn visit(pre: &PreFunc, atoms: &mut Vec<Atom>) {
+        atoms.extend(pre.name);
+        atoms.extend_from_slice(&pre.free);
+        for kid in &pre.kids {
+            visit(kid, atoms);
+        }
+    }
+    let mut atoms = vec![name];
+    visit(pre, &mut atoms);
+    atoms.retain(|&a| a.as_index().is_none() && !AtomTable::is_predefined(a));
     atoms.sort_unstable_by_key(|a| a.0);
     atoms.dedup();
     atoms.into_boxed_slice()

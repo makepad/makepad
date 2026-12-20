@@ -1,66 +1,21 @@
 #![forbid(unsafe_code)]
-//! Clip paths, `<pattern>` tiling, and `<text>`/`<tspan>` rendering for software SVG.
+//! Clip paths, `<pattern>` tiling, and masks for software SVG.
 
 use super::software_svg::{rect_from_bbox4, vb_affine};
-use super::software_svg_geom::{raster_subpaths_mask, solid_paint, PaintShader};
+use super::software_svg_geom::{raster_subpaths_mask, PaintShader};
 use super::{intersect, pixel_bounds, Clip, Layer, Raster, RoundedClip, Space, IDENTITY};
 use makepad_svg::document::{
-    DominantBaseline, SvgClipPath, SvgDocument, SvgPaint, SvgPattern, SvgSceneKind, SvgSceneNode,
-    SvgStyle, SvgTextSpan, TextAnchor,
+    SvgClipPath, SvgDocument, SvgPaint, SvgPattern, SvgSceneKind, SvgSceneNode,
+    SvgStyle,
 };
 use makepad_svg::geometry::Polyline;
-use makepad_svg::resolve::{compose_node_transform, node_local_bbox, node_stroke_bbox, BboxCache, SvgBudget};
-use makepad_svg::transform::{Transform2d, TransformBox};
+use makepad_svg::resolve::{instantiate_use, node_stroke_bbox, BboxCache, SvgBudget};
+use makepad_svg::transform::{SvgTransformOp, TransformBox};
 use makepad_svg::values::{LenContext, ShapeRadius, SvgBasicShape, SvgLen, SvgUnits};
 use makepad_web_css::{invert_affine, map_point, mul_affine};
 use makepad_web_types::{
-    ellipse_mask, polygon_mask, BorderRadii, FontSpec, Point, Rect, Size, TextDecoration, TextMeasurer,
+    ellipse_mask, polygon_mask, BorderRadii, Point, Rect, Size, TextMeasurer,
 };
-
-/// Evaluates `node`'s CSS/SVG transform strictly under CSS Transforms 1: if `parse_transform_ops`
-/// rejected an invalid transform list (`transform_ops.is_empty() && !transform.is_identity()`),
-/// ignore the lenient `node.transform` fallback and keep only individual `translate`/`rotate`/`scale`.
-pub(super) fn node_web_transform(
-    doc: &SvgDocument,
-    node: &SvgSceneNode,
-    basis: (f32, f32),
-    budget: &mut SvgBudget,
-    bbox_cache: &mut BboxCache,
-) -> [f32; 6] {
-    if !node.transform_ops.is_empty() || node.transform.is_identity() {
-        return compose_node_transform(doc, node, basis, budget, bbox_cache).to_array();
-    }
-    let st = &node.style;
-    if st.translate.is_none() && st.rotate.is_none() && st.scale.is_none() {
-        return IDENTITY;
-    }
-    let default_box = [0.0, 0.0, basis.0, basis.1];
-    let ref_box = match st.transform_box {
-        TransformBox::ViewBox => default_box,
-        TransformBox::FillBox => node_local_bbox(doc, node, basis, budget, bbox_cache).unwrap_or(default_box),
-        TransformBox::StrokeBox => node_stroke_bbox(doc, node, basis, budget, bbox_cache).unwrap_or(default_box),
-    };
-    let (rw, rh) = ((ref_box[2] - ref_box[0]).max(0.0), (ref_box[3] - ref_box[1]).max(0.0));
-    let ctx = |b: f32| LenContext { basis: b, font_size: st.font_size, root_font_size: 16.0 };
-    let mut m = Transform2d::identity();
-    if let Some((tx, ty)) = st.translate {
-        m = Transform2d::translate(tx.resolve_ctx(ctx(rw)), ty.resolve_ctx(ctx(rh))).then(&m);
-    }
-    if let Some(deg) = st.rotate { m = Transform2d::rotate(deg.to_radians()).then(&m); }
-    if let Some((sx, sy)) = st.scale { m = Transform2d::scale(sx, sy).then(&m); }
-    let (ox, oy) = match (st.transform_origin, st.transform_box) {
-        (Some((x, y)), TransformBox::ViewBox) => (x.resolve_ctx(ctx(rw)), y.resolve_ctx(ctx(rh))),
-        (Some((x, y)), _) => (ref_box[0] + x.resolve_ctx(ctx(rw)), ref_box[1] + y.resolve_ctx(ctx(rh))),
-        (None, TransformBox::ViewBox) => (0.0, 0.0),
-        (None, _) => (ref_box[0], ref_box[1]),
-    };
-    let res = if ox == 0.0 && oy == 0.0 {
-        m
-    } else {
-        Transform2d::translate(-ox, -oy).then(&m).then(&Transform2d::translate(ox, oy))
-    };
-    res.validate_or_identity().to_array()
-}
 
 impl Raster<'_> {
     #[allow(clippy::too_many_arguments)]
@@ -169,13 +124,19 @@ impl Raster<'_> {
         let mut cov = vec![0.0f32; w * h];
         if w == 0 || h == 0 { return cov; }
         let key = format!("clip:{}", cp.id);
-        if !budget.push_ref(&key) { return cov; }
+        if !budget.push_ref(&key) {
+            // A circular clip reference is invalid, so it leaves its caller's
+            // silhouette intact. Resource exhaustion still produces no coverage.
+            if budget.active_ids.contains(&key) { cov.fill(1.0); }
+            return cov;
+        }
         let user_xf = mul_affine(self.transform, cp.transform.to_array());
+        // SVG 2 §8.11 changes the coordinate system, but percentages inside
+        // the clip still resolve against the current SVG viewport.
         let cp_xf = match cp.units {
             SvgUnits::ObjectBoundingBox => mul_affine(user_xf, [bbox.width, 0.0, 0.0, bbox.height, bbox.x, bbox.y]),
             SvgUnits::UserSpaceOnUse => user_xf,
         };
-        let cp_basis = if cp.units == SvgUnits::ObjectBoundingBox { (1.0, 1.0) } else { basis };
         let mut sub = Raster {
             layers: vec![Layer::new(bounds, [0.0; 4], 1.0)],
             backdrop_hosts: Vec::new(), inline_svg: self.inline_svg,
@@ -187,9 +148,27 @@ impl Raster<'_> {
         };
         let mut sub_cache = BboxCache::default();
         for child in &cp.children {
-            let mut white = child.clone();
+            // CSS Masking §6.1 only admits silhouettes of shapes and text,
+            // either directly or through one use reference.
+            let mut white = match &child.kind {
+                SvgSceneKind::Use { href, x, y, .. } => {
+                    if !doc.defs.nodes_by_id.get(href).is_some_and(|n| clip_graphic(&n.scene.kind)) { continue; }
+                    let Some(nodes) = instantiate_use(doc, href, &child.style, basis, budget) else { continue };
+                    let mut group = child.clone();
+                    group.kind = SvgSceneKind::Group(nodes);
+                    let offset = |v: SvgLen, basis| SvgLen::Px(v.resolve_ctx(LenContext {
+                        basis, font_size: child.style.font_size, root_font_size: 16.0,
+                    }));
+                    group.transform_ops.push(SvgTransformOp::Translate(offset(*x, basis.0), offset(*y, basis.1)));
+                    group
+                }
+                kind if clip_graphic(kind) => child.clone(),
+                _ => continue,
+            };
             apply_clip_fill(&mut white);
-            sub.render_svg_node(doc, &white, cp_basis, budget, &mut sub_cache, measurer);
+            // The cache keys by address, which the temporary node reuses.
+            sub_cache.clear();
+            sub.render_svg_node(doc, &white, basis, budget, &mut sub_cache, measurer);
         }
         let layer = sub.layers.pop().unwrap();
         for y in y0..y1 {
@@ -205,76 +184,6 @@ impl Raster<'_> {
         }
         budget.pop_ref();
         cov
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub(super) fn render_svg_text(
-        &mut self,
-        x: SvgLen,
-        y: SvgLen,
-        dx: Option<SvgLen>,
-        dy: Option<SvgLen>,
-        text: &str,
-        spans: &[SvgTextSpan],
-        root_style: &SvgStyle,
-        basis: (f32, f32),
-        measurer: &mut dyn TextMeasurer,
-    ) {
-        let (vw, vh) = basis;
-        let ctx = |st: &SvgStyle, b: f32| LenContext { basis: b, font_size: st.font_size, root_font_size: 16.0 };
-        let base_x = x.resolve_ctx(ctx(root_style, vw)) + dx.map_or(0.0, |l| l.resolve_ctx(ctx(root_style, vw)));
-        let base_y = y.resolve_ctx(ctx(root_style, vh)) + dy.map_or(0.0, |l| l.resolve_ctx(ctx(root_style, vh)));
-        let fallback_span;
-        let raw_spans: &[SvgTextSpan] = if !spans.is_empty() {
-            spans
-        } else if !text.is_empty() {
-            fallback_span = [SvgTextSpan { text: text.to_owned(), x: None, y: None, dx: None, dy: None, style: root_style.clone() }];
-            &fallback_span
-        } else {
-            return;
-        };
-        struct Run<'a> { text: String, x: f32, y: f32, advance: f32, font: FontSpec, style: &'a SvgStyle, new_chunk: bool }
-        let mut runs: Vec<Run<'_>> = Vec::with_capacity(raw_spans.len());
-        let (mut cur_x, mut cur_y) = (base_x, base_y);
-        for (idx, span) in raw_spans.iter().enumerate() {
-            let cleaned = collapse_svg_ws(&span.text, idx == 0, idx + 1 == raw_spans.len());
-            if cleaned.is_empty() { continue; }
-            let new_chunk = runs.is_empty() || span.x.is_some() || span.y.is_some();
-            if let Some(sx) = span.x { cur_x = sx.resolve_ctx(ctx(&span.style, vw)); }
-            if let Some(sy) = span.y { cur_y = sy.resolve_ctx(ctx(&span.style, vh)); }
-            if let Some(sdx) = span.dx { cur_x += sdx.resolve_ctx(ctx(&span.style, vw)); }
-            if let Some(sdy) = span.dy { cur_y += sdy.resolve_ctx(ctx(&span.style, vh)); }
-            let font = FontSpec { families: span.style.font_families.clone(), size_px: span.style.font_size.max(0.0), ..FontSpec::default() };
-            let advance = measurer.measure_width(&font, &cleaned);
-            runs.push(Run { text: cleaned, x: cur_x, y: cur_y, advance, font, style: &span.style, new_chunk });
-            cur_x += advance;
-        }
-        let mut i = 0;
-        while i < runs.len() {
-            let mut end = i + 1;
-            while end < runs.len() && !runs[end].new_chunk { end += 1; }
-            let chunk_w = (runs[end - 1].x + runs[end - 1].advance - runs[i].x).max(0.0);
-            let anchor_shift = match runs[i].style.text_anchor {
-                TextAnchor::Start => 0.0,
-                TextAnchor::Middle => -chunk_w * 0.5,
-                TextAnchor::End => -chunk_w,
-            };
-            for run in &runs[i..end] {
-                if !run.style.visible { continue; }
-                if let Some(color) = solid_paint(&run.style.fill, run.style.color, run.style.fill_opacity) {
-                    let metrics = measurer.font_metrics(&run.font);
-                    let top_y = match run.style.dominant_baseline {
-                        DominantBaseline::Auto | DominantBaseline::Alphabetic => run.y - metrics.ascent,
-                        DominantBaseline::Central | DominantBaseline::Middle => run.y - metrics.ascent * 0.5,
-                        DominantBaseline::Hanging | DominantBaseline::TextTop => run.y,
-                        DominantBaseline::TextBottom | DominantBaseline::Ideographic => run.y - metrics.line_height,
-                        DominantBaseline::Mathematical => run.y - metrics.ascent * 0.6,
-                    };
-                    self.text(Point::new(run.x + anchor_shift, top_y), f32::INFINITY, &run.text, &run.font, color, TextDecoration::default());
-                }
-            }
-            i = end;
-        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -439,6 +348,12 @@ fn pattern_tile_rect(pat: &SvgPattern, bbox: Rect, basis: (f32, f32)) -> (f32, f
     }
 }
 
+fn clip_graphic(kind: &SvgSceneKind) -> bool {
+    use SvgSceneKind::*;
+    matches!(kind, Path { .. } | Rect { .. } | Circle { .. } | Ellipse { .. } | Line { .. }
+        | Polygon { .. } | Polyline { .. } | Text { .. })
+}
+
 fn apply_clip_style(style: &mut SvgStyle) {
     style.fill = Some(SvgPaint::Color(1.0, 1.0, 1.0, 1.0));
     style.fill_opacity = 1.0;
@@ -456,17 +371,18 @@ fn apply_clip_fill(node: &mut SvgSceneNode) {
     }
 }
 
-fn collapse_svg_ws(s: &str, trim_start: bool, trim_end: bool) -> String {
-    let mut out = String::with_capacity(s.len());
-    let mut prev_ws = trim_start;
-    for ch in s.chars() {
-        if ch.is_ascii_whitespace() {
-            if !prev_ws { out.push(' '); prev_ws = true; }
-        } else {
-            out.push(ch);
-            prev_ws = false;
-        }
-    }
-    if trim_end && out.ends_with(' ') { out.pop(); }
-    out
+#[test]
+fn clip_paths_resolve_percentages_and_use_only_direct_graphics() {
+    let row = |units: &str, content: &str| {
+        let svg = format!(r##"<svg xmlns="http://www.w3.org/2000/svg" width="8" height="8">
+            <defs><rect id="s" width="2" height="8" fill="none" clip-path="url(#c)"/>
+            <clipPath id="c" clipPathUnits="{units}">{content}</clipPath></defs>
+            <rect width="8" height="8" clip-path="url(#c)"/></svg>"##);
+        let pic = super::SvgPicture::parse(&svg).unwrap();
+        let fb = super::rasterize_svg_document(&pic.doc, 8, 8, true);
+        (0..8).filter(|x| fb.pixel(*x, 4).a != 0).collect::<Vec<_>>()
+    };
+    assert_eq!(row("objectBoundingBox", r#"<rect x="3.125%" width="6.25%" height="1"/>"#), [2, 3, 4, 5]);
+    assert!(row("userSpaceOnUse", r#"<g><rect width="8" height="8"/></g>"#).is_empty());
+    assert_eq!(row("userSpaceOnUse", r##"<use href="#s" x="3"/>"##), [3, 4]);
 }

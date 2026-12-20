@@ -5,11 +5,8 @@ use makepad_web_dom::Dom;
 use makepad_web_net::Origin;
 
 pub(super) fn install(vm: &mut Vm, h: &WebHost) {
-    let proto = h.protos["HTMLMetaElement"];
-    accessor(vm, proto, "name", Some(|cx,t,_| iframe_attr(cx,t,"name")),
-        Some(|cx,t,a| set_iframe_attr(cx,t,"name",arg(a,0))));
-    accessor(vm, proto, "content", Some(|cx,t,_| iframe_attr(cx,t,"content")),
-        Some(|cx,t,a| set_iframe_attr(cx,t,"content",arg(a,0))));
+    let proto = h.bootstrap_root_proto("HTMLMetaElement");
+    reflected_attrs!(vm, proto, get_string, set_iframe_attr; "name" => "name", "content" => "content");
 }
 
 /// One source of an `allow-origins=` list against the embedder's origin: `*`, `'self'` (the
@@ -38,7 +35,7 @@ fn source_allows(source: &str, embedder: &Origin, own: &Origin) -> bool {
     }
 }
 
-fn body_exists(dom: &Dom, doc: NodeId) -> bool {
+pub(crate) fn body_exists(dom: &Dom, doc: NodeId) -> bool {
     dom.document_element(doc).is_some_and(|html| dom.children(html).any(|n| {
         dom.element_data(n).is_some_and(|e| e.is_html("body") || e.is_html("frameset"))
     }))
@@ -77,6 +74,11 @@ fn checkpoint(h: &mut WebHost, iframe: NodeId, parser_inserted: bool, done: bool
 /// A parser step may have consumed the entire head and body before yielding to the host.
 pub(crate) fn parser_meta_checkpoint(h: &mut WebHost, iframe: NodeId, done: bool) {
     checkpoint(h, iframe, true, done);
+    // `document.close()` ends an opened document without the frame load that follows its
+    // `<meta http-equiv=refresh>`; every other end of parsing leaves a parser or an XML document.
+    let closed = done && h.frames.by_iframe.get(&iframe)
+        .is_some_and(|f| f.active && f.parser.is_none() && !h.documents.xml.contains(&f.doc));
+    if closed { crate::frames_nav::follow_frame_refresh(h, iframe); }
 }
 
 pub(crate) fn latch_responsive_meta(h: &mut WebHost, iframe: NodeId) {

@@ -11,7 +11,7 @@
 //! `is_empty` test per check.
 
 use super::array_buffer::require_unshared_buffer;
-use super::{arg, getter, methods, relative_index};
+use super::{getter, methods};
 use crate::error::JsResult;
 use crate::gc::GcHeap;
 use crate::object::{ObjectKind, PropFlags};
@@ -21,7 +21,7 @@ use crate::vm::{JsContext, Vm};
 impl GcHeap {
     pub(crate) fn make_immutable(&mut self, buffer: ObjId) {
         self.immutable.insert(buffer.0);
-        self.buffer_flags |= crate::gc::HAS_IMMUTABLE;
+        self.note_buffer_kind(buffer, crate::gc::HAS_IMMUTABLE);
     }
 
     #[inline]
@@ -35,10 +35,10 @@ impl Vm {
     pub(crate) fn immutable_bytes(&mut self, bytes: Vec<u8>) -> JsResult<JsValue> {
         let len = bytes.len();
         self.check_alloc(len.saturating_add(2 * crate::gc::OBJECT_BYTES))?;
-        self.heap.note_alloc(len);
-        let buffer = self.alloc_object(Some(self.realm.buffer_proto), ObjectKind::new_array_buffer(bytes));
+        let buffer = self.new_array_buffer(bytes);
         self.heap.make_immutable(buffer);
-        let (kind, proto) = (crate::builtins::typed_array::KINDS[1], self.realm.typed_protos[1]);
+        let kind = super::typed_array::TypedArrayKind::Uint8;
+        let proto = self.realm.typed_protos[kind as usize];
         Ok(JsValue::from_obj(self.alloc_object(Some(proto), ObjectKind::new_typed_array(kind, buffer, 0, len))))
     }
 
@@ -74,17 +74,16 @@ pub(super) fn require_mutable(cx: &mut JsContext, buffer: ObjId) -> JsResult<()>
 /// buffer with a copy of the bytes. `this` may be immutable itself.
 fn slice_to_immutable(cx: &mut JsContext, t: JsValue, a: &[JsValue]) -> JsResult<JsValue> {
     let (b, len) = require_unshared_buffer(cx, t)?;
-    let first = relative_index(cx, arg(a, 0), len, 0)?;
-    let last = relative_index(cx, arg(a, 1), len, len)?;
+    let range = super::slice_range(cx, a, len)?;
     // The conversions ran script, which may have detached or shrunk `this`.
     let (_, now) = require_unshared_buffer(cx, t)?;
-    if now < last {
+    if now < range.end {
         return Err(cx.vm.range_error("The ArrayBuffer shrank below the end of the slice"));
     }
-    let n = last.saturating_sub(first);
-    cx.vm.check_alloc(n.saturating_add(crate::gc::OBJECT_BYTES))?;
+    let n = range.len();
+    cx.reserve_block(n)?;
     cx.vm.charge_fuel(n as u64 / 64 + 1)?;
-    let bytes = cx.vm.bytes(b)[first..first + n].to_vec();
+    let bytes = cx.vm.bytes(b)[range.start..range.start + n].to_vec();
     let out = cx.vm.new_array_buffer(bytes);
     cx.vm.heap.make_immutable(out);
     Ok(JsValue::from_obj(out))

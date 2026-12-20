@@ -1,19 +1,24 @@
 #![forbid(unsafe_code)]
 
 use makepad_web_paint::{rasterize_display_list, AhemTextMeasurer, RgbaFramebuffer, SoftwareResources, SoftwareTextMeasurer};
-use makepad_web_types::{Color, DisplayItem, DisplayList, FontSpec, Point, Size, TextMeasurer};
+use makepad_web_types::{Color, DisplayList, FontSpec, Point, Size, TextMeasurer};
 
 fn draw(text: &str, font: &FontSpec, res: &SoftwareResources) -> RgbaFramebuffer {
-    let list = DisplayList {
-        viewport: Size::new(80.0, 20.0),
-        content_size: Size::ZERO,
-        background: Color::WHITE,
-        items: vec![DisplayItem::TextRun {
-            pos: Point::ZERO, max_width: f32::INFINITY, text: text.into(),
-            font: font.clone(), color: Color::BLACK, decoration: Default::default(),
-        }],
-    };
+    let mut list = DisplayList::new(Size::new(80.0, 20.0), Size::ZERO, Color::WHITE);
+    list.push_text_run(Point::ZERO, f32::INFINITY, text, font, Color::BLACK, Default::default());
     rasterize_display_list(&list, res)
+}
+
+#[test]
+fn composed_latin_cells_keep_their_ink_and_spacing() {
+    let font = FontSpec { size_px: 20., letter_spacing: 2., ..FontSpec::with_families(&["Ahem"]) };
+    let res = SoftwareResources::default();
+    let mut m = res.text_measurer();
+    for (pair, single) in [("E\u{301}", "É"), ("a\u{30a}", "å"), ("N\u{303}", "Ñ")] {
+        assert_eq!(m.measure_width(&font, pair), 22.);
+        assert_eq!(draw(pair, &font, &res), draw(single, &font, &res));
+    }
+    assert_eq!(m.measure_width(&font, "X\u{301}"), 42.);
 }
 
 #[test]
@@ -25,7 +30,7 @@ fn non_ahem_combining_marks_take_no_advance() {
         assert_eq!(measurer.measure_width(&font, "e\u{301}e\u{301}"), measurer.measure_width(&font, "ee"));
     }
     assert_eq!(draw("e\u{301}", &font, &res), draw("e", &font, &res), "the combining mark adds no bitmap ink");
-    font.families = vec!["Ahem".into()];
+    font.families = FontSpec::families_from_strs(&["Ahem"]);
     font.letter_spacing = 0.0;
     assert_eq!(AhemTextMeasurer.measure_width(&font, "X\u{301}"), 2.0 * font.size_px);
     assert_eq!(software.measure_width(&font, "X\u{301}"), 2.0 * font.size_px);
@@ -72,7 +77,7 @@ fn zwj_emoji_uses_the_base_glyph_advance_and_ink() {
     let standalone = "🟢😀🤷";
     let mut res = SoftwareResources::default();
     assert!(res.fonts.put(1, "Emoji", 400, 400, false, &[], &emoji_sfnt()));
-    let font = FontSpec { size_px: 10.0, families: vec!["Emoji".into(), "Ahem".into()], ..Default::default() };
+    let font = FontSpec { size_px: 10.0, families: FontSpec::families_from_strs(&["Emoji", "Ahem"]), ..Default::default() };
     let mut measurer = res.text_measurer();
     let single = measurer.measure_width(&font, "🤷");
     assert_eq!(single, 12.0);
@@ -94,7 +99,7 @@ fn zwj_emoji_uses_the_base_glyph_advance_and_ink() {
     assert_eq!(measurer.measure_width(&synthetic, "ب\u{200d}ت"), 12.0, "both Arabic letters advance");
     assert_eq!(draw("ب\u{200d}ت", &synthetic, &res), draw("بت", &synthetic, &res));
 
-    let ahem = FontSpec { families: vec!["Ahem".into()], ..synthetic };
+    let ahem = FontSpec { families: FontSpec::families_from_strs(&["Ahem"]), ..synthetic };
     assert_eq!(AhemTextMeasurer.measure_width(&ahem, joined), 4.0 * ahem.size_px);
     assert_eq!(measurer.measure_width(&ahem, joined), 4.0 * ahem.size_px);
     assert_eq!(draw(joined, &ahem, &res), draw("XXXX", &ahem, &res));

@@ -20,10 +20,10 @@ pub(super) fn install(vm: &mut Vm) {
         &[
             ("isNaN", 1, is_nan),
             ("isFinite", 1, is_finite),
-            ("encodeURIComponent", 1, encode_uri_component),
-            ("encodeURI", 1, encode_uri),
-            ("decodeURIComponent", 1, decode_uri_component),
-            ("decodeURI", 1, decode_uri),
+            ("encodeURIComponent", 1, |cx, _, args| encode(cx, arg(args, 0), URI_UNRESERVED)),
+            ("encodeURI", 1, |cx, _, args| encode(cx, arg(args, 0), "-_.!~*'();/?:@&=+$,#")),
+            ("decodeURIComponent", 1, |cx, _, args| decode(cx, arg(args, 0), "")),
+            ("decodeURI", 1, |cx, _, args| decode(cx, arg(args, 0), URI_RESERVED)),
             ("escape", 1, escape),
             ("unescape", 1, unescape),
         ],
@@ -38,7 +38,13 @@ pub(super) fn install(vm: &mut Vm) {
     methods(
         vm,
         console,
-        &[("log", 0, console_log), ("info", 0, console_info), ("debug", 0, console_debug), ("warn", 0, console_warn), ("error", 0, console_error)],
+        &[
+            ("log", 0, |cx, _, args| console_write(cx, "log", args)),
+            ("info", 0, |cx, _, args| console_write(cx, "info", args)),
+            ("debug", 0, |cx, _, args| console_write(cx, "debug", args)),
+            ("warn", 0, |cx, _, args| console_write(cx, "warn", args)),
+            ("error", 0, |cx, _, args| console_write(cx, "error", args)),
+        ],
     );
     let key = vm.atoms.intern("console");
     vm.define_value(global, key, JsValue::from_obj(console), PropFlags::HIDDEN);
@@ -74,7 +80,7 @@ fn indirect_eval(cx: &mut JsContext<'_>, _: JsValue, args: &[JsValue]) -> JsResu
     let active_module = cx.vm.frames.last().and_then(|f| cx.vm.heap.func(f.func).module_id());
     let func = cx.compile_eval_id(s, false, false, crate::compiler::CompileMode::IndirectEval(active_module))?;
     let closure = cx.closure_object(func, Vec::new(), None);
-    cx.call(closure, JsValue::from_obj(cx.vm.global), &[])
+    cx.call(closure, JsValue::from_obj(cx.vm.global_this()), &[])
 }
 
 pub(super) fn parse_int(cx: &mut JsContext<'_>, _this: JsValue, args: &[JsValue]) -> JsResult<JsValue> {
@@ -164,7 +170,7 @@ fn is_nan(cx: &mut JsContext<'_>, _this: JsValue, args: &[JsValue]) -> JsResult<
     Ok(JsValue::from_bool(cx.to_number(arg(args, 0))?.is_nan()))
 }
 
-fn is_finite(cx: &mut JsContext<'_>, _this: JsValue, args: &[JsValue]) -> JsResult<JsValue> {
+pub(super) fn is_finite(cx: &mut JsContext<'_>, _this: JsValue, args: &[JsValue]) -> JsResult<JsValue> {
     Ok(JsValue::from_bool(cx.to_number(arg(args, 0))?.is_finite()))
 }
 
@@ -178,56 +184,87 @@ fn encode(cx: &mut JsContext<'_>, v: JsValue, keep: &str) -> JsResult<JsValue> {
     }
     let text = cx.vm.str_of(id);
     let mut out = String::with_capacity(text.len());
-    for c in text.chars() {
-        if c.is_ascii_alphanumeric() || keep.contains(c) {
-            out.push(c);
+    for byte in text.bytes() {
+        if byte.is_ascii_alphanumeric() || keep.contains(byte as char) {
+            out.push(byte as char);
         } else {
-            let mut buf = [0u8; 4];
-            for b in c.encode_utf8(&mut buf).bytes() {
-                out.push_str(&format!("%{b:02X}"));
-            }
+            percent_escape(&mut out, byte as u16);
         }
     }
     Ok(cx.vm.new_string(&out))
 }
 
-fn encode_uri_component(cx: &mut JsContext<'_>, _this: JsValue, args: &[JsValue]) -> JsResult<JsValue> {
-    encode(cx, arg(args, 0), URI_UNRESERVED)
+fn percent_escape(out: &mut String, unit: u16) {
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    let digit = |shift: u32| HEX[((unit >> shift) & 15) as usize] as char;
+    out.push('%');
+    if unit > 255 {
+        out.push('u');
+        out.push(digit(12));
+        out.push(digit(8));
+    }
+    out.push(digit(4));
+    out.push(digit(0));
 }
 
-fn encode_uri(cx: &mut JsContext<'_>, _this: JsValue, args: &[JsValue]) -> JsResult<JsValue> {
-    encode(cx, arg(args, 0), "-_.!~*'();/?:@&=+$,#")
+/// Exact digits only. A leading sign in `%+1` is invalid.
+fn hex<T: Copy + Into<u32>>(units: &[T], at: usize, n: usize) -> Option<u16> {
+    units.get(at..at + n)?.iter().try_fold(0u16, |acc, &d| {
+        Some(acc * 16 + char::from_u32(d.into())?.to_digit(16)? as u16)
+    })
+}
+
+/// Decode consecutive %XX octets, keeping reserved escapes in their original case.
+fn decode_run<T: Copy + Into<u32>>(units: &[T], mut i: usize, keep: &str, bytes: &mut Vec<u8>) -> Option<usize> {
+    while units.get(i).is_some_and(|&u| u.into() == b'%' as u32) {
+        let byte = hex(units, i + 1, 2)? as u8;
+        if byte < 0x80 && keep.contains(byte as char) {
+            bytes.extend_from_slice(&[b'%', units[i + 1].into() as u8, units[i + 2].into() as u8]);
+        } else {
+            bytes.push(byte);
+        }
+        i += 3;
+    }
+    Some(i)
 }
 
 fn decode(cx: &mut JsContext<'_>, v: JsValue, keep_escaped: &str) -> JsResult<JsValue> {
     let id = cx.to_str_id(v)?;
-    if let Some(units) = cx.vm.heap.ill_formed.get(&id.0).cloned() {
-        return decode_utf16(cx, &units, keep_escaped);
-    }
-    let text = cx.vm.str_of(id);
-    let b = text.as_bytes();
-    let mut out: Vec<u8> = Vec::with_capacity(b.len());
     let mut i = 0;
-    let hex = |at: usize| -> Option<u8> {
-        // `from_str_radix` takes a leading sign: "%+1" must not decode.
-        let s = text.get(at..at + 2).filter(|s| s.bytes().all(|c| c.is_ascii_hexdigit()))?;
-        u8::from_str_radix(s, 16).ok()
-    };
+    if let Some(units) = cx.vm.heap.ill_formed.get(&id.0) {
+        // Literal code units, including lone surrogates, separate UTF-8 runs.
+        let mut out = Vec::with_capacity(units.len());
+        let mut bytes = Vec::new();
+        while i < units.len() {
+            if units[i] == b'%' as u16 {
+                bytes.clear();
+                let Some(next) = decode_run(units, i, keep_escaped, &mut bytes) else {
+                    return Err(cx.vm.throw_error(ErrorKind::UriError, "URI malformed"));
+                };
+                let Ok(s) = std::str::from_utf8(&bytes) else {
+                    return Err(cx.vm.throw_error(ErrorKind::UriError, "URI malformed"));
+                };
+                out.extend(s.encode_utf16());
+                i = next;
+            } else {
+                out.push(units[i]);
+                i += 1;
+            }
+        }
+        return Ok(cx.vm.new_string_utf16(&out));
+    }
+    let b = cx.vm.str_of(id).as_bytes();
+    let mut out = Vec::with_capacity(b.len());
     while i < b.len() {
-        if b[i] != b'%' {
+        if b[i] == b'%' {
+            let Some(next) = decode_run(b, i, keep_escaped, &mut out) else {
+                return Err(cx.vm.throw_error(ErrorKind::UriError, "URI malformed"));
+            };
+            i = next;
+        } else {
             out.push(b[i]);
             i += 1;
-            continue;
         }
-        let Some(byte) = hex(i + 1) else {
-            return Err(cx.vm.throw_error(ErrorKind::UriError, "URI malformed"));
-        };
-        if byte < 0x80 && keep_escaped.contains(byte as char) {
-            out.extend_from_slice(&b[i..i + 3]);
-        } else {
-            out.push(byte);
-        }
-        i += 3;
     }
     match String::from_utf8(out) {
         Ok(s) => Ok(cx.vm.new_string(&s)),
@@ -235,63 +272,15 @@ fn decode(cx: &mut JsContext<'_>, v: JsValue, keep_escaped: &str) -> JsResult<Js
     }
 }
 
-fn decode_utf16(cx: &mut JsContext<'_>, units: &[u16], keep_escaped: &str) -> JsResult<JsValue> {
-    let hex = |at: usize| -> Option<u8> {
-        let hi = char::from_u32(*units.get(at)? as u32)?.to_digit(16)?;
-        let lo = char::from_u32(*units.get(at + 1)? as u32)?.to_digit(16)?;
-        Some((hi * 16 + lo) as u8)
-    };
-    let mut out: Vec<u16> = Vec::with_capacity(units.len());
-    let mut bytes: Vec<u8> = Vec::new();
-    let mut i = 0;
-    while i < units.len() {
-        if units[i] != b'%' as u16 {
-            if !bytes.is_empty() {
-                let s = std::str::from_utf8(&bytes)
-                    .map_err(|_| cx.vm.throw_error(ErrorKind::UriError, "URI malformed"))?;
-                out.extend(s.encode_utf16());
-                bytes.clear();
-            }
-            out.push(units[i]);
-            i += 1;
-            continue;
-        }
-        let Some(byte) = hex(i + 1) else {
-            return Err(cx.vm.throw_error(ErrorKind::UriError, "URI malformed"));
-        };
-        if byte < 0x80 && keep_escaped.contains(byte as char) {
-            bytes.extend_from_slice(&[b'%', units[i + 1] as u8, units[i + 2] as u8]);
-        } else {
-            bytes.push(byte);
-        }
-        i += 3;
-    }
-    if !bytes.is_empty() {
-        let s = std::str::from_utf8(&bytes)
-            .map_err(|_| cx.vm.throw_error(ErrorKind::UriError, "URI malformed"))?;
-        out.extend(s.encode_utf16());
-    }
-    Ok(cx.vm.new_string_utf16(&out))
-}
-
-fn decode_uri_component(cx: &mut JsContext<'_>, _this: JsValue, args: &[JsValue]) -> JsResult<JsValue> {
-    decode(cx, arg(args, 0), "")
-}
-
-fn decode_uri(cx: &mut JsContext<'_>, _this: JsValue, args: &[JsValue]) -> JsResult<JsValue> {
-    decode(cx, arg(args, 0), URI_RESERVED)
-}
-
 /// Annex B `escape` (§B.2.1.1), over UTF-16 code units.
 fn escape(cx: &mut JsContext<'_>, _this: JsValue, args: &[JsValue]) -> JsResult<JsValue> {
     let id = cx.to_str_id(arg(args, 0))?;
-    let units = cx.vm.js_str(id).to_utf16().into_owned();
+    let units = cx.vm.str_to_utf16(id);
     let mut out = String::with_capacity(units.len());
-    for u in units {
+    for &u in units.iter() {
         match char::from_u32(u as u32) {
             Some(c) if c.is_ascii_alphanumeric() || "@*_+-./".contains(c) => out.push(c),
-            _ if u < 256 => out.push_str(&format!("%{u:02X}")),
-            _ => out.push_str(&format!("%u{u:04X}")),
+            _ => percent_escape(&mut out, u),
         }
     }
     Ok(cx.vm.new_string(&out))
@@ -300,23 +289,19 @@ fn escape(cx: &mut JsContext<'_>, _this: JsValue, args: &[JsValue]) -> JsResult<
 /// Annex B `unescape` (§B.2.1.2): `%uXXXX` and `%XX` with exact hex digits.
 fn unescape(cx: &mut JsContext<'_>, _this: JsValue, args: &[JsValue]) -> JsResult<JsValue> {
     let id = cx.to_str_id(arg(args, 0))?;
-    let units = cx.vm.js_str(id).to_utf16().into_owned();
-    let hex = |at: usize, n: usize| -> Option<u16> {
-        let digits = units.get(at..at + n)?;
-        digits.iter().try_fold(0u16, |acc, &d| Some(acc * 16 + char::from_u32(d as u32)?.to_digit(16)? as u16))
-    };
+    let units = cx.vm.str_to_utf16(id);
     let mut out = Vec::with_capacity(units.len());
     let mut i = 0;
     while i < units.len() {
         let u = units[i];
         if u == b'%' as u16 {
             if units.get(i + 1) == Some(&(b'u' as u16)) {
-                if let Some(v) = hex(i + 2, 4) {
+                if let Some(v) = hex(&units, i + 2, 4) {
                     out.push(v);
                     i += 6;
                     continue;
                 }
-            } else if let Some(v) = hex(i + 1, 2) {
+            } else if let Some(v) = hex(&units, i + 1, 2) {
                 out.push(v);
                 i += 3;
                 continue;
@@ -389,28 +374,8 @@ fn inspect(cx: &mut JsContext<'_>, v: JsValue, depth: usize) -> String {
     }
 }
 
-fn console(cx: &mut JsContext<'_>, level: &str, args: &[JsValue]) -> JsResult<JsValue> {
+fn console_write(cx: &mut JsContext<'_>, level: &str, args: &[JsValue]) -> JsResult<JsValue> {
     let line = args.iter().map(|v| inspect(cx, *v, 0)).collect::<Vec<_>>().join(" ");
     cx.vm.console_write(level, &line);
     Ok(JsValue::UNDEFINED)
-}
-
-fn console_log(cx: &mut JsContext<'_>, _this: JsValue, args: &[JsValue]) -> JsResult<JsValue> {
-    console(cx, "log", args)
-}
-
-fn console_info(cx: &mut JsContext<'_>, _this: JsValue, args: &[JsValue]) -> JsResult<JsValue> {
-    console(cx, "info", args)
-}
-
-fn console_debug(cx: &mut JsContext<'_>, _this: JsValue, args: &[JsValue]) -> JsResult<JsValue> {
-    console(cx, "debug", args)
-}
-
-fn console_warn(cx: &mut JsContext<'_>, _this: JsValue, args: &[JsValue]) -> JsResult<JsValue> {
-    console(cx, "warn", args)
-}
-
-fn console_error(cx: &mut JsContext<'_>, _this: JsValue, args: &[JsValue]) -> JsResult<JsValue> {
-    console(cx, "error", args)
 }

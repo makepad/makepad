@@ -5,11 +5,12 @@
 //! - Reference Perlin `feTurbulence` (Filter Effects 1 §15.26), color-space conversion, transfer functions, compositing, blending.
 
 use super::software_blend::blend;
-use super::{Layer, Px, Space};
+use super::{Px, Space};
+use super::software_fx::blur;
 use makepad_svg::filter::{
-    BlendMode as SvgBlendMode, ColorInterp, CompOp, LightSource, TransferFunc, TurbulenceType,
+    BlendMode as SvgBlendMode, ColorInterp, CompOp, EdgeMode, LightSource, TransferFunc, TurbulenceType,
 };
-use makepad_web_types::BlendMode;
+use makepad_web_types::{BlendMode, Rect, Size, MAX_FILTER_REACH_PX};
 
 
 #[derive(Clone)]
@@ -42,8 +43,8 @@ impl FilterBuf {
         let (fx, fy) = (x - 0.5, y - 0.5);
         let (x0, y0) = (fx.floor() as i32, fy.floor() as i32);
         let (tx, ty) = (fx - x0 as f32, fy - y0 as f32);
-        let (p00, p10) = (self.get(x0, y0), self.get(x0 + 1, y0));
-        let (p01, p11) = (self.get(x0, y0 + 1), self.get(x0 + 1, y0 + 1));
+        let (p00, p10) = (self.get(x0, y0), self.get(x0.saturating_add(1), y0));
+        let (p01, p11) = (self.get(x0, y0.saturating_add(1)), self.get(x0.saturating_add(1), y0.saturating_add(1)));
         std::array::from_fn(|k| {
             let a = p00[k] + (p10[k] - p00[k]) * tx;
             let b = p01[k] + (p11[k] - p01[k]) * tx;
@@ -53,15 +54,60 @@ impl FilterBuf {
 
     pub(super) fn into_interp(mut self, target: ColorInterp) -> Self {
         if self.interp != target {
-            for p in &mut self.px { *p = convert_px(*p, self.interp, target); }
+            // Solid fills and expanded morphology regions often have long
+            // runs. Evaluate the transfer curve just once per colour change.
+            let mut last = [0.; 4];
+            let mut converted = last;
+            for p in &mut self.px {
+                if *p != last {
+                    last = *p;
+                    converted = convert_px(last, self.interp, target);
+                }
+                *p = converted;
+            }
             self.interp = target;
         }
         self
     }
 
-    pub(super) fn into_layer(self, domain: [i32; 4]) -> Layer {
-        let srgb = self.into_interp(ColorInterp::Srgb);
-        Layer { bounds: srgb.bounds, domain: union_bounds(srgb.bounds, domain), px: srgb.px, alpha: 1.0 }
+    /// Extend only real input edges. The stitched halo around interior tiles
+    /// already contains the neighbouring samples. Work one line at a time
+    /// so a very large sigma cannot allocate a two-dimensional border.
+    pub(super) fn blur(&mut self, sigma: Size, edge: EdgeMode) {
+        let (w, h) = self.size();
+        if self.px.is_empty() { return; }
+        if edge == EdgeMode::None {
+            blur(&mut self.px, w, h, sigma);
+            return;
+        }
+        let mut line = Vec::new();
+        for (axis, len, count, step, stride, s) in [(0, w, h, 1, w, sigma.width), (1, h, w, w, 1, sigma.height)] {
+            if s <= 0. { continue; }
+            let start = self.bounds[axis];
+            let lo = self.subregion[axis];
+            let hi = self.subregion[axis + 2];
+            if lo >= hi { continue; }
+            let n = (3. * s + 1.).ceil().min(MAX_FILTER_REACH_PX) as i32;
+            let left = if start <= lo { n } else { 0 };
+            let right = if self.bounds[axis + 2] >= hi { n } else { 0 };
+            let line_len = (left + right) as usize + len;
+            for row in 0..count {
+                line.clear();
+                let base = row * stride;
+                for i in -left..len as i32 + right {
+                    let coord = start + i;
+                    let mapped = match edge {
+                        EdgeMode::Duplicate => coord.clamp(lo, hi - 1),
+                        EdgeMode::Wrap => lo + (coord - lo).rem_euclid(hi - lo),
+                        EdgeMode::None => coord,
+                    };
+                    let at = (mapped - start) as usize;
+                    line.push(if at < len { self.px[base + at * step] } else { [0.; 4] });
+                }
+                blur(&mut line, line_len, 1, Size::new(s, 0.));
+                for i in 0..len { self.px[base + i * step] = line[left as usize + i]; }
+            }
+        }
     }
 }
 
@@ -88,7 +134,7 @@ pub(super) fn convert_px(p: Px, from: ColorInterp, to: ColorInterp) -> Px {
     [f(p[0] / a) * a, f(p[1] / a) * a, f(p[2] / a) * a, a]
 }
 
-pub(super) fn svg_blend_to_web(mode: SvgBlendMode) -> BlendMode {
+pub fn svg_blend_to_web(mode: SvgBlendMode) -> BlendMode {
     match mode {
         SvgBlendMode::Normal => BlendMode::Normal,
         SvgBlendMode::Multiply => BlendMode::Multiply,
@@ -221,9 +267,15 @@ pub(super) fn morphology_separable(inp: &FilterBuf, sub: [i32; 4], rx: usize, ry
         morphology_line(row, rx, dilate, &mut result[..w], &mut prefix[..w]);
         for x in l..r { tmp[(x - l) * h + y] = result[x]; }
     }
+    let (ow, _) = out.size();
+    let first = (sub[1] - out.bounds[1]) as usize * ow + (sub[0] - out.bounds[0]) as usize;
     for (x, column) in tmp.chunks_exact(h).enumerate() {
         morphology_line(column, ry, dilate, &mut result[..h], &mut prefix[..h]);
-        for y in t..b { out.px[y * w + x + l] = result[y]; }
+        let mut at = first + x;
+        for &pixel in &result[t..b] {
+            out.px[at] = pixel;
+            at += ow;
+        }
     }
 }
 
@@ -260,7 +312,7 @@ pub(super) fn eval_lighting(
     } else { None };
     for y in sy0..sy1 {
         for x in sx0..sx1 {
-            let (n, z) = alpha_bump_normal(inp, x, y, sub_bounds, surface_scale);
+            let (n, z) = alpha_bump_normal(inp, x, y, out.subregion, surface_scale);
             let (l, atten) = match light {
                 LightSource::Distant { .. } => (distant_l.unwrap(), 1.0f32),
                 LightSource::Point { x: px, y: py, z: pz } => {
@@ -340,15 +392,22 @@ impl PerlinLattice {
     }
 
     /// Gradient noise of channel `ch` at `v`: 0 on every lattice point.
-    fn noise2(&self, ch: usize, v: [f64; 2]) -> f64 {
-        let axis = |t: f64| {
-            let t = t + 4096.0;
-            let b0 = (t as i64 & 255) as usize;
-            let r0 = t - t.trunc();
-            (b0, (b0 + 1) & 255, r0, r0 - 1.0)
+    fn noise2(&self, ch: usize, v: [f64; 2], period: [f64; 2], origin: [f64; 2]) -> f64 {
+        let axis = |k: usize| {
+            let t = v[k] + 4096.0;
+            let base = t.floor();
+            let index = |i: f64| {
+                let b = if period[k] > 0.0 {
+                    let start = origin[k].floor() + 4096.0;
+                    start + (i - start).rem_euclid(period[k])
+                } else { i };
+                (b as i64 & 255) as usize
+            };
+            let r0 = t - base;
+            (index(base), index(base + 1.), r0, r0 - 1.0)
         };
-        let (bx0, bx1, rx0, rx1) = axis(v[0]);
-        let (by0, by1, ry0, ry1) = axis(v[1]);
+        let (bx0, bx1, rx0, rx1) = axis(0);
+        let (by0, by1, ry0, ry1) = axis(1);
         let (i, j) = (self.selector[bx0], self.selector[bx1]);
         let g = &self.gradient[ch];
         let dot = |b: usize, rx: f64, ry: f64| rx * g[b][0] + ry * g[b][1];
@@ -361,27 +420,39 @@ impl PerlinLattice {
     }
 }
 
-/// `feTurbulence` by the reference algorithm of Filter Effects 1 §15.26 (without tile
-/// stitching), sampled at pixel centres in the primitive's user space. Each channel is the
+/// `feTurbulence` by the reference algorithm of Filter Effects 1 §15.26, sampled at pixel centres in the primitive's user space. Each channel is the
 /// octave sum, `(sum + 1) / 2` for fractal noise, straight colour premultiplied by its alpha.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn eval_turbulence(
-    sub_bounds: [i32; 4], bfx: f32, bfy: f32, octaves: u32, seed: f32, kind: TurbulenceType, sp: Space, out: &mut FilterBuf,
+    sub_bounds: [i32; 4], bfx: f32, bfy: f32, octaves: u32, seed: f32, kind: TurbulenceType, sp: Space, stitch: Option<Rect>, out: &mut FilterBuf,
 ) {
     let [fx0, fy0, fx1, _] = out.bounds;
     let fw = (fx1 - fx0) as usize;
     let [sx0, sy0, sx1, sy1] = sub_bounds;
     let lattice = PerlinLattice::new(seed);
     let fractal = kind == TurbulenceType::FractalNoise;
+    // Snap to an integer lattice period with the smaller relative frequency change.
+    let mut frequency = [f64::from(bfx), f64::from(bfy)];
+    let mut period = [0.; 2];
+    let mut origin = [0.; 2];
+    if let Some(tile) = stitch {
+        for (k, (pos, size)) in [(tile.x, tile.width), (tile.y, tile.height)].into_iter().enumerate() {
+            if size <= 0. || frequency[k] <= 0. { continue; }
+            let n = frequency[k] * f64::from(size);
+            period[k] = if n / n.floor() < n.ceil() / n { n.floor() } else { n.ceil() };
+            frequency[k] = period[k] / f64::from(size);
+            origin[k] = f64::from(pos) * frequency[k];
+        }
+    }
     for y in sy0..sy1 {
         for x in sx0..sx1 {
             let p = sp.local(x as f32 + 0.5, y as f32 + 0.5);
             let mut ch = [0.0f32; 4];
             for (c_idx, slot) in ch.iter_mut().enumerate() {
                 let (mut sum, mut ratio) = (0.0f64, 1.0f64);
-                let mut v = [f64::from(p.x) * f64::from(bfx), f64::from(p.y) * f64::from(bfy)];
+                let mut v = [f64::from(p.x) * frequency[0], f64::from(p.y) * frequency[1]];
                 for _ in 0..octaves {
-                    let n = lattice.noise2(c_idx, v);
+                    let n = lattice.noise2(c_idx, v, period.map(|n| n * ratio), origin.map(|x| x * ratio));
                     sum += if fractal { n } else { n.abs() } / ratio;
                     v = [v[0] * 2.0, v[1] * 2.0];
                     ratio *= 2.0;

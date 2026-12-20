@@ -2,10 +2,11 @@
 
 //! Finds the tests of a WPT checkout and reads their metadata.
 //!
-//! A test is an HTML file that links a reference (`<link rel=match>` or
-//! `rel=mismatch`), loads `check-layout-th.js`, or loads `testharness.js`.
+//! Besides CSS script tests and crashtests, we discover pages that link a reference
+//! (`<link rel=match>` or `rel=mismatch`) or load `check-layout-th.js` or `testharness.js`.
 //! References (in `reference/` folders, named `*-ref.*` / `*-notref.*`, or
-//! linked by a test) and support files are not tests. Metadata comes from a
+//! linked by a test) and support files are not tests, except for the shared pages of
+//! `css/reference/` that link a reference of their own. Metadata comes from a
 //! scan of the `<link>`, `<meta>` and `<script>` tags, not a full parse.
 use crate::{RefRelation, ReftestLink, WptCase, WptTestKind};
 use makepad_web_paint::{parse_fuzzy_meta, FuzzyRule, FuzzySpec};
@@ -22,7 +23,12 @@ pub struct PageMetadata {
     pub variants: Vec<String>,
     /// `<meta name=flags>` tokens.
     pub flags: Vec<String>,
-    /// `src` of every `<script>`.
+    /// `<meta name=timeout content=long>`.
+    pub long: bool,
+    /// `<meta name=reftest-pages>`: the pages a print reftest compares, as first and last
+    /// page numbers. Empty for all of them.
+    pub pages: Vec<(usize, usize)>,
+    /// External scripts, including SVG `href` and `xlink:href`.
     pub scripts: Vec<String>,
     /// Any `<script>` at all, inline or not.
     pub has_script: bool,
@@ -97,8 +103,28 @@ fn attributes(tag: &str) -> Vec<(String, String)> {
     out
 }
 
+/// A page number, or a range of them that may be open at either end: `2`, `4-6`, `-3`, `9-`.
+fn page_range(text: &str) -> Option<(usize, usize)> {
+    let text = text.trim();
+    let Some((first, last)) = text.split_once('-') else { return text.parse().ok().map(|page| (page, page)) };
+    let end = |text: &str, open: usize| if text.trim().is_empty() { Some(open) } else { text.trim().parse().ok() };
+    Some((end(first, 1)?, end(last, usize::MAX)?))
+}
+
+/// Whether the test at `rel` is compared as it prints: its name ends in `-print`, before any
+/// flags, or it is in a directory of print tests.
+pub fn is_print(rel: &str) -> bool {
+    let name = crate::runner::page_name(rel);
+    let dirs = rel.split(['?', '#']).next().unwrap_or(rel).strip_suffix(name).unwrap_or_default();
+    name.split('.').next().is_some_and(|stem| stem.ends_with("-print")) || dirs.split('/').any(|dir| dir == "print")
+}
+
 /// Reads the test metadata out of a page's source.
 pub fn parse_metadata(html: &str) -> PageMetadata {
+    metadata(html, false)
+}
+
+pub(crate) fn metadata(html: &str, svg: bool) -> PageMetadata {
     let mut m = PageMetadata::default();
     let lower = html.to_ascii_lowercase();
     let mut at = 0;
@@ -115,7 +141,8 @@ pub fn parse_metadata(html: &str) -> PageMetadata {
         let name = tag[..name_end].to_ascii_lowercase();
         let attrs = || attributes(&tag[name_end..]);
         let get = |a: &[(String, String)], k: &str| a.iter().find(|(n, _)| n == k).map(|(_, v)| v.clone());
-        match name.as_str() {
+        let local = if svg { name.rsplit(':').next().unwrap_or(&name) } else { &name };
+        match local {
             "link" => {
                 let a = attrs();
                 let rel = get(&a, "rel").unwrap_or_default().to_ascii_lowercase();
@@ -134,16 +161,27 @@ pub fn parse_metadata(html: &str) -> PageMetadata {
                 match get(&a, "name").unwrap_or_default().to_ascii_lowercase().as_str() {
                     "variant" if a.iter().any(|(k, _)| k == "content") && (content.is_empty() || content.starts_with(['?', '#'])) => m.variants.push(content),
                     "fuzzy" => m.fuzzy.extend(parse_fuzzy_meta(&content)),
+                    "reftest-pages" => m.pages.extend(content.split(',').filter_map(page_range)),
+                    "timeout" => m.long = content.trim() == "long",
                     "flags" => m.flags.extend(content.split_ascii_whitespace().map(str::to_owned)),
                     _ => {}
                 }
             }
             "script" => {
                 m.has_script = true;
-                m.scripts.extend(get(&attrs(), "src"));
-                // Skip the script body: it may contain `<` characters.
-                at = lower[end..].find("</script").map_or(lower.len(), |e| end + e + 1);
-                continue;
+                let a = attrs();
+                let mut src = get(&a, "src");
+                if svg {
+                    src = src.or_else(|| get(&a, "href")).or_else(|| get(&a, "xlink:href"));
+                }
+                m.scripts.extend(src);
+                // XML can close a script in its start tag.
+                if !svg || !tag.trim_end().ends_with('/') {
+                    let body = &lower[end..];
+                    let close = if svg { body.find(&format!("</{name}")) } else { body.find("</script") };
+                    at = close.map_or(lower.len(), |e| end + e + 1);
+                    continue;
+                }
             }
             "iframe" if !m.has_script => {
                 let a = attrs();
@@ -218,10 +256,22 @@ pub fn wpt_root_from_env() -> Option<PathBuf> {
     std::env::var_os("MAKEPAD_WPT_ROOT").map(PathBuf::from).filter(|p| p.is_dir())
 }
 
-const SKIP_DIRS: &[&str] = &["support", "reference", "resources", "tools", "fonts", "crashtests", "META"];
+const SKIP_DIRS: &[&str] = &["support", "reference", "resources", "tools", "fonts", "META"];
+
+/// The references that every CSS module shares. Some are tests too, as in WPT's manifest: they
+/// link a reference of their own, which proves that what they show can be told from plain text.
+const SHARED_REFERENCES: &str = "css/reference";
+
+fn is_shared_reference(rel: &str) -> bool {
+    rel.strip_prefix(SHARED_REFERENCES).is_some_and(|rest| rest.starts_with('/'))
+}
+
+fn is_css(path: &str) -> bool {
+    path == "css" || path.starts_with("css/")
+}
 
 fn is_page(name: &str) -> bool {
-    [".html", ".htm", ".xht", ".xhtml"].iter().any(|e| name.ends_with(e))
+    [".html", ".htm", ".xht", ".xhtml", ".xml"].iter().any(|e| name.ends_with(e))
 }
 
 fn is_reference_name(name: &str) -> bool {
@@ -238,10 +288,12 @@ fn walk(dir: &Path, rel: &str, out: &mut Vec<(String, PathBuf)>) -> std::io::Res
         let child = if rel.is_empty() { name.clone() } else { format!("{rel}/{name}") };
         let kind = e.file_type()?;
         if kind.is_dir() {
-            if !name.starts_with('.') && !SKIP_DIRS.contains(&name.as_str()) {
+            let skipped = SKIP_DIRS.contains(&name.as_str()) && child != SHARED_REFERENCES;
+            if !name.starts_with('.') && !skipped && (name != "crashtests" || is_css(rel)) {
                 walk(&path, &child, out)?;
             }
-        } else if kind.is_file() && is_page(&name) && !is_reference_name(&name) {
+        } else if kind.is_file() && !is_reference_name(&name) && (is_page(&name)
+            || is_css(rel) && (name.ends_with(".svg") || crate::script_tests::is_source(&name))) {
             out.push((child, path));
         }
     }
@@ -250,22 +302,37 @@ fn walk(dir: &Path, rel: &str, out: &mut Vec<(String, PathBuf)>) -> std::io::Res
 
 /// The case for the page at `rel` (under the served root), if it is a test.
 pub fn case_for(rel: &str, meta: &PageMetadata) -> Option<WptCase> {
-    let kind = meta.kind()?;
+    let name = crate::runner::page_name(rel);
+    // A descriptive "-crash-" in the middle of a name can belong to
+    // an ordinary harness or print reftest. Keep its explicit assertions.
+    let kind = if is_css(rel) && (rel.split('/').any(|p| p == "crashtests") || name.contains("-crash.")) {
+        WptTestKind::Crashtest
+    } else if let Some(kind) = meta.kind() {
+        kind
+    } else if is_css(rel) && name.contains("-crash-") {
+        WptTestKind::Crashtest
+    } else {
+        return None;
+    };
     let refs = meta.links.iter().map(|(relation, href)| ReftestLink {
         relation: *relation,
         ref_path: resolve_href(rel, href),
         fuzzy: meta.fuzzy_for(href),
     }).collect();
-    let skip_reason = meta.flags.iter().find(|f| matches!(f.as_str(), "interact" | "paged" | "animated" | "userstyle"))
+    let skip_reason = meta.flags.iter().find(|f| matches!(f.as_str(), "interact" | "animated" | "userstyle"))
         .map(|f| format!("flags: {f}"));
     let id = rel.strip_prefix("css/").or_else(|| rel.strip_prefix("corpus/")).unwrap_or(rel);
-    let id = id.rsplit_once('.').map_or(id, |(s, _)| s).to_owned();
+    let id = if is_css(rel) && name.ends_with(".svg") {
+        id.to_owned()
+    } else {
+        id.rsplit_once('.').map_or(id, |(s, _)| s).to_owned()
+    };
     Some(WptCase { id, module: module_key(rel), rel_path: rel.to_owned(), kind, refs, variants: meta.variants.clone(), has_script: meta.has_script, skip_reason })
 }
 
 /// The tests under `wpt_root/subdir` (default `css`), sorted by path.
 /// Pages that no test kind recognizes, and pages other tests use as
-/// references, are left out; interactive, paged or animated flags are kept
+/// references (outside `css/reference/`), are left out; interactive or animated flags are kept
 /// as skips. XHTML pages run: the transport serves them as HTML.
 pub fn discover_wpt_dir(wpt_root: &Path, subdir: Option<&str>) -> std::io::Result<Vec<WptCase>> {
     let subdir = subdir.unwrap_or("css").trim_matches('/');
@@ -275,7 +342,11 @@ pub fn discover_wpt_dir(wpt_root: &Path, subdir: Option<&str>) -> std::io::Resul
     let mut referenced = HashSet::new();
     for (rel, path) in files {
         let html = String::from_utf8_lossy(&std::fs::read(&path)?).into_owned();
-        let meta = parse_metadata(&html);
+        if is_css(&rel) && crate::script_tests::is_source(&rel) {
+            pages.extend(crate::script_tests::pages(&rel, &html));
+            continue;
+        }
+        let meta = metadata(&html, rel.ends_with(".svg"));
         for (_, href) in &meta.links {
             let resolved = resolve_href(&rel, href);
             referenced.insert(resolved.split('?').next().unwrap_or(&resolved).to_owned());
@@ -284,8 +355,18 @@ pub fn discover_wpt_dir(wpt_root: &Path, subdir: Option<&str>) -> std::io::Resul
     }
     let mut cases = Vec::new();
     for (rel, meta) in pages {
-        if !referenced.contains(&rel) {
-            cases.extend(case_for(&rel, &meta));
+        if referenced.contains(&rel) && !is_shared_reference(&rel) { continue }
+        let Some(mut case) = case_for(&rel, &meta) else { continue };
+        if !is_css(&rel) || case.variants.is_empty() {
+            cases.push(case);
+            continue;
+        }
+        // Select, time and report each CSS URL independently, including an explicit bare URL.
+        for suffix in std::mem::take(&mut case.variants) {
+            let mut variant = case.clone();
+            variant.id.push_str(&suffix);
+            variant.rel_path.push_str(&suffix);
+            cases.push(variant);
         }
     }
     Ok(cases)
@@ -299,14 +380,17 @@ mod tests {
     fn metadata_and_paths() {
         let m = parse_metadata(
             "<link rel=match href='a-ref.html'><LINK REL=\"mismatch\" href=b.html><meta name=fuzzy content=\"a-ref.html:0-2;0-10\">\
-             <meta name=flags content='ahem interact'><script>if (a<b) {}</script><script src=/resources/testharness.js></script>",
+             <meta name=flags content='ahem interact'><meta name=timeout content=long><meta name=reftest-pages content='-2, 4,6-7,9-'><script>if (a<b) {}</script><script src=/resources/testharness.js></script>",
         );
         assert!(parse_metadata("<iframe src=child.html>").has_script);
         assert!(parse_metadata("<iframe srcdoc=hello>").has_script);
         assert_eq!(m.links, vec![(RefRelation::Match, "a-ref.html".into()), (RefRelation::Mismatch, "b.html".into())]);
         assert_eq!(m.fuzzy_for("a-ref.html").total_pixels.max, 10);
         assert_eq!(m.fuzzy_for("b.html"), FuzzySpec::EXACT);
-        assert_eq!(m.flags, vec!["ahem", "interact"]);
+        assert_eq!((m.flags, m.long), (vec!["ahem".to_owned(), "interact".to_owned()], true));
+        assert_eq!(m.pages, vec![(1, 2), (4, 4), (6, 7), (9, usize::MAX)]);
+        assert!(is_print("css/a/b-print.html") && is_print("css/a/b-print.tentative.html?c") && is_print("css/a/print/b.html"));
+        assert!(!is_print("css/a/b-print-ref.html") && !is_print("css/printing/b.html"));
         assert_eq!(m.scripts, vec!["/resources/testharness.js"]);
         assert_eq!(resolve_href("css/a/b/t.html", "../ref/r.html#x"), "css/a/ref/r.html");
         assert_eq!(resolve_href("css/a/b/t.html", "../ref/r.html?rotate#x"), "css/a/ref/r.html?rotate");

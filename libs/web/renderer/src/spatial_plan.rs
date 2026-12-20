@@ -8,8 +8,11 @@
 #![forbid(unsafe_code)]
 
 use crate::affine::Affine;
-use crate::paint_plan::{is_empty, item_bounds, plan_full_into, plan_into, viewport_of, PaintPlanScratch, shape_bounds, PaintPlan, PlanEnv};
+use crate::paint_plan::{has_radii, is_empty, item_bounds_memo, plan_full_into, plan_into, shape_bounds, stretches_corners,
+    viewport_of, PaintPlan, PaintPlanScratch, PlanEnv, TextBoundsMemo};
 use crate::wt;
+use std::collections::HashMap;
+use std::sync::Arc;
 #[path = "spatial_scopes.rs"]
 mod scopes;
 use scopes::{Peeler, WrapperScope};
@@ -115,17 +118,17 @@ struct IntervalBvh {
 }
 
 impl IntervalBvh {
-    fn build(entries: &[Entry]) -> Option<Self> {
+    fn build<T>(entries: &[T], bounds: fn(&T) -> Bounds) -> Option<Self> {
         if entries.len() < BVH_THRESHOLD {
             return None;
         }
         let cap = (entries.len() / BVH_LEAF + 1) * 2 + 2;
         let mut nodes = Vec::with_capacity(cap);
-        Self::build_node(entries, 0, entries.len(), &mut nodes);
+        Self::build_node(entries, bounds, 0, entries.len(), &mut nodes);
         Some(Self { nodes })
     }
 
-    fn build_node(entries: &[Entry], start: usize, end: usize, nodes: &mut Vec<BvhNode>) -> (f32, f32) {
+    fn build_node<T>(entries: &[T], bounds: fn(&T) -> Bounds, start: usize, end: usize, nodes: &mut Vec<BvhNode>) -> (f32, f32) {
         let idx = nodes.len();
         nodes.push(BvhNode {
             min_y: f32::INFINITY,
@@ -137,9 +140,10 @@ impl IntervalBvh {
         if end - start <= BVH_LEAF {
             let (mut lo, mut hi) = (f32::INFINITY, f32::NEG_INFINITY);
             for e in &entries[start..end] {
-                if !e.bounds.is_empty() {
-                    lo = lo.min(e.bounds.y0);
-                    hi = hi.max(e.bounds.y1);
+                let b = bounds(e);
+                if !b.is_empty() {
+                    lo = lo.min(b.y0);
+                    hi = hi.max(b.y1);
                 }
             }
             nodes[idx].min_y = lo;
@@ -147,9 +151,9 @@ impl IntervalBvh {
             return (lo, hi);
         }
         let mid = start + (end - start) / 2;
-        let (l0, l1) = Self::build_node(entries, start, mid, nodes);
+        let (l0, l1) = Self::build_node(entries, bounds, start, mid, nodes);
         let right = nodes.len() as u32;
-        let (r0, r1) = Self::build_node(entries, mid, end, nodes);
+        let (r0, r1) = Self::build_node(entries, bounds, mid, end, nodes);
         let (lo, hi) = (l0.min(r0), l1.max(r1));
         nodes[idx].min_y = lo;
         nodes[idx].max_y = hi;
@@ -185,10 +189,34 @@ enum Tag {
     Clip,
     Opacity,
     Transform,
+    Scene3D,
+    Plane3D,
+    Transform3D,
     Scroll,
     Filter,
     Mask,
     Group,
+    /// From `SetImageRendering { pixelated: true }` to the one that resets it.
+    Pixelated,
+}
+
+impl Tag {
+    fn closing(item: &wt::DisplayItem) -> Option<Self> {
+        use wt::DisplayItem::*;
+        Some(match item {
+            PopClip => Self::Clip,
+            PopOpacity => Self::Opacity,
+            PopTransform => Self::Transform,
+            PopScene3D => Self::Scene3D,
+            EndPlane3D => Self::Plane3D,
+            PopTransform3D => Self::Transform3D,
+            PopScroll => Self::Scroll,
+            PopFilter => Self::Filter,
+            PopMask => Self::Mask,
+            PopGroup => Self::Group,
+            _ => return None,
+        })
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -198,6 +226,7 @@ struct Entry {
     bounds: Bounds,
     draw_count: usize,
     has_effects: bool,
+    rounded_clip: bool,
     /// The innermost peeled scope the entry lies in (`0` = root body).
     scope: u32,
 }
@@ -253,18 +282,124 @@ pub struct DisplayListSpatialIndex {
     /// Entries containing `PushTransform` (must be visited if root scroll changed in place).
     transform_entries: Vec<usize>,
     moving: Vec<MovingBounds>,
+    /// Most blur/shadow stages on any path, including enclosing filters.
+    max_filter_stages: usize,
+    svg_filters: Option<Arc<Vec<FilterPlacement>>>,
 }
 
+/// Filter definitions arrive independently of the display list. Index only the
+/// extra output they can generate, retaining the ordinary BVH for source ink.
+#[derive(Debug)]
+struct FilterPlacement {
+    item: usize,
+    entry: usize,
+    moving: Option<usize>,
+    xf: Affine,
+    pad: (f32, f32),
+}
+
+#[derive(Default)]
+pub(crate) struct FilterIndex {
+    placements: Option<Arc<Vec<FilterPlacement>>>,
+    sources: HashMap<wt::SvgHandle, Option<u64>>,
+    entries: Vec<(usize, Bounds)>,
+    moving: Vec<(usize, Bounds)>,
+    bvh: Option<IntervalBvh>,
+    edge: f32,
+}
+
+impl FilterIndex {
+    pub(crate) fn current(&self, resources: Option<&crate::WebResourceStore>) -> bool {
+        self.sources.iter().all(|(&id, &generation)| resources.and_then(|r| r.svg(id)).map(|svg| svg.generation) == generation)
+    }
+
+    fn visit(&mut self, list: &wt::DisplayList, index: &DisplayListSpatialIndex, resources: Option<&crate::WebResourceStore>,
+        edge: f32, query: wt::Rect, hits: &mut Vec<usize>) {
+        let Some(placements) = &index.svg_filters else {
+            if self.placements.is_some() { *self = Self::default(); }
+            return;
+        };
+        if self.edge != edge || !self.placements.as_ref().is_some_and(|p| Arc::ptr_eq(p, placements)) || !self.current(resources) {
+            self.placements = Some(placements.clone());
+            self.edge = edge;
+            self.sources.clear();
+            self.entries.clear();
+            self.moving.clear();
+            for p in placements.iter() {
+                let wt::DisplayItem::PushSvgFilter(filter) = &list.items[p.item] else { continue };
+                let source = resources.and_then(|r| r.svg(filter.svg));
+                self.sources.insert(filter.svg, source.map(|svg| svg.generation));
+                let pixel = p.moving.map_or(edge, |i| edge / index.moving[i].scale);
+                let Some(bounds) = p.output(filter, source, pixel) else { continue };
+                if let Some(i) = p.moving {
+                    self.moving.push((i, bounds));
+                } else {
+                    let scope = index.entries[p.entry].scope;
+                    let ink = if scope == 0 { bounds } else { scopes::clip_to_scope(bounds, index.scopes[scope as usize - 1].bounds) };
+                    self.entries.push((p.entry, ink));
+                }
+            }
+            self.bvh = IntervalBvh::build(&self.entries, |e| e.1);
+        }
+        let mut visit = |i: usize| {
+            let (entry, bounds) = self.entries[i];
+            if bounds.intersects_rect(query) { hits.push(entry); }
+        };
+        match &self.bvh {
+            Some(bvh) => bvh.visit_y(query.y, query.bottom(), visit),
+            None => (0..self.entries.len()).for_each(&mut visit),
+        }
+        for &(i, local) in &self.moving {
+            let part = MovingBounds { local, ..index.moving[i] };
+            if part.intersects(query) { hits.push(part.entry); }
+        }
+    }
+}
+
+impl FilterPlacement {
+    /// The last URL clips the whole graph to its filter region. Only CSS
+    /// operations after it can extend that region. No primitive lowering here.
+    fn output(&self, filter: &wt::SvgFilterData, source: Option<&crate::WebSvg>, pixel: f32) -> Option<Bounds> {
+        use makepad_svg::filter::{parse_filter_list, SvgFilterStep};
+        use makepad_web_paint::software::{css_filter_op_to_ops, svg_filter_region};
+        let b = filter.bbox;
+        let bbox = wt::Rect::new(0., 0., b.width, b.height);
+        let basis = (filter.bounds.width, filter.bounds.height);
+        let xf = self.xf.then_inner(&Affine::translation(b.x, b.y));
+        let (mut dx, mut dy) = self.pad;
+        for step in parse_filter_list(&filter.filter, (0., 0., 0., 1.)).into_iter().rev() {
+            let region = match step {
+                SvgFilterStep::Css { op, .. } => {
+                    let pad = filter_reach(&css_filter_op_to_ops(op), xf, pixel);
+                    dx += pad.0;
+                    dy += pad.1;
+                    continue;
+                }
+                SvgFilterStep::Url(id) => svg_filter_region(source?.doc.defs.filter_defs.get(&id)?, bbox, basis),
+                SvgFilterStep::DataUrl { svg_src, id } => {
+                    let doc = makepad_svg::parse_svg_with(&svg_src, &makepad_svg::SvgParseOptions::web()).ok()?;
+                    svg_filter_region(doc.defs.filter_defs.get(&id)?, bbox, basis)
+                }
+            };
+            return Some(map_bounds(xf, region).expand_xy(dx + pixel, dy + pixel));
+        }
+        None
+    }
+}
+
+/// Padding already included in indexed bounds, in committed viewport pixels per stage.
+const FILTER_PAD: f32 = 2.;
+
 /// How far a filter's output reaches past its input, in the space `xf` maps to. The planner
-/// scales sigma by each axis's length and adds one viewport px per stage; `const_pad_scale`
+/// scales sigma by each axis's length and adds one viewport px per stage. `const_pad_scale`
 /// takes the constant pad into a space the root scale has yet to apply to.
-fn filter_reach(ops: &[wt::FilterOp], xf: Affine, const_pad_scale: f32) -> (f32, f32) {
+fn filter_reach(ops: &[wt::FilterOp], xf: Affine, const_pad_scale: f32) -> (f32, f32, usize) {
     let (sx, sy) = (xf.a.hypot(xf.c), xf.b.hypot(xf.d));
-    let pad = 2.0 * const_pad_scale;
-    let (mut dx, mut dy) = (0.0f32, 0.0f32);
+    let pad = FILTER_PAD * const_pad_scale;
+    let (mut dx, mut dy, mut stages) = (0.0f32, 0.0f32, 0);
     for op in ops {
         match op {
-            wt::FilterOp::ColorMatrix(_) => {}
+            wt::FilterOp::ColorMatrix(_) => continue,
             wt::FilterOp::Blur(sigma) => {
                 dx += sigma.abs() * 3.0 * sx + pad;
                 dy += sigma.abs() * 3.0 * sy + pad;
@@ -274,8 +409,9 @@ fn filter_reach(ops: &[wt::FilterOp], xf: Affine, const_pad_scale: f32) -> (f32,
                 dy += (xf.b * offset.x + xf.d * offset.y).abs() + blur.abs() * 3.0 * sy + pad;
             }
         }
+        stages += 1;
     }
-    (dx, dy)
+    (dx, dy, stages)
 }
 
 fn map_bounds(xf: Affine, r: wt::Rect) -> Bounds {
@@ -304,6 +440,8 @@ impl DisplayListSpatialIndex {
             total_draws: 0,
             transform_entries: Vec::new(),
             moving: Vec::new(),
+            max_filter_stages: 0,
+            svg_filters: None,
         };
         if len == 0 {
             return unusable;
@@ -344,22 +482,27 @@ impl DisplayListSpatialIndex {
         let base_xf = Affine::from_array(scopes::scale_matrix(zoom));
         let mut peel = Peeler::new(&list.items, body_start, body_end);
 
-        let mut entries = Vec::new();
+        // At most an entry per item, which most flat pages come close to.
+        let mut entries = Vec::with_capacity(body_end - body_start);
         let mut transform_entries = Vec::new();
         let movable_root = root_scroll.is_some() && matches!(list.items[0], wt::DisplayItem::PushScroll { id: wt::ScrollId(0), .. });
         let mut moving = Vec::<MovingBounds>::new();
+        let mut svg_filters = Vec::new();
         let mut active: Option<usize> = None;
         let mut total_draws = 0usize;
 
-        let mut stack: Vec<(Tag, Affine, (f32, f32), bool, Option<usize>)> = Vec::with_capacity(16);
+        let mut stack: Vec<(Tag, Affine, (f32, f32, usize), bool, Option<usize>)> = Vec::with_capacity(16);
         let mut cur_start = body_start;
         let mut cur_bounds = Bounds::EMPTY;
         let mut cur_draws = 0usize;
         let mut cur_effects = false;
+        let mut rounded_clip = false;
         let mut cur_has_xf = false;
         let mut xf = base_xf;
-        let mut filter_pad = (0.0f32, 0.0f32);
+        let mut filter_pad = (0.0f32, 0.0f32, 0);
+        let mut max_filter_stages = 0;
         let mut in_mask_source = false;
+        let mut text_memo = TextBoundsMemo::default();
 
         for pos in body_start..body_end {
             let item = &list.items[pos];
@@ -371,16 +514,21 @@ impl DisplayListSpatialIndex {
                 cur_bounds = Bounds::EMPTY;
                 cur_draws = 0;
                 cur_effects = false;
+                rounded_clip = false;
                 cur_has_xf = false;
                 xf = base_xf;
-                filter_pad = (0.0, 0.0);
+                filter_pad = (0.0, 0.0, 0);
                 in_mask_source = false;
             }
             use wt::DisplayItem::*;
             let mut ink = Bounds::EMPTY;
             let pad_scale = if active.is_some() { 1.0 / zoom } else { 1.0 };
             match item {
-                PushClip { rect, .. } => {
+                PushClip { rect, radii } => {
+                    // A compositor transform can stretch a circular corner.
+                    let rounded = has_radii(*radii);
+                    rounded_clip |= rounded;
+                    cur_effects |= !xf.is_axis_aligned() || (rounded && stretches_corners(xf));
                     stack.push((Tag::Clip, xf, filter_pad, in_mask_source, active));
                     ink = map_bounds(xf, *rect).expand_xy(filter_pad.0, filter_pad.1);
                 }
@@ -397,12 +545,14 @@ impl DisplayListSpatialIndex {
                     cur_has_xf = true;
                     stack.push((Tag::Transform, xf, filter_pad, in_mask_source, active));
                     if movable_root && translation(m) {
-                        let complex = active.is_some() || xf != base_xf || filter_pad != (0.0, 0.0);
+                        let complex = active.is_some() || xf != base_xf || filter_pad.2 != 0;
                         active = Some(moving.len());
                         moving.push(MovingBounds { item: pos, entry: entries.len(),
                             local: if complex { Bounds::UNBOUNDED } else { Bounds::EMPTY },
                             offset: wt::Point::new(m[4], m[5]), scale: zoom });
-                        xf = Affine::IDENTITY;
+                        // A complex part is already unbounded. Keep its outer
+                        // scale and rotation for classifying descendant clips.
+                        if !complex { xf = Affine::IDENTITY; }
                     } else {
                         if let Some(i) = active { moving[i].local = Bounds::UNBOUNDED; }
                         xf = xf.then_inner(&Affine::from_array(*m));
@@ -413,12 +563,13 @@ impl DisplayListSpatialIndex {
                     if let Some(i) = active { moving[i].local = Bounds::UNBOUNDED; }
                     xf = xf.then_inner(&Affine::translation(-offset.x, -offset.y));
                 }
-                PushFilter { bounds, ops } => {
+                PushFilter(filter) => {
                     cur_effects = true;
                     stack.push((Tag::Filter, xf, filter_pad, in_mask_source, active));
-                    let (dx, dy) = filter_reach(ops, xf, pad_scale);
-                    filter_pad = (filter_pad.0 + dx, filter_pad.1 + dy);
-                    ink = map_bounds(xf, *bounds).expand_xy(filter_pad.0, filter_pad.1);
+                    let (dx, dy, stages) = filter_reach(&filter.ops, xf, pad_scale);
+                    filter_pad = (filter_pad.0 + dx, filter_pad.1 + dy, filter_pad.2 + stages);
+                    max_filter_stages = max_filter_stages.max(filter_pad.2);
+                    ink = map_bounds(xf, filter.bounds).expand_xy(filter_pad.0, filter_pad.1);
                 }
                 PushMask { bounds } => {
                     cur_effects = true;
@@ -436,38 +587,62 @@ impl DisplayListSpatialIndex {
                     }
                     stack.push((Tag::Group, xf, filter_pad, in_mask_source, active));
                 }
-                PopClip | PopOpacity | PopTransform | PopScroll | PopFilter | PopMask | PopGroup => {
-                    let expected = match item {
-                        PopClip => Tag::Clip,
-                        PopOpacity => Tag::Opacity,
-                        PopTransform => Tag::Transform,
-                        PopScroll => Tag::Scroll,
-                        PopFilter => Tag::Filter,
-                        PopMask => Tag::Mask,
-                        PopGroup => Tag::Group,
-                        _ => unreachable!(),
-                    };
-                    let Some((tag, prev_xf, prev_pad, prev_src, prev_active)) = stack.pop() else {
-                        return unusable;
-                    };
-                    if tag != expected {
+                BackdropFilter(backdrop) => {
+                    cur_effects = true;
+                    let (dx, dy, stages) = filter_reach(&backdrop.ops, xf, pad_scale);
+                    max_filter_stages = max_filter_stages.max(filter_pad.2 + stages);
+                    ink = map_bounds(xf, backdrop.rect).expand_xy(filter_pad.0 + dx, filter_pad.1 + dy);
+                }
+                // The hint holds until it is reset: the pictures between stay in one entry with it.
+                SetImageRendering { pixelated } => {
+                    let open = stack.last().is_some_and(|(tag, ..)| *tag == Tag::Pixelated);
+                    if *pixelated && !open {
+                        stack.push((Tag::Pixelated, xf, filter_pad, in_mask_source, active));
+                    } else if !*pixelated && open {
+                        stack.pop();
+                    } else if !*pixelated && stack.iter().any(|(tag, ..)| *tag == Tag::Pixelated) {
                         return unusable;
                     }
-                    xf = prev_xf;
-                    filter_pad = prev_pad;
-                    in_mask_source = prev_src;
-                    active = prev_active;
                 }
-                BackdropFilter { rect, ops, .. } => {
+                PushSvgMask(mask) => {
                     cur_effects = true;
-                    let (dx, dy) = filter_reach(ops, xf, pad_scale);
-                    ink = map_bounds(xf, *rect).expand_xy(filter_pad.0 + dx, filter_pad.1 + dy);
+                    stack.push((Tag::Mask, xf, filter_pad, in_mask_source, active));
+                    ink = map_bounds(xf, mask.bounds).expand_xy(filter_pad.0, filter_pad.1);
                 }
-                // The GPU planner handles these scopes, whose ink this index does not model.
-                PushSvgMask { .. } | PushSvgFilter { .. } | PushSvgClipPath { .. } | PushScene3D
-                | PushTransform3D { .. } | BeginPlane3D { .. } | EndPlane3D | PopTransform3D | PopScene3D => return unusable,
-                draw => {
-                    if let Some(local) = item_bounds(draw) {
+                PushSvgClipPath(_) => {
+                    cur_effects = true;
+                    stack.push((Tag::Clip, xf, filter_pad, in_mask_source, active));
+                }
+                PushSvgFilter(_) => {
+                    cur_effects = true;
+                    svg_filters.push(FilterPlacement { item: pos, entry: entries.len(), moving: active, xf, pad: (filter_pad.0, filter_pad.1) });
+                    stack.push((Tag::Filter, xf, filter_pad, in_mask_source, active));
+                }
+                // Windowed paint culls projected scenes. Keep the remaining
+                // planes together for the GPU planner's depth sort. Their local
+                // ink cannot bound the scene in the surrounding affine space.
+                PushScene3D | PushTransform3D(_) | BeginPlane3D(_) => {
+                    let tag = match item {
+                        PushScene3D => Tag::Scene3D,
+                        BeginPlane3D(_) => Tag::Plane3D,
+                        _ => Tag::Transform3D,
+                    };
+                    stack.push((tag, xf, filter_pad, in_mask_source, active));
+                    ink = Bounds::UNBOUNDED;
+                }
+                _ => {
+                    if let Some(expected) = Tag::closing(item) {
+                        let Some((tag, prev_xf, prev_pad, prev_src, prev_active)) = stack.pop() else {
+                            return unusable;
+                        };
+                        if tag != expected {
+                            return unusable;
+                        }
+                        xf = prev_xf;
+                        filter_pad = prev_pad;
+                        in_mask_source = prev_src;
+                        active = prev_active;
+                    } else if let Some(local) = item_bounds_memo(list, item, Some(&mut text_memo)) {
                         if !in_mask_source {
                             cur_draws += 1;
                             total_draws += 1;
@@ -493,6 +668,7 @@ impl DisplayListSpatialIndex {
                     bounds: cur_bounds,
                     draw_count: cur_draws,
                     has_effects: cur_effects,
+                    rounded_clip,
                     scope,
                 });
             }
@@ -500,7 +676,11 @@ impl DisplayListSpatialIndex {
         if !stack.is_empty() || !peel.finished() {
             return unusable;
         }
-        let bvh = IntervalBvh::build(&entries);
+        // The index lives as long as its list: a nested page keeps no item-sized reserve.
+        if entries.capacity() > entries.len() * 2 {
+            entries.shrink_to_fit();
+        }
+        let bvh = IntervalBvh::build(&entries, |e| e.bounds);
         Self {
             usable: true,
             item_count: len,
@@ -513,6 +693,8 @@ impl DisplayListSpatialIndex {
             total_draws,
             transform_entries,
             moving,
+            max_filter_stages,
+            svg_filters: (!svg_filters.is_empty()).then(|| Arc::new(svg_filters)),
         }
     }
 
@@ -547,6 +729,14 @@ impl DisplayListSpatialIndex {
         self.moving.iter().all(|part| matches!(&items[part.item], PushTransform(m) if translation(m)))
     }
 
+    /// True when [`Self::apply_scroll_update`] keeps this index right for `items`, a list of
+    /// the same structure scrolled in place: [`Self::can_fast_apply_scroll_update`], or an index
+    /// that cannot model the list at all. That is a property of the structure alone, so a
+    /// rebuild would find the same and the planner plans such a list whole either way.
+    pub fn follows_scroll_shift(&self, items: &[wt::DisplayItem]) -> bool {
+        (!self.usable && self.item_count == items.len()) || self.can_fast_apply_scroll_update(items)
+    }
+
     pub fn entry_count(&self) -> usize {
         self.entries.len()
     }
@@ -558,10 +748,12 @@ impl DisplayListSpatialIndex {
 }
 
 /// True if an index for `prev` can be used for `next`. Compare complete payloads
-/// between the tracked positions, including nested strings, paths and gradients.
+/// between the tracked positions, including nested strings, paths and gradients, and the
+/// font and text tables the text runs point into (equal spans over other text are other runs).
 pub fn can_reuse_for_scroll_update(prev: &wt::DisplayList, next: &wt::DisplayList, index: &DisplayListSpatialIndex) -> bool {
     if prev.items.len() != next.items.len() || prev.viewport != next.viewport || prev.background != next.background
-        || prev.content_size != next.content_size || index.item_count != prev.items.len() || index.root_scroll.is_none() {
+        || prev.content_size != next.content_size || index.item_count != prev.items.len() || index.root_scroll.is_none()
+        || prev.fonts != next.fonts || prev.text_arena != next.text_arena {
         return false;
     }
     let root = |list: &wt::DisplayList| match list.items.first() {
@@ -599,27 +791,55 @@ pub fn plan_windowed<'a>(list: &'a wt::DisplayList, index: &DisplayListSpatialIn
 }
 
 pub fn plan_windowed_into(list: &wt::DisplayList, index: &DisplayListSpatialIndex, viewport: wt::Rect, env: PlanEnv, scratch: &mut PaintPlanScratch) {
+    plan_windowed_with_resources(list, index, viewport, env, scratch, None);
+}
+
+pub(crate) fn plan_windowed_with_resources(list: &wt::DisplayList, index: &DisplayListSpatialIndex, viewport: wt::Rect,
+    env: PlanEnv, scratch: &mut PaintPlanScratch, resources: Option<&crate::WebResourceStore>) {
     if !index.usable || index.item_count != list.items.len() || is_empty(viewport) {
-        return plan_full_into(list, viewport, env, scratch);
+        return plan_full_into(list, viewport, env, scratch, resources);
     }
     let current_scroll = match index.root_scroll {
         Some((open_idx, _)) => match list.items.get(open_idx) {
             Some(wt::DisplayItem::PushScroll { offset, .. }) => *offset,
-            _ => return plan_full_into(list, viewport, env, scratch),
+            _ => return plan_full_into(list, viewport, env, scratch, resources),
         },
         None => wt::Point::ZERO,
     };
     if let Some((open_idx, _, z)) = index.root_scale {
         if !matches!(list.items.get(open_idx), Some(wt::DisplayItem::PushTransform(m)) if *m == scopes::scale_matrix(z)) {
-            return plan_full_into(list, viewport, env, scratch);
+            return plan_full_into(list, viewport, env, scratch, resources);
         }
     }
-    let query_rect = wt::Rect::new(viewport.x + current_scroll.x, viewport.y + current_scroll.y, viewport.width, viewport.height);
+    // The planner rounds the scroll to a device pixel.
+    let edge = if env.dpi > 0.0 && env.dpi.is_finite() { 1.0 / env.dpi } else { 1.0 };
+    // The index stays in committed coordinates during a compositor transform.
+    // As the page shrinks, a device pixel spans more of the index on that axis.
+    // Each CSS filter stage also needs one drawable pixel beyond its scaled
+    // blur or shadow. Add only what's missing from the indexed padding.
+    let pad = |scale: f32| edge / scale.min(1.)
+        + (scale.recip() - FILTER_PAD).max(0.) * index.max_filter_stages as f32;
+    let (query, dx, dy, pixel) = match scratch.overrides.pinch {
+        Some([sx, _, _, sy, tx, ty]) if sx > 0. && sy > 0. => (
+            wt::Rect::new((viewport.x - tx) / sx, (viewport.y - ty) / sy, viewport.width / sx, viewport.height / sy),
+            pad(sx), pad(sy), edge / sx.min(sy).min(1.)),
+        _ => (viewport, edge, edge, edge),
+    };
+    let query_rect = wt::Rect::new(query.x + current_scroll.x - dx, query.y + current_scroll.y - dy,
+        query.width + 2.0 * dx, query.height + 2.0 * dy);
     let scroll_changed = current_scroll != index.build_scroll;
 
+    let stretched = scratch.overrides.pinch.is_some_and(|m| stretches_corners(Affine::from_array(m)));
+    let mut two_pass = false;
     let marks = &mut scratch.scope_marks;
     marks.clear();
-    marks.extend(index.scopes.iter().map(|s| s.always_emit_if_visible && scopes::scope_visible(s.bounds, query_rect)));
+    marks.extend(index.scopes.iter().map(|s| {
+        let visible = s.always_emit_if_visible && scopes::scope_visible(s.bounds, query_rect);
+        if stretched && visible {
+            two_pass |= matches!(list.items[s.open], wt::DisplayItem::PushClip { radii, .. } if has_radii(radii));
+        }
+        visible
+    }));
     let hit_indices = &mut scratch.hits;
     hit_indices.clear();
     if let Some(bvh) = &index.bvh {
@@ -636,6 +856,21 @@ pub fn plan_windowed_into(list: &wt::DisplayList, index: &DisplayListSpatialInde
         }
     }
     let static_hits = hit_indices.len();
+    // The immutable BVH describes the committed transform. Include the balanced
+    // entry for each moved slot even when its old bounds miss the viewport.
+    let mut moved = false;
+    for (&slot, value) in &scratch.overrides.values {
+        if matches!(value, crate::compositor::LayerValue::Opacity(_)) { continue; }
+        let item = slot + scratch.overrides.zoom_slot;
+        let k = index.entries.partition_point(|entry| entry.end < item);
+        if index.entries.get(k).is_some_and(|entry| entry.start <= item) {
+            hit_indices.push(k);
+            moved = true;
+        } else {
+            // A transform peeled as the outer zoom no longer wraps a static grid.
+            return plan_full_into(list, viewport, env, scratch, resources);
+        }
+    }
     if scroll_changed {
         // Compatibility with callers that change a list in place without installing an update.
         hit_indices.extend_from_slice(&index.transform_entries);
@@ -647,6 +882,7 @@ pub fn plan_windowed_into(list: &wt::DisplayList, index: &DisplayListSpatialInde
             if part.intersects(query_rect) { hit_indices.push(part.entry); }
         }
     }
+    scratch.filter_index.visit(list, index, resources, pixel, query_rect, hit_indices);
     if hit_indices.len() != static_hits {
         hit_indices.sort_unstable();
         hit_indices.dedup();
@@ -655,15 +891,16 @@ pub fn plan_windowed_into(list: &wt::DisplayList, index: &DisplayListSpatialInde
 
     let mut ranges = std::mem::take(&mut scratch.ranges);
     ranges.clear();
-    let (mut visited_draws, mut two_pass) = (0usize, false);
+    two_pass |= moved;
+    let mut visited_draws = 0usize;
     for &idx in scratch.hits.iter() {
         let e = index.entries[idx];
         visited_draws += e.draw_count;
-        two_pass |= e.has_effects;
+        two_pass |= e.has_effects || (stretched && e.rounded_clip);
     }
     scopes::emit_ranges(index, &scratch.hits, &scratch.scope_marks, &mut ranges);
     let skipped_draws = index.total_draws.saturating_sub(visited_draws);
-    plan_into(list, viewport, Some(&ranges), two_pass, skipped_draws, env, scratch);
+    plan_into(list, viewport, Some(&ranges), two_pass, skipped_draws, env, scratch, resources);
     scratch.ranges = ranges;
 }
 

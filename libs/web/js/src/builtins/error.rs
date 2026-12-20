@@ -24,10 +24,17 @@ pub(super) fn install(vm: &mut Vm) {
             None => base = Some(ctor),
         }
     }
-    methods(vm, base.expect("Error"), &[("isError", 1, is_error), ("captureStackTrace", 1, capture_stack_trace)]);
+    let base = base.expect("Error");
+    methods(vm, base, &[("isError", 1, is_error), ("captureStackTrace", 2, capture_stack_trace)]);
+    vm.realm.error_ctor = base;
+    let limit = vm.atoms.intern("stackTraceLimit");
+    vm.define_value(base, limit, JsValue::from_i32(crate::error::DEFAULT_STACK_TRACE_LIMIT), PropFlags::DEFAULT);
     let proto = vm.realm.error_protos[0];
     methods(vm, proto, &[("toString", 0, to_string)]);
-    vm.realm.error_stack_key = vm.atoms.new_private("stack".into());
+    // One key for the VM, so a trace reads back through any realm's getter.
+    if vm.current_realm() == crate::vm::realm::RealmId(0) {
+        vm.error_stack_key = vm.atoms.new_private("stack".into());
+    }
     let flags = PropFlags(PropFlags::CONFIGURABLE);
     let get = vm.new_native_fn("get stack", 0, stack, false);
     vm.define_accessor(proto, Atom::STACK, get, true, flags);
@@ -47,12 +54,12 @@ fn stack(cx: &mut JsContext<'_>, this: JsValue, _: &[JsValue]) -> JsResult<JsVal
     Ok(cx.vm.error_stack(obj).unwrap_or_else(|| cx.vm.new_string("")))
 }
 
-/// `set Error.prototype.stack`: a String becomes an own `stack` of the
-/// receiver, never of `Error.prototype`.
+/// `set Error.prototype.stack`: any value becomes an own `stack` data property
+/// of the receiver, never of `Error.prototype`.
 fn set_stack(cx: &mut JsContext<'_>, this: JsValue, args: &[JsValue]) -> JsResult<JsValue> {
     let value = arg(args, 0);
-    if !this.is_object() || !value.is_string() {
-        return Err(cx.vm.type_error("Error.prototype.stack takes an object and a string"));
+    if !this.is_object() {
+        return Err(cx.vm.type_error("Error.prototype.stack requires that 'this' be an Object"));
     }
     let home = cx.vm.realm.error_protos[0];
     super::iterator_helpers::set_ignoring_prototype(cx, this, home, Atom::STACK, value)
@@ -113,12 +120,16 @@ fn is_error(cx: &mut JsContext<'_>, _: JsValue, args: &[JsValue]) -> JsResult<Js
     Ok(JsValue::from_bool(is))
 }
 
-/// `Error.captureStackTrace(obj)`: a `stack` built as an error's is.
+/// `Error.captureStackTrace(obj, ctorOpt)`: a `stack` built as an error's is,
+/// without the frames of `ctorOpt` and those it called.
 fn capture_stack_trace(cx: &mut JsContext<'_>, _: JsValue, args: &[JsValue]) -> JsResult<JsValue> {
     let target = arg(args, 0);
     let Some(obj) = target.as_obj() else { return Err(cx.vm.type_error("Error.captureStackTrace requires an object")) };
     let header = to_string(cx, target, &[])?;
-    let text = format!("{}\n{}", cx.to_string(header)?, cx.vm.capture_stack());
+    let header = cx.to_string(header)?;
+    let above = arg(args, 1);
+    let above = above.as_obj().filter(|_| cx.vm.is_callable(above));
+    let text = format!("{}\n{}", header, cx.vm.capture_stack_above(above));
     let desc = super::object::PropDesc {
         value: Some(cx.vm.new_string(&text)), writable: Some(true), enumerable: Some(false), configurable: Some(true),
         ..Default::default()

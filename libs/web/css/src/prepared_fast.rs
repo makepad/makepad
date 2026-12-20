@@ -12,6 +12,8 @@
 //! on the direction or writing mode keep their tokens.
 
 use crate::cascade_revert::RevertKind;
+use crate::layout_props::DISPLAY;
+use crate::cascade_text::POINTER_EVENTS;
 use crate::shorthand::{set_inh, Builder, Prepared};
 use crate::style::*;
 use crate::tokenizer::{serialize, Token};
@@ -44,6 +46,12 @@ impl CssWideKeyword {
     pub(crate) fn parse(tokens: &[Token]) -> Option<Self> {
         let [Token::Ident(word)] = tokens else { return None };
         CSS_WIDE.iter().find(|(name, _)| word == name).map(|&(_, kw)| kw)
+    }
+
+    /// Lookup for authored CSS. Prepared declarations use exact spelling to
+    /// preserve the source text when serializing without the original tokens.
+    pub(crate) fn from_word(word: &str) -> Option<Self> {
+        CSS_WIDE.iter().find(|(name, _)| word.eq_ignore_ascii_case(name)).map(|&(_, kw)| kw)
     }
 
     pub(crate) fn name(self) -> &'static str {
@@ -116,6 +124,10 @@ pub(crate) fn literal_color(id: PropId, tokens: &[Token]) -> Option<([Color; 2],
             Some(([color; 2], ColorSrc::Hex { len: value.len() as u8, upper }))
         }
         [Token::Ident(word)] => {
+            // The element supplies these system colours at computed-value time.
+            if word.eq_ignore_ascii_case("accentcolor") || word.eq_ignore_ascii_case("accentcolortext") {
+                return None;
+            }
             let colors = if word.eq_ignore_ascii_case("transparent") {
                 [Color::TRANSPARENT; 2]
             } else {
@@ -136,51 +148,34 @@ pub(crate) enum FastValue {
     Px(f32),
     Percent(f32),
     Number(f32, bool),
+    Integer(i32),
 }
 
 type Kw<T> = &'static [(&'static str, T)];
 
-const DISPLAY: Kw<Display> = &[
-    ("none", Display::None), ("contents", Display::Contents), ("block", Display::Block), ("flow", Display::Block),
-    ("inline", Display::Inline), ("inline-block", Display::InlineBlock), ("flow-root", Display::FlowRoot),
-    ("flex", Display::Flex), ("-webkit-flex", Display::Flex), ("inline-flex", Display::InlineFlex),
-    ("-webkit-inline-flex", Display::InlineFlex), ("grid", Display::Grid), ("inline-grid", Display::InlineGrid),
-    ("table", Display::Table), ("inline-table", Display::InlineTable), ("table-row-group", Display::TableRowGroup),
-    ("table-header-group", Display::TableHeaderGroup), ("table-footer-group", Display::TableFooterGroup),
-    ("table-row", Display::TableRow), ("table-cell", Display::TableCell), ("table-caption", Display::TableCaption),
-    ("table-column", Display::TableColumn), ("table-column-group", Display::TableColumnGroup),
-    ("list-item", Display::ListItem),
-];
-const POSITION: Kw<Position> = &[
+pub(crate) const POSITION: Kw<Position> = &[
     ("static", Position::Static), ("relative", Position::Relative), ("absolute", Position::Absolute),
     ("fixed", Position::Fixed), ("sticky", Position::Sticky), ("-webkit-sticky", Position::Sticky),
 ];
-const FLOAT: Kw<Float> = &[("none", Float::None), ("left", Float::Left), ("right", Float::Right)];
-const CLEAR: Kw<Clear> = &[("none", Clear::None), ("left", Clear::Left), ("right", Clear::Right), ("both", Clear::Both)];
-const BOX_SIZING: Kw<BoxSizing> = &[("content-box", BoxSizing::ContentBox), ("border-box", BoxSizing::BorderBox)];
-const OVERFLOW: Kw<Overflow> = &[
+pub(crate) const FLOAT: Kw<Float> = &[("none", Float::None), ("left", Float::Left), ("right", Float::Right)];
+pub(crate) const CLEAR: Kw<Clear> = &[("none", Clear::None), ("left", Clear::Left), ("right", Clear::Right), ("both", Clear::Both)];
+pub(crate) const BOX_SIZING: Kw<BoxSizing> = &[("content-box", BoxSizing::ContentBox), ("border-box", BoxSizing::BorderBox)];
+pub(crate) const OVERFLOW: Kw<Overflow> = &[
     ("visible", Overflow::Visible), ("hidden", Overflow::Hidden), ("scroll", Overflow::Scroll),
     ("auto", Overflow::Auto), ("overlay", Overflow::Auto), ("clip", Overflow::Clip),
 ];
-const VISIBILITY: Kw<Visibility> =
+pub(crate) const VISIBILITY: Kw<Visibility> =
     &[("visible", Visibility::Visible), ("hidden", Visibility::Hidden), ("collapse", Visibility::Collapse)];
-const TEXT_ALIGN: Kw<TextAlign> = &[
+pub(crate) const TEXT_ALIGN: Kw<TextAlign> = &[
     ("start", TextAlign::Start), ("end", TextAlign::End), ("left", TextAlign::Left), ("right", TextAlign::Right),
     ("center", TextAlign::Center), ("justify", TextAlign::Justify), ("-webkit-center", TextAlign::Center),
     ("-moz-center", TextAlign::Center), ("-webkit-left", TextAlign::Left), ("-webkit-right", TextAlign::Right),
 ];
-const FLEX_DIRECTION: Kw<FlexDirection> = &[
+pub(crate) const FLEX_DIRECTION: Kw<FlexDirection> = &[
     ("row", FlexDirection::Row), ("row-reverse", FlexDirection::RowReverse),
     ("column", FlexDirection::Column), ("column-reverse", FlexDirection::ColumnReverse),
 ];
-const FLEX_WRAP: Kw<FlexWrap> = &[("nowrap", FlexWrap::NoWrap), ("wrap", FlexWrap::Wrap), ("wrap-reverse", FlexWrap::WrapReverse)];
-/// `cascade_text`'s `pointer-events` keywords: only `none` disables hit testing.
-const POINTER_EVENTS: Kw<PointerEvents> = &[
-    ("auto", PointerEvents::Auto), ("none", PointerEvents::None), ("visiblepainted", PointerEvents::Auto),
-    ("visiblefill", PointerEvents::Auto), ("visiblestroke", PointerEvents::Auto), ("visible", PointerEvents::Auto),
-    ("painted", PointerEvents::Auto), ("fill", PointerEvents::Auto), ("stroke", PointerEvents::Auto),
-    ("all", PointerEvents::Auto), ("bounding-box", PointerEvents::Auto),
-];
+pub(crate) const FLEX_WRAP: Kw<FlexWrap> = &[("nowrap", FlexWrap::NoWrap), ("wrap", FlexWrap::Wrap), ("wrap-reverse", FlexWrap::WrapReverse)];
 const FONT_STYLE: Kw<bool> = &[("normal", false), ("italic", true)];
 const FONT_WEIGHT: Kw<f32> = &[("normal", 400.0), ("bold", 700.0)];
 const BORDER_STYLE: Kw<BorderStyle> = &[
@@ -189,61 +184,86 @@ const BORDER_STYLE: Kw<BorderStyle> = &[
     ("groove", BorderStyle::Solid), ("ridge", BorderStyle::Solid), ("inset", BorderStyle::Solid),
     ("outset", BorderStyle::Solid),
 ];
-const BORDER_WIDTH: Kw<f32> = &[("thin", 1.0), ("medium", 3.0), ("thick", 5.0)];
-/// `parse_size`'s keywords; `none` only for `max-*`, `auto` never there, `content` only for `flex-basis`.
-const SIZE: Kw<u8> = &[
-    ("auto", 0), ("none", 1), ("stretch", 2), ("-webkit-fill-available", 2), ("min-content", 3),
-    ("max-content", 4), ("fit-content", 5), ("content", 6),
-];
-const AUTO: Kw<()> = &[("auto", ())];
-const NORMAL: Kw<()> = &[("normal", ())];
-const WHITE_SPACE_COLLAPSE: Kw<()> =
-    &[("collapse", ()), ("discard", ()), ("preserve", ()), ("preserve-breaks", ()), ("break-spaces", ())];
-const TEXT_WRAP_MODE: Kw<()> = &[("wrap", ()), ("nowrap", ())];
+pub(crate) fn line_style(tokens: &[Token], outline: bool) -> Option<(&'static str, BorderStyle)> {
+    let word = crate::values::comp_ident(tokens)?;
+    // The UA focus style is a solid ring or a native face's own.
+    if outline && word.eq_ignore_ascii_case("auto") {
+        return Some(("auto", BorderStyle::Solid));
+    }
+    let pair = BORDER_STYLE.iter().copied().find(|(name, _)| word.eq_ignore_ascii_case(name))?;
+    (!outline || pair.1 != BorderStyle::Hidden).then_some(pair)
+}
 
-/// Runs `$body` with `$t` bound to the keyword table of `$id` (empty for other properties).
-macro_rules! keyword_table {
-    ($id:expr, |$t:ident| $body:expr) => {{
+pub(crate) const BORDER_WIDTH: Kw<f32> = &[("thin", 1.0), ("medium", 3.0), ("thick", 5.0)];
+/// A shared table for standalone and prepared sizing keywords.
+static SIZE: Kw<LengthOrAuto> = &[
+    ("auto", LengthOrAuto::Auto), ("none", LengthOrAuto::Auto),
+    ("stretch", LengthOrAuto::Stretch(None)), ("-webkit-fill-available", LengthOrAuto::Stretch(None)),
+    ("min-content", LengthOrAuto::MinContent), ("max-content", LengthOrAuto::MaxContent),
+    ("fit-content", LengthOrAuto::FitContent(None)), ("content", LengthOrAuto::Content),
+];
+
+fn accepts_size(id: PropId, name: &str) -> bool {
+    let max = matches!(id, PropId::MaxWidth | PropId::MaxHeight);
+    match name {
+        "auto" => !max,
+        "none" => max,
+        "content" => id == PropId::FlexBasis,
+        _ => true,
+    }
+}
+
+pub(crate) fn size_keyword(id: PropId, word: &str) -> Option<LengthOrAuto> {
+    let (name, value) = SIZE.iter().find(|(name, _)| word.eq_ignore_ascii_case(name))?;
+    accepts_size(id, name).then(|| value.clone())
+}
+
+fn names<T>(table: Kw<T>) -> impl Iterator<Item = &'static str> {
+    table.iter().map(|(name, _)| *name)
+}
+
+/// Look up the position or name in the property's canonical keyword list.
+/// Typed lists provide their names without allocating a parallel table.
+macro_rules! keyword_names {
+    ($id:expr, $lookup:ident($arg:expr)) => {{
         use PropId as P;
         match $id {
-            P::Display => { let $t = DISPLAY; $body }
-            P::Position => { let $t = POSITION; $body }
-            P::Float => { let $t = FLOAT; $body }
-            P::Clear => { let $t = CLEAR; $body }
-            P::BoxSizing => { let $t = BOX_SIZING; $body }
-            P::OverflowX | P::OverflowY => { let $t = OVERFLOW; $body }
-            P::Visibility => { let $t = VISIBILITY; $body }
-            P::TextAlign => { let $t = TEXT_ALIGN; $body }
-            P::FlexDirection => { let $t = FLEX_DIRECTION; $body }
-            P::FlexWrap => { let $t = FLEX_WRAP; $body }
-            P::PointerEvents => { let $t = POINTER_EVENTS; $body }
-            P::FontStyle => { let $t = FONT_STYLE; $body }
-            P::FontWeight => { let $t = FONT_WEIGHT; $body }
-            P::BorderTopStyle | P::BorderRightStyle | P::BorderBottomStyle | P::BorderLeftStyle => { let $t = BORDER_STYLE; $body }
-            P::BorderTopWidth | P::BorderRightWidth | P::BorderBottomWidth | P::BorderLeftWidth => { let $t = BORDER_WIDTH; $body }
-            P::Width | P::Height | P::MinWidth | P::MinHeight | P::MaxWidth | P::MaxHeight | P::FlexBasis => { let $t = SIZE; $body }
+            P::Display => names(DISPLAY).$lookup($arg),
+            P::Position => names(POSITION).$lookup($arg),
+            P::Float => names(FLOAT).$lookup($arg),
+            P::Clear => names(CLEAR).$lookup($arg),
+            P::BoxSizing => names(BOX_SIZING).$lookup($arg),
+            P::OverflowX | P::OverflowY => names(OVERFLOW).$lookup($arg),
+            P::Visibility => names(VISIBILITY).$lookup($arg),
+            P::TextAlign => names(TEXT_ALIGN).$lookup($arg),
+            P::FlexDirection => names(FLEX_DIRECTION).$lookup($arg),
+            P::FlexWrap => names(FLEX_WRAP).$lookup($arg),
+            P::PointerEvents => names(POINTER_EVENTS).$lookup($arg),
+            P::FontStyle => names(FONT_STYLE).$lookup($arg),
+            P::FontWeight => names(FONT_WEIGHT).$lookup($arg),
+            P::BorderTopStyle | P::BorderRightStyle | P::BorderBottomStyle | P::BorderLeftStyle => {
+                names(BORDER_STYLE).$lookup($arg)
+            }
+            P::BorderTopWidth | P::BorderRightWidth | P::BorderBottomWidth | P::BorderLeftWidth => {
+                names(BORDER_WIDTH).$lookup($arg)
+            }
+            P::Width | P::Height | P::MinWidth | P::MinHeight | P::MaxWidth | P::MaxHeight | P::FlexBasis => {
+                names(SIZE).$lookup($arg)
+            }
             P::ZIndex | P::MarginTop | P::MarginRight | P::MarginBottom | P::MarginLeft
-            | P::Top | P::Right | P::Bottom | P::Left => { let $t = AUTO; $body }
-            P::RowGap | P::ColumnGap => { let $t = NORMAL; $body }
-            P::WhiteSpaceCollapse => { let $t = WHITE_SPACE_COLLAPSE; $body }
-            P::TextWrapMode => { let $t = TEXT_WRAP_MODE; $body }
-            _ => { let $t: Kw<()> = &[]; $body }
+            | P::Top | P::Right | P::Bottom | P::Left => ["auto"].into_iter().$lookup($arg),
+            P::RowGap | P::ColumnGap => ["normal"].into_iter().$lookup($arg),
+            P::WhiteSpaceCollapse | P::TextWrapMode => $id.extra_keywords().iter().copied().$lookup($arg),
+            _ => None,
         }
     }};
 }
 
 fn keyword_index(id: PropId, word: &str) -> Option<u8> {
-    let index = keyword_table!(id, |t| t.iter().position(|(name, _)| *name == word))? as u8;
+    let index = keyword_names!(id, position(|name| name == word))? as u8;
     if matches!(id, PropId::Width | PropId::Height | PropId::MinWidth | PropId::MinHeight | PropId::MaxWidth
         | PropId::MaxHeight | PropId::FlexBasis) {
-        let max = matches!(id, PropId::MaxWidth | PropId::MaxHeight);
-        let ok = match SIZE[index as usize].1 {
-            0 => !max,
-            1 => max,
-            6 => id == PropId::FlexBasis,
-            _ => true,
-        };
-        return ok.then_some(index);
+        return accepts_size(id, word).then_some(index);
     }
     Some(index)
 }
@@ -257,6 +277,7 @@ impl FastValue {
             [Token::Ident(word)] => Self::Keyword(keyword_index(id, word)?),
             [Token::Dimension { value, unit, has_sign, .. }] if unit == "px" && plain(*value, *has_sign) => Self::Px(*value),
             [Token::Percentage(value)] => Self::Percent(*value),
+            [Token::Integer { value, has_sign, .. }] if *value < 0 || !has_sign => Self::Integer(*value),
             [Token::Number { value, is_integer, has_sign }] if plain(*value, *has_sign) => Self::Number(*value, *is_integer),
             _ => return None,
         };
@@ -271,6 +292,7 @@ impl FastValue {
             Self::Px(v) => (Some(v), None, None),
             Self::Percent(v) => (None, Some(v), None),
             Self::Number(v, is_integer) => (None, None, Some((v, is_integer))),
+            Self::Integer(_) => return matches!(id, P::ZIndex | P::Order),
         };
         let zero = number.is_some_and(|(v, _)| v == 0.0);
         let non_negative = |v: Option<f32>| v.is_some_and(|v| v >= 0.0);
@@ -294,9 +316,10 @@ impl FastValue {
     /// The text of the token this value came from.
     pub(crate) fn serialize(self, id: PropId) -> String {
         let token = match self {
-            Self::Keyword(k) => return keyword_table!(id, |t| t.get(k as usize).map_or("", |(name, _)| *name)).to_owned(),
+            Self::Keyword(k) => return keyword_names!(id, nth(k as usize)).unwrap_or("").to_owned(),
             Self::Px(value) => Token::Dimension { value, unit: "px".into(), is_integer: false, has_sign: false },
             Self::Percent(value) => Token::Percentage(value),
+            Self::Integer(value) => return value.to_string(),
             Self::Number(value, is_integer) => Token::Number { value, is_integer, has_sign: false },
         };
         serialize(std::slice::from_ref(&token))
@@ -307,13 +330,18 @@ impl FastValue {
         match self {
             Self::Px(v) => LengthPercentage::Px(v),
             Self::Percent(v) => LengthPercentage::Percent(v),
-            Self::Number(..) | Self::Keyword(_) => LengthPercentage::Px(0.0),
+            Self::Number(..) | Self::Integer(_) | Self::Keyword(_) => LengthPercentage::Px(0.0),
         }
+    }
+
+    fn integer(self) -> i32 {
+        if let Self::Integer(v) = self { v } else { self.number() as i32 }
     }
 
     fn number(self) -> f32 {
         match self {
             Self::Px(v) | Self::Percent(v) | Self::Number(v, _) => v,
+            Self::Integer(v) => v as f32,
             Self::Keyword(_) => 0.0,
         }
     }
@@ -343,51 +371,28 @@ impl Prepared {
         match id {
             P::Display => {
                 let Some(k) = k else { return false };
-                (b.bx.display, b.bx.legacy_box) = (DISPLAY[k].1, false);
-                if b.bx.ext.as_ref().is_some_and(|e| e.display_css.is_some()) {
-                    b.bx.ext.get_or_insert_with(Default::default).display_css = None;
-                }
+                b.bx.set_display(DISPLAY[k].1, false, None, None);
             }
             P::Position => b.bx.position = POSITION[k.unwrap_or(0)].1,
-            P::Float => {
-                b.bx.float = FLOAT[k.unwrap_or(0)].1;
-                if b.bx.ext.as_ref().is_some_and(|e| e.float_logical.is_some()) {
-                    b.bx.ext.get_or_insert_with(Default::default).float_logical = None;
-                }
-            }
-            P::Clear => {
-                b.bx.clear = CLEAR[k.unwrap_or(0)].1;
-                if b.bx.ext.as_ref().is_some_and(|e| e.clear_logical.is_some()) {
-                    b.bx.ext.get_or_insert_with(Default::default).clear_logical = None;
-                }
-            }
-            P::BoxSizing => b.bx.box_sizing = BOX_SIZING[k.unwrap_or(0)].1,
+            P::Float => b.bx.set_float(FLOAT[k.unwrap_or(0)].1, None),
+            P::Clear => b.bx.set_clear(CLEAR[k.unwrap_or(0)].1, None),
+            P::BoxSizing => b.bx.limits_mut().box_sizing = BOX_SIZING[k.unwrap_or(0)].1,
             P::OverflowX => b.bx.overflow_x = OVERFLOW[k.unwrap_or(0)].1,
             P::OverflowY => b.bx.overflow_y = OVERFLOW[k.unwrap_or(0)].1,
             P::Visibility => set_inh!(b, visibility, VISIBILITY[k.unwrap_or(0)].1),
             P::TextAlign => {
                 set_inh!(b, text_align, TEXT_ALIGN[k.unwrap_or(0)].1);
-                if b.inherited.ext.as_ref().is_some_and(|e| e.text_align_css.is_some()) {
-                    let mut e = b.inherited.ext.as_deref().cloned().unwrap_or_default();
-                    e.text_align_css = None;
-                    set_inh!(b, ext, Some(Arc::new(e)));
-                }
+                set_inh!(b, ext.text_align_css, None);
             }
             P::FlexDirection => b.bx.flex_direction = FLEX_DIRECTION[k.unwrap_or(0)].1,
             P::FlexWrap => {
                 b.bx.flex_wrap = FLEX_WRAP[k.unwrap_or(0)].1;
-                if b.bx.ext.is_some() {
-                    b.bx.ext.get_or_insert_with(Default::default).set_extra(P::FlexWrap, None);
-                }
+                b.bx.set_extra(P::FlexWrap, None);
             }
             P::PointerEvents => set_inh!(b, pointer_events, POINTER_EVENTS[k.unwrap_or(0)].1),
             P::FontStyle => {
                 set_inh!(b, font_italic, FONT_STYLE[k.unwrap_or(0)].1);
-                if b.inherited.ext.as_ref().is_some_and(|e| e.extra(P::FontStyle).is_some()) {
-                    let mut e = b.inherited.ext.as_deref().cloned().unwrap_or_default();
-                    e.set_extra(P::FontStyle, None);
-                    set_inh!(b, ext, Some(Arc::new(e)));
-                }
+                b.set_inh_extra(id, None);
             }
             P::FontWeight => {
                 let w = k.map_or_else(|| v.number(), |k| FONT_WEIGHT[k].1);
@@ -395,34 +400,16 @@ impl Prepared {
             }
             P::Opacity => {
                 let o = if let FastValue::Percent(p) = v { p / 100.0 } else { v.number() };
-                b.bx.opacity = if o.is_nan() { 0.0 } else { o.clamp(0.0, 1.0) };
+                b.bx.fx_mut().opacity = if o.is_nan() { 0.0 } else { o.clamp(0.0, 1.0) };
             }
-            P::ZIndex => b.bx.z_index = if k.is_some() { None } else { Some(v.number() as i32) },
-            P::Order => b.bx.order = v.number() as i32,
+            P::ZIndex => b.bx.pos_mut().z_index = if k.is_some() { None } else { Some(v.integer()) },
+            P::Order => b.bx.pos_mut().order = v.integer(),
             P::BorderTopStyle | P::BorderRightStyle | P::BorderBottomStyle | P::BorderLeftStyle => {
-                b.bx.border_style[id as usize - P::BorderTopStyle as usize] = BORDER_STYLE[k.unwrap_or(0)].1;
+                b.apply_line_style(id, BORDER_STYLE[k.unwrap_or(0)]);
             }
             P::Width | P::Height | P::MinWidth | P::MinHeight | P::MaxWidth | P::MaxHeight | P::FlexBasis => {
-                let size = match k.map(|k| SIZE[k].1) {
-                    Some(0 | 1) => LengthOrAuto::Auto,
-                    Some(2) => LengthOrAuto::Stretch(None),
-                    Some(3) => LengthOrAuto::MinContent,
-                    Some(4) => LengthOrAuto::MaxContent,
-                    Some(5) => LengthOrAuto::FitContent(None),
-                    Some(_) => LengthOrAuto::Content,
-                    None => LengthOrAuto::Length(v.length_percentage()),
-                };
-                let size = crate::cascade::non_negative_size(size);
-                if let Some(ext) = &mut b.bx.ext { ext.set_extra(id, None); }
-                *match id {
-                    P::Width => &mut b.bx.width,
-                    P::Height => &mut b.bx.height,
-                    P::MinWidth => &mut b.bx.min_width,
-                    P::MinHeight => &mut b.bx.min_height,
-                    P::MaxWidth => &mut b.bx.max_width,
-                    P::MaxHeight => &mut b.bx.max_height,
-                    _ => &mut b.bx.flex_basis,
-                } = size;
+                let size = k.map_or_else(|| LengthOrAuto::Length(v.length_percentage()), |k| SIZE[k].1.clone());
+                return b.bx.set_size(id, crate::cascade::non_negative_size(size), None);
             }
             P::MarginTop | P::MarginRight | P::MarginBottom | P::MarginLeft => {
                 let m = if k.is_some() { LengthOrAuto::Auto } else { LengthOrAuto::Length(v.length_percentage()) };
@@ -434,35 +421,24 @@ impl Prepared {
             }
             P::Top | P::Right | P::Bottom | P::Left => {
                 let o = if k.is_some() { LengthOrAuto::Auto } else { LengthOrAuto::Length(v.length_percentage()) };
-                *b.bx.inset.side_mut(id as usize - P::Top as usize) = o;
+                *b.bx.pos_mut().inset.side_mut(id as usize - P::Top as usize) = o;
             }
             P::BorderTopWidth | P::BorderRightWidth | P::BorderBottomWidth | P::BorderLeftWidth => {
                 // `parse_length` reads a unitless zero as the literal `0.0`.
                 let w = match v {
                     FastValue::Keyword(k) => BORDER_WIDTH[k as usize].1,
                     FastValue::Px(px) => px,
-                    FastValue::Percent(_) | FastValue::Number(..) => 0.0,
+                    FastValue::Percent(_) | FastValue::Number(..) | FastValue::Integer(_) => 0.0,
                 };
-                b.border_width[id as usize - P::BorderTopWidth as usize] = w.max(0.0);
+                b.border_width[id as usize - P::BorderTopWidth as usize] = b.snap_line_width(w.max(0.0));
             }
             P::RowGap | P::ColumnGap => {
                 let normal = k.is_some();
                 let g = if normal { LengthPercentage::ZERO } else { crate::cascade::non_negative(v.length_percentage()) };
-                if id == P::RowGap {
-                    b.bx.row_gap = g;
-                    b.bx.row_gap_normal = normal;
-                } else {
-                    b.bx.column_gap = g;
-                    b.bx.column_gap_normal = normal;
-                }
+                b.bx.set_gap(id, g, normal);
             }
-            P::FlexGrow | P::FlexShrink => {
-                let n = v.number();
-                let n = if n.is_nan() { 0.0 } else { n.max(0.0) };
-                if id == P::FlexGrow { b.bx.flex_grow = n } else { b.bx.flex_shrink = n }
-            }
-            P::WhiteSpaceCollapse => b.set_white_space_keyword(id, WHITE_SPACE_COLLAPSE[k.unwrap_or(0)].0, "collapse"),
-            P::TextWrapMode => b.set_white_space_keyword(id, TEXT_WRAP_MODE[k.unwrap_or(0)].0, "wrap"),
+            P::FlexGrow | P::FlexShrink => b.bx.set_flex_factor(id, v.number()),
+            P::WhiteSpaceCollapse | P::TextWrapMode => b.set_extra_keyword(id, id.extra_keywords()[k.unwrap_or(0)]),
             _ => return false,
         }
         true

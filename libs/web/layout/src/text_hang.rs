@@ -104,6 +104,7 @@ pub(crate) struct Hang(u8);
 
 const TRIM_END: u8 = 16;
 const TRIM_END_IF_OVERFLOW: u8 = 32;
+const TRIM_BRACKET_IF_OVERFLOW: u8 = 64;
 
 impl Hang {
     pub(crate) fn from_style(style: &ComputedStyle) -> Self {
@@ -113,10 +114,7 @@ impl Hang {
                 flags |= match keyword { "first" => 1, "last" => 2, "allow-end" => 4, "force-end" => 8, _ => 0 };
             }
         }
-        // `trim-start` trims a line-end closing punctuation that would not otherwise fit
-        // (`allow-end`); `trim-both` / `trim-all` always trim it. The line-start trim
-        // and `normal`'s `allow-end` need to know the font has half-width alternates
-        // (`halt`), which the text measurer does not report, so they stay off.
+        // `trim-start` trims closing punctuation only when it would overflow.
         flags |= match property(style, PropId::TextSpacingTrim).and_then(|v| v.split_ascii_whitespace().next()) {
             Some("trim-start") => TRIM_END_IF_OVERFLOW,
             Some("trim-both" | "trim-all") => TRIM_END,
@@ -138,7 +136,7 @@ impl Hang {
         } else if self.0 & TRIM_END != 0 {
             Some(false)
         } else {
-            (self.0 & TRIM_END_IF_OVERFLOW != 0).then_some(true)
+            (self.0 & TRIM_END_IF_OVERFLOW != 0 || self.0 & TRIM_BRACKET_IF_OVERFLOW != 0 && closing(ch)).then_some(true)
         }
     }
 
@@ -154,6 +152,171 @@ impl Hang {
 fn fullwidth_closing(ch: char) -> bool {
     matches!(ch as u32, 0x3001 | 0x3002 | 0x3009 | 0x300B | 0x300D | 0x300F | 0x3011 | 0x3015 | 0x3017 | 0x3019
         | 0x301B | 0x301E | 0x301F | 0xFF09 | 0xFF0C | 0xFF0E | 0xFF3D | 0xFF5D | 0xFF60 | 0xFF63)
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Punctuation {
+    Open, Close, Middle, NarrowOpen, NarrowClose, Other,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum TrimMode {
+    Normal, SpaceAll, SpaceFirst, TrimStart, TrimAll,
+}
+
+/// CSS Text 4 fullwidth punctuation collapsing. The measurer reports advances
+/// but not ink extents, so use the language's conventional punctuation placement.
+#[derive(Clone, Copy)]
+pub(crate) struct SpacingTrim {
+    mode: TrimMode,
+    vertical: bool,
+    chinese: bool,
+    traditional: bool,
+}
+
+impl SpacingTrim {
+    pub(crate) fn from_style(style: &ComputedStyle) -> Self {
+        let vertical = style.inherited.writing_mode().is_vertical();
+        let mut mode = match property(style, PropId::TextSpacingTrim) {
+            Some("space-all") => TrimMode::SpaceAll,
+            Some("space-first") => TrimMode::SpaceFirst,
+            Some("trim-start" | "trim-both") => TrimMode::TrimStart,
+            Some("trim-all") => TrimMode::TrimAll,
+            _ => TrimMode::Normal,
+        };
+        if property(style, PropId::FontVariantEastAsian).is_some_and(|v| v.contains("proportional-width")) {
+            mode = TrimMode::SpaceAll;
+        }
+        // Explicit advance features supersede automatic punctuation spacing.
+        if let Some(settings) = property(style, PropId::FontFeatureSettings) {
+            let (half, proportional) = if vertical { ("\"vhal\"", "\"vpal\"") } else { ("\"halt\"", "\"palt\"") };
+            for entry in settings.split(", ") {
+                let (tag, value) = entry.split_once(' ').unwrap_or((entry, "1"));
+                if value == "0" { continue; }
+                if tag == half {
+                    mode = TrimMode::TrimAll;
+                    break;
+                }
+                if matches!(tag, "\"hwid\"" | "\"pwid\"") || tag == proportional {
+                    mode = TrimMode::SpaceAll;
+                }
+            }
+        }
+        let mut tags = style.inherited.lang().unwrap_or("").split('-');
+        let chinese = tags.next().is_some_and(|s| s.eq_ignore_ascii_case("zh"));
+        let traditional = chinese && tags.any(|s| ["Hant", "TW", "HK", "MO"].iter().any(|t| s.eq_ignore_ascii_case(t)));
+        Self { mode, vertical, chinese, traditional }
+    }
+
+    /// The blank portion of the em adjacent to an overhanging annotation.
+    pub(crate) fn ruby_blank(self, ch: char, before: bool) -> f32 {
+        match self.classify(ch) {
+            Punctuation::Middle => 0.25,
+            Punctuation::Close if before => 0.5,
+            Punctuation::Open if !before => 0.5,
+            _ => 0.,
+        }
+    }
+
+    fn classify(self, ch: char) -> Punctuation {
+        use Punctuation::*;
+        match ch {
+            '　' | '・' | '·' | '‧' => Middle,
+            '、' | '。' | '，' | '．' if self.traditional => Middle,
+            '：' | '；' if self.vertical && (ch == '；' || self.chinese) => Other,
+            '：' | '；' if self.chinese && !self.traditional => Close,
+            '：' | '；' => Middle,
+            '‘' | '“' if self.chinese => Open,
+            '’' | '”' if self.chinese => Close,
+            '‘' | '“' => NarrowOpen,
+            '’' | '”' => NarrowClose,
+            _ if fullwidth_closing(ch) && ch != '｣' => Close,
+            _ if matches!(ch, '〈'..='〝' | '（' | '［' | '｛' | '｟') && opening(ch) => Open,
+            _ if opening(ch) => NarrowOpen,
+            _ if closing(ch) => NarrowClose,
+            _ => Other,
+        }
+    }
+}
+
+impl crate::TextFragment {
+    /// Inline offset of an isolated half-width mark's original full-width glyph.
+    pub fn punctuation_offset(&self, em: f32) -> f32 {
+        if !self.trimmed { return 0.; }
+        match self.text.chars().next() {
+            Some('‘' | '“') => -0.5 * em,
+            Some(ch) if opening(ch) => -0.5 * em,
+            Some('・' | '·' | '‧' | '：' | '；') => -0.25 * em,
+            _ => 0.,
+        }
+    }
+}
+
+/// Trim an isolated punctuation cluster, preserving any author letter spacing.
+fn trim_cell(segs: &mut Segs, i: usize) {
+    let seg = &mut segs.segs[i];
+    if seg.trimmed { return; }
+    let font = &segs.fonts[seg.font].font;
+    let advance = seg.width - font.letter_spacing;
+    if (advance - font.size_px).abs() <= crate::bfc::EPS && advance > 0.0 {
+        seg.width -= advance * 0.5;
+        seg.trimmed = true;
+    }
+}
+
+/// Resolve each adjacent pair once, in logical order across inline boundaries.
+/// A closing and an opening glyph share one reduction on the smaller side,
+/// with the opening glyph taking it at equal sizes.
+pub(crate) fn measure_punctuation(segs: &mut Segs) {
+    use Punctuation::*;
+    if segs.buf.is_ascii() { return; }
+    let mut previous: Option<(usize, Punctuation, f32)> = None;
+    let mut start = true;
+    for i in 0..segs.segs.len() {
+        let s = &segs.segs[i];
+        match s.kind {
+            SegKind::Word | SegKind::Space if s.start < s.end => {}
+            SegKind::Atomic | SegKind::Break => {
+                previous = None;
+                start = s.kind == SegKind::Break;
+                continue;
+            }
+            _ => continue,
+        }
+        let text = &segs.buf[s.start..s.end];
+        let trim = segs.fonts[s.font].trim;
+        let size = segs.fonts[s.font].font.size_px;
+        let ch = text.chars().next().unwrap();
+        let class = trim.classify(ch);
+        let last = if ch.len_utf8() == text.len() { class } else { trim.classify(text.chars().next_back().unwrap()) };
+        let barrier = s.autospace_barrier_after;
+        let pairs = matches!(trim.mode, TrimMode::Normal | TrimMode::TrimStart | TrimMode::SpaceFirst);
+        if class == Close && pairs && closing(ch) {
+            // A bracket has a blank trailing half. For dots and colons whose
+            // ink bounds the measurer cannot report, leave default wrapping alone.
+            segs.fonts[s.font].hang.0 |= TRIM_BRACKET_IF_OVERFLOW;
+        }
+        if class == Open && pairs {
+            let font = &segs.fonts[s.font].font;
+            if (s.width - font.letter_spacing - font.size_px).abs() <= crate::bfc::EPS {
+                segs.segs[i].trim_at_wrap = Some(trim.mode != TrimMode::Normal);
+            }
+        }
+        if trim.mode == TrimMode::TrimAll && (matches!(class, Open | Close) || class == Middle && ch != '　')
+            || start && trim.mode == TrimMode::TrimStart && class == Open {
+            trim_cell(segs, i);
+        }
+        if pairs {
+            match (previous, class) {
+                (Some((j, Close, before)), Open) if before < size => trim_cell(segs, j),
+                (Some((_, Open | NarrowOpen | Close | Middle, _)), Open) => trim_cell(segs, i),
+                (Some((j, Close, _)), Close | NarrowClose | Middle) => trim_cell(segs, j),
+                _ => {}
+            }
+        }
+        previous = (pairs && !barrier && last != Other).then_some((i, last, size));
+        start = false;
+    }
 }
 
 // Unicode General_Category Ps.
@@ -273,7 +436,7 @@ impl Lines<'_, '_> {
                             conditional: !f.hang.accepts(ch, start_edge, last, false),
                         });
                     }
-                    if start_edge { return None; }
+                    if start_edge || piece.trimmed { return None; }
                     let conditional = f.hang.trims_end(ch)?;
                     let full = advance(ctx);
                     // Only a fullwidth glyph has a blank half to trim.
@@ -411,12 +574,67 @@ mod tests {
     }
 
     #[test]
+    fn fullwidth_punctuation_collapses_only_the_inner_blank_half() {
+        let runs = |text, props: &[(PropId, &str)]| {
+            let root = LayoutInputNode::element(1, "div", style(Display::Block, props, &[]),
+                vec![LayoutInputNode::text(2, text)]);
+            let tree = compute_layout(&root, Size::new(200.0, 100.0), &mut CjkMeasurer);
+            tree.nodes[0].lines[0].items.iter().filter_map(|item| match item {
+                LineItem::Text(t) => Some((t.text.clone(), t.rect.x, t.rect.width)),
+                _ => None,
+            }).collect::<Vec<_>>()
+        };
+        for pair in ["」「", "（「", "・（", "　（"] {
+            let widths: Vec<_> = runs(pair, &[]).into_iter().map(|(_, x, w)| (x, w)).collect();
+            assert_eq!(widths, [(0., 10.), (10., 5.)], "{pair}");
+        }
+        for pair in ["）、", "」。", "。・", "）　"] {
+            let widths: Vec<_> = runs(pair, &[]).into_iter().map(|(_, x, w)| (x, w)).collect();
+            assert_eq!(widths, [(0., 5.), (5., 10.)], "{pair}");
+        }
+        let space = (PropId::TextSpacingTrim, "space-all");
+        assert_eq!(runs("（）", &[]), [("（）".into(), 0., 20.)]);
+        assert_eq!(runs("）（", &[space]), [("）（".into(), 0., 20.)]);
+        assert_eq!(runs("）", &[space, (PropId::FontFeatureSettings, "\"halt\"")]), [("）".into(), 0., 5.)]);
+        assert_eq!(runs("）", &[space, (PropId::FontFeatureSettings, "\"halt\" 0")]), [("）".into(), 0., 10.)]);
+    }
+
+    #[test]
+    fn adjacent_punctuation_across_sizes_and_after_text_fit() {
+        let mut larger = style(Display::Inline, &[], &[]);
+        Arc::make_mut(&mut larger.inherited).font_size = 20.;
+        let root = LayoutInputNode::element(1, "div", style(Display::Block, &[], &[]),
+            vec![LayoutInputNode::text(2, "）"), LayoutInputNode::element(3, "span", larger, vec![LayoutInputNode::text(4, "（")])]);
+        let widths = |root, width| {
+            let tree = compute_layout(&root, Size::new(width, 100.), &mut CjkMeasurer);
+            tree.nodes[0].lines[0].items.iter().filter_map(|item| match item {
+                LineItem::Text(t) => Some(t.rect.width),
+                _ => None,
+            }).collect::<Vec<_>>()
+        };
+        assert_eq!(widths(root, 100.), [5., 20.]);
+        let fit = style(Display::Block, &[(PropId::TextFit, "grow"), (PropId::TextSpacingTrim, "trim-start")], &[]);
+        assert_eq!(widths(LayoutInputNode::element(1, "div", fit, vec![LayoutInputNode::text(2, "（国")]), 30.), [10., 20.]);
+    }
+
+    #[test]
+    fn fullwidth_opening_tracks_actual_line_start() {
+        let div = |trim, text| LayoutInputNode::element(1, "div",
+            style(Display::Block, &[(PropId::TextSpacingTrim, trim)], &[]), vec![LayoutInputNode::text(2, text)]);
+        assert_eq!(lines(div("trim-start", "（国国国（国国国"), 36.), ["（国国国", "（国国国"]);
+        assert_eq!(lines(div("space-first", "（国国国"), 36.), ["（国国", "国"]);
+        assert_eq!(lines(div("normal", "国国）（国国国"), 36.), ["国国）", "（国国", "国"]);
+        assert_eq!(lines(div("space-first", "国国）（国国国"), 36.), ["国国）", "（国国国"]);
+    }
+
+    #[test]
     fn text_spacing_trim_end_and_wrap_inside_avoid_depth() {
         let div = |trim: &str| LayoutInputNode::element(1, "div",
             style(Display::Block, &[(PropId::TextSpacingTrim, trim)], &[]), vec![LayoutInputNode::text(2, "国国国）国国国）")]);
         // 36px fits 3.5 ideographs: only a line-end `）` trimmed to half width fits a fourth.
         assert_eq!(lines(div("trim-start"), 36.0), ["国国国）", "国国国）"], "trim-start: the line-end ） is trimmed");
         assert_eq!(lines(div("trim-both"), 36.0), ["国国国）", "国国国）"], "trim-both: likewise");
+        assert_eq!(lines(div("normal"), 36.0), ["国国国）", "国国国）"], "normal trims the overflowing closing mark");
         assert_eq!(lines(div("space-all"), 36.0)[0], "国国", "space-all: ） keeps its full width and cannot start a line");
         assert_eq!(lines(div("trim-start"), 100.0), ["国国国）国国国）"], "a line that fits is not changed");
 

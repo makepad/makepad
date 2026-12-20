@@ -26,6 +26,8 @@ pub const TEXTURE_USAGE_COPY_DST: u32 = 0x02;
 pub const TEXTURE_USAGE_TEXTURE_BINDING: u32 = 0x04;
 pub const TEXTURE_USAGE_STORAGE_BINDING: u32 = 0x08;
 pub const TEXTURE_USAGE_RENDER_ATTACHMENT: u32 = 0x10;
+pub const TEXTURE_USAGE_TRANSIENT_ATTACHMENT: u32 = 0x20;
+/// The usages a texture combines freely (a transient attachment takes only RENDER_ATTACHMENT).
 pub const TEXTURE_USAGE_ALL_KNOWN: u32 = 0x1F;
 
 pub const SHADER_STAGE_VERTEX: u32 = 0x1;
@@ -39,11 +41,16 @@ pub const COLOR_WRITE_BLUE: u32 = 0x4;
 pub const COLOR_WRITE_ALPHA: u32 = 0x8;
 pub const COLOR_WRITE_ALL: u32 = 0xF;
 
+/// What separates a core adapter or device from a compatibility one.
+pub(crate) const CORE_FEATURES: &str = "core-features-and-limits";
+
 /// Supported WebGPU features exposed by `GPUAdapter.features`.
 /// Anti-fingerprinting / side-channel policy: NEVER includes `"timestamp-query"`.
 pub const SUPPORTED_FEATURES: &[&str] = &[
+    CORE_FEATURES,
     "depth-clip-control",
     "depth32float-stencil8",
+    "indirect-first-instance",
     "float32-filterable",
     "bgra8unorm-storage",
     "rg11b10ufloat-renderable",
@@ -56,13 +63,7 @@ fn install_namespace(vm: &mut Vm, name: &str, entries: &[(&str, i32)]) {
         let key = vm.atoms.intern(k);
         vm.define_value(obj, key, JsValue::from_i32(v), const_flags);
     }
-    let tag = vm.new_string(name);
-    vm.define_value(
-        obj,
-        makepad_js::Atom::SYM_TO_STRING_TAG,
-        tag,
-        PropFlags(PropFlags::CONFIGURABLE),
-    );
+    vm.define_tag(obj, name);
     let global_key = vm.atoms.intern(name);
     vm.define_value(vm.global, global_key, JsValue::from_obj(obj), PropFlags::HIDDEN);
 }
@@ -93,6 +94,7 @@ pub(crate) fn install_namespaces(vm: &mut Vm) {
             ("TEXTURE_BINDING", TEXTURE_USAGE_TEXTURE_BINDING as i32),
             ("STORAGE_BINDING", TEXTURE_USAGE_STORAGE_BINDING as i32),
             ("RENDER_ATTACHMENT", TEXTURE_USAGE_RENDER_ATTACHMENT as i32),
+            ("TRANSIENT_ATTACHMENT", TEXTURE_USAGE_TRANSIENT_ATTACHMENT as i32),
         ],
     );
     install_namespace(

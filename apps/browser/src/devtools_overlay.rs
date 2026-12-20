@@ -1,8 +1,10 @@
 #![forbid(unsafe_code)]
+//! The element picker and the highlight over the page. Neither waits for the page: one hit test
+//! and one measurement are under way at a time, and the newest place is asked for next.
 
 use crate::{WebView, WebViewAction};
 use makepad_web_renderer::wt;
-use makepad_web_runtime::DevToolsHighlightGeometry;
+use makepad_web_runtime::{DevToolsHighlightGeometry, SiteQuery, SiteReply};
 use makepad_widgets::*;
 
 #[derive(Default)]
@@ -13,11 +15,22 @@ pub struct Picker {
     pub(crate) highlighted: Option<(crate::TabId, u64, u32)>,
     /// Its boxes as of the tab's frame revision, read outside the draw that shows them.
     geometry: Option<(u64, Option<DevToolsHighlightGeometry>)>,
+    measuring: bool,
+    /// The pointer is over the page.
+    over: bool,
+    testing: bool,
+    /// Where to test next, and whether it was pressed there: a press waits for its answer.
+    next: Option<(wt::Point, bool)>,
 }
 
 impl Picker {
-    fn press(&mut self, button: MouseButton, node: Option<u32>) -> Option<WebViewAction> {
-        self.pressed = Some(button);
+    fn queue(&mut self, point: wt::Point, press: bool) {
+        if press || !self.next.is_some_and(|(_, pressed)| pressed) {
+            self.next = Some((point, press));
+        }
+    }
+    /// The node that was pressed ends the picking.
+    fn pick(&mut self, node: Option<u32>) -> Option<WebViewAction> {
         if node.is_some() {
             self.active = false;
         }
@@ -74,12 +87,6 @@ fn tooltip_rect(surface: Rect, margin: Rect, width: f64) -> Rect {
 }
 
 impl WebView {
-    /// The shown tab and the document its last frame shows.
-    fn shown_document(&self) -> Option<(crate::TabId, u64)> {
-        let id = self.active_id()?;
-        Some((id, self.native.as_ref()?.latest_frame(id).map_or(0, |f| f.nav_epoch)))
-    }
-
     pub(crate) fn highlight(&mut self, cx: &mut Cx, node: Option<u32>) {
         let key = node.and_then(|n| self.shown_document().map(|(id, doc)| (id, doc, n)));
         if self.picker.highlighted != key {
@@ -90,13 +97,49 @@ impl WebView {
         }
     }
 
-    /// Reads the highlighted node's boxes again once the page drew a new frame (never in a draw).
+    /// Measures the highlighted node again once the page drew a new frame (never in a draw); it
+    /// stays drawn as it was until the page answers.
     pub(crate) fn refresh_highlight(&mut self, cx: &mut Cx) {
-        let Some((id, _, node)) = self.picker.highlighted else { return };
+        let Some((id, document, node)) = self.picker.highlighted else { return };
         let Some(revision) = self.native.as_ref().and_then(|n| n.frame_revision(id)) else { return };
-        if self.picker.geometry.as_ref().is_some_and(|g| g.0 == revision) { return; }
-        self.picker.geometry = Some((revision, self.devtools_highlight_geometry(node)));
-        self.native_surface.redraw(cx);
+        if self.picker.measuring || self.picker.geometry.as_ref().is_some_and(|g| g.0 == revision) { return; }
+        self.picker.measuring = true;
+        self.ask(cx, id, SiteQuery::HighlightGeometry { node_id: node }, move |view, cx, reply| {
+            view.picker.measuring = false;
+            if view.picker.highlighted != Some((id, document, node)) { return view.refresh_highlight(cx); }
+            let geometry = match reply { Ok(SiteReply::HighlightGeometry(g)) => g, _ => None };
+            view.picker.geometry = Some((revision, geometry));
+            view.native_surface.redraw(cx);
+        });
+    }
+
+    /// Asks the page what is at `point`; a press there picks it.
+    fn test_hit(&mut self, cx: &mut Cx, point: wt::Point, press: bool) {
+        if self.picker.testing { return self.picker.queue(point, press); }
+        let Some((id, document)) = self.shown_document() else { return };
+        self.picker.testing = true;
+        self.ask(cx, id, SiteQuery::HitTest { point }, move |view, cx, reply| {
+            view.picker.testing = false;
+            let next = view.picker.next.take();
+            let here = view.picker.active && view.shown_document() == Some((id, document));
+            if here && (press || view.picker.over) {
+                let hit = match reply { Ok(SiteReply::HitTest(g)) => g, _ => None };
+                let node = hit.as_ref().map(|g| g.node_id);
+                let key = node.map(|n| (id, document, n));
+                if view.picker.highlighted != key {
+                    // The hit test brought the boxes along.
+                    let revision = view.native.as_ref().and_then(|n| n.frame_revision(id));
+                    view.picker.highlighted = key;
+                    view.picker.geometry = revision.map(|r| (r, hit));
+                    view.native_surface.redraw(cx);
+                }
+                if let Some(action) = view.picker.pick(node.filter(|_| press)) {
+                    cx.widget_action(view.widget_uid(), action);
+                    cx.set_cursor(MouseCursor::Default);
+                }
+            }
+            if let Some((point, press)) = next.filter(|_| view.picker.active) { view.test_hit(cx, point, press); }
+        });
     }
 
     pub(crate) fn picker_event(&mut self, cx: &mut Cx, event: &Event) -> bool {
@@ -116,30 +159,17 @@ impl WebView {
             _ => return false,
         };
         if !area.is_valid(cx) || !area.clipped_rect(cx).contains(abs) || !handled.get().is_empty() {
+            self.picker.over = false;
             self.highlight(cx, None);
             return false;
         }
         let zoom = self.active_id().and_then(|id| self.native.as_ref()?.zoom(id)).unwrap_or(1.);
         let p = (abs - area.rect(cx).pos) / f64::from(zoom);
-        let hit = self.devtools_hit_test(wt::Point::new(p.x as f32, p.y as f32));
         handled.set(area);
-        let node = hit.as_ref().map(|g| g.node_id);
-        let key = node.and_then(|n| self.shown_document().map(|(id, doc)| (id, doc, n)));
-        if self.picker.highlighted != key {
-            // The hit test brought the boxes along.
-            let revision = self.active_id().and_then(|id| self.native.as_ref()?.frame_revision(id));
-            self.picker.highlighted = key;
-            self.picker.geometry = revision.map(|r| (r, hit));
-            self.native_surface.redraw(cx);
-        }
-        let hit = node;
         cx.set_cursor(MouseCursor::Crosshair);
-        if let Some(button) = button {
-            if let Some(action) = self.picker.press(button, hit) {
-                cx.widget_action(self.widget_uid(), action);
-                cx.set_cursor(MouseCursor::Default);
-            }
-        }
+        self.picker.over = true;
+        if button.is_some() { self.picker.pressed = button; }
+        self.test_hit(cx, wt::Point::new(p.x as f32, p.y as f32), button.is_some());
         true
     }
 
@@ -217,7 +247,14 @@ mod tests {
     fn picker_click_selects_node_and_swallows_page_release() {
         let mut picker = Picker { active: true, ..Default::default() };
         let button = MouseButton::PRIMARY;
-        assert_eq!(picker.press(button, Some(17)), Some(WebViewAction::DevToolsElementPicked(17)));
+        let at = |x| wt::Point::new(x, 0.);
+        picker.queue(at(1.), false);
+        picker.queue(at(2.), true);
+        picker.queue(at(3.), false);
+        assert_eq!(picker.next, Some((at(2.), true)), "a press waits for its answer, moves after it do not matter");
+        picker.pressed = Some(button);
+        assert_eq!((picker.pick(None), picker.active), (None, true), "a press on nothing keeps picking");
+        assert_eq!(picker.pick(Some(17)), Some(WebViewAction::DevToolsElementPicked(17)));
         assert!(!picker.active);
         assert!(picker.release(button));
         assert!(!picker.release(button));

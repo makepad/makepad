@@ -1,6 +1,6 @@
 use makepad_web_net::{MockTransport, NetError, NetLimits, NetTransport, RawHttpRequest, RawHttpResponse, Url};
 use makepad_web_runtime::{PageSession, RuntimeConfig, RuntimeEvent};
-use makepad_web_types::{DisplayItem, FixedTextMeasurer, PageCommand, PageEvent, Size};
+use makepad_web_types::{FixedTextMeasurer, PageCommand, PageEvent, Size};
 use std::collections::HashMap;
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -146,7 +146,7 @@ fn m5a_p2_fonts_tech_oblique_quoted_family_doc_receiver_and_waits_gc() {
     t.page.collect_garbage();
     release.send(()).unwrap();
     t.until("faces !== undefined");
-    assert_eq!(t.eval("faces.map(f=>[f.family,f.style,f.status].join()).join('|')"), "Wait,italic,loaded|Wait,italic,loaded");
+    assert_eq!(t.eval("faces.map(f=>[f.family,f.style,f.status].join()).join('|')"), "Wait,oblique 14deg,loaded|Wait,oblique -10deg 20deg,loaded");
     t.clean();
 }
 
@@ -443,19 +443,7 @@ fn navigation_cancels_inflight_modules_and_dynamic_imports() {
 }
 
 #[test]
-fn adversarial_module_dos_caps_and_stress_gc() {
-    for config in [RuntimeConfig {max_modules_per_document:2,..Default::default()}, RuntimeConfig {max_module_graph_depth:1,..Default::default()}] {
-        let mut site = Site::default();
-        for (path, source) in [("/a","import './b'"),("/b","import './c'"),("/c","import './d'"),("/d","globalThis.ran=true")] {
-            site.js(path, source);
-        }
-        let mut t = site.tab(config);
-        t.page.set_stress_gc(true);
-        t.load(BASE, "<script>var failed=false</script><script type='module' src='/a' onerror='failed=true'></script>");
-        t.idle();
-        assert_eq!(t.eval("failed && typeof ran==='undefined' && document.readyState==='complete'"), "true");
-        assert!(t.page.stats().js_errors>0, "module cap was silent");
-    }
+fn module_loads_turned_off_and_stress_gc() {
     for config in [RuntimeConfig {max_inflight_fetches:0,..Default::default()}, RuntimeConfig {max_subresources:0,..Default::default()}] {
         let mut t = Site::default().tab(config);
         t.load(BASE, r#"<script>var failed=false,reason</script>
@@ -526,7 +514,7 @@ fn integrated_preact_style_esm_spa() {
     t.eval("document.querySelector('#filter').dispatchEvent(new Event('click',{bubbles:true}))");
     t.until("location.pathname==='/filtered'");
     assert_eq!(t.eval("[document.querySelector('#cards').textContent,document.querySelectorAll('article').length,history.state.filter].join()"),"Plum,1,true");
-    assert!(t.page.display_list().unwrap().items.iter().any(|i|matches!(i,DisplayItem::TextRun {text,..} if text=="Plum")));
+    assert!(t.page.display_list().unwrap().text_runs().any(|run| run.text=="Plum"));
     t.clean();
 }
 

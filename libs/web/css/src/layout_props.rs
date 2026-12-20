@@ -10,7 +10,7 @@ pub(crate) use crate::grid_tracks::{
     grid_line, has_intrinsic_auto_repeat, parse_grid_template_areas_dims, parse_line_names, parse_template, parse_track_size,
     parse_track_sizes, resolve_template_tracks_px,
 };
-use crate::grid_tracks::{auto_flow, template_ext, track_sizes};
+use crate::grid_tracks::auto_flow;
 
 /// Largest positive or negative grid line number accepted in a placement.
 pub const MAX_GRID_LINE: i32 = 10_000;
@@ -230,71 +230,108 @@ pub enum TableLayout {
 }
 
 
+/// CSS Layout API §2. Keep the unescaped name for lookup in the document's worklet.
+pub(crate) fn custom_display(v: &[Token]) -> Option<(Display, &str)> {
+    let mut parts = crate::values::components(v);
+    let first = parts.next()?;
+    let (outer, call) = match parts.next() {
+        None => (None, first),
+        Some(second) if parts.next().is_none() => {
+            if matches!(first.first(), Some(Token::Function(_))) { (Some(second), first) }
+            else { (Some(first), second) }
+        }
+        _ => return None,
+    };
+    let (function, args) = crate::values::comp_function(call)?;
+    if !function.eq_ignore_ascii_case("layout") { return None; }
+    let display = match outer {
+        None => Display::FlowRoot,
+        Some(o) if ident_in(o, &["block"]) => Display::FlowRoot,
+        Some(o) if ident_in(o, &["inline"]) => Display::InlineBlock,
+        _ => return None,
+    };
+    let mut args = crate::values::components(args);
+    let name = crate::effects::custom_ident(args.next()?, &[])?;
+    args.next().is_none().then_some((display, name))
+}
+
+pub(crate) fn layout_css(display: Display, name: &str) -> String {
+    let outer = if display.is_inline_level() { "inline " } else { "" };
+    format!("{outer}layout({})", crate::cssom::css_escape(name))
+}
+
+macro_rules! display_keywords {
+    ($($name:literal => $display:ident,)*
+        extended { $($css:literal => $used:ident,)* }
+    ) => {
+        // Extended values need the original spelling, so prepared declarations
+        // only store the ordinary keywords by index.
+        pub(crate) const DISPLAY: &[(&str, Display)] = &[$(($name, Display::$display),)*];
+
+        fn display_keyword(name: &str) -> Option<(Display, Option<&'static str>)> {
+            match name {
+                $($name => Some((Display::$display, None)),)*
+                $($css => Some((Display::$used, Some($css))),)*
+                _ => None,
+            }
+        }
+    };
+}
+
+display_keywords! {
+    "none" => None,
+    "contents" => Contents,
+    "block" => Block,
+    "flow" => Block,
+    "inline" => Inline,
+    "inline-block" => InlineBlock,
+    "flow-root" => FlowRoot,
+    "flex" => Flex,
+    "-webkit-flex" => Flex,
+    "inline-flex" => InlineFlex,
+    "-webkit-inline-flex" => InlineFlex,
+    "grid" => Grid,
+    "inline-grid" => InlineGrid,
+    "table" => Table,
+    "inline-table" => InlineTable,
+    "table-row-group" => TableRowGroup,
+    "table-header-group" => TableHeaderGroup,
+    "table-footer-group" => TableFooterGroup,
+    "table-row" => TableRow,
+    "table-cell" => TableCell,
+    "table-caption" => TableCaption,
+    "table-column" => TableColumn,
+    "table-column-group" => TableColumnGroup,
+    "list-item" => ListItem,
+    extended {
+        "-webkit-box" => Flex,
+        "-webkit-inline-box" => InlineFlex,
+        "grid-lanes" => Grid,
+        "inline-grid-lanes" => InlineGrid,
+        "run-in" => Block,
+        "ruby" => Inline,
+        "ruby-base" => Inline,
+        "ruby-text" => Inline,
+        "ruby-base-container" => Inline,
+        "ruby-text-container" => Inline,
+        "math" => Inline,
+    }
+}
+
 /// `display`: CSS Display 3 §2 full grammar, returning `(Display, Option<canonical_css>)`.
 pub(crate) fn parse_display_ext(v: &[Token]) -> Option<(Display, Option<&'static str>)> {
     use Display as D;
     let mut words = crate::values::components(v);
-    let first = crate::values::comp_ident(words.next()?)?;
-    let second = words.next();
-    if second.is_none() {
-        let lower;
-        let one = if first.bytes().any(|b| b.is_ascii_uppercase()) {
-            lower = first.to_ascii_lowercase();
-            &lower
-        } else { first };
-        return Some(match one {
-            "none" => (D::None, None), "contents" => (D::Contents, None),
-            "block" | "flow" => (D::Block, None), "inline" => (D::Inline, None),
-            "inline-block" => (D::InlineBlock, None), "flow-root" => (D::FlowRoot, None),
-            "flex" | "-webkit-flex" => (D::Flex, None),
-            "inline-flex" | "-webkit-inline-flex" => (D::InlineFlex, None),
-            "-webkit-box" => (D::Flex, Some("-webkit-box")),
-            "-webkit-inline-box" => (D::InlineFlex, Some("-webkit-inline-box")),
-            "grid" => (D::Grid, None), "inline-grid" => (D::InlineGrid, None),
-            "grid-lanes" => (D::Grid, Some("grid-lanes")),
-            "inline-grid-lanes" => (D::InlineGrid, Some("inline-grid-lanes")),
-            "table" => (D::Table, None), "inline-table" => (D::InlineTable, None),
-            "table-row-group" => (D::TableRowGroup, None), "table-header-group" => (D::TableHeaderGroup, None),
-            "table-footer-group" => (D::TableFooterGroup, None), "table-row" => (D::TableRow, None),
-            "table-cell" => (D::TableCell, None), "table-caption" => (D::TableCaption, None),
-            "table-column" => (D::TableColumn, None), "table-column-group" => (D::TableColumnGroup, None),
-            "list-item" => (D::ListItem, None),
-            "run-in" => (D::Block, Some("run-in")),
-            "ruby" => (D::Inline, Some("ruby")),
-            "ruby-base" => (D::Inline, Some("ruby-base")),
-            "ruby-text" => (D::Inline, Some("ruby-text")),
-            "ruby-base-container" => (D::Inline, Some("ruby-base-container")),
-            "ruby-text-container" => (D::Inline, Some("ruby-text-container")),
-            "math" => (D::Inline, Some("math")),
-            _ => return None,
-        });
-    }
-    let mut words_lower = vec![first.to_ascii_lowercase()];
-    for component in second.into_iter().chain(words) {
-        words_lower.push(crate::values::comp_ident(component)?.to_ascii_lowercase());
-    }
-    let w: Vec<&str> = words_lower.iter().map(String::as_str).collect();
-    let is_outer = |x: &str| matches!(x, "block" | "inline" | "run-in");
-    let is_inner = |x: &str| matches!(x, "flow" | "flow-root" | "table" | "flex" | "grid" | "grid-lanes" | "ruby" | "math");
-    let list_count = w.iter().filter(|x| **x == "list-item").count();
-    if list_count > 1 {
-        return None;
-    }
-    if list_count == 1 {
-        if w.len() > 3 {
-            return None;
-        }
-        let (mut outer, mut inner) = (None, None);
-        for &tok in &w {
-            if tok == "list-item" { continue; }
-            if is_outer(tok) && outer.is_none() {
-                outer = Some(tok);
-            } else if matches!(tok, "flow" | "flow-root") && inner.is_none() {
-                inner = Some(tok);
-            } else {
-                return None;
-            }
-        }
+    let first = words.next()?;
+    let Some(second) = words.next() else {
+        return display_keyword(&crate::values::lowercase(crate::values::comp_ident(first)?));
+    };
+    let [outer, inner, list] = crate::props_ext::any_order([first, second].into_iter().chain(words), &[
+        &["block", "inline", "run-in"],
+        &["flow", "flow-root", "table", "flex", "grid", "grid-lanes", "ruby", "math"],
+        &["list-item"],
+    ])?;
+    if list.is_some() {
         let css = match (outer.unwrap_or("block"), inner.unwrap_or("flow")) {
             ("block", "flow") => None,
             ("block", "flow-root") => Some("flow-root list-item"),
@@ -306,15 +343,7 @@ pub(crate) fn parse_display_ext(v: &[Token]) -> Option<(Display, Option<&'static
         };
         return Some((D::ListItem, css));
     }
-    let [a, b] = w.as_slice() else { return None };
-    let (outer, inner) = if is_outer(a) && is_inner(b) {
-        (*a, *b)
-    } else if is_outer(b) && is_inner(a) {
-        (*b, *a)
-    } else {
-        return None;
-    };
-    Some(match (outer, inner) {
+    Some(match (outer?, inner?) {
         ("block", "flow") => (D::Block, None), ("block", "flow-root") => (D::FlowRoot, None),
         ("block", "flex") => (D::Flex, None), ("block", "grid") => (D::Grid, None),
         ("block", "grid-lanes") => (D::Grid, Some("grid-lanes")),
@@ -385,33 +414,41 @@ impl Builder<'_> {
         use PropId as P;
         let ctx = &self.ctx;
         macro_rules! assign {
-            ($field:ident, $expr:expr) => {{
+            ($group:ident.$field:ident, $expr:expr) => {{
                 let Some(value) = $expr else { return false };
-                self.bx.$field = value;
+                self.bx.$group().$field = value;
             }};
         }
         match id {
-            P::Appearance => {
-                // `auto` and the compatibility keywords keep the native look (CSS UI 4 §7.2).
-                let auto = ["auto", "menulist-button", "textfield", "searchfield", "textarea", "push-button", "slider-horizontal",
-                    "checkbox", "radio", "square-button", "menulist", "listbox", "meter", "progress-bar", "button"];
-                let none = ident_in(v, &["none"]);
-                if !none && !ident_in(v, &auto) {
-                    return false;
-                }
-                self.bx.appearance_none = none;
-            }
             P::AccentColor | P::CaretColor => {
-                let color = if ident_in(v, &["auto"]) {
+                let parts = split_components(v);
+                let (first, text) = match parts.as_slice() {
+                    [one] => (*one, None),
+                    [one, _] if ident_in(one, &["auto"]) => return false,
+                    [one, two] if id == P::CaretColor && ident_in(two, &["auto"]) => (*one, None),
+                    [one, two] if id == P::CaretColor => {
+                        let cc = crate::ColorCtx { current: self.inherited.color, dark_mode: self.dark_mode };
+                        let Some(ink) = crate::color_rcs::parse_parsed_color(two, cc) else { return false };
+                        (*one, Some(ink.serialize_computed()))
+                    }
+                    _ => return false,
+                };
+                let color = if ident_in(first, &["auto"]) {
                     None
                 } else {
-                    let Some(color) = single(v).and_then(|c| self.color(c, self.inherited.color)) else { return false };
+                    let Some(color) = self.color(first, self.inherited.color) else { return false };
                     Some(color)
                 };
+                crate::InheritedStyle::set_ui_color_current(&mut self.inherited, id, ident_in(first, &["currentcolor"]));
                 if id == P::AccentColor {
                     set_inh!(self, accent_color, color);
                 } else {
                     set_inh!(self, caret_color, color);
+                    // Only block carets can override the ink of the covered text.
+                    if text.is_some() || self.inherited.ext.as_ref().is_some_and(|e| e.extra(id).is_some()) {
+                        let ext = Arc::make_mut(&mut self.inherited).ext.get_or_insert_with(Default::default);
+                        Arc::make_mut(ext).set_extra(id, text);
+                    }
                 }
             }
             P::BorderCollapse => {
@@ -428,46 +465,30 @@ impl Builder<'_> {
                     set_inh!(self, border_spacing_v, px);
                 }
             }
-            P::TableLayout => assign!(table_layout, kw(v, &[("auto", TableLayout::Auto), ("fixed", TableLayout::Fixed)])),
+            P::TableLayout => assign!(misc_mut.table_layout, kw(v, &[("auto", TableLayout::Auto), ("fixed", TableLayout::Fixed)])),
             P::GridTemplateColumns | P::GridTemplateRows => {
-                let axis = usize::from(id == P::GridTemplateRows);
-                if let Some(list) = crate::grid_shorthand::parse_subgrid_line_list(v) {
-                    if axis == 0 {
-                        self.bx.grid_template_columns.clear();
-                        self.bx.ext.get_or_insert_with(Default::default).grid_col_repeat_names = None;
-                    } else {
-                        self.bx.grid_template_rows.clear();
-                        self.bx.ext.get_or_insert_with(Default::default).grid_row_repeat_names = None;
-                    }
-                    crate::grid_shorthand::set_subgrid(&mut self.bx, axis, Some(list));
-                    return true;
-                }
-                let Some((entries, rnames)) = template_ext(v, ctx) else { return false };
-                let opt = (!rnames.is_empty()).then_some(rnames);
-                if id == P::GridTemplateColumns {
-                    self.bx.grid_template_columns = entries;
-                    if opt.is_some() || self.bx.ext.is_some() {
-                        self.bx.ext.get_or_insert_with(Default::default).grid_col_repeat_names = opt;
-                    }
+                let columns = id == P::GridTemplateColumns;
+                let subgrid = crate::grid_shorthand::parse_subgrid_line_list(v);
+                let (entries, names) = if subgrid.is_some() {
+                    (Vec::new(), Vec::new())
                 } else {
-                    self.bx.grid_template_rows = entries;
-                    if opt.is_some() || self.bx.ext.is_some() {
-                        self.bx.ext.get_or_insert_with(Default::default).grid_row_repeat_names = opt;
-                    }
-                }
-                crate::grid_shorthand::set_subgrid(&mut self.bx, axis, None);
+                    let Some(template) = parse_template(v, ctx) else { return false };
+                    template
+                };
+                self.bx.set_template_tracks(columns, entries, (!names.is_empty()).then_some(names));
+                crate::grid_shorthand::set_subgrid(&mut self.bx, usize::from(!columns), subgrid);
             }
-            P::GridAutoColumns => assign!(grid_auto_columns, track_sizes(v, ctx, false)),
-            P::GridAutoRows => assign!(grid_auto_rows, track_sizes(v, ctx, false)),
-            P::GridAutoFlow => assign!(grid_auto_flow, auto_flow(v)),
-            P::GridColumnStart => assign!(grid_column_start, grid_line(v)),
-            P::GridColumnEnd => assign!(grid_column_end, grid_line(v)),
-            P::GridRowStart => assign!(grid_row_start, grid_line(v)),
-            P::GridRowEnd => assign!(grid_row_end, grid_line(v)),
-            P::AspectRatio => assign!(aspect_ratio, parse_aspect_ratio(v, ctx)),
+            P::GridAutoColumns => assign!(grid_mut.grid_auto_columns, parse_track_sizes(v, ctx)),
+            P::GridAutoRows => assign!(grid_mut.grid_auto_rows, parse_track_sizes(v, ctx)),
+            P::GridAutoFlow => assign!(grid_mut.grid_auto_flow, auto_flow(v)),
+            P::GridColumnStart => assign!(grid_mut.grid_column_start, grid_line(v)),
+            P::GridColumnEnd => assign!(grid_mut.grid_column_end, grid_line(v)),
+            P::GridRowStart => assign!(grid_mut.grid_row_start, grid_line(v)),
+            P::GridRowEnd => assign!(grid_mut.grid_row_end, grid_line(v)),
+            P::AspectRatio => assign!(limits_mut.aspect_ratio, parse_aspect_ratio(v, ctx)),
             P::GridTemplateAreas => {
                 let Some((areas, dims)) = parse_grid_template_areas_dims(v) else { return false };
-                self.bx.grid_template_areas = areas;
+                self.bx.grid_mut().grid_template_areas = areas;
                 if dims.is_some() || self.bx.ext.as_ref().is_some_and(|e| e.grid_areas_dims.is_some()) {
                     self.bx.ext.get_or_insert_with(Default::default).grid_areas_dims = dims;
                 }

@@ -2,93 +2,55 @@
 //! CSS Values 5 `inherit()` and `ident()` substitution functions, plus computed-value
 //! normalization for `@property`-registered custom properties.
 
-use crate::attr::{contains_subst, split_attr_args, untag, SubstCtx, Tagged};
+use crate::attr::{checked_args, tag_slice, Lookup, SubstCtx, Tagged};
 use crate::calc::{parse_angle_ctx, parse_calc, parse_integer, parse_length, parse_length_percentage, parse_number, parse_resolution, parse_time, CalcUnit, CalcVal};
 use crate::color::ColorCtx;
 use crate::color_rcs::parse_parsed_color;
 use crate::registered::{Multiplier, PropertyRule, Syntax, SyntaxType};
 use crate::shorthand::trim;
 use crate::tokenizer::{tokenize, Token};
-use crate::values::{split_components, unwrap_braces, valid_free_form, LengthCtx, LengthPercentage};
-use makepad_web_types::Color;
-use std::sync::Arc;
+use crate::values::{components, dashed_ident, split_components, unwrap_braces, LengthCtx, LengthPercentage};
 
 /// Evaluates `inherit(--custom [, fallback]?)` (CSS Values 5 §3).
 pub(crate) fn eval_inherit<F: Fn(&str) -> Option<String>>(
     sctx: &mut SubstCtx<'_, F>,
     args: &[Token],
-    get_var: &mut dyn FnMut(&str) -> Option<(Arc<Vec<Token>>, Option<Arc<Vec<bool>>>)>,
+    get_var: &mut Lookup<'_>,
     depth: usize,
 ) -> Option<Vec<Tagged>> {
-    let (head, fallback) = split_attr_args(args, false)?;
-    if let Some(fb) = fallback {
-        if !valid_free_form(fb, true, false) {
-            return None;
-        }
-    }
-    let head = trim(head);
-    let head_sub = if contains_subst(head) {
-        Some(sctx.substitute(head, get_var, depth + 1)?)
-    } else {
-        None
-    };
-    let head_tainted = head_sub.as_ref().is_some_and(|v| v.iter().any(|(_, t)| *t));
-    let head_tokens;
-    let eff = if let Some(ref sub) = head_sub {
-        head_tokens = untag(sub);
-        unwrap_braces(&head_tokens)
-    } else {
-        unwrap_braces(head)
-    };
-    let var_name = match eff {
-        [Token::Ident(s)] if s.starts_with("--") && s.len() > 2 => Some(s.as_str()),
-        _ => None,
-    };
-    if let Some(name) = var_name {
-        if let Some(env) = sctx.if_env {
-            let parent_tainted = env.parent_taint.iter().any(|k| k == name);
-            if let Some(parent_val) = env.parent_custom.get(name).cloned() {
-                let tainted = head_tainted || parent_tainted;
-                return Some(parent_val.iter().map(|t| (t.clone(), tainted)).collect());
+    let (head, fallback) = checked_args(args)?;
+    let (head, tainted) = sctx.resolve_input(trim(head), get_var, depth)?;
+    if let Some(name) = dashed_ident(unwrap_braces(&head)) {
+        // Inside a custom function the parent is the caller's frame.
+        if let Some(caller) = crate::function::caller_value(name) {
+            if let Some((value, taint)) = caller {
+                return Some(tag_slice(&value, tainted, taint.as_deref().map(Vec::as_slice)));
+            }
+        } else if let Some(env) = sctx.if_env {
+            if let Some(value) = env.parent_custom.get(name) {
+                let inherited = env.parent_taint.iter().any(|k| k == name);
+                return Some(tag_slice(value, tainted || inherited, None));
             }
             if let Some(init) = env.registry.get(name).and_then(|r| r.initial.as_ref()) {
-                return Some(init.iter().map(|t| (t.clone(), head_tainted)).collect());
+                return Some(tag_slice(init, tainted, None));
             }
         }
     }
-    let fb = fallback?;
-    let mut out = sctx.substitute(unwrap_braces(trim(fb)), get_var, depth + 1)?;
-    if head_tainted {
-        for (_, t) in &mut out {
-            *t = true;
-        }
-    }
-    Some(out)
+    sctx.substitute_tainted(fallback?, get_var, depth, tainted)
 }
 
 /// Evaluates `ident(<ident-arg>+)` (CSS Values 5 §5.1) into a single `Token::Ident`.
 pub(crate) fn eval_ident<F: Fn(&str) -> Option<String>>(
     sctx: &mut SubstCtx<'_, F>,
     args: &[Token],
-    get_var: &mut dyn FnMut(&str) -> Option<(Arc<Vec<Token>>, Option<Arc<Vec<bool>>>)>,
+    get_var: &mut Lookup<'_>,
     depth: usize,
 ) -> Option<Vec<Tagged>> {
-    let mut args = args.to_vec();
-    crate::random_fn::canonicalize_early(&mut args);
-    let sub = if contains_subst(&args) {
-        sctx.substitute(&args, get_var, depth + 1)?
-    } else {
-        args.iter().map(|t| (t.clone(), false)).collect()
-    };
-    let any_tainted = sub.iter().any(|(_, t)| *t);
-    let toks = untag(&sub);
-    let comps = split_components(trim(&toks));
-    if comps.is_empty() {
-        return None;
-    }
+    let args = crate::random_fn::named_early(args);
+    let (toks, any_tainted) = sctx.resolve_input(&args, get_var, depth)?;
     let ctx = sctx.if_env.map(|e| e.length_ctx).unwrap_or_default();
     let mut joined = String::new();
-    for c in comps {
+    for c in components(trim(&toks)) {
         match c {
             [Token::String(s)] | [Token::Ident(s)] => joined.push_str(s),
             [Token::Number { value, is_integer: true, .. }] => {
@@ -107,137 +69,149 @@ pub(crate) fn eval_ident<F: Fn(&str) -> Option<String>>(
     Some(vec![(Token::Ident(joined), any_tainted)])
 }
 
-/// True when `tokens` contains any font-relative length unit (`em`, `ex`, `cap`, `ch`, `ic`, `lh`).
-pub(crate) fn has_font_relative_unit(tokens: &[Token]) -> bool {
-    const UNITS: [&str; 6] = ["em", "ex", "cap", "ch", "ic", "lh"];
-    tokens.iter().any(|t| matches!(t, Token::Dimension { unit, .. } if UNITS.iter().any(|u| unit.eq_ignore_ascii_case(u))))
-}
-
 /// Computes canonical tokens for a `@property`-registered custom property value
 /// (resolving `<color>` to `rgb(...)`/CSS Color 4 and `<length>` to `px`).
 pub(crate) fn compute_registered_tokens(
     rule: &PropertyRule,
     tokens: &[Token],
     ctx: &LengthCtx,
-    dark_mode: bool,
+    color: ColorCtx,
 ) -> Vec<Token> {
     let Syntax::Typed(alts) = &rule.syntax else {
         return tokens.to_vec();
     };
-    let comps = split_components(trim(tokens));
-    if comps.len() != 1 {
-        return tokens.to_vec();
+    let Some((ty, mult)) = crate::registered::matching_type(alts, tokens) else { return tokens.to_vec() };
+    if *mult == Multiplier::One {
+        return compute_item(ty, trim(tokens), ctx, color);
     }
-    let one = comps[0];
-    for (ty, mult) in alts {
-        if *mult != Multiplier::One {
-            continue;
+    let items = match mult {
+        Multiplier::Comma => crate::values::split_commas(trim(tokens)),
+        _ => split_components(trim(tokens)),
+    };
+    let mut out = Vec::new();
+    for (i, part) in items.into_iter().enumerate() {
+        if i > 0 {
+            if *mult == Multiplier::Comma {
+                out.push(Token::Comma);
+            }
+            out.push(Token::Whitespace);
         }
-        match ty {
-            SyntaxType::Color => {
-                let cc = ColorCtx { current: Color::BLACK, dark_mode };
-                if let Some(pc) = parse_parsed_color(one, cc) {
-                    return tokenize(&pc.serialize_computed());
-                }
+        out.extend(compute_item(ty, trim(part), ctx, color));
+    }
+    out
+}
+
+fn compute_item(ty: &SyntaxType, one: &[Token], ctx: &LengthCtx, color: ColorCtx) -> Vec<Token> {
+    match ty {
+        SyntaxType::Url | SyntaxType::Image => {
+            if let [Token::Url(url)] = one {
+                return vec![Token::Function("url".into()), Token::String(url.clone()), Token::RightParen];
             }
-            SyntaxType::Length => {
-                if let Some(px) = parse_length(one, ctx) {
-                    let v = if px == 0.0 { 0.0 } else { px };
+        }
+        SyntaxType::TransformFunction | SyntaxType::TransformList => {
+            if let Some(value) = crate::cssom_specified::ser_transform_list(one, Some(ctx))
+                .or_else(|| crate::anim::anim_transform::registered_mix(one, ctx))
+            {
+                return tokenize(&value);
+            }
+        }
+        SyntaxType::Color => {
+            if let Some(pc) = parse_parsed_color(one, color) {
+                return tokenize(&pc.serialize_computed());
+            }
+        }
+        SyntaxType::Length => {
+            if let Some(px) = parse_length(one, ctx) {
+                let v = if px == 0.0 { 0.0 } else { px };
+                return vec![Token::Dimension {
+                    value: v,
+                    unit: "px".to_owned(),
+                    is_integer: v.fract() == 0.0,
+                    has_sign: v < 0.0,
+                }];
+            }
+        }
+        SyntaxType::Number => {
+            if let Some(n) = parse_number(one, ctx) {
+                let v = if n == 0.0 { 0.0 } else { n };
+                return vec![Token::Number {
+                    value: v,
+                    is_integer: v.fract() == 0.0,
+                    has_sign: v < 0.0,
+                }];
+            }
+        }
+        SyntaxType::Integer => {
+            if let [Token::Integer { value, overflow, .. }] = one {
+                return vec![Token::Integer { value: *value, has_sign: *value < 0, overflow: overflow.clone() }];
+            }
+            if let Some(n) = parse_integer(one, ctx) {
+                return vec![Token::Number {
+                    value: n as f32,
+                    is_integer: true,
+                    has_sign: n < 0,
+                }];
+            }
+        }
+        SyntaxType::Angle => {
+            if !matches!(one, [Token::Number { .. }]) {
+                if let Some(deg) = parse_angle_ctx(one, ctx) {
+                    let v = if deg == 0.0 { 0.0 } else { deg };
                     return vec![Token::Dimension {
                         value: v,
-                        unit: "px".to_owned(),
+                        unit: "deg".to_owned(),
                         is_integer: v.fract() == 0.0,
                         has_sign: v < 0.0,
                     }];
                 }
             }
-            SyntaxType::Number => {
-                if let Some(n) = parse_number(one, ctx) {
-                    let v = if n == 0.0 { 0.0 } else { n };
-                    return vec![Token::Number {
-                        value: v,
-                        is_integer: v.fract() == 0.0,
-                        has_sign: v < 0.0,
-                    }];
+        }
+        SyntaxType::Time => {
+            if let Some(sec) = parse_time(one, ctx) {
+                let v = if sec == 0.0 { 0.0 } else { sec };
+                return vec![Token::Dimension {
+                    value: v,
+                    unit: "s".to_owned(),
+                    is_integer: v.fract() == 0.0,
+                    has_sign: v < 0.0,
+                }];
+            }
+        }
+        SyntaxType::Resolution => {
+            if let Some(dppx) = parse_resolution(one, ctx) {
+                let v = dppx.max(0.0);
+                return vec![Token::Dimension {
+                    value: v,
+                    unit: "dppx".to_owned(),
+                    is_integer: v.fract() == 0.0,
+                    has_sign: v < 0.0,
+                }];
+            }
+        }
+        SyntaxType::Percentage => {
+            if let Some(p) = crate::calc::parse_percentage(one, ctx) {
+                return vec![Token::Percentage(if p == 0.0 { 0.0 } else { p })];
+            }
+        }
+        SyntaxType::LengthPercentage => {
+            // A mixed calculation keeps its percentage dependency even when
+            // the percentage coefficient is zero (CSS Values 4 §10.12).
+            if let Some(CalcVal::Lin { unit: CalcUnit::LengthPercent, val, pct, .. }) = parse_calc(one, ctx) {
+                if pct == 0.0 {
+                    let sign = if val < 0.0 { "-" } else { "+" };
+                    return tokenize(&format!("calc(0% {sign} {})", crate::cssom_serialize::px(val.abs())));
                 }
             }
-            SyntaxType::Integer => {
-                if let Some(n) = parse_integer(one, ctx) {
-                    return vec![Token::Number {
-                        value: n as f32,
-                        is_integer: true,
-                        has_sign: n < 0,
-                    }];
-                }
-            }
-            SyntaxType::Angle => {
-                if !matches!(one, [Token::Number { .. }]) {
-                    if let Some(deg) = parse_angle_ctx(one, ctx) {
-                        let v = if deg == 0.0 { 0.0 } else { deg };
-                        return vec![Token::Dimension {
-                            value: v,
-                            unit: "deg".to_owned(),
-                            is_integer: v.fract() == 0.0,
-                            has_sign: v < 0.0,
-                        }];
-                    }
-                }
-            }
-            SyntaxType::Time => {
-                if let Some(sec) = parse_time(one, ctx) {
-                    let v = if sec == 0.0 { 0.0 } else { sec };
-                    return vec![Token::Dimension {
-                        value: v,
-                        unit: "s".to_owned(),
-                        is_integer: v.fract() == 0.0,
-                        has_sign: v < 0.0,
-                    }];
-                }
-            }
-            SyntaxType::Resolution => {
-                if let Some(dppx) = parse_resolution(one, ctx) {
-                    let v = if dppx == 0.0 { 0.0 } else { dppx };
-                    return vec![Token::Dimension {
-                        value: v,
-                        unit: "dppx".to_owned(),
-                        is_integer: v.fract() == 0.0,
-                        has_sign: v < 0.0,
-                    }];
-                }
-            }
-            SyntaxType::Percentage => {
-                let pct = match one {
-                    [Token::Percentage(p)] => Some(*p),
-                    [Token::Function(_), ..] => match parse_calc(one, ctx) {
-                        Some(CalcVal::Lin { unit: CalcUnit::Percent, pct, .. }) => Some(pct),
-                        _ => None,
-                    },
-                    _ => None,
+            if let Some(lp) = parse_length_percentage(one, ctx) {
+                let s = match lp {
+                    LengthPercentage::Px(v) => format!("{}px", if v == 0.0 { 0.0 } else { v }),
+                    LengthPercentage::Percent(p) => format!("{}%", if p == 0.0 { 0.0 } else { p }),
+                    LengthPercentage::Calc(n) => crate::cssom_serialize::format_calc_lp(&n),
                 };
-                if let Some(p) = pct {
-                    return vec![Token::Percentage(if p == 0.0 { 0.0 } else { p })];
-                }
+                return tokenize(&s);
             }
-            SyntaxType::LengthPercentage => {
-                // A mixed calculation keeps its percentage dependency even when
-                // the percentage coefficient is zero (CSS Values 4 §10.12).
-                if let Some(CalcVal::Lin { unit: CalcUnit::LengthPercent, val, pct, .. }) = parse_calc(one, ctx) {
-                    if pct == 0.0 {
-                        let sign = if val < 0.0 { "-" } else { "+" };
-                        return tokenize(&format!("calc(0% {sign} {})", crate::cssom_serialize::px(val.abs())));
-                    }
-                }
-                if let Some(lp) = parse_length_percentage(one, ctx) {
-                    let s = match lp {
-                        LengthPercentage::Px(v) => format!("{}px", if v == 0.0 { 0.0 } else { v }),
-                        LengthPercentage::Percent(p) => format!("{}%", if p == 0.0 { 0.0 } else { p }),
-                        LengthPercentage::Calc(n) => crate::cssom_serialize::format_calc_lp(&n),
-                    };
-                    return tokenize(&s);
-                }
-            }
-            _ => {}
         }
+        _ => {}
     }
-    tokens.to_vec()
+    one.to_vec()
 }

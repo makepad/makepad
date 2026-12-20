@@ -2,576 +2,636 @@
 
 //! `GPURenderPassEncoder` and `GPUComputePassEncoder`.
 
+use std::collections::HashMap;
+
 use makepad_js::error::JsResult;
 use makepad_js::vm::Vm;
-use makepad_js::{JsContext, JsValue};
+use makepad_js::{JsContext, JsValue, ObjId};
 use makepad_web_types::{
-    GpuBufferUsage, GpuColorAttachment, GpuCommand, GpuComputePassCmd, GpuDepthStencilAttachment,
-    GpuRenderPassCmd,
+    GpuBufferId, GpuBufferUsage, GpuColorAttachment, GpuCommand, GpuComputePassCmd, GpuDepthStencilAttachment,
+    GpuIndexFormat, GpuRenderPassCmd, GpuTextureFormat,
 };
 
-use crate::adapter_device::record_device_error;
-use crate::encoders_queue::{collect_active_bindings, parse_dynamic_offsets, EncoderState};
-use crate::helpers::{accessor, arg, collect_sequence, method, to_u64_enforced, with_state};
-use crate::parse::{parse_color, parse_index_format};
-use crate::{GpuErrorKind, HostClass, WebGpuHostState};
+use crate::adapter_device::DeviceState;
+use crate::bind_groups::BindGroupState;
+use crate::buffer::BufferState;
+use crate::draw_inputs::{index_bytes, DrawInputs, DrawReach};
+use crate::encoders_queue::{encoder_call, parse_dynamic_offsets, EncoderValidation, ProgrammableBindings};
+use crate::helpers::{label_accessor, arg, collect_sequence, method, retain, to_i32_enforced, to_u32_enforced, to_u64_enforced, with_state};
+use crate::parse::{parse_color, DescriptorEnum};
+use crate::pipelines_bind::{ComputePipelineState, RenderPipelineState};
+use crate::render_bundle::RenderBundleState;
+use crate::{HostClass, WebGpuHostState};
+
+/// What a render pass, render bundle or render pipeline draws into: its color formats (`None` an
+/// empty slot, trailing ones dropped), depth-stencil format and sample count. A pipeline or
+/// bundle runs in a pass only with an equal one (WebGPU "attachment state").
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct AttachmentState {
+    pub colors: Vec<Option<GpuTextureFormat>>,
+    pub depth_stencil: Option<GpuTextureFormat>,
+    pub sample_count: u32,
+}
+
+impl AttachmentState {
+    pub(crate) fn new(mut colors: Vec<Option<GpuTextureFormat>>, depth_stencil: Option<GpuTextureFormat>, sample_count: u32) -> Self {
+        while colors.last() == Some(&None) {
+            colors.pop();
+        }
+        Self { colors, depth_stencil, sample_count }
+    }
+}
+
+/// A render pipeline set in a pass or bundle that draws into `att` with the read-only flags `ro`
+/// (depth, stencil): the same attachment state, and no depth or stencil writes a flag forbids.
+fn check_pipeline_fits(p: &RenderPipelineState, att: &AttachmentState, ro: [bool; 2]) -> Result<(), String> {
+    if p.attachments != *att {
+        return Err(format!("The pipeline's attachments {:?} do not match the pass or bundle's {att:?}", p.attachments));
+    }
+    if ro[0] && p.writes_depth || ro[1] && p.writes_stencil {
+        return Err("The pipeline writes a depth or stencil aspect that is read-only here".into());
+    }
+    Ok(())
+}
+
+/// GPURenderCommandsMixin. Both pass and bundle encoders retain the resources their
+/// commands name and keep the first validation failure for finish().
+#[derive(Default)]
+pub(crate) struct RenderCommands {
+    pub device_id: u64,
+    pub attachments: AttachmentState,
+    /// Depth and stencil read-only flags.
+    pub read_only: [bool; 2],
+    pub commands: Vec<GpuRenderPassCmd>,
+    pub bindings: ProgrammableBindings,
+    pub inputs: DrawInputs,
+    pub validation: EncoderValidation,
+    pub ended: bool,
+    pub label: String,
+}
+
+impl RenderCommands {
+    pub(crate) fn flush(&mut self, groups: &HashMap<u64, BindGroupState>) {
+        self.commands.extend(self.bindings.flush(groups).map(GpuRenderPassCmd::SetBindings));
+    }
+}
 
 pub(crate) struct RenderPassState {
-    pub device_id: u64,
+    pub render: RenderCommands,
     pub encoder_id: u64,
     pub color_attachments: Vec<GpuColorAttachment>,
     pub depth_stencil_attachment: Option<GpuDepthStencilAttachment>,
-    pub commands: Vec<GpuRenderPassCmd>,
-    pub bind_groups: [Option<(u64, Vec<u32>)>; 4],
-    pub bindings_dirty: bool,
-    pub ended: bool,
-    pub valid: bool,
-    pub draw_count: u32,
-    pub label: String,
+    pub extent: (u32, u32),
+    /// The pass's maxDrawCount, bounded by device policy. Includes bundle replays.
+    pub remaining_draws: u32,
+    /// The pass's `occlusionQuerySet`: its buffer and query count.
+    pub occlusion_set: Option<(GpuBufferId, u32)>,
+    /// The queries the pass has begun, and the one open now.
+    pub occlusion_used: Vec<u32>,
+    pub occlusion_open: Option<u32>,
+}
+
+fn reserve_draws(remaining: &mut u32, count: u32) -> Result<(), String> {
+    *remaining = remaining.checked_sub(count)
+        .ok_or_else(|| "Render pass exceeds maxDrawCount or the device draw limit".to_string())?;
+    Ok(())
 }
 
 pub(crate) struct ComputePassState {
     pub device_id: u64,
     pub encoder_id: u64,
     pub commands: Vec<GpuComputePassCmd>,
-    pub bind_groups: [Option<(u64, Vec<u32>)>; 4],
-    pub bindings_dirty: bool,
+    pub bindings: ProgrammableBindings,
+    pub validation: EncoderValidation,
     pub ended: bool,
-    pub valid: bool,
     pub dispatch_count: u32,
     pub label: String,
 }
 
 pub(crate) fn install(vm: &mut Vm, state: &mut WebGpuHostState) {
     let rp = state.proto(HostClass::GpuRenderPassEncoder);
-    accessor(vm, rp, "label", Some(rp_get_label), Some(rp_set_label));
-    method(vm, rp, "setPipeline", 1, rp_set_pipeline);
-    method(vm, rp, "setBindGroup", 2, rp_set_bind_group);
-    method(vm, rp, "setVertexBuffer", 2, rp_set_vertex_buffer);
-    method(vm, rp, "setIndexBuffer", 2, rp_set_index_buffer);
-    method(vm, rp, "setViewport", 6, rp_set_viewport);
-    method(vm, rp, "setScissorRect", 4, rp_set_scissor_rect);
-    method(vm, rp, "setBlendConstant", 1, rp_set_blend_constant);
-    method(vm, rp, "setStencilReference", 1, rp_set_stencil_reference);
-    method(vm, rp, "draw", 1, rp_draw);
-    method(vm, rp, "drawIndexed", 1, rp_draw_indexed);
-    method(vm, rp, "drawIndirect", 2, rp_draw_indirect);
-    method(vm, rp, "drawIndexedIndirect", 2, rp_draw_indexed_indirect);
+    label_accessor!(vm, state, GpuRenderPassEncoder, render_passes.render.label);
+    install_render_commands::<false>(vm, rp);
     method(vm, rp, "executeBundles", 1, rp_execute_bundles);
-    method(vm, rp, "beginOcclusionQuery", 1, rp_noop);
-    method(vm, rp, "endOcclusionQuery", 0, rp_noop);
-    method(vm, rp, "pushDebugGroup", 1, rp_noop);
-    method(vm, rp, "popDebugGroup", 0, rp_noop);
-    method(vm, rp, "insertDebugMarker", 1, rp_noop);
+    method(vm, rp, "beginOcclusionQuery", 1, rp_begin_occlusion_query);
+    method(vm, rp, "endOcclusionQuery", 0, rp_end_occlusion_query);
     method(vm, rp, "end", 0, rp_end);
 
     let cp = state.proto(HostClass::GpuComputePassEncoder);
-    accessor(vm, cp, "label", Some(cp_get_label), Some(cp_set_label));
+    label_accessor!(vm, state, GpuComputePassEncoder, compute_passes.label);
     method(vm, cp, "setPipeline", 1, cp_set_pipeline);
     method(vm, cp, "setBindGroup", 2, cp_set_bind_group);
     method(vm, cp, "dispatchWorkgroups", 1, cp_dispatch);
     method(vm, cp, "dispatchWorkgroupsIndirect", 2, cp_dispatch_indirect);
-    method(vm, cp, "pushDebugGroup", 1, cp_noop);
-    method(vm, cp, "popDebugGroup", 0, cp_noop);
-    method(vm, cp, "insertDebugMarker", 1, cp_noop);
     method(vm, cp, "end", 0, cp_end);
 }
 
-fn rp_flush_bindings(state: &mut WebGpuHostState, pid: u64) {
-    let bind_groups = match state.render_passes.get(&pid) {
-        Some(p) if p.bindings_dirty => p.bind_groups.clone(),
-        _ => return,
-    };
-    let bindings = collect_active_bindings(state, &bind_groups);
-    if let Some(p) = state.render_passes.get_mut(&pid) {
-        p.bindings_dirty = false;
-        p.commands.push(GpuRenderPassCmd::SetBindings(bindings));
+pub(crate) fn install_render_commands<const BUNDLE: bool>(vm: &mut Vm, proto: ObjId) {
+    method(vm, proto, "setPipeline", 1, set_pipeline::<BUNDLE>);
+    method(vm, proto, "setBindGroup", 2, set_bind_group::<BUNDLE>);
+    method(vm, proto, "setVertexBuffer", 2, set_vertex_buffer::<BUNDLE>);
+    method(vm, proto, "setIndexBuffer", 2, set_index_buffer::<BUNDLE>);
+    if !BUNDLE {
+        method(vm, proto, "setViewport", 6, rp_set_viewport);
+        method(vm, proto, "setScissorRect", 4, rp_set_scissor_rect);
+        method(vm, proto, "setBlendConstant", 1, rp_set_blend_constant);
+        method(vm, proto, "setStencilReference", 1, rp_set_stencil_reference);
+    }
+    method(vm, proto, "draw", 1, draw::<BUNDLE>);
+    method(vm, proto, "drawIndexed", 1, draw_indexed::<BUNDLE>);
+    method(vm, proto, "drawIndirect", 2, draw_indirect::<BUNDLE, false>);
+    method(vm, proto, "drawIndexedIndirect", 2, draw_indirect::<BUNDLE, true>);
+}
+
+/// Records on open render pass `pid` what `f` returns: a command, or an error that invalidates
+/// the pass. An ended pass is a validation error at the call (WebGPU "validate the encoder state").
+fn rp_record(
+    cx: &mut JsContext<'_>,
+    pid: u64,
+    build: impl FnOnce(&mut RenderPassState, &HashMap<u64, RenderBundleState>) -> Result<Option<GpuRenderPassCmd>, String>,
+) -> JsResult<JsValue> {
+    encoder_call(cx, |s| {
+        let p = s.render_passes.get_mut(&pid)?;
+        if p.render.ended { return Some((p.render.device_id, "RenderPassEncoder already ended")); }
+        let result = build(p, &s.render_bundles);
+        p.render.validation.record(&mut p.render.commands, result);
+        None
+    })
+}
+
+fn rp_begin_occlusion_query(cx: &mut JsContext<'_>, this: JsValue, args: &[JsValue]) -> JsResult<JsValue> {
+    let pid = HostClass::GpuRenderPassEncoder.receiver(cx, this)?;
+    let index = to_u32_enforced(cx, arg(args, 0), "queryIndex")?;
+    rp_record(cx, pid, |p, _| {
+        let Some((set, count)) = p.occlusion_set else {
+            return Err("beginOcclusionQuery needs the pass's occlusionQuerySet".into());
+        };
+        if p.occlusion_open.is_some() {
+            return Err("beginOcclusionQuery while another occlusion query is open".into());
+        }
+        if index >= count {
+            return Err(format!("occlusion query {index} is past the query set's {count}"));
+        }
+        if p.occlusion_used.contains(&index) {
+            return Err(format!("occlusion query {index} was already written in this pass"));
+        }
+        p.occlusion_used.push(index);
+        p.occlusion_open = Some(index);
+        Ok(Some(GpuRenderPassCmd::BeginOcclusionQuery { set, index }))
+    })
+}
+
+fn rp_end_occlusion_query(cx: &mut JsContext<'_>, this: JsValue, _: &[JsValue]) -> JsResult<JsValue> {
+    let pid = HostClass::GpuRenderPassEncoder.receiver(cx, this)?;
+    rp_record(cx, pid, |p, _| match p.occlusion_open.take() {
+        Some(_) => Ok(Some(GpuRenderPassCmd::EndOcclusionQuery)),
+        None => Err("endOcclusionQuery without an open occlusion query".into()),
+    })
+}
+
+/// A pass checks its receiver first. A bundle checks after converting the command's
+/// arguments. Keep that observable order even when conversion runs user script.
+struct RenderCall {
+    this: JsValue,
+    pass: Option<u64>,
+}
+
+struct PassResources<'a, Pipeline> {
+    devices: &'a HashMap<u64, DeviceState>,
+    buffers: &'a HashMap<u64, BufferState>,
+    pipelines: &'a HashMap<u64, Pipeline>,
+    bind_groups: &'a HashMap<u64, BindGroupState>,
+}
+
+type RenderResources<'a> = PassResources<'a, RenderPipelineState>;
+
+impl RenderCall {
+    fn new(cx: &mut JsContext<'_>, this: JsValue, bundle: bool) -> JsResult<Self> {
+        let pass = if bundle { None } else { Some(HostClass::GpuRenderPassEncoder.receiver(cx, this)?) };
+        Ok(Self { this, pass })
+    }
+
+    fn record(
+        self, cx: &mut JsContext<'_>, keep: JsValue, reach: Option<DrawReach>,
+        command: impl FnOnce(&mut RenderCommands, &RenderResources<'_>) -> Result<Option<GpuRenderPassCmd>, String>,
+    ) -> JsResult<JsValue> {
+        let id = match self.pass {
+            Some(id) => id,
+            None => HostClass::GpuRenderBundleEncoder.receiver(cx, self.this)?,
+        };
+        retain(cx.vm, self.this, keep);
+        encoder_call(cx, |s| {
+            let (encoder, count) = if self.pass.is_some() {
+                let p = s.render_passes.get_mut(&id)?;
+                if reach.is_some() { p.render.flush(&s.bind_groups); }
+                if p.render.ended { return Some((p.render.device_id, "RenderPassEncoder already ended")); }
+                (&mut p.render, &mut p.remaining_draws)
+            } else {
+                let b = s.render_bundle_encoders.get_mut(&id)?;
+                if b.render.ended { return Some((b.render.device_id, "GPURenderBundleEncoder is already finished")); }
+                (&mut b.render, &mut b.draw_count)
+            };
+            let resources = RenderResources {
+                devices: &s.devices, buffers: &s.buffers,
+                pipelines: &s.render_pipelines, bind_groups: &s.bind_groups,
+            };
+            let result = (|| {
+                if let Some(reach) = reach {
+                    encoder.bindings.check(&s.bind_groups, &s.bind_group_layouts)?;
+                    encoder.inputs.check(reach)?;
+                    // Bundles count recorded draws before checking indirect data. A pass
+                    // charges its remaining budget only for accepted commands.
+                    if self.pass.is_none() {
+                        let limit = s.devices.get(&encoder.device_id).map_or(0, |d| d.raw_limits.max_draws_per_frame);
+                        if *count >= limit { return Err("Render bundle exceeds the device draw limit".into()); }
+                        *count += 1;
+                        encoder.flush(&s.bind_groups);
+                    }
+                }
+                let cmd = command(encoder, &resources)?;
+                if self.pass.is_some() && reach.is_some() { reserve_draws(count, 1)?; }
+                Ok(cmd)
+            })();
+            encoder.validation.record(&mut encoder.commands, result);
+            None
+        })
     }
 }
 
-fn rp_noop(cx: &mut JsContext<'_>, this: JsValue, _: &[JsValue]) -> JsResult<JsValue> {
-    with_state(cx, |vm, s| { s.receiver_id(vm, this, HostClass::GpuRenderPassEncoder)?; Ok(JsValue::UNDEFINED) })
-}
-
-fn rp_get_label(cx: &mut JsContext<'_>, this: JsValue, _: &[JsValue]) -> JsResult<JsValue> {
-    with_state(cx, |vm, s| {
-        let id = s.receiver_id(vm, this, HostClass::GpuRenderPassEncoder)?;
-        let l = s.render_passes.get(&id).map_or("", |p| p.label.as_str()).to_string();
-        Ok(vm.new_string(&l))
+fn set_pipeline<const BUNDLE: bool>(cx: &mut JsContext<'_>, this: JsValue, args: &[JsValue]) -> JsResult<JsValue> {
+    let call = RenderCall::new(cx, this, BUNDLE)?;
+    let pipe_id = HostClass::GpuRenderPipeline.receiver(cx, arg(args, 0))?;
+    call.record(cx, arg(args, 0), None, |encoder, resources| {
+        let Some(p) = resources.pipelines.get(&pipe_id).filter(|p| p.valid && p.device_id == encoder.device_id) else {
+            return Err("Invalid GPURenderPipeline or one of another device".into());
+        };
+        check_pipeline_fits(p, &encoder.attachments, encoder.read_only)?;
+        encoder.bindings.set_pipeline(&p.groups);
+        encoder.inputs.set_pipeline(&p.inputs);
+        Ok(p.backend_id.map(GpuRenderPassCmd::SetPipeline))
     })
 }
 
-fn rp_set_label(cx: &mut JsContext<'_>, this: JsValue, args: &[JsValue]) -> JsResult<JsValue> {
-    let t = cx.to_string(arg(args, 0))?.to_string();
-    with_state(cx, |vm, s| {
-        let id = s.receiver_id(vm, this, HostClass::GpuRenderPassEncoder)?;
-        if let Some(p) = s.render_passes.get_mut(&id) { p.label = t; }
-        Ok(JsValue::UNDEFINED)
+fn bind_group_args(cx: &mut JsContext<'_>, args: &[JsValue]) -> JsResult<(u32, Option<u64>, Vec<u32>)> {
+    let index = to_u32_enforced(cx, arg(args, 0), "index")?;
+    let group = arg(args, 1);
+    let offsets = parse_dynamic_offsets(cx, args)?;
+    let id = if group.is_nullish() { None } else { Some(HostClass::GpuBindGroup.receiver(cx, group)?) };
+    Ok((index, id, offsets))
+}
+
+fn set_bind_group<const BUNDLE: bool>(cx: &mut JsContext<'_>, this: JsValue, args: &[JsValue]) -> JsResult<JsValue> {
+    let call = RenderCall::new(cx, this, BUNDLE)?;
+    let (index, group, offsets) = bind_group_args(cx, args)?;
+    call.record(cx, arg(args, 1), None, |encoder, resources| {
+        encoder.bindings.set_group(index, group, offsets, encoder.device_id, resources.bind_groups)?;
+        Ok(None)
     })
 }
 
-fn rp_set_pipeline(cx: &mut JsContext<'_>, this: JsValue, args: &[JsValue]) -> JsResult<JsValue> {
-    let pid = with_state(cx, |vm, s| s.receiver_id(vm, this, HostClass::GpuRenderPassEncoder))?;
-    let pipe_id = with_state(cx, |vm, s| s.receiver_id(vm, arg(args, 0), HostClass::GpuRenderPipeline))?;
-    let (dev_id, err) = with_state(cx, |_, s| {
-        let backend_id = s.render_pipelines.get(&pipe_id).and_then(|p| if p.valid { p.backend_id } else { None });
-        let Some(pass) = s.render_passes.get_mut(&pid) else { return Ok((0, None)); };
-        let dev_id = pass.device_id;
-        if pass.ended { return Ok((dev_id, Some("RenderPassEncoder already ended".to_string()))); }
-        match backend_id {
-            Some(bid) => { pass.commands.push(GpuRenderPassCmd::SetPipeline(bid)); Ok((dev_id, None)) }
-            None => { pass.valid = false; Ok((dev_id, Some("Invalid GPURenderPipeline".into()))) }
-        }
-    })?;
-    if let Some(msg) = err { record_device_error(cx, dev_id, GpuErrorKind::Validation, &msg)?; }
-    Ok(JsValue::UNDEFINED)
-}
-
-fn rp_set_bind_group(cx: &mut JsContext<'_>, this: JsValue, args: &[JsValue]) -> JsResult<JsValue> {
-    let pid = with_state(cx, |vm, s| s.receiver_id(vm, this, HostClass::GpuRenderPassEncoder))?;
-    let index = cx.to_uint32(arg(args, 0))?;
-    let bg_v = arg(args, 1);
-    let dyn_offsets = parse_dynamic_offsets(cx, args)?;
-    let bg_opt = if bg_v.is_nullish() {
-        None
-    } else {
-        Some(with_state(cx, |vm, s| s.receiver_id(vm, bg_v, HostClass::GpuBindGroup))?)
-    };
-    let (dev_id, err) = with_state(cx, |_, s| {
-        let check = bg_opt.map(|id| s.bind_groups.get(&id).map(|b| b.check_dynamic_offsets(&dyn_offsets)));
-        let Some(pass) = s.render_passes.get_mut(&pid) else { return Ok((0, None)); };
-        let dev_id = pass.device_id;
-        if pass.ended { return Ok((dev_id, Some("RenderPassEncoder already ended".to_string()))); }
-        if index >= 4 { pass.valid = false; return Ok((dev_id, Some(format!("Bind group index {index} >= 4")))); }
-        match (bg_opt, check) {
-            (None, _) => { pass.bind_groups[index as usize] = None; pass.bindings_dirty = true; Ok((dev_id, None)) }
-            (Some(bg_id), Some(Some(Ok(())))) => {
-                pass.bind_groups[index as usize] = Some((bg_id, dyn_offsets));
-                pass.bindings_dirty = true;
-                Ok((dev_id, None))
-            }
-            (Some(_), Some(Some(Err(msg)))) => { pass.valid = false; Ok((dev_id, Some(msg))) }
-            _ => { pass.valid = false; Ok((dev_id, Some("Unknown GPUBindGroup".into()))) }
-        }
-    })?;
-    if let Some(msg) = err { record_device_error(cx, dev_id, GpuErrorKind::Validation, &msg)?; }
-    Ok(JsValue::UNDEFINED)
-}
-
-fn rp_set_vertex_buffer(cx: &mut JsContext<'_>, this: JsValue, args: &[JsValue]) -> JsResult<JsValue> {
-    let pid = with_state(cx, |vm, s| s.receiver_id(vm, this, HostClass::GpuRenderPassEncoder))?;
-    let slot = cx.to_uint32(arg(args, 0))?;
-    let buf_v = arg(args, 1);
-    if buf_v.is_nullish() { return Ok(JsValue::UNDEFINED); }
-    let buf_id = with_state(cx, |vm, s| s.receiver_id(vm, buf_v, HostClass::GpuBuffer))?;
+fn range_args(cx: &mut JsContext<'_>, args: &[JsValue]) -> JsResult<(u64, Option<u64>)> {
     let offset = if arg(args, 2).is_undefined() { 0 } else { to_u64_enforced(cx, arg(args, 2), "offset")? };
     let size = if arg(args, 3).is_undefined() { None } else { Some(to_u64_enforced(cx, arg(args, 3), "size")?) };
-
-    let (dev_id, err) = with_state(cx, |_, s| {
-        let binfo = s.buffers.get(&buf_id).map(|b| (b.backend_id, b.usage, b.size, b.destroyed));
-        let Some(pass) = s.render_passes.get_mut(&pid) else { return Ok((0, None)); };
-        let dev_id = pass.device_id;
-        if pass.ended { return Ok((dev_id, Some("RenderPassEncoder already ended".to_string()))); }
-        match binfo {
-            Some((Some(bid), usage, bsize, false))
-                if usage.contains(GpuBufferUsage::VERTEX) && offset <= bsize && size.is_none_or(|sz| offset.saturating_add(sz) <= bsize) =>
-            {
-                pass.commands.push(GpuRenderPassCmd::SetVertexBuffer { slot, buffer: bid, offset, size });
-                Ok((dev_id, None))
-            }
-            _ => { pass.valid = false; Ok((dev_id, Some("Invalid vertex buffer or range".into()))) }
-        }
-    })?;
-    if let Some(msg) = err { record_device_error(cx, dev_id, GpuErrorKind::Validation, &msg)?; }
-    Ok(JsValue::UNDEFINED)
+    Ok((offset, size))
 }
 
-fn rp_set_index_buffer(cx: &mut JsContext<'_>, this: JsValue, args: &[JsValue]) -> JsResult<JsValue> {
-    let pid = with_state(cx, |vm, s| s.receiver_id(vm, this, HostClass::GpuRenderPassEncoder))?;
-    let buf_id = with_state(cx, |vm, s| s.receiver_id(vm, arg(args, 0), HostClass::GpuBuffer))?;
-    let fmt_s = cx.to_string(arg(args, 1))?.to_string();
-    let format = parse_index_format(&fmt_s).ok_or_else(|| cx.vm.type_error(&format!("Invalid indexFormat: {fmt_s}")))?;
-    let offset = if arg(args, 2).is_undefined() { 0 } else { to_u64_enforced(cx, arg(args, 2), "offset")? };
-    let size = if arg(args, 3).is_undefined() { None } else { Some(to_u64_enforced(cx, arg(args, 3), "size")?) };
+fn set_vertex_buffer<const BUNDLE: bool>(cx: &mut JsContext<'_>, this: JsValue, args: &[JsValue]) -> JsResult<JsValue> {
+    let call = RenderCall::new(cx, this, BUNDLE)?;
+    let slot = to_u32_enforced(cx, arg(args, 0), "slot")?;
+    let buf = arg(args, 1);
+    let id = if buf.is_nullish() { None } else { Some(HostClass::GpuBuffer.receiver(cx, buf)?) };
+    let (offset, size) = range_args(cx, args)?;
+    call.record(cx, buf, None, |encoder, resources| {
+        let bound = vertex_range(resources, encoder.device_id, slot, id, offset, size)?;
+        encoder.inputs.set_vertex(slot, bound.map(|(_, bytes)| bytes));
+        Ok(bound.map(|(buffer, _)| GpuRenderPassCmd::SetVertexBuffer { slot, buffer, offset, size }))
+    })
+}
 
-    let (dev_id, err) = with_state(cx, |_, s| {
-        let binfo = s.buffers.get(&buf_id).map(|b| (b.backend_id, b.usage, b.size, b.destroyed));
-        let Some(pass) = s.render_passes.get_mut(&pid) else { return Ok((0, None)); };
-        let dev_id = pass.device_id;
-        if pass.ended { return Ok((dev_id, Some("RenderPassEncoder already ended".to_string()))); }
-        match binfo {
-            Some((Some(bid), usage, bsize, false))
-                if usage.contains(GpuBufferUsage::INDEX) && offset <= bsize && size.is_none_or(|sz| offset.saturating_add(sz) <= bsize) =>
-            {
-                pass.commands.push(GpuRenderPassCmd::SetIndexBuffer { buffer: bid, format, offset, size });
-                Ok((dev_id, None))
-            }
-            _ => { pass.valid = false; Ok((dev_id, Some("Invalid index buffer or range".into()))) }
-        }
+fn set_index_buffer<const BUNDLE: bool>(cx: &mut JsContext<'_>, this: JsValue, args: &[JsValue]) -> JsResult<JsValue> {
+    let call = RenderCall::new(cx, this, BUNDLE)?;
+    let id = HostClass::GpuBuffer.receiver(cx, arg(args, 0))?;
+    let name = cx.to_string(arg(args, 1))?;
+    let format = GpuIndexFormat::parse(&name).ok_or_else(|| {
+        if BUNDLE { cx.vm.type_error("Invalid indexFormat") }
+        else { cx.vm.type_error(&format!("Invalid indexFormat: {name}")) }
     })?;
-    if let Some(msg) = err { record_device_error(cx, dev_id, GpuErrorKind::Validation, &msg)?; }
-    Ok(JsValue::UNDEFINED)
+    let (offset, size) = range_args(cx, args)?;
+    call.record(cx, arg(args, 0), None, |encoder, resources| {
+        let (buffer, bytes) = index_range(resources, encoder.device_id, id, format, offset, size)?;
+        encoder.inputs.set_index(format, bytes);
+        Ok(Some(GpuRenderPassCmd::SetIndexBuffer { buffer, format, offset, size }))
+    })
 }
 
 fn rp_set_viewport(cx: &mut JsContext<'_>, this: JsValue, args: &[JsValue]) -> JsResult<JsValue> {
-    let pid = with_state(cx, |vm, s| s.receiver_id(vm, this, HostClass::GpuRenderPassEncoder))?;
-    let x = cx.to_number(arg(args, 0))? as f32;
-    let y = cx.to_number(arg(args, 1))? as f32;
-    let width = cx.to_number(arg(args, 2))? as f32;
-    let height = cx.to_number(arg(args, 3))? as f32;
-    let min_depth = cx.to_number(arg(args, 4))? as f32;
-    let max_depth = cx.to_number(arg(args, 5))? as f32;
-    with_state(cx, |_, s| {
-        if let Some(p) = s.render_passes.get_mut(&pid) {
-            if !p.ended { p.commands.push(GpuRenderPassCmd::SetViewport { x, y, width, height, min_depth, max_depth }); }
+    let pid = HostClass::GpuRenderPassEncoder.receiver(cx, this)?;
+    let mut values = [0.0; 6];
+    for (i, value) in values.iter_mut().enumerate() {
+        *value = cx.to_number(arg(args, i))? as f32;
+        if !value.is_finite() {
+            return Err(cx.vm.type_error("setViewport requires finite floats"));
         }
-        Ok(JsValue::UNDEFINED)
+    }
+    let [x, y, width, height, min_depth, max_depth] = values;
+    let limit = with_state(cx, |_, s| {
+        Ok(s.render_passes.get(&pid).and_then(|p| s.devices.get(&p.render.device_id)).map_or(0, |d| d.limits.max_texture_dimension_2d))
+    })?;
+    rp_record(cx, pid, |_, _| {
+        // Viewports may extend outside the attachments. Test the sums before rounding to f32.
+        let max = f64::from(limit);
+        let fits = |offset: f32, size: f32| {
+            (0.0..=max).contains(&f64::from(size)) && f64::from(offset) >= -2.0 * max
+                && f64::from(offset) + f64::from(size) <= 2.0 * max - 1.0
+        };
+        if !fits(x, width) || !fits(y, height) {
+            return Err("Viewport exceeds the device's viewport bounds".into());
+        }
+        if min_depth < 0.0 || min_depth > max_depth || max_depth > 1.0 {
+            return Err("Viewport requires 0 <= minDepth <= maxDepth <= 1".into());
+        }
+        Ok(Some(GpuRenderPassCmd::SetViewport { x, y, width, height, min_depth, max_depth }))
     })
 }
 
 fn rp_set_scissor_rect(cx: &mut JsContext<'_>, this: JsValue, args: &[JsValue]) -> JsResult<JsValue> {
-    let pid = with_state(cx, |vm, s| s.receiver_id(vm, this, HostClass::GpuRenderPassEncoder))?;
-    let x = cx.to_uint32(arg(args, 0))?;
-    let y = cx.to_uint32(arg(args, 1))?;
-    let width = cx.to_uint32(arg(args, 2))?;
-    let height = cx.to_uint32(arg(args, 3))?;
-    with_state(cx, |_, s| {
-        if let Some(p) = s.render_passes.get_mut(&pid) {
-            if !p.ended { p.commands.push(GpuRenderPassCmd::SetScissorRect { x, y, width, height }); }
+    let pid = HostClass::GpuRenderPassEncoder.receiver(cx, this)?;
+    let x = to_u32_enforced(cx, arg(args, 0), "x")?;
+    let y = to_u32_enforced(cx, arg(args, 1), "y")?;
+    let width = to_u32_enforced(cx, arg(args, 2), "width")?;
+    let height = to_u32_enforced(cx, arg(args, 3), "height")?;
+    rp_record(cx, pid, |p, _| {
+        if x.checked_add(width).is_none_or(|right| right > p.extent.0)
+            || y.checked_add(height).is_none_or(|bottom| bottom > p.extent.1)
+        {
+            return Err("Scissor rectangle exceeds the render pass attachments".into());
         }
-        Ok(JsValue::UNDEFINED)
+        Ok(Some(GpuRenderPassCmd::SetScissorRect { x, y, width, height }))
     })
 }
 
 fn rp_set_blend_constant(cx: &mut JsContext<'_>, this: JsValue, args: &[JsValue]) -> JsResult<JsValue> {
-    let pid = with_state(cx, |vm, s| s.receiver_id(vm, this, HostClass::GpuRenderPassEncoder))?;
+    let pid = HostClass::GpuRenderPassEncoder.receiver(cx, this)?;
     let c = parse_color(cx, arg(args, 0))?;
-    with_state(cx, |_, s| {
-        if let Some(p) = s.render_passes.get_mut(&pid) {
-            if !p.ended {
-                p.commands.push(GpuRenderPassCmd::SetBlendConstant([c[0] as f32, c[1] as f32, c[2] as f32, c[3] as f32]));
-            }
-        }
-        Ok(JsValue::UNDEFINED)
-    })
+    rp_record(cx, pid, |_, _| Ok(Some(GpuRenderPassCmd::SetBlendConstant(c.map(|v| v as f32)))))
 }
 
 fn rp_set_stencil_reference(cx: &mut JsContext<'_>, this: JsValue, args: &[JsValue]) -> JsResult<JsValue> {
-    let pid = with_state(cx, |vm, s| s.receiver_id(vm, this, HostClass::GpuRenderPassEncoder))?;
-    let reference = cx.to_uint32(arg(args, 0))?;
-    with_state(cx, |_, s| {
-        if let Some(p) = s.render_passes.get_mut(&pid) {
-            if !p.ended { p.commands.push(GpuRenderPassCmd::SetStencilReference(reference)); }
-        }
-        Ok(JsValue::UNDEFINED)
+    let pid = HostClass::GpuRenderPassEncoder.receiver(cx, this)?;
+    let reference = to_u32_enforced(cx, arg(args, 0), "reference")?;
+    rp_record(cx, pid, |_, _| Ok(Some(GpuRenderPassCmd::SetStencilReference(reference))))
+}
+
+fn draw<const BUNDLE: bool>(cx: &mut JsContext<'_>, this: JsValue, args: &[JsValue]) -> JsResult<JsValue> {
+    let call = RenderCall::new(cx, this, BUNDLE)?;
+    let vertex_count = to_u32_enforced(cx, arg(args, 0), "vertexCount")?;
+    let instance_count = if arg(args, 1).is_undefined() { 1 } else { to_u32_enforced(cx, arg(args, 1), "instanceCount")? };
+    let first_vertex = if arg(args, 2).is_undefined() { 0 } else { to_u32_enforced(cx, arg(args, 2), "firstVertex")? };
+    let first_instance = if arg(args, 3).is_undefined() { 0 } else { to_u32_enforced(cx, arg(args, 3), "firstInstance")? };
+    let reach = DrawReach::vertices(first_vertex, vertex_count, first_instance, instance_count);
+    call.record(cx, JsValue::UNDEFINED, Some(reach), |_, _| {
+        Ok(Some(GpuRenderPassCmd::Draw { vertex_count, instance_count, first_vertex, first_instance }))
     })
 }
 
-fn rp_draw(cx: &mut JsContext<'_>, this: JsValue, args: &[JsValue]) -> JsResult<JsValue> {
-    let pid = with_state(cx, |vm, s| s.receiver_id(vm, this, HostClass::GpuRenderPassEncoder))?;
-    let vertex_count = cx.to_uint32(arg(args, 0))?;
-    let instance_count = if arg(args, 1).is_undefined() { 1 } else { cx.to_uint32(arg(args, 1))? };
-    let first_vertex = if arg(args, 2).is_undefined() { 0 } else { cx.to_uint32(arg(args, 2))? };
-    let first_instance = if arg(args, 3).is_undefined() { 0 } else { cx.to_uint32(arg(args, 3))? };
-
-    let (dev_id, err) = with_state(cx, |_, s| {
-        rp_flush_bindings(s, pid);
-        let max_draws = s.render_passes.get(&pid).and_then(|p| s.devices.get(&p.device_id)).map_or(16_384, |d| d.raw_limits.max_draws_per_frame);
-        let Some(p) = s.render_passes.get_mut(&pid) else { return Ok((0, None)); };
-        let dev_id = p.device_id;
-        if p.ended { return Ok((dev_id, Some("RenderPassEncoder already ended".to_string()))); }
-        if p.draw_count >= max_draws { p.valid = false; return Ok((dev_id, Some("max_draws_per_frame limit exceeded".into()))); }
-        p.draw_count += 1;
-        p.commands.push(GpuRenderPassCmd::Draw { vertex_count, instance_count, first_vertex, first_instance });
-        Ok((dev_id, None))
-    })?;
-    if let Some(msg) = err { record_device_error(cx, dev_id, GpuErrorKind::Validation, &msg)?; }
-    Ok(JsValue::UNDEFINED)
+fn draw_indexed<const BUNDLE: bool>(cx: &mut JsContext<'_>, this: JsValue, args: &[JsValue]) -> JsResult<JsValue> {
+    let call = RenderCall::new(cx, this, BUNDLE)?;
+    let index_count = to_u32_enforced(cx, arg(args, 0), "indexCount")?;
+    let instance_count = if arg(args, 1).is_undefined() { 1 } else { to_u32_enforced(cx, arg(args, 1), "instanceCount")? };
+    let first_index = if arg(args, 2).is_undefined() { 0 } else { to_u32_enforced(cx, arg(args, 2), "firstIndex")? };
+    let base_vertex = if arg(args, 3).is_undefined() { 0 } else { to_i32_enforced(cx, arg(args, 3), "baseVertex")? };
+    let first_instance = if arg(args, 4).is_undefined() { 0 } else { to_u32_enforced(cx, arg(args, 4), "firstInstance")? };
+    let reach = DrawReach::indices(first_index, index_count, first_instance, instance_count);
+    call.record(cx, JsValue::UNDEFINED, Some(reach), |_, _| {
+        Ok(Some(GpuRenderPassCmd::DrawIndexed { index_count, instance_count, first_index, base_vertex, first_instance }))
+    })
 }
 
-fn rp_draw_indexed(cx: &mut JsContext<'_>, this: JsValue, args: &[JsValue]) -> JsResult<JsValue> {
-    let pid = with_state(cx, |vm, s| s.receiver_id(vm, this, HostClass::GpuRenderPassEncoder))?;
-    let index_count = cx.to_uint32(arg(args, 0))?;
-    let instance_count = if arg(args, 1).is_undefined() { 1 } else { cx.to_uint32(arg(args, 1))? };
-    let first_index = if arg(args, 2).is_undefined() { 0 } else { cx.to_uint32(arg(args, 2))? };
-    let base_vertex = if arg(args, 3).is_undefined() { 0 } else { cx.to_int32(arg(args, 3))? };
-    let first_instance = if arg(args, 4).is_undefined() { 0 } else { cx.to_uint32(arg(args, 4))? };
-
-    let (dev_id, err) = with_state(cx, |_, s| {
-        rp_flush_bindings(s, pid);
-        let max_draws = s.render_passes.get(&pid).and_then(|p| s.devices.get(&p.device_id)).map_or(16_384, |d| d.raw_limits.max_draws_per_frame);
-        let Some(p) = s.render_passes.get_mut(&pid) else { return Ok((0, None)); };
-        let dev_id = p.device_id;
-        if p.ended { return Ok((dev_id, Some("RenderPassEncoder already ended".to_string()))); }
-        if p.draw_count >= max_draws { p.valid = false; return Ok((dev_id, Some("max_draws_per_frame limit exceeded".into()))); }
-        p.draw_count += 1;
-        p.commands.push(GpuRenderPassCmd::DrawIndexed { index_count, instance_count, first_index, base_vertex, first_instance });
-        Ok((dev_id, None))
-    })?;
-    if let Some(msg) = err { record_device_error(cx, dev_id, GpuErrorKind::Validation, &msg)?; }
-    Ok(JsValue::UNDEFINED)
+/// Pass and bundle encoders record the device's permission with the command. The
+/// GPU can still change the indirect arguments before submission.
+fn indirect_draw(s: &RenderResources<'_>, dev_id: u64, buf_id: u64, indirect_offset: u64, indexed: bool) -> Option<GpuRenderPassCmd> {
+    let bytes = if indexed { 20 } else { 16 };
+    let indirect_buffer = indirect_buffer(s.buffers, dev_id, buf_id, indirect_offset, bytes)?;
+    let allow_first_instance = s.devices.get(&dev_id)?.features.contains(&"indirect-first-instance");
+    Some(if indexed {
+        GpuRenderPassCmd::DrawIndexedIndirect { indirect_buffer, indirect_offset, allow_first_instance }
+    } else {
+        GpuRenderPassCmd::DrawIndirect { indirect_buffer, indirect_offset, allow_first_instance }
+    })
 }
 
-fn rp_draw_indirect_common(cx: &mut JsContext<'_>, this: JsValue, args: &[JsValue], indexed: bool) -> JsResult<JsValue> {
-    let pid = with_state(cx, |vm, s| s.receiver_id(vm, this, HostClass::GpuRenderPassEncoder))?;
-    let buf_id = with_state(cx, |vm, s| s.receiver_id(vm, arg(args, 0), HostClass::GpuBuffer))?;
+fn draw_indirect<const BUNDLE: bool, const INDEXED: bool>(
+    cx: &mut JsContext<'_>, this: JsValue, args: &[JsValue],
+) -> JsResult<JsValue> {
+    let call = RenderCall::new(cx, this, BUNDLE)?;
+    let id = HostClass::GpuBuffer.receiver(cx, arg(args, 0))?;
     let offset = to_u64_enforced(cx, arg(args, 1), "indirectOffset")?;
-    let min_bytes = if indexed { 20u64 } else { 16u64 };
-
-    let (dev_id, err) = with_state(cx, |_, s| {
-        rp_flush_bindings(s, pid);
-        let binfo = s.buffers.get(&buf_id).map(|b| (b.backend_id, b.usage, b.size, b.destroyed));
-        let Some(p) = s.render_passes.get_mut(&pid) else { return Ok((0, None)); };
-        let dev_id = p.device_id;
-        if p.ended { return Ok((dev_id, Some("RenderPassEncoder already ended".to_string()))); }
-        match binfo {
-            Some((Some(bid), usage, bsize, false))
-                if usage.contains(GpuBufferUsage::INDIRECT) && offset % 4 == 0 && offset.checked_add(min_bytes).is_some_and(|e| e <= bsize) =>
-            {
-                p.commands.push(if indexed {
-                    GpuRenderPassCmd::DrawIndexedIndirect { indirect_buffer: bid, indirect_offset: offset }
-                } else {
-                    GpuRenderPassCmd::DrawIndirect { indirect_buffer: bid, indirect_offset: offset }
-                });
-                Ok((dev_id, None))
-            }
-            _ => { p.valid = false; Ok((dev_id, Some("Invalid indirect draw buffer or offset".into()))) }
-        }
-    })?;
-    if let Some(msg) = err { record_device_error(cx, dev_id, GpuErrorKind::Validation, &msg)?; }
-    Ok(JsValue::UNDEFINED)
-}
-
-fn rp_draw_indirect(cx: &mut JsContext<'_>, this: JsValue, args: &[JsValue]) -> JsResult<JsValue> {
-    rp_draw_indirect_common(cx, this, args, false)
-}
-
-fn rp_draw_indexed_indirect(cx: &mut JsContext<'_>, this: JsValue, args: &[JsValue]) -> JsResult<JsValue> {
-    rp_draw_indirect_common(cx, this, args, true)
+    call.record(cx, arg(args, 0), Some(DrawReach::Indirect { indexed: INDEXED }), |encoder, resources| {
+        indirect_draw(resources, encoder.device_id, id, offset, INDEXED)
+            .map(Some).ok_or_else(|| "Invalid indirect draw buffer or offset".into())
+    })
 }
 
 fn rp_execute_bundles(cx: &mut JsContext<'_>, this: JsValue, args: &[JsValue]) -> JsResult<JsValue> {
-    let pid = with_state(cx, |vm, s| s.receiver_id(vm, this, HostClass::GpuRenderPassEncoder))?;
+    let pid = HostClass::GpuRenderPassEncoder.receiver(cx, this)?;
     let items = collect_sequence(cx, arg(args, 0))?;
     let mut rb_ids = Vec::with_capacity(items.len());
     for item in items {
-        rb_ids.push(with_state(cx, |vm, s| s.receiver_id(vm, item, HostClass::GpuRenderBundle))?);
+        rb_ids.push(HostClass::GpuRenderBundle.receiver(cx, item)?);
+        retain(cx.vm, this, item);
     }
-    let (dev_id, err) = with_state(cx, |_, s| {
-        let mut replayed = Vec::new();
+    rp_record(cx, pid, |pass, bundles| {
+        let p = &mut pass.render;
+        let dev_id = p.device_id;
+        // Charge each replay before expanding its commands into the pass.
         for id in rb_ids {
-            let Some(rb) = s.render_bundles.get(&id) else {
-                return Ok((0, Some("Unknown GPURenderBundle".to_string())));
+            let Some(rb) = bundles.get(&id).filter(|rb| {
+                rb.valid && rb.device_id == dev_id && rb.attachments == p.attachments
+                    && (!p.read_only[0] || rb.read_only[0]) && (!p.read_only[1] || rb.read_only[1])
+            }) else {
+                return Err("Invalid GPURenderBundle, one of another device, or one of other attachments or read-only state".into());
             };
-            if !rb.valid { return Ok((rb.device_id, Some("Invalid GPURenderBundle".to_string()))); }
-            replayed.extend(rb.commands.clone());
+            reserve_draws(&mut pass.remaining_draws, rb.draw_count)?;
+            p.commands.extend_from_slice(&rb.commands);
         }
-        if let Some(p) = s.render_passes.get_mut(&pid) {
-            if !p.ended {
-                p.commands.extend(replayed);
-                p.bind_groups = Default::default();
-                p.bindings_dirty = false;
-            }
-        }
-        Ok((0, None))
-    })?;
-    if let Some(msg) = err { record_device_error(cx, dev_id, GpuErrorKind::Validation, &msg)?; }
-    Ok(JsValue::UNDEFINED)
+        p.bindings = Default::default();
+        p.inputs = Default::default();
+        Ok(None)
+    })
 }
 
 fn rp_end(cx: &mut JsContext<'_>, this: JsValue, _: &[JsValue]) -> JsResult<JsValue> {
-    let pid = with_state(cx, |vm, s| s.receiver_id(vm, this, HostClass::GpuRenderPassEncoder))?;
-    let (dev_id, err) = with_state(cx, |_, s| {
-        let Some(pass) = s.render_passes.get_mut(&pid) else { return Ok((0, None)); };
-        let dev_id = pass.device_id;
-        if pass.ended { return Ok((dev_id, Some("RenderPassEncoder.end() called twice".to_string()))); }
-        pass.ended = true;
-        let enc_id = pass.encoder_id;
-        let valid = pass.valid;
+    let pid = HostClass::GpuRenderPassEncoder.receiver(cx, this)?;
+    encoder_call(cx, |s| {
+        let pass = s.render_passes.get_mut(&pid)?;
+        let render = &mut pass.render;
+        if render.ended { return Some((render.device_id, "RenderPassEncoder.end() called twice")); }
+        // Bind groups set after the last draw still count as used at submit.
+        render.flush(&s.bind_groups);
+        render.ended = true;
+        let mut error = render.validation.finish("end");
+        if pass.occlusion_open.is_some() {
+            error.get_or_insert_with(|| "end() with an occlusion query open".into());
+        }
+        // Each query the pass writes reads zero unless a draw of it counts.
+        let mut queries = std::mem::take(&mut pass.occlusion_used);
+        queries.sort_unstable();
+        let clears = pass.occlusion_set.into_iter().flat_map(|(buffer, _)| {
+            queries.chunk_by(|a, b| a + 1 == *b).map(move |run| GpuCommand::ClearBuffer {
+                buffer, offset: u64::from(run[0]) * 8, size: run.len() as u64 * 8,
+            })
+        });
         let color_attachments = std::mem::take(&mut pass.color_attachments);
         let depth_stencil_attachment = pass.depth_stencil_attachment.take();
-        let commands = std::mem::take(&mut pass.commands);
-        let label = if pass.label.is_empty() { None } else { Some(pass.label.clone()) };
-        if let Some(enc) = s.command_encoders.get_mut(&enc_id) {
-            if enc.state == EncoderState::Locked { enc.state = EncoderState::Open; }
-            if valid {
-                enc.commands.push(GpuCommand::RenderPass { color_attachments, depth_stencil_attachment, commands, label });
-            } else {
-                enc.valid = false;
-            }
+        let commands = std::mem::take(&mut render.commands);
+        let label = (!render.label.is_empty()).then(|| render.label.clone());
+        if let Some(enc) = s.command_encoders.get_mut(&pass.encoder_id) {
+            let cmd = GpuCommand::RenderPass { color_attachments, depth_stencil_attachment, commands, label };
+            enc.end_pass(error, clears.chain([cmd]));
         }
-        Ok((dev_id, None))
-    })?;
-    if let Some(msg) = err { record_device_error(cx, dev_id, GpuErrorKind::Validation, &msg)?; }
-    Ok(JsValue::UNDEFINED)
+        None
+    })
 }
 
 // --- GPUComputePassEncoder ---
 
-fn cp_flush_bindings(state: &mut WebGpuHostState, pid: u64) {
-    let bind_groups = match state.compute_passes.get(&pid) {
-        Some(p) if p.bindings_dirty => p.bind_groups.clone(),
-        _ => return,
-    };
-    let bindings = collect_active_bindings(state, &bind_groups);
-    if let Some(p) = state.compute_passes.get_mut(&pid) {
-        p.bindings_dirty = false;
-        p.commands.push(GpuComputePassCmd::SetBindings(bindings));
+impl ComputePassState {
+    fn flush(&mut self, groups: &HashMap<u64, BindGroupState>) {
+        self.commands.extend(self.bindings.flush(groups).map(GpuComputePassCmd::SetBindings));
     }
 }
 
-fn cp_noop(cx: &mut JsContext<'_>, this: JsValue, _: &[JsValue]) -> JsResult<JsValue> {
-    with_state(cx, |vm, s| { s.receiver_id(vm, this, HostClass::GpuComputePassEncoder)?; Ok(JsValue::UNDEFINED) })
-}
-
-fn cp_get_label(cx: &mut JsContext<'_>, this: JsValue, _: &[JsValue]) -> JsResult<JsValue> {
-    with_state(cx, |vm, s| {
-        let id = s.receiver_id(vm, this, HostClass::GpuComputePassEncoder)?;
-        let l = s.compute_passes.get(&id).map_or("", |p| p.label.as_str()).to_string();
-        Ok(vm.new_string(&l))
-    })
-}
-
-fn cp_set_label(cx: &mut JsContext<'_>, this: JsValue, args: &[JsValue]) -> JsResult<JsValue> {
-    let t = cx.to_string(arg(args, 0))?.to_string();
-    with_state(cx, |vm, s| {
-        let id = s.receiver_id(vm, this, HostClass::GpuComputePassEncoder)?;
-        if let Some(p) = s.compute_passes.get_mut(&id) { p.label = t; }
-        Ok(JsValue::UNDEFINED)
+fn cp_record(
+    cx: &mut JsContext<'_>,
+    pid: u64,
+    dispatch: bool,
+    build: impl FnOnce(&mut ComputePassState, &PassResources<'_, ComputePipelineState>) -> Result<Option<GpuComputePassCmd>, String>,
+) -> JsResult<JsValue> {
+    encoder_call(cx, |s| {
+        let pass = s.compute_passes.get_mut(&pid)?;
+        if dispatch { pass.flush(&s.bind_groups); }
+        if pass.ended { return Some((pass.device_id, "ComputePassEncoder already ended")); }
+        let resources = PassResources {
+            devices: &s.devices, buffers: &s.buffers,
+            pipelines: &s.compute_pipelines, bind_groups: &s.bind_groups,
+        };
+        let ready = if dispatch { pass.bindings.check(&s.bind_groups, &s.bind_group_layouts) } else { Ok(()) };
+        let result = ready.and_then(|_| build(pass, &resources));
+        pass.validation.record(&mut pass.commands, result);
+        None
     })
 }
 
 fn cp_set_pipeline(cx: &mut JsContext<'_>, this: JsValue, args: &[JsValue]) -> JsResult<JsValue> {
-    let pid = with_state(cx, |vm, s| s.receiver_id(vm, this, HostClass::GpuComputePassEncoder))?;
-    let pipe_id = with_state(cx, |vm, s| s.receiver_id(vm, arg(args, 0), HostClass::GpuComputePipeline))?;
-    let (dev_id, err) = with_state(cx, |_, s| {
-        let backend_id = s.compute_pipelines.get(&pipe_id).and_then(|p| if p.valid { p.backend_id } else { None });
-        let Some(pass) = s.compute_passes.get_mut(&pid) else { return Ok((0, None)); };
-        let dev_id = pass.device_id;
-        if pass.ended { return Ok((dev_id, Some("ComputePassEncoder already ended".to_string()))); }
-        match backend_id {
-            Some(bid) => { pass.commands.push(GpuComputePassCmd::SetPipeline(bid)); Ok((dev_id, None)) }
-            None => { pass.valid = false; Ok((dev_id, Some("Invalid GPUComputePipeline".into()))) }
-        }
-    })?;
-    if let Some(msg) = err { record_device_error(cx, dev_id, GpuErrorKind::Validation, &msg)?; }
-    Ok(JsValue::UNDEFINED)
+    let pid = HostClass::GpuComputePassEncoder.receiver(cx, this)?;
+    let pipe_id = HostClass::GpuComputePipeline.receiver(cx, arg(args, 0))?;
+    retain(cx.vm, this, arg(args, 0));
+    cp_record(cx, pid, false, |pass, resources| {
+        let Some(p) = resources.pipelines.get(&pipe_id).filter(|p| p.valid && p.device_id == pass.device_id) else {
+            return Err("Invalid GPUComputePipeline or one of another device".into());
+        };
+        pass.bindings.set_pipeline(&p.groups);
+        Ok(p.backend_id.map(GpuComputePassCmd::SetPipeline))
+    })
 }
 
 fn cp_set_bind_group(cx: &mut JsContext<'_>, this: JsValue, args: &[JsValue]) -> JsResult<JsValue> {
-    let pid = with_state(cx, |vm, s| s.receiver_id(vm, this, HostClass::GpuComputePassEncoder))?;
-    let index = cx.to_uint32(arg(args, 0))?;
-    let bg_v = arg(args, 1);
-    let dyn_offsets = parse_dynamic_offsets(cx, args)?;
-    let bg_opt = if bg_v.is_nullish() {
-        None
-    } else {
-        Some(with_state(cx, |vm, s| s.receiver_id(vm, bg_v, HostClass::GpuBindGroup))?)
-    };
-    let (dev_id, err) = with_state(cx, |_, s| {
-        let check = bg_opt.map(|id| s.bind_groups.get(&id).map(|b| b.check_dynamic_offsets(&dyn_offsets)));
-        let Some(pass) = s.compute_passes.get_mut(&pid) else { return Ok((0, None)); };
-        let dev_id = pass.device_id;
-        if pass.ended { return Ok((dev_id, Some("ComputePassEncoder already ended".to_string()))); }
-        if index >= 4 { pass.valid = false; return Ok((dev_id, Some(format!("Bind group index {index} >= 4")))); }
-        match (bg_opt, check) {
-            (None, _) => { pass.bind_groups[index as usize] = None; pass.bindings_dirty = true; Ok((dev_id, None)) }
-            (Some(bg_id), Some(Some(Ok(())))) => {
-                pass.bind_groups[index as usize] = Some((bg_id, dyn_offsets));
-                pass.bindings_dirty = true;
-                Ok((dev_id, None))
-            }
-            (Some(_), Some(Some(Err(msg)))) => {
-                pass.valid = false;
-                Ok((dev_id, Some(format!("Invalid compute GPUBindGroup or dynamicOffsets: {msg}"))))
-            }
-            _ => { pass.valid = false; Ok((dev_id, Some("Invalid compute GPUBindGroup or dynamicOffsets".into()))) }
-        }
-    })?;
-    if let Some(msg) = err { record_device_error(cx, dev_id, GpuErrorKind::Validation, &msg)?; }
-    Ok(JsValue::UNDEFINED)
+    let pid = HostClass::GpuComputePassEncoder.receiver(cx, this)?;
+    let (index, bg_opt, dyn_offsets) = bind_group_args(cx, args)?;
+    retain(cx.vm, this, arg(args, 1));
+    cp_record(cx, pid, false, |pass, resources| {
+        pass.bindings.set_group(index, bg_opt, dyn_offsets, pass.device_id, resources.bind_groups)?;
+        Ok(None)
+    })
 }
 
 fn cp_dispatch(cx: &mut JsContext<'_>, this: JsValue, args: &[JsValue]) -> JsResult<JsValue> {
-    let pid = with_state(cx, |vm, s| s.receiver_id(vm, this, HostClass::GpuComputePassEncoder))?;
-    let x = cx.to_uint32(arg(args, 0))?;
-    let y = if arg(args, 1).is_undefined() { 1 } else { cx.to_uint32(arg(args, 1))? };
-    let z = if arg(args, 2).is_undefined() { 1 } else { cx.to_uint32(arg(args, 2))? };
+    let pid = HostClass::GpuComputePassEncoder.receiver(cx, this)?;
+    let x = to_u32_enforced(cx, arg(args, 0), "x")?;
+    let y = if arg(args, 1).is_undefined() { 1 } else { to_u32_enforced(cx, arg(args, 1), "y")? };
+    let z = if arg(args, 2).is_undefined() { 1 } else { to_u32_enforced(cx, arg(args, 2), "z")? };
 
-    let (dev_id, err) = with_state(cx, |_, s| {
-        cp_flush_bindings(s, pid);
-        let (max_dim, max_dispatches) = s
-            .compute_passes
-            .get(&pid)
-            .and_then(|p| s.devices.get(&p.device_id))
-            .map_or((65_535, 4_096), |d| {
-                (d.limits.max_compute_workgroups_per_dimension, d.raw_limits.max_dispatches_per_frame)
-            });
-        let Some(p) = s.compute_passes.get_mut(&pid) else { return Ok((0, None)); };
-        let dev_id = p.device_id;
-        if p.ended { return Ok((dev_id, Some("ComputePassEncoder already ended".to_string()))); }
+    cp_record(cx, pid, true, |pass, resources| {
+        let (max_dim, max_dispatches) = resources.devices.get(&pass.device_id).map_or((65_535, 4_096), |d| {
+            (d.limits.max_compute_workgroups_per_dimension, d.raw_limits.max_dispatches_per_frame)
+        });
         if x > max_dim || y > max_dim || z > max_dim {
-            p.valid = false;
-            return Ok((dev_id, Some(format!("dispatchWorkgroups ({x},{y},{z}) exceeds max {max_dim}"))));
+            return Err(format!("dispatchWorkgroups ({x},{y},{z}) exceeds max {max_dim}"));
         }
-        if p.dispatch_count >= max_dispatches {
-            p.valid = false;
-            return Ok((dev_id, Some("max_dispatches_per_frame limit exceeded".into())));
+        if pass.dispatch_count >= max_dispatches {
+            return Err("max_dispatches_per_frame limit exceeded".into());
         }
-        p.dispatch_count += 1;
-        p.commands.push(GpuComputePassCmd::DispatchWorkgroups { x, y, z });
-        Ok((dev_id, None))
-    })?;
-    if let Some(msg) = err { record_device_error(cx, dev_id, GpuErrorKind::Validation, &msg)?; }
-    Ok(JsValue::UNDEFINED)
+        pass.dispatch_count += 1;
+        Ok(Some(GpuComputePassCmd::DispatchWorkgroups { x, y, z }))
+    })
 }
 
 fn cp_dispatch_indirect(cx: &mut JsContext<'_>, this: JsValue, args: &[JsValue]) -> JsResult<JsValue> {
-    let pid = with_state(cx, |vm, s| s.receiver_id(vm, this, HostClass::GpuComputePassEncoder))?;
-    let buf_id = with_state(cx, |vm, s| s.receiver_id(vm, arg(args, 0), HostClass::GpuBuffer))?;
+    let pid = HostClass::GpuComputePassEncoder.receiver(cx, this)?;
+    let buf_id = HostClass::GpuBuffer.receiver(cx, arg(args, 0))?;
     let offset = to_u64_enforced(cx, arg(args, 1), "indirectOffset")?;
+    retain(cx.vm, this, arg(args, 0));
 
-    let (dev_id, err) = with_state(cx, |_, s| {
-        cp_flush_bindings(s, pid);
-        let binfo = s.buffers.get(&buf_id).map(|b| (b.backend_id, b.usage, b.size, b.destroyed));
-        let Some(p) = s.compute_passes.get_mut(&pid) else { return Ok((0, None)); };
-        let dev_id = p.device_id;
-        if p.ended { return Ok((dev_id, Some("ComputePassEncoder already ended".to_string()))); }
-        match binfo {
-            Some((Some(bid), usage, bsize, false))
-                if usage.contains(GpuBufferUsage::INDIRECT) && offset % 4 == 0 && offset.checked_add(12).is_some_and(|e| e <= bsize) =>
-            {
-                p.commands.push(GpuComputePassCmd::DispatchWorkgroupsIndirect { indirect_buffer: bid, indirect_offset: offset });
-                Ok((dev_id, None))
-            }
-            _ => { p.valid = false; Ok((dev_id, Some("Invalid indirect dispatch buffer or offset".into()))) }
-        }
-    })?;
-    if let Some(msg) = err { record_device_error(cx, dev_id, GpuErrorKind::Validation, &msg)?; }
-    Ok(JsValue::UNDEFINED)
+    cp_record(cx, pid, true, |pass, resources| {
+        let indirect_buffer = indirect_buffer(resources.buffers, pass.device_id, buf_id, offset, 12)
+            .ok_or("Invalid indirect dispatch buffer or offset")?;
+        Ok(Some(GpuComputePassCmd::DispatchWorkgroupsIndirect { indirect_buffer, indirect_offset: offset }))
+    })
 }
 
 fn cp_end(cx: &mut JsContext<'_>, this: JsValue, _: &[JsValue]) -> JsResult<JsValue> {
-    let pid = with_state(cx, |vm, s| s.receiver_id(vm, this, HostClass::GpuComputePassEncoder))?;
-    let (dev_id, err) = with_state(cx, |_, s| {
-        let Some(pass) = s.compute_passes.get_mut(&pid) else { return Ok((0, None)); };
-        let dev_id = pass.device_id;
-        if pass.ended { return Ok((dev_id, Some("ComputePassEncoder.end() called twice".to_string()))); }
+    let pid = HostClass::GpuComputePassEncoder.receiver(cx, this)?;
+    encoder_call(cx, |s| {
+        let pass = s.compute_passes.get_mut(&pid)?;
+        if pass.ended { return Some((pass.device_id, "ComputePassEncoder.end() called twice")); }
+        // Bind groups set after the last dispatch still count as used at submit.
+        pass.flush(&s.bind_groups);
         pass.ended = true;
-        let enc_id = pass.encoder_id;
-        let valid = pass.valid;
+        let error = pass.validation.finish("end");
         let commands = std::mem::take(&mut pass.commands);
-        let label = if pass.label.is_empty() { None } else { Some(pass.label.clone()) };
-        if let Some(enc) = s.command_encoders.get_mut(&enc_id) {
-            if enc.state == EncoderState::Locked { enc.state = EncoderState::Open; }
-            if valid {
-                enc.commands.push(GpuCommand::ComputePass { commands, label });
-            } else {
-                enc.valid = false;
-            }
+        let label = (!pass.label.is_empty()).then(|| pass.label.clone());
+        if let Some(enc) = s.command_encoders.get_mut(&pass.encoder_id) {
+            enc.end_pass(error, [GpuCommand::ComputePass { commands, label }]);
         }
-        Ok((dev_id, None))
-    })?;
-    if let Some(msg) = err { record_device_error(cx, dev_id, GpuErrorKind::Validation, &msg)?; }
-    Ok(JsValue::UNDEFINED)
+        None
+    })
+}
+
+/// A buffer a pass command names, as `(backend id, usage, size)`: one of another device than the
+/// pass's (or an invalid one) has no backend id. A destroyed one still has its own, which the
+/// submit then refuses.
+pub(crate) fn pass_buffer(buffers: &HashMap<u64, BufferState>, dev_id: Option<u64>, buf_id: u64) -> Option<(Option<GpuBufferId>, GpuBufferUsage, u64)> {
+    buffers.get(&buf_id).map(|b| (b.backend_id.filter(|_| b.valid && Some(b.device_id) == dev_id), b.usage, b.size))
+}
+
+/// The buffer and byte length `setVertexBuffer` binds to `slot`; `None` with no buffer, which
+/// unsets the slot.
+fn vertex_range(s: &RenderResources<'_>, dev_id: u64, slot: u32, buf_id: Option<u64>, offset: u64, size: Option<u64>) -> Result<Option<(GpuBufferId, u64)>, String> {
+    let max_slots = s.devices.get(&dev_id).map_or(8, |d| d.limits.max_vertex_buffers);
+    if slot >= max_slots {
+        return Err(format!("Vertex buffer slot {slot} is not below maxVertexBuffers ({max_slots})"));
+    }
+    if offset % 4 != 0 { return Err(format!("The vertex buffer offset {offset} is not a multiple of 4")); }
+    let Some(buf_id) = buf_id else {
+        return if offset == 0 && size.unwrap_or(0) == 0 { Ok(None) } else { Err("A null vertex buffer has no range".into()) };
+    };
+    bound_range(s.buffers, dev_id, buf_id, GpuBufferUsage::VERTEX, offset, size).map(Some).ok_or_else(|| "Invalid vertex buffer or range".into())
+}
+
+/// The buffer and byte length `setIndexBuffer` binds.
+fn index_range(s: &RenderResources<'_>, dev_id: u64, buf_id: u64, format: GpuIndexFormat, offset: u64, size: Option<u64>) -> Result<(GpuBufferId, u64), String> {
+    if offset % index_bytes(format) != 0 { return Err(format!("The index buffer offset {offset} is not a multiple of the index size")); }
+    bound_range(s.buffers, dev_id, buf_id, GpuBufferUsage::INDEX, offset, size).ok_or_else(|| "Invalid index buffer or range".into())
+}
+
+fn indirect_buffer(buffers: &HashMap<u64, BufferState>, dev_id: u64, buf_id: u64, offset: u64, bytes: u64) -> Option<GpuBufferId> {
+    if offset % 4 != 0 { return None; }
+    bound_range(buffers, dev_id, buf_id, GpuBufferUsage::INDIRECT, offset, Some(bytes)).map(|(buffer, _)| buffer)
+}
+
+fn bound_range(buffers: &HashMap<u64, BufferState>, dev_id: u64, buf_id: u64, usage: GpuBufferUsage, offset: u64, size: Option<u64>) -> Option<(GpuBufferId, u64)> {
+    let (buffer, has, len) = pass_buffer(buffers, Some(dev_id), buf_id)?;
+    let rest = len.checked_sub(offset)?;
+    let bytes = size.unwrap_or(rest);
+    (has.contains(usage) && bytes <= rest).then_some((buffer?, bytes))
 }

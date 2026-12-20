@@ -196,6 +196,47 @@ fn selectors_level4_scope_dir_dashmatch_and_xml_case() {
 }
 
 #[test]
+fn iframe_blank_has_private_bindings_and_distinct_intrinsics() {
+    let mut tab = Site::default().page("<!doctype html><body>");
+    assert_eq!(
+        tab.eval(r#"(() => {
+            const child = () => document.body.appendChild(document.createElement("iframe")).contentWindow;
+            const w = child(), sibling = child();
+            const objects = [window, w, w.Object, w.Function, w.Proxy, w.Proxy.revocable,
+                w.ArrayBuffer, w.Uint8Array, w.AbortSignal, w.EventTarget, w.Text, w.Comment,
+                w.Request, w.Response, Response.redirect, w.Response.redirect];
+            const leaks = objects.flatMap(o => Object.getOwnPropertyNames(o))
+                .filter(key => key.startsWith("__makepad") || key === "__fRedir");
+            const native = [Response.redirect, w.Response.redirect].every(fn =>
+                fn.length === 1 && fn.toString().includes("[native code]"));
+            const isolated = ["Array", "Object", "Error", "Function", "navigator"].every(key =>
+                w[key] !== window[key] && w[key] !== sibling[key]);
+            w.Array.prototype.childOnly = 1;
+            return [leaks.join(), native, isolated, new w.Array().childOnly,
+                [].childOnly, new sibling.Array().childOnly, w.Object.prototype.constructor === w.Object,
+                w.Function("return document")() === w.document, new w.Text().ownerDocument === w.document,
+                w.location.href, w.parent === window, w.globalThis === w].join("|");
+        })()"#),
+        "|true|true|1|||true|true|true|about:blank|true|true"
+    );
+}
+
+#[test]
+fn iframe_lazy_interfaces_initialize_in_their_own_window() {
+    let mut tab = Site::default().page("<!doctype html><iframe id=f></iframe>");
+    assert_eq!(
+        tab.eval(r#"(() => {
+            const w = f.contentWindow;
+            const point = new w.DOMPoint(3, 4);
+            return [point instanceof w.DOMPoint, point instanceof DOMPoint,
+                structuredClone(point).x, w.CSS.px(5) instanceof w.CSSUnitValue,
+                typeof w.StyleSheet, w.StyleSheet !== StyleSheet].join();
+        })()"#),
+        "true,false,3,true,function,true"
+    );
+}
+
+#[test]
 fn cross_realm_window_event_and_inactive_listener() {
     let mut tab = Site::default().page("<!doctype html><iframe id='f'></iframe>");
     assert_eq!(
@@ -244,9 +285,12 @@ fn static_css_module_script_and_fetch_multi_globals() {
         tab.eval(r#"(() => {
             const req = new f.contentWindow.Request("foo.txt");
             const resp = f.contentWindow.Response.redirect("bar.txt", 302);
-            return [window._cssMod, req.url, resp.headers.get("location")].join("|");
+            const redirect = f.contentWindow.Response.redirect;
+            const detached = redirect.call(Response, "next");
+            return [window._cssMod, req.url, resp.headers.get("location"), detached.status,
+                detached.headers.get("location"), detached instanceof f.contentWindow.Response].join("|");
         })()"#),
-        "1:rgb(1, 2, 3)|https://page.test/sub/foo.txt|https://page.test/sub/bar.txt"
+        "1:rgb(1, 2, 3)|https://page.test/sub/foo.txt|https://page.test/sub/bar.txt|302|https://page.test/sub/next|true"
     );
 }
 
@@ -384,4 +428,28 @@ fn enhanced_hit_testing_radius_clip_margin_svg_clip_3d_and_block_in_inline() {
         })()"#),
         "wrap|radChild|cmChild|BODY|cbox|BODY|frontCard|hdr>lnk>bii"
     );
+}
+
+#[test]
+fn selector_targets_and_attribute_names_follow_document_and_namespace_changes() {
+    let mut tab = Site::default().page("<!doctype html>");
+    tab.load("https://page.test/#first%20item", r#"<!doctype html>
+        <section><input id="first item" type="text"><span id="second"></span></section>"#);
+    assert_eq!(tab.eval(r#"(() => {
+        const first = document.querySelector('section > :target[TYPE="TEXT"]');
+        const span = document.getElementById('second');
+        span.setAttributeNS('urn:test', 'q:type', 'mixed');
+        const initial = span.matches('[*|type="MIXED" i]') && !span.matches('[|type]');
+        span.setAttribute('type', 'plain');
+        const both = span.matches('[|TYPE="PLAIN"][*|type="mixed"]');
+        span.removeAttributeNS('urn:test', 'type');
+        history.replaceState(null, '', '#second');
+        // Outside HTML a name and a value keep their case.
+        const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+        svg.setAttribute('viewBox', '0 0 1 1');
+        svg.setAttribute('type', 'a');
+        const exact = svg.matches('[viewBox][type=a]') && !svg.matches('[viewbox]') && !svg.matches('[type=A]');
+        return [first.id, initial, both, exact, span.matches(':target:not([*|type="mixed"])'),
+                document.querySelectorAll('section > :target').length].join(',');
+    })()"#), "first item,true,true,true,true,1");
 }

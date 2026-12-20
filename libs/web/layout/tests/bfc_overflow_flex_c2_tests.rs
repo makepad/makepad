@@ -53,16 +53,14 @@ fn build(engine: &StyleEngine, vp: ViewportCtx, n: &N, parent: Option<&ComputedS
         N::Img(decl, natural) => LayoutInputNode::Element {
             id: LayoutNodeId(id),
             tag: "img".to_string(),
-            style: engine.compute_style(El("img"), parent, &parse_inline_style(decl), vp),
+            style: engine.compute_style(El("img"), parent, &parse_inline_style(decl), vp).into(),
             children: Vec::new(),
             table_span: TableSpan::ONE,
-            intrinsic_size: Some(*natural),
-            natural: None,
-            image: Some(ImageHandle(7)),
-            svg: None,
-            canvas: None,
-            video: None,
-            form: None,
+            replaced: makepad_web_layout::ReplacedInput {
+                intrinsic_size: Some(*natural),
+                content: Some(makepad_web_layout::PaintContent::Image(ImageHandle(7))),
+                ..Default::default()
+            },
             marker: None,
         },
         N::El(tag, decl, children) => {

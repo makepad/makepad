@@ -1,7 +1,9 @@
+#![forbid(unsafe_code)]
+
 use super::draw_web_box::{premultiplied, RoundedClip};
 use super::image_store::WebResourceStore;
 use super::paint_plan::{intersect, is_empty};
-use super::painter::{Affine, DisplayListPainter, DrawKind, ItemColors};
+use super::painter::{Affine, DisplayListPainter, ItemColors};
 use super::wt;
 use makepad_widgets::Cx2d;
 use std::borrow::Cow;
@@ -32,7 +34,7 @@ impl DisplayListPainter {
         let Some(row) = laidout.rows.first() else { return };
         let left = rect.x + ((rect.width - row.width_without_hanging_in_lpxs()) * align).max(0.0) - scroll_x;
         let top = rect.y + (rect.height - row.ascender_in_lpxs + row.descender_in_lpxs) * 0.5;
-        self.text_at(cx, res, xf, wt::Point::new(left, top), font, color, ink, text, Some(rect), clip);
+        self.text_at(cx, res, xf, wt::Point::new(left, top), font, None, color, ink, text, Some(rect), clip);
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -47,24 +49,24 @@ impl DisplayListPainter {
         let face = |color| ink.premul(color);
         let centre_y = rect.y + rect.height * 0.5;
         let pad = 6.0;
-        self.begin(cx, DrawKind::Box);
+        let frame = |this: &mut Self, cx: &mut Cx2d, radius, fill, width, border| {
+            if look.face {
+                let radii = wt::BorderRadii::all(radius);
+                this.draw_boxes(cx, |b, cx| {
+                    b.draw_fill(cx, xf, rect, radii, face(fill), clip);
+                    b.draw_border(cx, xf, rect, radii, edge(width), [face(border); 4], solid, clip);
+                });
+            }
+        };
         match kind {
             wt::FormControlKind::Button { label, pressed } => {
-                let radii = wt::BorderRadii::all(3.0);
                 let fill = if *pressed { CONTROL_FACE_PRESSED } else { CONTROL_FACE };
-                if look.face {
-                    self.draw_box.draw_fill(cx, xf, rect, radii, face(fill), clip);
-                    self.draw_box.draw_border(cx, xf, rect, radii, edge(1.0), [face(CONTROL_EDGE); 4], solid, clip);
-                }
+                frame(self, cx, 3.0, fill, 1.0, CONTROL_EDGE);
                 self.draw_control_text(cx, res, xf, rect, 0.5, 0.0, &font, text, ink, label, clip);
             }
             wt::FormControlKind::TextInput { value, placeholder, password, focused, caret } => {
-                let radii = wt::BorderRadii::all(2.0);
                 let (edge_width, edge_color) = if *focused { (2.0, accent) } else { (1.0, CONTROL_EDGE) };
-                if look.face {
-                    self.draw_box.draw_fill(cx, xf, rect, radii, face(CONTROL_FIELD), clip);
-                    self.draw_box.draw_border(cx, xf, rect, radii, edge(edge_width), [face(edge_color); 4], solid, clip);
-                }
+                frame(self, cx, 2.0, CONTROL_FIELD, edge_width, edge_color);
                 let shown: Cow<'_, str> = if *password {
                     Cow::Owned("\u{2022}".repeat(value.chars().count()))
                 } else {
@@ -88,10 +90,9 @@ impl DisplayListPainter {
                 if *focused {
                     let height = (font.size_px * 1.2).min(rect.height);
                     let caret_rect = wt::Rect { x: inner.x + caret_x - scroll_x, y: centre_y - height * 0.5, width: 1.0, height };
-                    self.begin(cx, DrawKind::Box);
                     let caret_rect = intersect(caret_rect, inner);
                     if !is_empty(caret_rect) {
-                        self.draw_box.draw_fill(cx, xf, caret_rect, wt::BorderRadii::ZERO, face(text), clip);
+                        self.draw_boxes(cx, |b, cx| b.draw_fill(cx, xf, caret_rect, wt::BorderRadii::ZERO, face(text), clip));
                     }
                 }
             }
@@ -101,14 +102,16 @@ impl DisplayListPainter {
                 let mark = wt::Rect { x: rect.x + (rect.width - side) * 0.5, y: rect.y + (rect.height - side) * 0.5, width: side, height: side };
                 let radii = wt::BorderRadii::all(if round { side * 0.5 } else { 2.0 });
                 let on = *checked;
-                self.draw_box.draw_fill(cx, xf, mark, radii, face(if on && !round { accent } else { CONTROL_FIELD }), clip);
-                self.draw_box.draw_border(cx, xf, mark, radii, edge(1.0), [face(if on { accent } else { CONTROL_EDGE }); 4], solid, clip);
-                if on {
-                    let inset = side * if round { 0.25 } else { 0.28 };
-                    let dot = wt::Rect { x: mark.x + inset, y: mark.y + inset, width: side - inset * 2.0, height: side - inset * 2.0 };
-                    let dot_radii = wt::BorderRadii::all(if round { dot.width * 0.5 } else { 1.0 });
-                    self.draw_box.draw_fill(cx, xf, dot, dot_radii, face(if round { accent } else { CONTROL_FIELD }), clip);
-                }
+                self.draw_boxes(cx, |b, cx| {
+                    b.draw_fill(cx, xf, mark, radii, face(if on && !round { accent } else { CONTROL_FIELD }), clip);
+                    b.draw_border(cx, xf, mark, radii, edge(1.0), [face(if on { accent } else { CONTROL_EDGE }); 4], solid, clip);
+                    if on {
+                        let inset = side * if round { 0.25 } else { 0.28 };
+                        let dot = wt::Rect { x: mark.x + inset, y: mark.y + inset, width: side - inset * 2.0, height: side - inset * 2.0 };
+                        let dot_radii = wt::BorderRadii::all(if round { dot.width * 0.5 } else { 1.0 });
+                        b.draw_fill(cx, xf, dot, dot_radii, face(if round { accent } else { CONTROL_FIELD }), clip);
+                    }
+                });
             }
             wt::FormControlKind::Range { value, focused, active } => {
                 let radius = (rect.height * 0.5).clamp(6.0, 10.0).min(rect.width * 0.5);
@@ -116,24 +119,22 @@ impl DisplayListPainter {
                 let t = if value.is_finite() { value.clamp(0.0, 1.0) } else { 0.5 };
                 let fill = wt::Rect { width: track.width * t, ..track };
                 let thumb_x = fill.right();
-                if track.width > 0.0 {
-                    self.draw_box.draw_fill(cx, xf, track, wt::BorderRadii::all(2.0), face(CONTROL_FACE_PRESSED), clip);
-                    if fill.width > 0.0 {
-                        self.draw_box.draw_fill(cx, xf, fill, wt::BorderRadii::all(2.0), face(accent), clip);
+                self.draw_boxes(cx, |b, cx| {
+                    if track.width > 0.0 {
+                        b.draw_fill(cx, xf, track, wt::BorderRadii::all(2.0), face(CONTROL_FACE_PRESSED), clip);
+                        if fill.width > 0.0 {
+                            b.draw_fill(cx, xf, fill, wt::BorderRadii::all(2.0), face(accent), clip);
+                        }
                     }
-                }
-                let thumb = wt::Rect::new(thumb_x - radius, centre_y - radius, radius * 2.0, radius * 2.0);
-                self.draw_box.draw_fill(cx, xf, thumb, wt::BorderRadii::all(radius),
-                    face(if *active { accent } else { CONTROL_FIELD }), clip);
-                self.draw_box.draw_border(cx, xf, thumb, wt::BorderRadii::all(radius), edge(if *focused { 2.0 } else { 1.0 }),
-                    [face(if *focused || *active { accent } else { CONTROL_EDGE }); 4], solid, clip);
+                    let thumb = wt::Rect::new(thumb_x - radius, centre_y - radius, radius * 2.0, radius * 2.0);
+                    b.draw_fill(cx, xf, thumb, wt::BorderRadii::all(radius),
+                        face(if *active { accent } else { CONTROL_FIELD }), clip);
+                    b.draw_border(cx, xf, thumb, wt::BorderRadii::all(radius), edge(if *focused { 2.0 } else { 1.0 }),
+                        [face(if *focused || *active { accent } else { CONTROL_EDGE }); 4], solid, clip);
+                });
             }
             wt::FormControlKind::Select { selected_label } => {
-                let radii = wt::BorderRadii::all(3.0);
-                if look.face {
-                    self.draw_box.draw_fill(cx, xf, rect, radii, face(CONTROL_FIELD), clip);
-                    self.draw_box.draw_border(cx, xf, rect, radii, edge(1.0), [face(CONTROL_EDGE); 4], solid, clip);
-                }
+                frame(self, cx, 3.0, CONTROL_FIELD, 1.0, CONTROL_EDGE);
                 let arrow = 14.0;
                 let inner = wt::Rect { x: rect.x + pad, y: rect.y, width: (rect.width - pad * 2.0 - arrow).max(0.0), height: rect.height };
                 self.draw_control_text(cx, res, xf, inner, 0.0, 0.0, &font, text, ink, selected_label, clip);
@@ -143,8 +144,7 @@ impl DisplayListPainter {
                 let half = 4.0;
                 let tip = wt::Rect { x: rect.x + rect.width - pad - half * 2.0, y: centre_y - half * 0.5, width: half * 2.0, height: half };
                 let clear = premultiplied(wt::Color::TRANSPARENT, 0.0);
-                self.begin(cx, DrawKind::Box);
-                self.draw_box.draw_border(
+                self.draw_boxes(cx, |b, cx| b.draw_border(
                     cx, xf,
                     tip,
                     wt::BorderRadii::ZERO,
@@ -152,7 +152,7 @@ impl DisplayListPainter {
                     [face(CONTROL_TEXT), clear, clear, clear],
                     solid,
                     clip,
-                );
+                ));
             }
         }
     }

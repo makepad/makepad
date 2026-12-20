@@ -4,6 +4,7 @@
 //! and zero-copy byte-view extraction for `makepad-web-webgpu`.
 
 use std::any::TypeId;
+use std::rc::Rc;
 
 use makepad_js::error::{ErrorKind, JsResult};
 use makepad_js::object::SlotValue;
@@ -143,6 +144,72 @@ pub(crate) fn accessor(
     }
 }
 
+/// Read-only WebGPU properties. The receiver check is unconditional.
+/// Required backing objects reject a missing entry. Optional ones expose
+/// the same defaults as a released resource.
+macro_rules! getters {
+    ($vm:expr, $proto:expr, $class:ident, $mode:ident $objects:ident, |$js:ident, $item:ident| {
+        $($name:literal => $read:expr,)+
+    }) => {
+        $(
+            $crate::helpers::accessor($vm, $proto, $name, Some(|cx, this, _| {
+                $crate::helpers::with_state(cx, |$js, state| {
+                    let class = $crate::HostClass::$class;
+                    let id = state.receiver_id($js, this, class)?;
+                    let $item = getters!(@$mode $js, class, state.$objects.get(&id));
+                    Ok($read)
+                })
+            }), None);
+        )+
+    };
+    (@optional $vm:ident, $class:ident, $entry:expr) => { $entry };
+    (@required $vm:ident, $class:ident, $entry:expr) => {
+        $entry.ok_or_else(|| $vm.type_error(&format!("Invalid {}", $class.name())))?
+    };
+}
+pub(crate) use getters;
+
+/// GPUObjectBase.label. Keep the receiver class and the backing field together:
+/// a queue, for example, stores its label on the same device as GPUDevice.label.
+macro_rules! label_accessor {
+    ($vm:expr, $state:expr, $class:ident, $objects:ident$(.$field:ident)+) => {{
+        const CLASS: $crate::HostClass = $crate::HostClass::$class;
+        $crate::helpers::accessor(
+            $vm, $state.proto(CLASS), "label",
+            Some(|cx, this, _| {
+                $crate::helpers::with_state(cx, |vm, state| {
+                    let id = state.receiver_id(vm, this, CLASS)?;
+                    let label = state.$objects.get(&id).map_or("", |obj| obj$(.$field)+.as_str());
+                    Ok(vm.new_string(label))
+                })
+            }),
+            Some(|cx, this, args| {
+                let text = cx.to_string($crate::helpers::arg(args, 0))?;
+                $crate::helpers::with_state(cx, |vm, state| {
+                    let id = state.receiver_id(vm, this, CLASS)?;
+                    if let Some(obj) = state.$objects.get_mut(&id) {
+                        obj$(.$field)+ = text.to_string();
+                    }
+                    Ok(makepad_js::JsValue::UNDEFINED)
+                })
+            }),
+        )
+    }};
+}
+pub(crate) use label_accessor;
+
+/// Keeps `value` alive as long as host object `holder` (in one of its internal slots): a pass,
+/// encoder, command buffer or bundle names the resources its commands use only by backend id,
+/// which finalizing the resource's object would free.
+pub(crate) fn retain(vm: &mut Vm, holder: JsValue, value: JsValue) {
+    let (Some(h), Some(_)) = (holder.as_obj(), value.as_obj()) else { return };
+    if let Some(slots) = vm.host_internal_mut(h) {
+        if slots.last() != Some(&value) {
+            slots.push(value);
+        }
+    }
+}
+
 pub(crate) fn define_readonly_field(vm: &mut Vm, obj: ObjId, name: &str, value: JsValue) {
     let key = vm.atoms.intern(name);
     vm.define_value(obj, key, value, PropFlags(PropFlags::ENUMERABLE));
@@ -186,16 +253,9 @@ pub(crate) fn throw_dom_exception(vm: &mut Vm, name: &str, message: &str) -> JsE
 }
 
 pub(crate) fn gpu_error_object(vm: &mut Vm, state: &WebGpuHostState, kind: GpuErrorKind, message: &str) -> JsValue {
-    let class = match kind {
-        GpuErrorKind::Validation => HostClass::GpuValidationError,
-        GpuErrorKind::OutOfMemory => HostClass::GpuOutOfMemoryError,
-        GpuErrorKind::Internal => HostClass::GpuInternalError,
-    };
-    let proto = state.proto(class);
-    let obj = vm.alloc_ordinary(Some(proto));
+    let obj = vm.alloc_ordinary(Some(state.proto(kind.class())));
     let msg = vm.new_string(message);
-    let msg_key = vm.atoms.intern("message");
-    vm.define_value(obj, msg_key, msg, PropFlags(PropFlags::ENUMERABLE));
+    define_readonly_field(vm, obj, "message", msg);
     JsValue::from_obj(obj)
 }
 
@@ -211,12 +271,19 @@ pub(crate) fn pipeline_error_object(vm: &mut Vm, state: &WebGpuHostState, reason
     JsValue::from_obj(obj)
 }
 
-pub(crate) fn opt_str(cx: &mut JsContext<'_>, obj: JsValue, key: &str) -> JsResult<Option<String>> {
+/// Read a dictionary member once. Only undefined selects the default.
+pub(crate) fn optional_member<T>(
+    cx: &mut JsContext<'_>,
+    obj: JsValue,
+    key: &str,
+    convert: impl FnOnce(&mut JsContext<'_>, JsValue) -> JsResult<T>,
+) -> JsResult<Option<T>> {
     let v = prop(cx, obj, key)?;
-    if v.is_undefined() {
-        return Ok(None);
-    }
-    Ok(Some(cx.to_string(v)?.to_string()))
+    (!v.is_undefined()).then(|| convert(cx, v)).transpose()
+}
+
+pub(crate) fn opt_str(cx: &mut JsContext<'_>, obj: JsValue, key: &str) -> JsResult<Option<String>> {
+    optional_member(cx, obj, key, |cx, v| Ok(cx.to_string(v)?.to_string()))
 }
 
 pub(crate) fn opt_label(cx: &mut JsContext<'_>, obj: JsValue) -> JsResult<String> {
@@ -224,83 +291,67 @@ pub(crate) fn opt_label(cx: &mut JsContext<'_>, obj: JsValue) -> JsResult<String
 }
 
 pub(crate) fn opt_bool(cx: &mut JsContext<'_>, obj: JsValue, key: &str, default: bool) -> JsResult<bool> {
-    let v = prop(cx, obj, key)?;
-    if v.is_undefined() {
-        Ok(default)
-    } else {
-        Ok(cx.vm.truthy(v))
-    }
+    Ok(optional_member(cx, obj, key, |cx, v| Ok(cx.vm.truthy(v)))?.unwrap_or(default))
 }
 
+/// An `[EnforceRange] unsigned long` member (`GPUSize32`, `GPUIndex32`, flags, ...) of `obj`.
 pub(crate) fn opt_u32(cx: &mut JsContext<'_>, obj: JsValue, key: &str, default: u32) -> JsResult<u32> {
-    let v = prop(cx, obj, key)?;
-    if v.is_undefined() {
-        Ok(default)
-    } else {
-        cx.to_uint32(v)
-    }
+    Ok(opt_u32_opt(cx, obj, key)?.unwrap_or(default))
 }
 
 pub(crate) fn opt_u32_opt(cx: &mut JsContext<'_>, obj: JsValue, key: &str) -> JsResult<Option<u32>> {
-    let v = prop(cx, obj, key)?;
-    if v.is_undefined() {
-        Ok(None)
-    } else {
-        Ok(Some(cx.to_uint32(v)?))
+    optional_member(cx, obj, key, |cx, v| to_u32_enforced(cx, v, key))
+}
+
+/// A required `[EnforceRange] unsigned long` member: missing is a TypeError.
+pub(crate) fn req_u32(cx: &mut JsContext<'_>, obj: JsValue, key: &str) -> JsResult<u32> {
+    opt_u32_opt(cx, obj, key)?.ok_or_else(|| cx.vm.type_error(&format!("Required member {key} is missing")))
+}
+
+/// WebIDL `[EnforceRange] unsigned long`: the integer part of a finite number in `0..=u32::MAX`.
+pub(crate) fn to_u32_enforced(cx: &mut JsContext<'_>, v: JsValue, name: &str) -> JsResult<u32> {
+    let n = cx.to_number(v)?.trunc();
+    if !n.is_finite() || !(0.0..=f64::from(u32::MAX)).contains(&n) {
+        return Err(cx.vm.type_error(&format!("{name} must be an integer in 0..=4294967295")));
     }
+    Ok(n as u32)
+}
+
+/// WebIDL `[EnforceRange] long`: the integer part of a finite number in `i32::MIN..=i32::MAX`.
+pub(crate) fn to_i32_enforced(cx: &mut JsContext<'_>, v: JsValue, name: &str) -> JsResult<i32> {
+    let n = cx.to_number(v)?.trunc();
+    if !n.is_finite() || !(f64::from(i32::MIN)..=f64::from(i32::MAX)).contains(&n) {
+        return Err(cx.vm.type_error(&format!("{name} must be an integer in -2147483648..=2147483647")));
+    }
+    Ok(n as i32)
 }
 
 pub(crate) fn opt_i32(cx: &mut JsContext<'_>, obj: JsValue, key: &str, default: i32) -> JsResult<i32> {
-    let v = prop(cx, obj, key)?;
-    if v.is_undefined() {
-        Ok(default)
-    } else {
-        cx.to_int32(v)
-    }
+    Ok(optional_member(cx, obj, key, |cx, v| cx.to_int32(v))?.unwrap_or(default))
 }
 
 pub(crate) fn to_u64_enforced(cx: &mut JsContext<'_>, v: JsValue, name: &str) -> JsResult<u64> {
-    let n = cx.to_number(v)?;
-    if !n.is_finite() || n < 0.0 || n > 9_007_199_254_740_991.0 {
+    let n = cx.to_number(v)?.trunc();
+    if !n.is_finite() || !(0.0..=9_007_199_254_740_991.0).contains(&n) {
         return Err(cx.vm.type_error(&format!("{name} must be a non-negative integer")));
     }
-    Ok(n.trunc() as u64)
+    Ok(n as u64)
 }
 
 pub(crate) fn opt_u64(cx: &mut JsContext<'_>, obj: JsValue, key: &str, default: u64) -> JsResult<u64> {
-    let v = prop(cx, obj, key)?;
-    if v.is_undefined() {
-        Ok(default)
-    } else {
-        to_u64_enforced(cx, v, key)
-    }
+    Ok(opt_u64_opt(cx, obj, key)?.unwrap_or(default))
 }
 
 pub(crate) fn opt_u64_opt(cx: &mut JsContext<'_>, obj: JsValue, key: &str) -> JsResult<Option<u64>> {
-    let v = prop(cx, obj, key)?;
-    if v.is_undefined() {
-        Ok(None)
-    } else {
-        Ok(Some(to_u64_enforced(cx, v, key)?))
-    }
+    optional_member(cx, obj, key, |cx, v| to_u64_enforced(cx, v, key))
 }
 
 pub(crate) fn opt_f32(cx: &mut JsContext<'_>, obj: JsValue, key: &str, default: f32) -> JsResult<f32> {
-    let v = prop(cx, obj, key)?;
-    if v.is_undefined() {
-        Ok(default)
-    } else {
-        Ok(cx.to_number(v)? as f32)
-    }
+    Ok(optional_member(cx, obj, key, |cx, v| Ok(cx.to_number(v)? as f32))?.unwrap_or(default))
 }
 
 pub(crate) fn opt_f64(cx: &mut JsContext<'_>, obj: JsValue, key: &str, default: f64) -> JsResult<f64> {
-    let v = prop(cx, obj, key)?;
-    if v.is_undefined() {
-        Ok(default)
-    } else {
-        cx.to_number(v)
-    }
+    Ok(optional_member(cx, obj, key, |cx, v| cx.to_number(v))?.unwrap_or(default))
 }
 
 /// Collects elements from a JS array, TypedArray, or iterable sequence into a `Vec<JsValue>`.
@@ -363,6 +414,19 @@ pub(crate) fn buffer_source_element_size(vm: &Vm, v: JsValue) -> Option<usize> {
     }
 }
 
+/// A WebIDL record snapshots keys, then checks each own descriptor just
+/// before reading it. An earlier getter may have deleted or hidden this key.
+pub(crate) fn record_entry(cx: &mut JsContext<'_>, obj: ObjId, key: Atom) -> JsResult<Option<(Rc<str>, JsValue)>> {
+    if cx.vm.atoms.is_symbol(key) || cx.vm.atoms.is_private(key)
+        || !cx.vm.own_flags(obj, key).is_some_and(|f| f.enumerable())
+    {
+        return Ok(None);
+    }
+    let name = cx.vm.atoms.to_rc(key);
+    let value = cx.get_prop(obj, key, JsValue::from_obj(obj))?;
+    Ok(Some((name, value)))
+}
+
 /// Reads an object's own enumerable string keys and values (`Record<USVString, double>` for shader `constants`).
 pub(crate) fn read_number_record(cx: &mut JsContext<'_>, val: JsValue) -> JsResult<Vec<(String, f64)>> {
     if val.is_nullish() {
@@ -374,20 +438,12 @@ pub(crate) fn read_number_record(cx: &mut JsContext<'_>, val: JsValue) -> JsResu
     let keys = cx.vm.own_keys(oid);
     let mut out = Vec::with_capacity(keys.len());
     for key in keys {
-        if cx.vm.atoms.is_symbol(key) || cx.vm.atoms.is_private(key) {
-            continue;
-        }
-        let Some(flags) = cx.vm.own_flags(oid, key) else { continue };
-        if !flags.enumerable() {
-            continue;
-        }
-        let name = cx.vm.atoms.to_rc(key).to_string();
-        let v = cx.get_prop(oid, key, val)?;
+        let Some((name, v)) = record_entry(cx, oid, key)? else { continue };
         let n = cx.to_number(v)?;
         if !n.is_finite() {
             return Err(cx.vm.type_error("pipeline constant must be a finite number"));
         }
-        out.push((name, n));
+        out.push((name.to_string(), n));
     }
     Ok(out)
 }

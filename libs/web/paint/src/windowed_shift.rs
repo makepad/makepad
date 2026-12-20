@@ -12,9 +12,61 @@ use crate::effects::{node_paint_transform, sticky_offset, sticky_scroll_dep};
 use crate::painter::effective_scroll_offset;
 use crate::stacking::is_viewport_fixed;
 use crate::windowed::StickyTransformSlot;
-use makepad_web_css::{ComputedStyle, Display, FlexWrap};
-use makepad_web_layout::{PaintableTree, StickyClamp, StickyScrollDep};
-use makepad_web_types::{DisplayItem, DisplayList, Point, Rect, ScrollId};
+use makepad_web_css::{ComputedStyle, Display, FlexWrap, Overflow, PropId};
+pub use makepad_web_layout::LayoutNodeId;
+use makepad_web_layout::{PaintNode, PaintableTree, StickyClamp, StickyScrollDep};
+use makepad_web_types::{DisplayItem, DisplayList, Point, Rect, ScrollId, ScrollRangeAndOffset, WheelAxis};
+
+pub use makepad_web_types::display_list::{CompositorLayerProp as LayerProperty, ScrollLayer};
+pub type LayerSlot = makepad_web_types::display_list::CompositorLayerSlot<LayoutNodeId>;
+
+/// Containment takes effect at a scroll boundary, even when both ends coincide.
+pub(crate) fn needs_scroll_state(n: &PaintNode, offset: Point) -> bool {
+    if !n.style.box_style.is_scroll_container() { return false; }
+    let max = n.max_scroll();
+    max.x > 0. || max.y > 0. || offset != Point::ZERO || wheel_policy(n, None).iter().any(|a| !a.chains())
+}
+
+pub(crate) fn scroll_layer(n: &PaintNode, overscan: makepad_web_types::Size) -> Option<ScrollLayer> {
+    let bs = &n.style.box_style;
+    let wheel = wheel_policy(n, None);
+    if !wheel.iter().any(|a| a.scrolls() || !a.chains()) { return None; }
+    let offset = effective_scroll_offset(n);
+    let (min, max) = wheel_bounds(n, offset, wheel);
+    // An author-styled thumb is part of the list and must be repainted when it moves.
+    let pad = if crate::painter_box::styled_scrollbar(n) || bs.has_perspective() { makepad_web_types::Size::ZERO } else { overscan };
+    Some(ScrollLayer { min, max,
+        covered_min: Point::new(min.x.max(offset.x - pad.width), min.y.max(offset.y - pad.height)),
+        covered_max: Point::new(max.x.min(offset.x + pad.width), max.y.min(offset.y + pad.height)),
+        chain: wheel.map(WheelAxis::chains),
+    })
+}
+
+/// How a scrollport responds to a wheel on each axis. The viewport can
+/// inherit locks from the body but takes overscroll behavior from the root.
+pub fn wheel_policy(n: &PaintNode, viewport_locks: Option<[bool; 2]>) -> [WheelAxis; 2] {
+    let bs = &n.style.box_style;
+    let axis = |i: usize, overflow, id| {
+        let open = viewport_locks.map_or_else(|| user_scrolls(overflow), |locks| !locks[i]);
+        let contains = (viewport_locks.is_some() || overflow != Overflow::Clip)
+            && matches!(bs.ext.as_ref().and_then(|e| e.extra(id)), Some("contain" | "none"));
+        WheelAxis::new(open, !contains)
+    };
+    [axis(0, bs.overflow_x, PropId::OverscrollBehaviorX), axis(1, bs.overflow_y, PropId::OverscrollBehaviorY)]
+}
+
+pub(crate) fn root_wheel_policy(tree: &PaintableTree) -> [WheelAxis; 2] {
+    let Some(root) = tree.root() else { return [WheelAxis::Scroll; 2] };
+    let b = &root.style.box_style;
+    let (x, y) = tree.body_overflow.unwrap_or((b.overflow_x, b.overflow_y));
+    wheel_policy(root, Some([x, y].map(|o| matches!(o, Overflow::Hidden | Overflow::Clip))))
+}
+
+fn wheel_bounds(n: &PaintNode, offset: Point, wheel: [WheelAxis; 2]) -> (Point, Point) {
+    let (min, max) = scroll_bounds(&n.style, n.max_scroll());
+    let range = ScrollRangeAndOffset { min, max, offset }.for_wheel(wheel);
+    (range.min, range.max)
+}
 
 /// The items of a windowed list that move with the root scroll: indices into the list as the
 /// page built it (`list.items[0]` is the root `PushScroll`).
@@ -38,6 +90,10 @@ pub struct NestedScrollRect {
     /// or up (right-to-left, `vertical-rl`, reversed flex), where `max_scroll` is then 0.
     pub min_scroll: Point,
     pub max_scroll: Point,
+    /// An axis that cannot chain needs the site's decision even at its limit.
+    pub contained: [bool; 2],
+    /// A CSS transform or child document may turn a partial handoff.
+    pub projected: bool,
     /// The clamp of the root-viewport sticky box the container sits in: `rect` leaves its
     /// offset out, which moves with the root scroll.
     pub sticky: Option<StickyClamp>,
@@ -63,7 +119,17 @@ impl NestedScrollRect {
     pub fn contains_for_wheel(&self, viewport_pt: Point, root_scroll: Point, dx: f32, dy: f32) -> bool {
         let (s, min, max) = (self.scroll_offset, self.min_scroll, self.max_scroll);
         self.hit(viewport_pt, root_scroll)
-            && ((dx > 0.0 && s.x < max.x) || (dx < 0.0 && s.x > min.x) || (dy > 0.0 && s.y < max.y) || (dy < 0.0 && s.y > min.y))
+            && ((dx != 0. && self.contained[0]) || (dy != 0. && self.contained[1])
+                || (dx > 0.0 && s.x < max.x) || (dx < 0.0 && s.x > min.x) || (dy > 0.0 && s.y < max.y) || (dy < 0.0 && s.y > min.y))
+    }
+
+    /// Whether a wheel of `(dx, dy)` at `viewport_pt` lands on this container along an axis
+    /// it scrolls at all, wherever its own scroll is (a wheel the page has not taken in yet
+    /// may have moved it). A container that scrolls one way only never takes the other.
+    pub fn may_take_wheel(&self, viewport_pt: Point, root_scroll: Point, dx: f32, dy: f32) -> bool {
+        let (min, max) = (self.min_scroll, self.max_scroll);
+        self.hit(viewport_pt, root_scroll) && ((dx != 0.0 && (self.contained[0] || max.x > min.x))
+            || (dy != 0.0 && (self.contained[1] || max.y > min.y)))
     }
 }
 
@@ -124,12 +190,14 @@ fn sticky_moved(tree: &PaintableTree, b: usize, r: Rect, live: &mut Option<Stick
 /// viewport-fixed box (viewport coordinates, `true`). A root-viewport sticky box on the way
 /// is returned as its clamp, its live offset left out of the rect (see [`NestedScrollRect`]);
 /// inside a fixed box, which does not move with the root, it takes its offset now.
-fn painted_rect(tree: &PaintableTree, i: usize) -> (Rect, bool, Option<StickyClamp>) {
+fn painted_rect(tree: &PaintableTree, i: usize, projected: &mut bool) -> (Rect, bool, Option<StickyClamp>) {
     let fixed = |r: Rect, live: Option<StickyClamp>| {
         let d = live.map_or(Point::ZERO, |clamp| clamp.offset_at(tree.viewport_scroll));
         (Rect::new(r.x + d.x, r.y + d.y, r.width, r.height), true, None)
     };
     let n = &tree.nodes[i];
+    let turns = |n: &PaintNode| n.style.box_style.has_transform() || n.style.box_style.has_perspective();
+    *projected |= turns(n);
     let mut live = None;
     let mut r = node_paint_transform(n).map_or(n.border_box, |m| map_rect(m, n.border_box));
     r = sticky_moved(tree, i, r, &mut live);
@@ -139,6 +207,7 @@ fn painted_rect(tree: &PaintableTree, i: usize) -> (Rect, bool, Option<StickyCla
     let mut at = n.parent;
     while let Some(a) = at {
         let an = &tree.nodes[a];
+        *projected |= turns(an);
         if a != 0 && an.style.box_style.is_scroll_container() {
             let s = effective_scroll_offset(an);
             r = Rect::new(r.x - s.x, r.y - s.y, r.width, r.height);
@@ -155,33 +224,53 @@ fn painted_rect(tree: &PaintableTree, i: usize) -> (Rect, bool, Option<StickyCla
     (r, false, live)
 }
 
-/// Every inner scroll container of `tree` that can scroll (by more than half a pixel), and
-/// every iframe whose document can scroll or holds scroll containers of its own. An iframe
-/// holding scroll containers takes every wheel over it, also where its own viewport is at
-/// an end: its inner scrollers decide, which this list does not follow into the iframe.
+/// Every inner scroll container of `tree` that a wheel can scroll (by more than half a pixel,
+/// along an `auto` or `scroll` axis), and every iframe whose document can scroll or holds
+/// scroll containers of its own. An iframe holding scroll containers takes every wheel over
+/// it, also where its own viewport is at an end: its inner scrollers decide, which this list
+/// does not follow into the iframe.
 pub fn collect_nested_scroll_rects(tree: &PaintableTree) -> Vec<NestedScrollRect> {
     let mut out = Vec::new();
     for (i, n) in tree.nodes.iter().enumerate().skip(1) {
-        let max = n.max_scroll();
-        let scroller = n.style.box_style.is_scroll_container() && (max.x > 0.5 || max.y > 0.5);
-        let frame = n.id.and_then(|id| tree.subframes.get(&id)).and_then(|sub| {
-            if !collect_nested_scroll_rects(sub).is_empty() {
-                return Some((Point::new(1.0, 1.0), Point::ZERO, Point::new(f32::MAX, f32::MAX)));
-            }
-            let (min, max) = root_scroll_bounds(sub);
-            (max.x - min.x > 0.5 || max.y - min.y > 0.5).then_some((sub.viewport_scroll, min, max))
-        });
-        if !scroller && frame.is_none() {
+        let frame = n.id.and_then(|id| tree.subframes.get(&id)).and_then(|sub| frame_wheel_range(sub));
+        if !wheel_scrolls(n) && frame.is_none() {
             continue;
         }
-        let (rect, is_fixed, sticky) = painted_rect(tree, i);
-        let (scroll_offset, min_scroll, max_scroll) = frame.unwrap_or_else(|| {
-            let (min, max) = scroll_bounds(&n.style, max);
-            (effective_scroll_offset(n), min, max)
+        let mut projected = frame.is_some();
+        let (rect, is_fixed, sticky) = painted_rect(tree, i, &mut projected);
+        let (range, contained) = frame.unwrap_or_else(|| {
+            let offset = effective_scroll_offset(n);
+            let wheel = wheel_policy(n, None);
+            let (min, max) = wheel_bounds(n, offset, wheel);
+            (ScrollRangeAndOffset { min, max, offset }, wheel.map(|a| !a.chains()))
         });
-        out.push(NestedScrollRect { rect, is_fixed, scroll_offset, min_scroll, max_scroll, sticky });
+        out.push(NestedScrollRect { rect, is_fixed, scroll_offset: range.offset, min_scroll: range.min,
+            max_scroll: range.max, contained, projected, sticky });
     }
     out
+}
+
+/// Whether a wheel can move this box or stop at its boundary.
+pub(crate) fn wheel_scrolls(n: &PaintNode) -> bool {
+    if !n.style.box_style.is_scroll_container() { return false; }
+    let max = n.max_scroll();
+    let [x, y] = wheel_policy(n, None);
+    !x.chains() || !y.chains() || (x.scrolls() && max.x > 0.) || (y.scrolls() && max.y > 0.)
+}
+
+/// The child must resolve both axes itself whenever it has nested scrollports.
+pub(crate) fn frame_wheel_range(sub: &PaintableTree) -> Option<(ScrollRangeAndOffset, [bool; 2])> {
+    let wheel = root_wheel_policy(sub);
+    let contained = if collect_nested_scroll_rects(sub).is_empty() { wheel.map(|a| !a.chains()) } else { [true; 2] };
+    let (min, max) = root_scroll_bounds(sub);
+    let r = ScrollRangeAndOffset { min, max, offset: sub.viewport_scroll }.for_wheel(wheel);
+    (r.max != r.min || contained != [false; 2]).then_some((r, contained))
+}
+
+/// Whether a wheel may scroll an axis with this `overflow` (CSS Overflow 3 §3.1: `hidden`
+/// offers no scrolling user interface).
+fn user_scrolls(o: Overflow) -> bool {
+    matches!(o, Overflow::Auto | Overflow::Scroll)
 }
 
 /// Moves the root scroll of `items` to `new_scroll` (CSS px), with its fixed and sticky

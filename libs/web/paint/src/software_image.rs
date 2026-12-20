@@ -36,6 +36,10 @@ impl RgbaFramebuffer {
 
 impl Raster<'_> {
     pub(super) fn picture(&mut self, rect: Rect, fb: Option<&RgbaFramebuffer>) {
+        self.rounded_picture(rect, BorderRadii::ZERO, fb)
+    }
+
+    pub(super) fn rounded_picture(&mut self, rect: Rect, radii: BorderRadii, fb: Option<&RgbaFramebuffer>) {
         let Some(fb) = fb else { return };
         let Some(sp) = self.space() else { return };
         if fb.width == 0 || fb.height == 0 || rect.width <= 0.0 || rect.height <= 0.0 {
@@ -47,7 +51,7 @@ impl Raster<'_> {
         }
         let nearest = self.pixelated;
         self.blit(pixel_bounds(sp.device_rect(rect), 1.0), &|x, y| {
-            let cov = sp.coverage(rect, BorderRadii::ZERO, x, y);
+            let cov = sp.coverage(rect, radii, x, y);
             if cov <= 0.0 {
                 return [0.0; 4];
             }
@@ -82,6 +86,7 @@ mod tests {
         let fb = rasterize_display_list(&DisplayList {
             viewport: Size::new(8.0, 2.0), background: Color::WHITE, content_size: Size::ZERO,
             items: vec![DisplayItem::SetImageRendering { pixelated: true }, draw(0.0), DisplayItem::SetImageRendering { pixelated: false }, draw(1.0)],
+            ..Default::default()
         }, &res);
         let row = |y| (0..8).map(|x| fb.pixel(x, y)).collect::<Vec<_>>();
         let (red, blue) = (Color::rgb(255, 0, 0), Color::rgb(0, 0, 255));

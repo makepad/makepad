@@ -41,6 +41,8 @@ pub enum OmniboxPopupAction {
     #[default]
     None,
     Select(String),
+    /// The pointer came to rest over the row of this address.
+    Point(String),
 }
 
 #[derive(Script, ScriptHook, Widget)]
@@ -57,16 +59,28 @@ pub struct OmniboxPopup {
     #[live] draw_star: DrawSvg,
     #[live] draw_search: DrawSvg,
     #[rust] anchor: WidgetRef,
-    #[rust] rows: Vec<OmniboxSuggestion>,
+    #[rust] rows: Vec<DisplayRow>,
     #[rust] selected: Option<usize>,
     #[rust] hovered: Option<usize>,
     #[rust] first: usize,
 }
 
+struct DisplayRow {
+    kind: SuggestionKind,
+    title: String,
+    url: String,
+    target: String,
+}
+
 impl OmniboxPopup {
     fn set_rows(&mut self, cx: &mut Cx, anchor: WidgetRef, rows: Vec<OmniboxSuggestion>) {
         self.anchor = anchor;
-        self.rows = rows;
+        self.rows = rows.into_iter().map(|row| DisplayRow {
+            kind: row.kind,
+            title: crate::chrome::security::display(&row.title).text,
+            url: crate::chrome::security::display(&row.url).text,
+            target: row.url,
+        }).collect();
         self.selected = None;
         self.hovered = None;
         self.first = 0;
@@ -94,7 +108,7 @@ impl OmniboxPopup {
     }
 
     pub fn selected_url(&self) -> Option<&str> {
-        self.rows.get(self.selected?).map(|s| s.url.as_str())
+        self.rows.get(self.selected?).map(|s| s.target.as_str())
     }
 
     fn row_at(&self, cx: &Cx, pos: Vec2d) -> Option<usize> {
@@ -113,12 +127,16 @@ impl Widget for OmniboxPopup {
             Hit::FingerHoverIn(fe) | Hit::FingerHoverOver(fe) => {
                 cx.set_cursor(MouseCursor::Hand);
                 let hovered = self.row_at(cx, fe.abs);
-                if self.hovered != hovered { self.hovered = hovered; self.redraw(cx); }
+                if self.hovered != hovered {
+                    self.hovered = hovered;
+                    if let Some(i) = hovered { cx.widget_action(self.uid, OmniboxPopupAction::Point(self.rows[i].target.clone())); }
+                    self.redraw(cx);
+                }
             }
             Hit::FingerHoverOut(_) => { self.hovered = None; self.redraw(cx); }
             Hit::FingerUp(fe) if fe.is_over && fe.was_tap() && self.row_at(cx, fe.abs_start) == self.row_at(cx, fe.abs) => {
                 if let Some(i) = self.row_at(cx, fe.abs) {
-                    cx.widget_action(self.uid, OmniboxPopupAction::Select(self.rows[i].url.clone()));
+                    cx.widget_action(self.uid, OmniboxPopupAction::Select(self.rows[i].target.clone()));
                 }
             }
             _ => {}
@@ -163,9 +181,12 @@ impl crate::App {
     pub(crate) fn update_suggestions(&self, cx: &mut Cx, text: &str) {
         let anchor = self.ui.widget(cx, ids!(omnibox_frame));
         let popup = self.ui.widget(cx, ids!(omnibox_popup));
+        let rows = self.history.suggest(text, self.bookmarks.list(), now_ms(), MAX_ROWS);
+        let typed = crate::native_backend::preconnect::typed_target(text, &rows);
         if let Some(mut popup) = popup.borrow_mut::<OmniboxPopup>() {
-            popup.set_rows(cx, anchor, self.history.suggest(text, self.bookmarks.list(), now_ms(), MAX_ROWS));
+            popup.set_rows(cx, anchor, rows);
         };
+        if let Some(url) = typed { self.omnibox_preconnect(cx, &url, crate::native_backend::preconnect::TYPED); }
     }
 
     pub(crate) fn hide_suggestions(&self, cx: &mut Cx) {
@@ -185,6 +206,9 @@ impl crate::App {
         let Some(mut popup) = widget.borrow_mut::<OmniboxPopup>() else { return false };
         if popup.rows.is_empty() { return false }
         popup.move_selection(cx, delta);
+        let selected = popup.selected_url().map(str::to_owned);
+        drop(popup);
+        if let Some(url) = selected { self.omnibox_preconnect(cx, &url, crate::native_backend::preconnect::POINTED); }
         true
     }
 
@@ -206,8 +230,8 @@ mod tests {
         let mut app = cx.with_vm(|vm| App::from_script_mod(vm, <App as AppMain>::script_mod));
         let actions = cx.capture_actions(|cx| {
             app.with_webview(cx, |cx, view| {
-                view.native = Some(NativeBackend::new_with_profile_dir(view.widget_uid(), false, None));
-                view.set_engine_mode(cx, EngineMode::Native);
+                view.native = Some(NativeBackend::new(view.widget_uid(), false, Default::default()));
+                view.set_engine_mode(cx, EngineMode::Native, &Default::default());
                 let background = view.new_tab(cx, "about:blank", true);
                 view.new_tab(cx, "about:blank", true);
                 view.native.as_mut().unwrap().command(cx, &mut view.native_surface, background,

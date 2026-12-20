@@ -3,7 +3,8 @@
 //! paged object and string arenas sweep page by page, skip freed pages whole,
 //! and free every page the sweep emptied (DOD-10B).
 
-use crate::bytecode::{ConstEntry, FunctionBytecode, Op, UpvalueDesc};
+use crate::bytecode::{FunctionBytecode, UpvalueDesc};
+use crate::reg_bytecode::RegOp;
 use crate::fast_hash::FastHashSet;
 use crate::gc::{
     BitSet, GcHeap, GcScratch, HostTraceHook, ACCESSOR_BYTES, BIGINT_BYTES, OBJECT_BYTES, ROPE_NODE_BYTES, STRING_BYTES,
@@ -13,7 +14,7 @@ use crate::ic::{IcSite, MegaCache};
 use crate::js_string::JsString;
 use crate::object::{JsObject, ObjectKind};
 use crate::object_data::SideArenas;
-use crate::paged_arena::{PAGE_SHIFT, PAGE_WORDS};
+use crate::paged_arena::PAGE_WORDS;
 use crate::value::{FuncId, ObjId, ShapeId, UpvalueId};
 use std::mem::size_of;
 use std::rc::Rc;
@@ -26,8 +27,8 @@ pub(crate) fn func_bytes(f: &FunctionBytecode) -> usize {
         + size_of::<Vec<IcSite>>()
         + 2 * size_of::<usize>()
         + size_of::<FunctionBytecode>()
-        + f.ops.len() * size_of::<Op>()
-        + f.consts.len() * size_of::<ConstEntry>()
+        + f.ops.len() * size_of::<RegOp>()
+        + f.consts.len() * size_of::<crate::value::JsValue>()
         + (f.ic_atoms.len() + f.gc_atoms.len()) * size_of::<crate::atom::Atom>()
         + f.upvalue_descs.len() * size_of::<UpvalueDesc>()
         + f.children.len() * size_of::<FuncId>()
@@ -84,17 +85,7 @@ fn trim_paged_bits(slot_bound: usize, alloc_bits: &mut BitSet, marks_bits: &mut 
 
 /// Records GC-special objects into `scratch` and returns immediate live byte
 /// count for a marked object (called during mark while `obj` is hot in L1).
-#[inline]
 pub(crate) fn account_marked_obj(id: ObjId, obj: &JsObject, side: SideArenas<'_>, scratch: &mut GcScratch) -> usize {
-    if matches!(obj.kind, ObjectKind::Ordinary) && obj.overflow.is_none() {
-        return OBJECT_BYTES;
-    }
-    account_marked_obj_slow(id, obj, side, scratch)
-}
-
-#[cold]
-#[inline(never)]
-fn account_marked_obj_slow(id: ObjId, obj: &JsObject, side: SideArenas<'_>, scratch: &mut GcScratch) -> usize {
     match &obj.kind {
         ObjectKind::Map(data) | ObjectKind::Set(data) => {
             if data.active_for_each == 0 && data.entries.len() > data.size.saturating_mul(2).max(16) {
@@ -128,7 +119,7 @@ pub(crate) fn non_ordinary_obj_bytes(obj: &JsObject, side: SideArenas<'_>, regex
         ObjectKind::WeakSet(entries) => entries.len() * std::mem::size_of::<crate::value::JsValue>(),
         ObjectKind::FinalizationRegistry(registry) => registry.bytes(),
         ObjectKind::IteratorHelper(_) => std::mem::size_of::<crate::object::HelperData>(),
-        ObjectKind::Intl(_) => std::mem::size_of::<crate::object::IntlObject>(),
+        ObjectKind::Intl(object) => object.bytes(regex_programs),
         ObjectKind::NativeAsync(state) => state.bytes(),
         ObjectKind::DisposableStack(data) => data.bytes(),
         ObjectKind::ModuleNamespace(ns) => ns.exports.capacity() * std::mem::size_of::<(crate::atom::Atom, UpvalueId)>(),
@@ -151,172 +142,43 @@ pub(crate) fn non_ordinary_obj_bytes(obj: &JsObject, side: SideArenas<'_>, regex
     live
 }
 
+/// What a dead object was charged for, as far as it is cheap to tell: its
+/// slot, out-of-line slots, boxed kind and array or closure data. Never
+/// more than its allocation and growth counted (`note_alloc`), so a minor
+/// collection's byte count stays at or above the live bytes.
+#[inline]
+pub(crate) fn dead_obj_bytes(obj: &JsObject, side: SideArenas<'_>) -> usize {
+    if matches!(obj.kind, ObjectKind::Ordinary) && obj.overflow.is_none() {
+        return OBJECT_BYTES;
+    }
+    OBJECT_BYTES + obj.overflow_len() * 8 + obj.kind.box_bytes() + side.bytes(&obj.kind)
+}
+
 impl GcHeap {
     pub(crate) fn sweep_arenas(
         &mut self,
-        mut host: Option<&mut dyn HostTraceHook>,
+        host: Option<&mut dyn HostTraceHook>,
         live_marked_bytes: usize,
         mega_cache: &mut MegaCache,
+        scratch: &GcScratch,
     ) {
         self.sweep_jit();
         let mut live = live_marked_bytes;
-        // Weak-invalidate IC entries referencing unmarked shapes or objects BEFORE
-        // any freed ShapeId or ObjId is recycled (eliminates ABA aliasing).
-        {
-            let shape_marks = &self.marks.shapes;
-            let obj_marks = &self.marks.objects;
-            let func_marks = &self.marks.funcs;
-            let shape_live = |s: ShapeId| shape_marks.get(s.0 as usize);
-            let obj_live = |o: ObjId| obj_marks.get(o.0 as usize);
-            let mut live_sites = 0;
-            let mut live_ic_heap = 0;
-            for (i, table) in self.ic_tables.iter_mut().enumerate() {
-                if table.is_empty() {
-                    continue;
-                }
-                if func_marks.get(i) {
-                    live_sites += table.len();
-                    for site in table.iter_mut() {
-                        site.sweep(&shape_live, &obj_live);
-                        live_ic_heap += site.heap_bytes();
-                    }
-                } else {
-                    *table = Vec::new();
-                }
-            }
-            self.table_bytes = live_sites * size_of::<IcSite>() + live_ic_heap + mega_cache.bytes();
-            mega_cache.sweep(&shape_live);
+        self.sweep_ics(mega_cache, false);
+        live += self.sweep_buffer_tables();
+        self.sweep_objects::<false>(host);
+        // The mark counted flat text. Slot and node totals come from
+        // the arenas after reclamation, so only dead strings need a visit.
+        self.sweep_strings::<false>();
+        for &id in &scratch.flat_ropes {
+            let s = self.strings.get_live_mut(id.0);
+            let JsString::Rope { utf16_len, rope_idx, .. } = *s else { continue };
+            let text = self.ropes.remove(rope_idx).and_then(|node| node.flat.into_inner()).expect("flattened rope");
+            *s = JsString::Flat { utf16_len, text };
         }
-        // The records of dead buffers and views go before their ids are reused.
-        if !self.resizable.is_empty() {
-            let marks = &self.marks.objects;
-            self.resizable.retain(|&buffer, state| {
-                state.views.retain(|record| marks.get(record.view as usize));
-                live += std::mem::size_of_val(state) + std::mem::size_of_val(&state.views[..]);
-                marks.get(buffer as usize)
-            });
-        }
-        if !self.immutable.is_empty() {
-            let marks = &self.marks.objects;
-            self.immutable.retain(|&buffer| marks.get(buffer as usize));
-            live += self.immutable.len() * std::mem::size_of::<u64>();
-        }
-        if !self.shared.is_empty() {
-            let marks = &self.marks.objects;
-            self.shared.retain(|&buffer, block| {
-                let keep = marks.get(buffer as usize);
-                if keep {
-                    live += std::mem::size_of::<u64>() + block.byte_len();
-                }
-                keep
-            });
-        }
-        self.buffer_flags = u8::from(!self.shared.is_empty()) * crate::gc::HAS_SHARED
-            | u8::from(!self.resizable.is_empty()) * crate::gc::HAS_RESIZABLE
-            | u8::from(!self.immutable.is_empty()) * crate::gc::HAS_IMMUTABLE;
-        if !self.detach_keys.is_empty() {
-            let marks = &self.marks.objects;
-            self.detach_keys.retain(|&buffer, _| marks.get(buffer as usize));
-            live += self.detach_keys.len() * std::mem::size_of::<(u32, u64)>();
-        }
-        // Word-level sweep over objects, page by page: a freed page is one
-        // check; within a page, BOTH 64-slot all-empty AND all-live words take
-        // one branch (live object bytes were accounted during mark while each
-        // live object was hot in L1). Page `p` owns words `p * PAGE_WORDS..`.
-        // Each dead bit clears with its slot, before the host finalizer runs:
-        // a finalizer that unwinds leaves the bits and the arena agreeing.
-        let words = self.alloc_objects.words.len();
-        for p in 0..self.objects.page_count() {
-            if !self.objects.has_page(p) {
-                continue;
-            }
-            let w0 = p * PAGE_WORDS;
-            for w in w0..(w0 + PAGE_WORDS).min(words) {
-                let alloc = self.alloc_objects.words[w];
-                if alloc == 0 {
-                    continue;
-                }
-                let marked = self.marks.objects.words.get(w).copied().unwrap_or(0);
-                let mut dead = alloc & !marked;
-                if dead == 0 {
-                    continue;
-                }
-                while dead != 0 {
-                    let bit = dead.trailing_zeros() as usize;
-                    dead &= dead - 1;
-                    self.alloc_objects.words[w] &= !(1u64 << bit);
-                    if let Some(obj) = self.objects.remove_in_page(p, (w - w0) * 64 + bit) {
-                        self.free_side_data(&obj.kind);
-                        if let Some((class_id, data_id)) = obj.kind.host_parts() {
-                            if let Some(h) = host.as_deref_mut() {
-                                h.finalize_host_object(class_id, data_id);
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        // Word-level sweep over strings, page by page. A dead rope frees its
-        // node; a live rope already flattened becomes a flat string in place
-        // and frees its node, so long-lived ropes cost no node after a sweep.
-        let mut any_ropes = false;
-        let has_ill = !self.ill_formed.is_empty();
-        let words = self.alloc_strings.words.len();
-        for p in 0..self.strings.page_count() {
-            if !self.strings.has_page(p) {
-                continue;
-            }
-            let w0 = p * PAGE_WORDS;
-            for w in w0..(w0 + PAGE_WORDS).min(words) {
-                let alloc = self.alloc_strings.words[w];
-                if alloc == 0 {
-                    continue;
-                }
-                let marked = self.marks.strings.words.get(w).copied().unwrap_or(0);
-                let mut dead = alloc & !marked;
-                let mut lb = alloc & marked;
-                if dead != 0 {
-                    self.alloc_strings.words[w] = lb;
-                    while dead != 0 {
-                        let bit = dead.trailing_zeros() as usize;
-                        dead &= dead - 1;
-                        if let Some(JsString::Rope { rope_idx, .. }) = self.strings.remove_in_page(p, (w - w0) * 64 + bit) {
-                            self.ropes.remove(rope_idx);
-                        }
-                        if has_ill {
-                            self.ill_formed.remove(&((w * 64 + bit) as u32));
-                        }
-                    }
-                }
-                while lb != 0 {
-                    let bit = lb.trailing_zeros() as usize;
-                    lb &= lb - 1;
-                    let idx = (w * 64 + bit) as u32;
-                    debug_assert_eq!(idx as usize >> PAGE_SHIFT, p);
-                    let s = self.strings.get_live_mut(idx);
-                    let (utf16_len, rope_idx) = match s {
-                        JsString::Flat { text, .. } => {
-                            live += STRING_BYTES + text.len();
-                            continue;
-                        }
-                        JsString::Inline { .. } => {
-                            live += STRING_BYTES;
-                            continue;
-                        }
-                        JsString::Rope { utf16_len, rope_idx, .. } => (*utf16_len, *rope_idx),
-                    };
-                    if self.ropes.get_live(rope_idx).flat.get().is_none() {
-                        any_ropes = true;
-                        live += STRING_BYTES + ROPE_NODE_BYTES;
-                        continue;
-                    }
-                    let text = self.ropes.remove(rope_idx).and_then(|node| node.flat.into_inner()).expect("flattened rope");
-                    live += STRING_BYTES + text.len();
-                    *s = JsString::Flat { utf16_len, text };
-                }
-            }
-        }
-        self.has_ropes = any_ropes;
+        self.has_ropes = self.ropes.live_count() != 0;
+        self.any_rope_flattened.set(false);
+        live += self.strings.live_count() * STRING_BYTES + self.ropes.live_count() * ROPE_NODE_BYTES;
         if !self.ill_formed.is_empty() {
             live += self.ill_formed.values().map(|u| u.len() * 2 + 16).sum::<usize>();
         }
@@ -416,10 +278,139 @@ impl GcHeap {
         self.allocated_bytes = live + self.table_bytes;
     }
 
+    /// Weak-invalidates IC entries naming a dead shape or object before any
+    /// freed `ShapeId` or `ObjId` is recycled (no ABA aliasing), and drops
+    /// the IC tables of dead functions. Recounts `table_bytes` from the IC
+    /// tables and the megamorphic cache. With `shapes_kept` every shape
+    /// counts as live. O(IC sites of live functions).
+    pub(crate) fn sweep_ics(&mut self, mega_cache: &mut MegaCache, shapes_kept: bool) {
+        let shape_marks = &self.marks.shapes;
+        let shape_live = |s: ShapeId| shapes_kept || shape_marks.get(s.0 as usize);
+        let obj_marks = &self.marks.objects;
+        let func_marks = &self.marks.funcs;
+        let obj_live = |o: ObjId| obj_marks.get(o.0 as usize);
+        let mut live_sites = 0;
+        let mut live_ic_heap = 0;
+        for (i, table) in self.ic_tables.iter_mut().enumerate() {
+            if table.is_empty() {
+                continue;
+            }
+            if func_marks.get(i) {
+                live_sites += table.len();
+                for site in table.iter_mut() {
+                    site.sweep(&shape_live, &obj_live);
+                    live_ic_heap += site.heap_bytes();
+                }
+            } else {
+                *table = Vec::new();
+            }
+        }
+        self.table_bytes = live_sites * size_of::<IcSite>() + live_ic_heap + mega_cache.bytes();
+        mega_cache.sweep(&shape_live, &obj_live, &|atom| {
+            atom.as_index().is_some() || crate::atom::AtomTable::is_predefined(atom) || self.marks.atoms.get(atom.0 as usize)
+        });
+        self.ctor_cache.sweep(&shape_live, &obj_live);
+        self.table_bytes += self.ctor_cache.bytes();
+    }
+
+    /// Drops the records of dead buffers and views before their ids are
+    /// reused. Returns the bytes the remaining records hold.
+    pub(crate) fn sweep_buffer_tables(&mut self) -> usize {
+        let mut live = 0;
+        if !self.resizable.is_empty() {
+            let marks = &self.marks.objects;
+            self.resizable.retain(|&buffer, state| {
+                state.views.retain(|record| marks.get(record.view as usize));
+                live += std::mem::size_of_val(state) + std::mem::size_of_val(&state.views[..]);
+                marks.get(buffer as usize)
+            });
+        }
+        if !self.immutable.is_empty() {
+            let marks = &self.marks.objects;
+            self.immutable.retain(|&buffer| marks.get(buffer as usize));
+            live += self.immutable.len() * std::mem::size_of::<u64>();
+        }
+        if !self.shared.is_empty() {
+            let marks = &self.marks.objects;
+            self.shared.retain(|&buffer, block| {
+                let keep = marks.get(buffer as usize);
+                if keep {
+                    live += std::mem::size_of::<u64>() + block.byte_len();
+                }
+                keep
+            });
+        }
+        self.buffer_flags = u8::from(!self.shared.is_empty()) * crate::gc::HAS_SHARED
+            | u8::from(!self.resizable.is_empty()) * crate::gc::HAS_RESIZABLE
+            | u8::from(!self.immutable.is_empty()) * crate::gc::HAS_IMMUTABLE;
+        if !self.detach_keys.is_empty() {
+            let marks = &self.marks.objects;
+            self.detach_keys.retain(|&buffer, _| marks.get(buffer as usize));
+            live += self.detach_keys.len() * std::mem::size_of::<(u32, u64)>();
+        }
+        live
+    }
+
+    /// Major and minor collection both free dead strings and their
+    /// rope nodes. Only a minor needs the bytes released.
+    pub(crate) fn sweep_strings<const FREED: bool>(&mut self) -> usize {
+        let mut freed = 0;
+        let marks = &self.marks.strings;
+        let ropes = &mut self.ropes;
+        let check_flat = self.any_rope_flattened.get();
+        self.strings.sweep(&mut self.alloc_strings.words, &marks.words, |s| {
+            if FREED {
+                freed += STRING_BYTES + s.text_bytes();
+            }
+            if let JsString::Rope { rope_idx, .. } = s {
+                let node = ropes.remove(*rope_idx);
+                if !check_flat {
+                    // Clearing the slot tag suffices. No node owns text,
+                    // so the payload need not be loaded or dropped.
+                    debug_assert!(node.as_ref().is_some_and(|node| node.flat.get().is_none()));
+                    std::mem::forget(node);
+                }
+            }
+        });
+        if !self.ill_formed.is_empty() {
+            self.ill_formed.retain(|&id, _| marks.get(id as usize));
+        }
+        freed
+    }
+
+    /// Frees every allocated, unmarked object: word by word, page by page.
+    /// A freed page is one check; within a page, a 64-slot word with no
+    /// dead object is one branch (live bytes were counted during mark).
+    /// Page `p` owns words `p * PAGE_WORDS..`. Host finalizers run after
+    /// the sweep, so one that unwinds leaves the bits and the arena
+    /// agreeing. With `FREED`, returns the bytes the dead objects held
+    /// (`dead_obj_bytes`); else 0.
+    pub(crate) fn sweep_objects<const FREED: bool>(&mut self, host: Option<&mut dyn HostTraceHook>) -> usize {
+        let mut freed = 0;
+        let mut finalize = Vec::new();
+        let (arrays, closures) = (&mut self.arrays, &mut self.closures);
+        self.objects.sweep(&mut self.alloc_objects.words, &self.marks.objects.words, |obj| {
+            if FREED {
+                freed += dead_obj_bytes(obj, SideArenas { arrays, closures });
+            }
+            if let Some(parts) = obj.kind.host_parts() { finalize.push(parts); }
+        });
+        // A major mark rebuilt the side bits from exactly the surviving
+        // owners. Sweep in slot order and free each dead word at once.
+        arrays.sweep_side(&self.marks.gen.old_arrays.words);
+        closures.sweep_side(&self.marks.gen.old_closures.words);
+        if let Some(h) = host {
+            for (class_id, data_id) in finalize {
+                h.finalize_host_object(class_id, data_id);
+            }
+        }
+        freed
+    }
+
     /// Frees the paged arenas' empty pages (`reclaim_empty_pages`) and
     /// truncates every other arena's tail (see `shrink_arena`); the IC
     /// tables follow `funcs` slot for slot.
-    fn shrink_arenas(&mut self) {
+    pub(crate) fn shrink_arenas(&mut self) {
         let m = &mut self.marks;
         self.objects.reclaim_empty_pages();
         trim_paged_bits(self.objects.slot_bound(), &mut self.alloc_objects, &mut m.objects);

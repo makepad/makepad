@@ -126,8 +126,7 @@ pub(super) fn install(vm: &mut Vm) {
         }
         let key = vm.atoms.intern("disposed");
         getter(vm, proto, key, "get disposed", disposed);
-        let tag = vm.new_string(NAMES[k]);
-        vm.define_value(proto, Atom::SYM_TO_STRING_TAG, tag, PropFlags(PropFlags::CONFIGURABLE));
+        vm.define_tag(proto, NAMES[k]);
     }
     let close = vm.new_native_fn("[Symbol.asyncDispose]", 0, async_iterator_dispose, false);
     vm.define_value(vm.realm.async_iterator_proto, Atom::SYM_ASYNC_DISPOSE, JsValue::from_obj(close), PropFlags::HIDDEN);

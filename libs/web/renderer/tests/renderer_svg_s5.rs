@@ -27,7 +27,7 @@ fn test_cx() -> PooledCx {
     })
 }
 
-fn paint_list(cx: &mut Cx, painter: &mut DisplayListPainter, list: &DisplayList, store: &WebResourceStore) {
+fn paint_list(cx: &mut Cx, painter: &mut DisplayListPainter, list: &DisplayList, store: &mut WebResourceStore) {
     let pass = DrawPass::new(cx);
     let size = dvec2(list.viewport.width.max(64.0) as f64, list.viewport.height.max(64.0) as f64);
     pass.set_size(cx, size);
@@ -50,6 +50,7 @@ fn svg_list(handle: SvgHandle, w: f32, h: f32) -> DisplayList {
         content_size: Size::new(w, h),
         background: Color::WHITE,
         items: vec![DisplayItem::DrawSvg { rect: Rect::new(0.0, 0.0, w, h), svg: handle }],
+        ..Default::default()
     }
 }
 
@@ -95,7 +96,7 @@ fn live_renderer_renders_styled_inline_svg_and_black_default_fill() {
         assert_eq!(Arc::strong_count(&doc_arc), 2);
         let mut painter = cx.with_vm(DisplayListPainter::script_new_with_default);
         let list = svg_list(handle, 64.0, 64.0);
-        paint_list(&mut cx, &mut painter, &list, &store);
+        paint_list(&mut cx, &mut painter, &list, &mut store);
         assert_eq!(painter.missing_resources, 0);
         assert_eq!(painter.svg_cache_counts(), (1, 0), "GpuDirect SVG must populate svg_draws, not svg_rasters");
         assert_eq!(
@@ -142,19 +143,19 @@ fn live_renderer_tiers_complex_filter_mask_svg_to_cached_texture() {
 
         let mut painter = cx.with_vm(DisplayListPainter::script_new_with_default);
         let list = svg_list(handle, 64.0, 64.0);
-        paint_list(&mut cx, &mut painter, &list, &store);
+        paint_list(&mut cx, &mut painter, &list, &mut store);
         assert_eq!(painter.missing_resources, 0);
         assert_eq!(painter.svg_cache_counts(), (0, 1), "complex filter+mask SVG must cache as Tier-2 texture");
 
         // Second paint at the same size reuses the cached texture (still 1 entry).
-        paint_list(&mut cx, &mut painter, &list, &store);
+        paint_list(&mut cx, &mut painter, &list, &mut store);
         assert_eq!(painter.svg_cache_counts(), (0, 1), "second paint must reuse cached Tier-2 texture");
 
         // Updating the same handle bumps generation and replaces the stale cached texture.
         let updated_svg = complex_svg.replace("#008000", "#0000ff");
         store.put_svg(handle, &updated_svg).unwrap();
         assert_ne!(store.svg(handle).unwrap().generation, gen1);
-        paint_list(&mut cx, &mut painter, &list, &store);
+        paint_list(&mut cx, &mut painter, &list, &mut store);
         assert_eq!(painter.svg_cache_counts(), (0, 1), "stale generation must be evicted and replaced");
     });
 }
@@ -181,8 +182,9 @@ fn remove_svg_reclaims_web_resource_and_draw_cache() {
                 DisplayItem::DrawSvg { rect: Rect::new(0.0, 0.0, 40.0, 40.0), svg: gpu_h },
                 DisplayItem::DrawSvg { rect: Rect::new(50.0, 0.0, 40.0, 40.0), svg: ras_h },
             ],
+            ..Default::default()
         };
-        paint_list(&mut cx, &mut painter, &list, &store);
+        paint_list(&mut cx, &mut painter, &list, &mut store);
         assert_eq!(painter.svg_cache_counts(), (1, 1));
         assert!(store.svg(gpu_h).is_some() && store.svg(ras_h).is_some());
 
@@ -400,7 +402,7 @@ fn cross_backend_svg_parity_matrix() {
 
             // Live GPU pipeline check (DrawWebSvg for Tier 1, SvgRasterCache + DrawWebTexture for Tier 2).
             let list = svg_list(handle, 64.0, 64.0);
-            paint_list(&mut cx, &mut painter, &list, &store);
+            paint_list(&mut cx, &mut painter, &list, &mut store);
             assert_eq!(painter.missing_resources, 0, "case '{}' reported missing resources", case.name);
             match case.expected_tier {
                 SvgRenderTier::GpuDirect => expected_gpu += 1,

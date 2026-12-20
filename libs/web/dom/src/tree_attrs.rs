@@ -40,6 +40,7 @@ impl Dom {
         let attached = !self.is_detached_subtree(el);
         if attached {
             self.note_attr_snapshot(el, ns, name);
+            self.journal_attr(el, ns, name);
         }
         let Some(data) = self.element_mut(el) else {
             return;
@@ -62,8 +63,13 @@ impl Dom {
                 self.id_index.entry(value.to_string()).or_default().push(el);
             }
         }
+        if old.is_none() {
+            self.index_attr(el, ns, name);
+        }
         self.mark_dirty(el, DIRTY_SELF | DIRTY_ATTR);
         self.bump_attr_known(el, flags, touches_layout, attached);
+        self.note_slotting(el, ns, name);
+        self.aspects_attr(el, ns, name);
         if observed {
             self.queue_mutation(MutationRecord {
                 attribute_name: Some(name.to_string()),
@@ -92,6 +98,7 @@ impl Dom {
         let attached = !self.is_detached_subtree(el);
         if attached {
             self.note_attr_snapshot(el, ns, name);
+            self.journal_attr(el, ns, name);
         }
         let Some(data) = self.element_mut(el) else {
             return;
@@ -112,8 +119,11 @@ impl Dom {
         if ns == AttrNamespace::None && name == "id" {
             self.unindex_id(&old, el);
         }
+        self.index_attr(el, ns, name);
         self.mark_dirty(el, DIRTY_SELF | DIRTY_ATTR);
         self.bump_attr_known(el, flags, touches_layout, attached);
+        self.note_slotting(el, ns, name);
+        self.aspects_attr(el, ns, name);
         if observed {
             self.queue_mutation(MutationRecord {
                 attribute_name: Some(name.to_string()),

@@ -146,6 +146,9 @@ fn w7_manual_slot_assignment_and_namespaced_attrs() {
     assert_eq!(dom.assigned_slot(a), Some(slot1));
     assert_eq!(dom.assigned_slot(stray), None);
     assert_eq!(dom.assigned_nodes(slot1, false), vec![b, a]);
+    assert!(dom.has_assigned_nodes(slot1));
+    assert!(!dom.has_assigned_nodes(slot2));
+    assert_eq!(dom.flat_tree_parent(b), Some(slot1));
     assert_eq!(dom.flat_children(host), vec![slot1, slot2]);
     assert_eq!(dom.flat_children(slot1), vec![b, a]);
 
@@ -509,4 +512,126 @@ fn w7_utf16_name_and_processing_instruction_validation() {
     assert!(is_valid_attribute_local_name_utf16(&to_u16("data-x")));
     assert!(is_valid_doctype_name_utf16(&to_u16("")));
     assert!(!is_valid_doctype_name_utf16(&to_u16("html>")));
+
+    // Non-XML names distinguish ASCII delimiters from all other code units.
+    for unit in [0x80, 0xD800, 0xDC00, 0xFFFD, 0xFFFF] {
+        assert!(is_valid_element_local_name_utf16(&[unit]));
+        assert!(is_valid_attribute_local_name_utf16(&[unit]));
+        assert!(is_valid_namespace_prefix_utf16(&[unit]));
+        assert!(is_valid_doctype_name_utf16(&[unit]));
+    }
+    for ch in ('\0'..='\u{7f}').chain(['é', '海', '😀']) {
+        for name in [ch.to_string(), format!("a{ch}"), format!("_{ch}")] {
+            let units = to_u16(&name);
+            assert_eq!(makepad_web_dom::is_valid_element_local_name(&name), is_valid_element_local_name_utf16(&units));
+            assert_eq!(makepad_web_dom::is_valid_attribute_local_name(&name), is_valid_attribute_local_name_utf16(&units));
+            assert_eq!(makepad_web_dom::is_valid_namespace_prefix(&name), is_valid_namespace_prefix_utf16(&units));
+            assert_eq!(makepad_web_dom::is_valid_doctype_name(&name), is_valid_doctype_name_utf16(&units));
+        }
+    }
+}
+
+#[test]
+fn document_edits_validate_the_resulting_root_and_doctype_before_detaching() {
+    let (mut dom, doc) = Dom::new_document();
+    let comment = dom.create_comment("one");
+    let doctype = dom.create_doctype("html", "", "");
+    let root = dom.create_element(Namespace::Html, "html");
+    let tail = dom.create_comment("two");
+    for child in [comment, doctype, root, tail] { dom.append_child(doc, child).unwrap(); }
+    let fragment = dom.create_fragment();
+    let new_root = dom.create_element(Namespace::Html, "html");
+    dom.append_child(fragment, new_root).unwrap();
+    let observer = ObserverId(1);
+    dom.observe(observer, doc, MutationObserverInit { child_list: true, ..Default::default() });
+    let generation = dom.generation();
+    assert_eq!(dom.insert_before(doc, fragment, Some(doctype)), Err(DomError::HierarchyRequest));
+    assert_eq!(dom.replace_child(doc, fragment, comment), Err(DomError::HierarchyRequest));
+    assert_eq!(dom.move_before(doc, root, Some(doctype)), Err(DomError::HierarchyRequest));
+    assert_eq!(dom.insert_before(doc, fragment, Some(new_root)), Err(DomError::NotFound));
+    assert_eq!(dom.generation(), generation);
+    assert_eq!(dom.first_child(fragment), Some(new_root));
+    assert!(dom.take_mutation_records(observer).is_empty());
+
+    dom.move_before(doc, root, None).unwrap();
+    assert_eq!(dom.replace_child(doc, fragment, root), Ok(root));
+    assert_eq!(dom.children(doc).collect::<Vec<_>>(), [comment, doctype, tail, new_root]);
+    let records = dom.take_mutation_records(observer);
+    assert_eq!(records.len(), 3);
+    assert_eq!(records[0].removed_nodes, [root]);
+    assert_eq!(records[0].previous_sibling, Some(doctype));
+    assert_eq!(records[0].next_sibling, Some(tail));
+    assert_eq!(records[1].added_nodes, [root]);
+    assert_eq!(records[2].removed_nodes, [root]);
+    assert_eq!(records[2].added_nodes, [new_root]);
+    assert_eq!(records[2].previous_sibling, Some(tail));
+
+    let text = dom.create_text("x");
+    dom.append_child(fragment, text).unwrap();
+    assert_eq!(dom.replace_all(doc, Some(fragment)), Err(DomError::HierarchyRequest));
+    assert_eq!(dom.parent(text), Some(fragment));
+    dom.replace_all(doc, Some(new_root)).unwrap();
+    assert_eq!(dom.children(doc).collect::<Vec<_>>(), [new_root]);
+}
+
+#[test]
+fn w7_doctype_identifiers_across_input_boundaries() {
+    use makepad_web_dom::tokenizer::Doctype;
+
+    for (tail, public, system, force_quirks) in [
+        (" PUBLIC 'a' \"s\">", Some("a"), Some("s"), false),
+        (" public\"b\0c\">", Some("b\u{fffd}c"), None, false),
+        (" PUBLIC'' 'z>", Some(""), Some("z"), true),
+        (" PUBLIC 'x'  >", Some("x"), None, false),
+        (" PUBLIC 'x' junk>", Some("x"), None, true),
+        (" SYSTEM>", None, None, true),
+        (" SYSTEM'foo' junk>", None, Some("foo"), false),
+        (" SYSTEM \"x\0y\"", None, Some("x\u{fffd}y"), true),
+    ] {
+        let expected = Token::Doctype(Doctype {
+            name: Some("html".into()),
+            public_id: public.map(str::to_owned),
+            system_id: system.map(str::to_owned),
+            force_quirks,
+        });
+        let input = format!("<!doctype HTML{tail}");
+        for split in 0..=input.len() {
+            let mut t = Tokenizer::new();
+            t.feed(&input[..split]);
+            let token = t.next_token();
+            t.feed(&input[split..]);
+            t.set_eof();
+            assert_eq!(token.or_else(|| t.next_token()).as_ref(), Some(&expected), "{tail} at {split}");
+            assert_eq!(t.next_token(), Some(Token::Eof));
+        }
+    }
+}
+
+#[test]
+fn w7_double_escaped_script_with_dashes_and_nulls() {
+    use makepad_web_dom::tokenizer::{State, Tag};
+
+    let body = "<!--x--<ScRiPt>-x--\0-</sCriPt>-y--\0-->";
+    let input = format!("{body}</script>");
+    for split in 0..=input.len() {
+        let mut t = Tokenizer::new();
+        t.feed("<script>");
+        assert_eq!(t.next_token(), Some(Token::StartTag(Tag::named("script"))));
+        t.set_state(State::ScriptData);
+        let mut text = String::new();
+        for part in [&input[..split], &input[split..]] {
+            t.feed(part);
+            while let Some(token) = t.next_token() {
+                match token {
+                    Token::Text(run) => text.push_str(&run),
+                    Token::EndTag(tag) => {
+                        assert_eq!(tag, Tag::named("script"));
+                        assert_eq!(text, body.replace('\0', "\u{fffd}"));
+                    }
+                    other => panic!("unexpected {other:?} at {split}"),
+                }
+            }
+        }
+        assert_eq!(t.state(), State::Data, "at {split}");
+    }
 }

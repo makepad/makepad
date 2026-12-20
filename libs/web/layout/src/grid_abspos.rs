@@ -20,7 +20,7 @@ pub(crate) fn grid_abspos<'a>(
     let rtl = b.style.inherited.direction == Direction::Rtl;
     let width = x.extent;
     let content_rect = Rect::new(0.0, 0.0, width, y.extent);
-    let grid_is_cb = bs.position != makepad_web_css::Position::Static || bs.establishes_abs_cb();
+    let grid_is_cb = bs.positioned_containing_block() || bs.establishes_abs_cb();
     for child in b.children.iter().filter(|c| c.is_out_of_flow()) {
         let item_ws = child.style.inherited.writing_space();
         let cb_ws = b.style.inherited.writing_space();

@@ -40,7 +40,7 @@ const MAX_DEPTH: usize = 16;
 /// Work one glyph may spend: real glyphs need a few thousand units even flattened at a
 /// large size, while a hostile font could repeat a large glyph exponentially through
 /// nested composites or subdivide without end.
-const WORK_BUDGET: usize = 1 << 20;
+pub(crate) const WORK_BUDGET: usize = 1 << 20;
 
 /// The work left to one glyph's decoding and flattening. Once a charge fails, every
 /// later one fails too and the glyph draws nothing.
@@ -95,35 +95,36 @@ struct Points {
 }
 
 /// The `loca` index and `glyf` data of one face.
-pub(crate) struct Outlines {
-    loca: Box<[u8]>,
-    glyf: Box<[u8]>,
+pub(crate) struct Outlines<T = Vec<u8>> {
+    loca: T,
+    glyf: T,
     long: bool,
 }
 
-impl Outlines {
+impl<T: AsRef<[u8]>> Outlines<T> {
     /// `head.indexToLocFormat` 0 reads `loca` as halved `u16` offsets, 1 as `u32`.
-    pub(crate) fn new(index_to_loc_format: i16, loca: &[u8], glyf: &[u8]) -> Option<Self> {
+    pub(crate) fn new(index_to_loc_format: i16, loca: T, glyf: T) -> Option<Self> {
         let long = match index_to_loc_format {
             0 => false,
             1 => true,
             _ => return None,
         };
-        Some(Self { loca: loca.into(), glyf: glyf.into(), long })
+        Some(Self { loca, glyf, long })
     }
 
     /// The glyph's bytes: empty when it has no outline, `None` when `loca` or `glyf` is short.
     fn data(&self, id: u16) -> Option<&[u8]> {
         let i = usize::from(id);
+        let loca = self.loca.as_ref();
         let (start, end) = if self.long {
-            (u32_at(&self.loca, i * 4)? as usize, u32_at(&self.loca, i * 4 + 4)? as usize)
+            (u32_at(loca, i * 4)? as usize, u32_at(loca, i * 4 + 4)? as usize)
         } else {
-            (usize::from(u16_at(&self.loca, i * 2)?) * 2, usize::from(u16_at(&self.loca, i * 2 + 2)?) * 2)
+            (usize::from(u16_at(loca, i * 2)?) * 2, usize::from(u16_at(loca, i * 2 + 2)?) * 2)
         };
         if end <= start {
             return Some(&[]);
         }
-        self.glyf.get(start..end)
+        self.glyf.as_ref().get(start..end)
     }
 
     /// The glyph's ink extent `(xMin, xMax)` in font units, from its header.
@@ -399,7 +400,7 @@ mod tests {
             if long { loca.extend((glyf.len() as u32).to_be_bytes()) } else { loca.extend((glyf.len() as u16 / 2).to_be_bytes()) }
             glyf.extend(g);
         }
-        Outlines::new(i16::from(long), &loca, &glyf).unwrap()
+        Outlines::new(i16::from(long), loca, glyf).unwrap()
     }
 
     fn polys(o: &Outlines, id: u16) -> Option<Vec<Vec<[f32; 2]>>> {

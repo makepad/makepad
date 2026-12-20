@@ -58,31 +58,26 @@ fn build(engine: &StyleEngine, n: &N, parent: Option<&ComputedStyle>) -> LayoutI
         N::Img(id, css, w, h) => LayoutInputNode::Element {
             id: LayoutNodeId(*id),
             tag: "img".into(),
-            style: engine.compute_style(El("img"), parent, &parse_inline_style(css), vp),
+            style: engine.compute_style(El("img"), parent, &parse_inline_style(css), vp).into(),
             children: Vec::new(),
             table_span: TableSpan::ONE,
-            intrinsic_size: Some(Size::new(*w, *h)),
-            natural: None,
-            image: Some(ImageHandle(1)),
-            svg: None,
-            canvas: None,
-            video: None,
-            form: None,
+            replaced: makepad_web_layout::ReplacedInput {
+                intrinsic_size: Some(Size::new(*w, *h)),
+                content: Some(makepad_web_layout::PaintContent::Image(ImageHandle(1))),
+                ..Default::default()
+            },
             marker: None,
         },
         N::Input(id, css, kind) => LayoutInputNode::Element {
             id: LayoutNodeId(*id),
             tag: "input".into(),
-            style: engine.compute_style(El("input"), parent, &parse_inline_style(css), vp),
+            style: engine.compute_style(El("input"), parent, &parse_inline_style(css), vp).into(),
             children: Vec::new(),
             table_span: TableSpan::ONE,
-            intrinsic_size: None,
-            natural: None,
-            image: None,
-            svg: None,
-            canvas: None,
-            video: None,
-            form: Some(kind.clone()),
+            replaced: makepad_web_layout::ReplacedInput {
+                content: Some(makepad_web_layout::PaintContent::Form(kind.clone().into())),
+                ..Default::default()
+            },
             marker: None,
         },
         N::ListItem(id, css, marker_text, kids) => {
@@ -91,17 +86,11 @@ fn build(engine: &StyleEngine, n: &N, parent: Option<&ComputedStyle>) -> LayoutI
             LayoutInputNode::Element {
                 id: LayoutNodeId(*id),
                 tag: "div".into(),
-                style,
+                style: style.into(),
                 children,
                 table_span: TableSpan::ONE,
-                intrinsic_size: None,
-                natural: None,
-                image: None,
-                svg: None,
-                canvas: None,
-            video: None,
-                form: None,
-                marker: Some(MarkerInput { text: (*marker_text).into(), style: None, from_content: false }),
+                replaced: Default::default(),
+                marker: Some(Box::new(MarkerInput { text: (*marker_text).into(), style: None, from_content: false })),
             }
         }
     }
@@ -391,6 +380,7 @@ fn sizing_fit_content_keywords_table_cell_transfer_and_css2_layout() {
                 vec![
                     N::Img(27, "display: table-cell; width: 30px; height: 30px", 30.0, 30.0),
                     N::Img(28, "display: table-cell; width: 30px; height: 30px", 30.0, 30.0),
+                    N::Img(33, "display: table-caption; width: 30px; height: 30px", 30.0, 30.0),
                 ],
             ),
             // Negative-outer-width right float aligns its right margin edge to the containing block's right edge.
@@ -413,12 +403,42 @@ fn sizing_fit_content_keywords_table_cell_transfer_and_css2_layout() {
     assert!((w_aaa - w_max).abs() < 0.01, "max-width: fit-content matches min-content in 0px cb: {w_max}");
     assert!((rect(&tree, 12).width - 200.0).abs() < 0.5, "definite-height table cell transfers 100px * 2:1 = 200px");
     assert_eq!(tree.find(LayoutNodeId(14)).unwrap().lines.len(), 2, "zero-net-width negative-margin chunk wraps off overflowing line");
-    let m19 = tree.find(LayoutNodeId(19)).unwrap().marker.as_ref().unwrap();
+    let m19 = tree.find(LayoutNodeId(19)).unwrap().marker().unwrap();
     assert!(m19.rect.right() <= rect(&tree, 19).x, "outside marker sits left of border-left");
-    let m22 = tree.find(LayoutNodeId(22)).unwrap().marker.as_ref().unwrap();
+    let m22 = tree.find(LayoutNodeId(22)).unwrap().marker().unwrap();
     assert!(m22.rect.x > rect(&tree, 22).x + 50.0, "outside marker shifts past intruding 96px left float: {:?}", m22.rect);
     assert_eq!(rect(&tree, 24).y, rect(&tree, 23).y, "empty list-item baseline aligns inline-block top with line top");
     assert_eq!(rect(&tree, 27).y, rect(&tree, 28).y, "replaced elements with display:table-cell sit inline side-by-side");
+    assert_eq!(rect(&tree, 28).y, rect(&tree, 33).y, "replaced captions also stay inline");
+    assert_eq!(rect(&tree, 28).right(), rect(&tree, 33).x);
     assert_eq!(rect(&tree, 30).x, rect(&tree, 29).right(), "negative-width right float right margin edge aligns to CB right");
     assert_eq!(rect(&tree, 32).width, 0.0, "negative IMCB clamps to 0 before margins");
+}
+
+#[test]
+fn client_rect_projects_at_the_box_context_boundary() {
+    let child = || el(4, "position:absolute;width:200px;height:200px;transform:rotateY(45deg)", vec![]);
+    let width = |parent, kids| {
+        let tree = layout(el(1, "width:200px", vec![el(2, parent, kids)]));
+        tree.bounding_client_rect(LayoutNodeId(4)).unwrap().width
+    };
+    let preserve = "height:200px;transform-style:preserve-3d;transform:rotateY(-45deg)";
+    assert!((width(preserve, vec![child()]) - 200.).abs() < 0.001);
+    assert!((width(preserve, vec![el(3, "", vec![child()])]) - 100.).abs() < 0.001);
+    assert!((width(preserve, vec![el(3, "display:contents", vec![child()])]) - 200.).abs() < 0.001);
+    let grouped = "height:200px;transform-style:preserve-3d;transform:rotateY(-45deg);opacity:0.5";
+    assert!((width(grouped, vec![child()]) - 100.).abs() < 0.001);
+    let perspective = "height:200px;perspective:200px";
+    assert!((width(perspective, vec![child()]) - 161.6244).abs() < 0.001);
+    assert!((width(perspective, vec![el(3, "", vec![child()])]) - 141.4214).abs() < 0.001);
+    let mut tree = layout(el(1, "width:200px", vec![
+        el(2, "height:600px", vec![]),
+        el(3, "height:200px;overflow:auto", vec![
+            el(4, "position:sticky;top:50px;height:100px;transform:perspective(3px) translateZ(1px)", vec![]),
+            el(5, "height:800px", vec![]),
+        ]),
+    ]));
+    tree.set_scroll_offset(LayoutNodeId(3), makepad_web_types::Point::new(0., 200.));
+    let top = |id| tree.bounding_client_rect(LayoutNodeId(id)).unwrap().y;
+    assert_eq!(top(4) - top(3), 25.);
 }

@@ -12,7 +12,7 @@ use crate::bfc::{FloatContext, box_edges, layout_box, Constraint, Ctx, Inner, Wi
 use crate::box_tree::{BoxKind, BoxNode, InlineItem};
 use crate::ifc_wrap::Chunk;
 use crate::paintable::{AbsPending, Frag, PaintContent};
-use makepad_web_css::{Direction, VerticalAlign};
+use makepad_web_css::{ComputedStyle, Direction};
 use makepad_web_types::{Point, Rect, Size};
 use crate::inline_segs::*;
 pub(crate) use crate::inline_segs::Segs;
@@ -23,6 +23,8 @@ mod b2b_tests;
 
 #[path = "first_line.rs"]
 pub(crate) mod first_line;
+#[path = "inline_align.rs"]
+pub(crate) mod inline_align;
 
 #[path = "text_fit.rs"]
 mod text_fit;
@@ -56,6 +58,7 @@ pub(crate) struct Piece {
     pub(crate) split: u8,
     pub(crate) dropped: bool,
     pub(crate) hung: bool,
+    pub(crate) trimmed: bool,
     pub(crate) drop_at_line_end: bool,
     pub(crate) autospace_before: f32,
     /// Tab stop distance when `split == SPLIT_TAB`.
@@ -93,6 +96,8 @@ pub(crate) struct InlineBox {
     pub(crate) top: f32,
     pub(crate) bottom: f32,
     pub(crate) ltr: bool,
+    /// Set when the box's single closing edge reaches the line being emitted.
+    pub(crate) closed: bool,
     /// The union of its fragments so far.
     pub(crate) rect: Option<Rect>,
     /// Rightmost x excluding hung trailing spaces (for parent scrollable overflow).
@@ -119,6 +124,9 @@ pub(crate) struct Lines<'a, 's> {
     pub(crate) segs: &'s Segs,
     pub(crate) bidi: Option<&'s crate::bidi::BidiData>,
     pub(crate) avail: f32,
+    pub(crate) span_index: usize,
+    pub(crate) next_span: Option<usize>,
+    pub(crate) span_height: f32,
     /// The width lines wrap at when it is less than `avail`, which they
     /// are aligned in (`text-wrap: balance`).
     pub(crate) wrap: f32,
@@ -136,6 +144,7 @@ pub(crate) struct Lines<'a, 's> {
     pub(crate) group: Option<(f32, f32)>,
     pub(crate) alignments: (Align, Align),
     pub(crate) has_hanging: bool,
+    pub(crate) max_letter_spacing: f32,
     pub(crate) hyphenate_limit_lines: Option<u32>,
     pub(crate) consecutive_hyphens: u32,
     pub(crate) left_hang: f32,
@@ -162,9 +171,14 @@ pub(crate) struct Lines<'a, 's> {
     pub(crate) sub_bounds: Vec<(usize, f32, f32)>,
     /// True once an inline box with `vertical-align: top|bottom` opened (CSS 2.1 §10.8.1).
     pub(crate) has_inline_subtrees: bool,
+    /// Ink edge below the previous line when its ruby uses the next line's leading.
+    pub(crate) ruby_under_edge: Option<f32>,
     pub(crate) width: f32,
     pub(crate) has_content: bool,
+    pub(crate) atomic_height: f32,
     pub(crate) first_line: bool,
+    /// Fragment and temporary first-line wrap adjustment of an initial letter.
+    pub(crate) initial_letter: Option<(usize, f32)>,
     pub(crate) first_style: Option<&'s first_line::Styles>,
     pub(crate) first_break: Option<&'s std::cell::Cell<Option<first_line::Break>>>,
     pub(crate) line_float_count: usize,
@@ -316,6 +330,7 @@ fn lay_segments<'a>(
         segs,
         bidi: bidi_data.as_ref(),
         avail: content_w,
+        span_index: 0, next_span: None, span_height: 0.,
         wrap,
         para_wraps,
         para_idx: 0, bidi_para_idx: 0,
@@ -325,6 +340,7 @@ fn lay_segments<'a>(
         hyphenate_limit_lines: crate::text_hang::hyphenate_limit_lines(&b.style),
         consecutive_hyphens: 0,
         has_hanging: segs.fonts.iter().any(|f| f.hang.active()),
+        max_letter_spacing: segs.fonts.iter().map(|f| f.font.letter_spacing.abs()).fold(0.0, f32::max),
         ltr,
         ellipsize_overflow: b.anon_ellipsize
             || crate::line_ellipsis::clips_inline_axis(&b.style),
@@ -347,6 +363,7 @@ fn lay_segments<'a>(
             top: 0.0,
             bottom: 0.0,
             ltr,
+            closed: false,
             rect: None,
             scroll_max_right: None,
         }],
@@ -357,9 +374,11 @@ fn lay_segments<'a>(
         scratch_pieces: Vec::new(),
         sub_bounds: Vec::new(),
         has_inline_subtrees: false,
+        ruby_under_edge: None,
         width: if first_indented { indent } else { 0.0 },
         has_content: false,
-        first_line: true, first_style, first_break,
+        atomic_height: 0.0,
+        first_line: true, initial_letter: None, first_style, first_break,
         line_float_count: init_floats,
         y: 0.0,
     };
@@ -478,18 +497,8 @@ fn lay_segments<'a>(
                 let e = box_edges(style, content_w);
                 let parent = &segs.fonts[st.boxes[owner].font];
                 let own = &segs.fonts[seg.font];
-                let em = parent.font.size_px;
-                let (delta, edge) = match style.box_style.vertical_align {
-                    VerticalAlign::Baseline => (0.0, Edge::None),
-                    VerticalAlign::Top => (0.0, Edge::Top),
-                    VerticalAlign::Bottom => (0.0, Edge::Bottom),
-                    VerticalAlign::Sub => (em * 0.2, Edge::None),
-                    VerticalAlign::Super => (-em * 0.4, Edge::None),
-                    VerticalAlign::Length(v) => (-v, Edge::None),
-                    VerticalAlign::Middle => ((own.ascent - own.descent) / 2.0 - em * 0.25, Edge::None),
-                    VerticalAlign::TextTop => (own.above - parent.ascent, Edge::None),
-                    VerticalAlign::TextBottom => (parent.descent - own.below, Edge::None),
-                };
+                let parent_style: &ComputedStyle = if owner == 0 { &b.style } else { &st.inner.children[st.boxes[owner].child].style };
+                let (delta, edge) = inline_align::inline_box_shift(style, parent_style, own, parent);
                 let mut frag = Frag::bare(*node, *order, style.clone());
                 frag.content = PaintContent::Inline;
                 frag.margin = e.margin;
@@ -505,8 +514,11 @@ fn lay_segments<'a>(
                 };
                 st.has_inline_subtrees |= subtree != 0;
                 let ib_ltr = style.inherited.direction == Direction::Ltr;
-                let left_bp = e.border.left + e.padding.left;
-                let right_bp = e.border.right + e.padding.right;
+                // The line breaker works along the line; the fragment keeps physical edges.
+                let ws = b.style.inherited.writing_space();
+                let [margin, border, padding] = [e.margin, e.border, e.padding].map(|s| inline_align::line_sides(ws, s));
+                let left_bp = border.left + padding.left;
+                let right_bp = border.right + padding.right;
                 st.boxes.push(InlineBox {
                     child: st.inner.children.len() - 1,
                     parent: owner,
@@ -514,18 +526,19 @@ fn lay_segments<'a>(
                     shift,
                     edge,
                     subtree,
-                    margin_left: e.margin.left,
-                    margin_right: e.margin.right,
+                    margin_left: margin.left,
+                    margin_right: margin.right,
                     left: left_bp,
                     right: right_bp,
-                    top: e.border.top + e.padding.top,
-                    bottom: e.border.bottom + e.padding.bottom,
+                    top: border.top + padding.top,
+                    bottom: border.bottom + padding.bottom,
                     ltr: ib_ltr,
+                    closed: false,
                     rect: None,
                     scroll_max_right: None,
                 });
                 scan.push(index);
-                let start_w = if ib_ltr { e.margin.left + left_bp } else { e.margin.right + right_bp };
+                let start_w = if ib_ltr { margin.left + left_bp } else { margin.right + right_bp };
                 (PieceKind::Open(index), start_w, index)
             }
             (SegKind::Close, _) => {
@@ -545,37 +558,29 @@ fn lay_segments<'a>(
                     forced_height: None,
                     independent: true,
                 };
-                let mut f = layout_box(ctx, child, &c);
+                let mut f = if matches!(child.kind, BoxKind::RubyColumn(_)) {
+                    crate::ruby::set_tab_origin(child, st.tab_origin() + st.width + chunk.width);
+                    let line = first_style.filter(|_| !seg.after_first_line)
+                        .map(|fl| (&*b.style, &*fl.pseudo));
+                    let mut f = crate::ruby::layout_column(ctx, child, &c, line);
+                    let (left, right) = crate::ruby::overhang(ctx, child, segs, seg_idx, f.size.width);
+                    f.margin.left = -left;
+                    f.margin.right = -right;
+                    f
+                } else { layout_box(ctx, child, &c) };
                 f.inline_parent = (owner > 0).then(|| st.boxes[owner].child);
                 let height = f.size.height + f.margin.vertical();
                 let width = f.size.width + f.margin.horizontal();
-                // An inline-block sits on its last line's baseline; inline-flex,
-                // inline-grid and inline-table use their first baseline; a
-                // replaced, scroll-container or empty inline-block uses its bottom
-                // margin edge.
-                let own_baseline = match child.kind {
-                    BoxKind::Replaced(_) => None,
-                    BoxKind::Flex | BoxKind::Grid | BoxKind::Table => f.first_baseline,
-                    _ if child.style.box_style.is_scroll_container() => None,
-                    _ => f.last_baseline,
-                };
-                let (asc, desc) = match own_baseline {
-                    Some(v) => (f.margin.top + v, height - f.margin.top - v),
-                    None => (height, 0.0),
+                let own_baseline = inline_align::baseline_source(child)
+                    .and_then(|first| if first { f.first_baseline } else { f.last_baseline });
+                let asc = match own_baseline {
+                    Some(v) => f.margin.top + v,
+                    None => height,
                 };
                 let of = &segs.fonts[st.boxes[owner].font];
-                let em = of.font.size_px;
-                let (above, below, edge) = match child.style.box_style.vertical_align {
-                    VerticalAlign::Baseline => (asc, desc, Edge::None),
-                    VerticalAlign::Middle => (height / 2.0 + em * 0.25, height / 2.0 - em * 0.25, Edge::None),
-                    VerticalAlign::Sub => (asc - em * 0.2, desc + em * 0.2, Edge::None),
-                    VerticalAlign::Super => (asc + em * 0.4, desc - em * 0.4, Edge::None),
-                    VerticalAlign::Length(v) => (asc + v, desc - v, Edge::None),
-                    VerticalAlign::TextTop => (of.ascent, height - of.ascent, Edge::None),
-                    VerticalAlign::TextBottom => (height - of.descent, of.descent, Edge::None),
-                    VerticalAlign::Top => (height, 0.0, Edge::Top),
-                    VerticalAlign::Bottom => (height, 0.0, Edge::Bottom),
-                };
+                let parent_style: &ComputedStyle = if owner == 0 { &b.style } else { &st.inner.children[st.boxes[owner].child].style };
+                let (above, below, edge) = inline_align::atomic_extents(
+                    ctx, &child.style, parent_style, of, height, asc, own_baseline.is_some());
                 st.inner.children.push(f);
                 let child = st.inner.children.len() - 1;
                 (PieceKind::Atomic { child, above, below, height, edge }, width, owner)
@@ -594,6 +599,7 @@ fn lay_segments<'a>(
             split: seg.split,
             dropped: false,
             hung: false,
+            trimmed: seg.trimmed,
             drop_at_line_end: seg.hang_uncond && &segs.buf[seg.start..seg.end] == "\u{1680}",
             autospace_before: seg.autospace_before,
             tab_stop: seg.tab_stop,
@@ -602,7 +608,7 @@ fn lay_segments<'a>(
             after_zwsp: seg.after_zwsp,
             bidi_level: bidi_data.as_ref().map_or(0, |bd| bd.seg_levels[seg_idx]),
         });
-        if seg.break_after || seg.keep_all_fallback_after {
+        if seg.break_after {
             pending_commit = true;
         }
     }

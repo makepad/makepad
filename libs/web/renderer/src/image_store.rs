@@ -10,44 +10,57 @@
 //! Generations are unique in the process: two stores swapped through one surface (two pages)
 //! never look alike to such a cache, whatever handles they use.
 //!
-//! Decoded `<img>` pictures on the GPU are held to a byte budget: those kept with their encoded
-//! bytes are evicted least recently used first and decode again when drawn; the others stay until
-//! they are removed, replaced or cleared (`image_lru.rs`).
+//! Decoded `<img>` pictures on the GPU are held to a byte budget: the least recently used leave
+//! the GPU for their encoded bytes, and a worker decodes them again when a paint asks. No picture
+//! decodes on the thread that paints (`image_lru.rs`).
+//!
+//! A `<video>` picture shown from GPU memory is imported for as long as the page shows it and
+//! goes back to its decoder once the GPU completed every frame that could read it
+//! through the document's [`SurfaceTable`].
+//!
+//! `@font-face` files are registered once per `Cx` by content: stores (tabs) that load the same
+//! bytes share one face, and the last one to let go unregisters it (`font_dedup.rs`).
 #![forbid(unsafe_code)]
 
+#[path = "font_dedup.rs"]
+pub(crate) mod font_dedup;
 #[path = "image_lru.rs"]
 mod lru;
 #[cfg(test)]
 #[path = "image_store_tests.rs"]
 mod lru_tests;
 
-pub use lru::{decode_image_bounded, ImageMemoryStats, DEFAULT_COMPRESSED_BUDGET_BYTES, DEFAULT_IMAGE_BUDGET_BYTES};
-use lru::{ImageEntry, ImageLru};
+pub use lru::{
+    decode_image_bounded, ImageMemoryStats, ImageWorkStats, DEFAULT_COMPRESSED_BUDGET_BYTES, DEFAULT_IMAGE_BUDGET_BYTES,
+    DEFAULT_IMAGE_UPLOAD_BYTES,
+};
+use font_dedup::{acquire_font, flush_unregisters, release_font, FontLease};
+use lru::{ImageEntry, ImageLru, ImageWork};
 
 use crate::svg_tier::{classify_svg_tier, SvgRenderTier};
 use crate::text_measurer::{choose_families, family_name};
 use crate::wt::media::{
     FrameLease, VideoColorMatrix, VideoColorPrimaries, VideoColorRange, VideoColorSpace,
-    VideoColorTransfer, VideoFrameBacking, VideoFrameSurface, VideoPixelLayout,
+    VideoColorTransfer, VideoFrameBacking, VideoFrameSurface, VideoOrientation, VideoPixelLayout, VideoRotation,
 };
-use crate::wt::{CanvasHandle, FontSpec, GpuCanvasBacking, GpuCanvasSurface, GpuSurfaceLease, ImageHandle, SvgHandle, VideoHandle};
-use makepad_image_decode::{decode_with, Limits};
+use crate::affine::Affine;
+use crate::wt::{CanvasHandle, FontSpec, GpuCanvasBacking, GpuCanvasSurface, GpuSurfaceLease, ImageHandle, Rect, SvgHandle, VideoHandle};
+use makepad_image_decode::Limits;
 use makepad_svg::{parse_svg_with, SvgDocument, SvgParseOptions};
-use makepad_widgets::makepad_draw::shader::draw_text::{register_font_bytes_with_variations, unregister_font};
 use makepad_widgets::makepad_draw::text::font::FontId;
+use crate::surface_table::{FrameSerials, Owned, RetirementStats, SurfaceCounters, SurfacePicture, SurfaceRetirement, SurfaceTable, SurfaceTableStats};
+use crate::wt::ExternalSurfaceId;
 use makepad_widgets::makepad_platform::video_file::{
     PicturePlane, VideoColor, VideoMatrix, VideoPrimaries, VideoRange, VideoTransfer,
 };
 use makepad_widgets::*;
-use std::cell::RefCell;
 use std::collections::HashMap;
-use std::path::Path;
+use std::rc::{Rc, Weak};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
 /// What one picture from a page may decode to.
-pub const IMAGE_LIMITS: Limits =
-    Limits { max_dimension: 8192, max_decoded_bytes: 64 * 1024 * 1024, max_frames: 512 };
+pub const IMAGE_LIMITS: Limits = Limits::WEB;
 
 /// A decoded bitmap: `width * height` RGBA pixels, not premultiplied, rows from the top.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -60,14 +73,7 @@ pub struct DecodedImage {
 /// Decodes an encoded picture (PNG, JPEG, WebP, GIF, BMP, QOI, ICO; its format read from its
 /// bytes) under [`IMAGE_LIMITS`]. An animation gives its first frame. Needs no `Cx`.
 pub fn decode_image(bytes: &[u8]) -> Result<DecodedImage, String> {
-    let decoded = decode_with(Path::new(""), bytes, &IMAGE_LIMITS).map_err(|err| err.to_string())?;
-    let (width, height) = (decoded.width, decoded.height);
-    if width == 0 || height == 0 || decoded.frames.is_empty() {
-        return Err("image has no pixels".to_string());
-    }
-    let rgba = decoded.into_first_frame();
-    check_rgba(width, height, rgba.len())?;
-    Ok(DecodedImage { width: width as u32, height: height as u32, rgba })
+    decode_image_bounded(bytes, 0)
 }
 
 /// Parses SVG text using spec-conforming SVG 2 web defaults (`<style>`, black default fill,
@@ -81,6 +87,7 @@ pub fn parse_svg_document(svg_text: &str) -> Result<SvgDocument, String> {
         .map_err(|err| format!("SVG parse failed: {err}"))?;
     if doc.nodes.is_empty()
         && doc.root.is_empty()
+        && doc.defs.is_empty()
         && doc.viewbox.is_none()
         && doc.width_len.is_none()
         && doc.height_len.is_none()
@@ -109,6 +116,26 @@ fn upload_image(cx: &mut Cx, width: u32, height: u32, rgba: &[u8]) -> Result<Tex
     Ok(buffer.into_new_texture(cx))
 }
 
+/// An upload that replaces every pixel of an existing CPU texture or creates
+/// a new one. Video and canvas frames display near their own size, without mips.
+fn upload_rgba(cx: &mut Cx, width: u32, height: u32, rgba: &[u8], reuse: Option<&Texture>) -> Result<Texture, String> {
+    check_rgba(width as usize, height as usize, rgba.len())?;
+    if let Some(texture) = reuse {
+        let mut data = Vec::new();
+        texture.swap_vec_u32(cx, &mut data);
+        data.resize(width as usize * height as usize, 0);
+        for (dst, px) in data.iter_mut().zip(rgba.chunks_exact(4)) {
+            *dst = u32::from_be_bytes([px[3], px[0], px[1], px[2]]);
+        }
+        texture.put_back_vec_u32(cx, data, None);
+        return Ok(texture.clone());
+    }
+    let buffer = ImageBuffer::new(rgba, width as usize, height as usize).map_err(|err| err.to_string())?;
+    Ok(Texture::new_with_format(cx, TextureFormat::VecBGRAu8_32 {
+        width: width as usize, height: height as usize, data: Some(buffer.data), updated: TextureUpdated::Full,
+    }))
+}
+
 /// A bitmap on the GPU.
 #[derive(Clone, Debug)]
 pub struct WebTexture {
@@ -120,13 +147,33 @@ pub struct WebTexture {
     pub flip_y: bool,
 }
 
-/// The GPU side of a 3D canvas: the shared pictures it imported, by `(handle, width, height)`,
-/// and the leases of the last two frames it was shown.
-#[derive(Debug, Default)]
-struct GpuCanvasFrames {
-    imports: Vec<(u64, u32, u32, Texture)>,
-    lease: Option<GpuSurfaceLease>,
-    prev_lease: Option<GpuSurfaceLease>,
+/// The latest unimported frame can replace its predecessor without any GPU
+/// commands. Only an actual draw uploads its pixels or imports its slot.
+enum CanvasSource {
+    Uploaded(WebTexture),
+    Pixels { width: u32, height: u32, rgba: Vec<u8> },
+    Shared(GpuCanvasSurface),
+}
+
+/// An imported 3D canvas picture or a CPU fallback upload. The slot is
+/// protected by its broker reader until the last recorded draw has completed.
+#[derive(Clone, Debug)]
+pub struct WebCanvasFrame {
+    pub(crate) image: WebTexture,
+    pub(crate) lease: Option<GpuSurfaceLease>,
+    pub(crate) import: Option<Weak<Texture>>,
+}
+
+/// Native handles can be recycled. A cache entry belongs to a particular
+/// allocation of the authenticated swapchain slot, across its frame numbers.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct CanvasImport {
+    handle: u64,
+    size: (u32, u32),
+    slot: crate::wt::SurfaceSlotId,
+    context: u64,
+    process: u64,
+    backing: u64,
 }
 
 /// A swapchain rotates a few pictures; one more covers a resize that is still settling.
@@ -145,6 +192,9 @@ pub struct WebSvg {
 /// GPU texture representation of one `<video>` element's current presented frame.
 #[derive(Clone, Debug)]
 pub enum WebVideoTextures {
+    /// An offscreen frame has no GPU upload or imported texture yet. Keep only the
+    /// producer's current backing until a visible draw first asks for it.
+    Deferred { backing: VideoFrameBacking },
     /// Tight CPU NV12 uploaded in-place via `Texture::take_vec_u8` / `put_back_vec_u8`.
     TightNv12 { tex: Texture },
     /// Zero-copy GPU biplanar NV12/P010 (`Cx::import_picture_plane(handle, Luma|Chroma)`).
@@ -155,17 +205,79 @@ pub enum WebVideoTextures {
     Rgba { tex: Texture },
 }
 
-/// Current video frame in [`WebResourceStore`] with a 2-frame [`FrameLease`] ring
-/// so an in-flight GPU command buffer reading the previous frame never races with decoder reuse.
+fn video_textures(cx: &mut Cx, w: u32, h: u32, layout: VideoPixelLayout, backing: &VideoFrameBacking,
+    lease: Option<&FrameLease>, shown: Option<&WebVideoTextures>, counters: &SurfaceCounters) -> Option<(WebVideoTextures, (u32, u32))> {
+    Some(match (backing, layout) {
+        (VideoFrameBacking::CpuBytes(bytes), VideoPixelLayout::CpuNv12) => {
+            let expected = w as usize * Texture::nv12_rows(h) as usize;
+            if bytes.len() < expected { return None; }
+            let tex = if let Some(WebVideoTextures::TightNv12 { tex }) = shown {
+                let mut data = tex.take_vec_u8(cx);
+                data.clear();
+                data.extend_from_slice(&bytes[..expected]);
+                tex.put_back_vec_u8(cx, data, None);
+                tex.clone()
+            } else {
+                Texture::new_nv12(cx, w, h, bytes[..expected].to_vec())
+            };
+            (WebVideoTextures::TightNv12 { tex }, (w, h))
+        }
+        (VideoFrameBacking::CpuBytes(bytes), VideoPixelLayout::CpuRgba8) => {
+            let reuse = match shown { Some(WebVideoTextures::Rgba { tex }) => Some(tex), _ => None };
+            let Ok(tex) = upload_rgba(cx, w, h, bytes, reuse) else { return None };
+            (WebVideoTextures::Rgba { tex }, (w, h))
+        }
+        (VideoFrameBacking::GpuHandle { handle, full_chroma, .. }, VideoPixelLayout::GpuBiplanarNv12 | VideoPixelLayout::GpuBiplanarP010) => {
+            let y = cx.import_picture_plane(*handle, PicturePlane::Luma);
+            let uv = cx.import_picture_plane(*handle, PicturePlane::Chroma);
+            (WebVideoTextures::BiplanarGpu { y, uv, full_chroma: *full_chroma }, (w, h))
+        }
+        (VideoFrameBacking::GpuHandle { handle, .. }, VideoPixelLayout::GpuExternalVideo) => {
+            let tex = cx.import_picture(*handle);
+            (WebVideoTextures::ExternalGpu { tex }, (w, h))
+        }
+        _ => {
+            let lease = lease?;
+            counters.request_readback();
+            let (rw, rh, rgba) = lease.read_rgba8()?;
+            let Ok(tex) = upload_rgba(cx, rw, rh, &rgba, None) else { return None };
+            (WebVideoTextures::Rgba { tex }, (rw, rh))
+        }
+    })
+}
+
+/// The picture a `<video>` shows now. Its [`FrameLease`] stays in the surface ring until
+/// the GPU has completed the submitted frames that can still sample the picture.
 #[derive(Clone, Debug)]
 pub struct WebVideoFrame {
     pub frame_id: u64,
+    /// The size of the stored pixels, which `orientation` turns when they are shown.
     pub width: u32,
     pub height: u32,
+    pub orientation: VideoOrientation,
     pub color: VideoColor,
+    pub layout: VideoPixelLayout,
     pub textures: WebVideoTextures,
     pub lease: Option<FrameLease>,
-    pub prev_lease: Option<FrameLease>,
+}
+
+/// Where to draw a picture's stored pixels so that, turned by `orientation`, they fill `rect`
+/// under `xf`: the transform to draw under, and the rect of the unturned picture in it.
+pub(crate) fn oriented_placement(orientation: VideoOrientation, xf: Affine, rect: Rect) -> (Affine, Rect) {
+    if orientation == VideoOrientation::default() {
+        return (xf, rect);
+    }
+    let (w, h) = (rect.width, rect.height);
+    // Where the stored picture's axes and origin land within `rect`.
+    let (turn, stored_w, stored_h) = match orientation.rotation {
+        VideoRotation::Deg0 => (Affine::IDENTITY, w, h),
+        VideoRotation::Deg90 => (Affine { a: 0.0, b: 1.0, c: -1.0, d: 0.0, tx: w, ty: 0.0 }, h, w),
+        VideoRotation::Deg180 => (Affine { a: -1.0, b: 0.0, c: 0.0, d: -1.0, tx: w, ty: h }, w, h),
+        VideoRotation::Deg270 => (Affine { a: 0.0, b: -1.0, c: 1.0, d: 0.0, tx: 0.0, ty: h }, h, w),
+    };
+    let mirror = if orientation.mirrored { Affine { a: -1.0, tx: stored_w, ..Affine::IDENTITY } } else { Affine::IDENTITY };
+    let place = Affine::translation(rect.x, rect.y).then_inner(&turn).then_inner(&mirror);
+    (xf.then_inner(&place), Rect::new(0.0, 0.0, stored_w, stored_h))
 }
 
 fn to_video_color(c: VideoColorSpace) -> VideoColor {
@@ -193,56 +305,26 @@ fn to_video_color(c: VideoColorSpace) -> VideoColor {
     }
 }
 
-/// The OpenType optical size axis.
-const OPSZ_TAG: u32 = u32::from_be_bytes(*b"opsz");
-
-/// A font ID no other font in the process has: web fonts are in the top half of the ID space.
-fn next_web_font_id() -> FontId {
-    static NEXT_WEB_FONT_ID: AtomicU64 = AtomicU64::new(1);
-    FontId::from(0x8000_0000_0000_0000 | NEXT_WEB_FONT_ID.fetch_add(1, Ordering::Relaxed))
-}
-
 struct WebFontEntry {
     handle: u64,
-    /// The face at its default instance.
-    id: FontId,
-    data: HostBuf,
+    /// The registered face of the file: its default instance, and for a variable-weight face
+    /// (`weight_min < weight_max`) its instances at the weights asked for, shared with every
+    /// store that loaded the same bytes.
+    lease: FontLease,
     family: String,
     weight_min: u16,
     weight_max: u16,
     italic: bool,
-    /// A variable-weight face (`weight_min < weight_max`) instanced at the weights asked for,
-    /// keyed by `(weight, display optical size)`, registered on first use. Every instance
-    /// shares `data`.
-    variants: RefCell<HashMap<(u16, bool), FontId>>,
 }
 
 impl WebFontEntry {
-    fn unregister_all(&self, cx: &mut Cx) {
-        unregister_font(cx, self.id);
-        for &variant in self.variants.borrow().values() {
-            unregister_font(cx, variant);
-        }
-    }
-
     /// The face to draw `weight` with: a fixed-weight face is itself; a variable one is its
     /// instance at `weight` (clamped to its range) and the text or display optical size.
     fn resolve_id(&self, cx: &mut Cx, weight: u16, opsz_display: bool) -> FontId {
         if self.weight_min == self.weight_max {
-            return self.id;
+            return self.lease.id();
         }
-        let key = (weight.clamp(self.weight_min, self.weight_max), opsz_display);
-        if let Some(&id) = self.variants.borrow().get(&key) {
-            return id;
-        }
-        let id = next_web_font_id();
-        let opsz = if opsz_display { 28.0 } else { 17.0 };
-        if register_font_bytes_with_variations(cx, id, self.data.clone(), Some(f32::from(key.0)), vec![(OPSZ_TAG, opsz)]) {
-            self.variants.borrow_mut().insert(key, id);
-            id
-        } else {
-            self.id
-        }
+        self.lease.resolve_variant_id(cx, weight.clamp(self.weight_min, self.weight_max), opsz_display)
     }
 
     fn rank(&self, weight: u16, italic: bool) -> (bool, u8, u16) {
@@ -270,15 +352,28 @@ pub struct WebResourceStore {
     fonts: Vec<WebFontEntry>,
     fonts_generation: u64,
     clear_gen: u64,
+    /// Last change to a font, image or SVG. Live pictures bind independently.
+    pub(crate) picture_gen: u64,
     images: HashMap<ImageHandle, ImageEntry>,
+    playing: HashMap<ImageHandle, lru::Playback>,
     /// The image budgets (their defaults, not zero) and what `images` holds against them.
     lru: ImageLru,
-    canvases: HashMap<CanvasHandle, WebTexture>,
-    gpu_canvases: HashMap<CanvasHandle, GpuCanvasFrames>,
-    videos: HashMap<VideoHandle, WebVideoFrame>,
+    /// The decodes and encodes of `images` on workers.
+    work: ImageWork,
+    surfaces: HashMap<crate::wt::SurfaceId, crate::embedded_surface::EmbeddedSurface>,
+    canvases: HashMap<CanvasHandle, CanvasSource>,
+    imports: HashMap<CanvasHandle, Vec<(CanvasImport, Rc<Texture>)>>,
+    pending_canvases: Option<Box<HashMap<CanvasHandle, GpuCanvasSurface>>>,
+    pictures: Option<Box<SurfaceTable<SurfacePicture, Owned>>>,
     svgs: HashMap<SvgHandle, WebSvg>,
     /// `image` lookups that found their picture and that did not, since creation.
     image_lookups: std::cell::Cell<[u64; 2]>,
+    /// Pictures uploaded from a worker's decode.
+    image_restorations: u64,
+    initial_ui_decodes: u64,
+    /// Saved `image_budget_bytes` during an active paint frame to prevent intra-frame thrashing.
+    saved_frame_budget: Option<usize>,
+    frame_depth: u32,
 }
 
 impl WebResourceStore {
@@ -295,18 +390,11 @@ impl WebResourceStore {
         if weight_min > weight_max {
             return Err("invalid webfont weight range".into());
         }
-        let id = next_web_font_id();
-        let data = HostBuf::from_vec(sfnt_bytes.to_vec());
-        if !register_font_bytes_with_variations(cx, id, data.clone(), None, Vec::new()) {
-            return Err("could not register webfont".into());
-        }
-        let entry = WebFontEntry {
-            handle, id, data, family: family_name(family).to_lowercase(), weight_min, weight_max, italic,
-            variants: RefCell::new(HashMap::new()),
-        };
+        // The new lease is taken before the old one goes: the same bytes keep their face.
+        let lease = acquire_font(cx, sfnt_bytes).ok_or("could not register webfont")?;
+        let entry = WebFontEntry { handle, lease, family: family_name(family).to_lowercase(), weight_min, weight_max, italic };
         if let Some(old) = self.fonts.iter_mut().find(|f| f.handle == handle) {
-            old.unregister_all(cx);
-            *old = entry;
+            release_font(cx, std::mem::replace(old, entry).lease);
         } else {
             self.fonts.push(entry);
         }
@@ -318,9 +406,10 @@ impl WebResourceStore {
 
     pub fn fonts_generation(&self) -> u64 { self.fonts_generation }
 
+    /// Also unregisters the faces other stores dropped without giving them back here.
     pub fn remove_font(&mut self, cx: &mut Cx, handle: u64) -> bool {
-        let Some(i) = self.fonts.iter().position(|f| f.handle == handle) else { return false };
-        self.fonts.remove(i).unregister_all(cx);
+        let Some(i) = self.fonts.iter().position(|f| f.handle == handle) else { flush_unregisters(cx); return false };
+        release_font(cx, self.fonts.remove(i).lease);
         self.fonts_generation = self.next_generation();
         true
     }
@@ -340,23 +429,24 @@ impl WebResourceStore {
 
     pub(crate) fn clear_generation(&self) -> u64 { self.clear_gen }
 
+    /// Gives every font lease back, unregistering the faces no other store holds (also those
+    /// of stores dropped without this), and clears the rest.
     pub fn clear_with_cx(&mut self, cx: &mut Cx) {
         self.clear_gen = self.next_generation();
         if self.has_fonts() {
-            for f in self.fonts.drain(..) {
-                f.unregister_all(cx);
-            }
+            self.fonts.clear();
             self.fonts_generation = self.next_generation();
         }
+        flush_unregisters(cx);
         self.clear();
     }
 
     pub fn matching_fonts(&self, spec: &FontSpec) -> Vec<FontId> {
-        self.matching_names(&choose_families(&spec.families).names, spec)
+        self.matching_names(&choose_families(&spec.families[..]).names, spec)
     }
 
     pub(crate) fn matching_names(&self, names: &[String], spec: &FontSpec) -> Vec<FontId> {
-        self.matching_faces(names, spec, |_, face| face.id)
+        self.matching_faces(names, spec, |_, face| face.lease.id())
     }
 
     /// Resolved faces and their CSS family slots. Tied subsets share a slot.
@@ -392,22 +482,28 @@ impl WebResourceStore {
         matched
     }
 
-    fn next_generation(&mut self) -> u64 {
+    fn fresh_generation() -> u64 {
         static GENERATION: AtomicU64 = AtomicU64::new(1);
         GENERATION.fetch_add(1, Ordering::Relaxed)
     }
 
+    fn next_generation(&mut self) -> u64 {
+        self.picture_gen = Self::fresh_generation();
+        self.picture_gen
+    }
+
     /// Decodes `bytes` and uploads the picture as the texture of `id`, replacing an earlier one.
     /// Returns its size in pixels. On an error the earlier picture, if any, stays. The bytes are
-    /// kept (up to 2 MiB) so the picture decodes again after its texture is evicted.
+    /// kept within the compressed budget so the picture decodes again after its texture is evicted.
+    /// Decodes on the calling thread ([`Self::put_encoded_image_bounded`]).
     pub fn put_encoded_image(&mut self, cx: &mut Cx, id: ImageHandle, bytes: &[u8]) -> Result<(u32, u32), String> {
         self.put_encoded_image_bounded(cx, id, bytes, 0)
     }
 
     /// Uploads pixels decoded elsewhere (`width * height` RGBA, not premultiplied) as the
     /// texture of `id`, replacing an earlier one. On an error the earlier picture stays. With no
-    /// encoded bytes to decode again, the picture is never evicted: it stays on the GPU until it
-    /// is removed, replaced or cleared.
+    /// encoded bytes to decode again the picture stays on the GPU; once the store is over its
+    /// image budget a worker encodes its pixels, and it can be evicted like the others.
     pub fn put_image_rgba(
         &mut self,
         cx: &mut Cx,
@@ -425,86 +521,123 @@ impl WebResourceStore {
     /// its size keeps its texture and only uploads the new pixels. Pixels that do not match the
     /// size, or a size past [`IMAGE_LIMITS`], are logged and leave the canvas as it was.
     pub fn put_rgba(&mut self, cx: &mut Cx, id: CanvasHandle, width: u32, height: u32, rgba: &[u8]) {
+        let reuse = match self.canvases.get(&id) {
+            Some(CanvasSource::Uploaded(c)) if (c.width, c.height) == (width, height) => Some(&c.texture),
+            _ => None,
+        };
+        let texture = match upload_rgba(cx, width, height, rgba, reuse) {
+            Ok(texture) => texture,
+            Err(err) => { log!("web canvas {} refused: {err}", id.0); return; }
+        };
+        if reuse.is_none() || self.pending_canvases.is_some() { self.clear_gpu_canvas(id); }
+        let image = WebTexture { texture, width, height, generation: Self::fresh_generation(), flip_y: false };
+        self.canvases.insert(id, CanvasSource::Uploaded(image));
+    }
+
+    /// Supersede an offscreen canvas without converting its pixels.
+    pub fn defer_canvas_rgba(&mut self, id: CanvasHandle, width: u32, height: u32, rgba: Vec<u8>) {
         if let Err(err) = check_rgba(width as usize, height as usize, rgba.len()) {
             log!("web canvas {} refused: {err}", id.0);
             return;
         }
-        let generation = self.next_generation();
-        if let Some(canvas) = self.canvases.get_mut(&id) {
-            if canvas.width == width && canvas.height == height {
-                let mut data = Vec::new();
-                canvas.texture.swap_vec_u32(cx, &mut data);
-                let pixels = width as usize * height as usize;
-                data.resize(pixels, 0);
-                for (dst, px) in data.iter_mut().zip(rgba.chunks_exact(4)) {
-                    *dst = ((px[3] as u32) << 24) | ((px[0] as u32) << 16) | ((px[1] as u32) << 8) | (px[2] as u32);
-                }
-                canvas.texture.put_back_vec_u32(cx, data, None);
-                canvas.generation = generation;
-                canvas.flip_y = false;
-                return;
-            }
-        }
-        let buffer = match ImageBuffer::new(rgba, width as usize, height as usize) {
-            Ok(buffer) => buffer,
-            Err(err) => {
-                log!("web canvas {} refused: {err}", id.0);
-                return;
-            }
-        };
-        // A canvas is redrawn often and shown near its own size: no mip chain.
-        let texture = Texture::new_with_format(
-            cx,
-            TextureFormat::VecBGRAu8_32 {
-                width: width as usize,
-                height: height as usize,
-                data: Some(buffer.data),
-                updated: TextureUpdated::Full,
-            },
-        );
-        self.canvases.insert(id, WebTexture { texture, width, height, generation, flip_y: false });
+        self.clear_gpu_canvas(id);
+        self.canvases.insert(id, CanvasSource::Pixels { width, height, rgba });
     }
 
-    /// Shows a presented WebGL/WebGPU frame as canvas `id`. A shared native frame is imported once
-    /// per `(handle, size)` and drawn in place, with nothing copied; a CPU frame uploads as
-    /// [`Self::put_rgba`] does. The leases of this frame and the one before it stay held (a
-    /// two-frame ring), so the page's swapchain does not reuse a picture a frame may still read.
-    pub fn put_canvas_gpu(&mut self, cx: &mut Cx, id: CanvasHandle, surface: GpuCanvasSurface) {
-        let GpuCanvasSurface { width, height, backing, lease, .. } = surface;
-        if let Err(err) = IMAGE_LIMITS.checked_pixel_count(width as usize, height as usize) {
+    /// Hold only the producer's latest offering until its first visible draw.
+    pub fn defer_canvas_gpu(&mut self, id: CanvasHandle, frame: GpuCanvasSurface) {
+        let (w, h) = (frame.width as usize, frame.height as usize);
+        let valid = match &frame.backing {
+            GpuCanvasBacking::CpuRgba8 { pixels, .. } => check_rgba(w, h, pixels.len()),
+            GpuCanvasBacking::SharedNative { .. } => IMAGE_LIMITS.checked_pixel_count(w, h).map(|_| ()).map_err(|e| e.to_string()),
+        };
+        if let Err(err) = valid {
             log!("web canvas {} refused: {err}", id.0);
             return;
         }
-        match backing {
+        self.clear_gpu_canvas(id);
+        self.canvases.insert(id, CanvasSource::Shared(frame));
+    }
+
+    /// Reuse native imports only while their allocation still matches and the
+    /// previous reader is gone. An unleased handle has no reliable identity.
+    fn import_canvas(&mut self, cx: &mut Cx, id: CanvasHandle, handle: u64, size: (u32, u32),
+        lease: Option<&GpuSurfaceLease>) -> (Texture, Weak<Texture>) {
+        let Some(token) = lease.map(GpuSurfaceLease::token) else {
+            self.imports.remove(&id);
+            return (cx.import_shared_bgra(handle, size.0, size.1), Weak::new());
+        };
+        let key = CanvasImport { handle, size, slot: token.slot, context: token.context_id,
+            process: token.process_incarnation, backing: token.backing_alloc };
+        let imports = self.imports.entry(id).or_default();
+        if let Some((_, texture)) = imports.iter().find(|(k, t)| *k == key && t.readers() == 1) {
+            return (texture.as_ref().clone(), Rc::downgrade(texture));
+        }
+        // A replaced swapchain cannot offer its old allocations again.
+        imports.retain(|(old, _)| old.slot.surface_id == key.slot.surface_id
+            && old.slot.surface_incarnation == key.slot.surface_incarnation
+            && old.slot.slot_index != key.slot.slot_index && old.context == key.context
+            && old.process == key.process && old.size == key.size);
+        let texture = Rc::new(cx.import_shared_bgra(handle, size.0, size.1));
+        if imports.len() == GPU_CANVAS_IMPORTS { imports.remove(0); }
+        let picture = (texture.as_ref().clone(), Rc::downgrade(&texture));
+        imports.push((key, texture));
+        picture
+    }
+
+    /// Shared native frames are sampled in place. If the consumer is behind,
+    /// keep the latest offering for the next display beat without waiting.
+    pub fn put_canvas_gpu(&mut self, cx: &mut Cx, id: CanvasHandle, surface: GpuCanvasSurface) -> bool {
+        if let Err(err) = IMAGE_LIMITS.checked_pixel_count(surface.width as usize, surface.height as usize) {
+            log!("web canvas {} refused: {err}", id.0);
+            return false;
+        }
+        let key = ExternalSurfaceId::Canvas(id);
+        if self.pictures.as_mut().is_some_and(|table| !table.admits(cx, key)) {
+            self.pending_canvases.get_or_insert_with(Default::default).insert(id, surface);
+            return false;
+        }
+        let GpuCanvasSurface { width, height, backing, lease, .. } = surface;
+        let (texture, flip_y, import) = match backing {
             GpuCanvasBacking::CpuRgba8 { pixels, flip_y } => {
-                // An imported picture is not CPU storage: a CPU frame starts a texture of its own.
-                if self.gpu_canvases.get_mut(&id).is_some_and(|frames| !std::mem::take(&mut frames.imports).is_empty()) {
-                    self.canvases.remove(&id);
-                }
-                self.put_rgba(cx, id, width, height, &pixels);
-                let Some(canvas) = self.canvases.get_mut(&id) else { return };
-                canvas.flip_y = flip_y;
+                let reuse = self.gpu_canvas(id).filter(|f| f.import.is_none()
+                    && (f.image.width, f.image.height) == (width, height)).map(|f| &f.image.texture);
+                let texture = match upload_rgba(cx, width, height, &pixels, reuse) {
+                    Ok(texture) => texture,
+                    Err(err) => { log!("web canvas {} refused: {err}", id.0); return false; }
+                };
+                self.imports.remove(&id);
+                (texture, flip_y, None)
             }
             GpuCanvasBacking::SharedNative { handle, flip_y } => {
-                let generation = self.next_generation();
-                let frames = self.gpu_canvases.entry(id).or_default();
-                let found = frames.imports.iter().find(|(h, w, ht, _)| (*h, *w, *ht) == (handle, width, height));
-                let texture = match found {
-                    Some((.., texture)) => texture.clone(),
-                    None => {
-                        let texture = cx.import_shared_bgra(handle, width, height);
-                        if frames.imports.len() == GPU_CANVAS_IMPORTS {
-                            frames.imports.remove(0);
-                        }
-                        frames.imports.push((handle, width, height, texture.clone()));
-                        texture
-                    }
-                };
-                self.canvases.insert(id, WebTexture { texture, width, height, generation, flip_y });
+                let (texture, import) = self.import_canvas(cx, id, handle, (width, height), lease.as_ref());
+                (texture, flip_y, Some(import))
             }
+        };
+        if let Some(pending) = &mut self.pending_canvases { pending.remove(&id); }
+        self.canvases.remove(&id);
+        let image = WebTexture { texture, width, height, generation: Self::fresh_generation(), flip_y };
+        let table = self.pictures.get_or_insert_with(|| Box::new(SurfaceTable::for_document(cx.global())));
+        table.put(key, SurfacePicture::Canvas(WebCanvasFrame { image, lease, import }));
+        true
+    }
+
+    pub fn retry_canvas_frames(&mut self, cx: &mut Cx) -> Vec<CanvasHandle> {
+        let Some(mut pending) = self.pending_canvases.take() else { return Vec::new() };
+        let mut changed = Vec::new();
+        let ready = pending.extract_if(|&id, _| self.pictures.as_mut()
+            .is_none_or(|table| table.admits(cx, ExternalSurfaceId::Canvas(id))));
+        for (id, frame) in ready.collect::<Vec<_>>() {
+            if self.put_canvas_gpu(cx, id, frame) { changed.push(id); }
         }
-        let frames = self.gpu_canvases.entry(id).or_default();
-        frames.prev_lease = std::mem::replace(&mut frames.lease, lease);
+        if !pending.is_empty() { self.pending_canvases = Some(pending); }
+        changed
+    }
+
+    fn clear_gpu_canvas(&mut self, id: CanvasHandle) {
+        if let Some(pending) = &mut self.pending_canvases { pending.remove(&id); }
+        self.imports.remove(&id);
+        if let Some(table) = self.pictures.as_mut() { table.hide(ExternalSurfaceId::Canvas(id)); }
     }
 
     /// Parses `svg_text` as the document of `id`, replacing an earlier one. Returns its natural
@@ -518,152 +651,146 @@ impl WebResourceStore {
         Ok((width, height))
     }
 
-    /// Uploads or imports a decoded video frame for `<video>` presentation, maintaining a 2-frame
-    /// [`FrameLease`] ring (`lease` + `prev_lease`) so GPU reads never race with decoder DPB reuse.
-    pub fn put_video_frame(&mut self, cx: &mut Cx, id: VideoHandle, frame: VideoFrameSurface) {
-        if frame.width == 0 || frame.height == 0
-            || frame.width as usize > IMAGE_LIMITS.max_dimension
-            || frame.height as usize > IMAGE_LIMITS.max_dimension
-        {
-            return;
-        }
-        if self.videos.get(&id).is_some_and(|cur| cur.frame_id == frame.frame_id) {
-            return;
-        }
-        let color = to_video_color(frame.color);
+    /// A due picture stays with its source while earlier GPU reads are outstanding.
+    pub fn video_admits(&mut self, cx: &mut Cx, id: VideoHandle) -> bool {
+        self.pictures.as_mut().is_none_or(|table| table.admits(cx, ExternalSurfaceId::Video(id)))
+    }
+
+    /// Retire the pictures of every document, including those since closed. The submitted
+    /// serial is sampled after the last recording stopped naming a picture, never at draw time.
+    pub fn poll_surface_retirement(cx: &mut Cx) -> usize {
+        let Some(queue) = cx.get_global_ref::<SurfaceRetirement<SurfacePicture>>() else { return 0 };
+        if queue.waiting() == 0 { return 0; }
+        queue.clone().poll(FrameSerials::of(cx))
+    }
+
+    pub fn surface_retirement_stats(cx: &Cx) -> RetirementStats {
+        cx.get_global_ref::<SurfaceRetirement<SurfacePicture>>().map_or_else(RetirementStats::default, SurfaceRetirement::stats)
+    }
+
+    pub fn surface_table_stats(&self) -> SurfaceTableStats {
+        self.pictures.as_deref().map_or_else(SurfaceTableStats::default, SurfaceTable::stats)
+    }
+
+    /// Shows a decoded video frame as the picture of `<video>` `id`: CPU pixels are copied into a
+    /// texture of the store's (the same one while the size stays), GPU memory is imported for
+    /// this picture alone. The picture shown before, with its [`FrameLease`], goes back to its
+    /// decoder at once when no draw sampled it, and otherwise once the GPU completed every
+    /// frame that could read it. A stream whose GPU has fallen behind keeps the picture it
+    /// shows and takes no new one, which stays its decoder's.
+    pub fn put_video_frame(&mut self, cx: &mut Cx, id: VideoHandle, frame: VideoFrameSurface) -> bool {
+        self.accept_video_frame(cx, id, frame, false)
+    }
+
+    /// Keep a producer's latest frame without issuing GPU commands for hidden ink.
+    pub fn defer_video_frame(&mut self, cx: &mut Cx, id: VideoHandle, frame: VideoFrameSurface) -> bool {
+        self.accept_video_frame(cx, id, frame, true)
+    }
+
+    fn accept_video_frame(&mut self, cx: &mut Cx, id: VideoHandle, frame: VideoFrameSurface, defer: bool) -> bool {
+        let key = ExternalSurfaceId::Video(id);
+        let table = self.pictures.get_or_insert_with(|| Box::new(SurfaceTable::for_document(cx.global())));
         let (w, h) = (frame.width, frame.height);
-        // Fast path: in-place upload into an existing CPU texture of identical dimensions.
-        match (&frame.backing, frame.layout) {
-            (VideoFrameBacking::CpuBytes(bytes), VideoPixelLayout::CpuNv12) => {
-                let expected = w as usize * Texture::nv12_rows(h) as usize;
-                if bytes.len() < expected { return; }
-                if let Some(cur) = self.videos.get_mut(&id) {
-                    if cur.width == w && cur.height == h {
-                        if let WebVideoTextures::TightNv12 { tex } = &cur.textures {
-                            let mut data = tex.take_vec_u8(cx);
-                            data.clear();
-                            data.extend_from_slice(&bytes[..expected]);
-                            tex.put_back_vec_u8(cx, data, None);
-                            cur.frame_id = frame.frame_id;
-                            cur.color = color;
-                            cur.prev_lease = cur.lease.take();
-                            cur.lease = frame.lease;
-                            return;
-                        }
-                    }
-                }
-                let prev_lease = self.videos.remove(&id).and_then(|old| old.lease);
-                let tex = Texture::new_nv12(cx, w, h, bytes[..expected].to_vec());
-                self.videos.insert(id, WebVideoFrame {
-                    frame_id: frame.frame_id, width: w, height: h, color,
-                    textures: WebVideoTextures::TightNv12 { tex }, lease: frame.lease, prev_lease,
-                });
-                return;
-            }
-            (VideoFrameBacking::CpuBytes(bytes), VideoPixelLayout::CpuRgba8) => {
-                if check_rgba(w as usize, h as usize, bytes.len()).is_err() { return; }
-                if let Some(cur) = self.videos.get_mut(&id) {
-                    if cur.width == w && cur.height == h {
-                        if let WebVideoTextures::Rgba { tex } = &cur.textures {
-                            let mut data = Vec::new();
-                            tex.swap_vec_u32(cx, &mut data);
-                            data.resize(w as usize * h as usize, 0);
-                            for (dst, px) in data.iter_mut().zip(bytes.chunks_exact(4)) {
-                                *dst = ((px[3] as u32) << 24) | ((px[0] as u32) << 16) | ((px[1] as u32) << 8) | (px[2] as u32);
-                            }
-                            tex.put_back_vec_u32(cx, data, None);
-                            cur.frame_id = frame.frame_id;
-                            cur.color = color;
-                            cur.prev_lease = cur.lease.take();
-                            cur.lease = frame.lease;
-                            return;
-                        }
-                    }
-                }
-                let Ok(buffer) = ImageBuffer::new(bytes, w as usize, h as usize) else { return };
-                let prev_lease = self.videos.remove(&id).and_then(|old| old.lease);
-                let tex = Texture::new_with_format(cx, TextureFormat::VecBGRAu8_32 {
-                    width: w as usize, height: h as usize, data: Some(buffer.data), updated: TextureUpdated::Full,
-                });
-                self.videos.insert(id, WebVideoFrame {
-                    frame_id: frame.frame_id, width: w, height: h, color,
-                    textures: WebVideoTextures::Rgba { tex }, lease: frame.lease, prev_lease,
-                });
-                return;
-            }
-            (VideoFrameBacking::GpuHandle { handle, full_chroma, .. }, VideoPixelLayout::GpuBiplanarNv12 | VideoPixelLayout::GpuBiplanarP010) => {
-                let prev_lease = self.videos.remove(&id).and_then(|old| old.lease);
-                let y = cx.import_picture_plane(*handle, PicturePlane::Luma);
-                let uv = cx.import_picture_plane(*handle, PicturePlane::Chroma);
-                self.videos.insert(id, WebVideoFrame {
-                    frame_id: frame.frame_id, width: w, height: h, color,
-                    textures: WebVideoTextures::BiplanarGpu { y, uv, full_chroma: *full_chroma },
-                    lease: frame.lease, prev_lease,
-                });
-                return;
-            }
-            (VideoFrameBacking::GpuHandle { handle, .. }, VideoPixelLayout::GpuExternalVideo) => {
-                let prev_lease = self.videos.remove(&id).and_then(|old| old.lease);
-                let tex = cx.import_picture(*handle);
-                self.videos.insert(id, WebVideoFrame {
-                    frame_id: frame.frame_id, width: w, height: h, color,
-                    textures: WebVideoTextures::ExternalGpu { tex }, lease: frame.lease, prev_lease,
-                });
-                return;
-            }
-            _ => {}
+        if w == 0 || h == 0 || w as usize > IMAGE_LIMITS.max_dimension || h as usize > IMAGE_LIMITS.max_dimension {
+            table.counters().reject_video();
+            log!("web video {} rejected an invalid {w}x{h} picture", id.0);
+            return false;
         }
-        if let Some((rw, rh, rgba)) = frame.lease.as_ref().and_then(|l| l.read_rgba8()) {
-            if check_rgba(rw as usize, rh as usize, rgba.len()).is_ok() {
-                if let Ok(buffer) = ImageBuffer::new(&rgba, rw as usize, rh as usize) {
-                    let prev_lease = self.videos.remove(&id).and_then(|old| old.lease);
-                    let tex = Texture::new_with_format(cx, TextureFormat::VecBGRAu8_32 {
-                        width: rw as usize, height: rh as usize, data: Some(buffer.data), updated: TextureUpdated::Full,
-                    });
-                    self.videos.insert(id, WebVideoFrame {
-                        frame_id: frame.frame_id, width: rw, height: rh, color,
-                        textures: WebVideoTextures::Rgba { tex }, lease: frame.lease, prev_lease,
-                    });
-                }
-            }
+        if matches!(table.shown(key), Some(SurfacePicture::Video(cur)) if cur.frame_id == frame.frame_id) {
+            return true;
         }
+        if !table.admits(cx, key) { return false; }
+        let shown = match table.shown(key) {
+            Some(SurfacePicture::Video(cur)) if (cur.width, cur.height) == (w, h) => Some(&cur.textures),
+            _ => None,
+        };
+        let defer = defer && match (&frame.backing, frame.layout) {
+            (VideoFrameBacking::CpuBytes(bytes), VideoPixelLayout::CpuNv12) =>
+                bytes.len() >= w as usize * Texture::nv12_rows(h) as usize,
+            (VideoFrameBacking::CpuBytes(bytes), VideoPixelLayout::CpuRgba8) =>
+                check_rgba(w as usize, h as usize, bytes.len()).is_ok(),
+            (VideoFrameBacking::GpuHandle { .. }, VideoPixelLayout::GpuBiplanarNv12
+                | VideoPixelLayout::GpuBiplanarP010 | VideoPixelLayout::GpuExternalVideo) => true,
+            _ => false,
+        };
+        let (textures, (width, height)) = if defer {
+            (WebVideoTextures::Deferred { backing: frame.backing }, (w, h))
+        } else {
+            let Some(upload) = video_textures(cx, w, h, frame.layout, &frame.backing, frame.lease.as_ref(), shown, table.counters()) else {
+                table.counters().reject_video();
+                log!("web video {} rejected unusable {w}x{h} {:?} picture {}", id.0, frame.layout, frame.frame_id);
+                return false;
+            };
+            upload
+        };
+        table.counters().video_transfer(&textures);
+        table.put(key, SurfacePicture::Video(WebVideoFrame {
+            frame_id: frame.frame_id, width, height, orientation: frame.orientation, color: to_video_color(frame.color),
+            layout: frame.layout, textures, lease: frame.lease,
+        }));
+        true
+    }
+
+    pub(crate) fn video_for_paint(&mut self, cx: &mut Cx, id: VideoHandle) -> Option<&WebVideoFrame> {
+        let (picture, counters) = self.pictures.as_mut()?.shown_mut(ExternalSurfaceId::Video(id))?;
+        let SurfacePicture::Video(frame) = picture else { return None };
+        if let WebVideoTextures::Deferred { backing } = &frame.textures {
+            // Only validated direct imports and uploads are deferred. A paint may not read back a lease.
+            let (textures, (w, h)) = video_textures(cx, frame.width, frame.height, frame.layout, backing, None, None, counters)?;
+            counters.video_transfer(&textures);
+            (frame.textures, frame.width, frame.height) = (textures, w, h);
+        }
+        Some(frame)
+    }
+
+    /// A draw sampled an imported picture. Producer memory stays leased until
+    /// no recording can sample it and every prior submission has completed.
+    pub(crate) fn surface_drawn(&mut self, id: ExternalSurfaceId) {
+        if let Some(table) = self.pictures.as_mut() { table.mark_drawn(id); }
     }
 
     pub fn remove_video(&mut self, id: VideoHandle) {
-        self.videos.remove(&id);
+        if let Some(table) = self.pictures.as_mut() { table.remove(ExternalSurfaceId::Video(id)); }
     }
 
     pub fn remove_image(&mut self, id: ImageHandle) {
+        self.next_generation();
         self.forget_image(id);
     }
 
     pub fn remove_canvas(&mut self, id: CanvasHandle) {
+        self.next_generation();
         self.canvases.remove(&id);
-        self.gpu_canvases.remove(&id);
+        self.clear_gpu_canvas(id);
+        if let Some(table) = self.pictures.as_mut() { table.remove(ExternalSurfaceId::Canvas(id)); }
     }
 
     pub fn remove_svg(&mut self, id: SvgHandle) {
+        self.next_generation();
         self.svgs.remove(&id);
     }
 
     /// Drops every picture, as when a page is closed or navigated away from.
     pub fn clear(&mut self) {
-        self.images.clear();
-        self.lru.released_all();
+        self.next_generation();
+        self.forget_images();
+        self.surfaces.clear();
         self.canvases.clear();
-        self.gpu_canvases.clear();
-        self.videos.clear();
+        self.imports.clear();
+        self.pending_canvases = None;
+        self.pictures = None;
         self.svgs.clear();
     }
 
     /// The texture of `id` if it is on the GPU, marked as just used. An evicted picture gives
-    /// `None` here; [`Self::ensure_image`] decodes it again.
+    /// `None` here; [`Self::ensure_image_for_paint`] asks a worker to decode it again.
     pub fn image(&self, id: ImageHandle) -> Option<&WebTexture> {
         let found = self.images.get(&id).and_then(|entry| {
             let texture = entry.texture()?;
-            self.lru.touch(entry);
+            self.lru.touch(id, entry);
             Some(texture)
         });
+        self.lru.trim(&self.images);
         let mut lookups = self.image_lookups.get();
         lookups[usize::from(found.is_none())] += 1;
         self.image_lookups.set(lookups);
@@ -678,22 +805,111 @@ impl WebResourceStore {
         crate::perf_stats::CacheHitCounter { hits, misses, entries: self.lru.resident_textures as u32 }
     }
 
+    /// Decodes this store ran on its own thread since creation: the pictures put with
+    /// [`Self::put_encoded_image`], and every decode of a Cx without workers. A paint runs none.
+    pub fn initial_ui_decodes(&self) -> u64 { self.initial_ui_decodes }
+
+    /// Pictures a worker decoded that were uploaded since creation: evicted ones drawn again,
+    /// and those admitted as encoded bytes.
+    pub fn image_restorations(&self) -> u64 {
+        self.image_restorations
+    }
+
+    /// Defers decoded-image budget eviction until [`Self::end_paint_frame`] so the pictures one
+    /// frame draws cannot evict each other within it. What the frame uses stays on the GPU
+    /// until the next frame begins.
+    pub fn begin_paint_frame(&mut self) {
+        if self.frame_depth == 0 {
+            self.saved_frame_budget = Some(self.lru.image_budget_bytes);
+            self.lru.image_budget_bytes = usize::MAX;
+            self.lru.begin_paint();
+        }
+        self.frame_depth = self.frame_depth.saturating_add(1);
+    }
+
+    /// Restores the decoded-image budget and trims excess evictable textures after a paint frame.
+    pub fn end_paint_frame(&mut self) {
+        self.frame_depth = self.frame_depth.saturating_sub(1);
+        if self.frame_depth == 0 {
+            if let Some(budget) = self.saved_frame_budget.take() {
+                self.apply_image_budget(budget);
+            }
+        }
+    }
+
     /// The `@font-face` faces the store holds.
     pub fn web_font_count(&self) -> usize {
         self.fonts.len()
     }
 
+    #[cfg(test)]
+    pub(crate) fn font_lease(&self, handle: u64) -> Option<&FontLease> {
+        self.fonts.iter().find(|f| f.handle == handle).map(|f| &f.lease)
+    }
+
+    pub(crate) fn surface_texture(&self, id: crate::wt::SurfaceId) -> Option<(&WebTexture, &crate::wt::DisplayList)> {
+        let surface = self.surfaces.get(&id)?;
+        Some((surface.texture.as_ref()?, &surface.compositor.committed.as_ref()?.display_list))
+    }
+
+    pub(crate) fn has_embedded_surfaces(&self) -> bool { !self.surfaces.is_empty() }
+
+    /// The browser registers each slot before its child may submit frames or resources.
+    pub fn register_surface(&mut self, id: crate::wt::SurfaceId) { self.surfaces.entry(id).or_default(); }
+
+    pub fn embedded_resources(&mut self, id: crate::wt::SurfaceId, epoch: u64) -> Option<&mut WebResourceStore> {
+        self.surfaces.get_mut(&id)?.update_resources(epoch)
+    }
+
+    pub fn commit_surface(&mut self, id: crate::wt::SurfaceId, frame: crate::CompositorFrame) -> bool {
+        self.surfaces.get_mut(&id).is_some_and(|slot| slot.commit(frame))
+    }
+
+    pub fn surface_compositor(&self, id: crate::wt::SurfaceId) -> Option<&crate::CompositorState> {
+        Some(&self.surfaces.get(&id)?.compositor)
+    }
+
+    pub fn remove_surface(&mut self, id: crate::wt::SurfaceId) { self.surfaces.remove(&id); }
+
+    pub(crate) fn draw_surfaces(&mut self, cx: &mut Cx2d) {
+        for surface in self.surfaces.values_mut() { surface.draw(cx); }
+    }
+
+    /// The texture, if a draw has already needed it.
     pub fn canvas(&self, id: CanvasHandle) -> Option<&WebTexture> {
-        self.canvases.get(&id)
+        match self.canvases.get(&id) {
+            Some(CanvasSource::Uploaded(image)) => Some(image),
+            Some(_) => None,
+            None => Some(&self.gpu_canvas(id)?.image),
+        }
+    }
+
+    pub(crate) fn canvas_for_paint(&mut self, cx: &mut Cx, id: CanvasHandle) -> Option<&WebTexture> {
+        match self.canvases.get(&id) {
+            Some(CanvasSource::Uploaded(_)) | None => return self.canvas(id),
+            _ => {}
+        }
+        match self.canvases.remove(&id)? {
+            CanvasSource::Pixels { width, height, rgba } => self.put_rgba(cx, id, width, height, &rgba),
+            CanvasSource::Shared(frame) => { self.put_canvas_gpu(cx, id, frame); }
+            CanvasSource::Uploaded(_) => unreachable!(),
+        }
+        self.canvas(id)
+    }
+
+    fn gpu_canvas(&self, id: CanvasHandle) -> Option<&WebCanvasFrame> {
+        let SurfacePicture::Canvas(frame) = self.pictures.as_ref()?.shown(ExternalSurfaceId::Canvas(id))? else { return None };
+        Some(frame)
     }
 
     /// The lease of the 3D canvas frame `id` shows now, if it is one.
     pub fn canvas_lease(&self, id: CanvasHandle) -> Option<&GpuSurfaceLease> {
-        self.gpu_canvases.get(&id).and_then(|frames| frames.lease.as_ref())
+        self.gpu_canvas(id)?.lease.as_ref()
     }
 
     pub fn video(&self, id: VideoHandle) -> Option<&WebVideoFrame> {
-        self.videos.get(&id)
+        let SurfacePicture::Video(frame) = self.pictures.as_ref()?.shown(ExternalSurfaceId::Video(id))? else { return None };
+        Some(frame)
     }
 
     pub fn svg(&self, id: SvgHandle) -> Option<&WebSvg> {
@@ -710,13 +926,11 @@ mod tests {
         let mut store = WebResourceStore::new();
         for handle in [1u64, 2, 3, 4] {
             store.fonts.push(WebFontEntry {
-                handle, id: handle.into(), family: if handle <= 2 { "shared" } else { "other" }.into(),
+                handle, lease: FontLease::unregistered(handle.into()), family: if handle <= 2 { "shared" } else { "other" }.into(),
                 weight_min: 400, weight_max: 400, italic: false,
-                data: HostBuf::from_vec(Vec::new()),
-                variants: RefCell::new(HashMap::new()),
             });
         }
-        let spec = FontSpec { families: vec!["shared".into()], ..Default::default() };
+        let spec = FontSpec { families: FontSpec::families_from_strs(&["shared"]), ..Default::default() };
         assert_eq!(store.matching_fonts(&spec), [2u64.into(), 1u64.into()]);
         let before = store.fonts_generation();
         assert!(store.set_font_order(&[2, 99, 1, 2]));
@@ -726,6 +940,24 @@ mod tests {
         assert_ne!(before, after);
         assert!(!store.set_font_order(&[99, 2, 2, 1]));
         assert_eq!(store.fonts_generation(), after);
+    }
+
+    #[test]
+    fn a_turned_video_is_placed_as_its_pixels_are_shown() {
+        use VideoRotation::*;
+        for rotation in [Deg0, Deg90, Deg180, Deg270] {
+            for mirrored in [false, true] {
+                let o = VideoOrientation { rotation, mirrored };
+                let (w, h) = o.display_size(4, 2);
+                let (xf, stored) = oriented_placement(o, Affine::translation(100.0, 0.0), Rect::new(10.0, 20.0, w as f32, h as f32));
+                assert_eq!((stored.width, stored.height), (4.0, 2.0), "{o:?}");
+                for (x, y) in [(0, 0), (3, 0), (1, 1)] {
+                    let (shown_x, shown_y) = o.display_pixel(x, y, 4, 2);
+                    let centre = xf.map_point(crate::wt::Point { x: stored.x + x as f32 + 0.5, y: stored.y + y as f32 + 0.5 });
+                    assert_eq!((centre.x, centre.y), (110.5 + shown_x as f32, 20.5 + shown_y as f32), "{o:?} pixel {x},{y}");
+                }
+            }
+        }
     }
 
     #[test]

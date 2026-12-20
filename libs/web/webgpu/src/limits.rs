@@ -7,258 +7,214 @@ use makepad_js::vm::Vm;
 use makepad_js::{Atom, JsContext, JsValue, ObjId, PropFlags};
 use makepad_web_types::GpuLimits;
 
-use crate::helpers::{accessor, arg, method, own, with_state};
-use crate::{HostClass, WebGpuHostState};
+use crate::helpers::{accessor, arg, getters, method, own, to_u64_enforced, with_state};
+use crate::{HostClass, WebGpuHostState, WebGpuIntrinsics};
 
-pub(crate) const LIMIT_NAMES: &[&str] = &[
-    "maxTextureDimension1D",
-    "maxTextureDimension2D",
-    "maxTextureDimension3D",
-    "maxTextureArrayLayers",
-    "maxBindGroups",
-    "maxBindGroupsPlusVertexBuffers",
-    "maxBindingsPerBindGroup",
-    "maxDynamicUniformBuffersPerPipelineLayout",
-    "maxDynamicStorageBuffersPerPipelineLayout",
-    "maxSampledTexturesPerShaderStage",
-    "maxSamplersPerShaderStage",
-    "maxStorageBuffersPerShaderStage",
-    "maxStorageTexturesPerShaderStage",
-    "maxUniformBuffersPerShaderStage",
-    "maxUniformBufferBindingSize",
-    "maxStorageBufferBindingSize",
-    "minUniformBufferOffsetAlignment",
-    "minStorageBufferOffsetAlignment",
-    "maxVertexBuffers",
-    "maxBufferSize",
-    "maxVertexAttributes",
-    "maxVertexBufferArrayStride",
-    "maxInterStageShaderVariables",
-    "maxInterStageShaderComponents",
-    "maxColorAttachments",
-    "maxColorAttachmentBytesPerSample",
-    "maxComputeWorkgroupStorageSize",
-    "maxComputeInvocationsPerWorkgroup",
-    "maxComputeWorkgroupSizeX",
-    "maxComputeWorkgroupSizeY",
-    "maxComputeWorkgroupSizeZ",
-    "maxComputeWorkgroupsPerDimension",
-];
+// Preserve WebIDL property order and use the same fields for the accessors and device negotiation.
+macro_rules! define_limits {
+    ($($name:literal => $field:ident: $ty:ty = $default:expr,)*) => {
+        /// The WebGPU `GPUSupportedLimits` values derived (bucketed) from `GpuLimits`.
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        pub(crate) struct ResolvedLimits {
+            $(pub $field: $ty,)*
+        }
 
-/// All 32 WebGPU `GPUSupportedLimits` values derived (bucketed) from `GpuLimits`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct ResolvedLimits {
-    pub max_texture_dimension_1d: u32,
-    pub max_texture_dimension_2d: u32,
-    pub max_texture_dimension_3d: u32,
-    pub max_texture_array_layers: u32,
-    pub max_bind_groups: u32,
-    pub max_bind_groups_plus_vertex_buffers: u32,
-    pub max_bindings_per_bind_group: u32,
-    pub max_dynamic_uniform_buffers_per_pipeline_layout: u32,
-    pub max_dynamic_storage_buffers_per_pipeline_layout: u32,
-    pub max_sampled_textures_per_shader_stage: u32,
-    pub max_samplers_per_shader_stage: u32,
-    pub max_storage_buffers_per_shader_stage: u32,
-    pub max_storage_textures_per_shader_stage: u32,
-    pub max_uniform_buffers_per_shader_stage: u32,
-    pub max_uniform_buffer_binding_size: u64,
-    pub max_storage_buffer_binding_size: u64,
-    pub min_uniform_buffer_offset_alignment: u32,
-    pub min_storage_buffer_offset_alignment: u32,
-    pub max_vertex_buffers: u32,
-    pub max_buffer_size: u64,
-    pub max_vertex_attributes: u32,
-    pub max_vertex_buffer_array_stride: u32,
-    pub max_inter_stage_shader_variables: u32,
-    pub max_inter_stage_shader_components: u32,
-    pub max_color_attachments: u32,
-    pub max_color_attachment_bytes_per_sample: u32,
-    pub max_compute_workgroup_storage_size: u32,
-    pub max_compute_invocations_per_workgroup: u32,
-    pub max_compute_workgroup_size_x: u32,
-    pub max_compute_workgroup_size_y: u32,
-    pub max_compute_workgroup_size_z: u32,
-    pub max_compute_workgroups_per_dimension: u32,
+        impl ResolvedLimits {
+            /// The WebGPU spec's (core) default limits: what a device gets for each limit its
+            /// `requiredLimits` leaves out or asks worse than.
+            pub(crate) const SPEC_DEFAULT: Self = Self {
+                $($field: $default,)*
+            };
+
+            pub(crate) fn supports(&self, requested: &Self) -> bool {
+                $(!better($name, requested.$field, self.$field))&&*
+            }
+
+            /// Start at the spec defaults, clamped to the adapter's capabilities.
+            pub(crate) fn device_base(adapter: &Self) -> Self {
+                let mut out = Self::SPEC_DEFAULT;
+                $(if better($name, out.$field, adapter.$field) {
+                    out.$field = adapter.$field;
+                })*
+                out
+            }
+
+            /// Reject unknown names before the observable WebIDL numeric conversion.
+            pub(crate) fn apply_required(
+                &mut self, cx: &mut JsContext<'_>, adapter: &Self, name: &str, val: JsValue,
+            ) -> JsResult<Option<String>> {
+                match name {
+                    $($name => {
+                        let value = to_u64_enforced(cx, val, name)?;
+                        match required(name, u64::from(self.$field), u64::from(adapter.$field), value) {
+                            Ok(n) => self.$field = n as $ty,
+                            Err(reason) => return Ok(Some(reason)),
+                        }
+                    },)*
+                    _ => return Ok(Some(format!("Unknown required limit: {name}"))),
+                }
+                Ok(None)
+            }
+        }
+
+        fn install_limits(vm: &mut Vm, proto: ObjId) {
+            getters!(vm, proto, GpuSupportedLimits, optional limits_objects, |vm, limits| {
+                $($name => JsValue::number(limits.map_or_else(
+                    || ResolvedLimits::from_gpu_limits(GpuLimits::DEFAULT).$field, |l| l.$field,
+                ) as f64),)*
+            });
+        }
+    };
+}
+
+define_limits! {
+    "maxTextureDimension1D" => max_texture_dimension_1d: u32 = 8192,
+    "maxTextureDimension2D" => max_texture_dimension_2d: u32 = 8192,
+    "maxTextureDimension3D" => max_texture_dimension_3d: u32 = 2048,
+    "maxTextureArrayLayers" => max_texture_array_layers: u32 = 256,
+    "maxBindGroups" => max_bind_groups: u32 = 4,
+    "maxBindGroupsPlusVertexBuffers" => max_bind_groups_plus_vertex_buffers: u32 = 24,
+    "maxBindingsPerBindGroup" => max_bindings_per_bind_group: u32 = 1000,
+    "maxDynamicUniformBuffersPerPipelineLayout" => max_dynamic_uniform_buffers_per_pipeline_layout: u32 = 8,
+    "maxDynamicStorageBuffersPerPipelineLayout" => max_dynamic_storage_buffers_per_pipeline_layout: u32 = 4,
+    "maxSampledTexturesPerShaderStage" => max_sampled_textures_per_shader_stage: u32 = 16,
+    "maxSamplersPerShaderStage" => max_samplers_per_shader_stage: u32 = 16,
+    "maxStorageBuffersPerShaderStage" => max_storage_buffers_per_shader_stage: u32 = 8,
+    "maxStorageTexturesPerShaderStage" => max_storage_textures_per_shader_stage: u32 = 4,
+    "maxStorageBuffersInVertexStage" => max_storage_buffers_in_vertex_stage: u32 = 8,
+    "maxStorageBuffersInFragmentStage" => max_storage_buffers_in_fragment_stage: u32 = 8,
+    "maxStorageTexturesInVertexStage" => max_storage_textures_in_vertex_stage: u32 = 4,
+    "maxStorageTexturesInFragmentStage" => max_storage_textures_in_fragment_stage: u32 = 4,
+    "maxUniformBuffersPerShaderStage" => max_uniform_buffers_per_shader_stage: u32 = 12,
+    "maxUniformBufferBindingSize" => max_uniform_buffer_binding_size: u64 = 65_536,
+    "maxStorageBufferBindingSize" => max_storage_buffer_binding_size: u64 = 128 * 1024 * 1024,
+    "minUniformBufferOffsetAlignment" => min_uniform_buffer_offset_alignment: u32 = 256,
+    "minStorageBufferOffsetAlignment" => min_storage_buffer_offset_alignment: u32 = 256,
+    "maxVertexBuffers" => max_vertex_buffers: u32 = 8,
+    "maxBufferSize" => max_buffer_size: u64 = 256 * 1024 * 1024,
+    "maxVertexAttributes" => max_vertex_attributes: u32 = 16,
+    "maxVertexBufferArrayStride" => max_vertex_buffer_array_stride: u32 = 2048,
+    "maxInterStageShaderVariables" => max_inter_stage_shader_variables: u32 = 16,
+    "maxColorAttachments" => max_color_attachments: u32 = 8,
+    "maxColorAttachmentBytesPerSample" => max_color_attachment_bytes_per_sample: u32 = 32,
+    "maxComputeWorkgroupStorageSize" => max_compute_workgroup_storage_size: u32 = 16_384,
+    "maxComputeInvocationsPerWorkgroup" => max_compute_invocations_per_workgroup: u32 = 256,
+    "maxComputeWorkgroupSizeX" => max_compute_workgroup_size_x: u32 = 256,
+    "maxComputeWorkgroupSizeY" => max_compute_workgroup_size_y: u32 = 256,
+    "maxComputeWorkgroupSizeZ" => max_compute_workgroup_size_z: u32 = 64,
+    "maxComputeWorkgroupsPerDimension" => max_compute_workgroups_per_dimension: u32 = 65_535,
+}
+
+/// Whether `name` is an alignment-class limit (lower is better) rather than a maximum.
+fn is_alignment_limit(name: &str) -> bool {
+    matches!(name, "minUniformBufferOffsetAlignment" | "minStorageBufferOffsetAlignment")
+}
+
+fn better<T: Ord>(name: &str, candidate: T, current: T) -> bool {
+    if is_alignment_limit(name) { candidate < current } else { candidate > current }
+}
+
+/// A worse request keeps the current value. The adapter bounds maxima and both
+/// alignment limits must be powers of two representable by their u32 fields.
+fn required(name: &str, current: u64, adapter: u64, value: u64) -> Result<u64, String> {
+    if is_alignment_limit(name) {
+        if !value.is_power_of_two() || value > u64::from(u32::MAX) {
+            return Err(format!("Limit {name} ({value}) is not a power of two of at most 2^31"));
+        }
+        if value < adapter {
+            return Err(format!("Limit {name} ({value}) is below adapter alignment ({adapter})"));
+        }
+        Ok(current.min(value))
+    } else if value > adapter {
+        Err(format!("Limit {name} ({value}) exceeds adapter limit ({adapter})"))
+    } else {
+        Ok(current.max(value))
+    }
 }
 
 impl ResolvedLimits {
+    /// Bind groups are flattened into per-stage binding slots before
+    /// submission. Their grouping limit is a WebGPU rule, independent
+    /// of the native descriptor-set layout.
     pub(crate) fn from_gpu_limits(l: GpuLimits) -> Self {
         Self {
             max_texture_dimension_1d: l.max_texture_dim_2d,
             max_texture_dimension_2d: l.max_texture_dim_2d,
             max_texture_dimension_3d: l.max_texture_dim_3d,
             max_texture_array_layers: l.max_texture_array_layers,
-            max_bind_groups: 4,
-            max_bind_groups_plus_vertex_buffers: 24,
-            max_bindings_per_bind_group: 1000,
             max_dynamic_uniform_buffers_per_pipeline_layout: l.max_uniform_buffers_per_stage,
-            max_dynamic_storage_buffers_per_pipeline_layout: 4,
+            max_dynamic_storage_buffers_per_pipeline_layout: l.max_storage_buffers_per_stage
+                .min(Self::SPEC_DEFAULT.max_dynamic_storage_buffers_per_pipeline_layout),
             max_sampled_textures_per_shader_stage: l.max_sampled_textures_per_stage,
             max_samplers_per_shader_stage: l.max_sampled_textures_per_stage,
             max_storage_buffers_per_shader_stage: l.max_storage_buffers_per_stage,
-            max_storage_textures_per_shader_stage: 4,
+            max_storage_buffers_in_vertex_stage: l.max_storage_buffers_per_stage,
+            max_storage_buffers_in_fragment_stage: l.max_storage_buffers_per_stage,
             max_uniform_buffers_per_shader_stage: l.max_uniform_buffers_per_stage,
-            max_uniform_buffer_binding_size: 65_536,
-            max_storage_buffer_binding_size: l.max_buffer_size.min(128 * 1024 * 1024),
-            min_uniform_buffer_offset_alignment: 256,
-            min_storage_buffer_offset_alignment: 256,
-            max_vertex_buffers: 8,
+            max_uniform_buffer_binding_size: l.max_buffer_size.min(Self::SPEC_DEFAULT.max_uniform_buffer_binding_size),
+            max_storage_buffer_binding_size: l.max_buffer_size.min(Self::SPEC_DEFAULT.max_storage_buffer_binding_size),
             max_buffer_size: l.max_buffer_size,
             max_vertex_attributes: l.max_vertex_attribs,
-            max_vertex_buffer_array_stride: 2048,
-            max_inter_stage_shader_variables: 16,
-            max_inter_stage_shader_components: 60,
             max_color_attachments: l.max_color_attachments,
-            max_color_attachment_bytes_per_sample: 32,
-            max_compute_workgroup_storage_size: 16_384,
+            max_compute_workgroup_storage_size: l.max_compute_workgroup_storage_size,
             max_compute_invocations_per_workgroup: l.max_compute_invocations,
             max_compute_workgroup_size_x: l.max_compute_workgroup_size[0],
             max_compute_workgroup_size_y: l.max_compute_workgroup_size[1],
             max_compute_workgroup_size_z: l.max_compute_workgroup_size[2],
             max_compute_workgroups_per_dimension: l.max_compute_workgroups_per_dim,
+            ..Self::SPEC_DEFAULT
         }
     }
 
-    pub(crate) fn get_by_name(&self, name: &str) -> Option<u64> {
-        Some(match name {
-            "maxTextureDimension1D" => u64::from(self.max_texture_dimension_1d),
-            "maxTextureDimension2D" => u64::from(self.max_texture_dimension_2d),
-            "maxTextureDimension3D" => u64::from(self.max_texture_dimension_3d),
-            "maxTextureArrayLayers" => u64::from(self.max_texture_array_layers),
-            "maxBindGroups" => u64::from(self.max_bind_groups),
-            "maxBindGroupsPlusVertexBuffers" => u64::from(self.max_bind_groups_plus_vertex_buffers),
-            "maxBindingsPerBindGroup" => u64::from(self.max_bindings_per_bind_group),
-            "maxDynamicUniformBuffersPerPipelineLayout" => u64::from(self.max_dynamic_uniform_buffers_per_pipeline_layout),
-            "maxDynamicStorageBuffersPerPipelineLayout" => u64::from(self.max_dynamic_storage_buffers_per_pipeline_layout),
-            "maxSampledTexturesPerShaderStage" => u64::from(self.max_sampled_textures_per_shader_stage),
-            "maxSamplersPerShaderStage" => u64::from(self.max_samplers_per_shader_stage),
-            "maxStorageBuffersPerShaderStage" => u64::from(self.max_storage_buffers_per_shader_stage),
-            "maxStorageTexturesPerShaderStage" => u64::from(self.max_storage_textures_per_shader_stage),
-            "maxUniformBuffersPerShaderStage" => u64::from(self.max_uniform_buffers_per_shader_stage),
-            "maxUniformBufferBindingSize" => self.max_uniform_buffer_binding_size,
-            "maxStorageBufferBindingSize" => self.max_storage_buffer_binding_size,
-            "minUniformBufferOffsetAlignment" => u64::from(self.min_uniform_buffer_offset_alignment),
-            "minStorageBufferOffsetAlignment" => u64::from(self.min_storage_buffer_offset_alignment),
-            "maxVertexBuffers" => u64::from(self.max_vertex_buffers),
-            "maxBufferSize" => self.max_buffer_size,
-            "maxVertexAttributes" => u64::from(self.max_vertex_attributes),
-            "maxVertexBufferArrayStride" => u64::from(self.max_vertex_buffer_array_stride),
-            "maxInterStageShaderVariables" => u64::from(self.max_inter_stage_shader_variables),
-            "maxInterStageShaderComponents" => u64::from(self.max_inter_stage_shader_components),
-            "maxColorAttachments" => u64::from(self.max_color_attachments),
-            "maxColorAttachmentBytesPerSample" => u64::from(self.max_color_attachment_bytes_per_sample),
-            "maxComputeWorkgroupStorageSize" => u64::from(self.max_compute_workgroup_storage_size),
-            "maxComputeInvocationsPerWorkgroup" => u64::from(self.max_compute_invocations_per_workgroup),
-            "maxComputeWorkgroupSizeX" => u64::from(self.max_compute_workgroup_size_x),
-            "maxComputeWorkgroupSizeY" => u64::from(self.max_compute_workgroup_size_y),
-            "maxComputeWorkgroupSizeZ" => u64::from(self.max_compute_workgroup_size_z),
-            "maxComputeWorkgroupsPerDimension" => u64::from(self.max_compute_workgroups_per_dimension),
-            _ => return None,
-        })
-    }
-
-    pub(crate) fn apply_required(&mut self, adapter: &Self, name: &str, value: u64) -> Result<(), String> {
-        let is_alignment = matches!(
-            name,
-            "minUniformBufferOffsetAlignment" | "minStorageBufferOffsetAlignment"
-        );
-        let Some(adapter_val) = adapter.get_by_name(name) else {
-            return Err(format!("Unknown required limit: {name}"));
-        };
-        if is_alignment {
-            if value == 0 || !value.is_power_of_two() || value < adapter_val {
-                return Err(format!("Limit {name} ({value}) is below adapter alignment ({adapter_val})"));
-            }
-        } else if value > adapter_val {
-            return Err(format!("Limit {name} ({value}) exceeds adapter limit ({adapter_val})"));
-        }
-        let v32 = value.min(u64::from(u32::MAX)) as u32;
-        match name {
-            "maxTextureDimension1D" => self.max_texture_dimension_1d = v32,
-            "maxTextureDimension2D" => self.max_texture_dimension_2d = v32,
-            "maxTextureDimension3D" => self.max_texture_dimension_3d = v32,
-            "maxTextureArrayLayers" => self.max_texture_array_layers = v32,
-            "maxBindGroups" => self.max_bind_groups = v32,
-            "maxBindGroupsPlusVertexBuffers" => self.max_bind_groups_plus_vertex_buffers = v32,
-            "maxBindingsPerBindGroup" => self.max_bindings_per_bind_group = v32,
-            "maxDynamicUniformBuffersPerPipelineLayout" => self.max_dynamic_uniform_buffers_per_pipeline_layout = v32,
-            "maxDynamicStorageBuffersPerPipelineLayout" => self.max_dynamic_storage_buffers_per_pipeline_layout = v32,
-            "maxSampledTexturesPerShaderStage" => self.max_sampled_textures_per_shader_stage = v32,
-            "maxSamplersPerShaderStage" => self.max_samplers_per_shader_stage = v32,
-            "maxStorageBuffersPerShaderStage" => self.max_storage_buffers_per_shader_stage = v32,
-            "maxStorageTexturesPerShaderStage" => self.max_storage_textures_per_shader_stage = v32,
-            "maxUniformBuffersPerShaderStage" => self.max_uniform_buffers_per_shader_stage = v32,
-            "maxUniformBufferBindingSize" => self.max_uniform_buffer_binding_size = value,
-            "maxStorageBufferBindingSize" => self.max_storage_buffer_binding_size = value,
-            "minUniformBufferOffsetAlignment" => self.min_uniform_buffer_offset_alignment = v32,
-            "minStorageBufferOffsetAlignment" => self.min_storage_buffer_offset_alignment = v32,
-            "maxVertexBuffers" => self.max_vertex_buffers = v32,
-            "maxBufferSize" => self.max_buffer_size = value,
-            "maxVertexAttributes" => self.max_vertex_attributes = v32,
-            "maxVertexBufferArrayStride" => self.max_vertex_buffer_array_stride = v32,
-            "maxInterStageShaderVariables" => self.max_inter_stage_shader_variables = v32,
-            "maxInterStageShaderComponents" => self.max_inter_stage_shader_components = v32,
-            "maxColorAttachments" => self.max_color_attachments = v32,
-            "maxColorAttachmentBytesPerSample" => self.max_color_attachment_bytes_per_sample = v32,
-            "maxComputeWorkgroupStorageSize" => self.max_compute_workgroup_storage_size = v32,
-            "maxComputeInvocationsPerWorkgroup" => self.max_compute_invocations_per_workgroup = v32,
-            "maxComputeWorkgroupSizeX" => self.max_compute_workgroup_size_x = v32,
-            "maxComputeWorkgroupSizeY" => self.max_compute_workgroup_size_y = v32,
-            "maxComputeWorkgroupSizeZ" => self.max_compute_workgroup_size_z = v32,
-            "maxComputeWorkgroupsPerDimension" => self.max_compute_workgroups_per_dimension = v32,
-            _ => {}
-        }
-        Ok(())
+    /// Core devices keep each per-stage storage limit and its vertex- and fragment-stage forms
+    /// equal: asking for more of any raises all three.
+    pub(crate) fn unify_stage_storage_limits(&mut self) {
+        let b = self.max_storage_buffers_per_shader_stage
+            .max(self.max_storage_buffers_in_vertex_stage)
+            .max(self.max_storage_buffers_in_fragment_stage);
+        let t = self.max_storage_textures_per_shader_stage
+            .max(self.max_storage_textures_in_vertex_stage)
+            .max(self.max_storage_textures_in_fragment_stage);
+        self.max_storage_buffers_per_shader_stage = b;
+        self.max_storage_buffers_in_vertex_stage = b;
+        self.max_storage_buffers_in_fragment_stage = b;
+        self.max_storage_textures_per_shader_stage = t;
+        self.max_storage_textures_in_vertex_stage = t;
+        self.max_storage_textures_in_fragment_stage = t;
     }
 }
 
+fn install_features<const WGSL: bool>(vm: &mut Vm, state: &WebGpuHostState) {
+    let proto = state.proto(if WGSL { HostClass::WgslLanguageFeatures } else { HostClass::GpuSupportedFeatures });
+    accessor(vm, proto, "size", Some(|cx, this, _| call_set::<WGSL>(cx, this, &[], |i| i.set_size_get)), None);
+    method(vm, proto, "has", 1, |cx, this, args| call_set::<WGSL>(cx, this, &[arg(args, 0)], |i| i.set_has));
+    method(vm, proto, "keys", 0, |cx, this, _| call_set::<WGSL>(cx, this, &[], |i| i.set_keys));
+    method(vm, proto, "values", 0, |cx, this, _| call_set::<WGSL>(cx, this, &[], |i| i.set_values));
+    method(vm, proto, "entries", 0, |cx, this, _| call_set::<WGSL>(cx, this, &[], |i| i.set_entries));
+    method(vm, proto, "forEach", 1, features_for_each::<WGSL>);
+    let values_fn = own(vm, proto, "values");
+    vm.define_value(proto, Atom::SYM_ITERATOR, values_fn, PropFlags::HIDDEN);
+}
+
 pub(crate) fn install(vm: &mut Vm, state: &mut WebGpuHostState) {
-    let feat_p = state.proto(HostClass::GpuSupportedFeatures);
-    accessor(vm, feat_p, "size", Some(features_size), None);
-    method(vm, feat_p, "has", 1, features_has);
-    method(vm, feat_p, "keys", 0, features_keys);
-    method(vm, feat_p, "values", 0, features_values);
-    method(vm, feat_p, "entries", 0, features_entries);
-    method(vm, feat_p, "forEach", 1, features_for_each);
-    let values_fn = own(vm, feat_p, "values");
-    vm.define_value(feat_p, Atom::SYM_ITERATOR, values_fn, PropFlags::HIDDEN);
+    install_features::<false>(vm, state);
+    install_features::<true>(vm, state);
 
     let info_p = state.proto(HostClass::GpuAdapterInfo);
-    accessor(vm, info_p, "vendor", Some(|cx, t, _| adapter_info_str(cx, t, "vendor")), None);
-    accessor(vm, info_p, "architecture", Some(|cx, t, _| adapter_info_str(cx, t, "architecture")), None);
-    accessor(vm, info_p, "device", Some(|cx, t, _| adapter_info_str(cx, t, "device")), None);
-    accessor(vm, info_p, "description", Some(|cx, t, _| adapter_info_str(cx, t, "description")), None);
+    getters!(vm, info_p, GpuAdapterInfo, optional adapter_infos, |vm, info| {
+        "vendor" => vm.new_string(info.copied().unwrap_or_default().vendor),
+        "architecture" => vm.new_string(info.copied().unwrap_or_default().architecture),
+        "device" => vm.new_string(info.copied().unwrap_or_default().device),
+        "description" => vm.new_string(info.copied().unwrap_or_default().description),
+    });
     accessor(vm, info_p, "subgroupMinSize", Some(|_, _, _| Ok(JsValue::from_i32(4))), None);
     accessor(vm, info_p, "subgroupMaxSize", Some(|_, _, _| Ok(JsValue::from_i32(128))), None);
     accessor(vm, info_p, "isFallbackAdapter", Some(|_, _, _| Ok(JsValue::FALSE)), None);
 
-    let lim_p = state.proto(HostClass::GpuSupportedLimits);
-    macro_rules! limit_get {
-        ($($name:literal),* $(,)?) => {
-            $(accessor(vm, lim_p, $name, Some(|cx, t, _| limits_get(cx, t, $name)), None);)*
-        };
-    }
-    limit_get!(
-        "maxTextureDimension1D", "maxTextureDimension2D", "maxTextureDimension3D",
-        "maxTextureArrayLayers", "maxBindGroups", "maxBindGroupsPlusVertexBuffers",
-        "maxBindingsPerBindGroup", "maxDynamicUniformBuffersPerPipelineLayout",
-        "maxDynamicStorageBuffersPerPipelineLayout", "maxSampledTexturesPerShaderStage",
-        "maxSamplersPerShaderStage", "maxStorageBuffersPerShaderStage",
-        "maxStorageTexturesPerShaderStage", "maxUniformBuffersPerShaderStage",
-        "maxUniformBufferBindingSize", "maxStorageBufferBindingSize",
-        "minUniformBufferOffsetAlignment", "minStorageBufferOffsetAlignment",
-        "maxVertexBuffers", "maxBufferSize", "maxVertexAttributes",
-        "maxVertexBufferArrayStride", "maxInterStageShaderVariables",
-        "maxInterStageShaderComponents", "maxColorAttachments",
-        "maxColorAttachmentBytesPerSample", "maxComputeWorkgroupStorageSize",
-        "maxComputeInvocationsPerWorkgroup", "maxComputeWorkgroupSizeX",
-        "maxComputeWorkgroupSizeY", "maxComputeWorkgroupSizeZ",
-        "maxComputeWorkgroupsPerDimension",
-    );
+    install_limits(vm, state.proto(HostClass::GpuSupportedLimits));
 }
 
-pub(crate) fn build_features_set(cx: &mut JsContext<'_>, features: &[String]) -> JsResult<ObjId> {
+pub(crate) fn build_features_set<'a>(cx: &mut JsContext<'_>, class: HostClass, features: impl Iterator<Item = &'a str>) -> JsResult<ObjId> {
     let set_add = with_state(cx, |_, s| Ok(s.intrinsics.set_add))?;
     let set_obj = cx.vm.alloc_set(Some(cx.vm.realm.collection_protos[1]));
     cx.root(JsValue::from_obj(set_obj));
@@ -267,84 +223,44 @@ pub(crate) fn build_features_set(cx: &mut JsContext<'_>, features: &[String]) ->
         cx.call(JsValue::from_obj(set_add), JsValue::from_obj(set_obj), &[s])?;
     }
     let wrapper = with_state(cx, |vm, s| {
-        let id = s.fresh_id();
-        Ok(s.alloc_host(vm, HostClass::GpuSupportedFeatures, id, vec![JsValue::from_obj(set_obj)]))
+        let (_, wrapper) = s.fresh_host(vm, class, vec![JsValue::from_obj(set_obj)]);
+        Ok(wrapper)
     })?;
     cx.root(JsValue::from_obj(wrapper));
     Ok(wrapper)
 }
 
-fn features_backing_set(cx: &mut JsContext<'_>, this: JsValue) -> JsResult<JsValue> {
+fn features_backing_set<const WGSL: bool>(cx: &mut JsContext<'_>, this: JsValue) -> JsResult<(JsValue, WebGpuIntrinsics)> {
     with_state(cx, |vm, s| {
-        s.receiver_id(vm, this, HostClass::GpuSupportedFeatures)?;
+        s.receiver_id(vm, this, if WGSL { HostClass::WgslLanguageFeatures } else { HostClass::GpuSupportedFeatures })?;
         let oid = this.as_obj().unwrap();
         match vm.host_internal(oid) {
-            Some(internal) => Ok(internal.first().copied().unwrap_or(JsValue::UNDEFINED)),
+            Some(internal) => Ok((internal.first().copied().unwrap_or(JsValue::UNDEFINED), s.intrinsics)),
             None => Err(vm.type_error("Invalid GPUSupportedFeatures")),
         }
     })
 }
 
-fn features_size(cx: &mut JsContext<'_>, this: JsValue, _: &[JsValue]) -> JsResult<JsValue> {
-    let set = features_backing_set(cx, this)?;
-    let getter = with_state(cx, |_, s| Ok(s.intrinsics.set_size_get))?;
-    cx.call(JsValue::from_obj(getter), set, &[])
+fn call_set<const WGSL: bool>(
+    cx: &mut JsContext<'_>, this: JsValue, args: &[JsValue], select: impl FnOnce(WebGpuIntrinsics) -> ObjId,
+) -> JsResult<JsValue> {
+    let (set, intrinsics) = features_backing_set::<WGSL>(cx, this)?;
+    cx.call(JsValue::from_obj(select(intrinsics)), set, args)
 }
 
-fn features_has(cx: &mut JsContext<'_>, this: JsValue, args: &[JsValue]) -> JsResult<JsValue> {
-    let set = features_backing_set(cx, this)?;
-    let f = with_state(cx, |_, s| Ok(s.intrinsics.set_has))?;
-    cx.call(JsValue::from_obj(f), set, &[arg(args, 0)])
-}
-
-fn features_keys(cx: &mut JsContext<'_>, this: JsValue, _: &[JsValue]) -> JsResult<JsValue> {
-    let set = features_backing_set(cx, this)?;
-    let f = with_state(cx, |_, s| Ok(s.intrinsics.set_keys))?;
-    cx.call(JsValue::from_obj(f), set, &[])
-}
-
-fn features_values(cx: &mut JsContext<'_>, this: JsValue, _: &[JsValue]) -> JsResult<JsValue> {
-    let set = features_backing_set(cx, this)?;
-    let f = with_state(cx, |_, s| Ok(s.intrinsics.set_values))?;
-    cx.call(JsValue::from_obj(f), set, &[])
-}
-
-fn features_entries(cx: &mut JsContext<'_>, this: JsValue, _: &[JsValue]) -> JsResult<JsValue> {
-    let set = features_backing_set(cx, this)?;
-    let f = with_state(cx, |_, s| Ok(s.intrinsics.set_entries))?;
-    cx.call(JsValue::from_obj(f), set, &[])
-}
-
-fn features_for_each(cx: &mut JsContext<'_>, this: JsValue, args: &[JsValue]) -> JsResult<JsValue> {
-    let set = features_backing_set(cx, this)?;
-    let f = with_state(cx, |_, s| Ok(s.intrinsics.set_for_each))?;
-    cx.call(JsValue::from_obj(f), set, args)
-}
-
-fn adapter_info_str(cx: &mut JsContext<'_>, this: JsValue, field: &str) -> JsResult<JsValue> {
-    with_state(cx, |vm, s| {
-        let id = s.receiver_id(vm, this, HostClass::GpuAdapterInfo)?;
-        let info = s.adapter_infos.get(&id).copied().unwrap_or_default();
-        let val = match field {
-            "vendor" => info.vendor,
-            "architecture" => info.architecture,
-            "device" => info.device,
-            "description" => info.description,
-            _ => "",
-        };
-        Ok(vm.new_string(val))
-    })
-}
-
-fn limits_get(cx: &mut JsContext<'_>, this: JsValue, name: &str) -> JsResult<JsValue> {
-    with_state(cx, |vm, s| {
-        let id = s.receiver_id(vm, this, HostClass::GpuSupportedLimits)?;
-        let lim = s
-            .limits_objects
-            .get(&id)
-            .copied()
-            .unwrap_or_else(|| ResolvedLimits::from_gpu_limits(GpuLimits::DEFAULT));
-        let v = lim.get_by_name(name).unwrap_or(0);
-        Ok(JsValue::number(v as f64))
-    })
+fn features_for_each<const WGSL: bool>(cx: &mut JsContext<'_>, this: JsValue, args: &[JsValue]) -> JsResult<JsValue> {
+    let (set, _) = features_backing_set::<WGSL>(cx, this)?;
+    let callback = arg(args, 0);
+    if !cx.vm.is_callable(callback) { return Err(cx.vm.type_error("forEach expects a callback")); }
+    // The third argument must be the read-only wrapper. Forwarding to Set.forEach
+    // would hand the caller the mutable backing set.
+    let set = set.as_obj().unwrap();
+    let mut i = 0;
+    while let Some(&entry) = cx.vm.collection_entries(set).and_then(|entries| entries.get(i)) {
+        if let Some((value, _)) = entry {
+            cx.call(callback, arg(args, 1), &[value, value, this])?;
+        }
+        i += 1;
+    }
+    Ok(JsValue::UNDEFINED)
 }

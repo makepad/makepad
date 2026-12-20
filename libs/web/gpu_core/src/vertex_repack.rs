@@ -10,13 +10,12 @@
 use std::collections::HashMap;
 
 use makepad_hal::types::Id as HalId;
+use makepad_shader::shader_ir::IrScalar;
 use makepad_web_types::{
     GpuBufferId, GpuError, GpuVertexBufferLayout, GpuVertexFormat, GpuVertexStepMode,
 };
 
 use crate::buffer::{BoundVertexBuffer, BufferEntry};
-
-const MAX_CACHE_ENTRIES: usize = 256;
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct RepackAttribKey {
@@ -29,9 +28,10 @@ pub struct RepackAttribKey {
     pub step_mode: GpuVertexStepMode,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
 pub struct VaoRepackKey {
     pub pipeline_sig: u64,
+    pub float_inputs: u32,
     pub attribs: Vec<RepackAttribKey>,
     pub vertex_start: u32,
     pub vertex_count: u32,
@@ -71,14 +71,27 @@ pub struct CachedRepackEntry {
 #[derive(Default)]
 pub struct VaoRepackCache {
     entries: HashMap<VaoRepackKey, CachedRepackEntry>,
+    // Reuse the attribute and constant vectors across draw lookups.
+    lookup: VaoRepackKey,
     seq: u64,
+    /// The first `seq` of the pass being prepared: entries used since back its recorded draws.
+    pass_start: u64,
     pub hits: u64,
     pub misses: u64,
 }
 
 impl VaoRepackCache {
+    /// Entries kept across passes; one pass that draws more grows the cache until it is submitted.
+    pub const CAPACITY: usize = 256;
+
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Starts preparing a pass. Its draws record the HAL buffers of the entries they use, so
+    /// those entries are not evicted (and their buffers not destroyed) until the next pass.
+    pub fn begin_pass(&mut self) {
+        self.pass_start = self.seq + 1;
     }
 
     pub fn len(&self) -> usize {
@@ -96,6 +109,7 @@ impl VaoRepackCache {
     pub fn get_or_repack(
         &mut self,
         pipeline_sig: u64,
+        float_inputs: u32,
         layouts: &[GpuVertexBufferLayout],
         bound_vbs: &HashMap<u32, BoundVertexBuffer>,
         buffers: &HashMap<GpuBufferId, BufferEntry>,
@@ -105,28 +119,25 @@ impl VaoRepackCache {
         instance_start: u32,
         instance_count: u32,
     ) -> Result<(&mut CachedRepackEntry, Vec<HalId>), GpuError> {
-        let key = build_repack_key(
-            pipeline_sig,
-            layouts,
-            bound_vbs,
-            buffers,
-            constant_attribs,
-            vertex_start,
-            vertex_count,
-            instance_start,
-            instance_count,
-        )?;
+        let key = &mut self.lookup;
+        key.pipeline_sig = pipeline_sig;
+        key.float_inputs = float_inputs;
+        key.vertex_start = vertex_start;
+        key.vertex_count = vertex_count;
+        key.instance_start = instance_start;
+        key.instance_count = instance_count;
+        fill_repack_sources(key, layouts, bound_vbs, buffers, constant_attribs)?;
         self.seq += 1;
         let now = self.seq;
-        if self.entries.contains_key(&key) {
+        if self.entries.contains_key(key) {
             self.hits += 1;
-            let entry = self.entries.get_mut(&key).unwrap();
+            let entry = self.entries.get_mut(key).unwrap();
             entry.last_used = now;
             return Ok((entry, Vec::new()));
         }
         self.misses += 1;
         let output = repack_vertex_and_instance_streams(
-            layouts,
+            layouts, float_inputs,
             bound_vbs,
             buffers,
             constant_attribs,
@@ -136,33 +147,29 @@ impl VaoRepackCache {
             instance_count,
         )?;
         let mut evicted = Vec::new();
-        if self.entries.len() >= MAX_CACHE_ENTRIES {
-            if let Some(oldest_key) = self
+        while self.entries.len() >= Self::CAPACITY {
+            let pass_start = self.pass_start;
+            let Some(oldest_key) = self
                 .entries
                 .iter()
+                .filter(|(_, e)| e.last_used < pass_start)
                 .min_by_key(|(_, e)| e.last_used)
                 .map(|(k, _)| k.clone())
-            {
-                if let Some(old) = self.entries.remove(&oldest_key) {
-                    if let Some(id) = old.vb_hal_id {
-                        evicted.push(id);
-                    }
-                    if let Some(id) = old.inst_hal_id {
-                        evicted.push(id);
-                    }
-                }
+            else {
+                break;
+            };
+            if let Some(old) = self.entries.remove(&oldest_key) {
+                evicted.extend(old.vb_hal_id);
+                evicted.extend(old.inst_hal_id);
             }
         }
-        self.entries.insert(
-            key.clone(),
-            CachedRepackEntry {
-                output,
-                vb_hal_id: None,
-                inst_hal_id: None,
-                last_used: now,
-            },
-        );
-        Ok((self.entries.get_mut(&key).unwrap(), evicted))
+        let entry = self.entries.entry(key.clone()).or_insert(CachedRepackEntry {
+            output,
+            vb_hal_id: None,
+            inst_hal_id: None,
+            last_used: now,
+        });
+        Ok((entry, evicted))
     }
 
     /// Drains all cached HAL buffer IDs (for device teardown / reset).
@@ -192,7 +199,23 @@ pub fn build_repack_key(
     instance_start: u32,
     instance_count: u32,
 ) -> Result<VaoRepackKey, GpuError> {
-    let mut attribs = Vec::new();
+    let mut key = VaoRepackKey {
+        pipeline_sig, vertex_start, vertex_count, instance_start, instance_count, ..Default::default()
+    };
+    fill_repack_sources(&mut key, layouts, bound_vbs, buffers, constant_attribs)?;
+    Ok(key)
+}
+
+fn fill_repack_sources(
+    key: &mut VaoRepackKey,
+    layouts: &[GpuVertexBufferLayout],
+    bound_vbs: &HashMap<u32, BoundVertexBuffer>,
+    buffers: &HashMap<GpuBufferId, BufferEntry>,
+    constant_attribs: &HashMap<u32, [f32; 4]>,
+) -> Result<(), GpuError> {
+    let VaoRepackKey { attribs, constants, .. } = key;
+    attribs.clear();
+    constants.clear();
     for (slot_idx, layout) in layouts.iter().enumerate() {
         let bound = bound_vbs.get(&(slot_idx as u32));
         for attr in &layout.attributes {
@@ -210,6 +233,10 @@ pub fn build_repack_key(
                     step_mode: layout.step_mode,
                 });
             } else {
+                // Buffer-backed attributes never read the pass's constant at this location.
+                if let Some(value) = constant_attribs.get(&attr.shader_location) {
+                    constants.push((attr.shader_location, value.map(f32::to_bits)));
+                }
                 attribs.push(RepackAttribKey {
                     shader_location: attr.shader_location,
                     buffer_id: 0,
@@ -223,20 +250,20 @@ pub fn build_repack_key(
         }
     }
     attribs.sort_by_key(|a| a.shader_location);
-    let mut constants: Vec<(u32, [u32; 4])> = constant_attribs
-        .iter()
-        .map(|(&loc, vals)| (loc, vals.map(f32::to_bits)))
-        .collect();
     constants.sort_by_key(|(loc, _)| *loc);
-    Ok(VaoRepackKey {
-        pipeline_sig,
-        attribs,
-        vertex_start,
-        vertex_count,
-        instance_start,
-        instance_count,
-        constants,
-    })
+    Ok(())
+}
+
+/// The unpacked component type, before any WebGL integer-to-float conversion.
+pub(crate) const fn vertex_scalar(fmt: GpuVertexFormat) -> IrScalar {
+    use GpuVertexFormat::*;
+    match fmt {
+        Uint8 | Uint8x2 | Uint8x3 | Uint8x4 | Uint16 | Uint16x2 | Uint16x3 | Uint16x4
+        | Uint32 | Uint32x2 | Uint32x3 | Uint32x4 => IrScalar::U32,
+        Sint8 | Sint8x2 | Sint8x3 | Sint8x4 | Sint16 | Sint16x2 | Sint16x3 | Sint16x4
+        | Sint32 | Sint32x2 | Sint32x3 | Sint32x4 => IrScalar::I32,
+        _ => IrScalar::F32,
+    }
 }
 
 /// Number of 32-bit unpacked words emitted for a vertex attribute format.
@@ -250,11 +277,12 @@ pub const fn unpacked_word_count(fmt: GpuVertexFormat) -> u32 {
         Uint8x3 | Sint8x3 | Unorm8x3 | Snorm8x3 | Uint16x3 | Sint16x3 | Unorm16x3 | Snorm16x3
         | Float16x3 | Float32x3 | Uint32x3 | Sint32x3 => 3,
         Uint8x4 | Sint8x4 | Unorm8x4 | Snorm8x4 | Uint16x4 | Sint16x4 | Unorm16x4 | Snorm16x4
-        | Float16x4 | Float32x4 | Uint32x4 | Sint32x4 | Unorm10_10_10_2 => 4,
+        | Float16x4 | Float32x4 | Uint32x4 | Sint32x4 | Unorm10_10_10_2 | Snorm10_10_10_2 | Unorm8x4Bgra => 4,
     }
 }
 
 struct AttrSource<'a> {
+    cast_to_float: bool,
     location: u32,
     format: GpuVertexFormat,
     word_count: u32,
@@ -269,6 +297,7 @@ struct AttrSource<'a> {
 #[allow(clippy::too_many_arguments)]
 pub fn repack_vertex_and_instance_streams(
     layouts: &[GpuVertexBufferLayout],
+    float_inputs: u32,
     bound_vbs: &HashMap<u32, BoundVertexBuffer>,
     buffers: &HashMap<GpuBufferId, BufferEntry>,
     constant_attribs: &HashMap<u32, [f32; 4]>,
@@ -301,6 +330,7 @@ pub fn repack_vertex_and_instance_streams(
                 (None, 0)
             };
             let src = AttrSource {
+                cast_to_float: (1u32.checked_shl(attr.shader_location).unwrap_or(0) & float_inputs) != 0,
                 location: attr.shader_location,
                 format: attr.format,
                 word_count: unpacked_word_count(attr.format),
@@ -380,7 +410,19 @@ fn emit_attr_words(src: &AttrSource<'_>, elem: usize, out: &mut Vec<u32>) -> Res
     let slice = bytes
         .get(start..end)
         .ok_or_else(|| GpuError::Validation("vertex repack OOB slice".into()))?;
+    let first = out.len();
     unpack_format_to_words(src.format, slice, out);
+    if src.cast_to_float {
+        match vertex_scalar(src.format) {
+            IrScalar::U32 => {
+                for v in &mut out[first..] { *v = (*v as f32).to_bits(); }
+            }
+            IrScalar::I32 => {
+                for v in &mut out[first..] { *v = (*v as i32 as f32).to_bits(); }
+            }
+            _ => {}
+        }
+    }
     Ok(())
 }
 
@@ -475,6 +517,20 @@ pub fn unpack_format_to_words(fmt: GpuVertexFormat, b: &[u8], out: &mut Vec<u32>
             push_f32((((v >> 10) & 0x3ff) as f32) / 1023.0, out);
             push_f32((((v >> 20) & 0x3ff) as f32) / 1023.0, out);
             push_f32((((v >> 30) & 0x3) as f32) / 3.0, out);
+        }
+        Snorm10_10_10_2 => {
+            // each field sign-extended from its width, then scaled to [-1, 1]
+            let v = u32_at(0);
+            let field = |shift: u32, bits: u32| ((v << (32 - shift - bits)) as i32 >> (32 - bits)) as f32;
+            for (shift, bits) in [(0, 10), (10, 10), (20, 10), (30, 2)] {
+                let max = ((1 << (bits - 1)) - 1) as f32;
+                push_f32((field(shift, bits) / max).max(-1.0), out);
+            }
+        }
+        Unorm8x4Bgra => {
+            for x in [b[2], b[1], b[0], b[3]] {
+                push_f32((x as f32) / 255.0, out);
+            }
         }
     }
 }

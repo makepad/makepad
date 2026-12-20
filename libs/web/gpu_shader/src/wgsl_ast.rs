@@ -2,25 +2,73 @@
 
 //! AST definitions for WGSL 1.0 (Three.js `WebGPURenderer` TSL + compute shaders).
 
+use std::collections::HashSet;
+
+use makepad_shader::shader_ir::IrScalar;
+
 use crate::glsl_lex::Span;
+use crate::wgsl_check::{CheckedWgslStruct, WgslType};
 
 #[derive(Clone, Debug, Default)]
 pub struct WgslAst {
     pub enable_f16: bool,
+    /// `createShaderModule`: the overrides still take their values from a pipeline.
+    pub unspecialized: bool,
     pub aliases: Vec<WgslAlias>,
     pub structs: Vec<WgslStructDef>,
     pub consts: Vec<WgslConstDecl>,
     pub overrides: Vec<WgslOverrideDecl>,
     pub globals: Vec<WgslGlobalVar>,
     pub functions: Vec<WgslFnDecl>,
+    /// The conditions of the module-scope `const_assert`s.
+    pub asserts: Vec<WgslExpr>,
+    /// The calls whose derivatives a diagnostic lets every invocation reach or not.
+    pub unchecked: HashSet<Span>,
 }
+
+/// Integer byte operations shared by constant evaluation and shader lowering.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum Packed4x8 {
+    Pack { signed: bool, clamp: bool },
+    Unpack { signed: bool },
+    Dot { signed: bool },
+}
+
+impl Packed4x8 {
+    pub(crate) fn builtin(name: &str) -> Option<Self> {
+        Some(match name {
+            "pack4xI8" => Self::Pack { signed: true, clamp: false },
+            "pack4xU8" => Self::Pack { signed: false, clamp: false },
+            "pack4xI8Clamp" => Self::Pack { signed: true, clamp: true },
+            "pack4xU8Clamp" => Self::Pack { signed: false, clamp: true },
+            "unpack4xI8" => Self::Unpack { signed: true },
+            "unpack4xU8" => Self::Unpack { signed: false },
+            "dot4I8Packed" => Self::Dot { signed: true },
+            "dot4U8Packed" => Self::Dot { signed: false },
+            _ => return None,
+        })
+    }
+
+    pub(crate) fn arity(self) -> usize {
+        if matches!(self, Self::Dot { .. }) { 2 } else { 1 }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub enum WgslDepthMode { Less, Greater }
+
+/// The attributes that take one integer const-expression.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WgslIntAttr { Group, Binding, Location, Align, Size, Id }
 
 #[derive(Clone, Debug)]
 pub enum WgslAttr {
+    /// An integer attribute as parsed; the checker replaces it with one of the six below.
+    Int(WgslIntAttr, WgslExpr),
     Group(u32),
     Binding(u32),
     Location(u32),
-    Builtin(String),
+    Builtin(String, Option<WgslDepthMode>),
     Interpolate(String, Option<String>),
     Align(u32),
     Size(u32),
@@ -30,7 +78,18 @@ pub enum WgslAttr {
     Compute,
     WorkgroupSize(WgslExpr, Option<WgslExpr>, Option<WgslExpr>),
     Invariant,
-    Other(String),
+    MustUse,
+    /// The rule it controls and whether violations of that rule are errors.
+    Diagnostic(String, WgslSeverity),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WgslSeverity { Error, Warning, Info, Off }
+
+impl WgslAttr {
+    pub(crate) fn builtin_name(&self) -> Option<&str> {
+        if let Self::Builtin(name, _) = self { Some(name) } else { None }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -41,6 +100,14 @@ pub enum WgslAddrSpace {
     Uniform,
     Storage { read_write: bool },
     Handle,
+}
+
+/// How a shader may access a storage texture's texels.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WgslAccess {
+    Read,
+    Write,
+    ReadWrite,
 }
 
 #[derive(Clone, Debug)]
@@ -126,14 +193,74 @@ pub enum WgslTypeExpr {
     },
 }
 
+pub(super) fn scalar_type(name: &str) -> Option<WgslType> {
+    Some(WgslType::Scalar(match name {
+        "bool" => IrScalar::Bool,
+        "i32" => IrScalar::I32,
+        "u32" => IrScalar::U32,
+        "f32" => IrScalar::F32,
+        "f16" => IrScalar::F16,
+        _ => return None,
+    }))
+}
+
+pub(super) use crate::lex::{matrix_shape, vector_width};
+
+/// The predeclared aliases for vectors and matrices, such as vec3u and mat2x3h.
+pub(super) fn predeclared_alias(name: &str) -> Option<WgslType> {
+    let (&suffix, head) = name.as_bytes().split_last()?;
+    let elem = match suffix {
+        b'f' => IrScalar::F32,
+        b'h' => IrScalar::F16,
+        b'i' => IrScalar::I32,
+        b'u' => IrScalar::U32,
+        _ => return None,
+    };
+    if let Some(n) = vector_width(head) {
+        Some(WgslType::Vec(n, elem))
+    } else if matches!(elem, IrScalar::F16 | IrScalar::F32) {
+        let (c, r) = matrix_shape(head)?;
+        Some(WgslType::Mat(c, r, elem))
+    } else {
+        None
+    }
+}
+
+/// The type expression naming `ty`, when a variable can have that type.
+pub(crate) fn type_expr(ty: &WgslType, structs: &[CheckedWgslStruct]) -> Option<WgslTypeExpr> {
+    let scalar = |s: IrScalar| {
+        Some(WgslTypeExpr::Named(match s {
+            IrScalar::Bool => "bool",
+            IrScalar::I32 => "i32",
+            IrScalar::U32 => "u32",
+            IrScalar::F32 => "f32",
+            IrScalar::F16 => "f16",
+            _ => return None,
+        }.into()))
+    };
+    Some(match ty {
+        WgslType::Scalar(s) => scalar(*s)?,
+        WgslType::Vec(n, s) => WgslTypeExpr::Vec(*n, Box::new(scalar(*s)?)),
+        WgslType::Mat(c, r, s) => WgslTypeExpr::Mat(*c, *r, Box::new(scalar(*s)?)),
+        WgslType::Array(e, Some(n)) => {
+            let len = WgslExpr { kind: WgslExprKind::AbstractInt(i64::from(*n)), span: Span::default() };
+            WgslTypeExpr::Array(Box::new(type_expr(e, structs)?), Some(Box::new(len)))
+        }
+        WgslType::Struct(i) => WgslTypeExpr::Named(structs[*i].name.clone()),
+        _ => return None,
+    })
+}
+
 #[derive(Clone, Debug)]
 pub enum WgslStmt {
     Block(Vec<WgslStmt>),
     Let { name: String, ty: Option<WgslTypeExpr>, init: WgslExpr },
     Const { name: String, ty: Option<WgslTypeExpr>, init: WgslExpr },
-    Var { name: String, ty: Option<WgslTypeExpr>, init: Option<WgslExpr> },
+    /// `store`: the type it holds, once checked and when known.
+    Var { name: String, ty: Option<WgslTypeExpr>, init: Option<WgslExpr>, store: Option<WgslType> },
     Assign { lhs: WgslExpr, op: WgslAssignOp, rhs: WgslExpr },
     PhonyAssign(WgslExpr),
+    ConstAssert(WgslExpr),
     IncDec { target: WgslExpr, is_inc: bool },
     Expr(WgslExpr),
     If {
@@ -224,4 +351,19 @@ pub enum WgslExprKind {
     },
     Index(Box<WgslExpr>, Box<WgslExpr>),
     Field(Box<WgslExpr>, String),
+}
+
+/// The lanes a swizzle names: all of `xyzw` or all of `rgba`.
+pub(crate) fn swizzle_lanes(name: &str) -> Option<([u8; 4], u8)> {
+    let b = name.as_bytes();
+    if !(1..=4).contains(&b.len()) {
+        return None;
+    }
+    [b"xyzw", b"rgba"].into_iter().find_map(|set| {
+        let mut lanes = [0; 4];
+        for (lane, c) in lanes.iter_mut().zip(b) {
+            *lane = set.iter().position(|s| s == c)? as u8;
+        }
+        Some((lanes, b.len() as u8))
+    })
 }

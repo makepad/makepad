@@ -3,17 +3,17 @@
 //! Every site starts without camera and microphone: its first `getUserMedia` shows the prompt
 //! card, and only "Always allow" is remembered across runs (in the profile's
 //! `media_permissions.json`). "Allow once" lasts for the document; "Block" lasts until the browser
-//! quits or the person resets the site from the ⋮ menu. WebRTC follows the same grant: a site gets
-//! `RTCPeerConnection` once it holds a camera or microphone grant. Testing flags can turn WebRTC on
+//! quits or the person resets the site from the ⋮ menu. Receiving media and data channels do not open devices.
+//! Capture grants control access to devices and ICE address exposure. Testing flags can turn WebRTC on
 //! for every site, off entirely, or allow listed sites up front (never remembered).
 #![forbid(unsafe_code)]
 
 use crate::gpu_permissions::canonical_origin;
+use crate::persist::ProfileFile;
 use makepad_web_renderer::wt::rtc::{MediaDeviceKind, PermissionScope, RtcPolicyConfig, WebRtcPolicy};
-use makepad_web_renderer::wt::{PageCommand, WebAudioPermissionStore, WebAudioPolicy};
+use makepad_web_renderer::wt::{AiPermissionKind, AiPermissionPrompt, PageCommand, WebAudioPermissionStore, WebAudioPolicy};
 use std::collections::HashMap;
-use std::path::PathBuf;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 /// What the testing flags ask for camera, microphone and WebRTC.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -52,62 +52,89 @@ impl RtcFlags {
         parse_rtc_flags(&|name| std::env::var(name).ok(), &args)
     }
 
-    /// The runtime's WebRTC settings: off entirely, or on behind the per-site grant.
+    /// Allocate peer and transceiver budgets for this profile from available memory.
     pub fn rtc_config(&self) -> RtcPolicyConfig {
         let (enable_webrtc, webrtc_policy) = (self.webrtc != WebRtcPolicy::Disabled, self.webrtc);
-        RtcPolicyConfig { enable_webrtc, webrtc_policy, allow_loopback_ice: self.loopback_ice, ..RtcPolicyConfig::default() }
+        let bytes = makepad_widgets::makepad_platform::system_info::physical_memory_bytes().unwrap_or(4 << 30);
+        // Reserve one eighth for calls. A typical peer needs two 1080p NV12
+        // triple buffers plus an audio path and retransmission history.
+        let peers = (bytes / 8 / (24 << 20)).max(1) as usize;
+        let defaults = RtcPolicyConfig::default();
+        RtcPolicyConfig {
+            enable_webrtc, webrtc_policy, allow_loopback_ice: self.loopback_ice,
+            max_peer_connections: peers, max_transceivers_per_pc: defaults.max_transceivers_per_pc.max(peers * 2),
+            max_data_channels_per_pc: defaults.max_data_channels_per_pc.max(peers), ..defaults
+        }
     }
 }
 
 const KINDS: [(MediaDeviceKind, &str); 2] = [(MediaDeviceKind::VideoInput, "camera"), (MediaDeviceKind::AudioInput, "microphone")];
 
+// Only explicit user decisions survive a restart. In particular a flag must never
+// become permanent just because some unrelated site staged a save.
+#[derive(Clone, Copy, PartialEq)]
+enum Decision { Preset, Block, Remember }
+
+type Decisions = HashMap<(String, MediaDeviceKind), Decision>;
+
 /// The per-site camera and microphone decisions of one profile.
 pub struct MediaPermStore {
-    map: Mutex<HashMap<(String, MediaDeviceKind), PermissionScope>>,
+    map: Arc<Mutex<Decisions>>,
     /// Where "Always allow" is kept; `None` keeps nothing on disk.
-    path: Option<PathBuf>,
+    file: Option<Arc<ProfileFile>>,
 }
 
+fn lock(map: &Mutex<Decisions>) -> std::sync::MutexGuard<'_, Decisions> { map.lock().unwrap_or_else(|e| e.into_inner()) }
+
 impl MediaPermStore {
-    /// The store, with the remembered sites read from `path`.
-    pub fn load(path: Option<PathBuf>) -> Self {
+    /// The store, with the remembered sites read from `file`.
+    pub(crate) fn load(file: Option<Arc<ProfileFile>>) -> Self {
         let mut map = HashMap::new();
-        let text = path.as_ref().and_then(|p| std::fs::read(p).ok()).unwrap_or_default();
+        let text = file.as_ref().and_then(|f| std::fs::read(f.path()).ok()).unwrap_or_default();
         if let Ok(json) = makepad_strict_json::parse(&text) {
             for entry in json.get("allow").and_then(|a| a.as_arr()).unwrap_or(&[]) {
                 let origin = entry.get("origin").and_then(|o| o.as_str()).and_then(canonical_origin);
                 let name = entry.get("kind").and_then(|k| k.as_str());
                 if let (Some(origin), Some((kind, _))) = (origin, KINDS.iter().find(|k| Some(k.1) == name)) {
-                    map.insert((origin, *kind), PermissionScope::AllowOrigin);
+                    map.insert((origin, *kind), Decision::Remember);
                 }
             }
         }
-        Self { map: Mutex::new(map), path }
+        Self { map: Arc::new(Mutex::new(map)), file }
     }
 
-    fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<(String, MediaDeviceKind), PermissionScope>> {
-        self.map.lock().unwrap_or_else(|e| e.into_inner())
-    }
+    fn lock(&self) -> std::sync::MutexGuard<'_, Decisions> { lock(&self.map) }
 
     /// The remembered decision: `AllowOrigin`, `Denied` (blocked this run) or none (ask).
-    pub fn get(&self, origin: &str, kind: MediaDeviceKind) -> Option<PermissionScope> { self.lock().get(&(origin.to_string(), kind)).copied() }
+    pub fn get(&self, origin: &str, kind: MediaDeviceKind) -> Option<PermissionScope> {
+        self.lock().get(&(origin.to_string(), kind)).map(|d| match d {
+            Decision::Block => PermissionScope::Denied,
+            Decision::Remember | Decision::Preset => PermissionScope::AllowOrigin,
+        })
+    }
 
     /// Records a decision. `AllowOnce` belongs to the document and is never kept here.
     pub fn set(&self, origin: &str, kind: MediaDeviceKind, scope: PermissionScope) {
-        if scope == PermissionScope::AllowOnce { return; }
-        let was = self.lock().insert((origin.to_string(), kind), scope);
-        if was == Some(PermissionScope::AllowOrigin) || scope == PermissionScope::AllowOrigin { self.save(); }
+        let decision = match scope {
+            PermissionScope::AllowOnce => return,
+            PermissionScope::AllowOrigin if kind == MediaDeviceKind::Display => return,
+            PermissionScope::AllowOrigin => Decision::Remember,
+            PermissionScope::Denied => Decision::Block,
+        };
+        let was = self.lock().insert((origin.to_string(), kind), decision);
+        if was == Some(Decision::Remember) || decision == Decision::Remember { self.save(); }
     }
 
     /// Grants camera and microphone to `origin` for this run (the testing flags).
     pub fn preset(&self, origin: &str) {
-        KINDS.iter().for_each(|(kind, _)| { self.lock().insert((origin.to_string(), *kind), PermissionScope::AllowOrigin); });
+        let mut map = self.lock();
+        for (kind, _) in KINDS { map.entry((origin.to_string(), kind)).or_insert(Decision::Preset); }
     }
 
     /// Forgets every decision for `origin`, so its next request asks again; whether it had any.
     pub fn revoke_origin(&self, origin: &str) -> bool {
         let mut map = self.lock();
-        let (before, was_saved) = (map.len(), map.iter().any(|((o, _), s)| o == origin && *s == PermissionScope::AllowOrigin));
+        let (before, was_saved) = (map.len(), map.iter().any(|((o, _), s)| o == origin && *s == Decision::Remember));
         map.retain(|(o, _), _| o != origin);
         let any = map.len() != before;
         drop(map);
@@ -117,14 +144,14 @@ impl MediaPermStore {
 
     /// Forgets the decision for one kind, so the site's next request for it asks again.
     pub fn reset(&self, origin: &str, kind: MediaDeviceKind) {
-        if self.lock().remove(&(origin.to_string(), kind)) == Some(PermissionScope::AllowOrigin) { self.save(); }
+        if self.lock().remove(&(origin.to_string(), kind)) == Some(Decision::Remember) { self.save(); }
     }
 
     /// Forgets the blocks a dismissed prompt left for the kinds it asked about.
     pub fn forget_denied(&self, origin: &str, audio: bool, video: bool) {
         self.lock().retain(|(o, kind), scope| {
             let asked = (audio && *kind == MediaDeviceKind::AudioInput) || (video && *kind == MediaDeviceKind::VideoInput);
-            o != origin || !asked || *scope != PermissionScope::Denied
+            o != origin || !asked || *scope != Decision::Block
         });
     }
 
@@ -134,10 +161,10 @@ impl MediaPermStore {
     }
 
     /// The remembered sites as written to disk (only "Always allow").
-    pub fn to_json(&self) -> String {
+    fn to_json(map: &Mutex<Decisions>) -> String {
         let name = |kind| KINDS.iter().find(|k| k.0 == kind).map_or("", |k| k.1);
-        let mut rows: Vec<(String, &str)> = self.lock().iter()
-            .filter(|(_, s)| **s == PermissionScope::AllowOrigin).map(|((o, k), _)| (o.clone(), name(*k))).collect();
+        let mut rows: Vec<(String, &str)> = lock(map).iter()
+            .filter(|(_, s)| **s == Decision::Remember).map(|((o, k), _)| (o.clone(), name(*k))).collect();
         rows.sort();
         use makepad_strict_json::{obj, s, Value};
         let allow = rows.into_iter().map(|(o, k)| obj(vec![("origin", s(o)), ("kind", s(k))])).collect();
@@ -146,14 +173,12 @@ impl MediaPermStore {
         out
     }
 
+    /// Any thread may decide: what is written is the map as the writer finds it, so no older
+    /// decision lands over a newer one.
     fn save(&self) {
-        let Some(path) = &self.path else { return };
-        let json = self.to_json();
-        let _ = path.parent().map(std::fs::create_dir_all);
-        let tmp = path.with_extension("json.tmp");
-        if std::fs::write(&tmp, json).and_then(|_| std::fs::rename(&tmp, path)).is_err() {
-            makepad_widgets::log!("browser: the camera and microphone permissions could not be saved");
-        }
+        let Some(file) = &self.file else { return };
+        let map = self.map.clone();
+        file.stage(move || Self::to_json(&map));
     }
 }
 
@@ -244,6 +269,16 @@ impl MediaPrompt {
             .collect()
     }
 
+    /// The card as the page's accessibility tree and the AI tools hear of it: one notice for each
+    /// kind of device, always under the same id, so a later one takes the place of an earlier.
+    pub fn notices(&self) -> Vec<AiPermissionPrompt> {
+        [(1, self.video, AiPermissionKind::Camera), (2, self.audio, AiPermissionKind::Microphone)].into_iter()
+            .filter(|(_, asked, _)| *asked)
+            .map(|(prompt_id, _, kind)| AiPermissionPrompt {
+                prompt_id, origin: self.origin.clone(), message: format!("{} wants to use your {kind}", host(&self.origin)), kind,
+            }).collect()
+    }
+
     pub fn view(&self) -> MediaPromptView { MediaPromptView { origin: self.origin.clone(), audio: self.audio, video: self.video } }
 }
 
@@ -284,27 +319,37 @@ pub struct TabAudio {
     pub blocked: bool,
     /// The page makes sound now (a running context or a playing media element).
     pub audible: bool,
+    /// A realtime `AudioContext` of the page runs.
+    pub running: bool,
+    /// WebAudio is on for every site (the default or the testing flag), not by this site's grant.
+    pub by_default: bool,
 }
 
 impl TabAudio {
-    pub fn new(policy: WebAudioPolicy, allowed: bool, url: &str, muted: bool) -> Self {
+    pub fn new(policy: WebAudioPolicy, store: &WebAudioPermissionStore, url: &str, muted: bool) -> Self {
         let origin = canonical_origin(url).filter(|o| o.starts_with("http"));
         let toggleable = policy == WebAudioPolicy::PromptPerOrigin && origin.is_some();
+        let allowed = origin.as_deref().is_some_and(|origin| store.is_allowed(policy, origin));
         let web_audio = policy == WebAudioPolicy::AllowAll || (toggleable && allowed);
-        Self { origin: origin.unwrap_or_default(), web_audio, toggleable, muted, blocked: false, audible: false }
+        let by_default = policy == WebAudioPolicy::AllowAll || store.default_allow();
+        Self { origin: origin.unwrap_or_default(), web_audio, toggleable, muted, blocked: false, audible: false, running: false, by_default }
     }
 
     /// With what the page does with sound now.
     pub fn with_activity(mut self, activity: AudioActivity) -> Self {
         self.blocked = activity.blocked && self.toggleable && !self.web_audio;
         self.audible = activity.playing || activity.web_audio;
+        self.running = activity.web_audio;
         self
     }
 
-    /// The omnibox chip: "Muted" for a muted tab, "Audio on" while the site has WebAudio,
+    /// The omnibox chip: "Muted" for a muted tab, "Audio on" while the page runs WebAudio or its
+    /// site has it by its own grant (a page that never asks, like an error page, shows nothing),
     /// "Audio blocked" when the page tried WebAudio without it (a press allows it).
     pub fn chip(&self) -> Option<&'static str> {
-        if self.muted { Some("Muted") } else if self.web_audio { Some("Audio on") } else if self.blocked { Some("Audio blocked") } else { None }
+        if self.muted { Some("Muted") }
+        else if self.web_audio && (self.running || !self.by_default) { Some("Audio on") }
+        else if self.blocked { Some("Audio blocked") } else { None }
     }
 
     /// The tab strip's speaker: shown while the page makes sound, and for a muted tab.
@@ -331,27 +376,38 @@ mod tests {
 
     #[test]
     fn perm_store_defaults_deny_and_persists_allow_origin_only() {
-        let dir = std::env::temp_dir().join(format!("browser-media-perm-{}", std::process::id()));
-        let path = dir.join("media_permissions.json");
-        let _ = std::fs::remove_file(&path);
+        let on_disk = crate::persist::TestProfile::new("media-perm");
+        let path = on_disk.dir.join("media_permissions.json");
+        let load = |profile: &crate::persist::ProfileWriter| MediaPermStore::load(profile.file("media_permissions.json"));
+        let profile = on_disk.start();
         let (cam, mic) = (MediaDeviceKind::VideoInput, MediaDeviceKind::AudioInput);
-        let store = MediaPermStore::load(Some(path.clone()));
+        let store = load(&profile);
         assert_eq!(store.get("https://a.test", cam), None, "a new site has no grant: it must ask");
         store.set("https://a.test", cam, PermissionScope::AllowOnce);
         assert_eq!(store.get("https://a.test", cam), None, "allow-once is the document's, never the store's");
+        store.preset("https://preset.test");
         store.set("https://a.test", cam, PermissionScope::AllowOrigin);
         store.set("https://a.test", mic, PermissionScope::AllowOrigin);
         store.set("https://b.test", cam, PermissionScope::Denied);
         assert_eq!(store.get("https://b.test", cam), Some(PermissionScope::Denied), "a block holds for the run");
 
-        let reloaded = MediaPermStore::load(Some(path.clone()));
+        profile.finish();
+        let profile = on_disk.start();
+        let reloaded = load(&profile);
+        assert!(!reloaded.has_any("https://preset.test"), "a write for another origin cannot persist a preset");
         assert_eq!(reloaded.get("https://a.test", cam), Some(PermissionScope::AllowOrigin), "always-allow persists");
         assert_eq!(reloaded.get("https://b.test", cam), None, "a block is not written to disk");
         assert!(!std::fs::read_to_string(&path).unwrap().contains("b.test"));
 
         assert!(reloaded.revoke_origin("https://a.test") && !reloaded.has_any("https://a.test"), "revoke clears both kinds");
         assert!(!reloaded.revoke_origin("https://a.test"), "nothing left to revoke");
-        let after = MediaPermStore::load(Some(path.clone()));
+        reloaded.set("https://c.test", mic, PermissionScope::AllowOrigin);
+        reloaded.set("https://c.test", mic, PermissionScope::Denied);
+        reloaded.set("https://d.test", mic, PermissionScope::AllowOrigin);
+        profile.finish();
+        let after = load(&on_disk.start());
+        assert!(!after.has_any("https://c.test"), "a later save cannot resurrect a revoked grant");
+        assert_eq!(after.get("https://d.test", mic), Some(PermissionScope::AllowOrigin));
         assert_eq!((after.get("https://a.test", cam), after.get("https://a.test", mic)), (None, None), "revoke reaches the disk");
 
         // One card per tab and site; each waiting request gets the answer.
@@ -361,6 +417,9 @@ mod tests {
         let p = slot.clone().unwrap();
         assert_eq!((p.audio, p.video, p.request_ids.clone()), (true, true, vec![1, 2]), "same site merges");
         assert_eq!(p.view().title(), "a.test wants to use your camera and microphone");
+        let notices: Vec<_> = p.notices().into_iter().map(|n| (n.prompt_id, n.kind, n.message)).collect();
+        assert_eq!(notices, [(1, AiPermissionKind::Camera, "a.test wants to use your camera".to_string()),
+            (2, AiPermissionKind::Microphone, "a.test wants to use your microphone".to_string())]);
         assert_eq!(p.decisions(PromptChoice::Dismiss), vec![
             PageCommand::MediaPermissionDecision { request_id: 1, audio: PermissionScope::Denied, video: PermissionScope::Denied },
             PageCommand::MediaPermissionDecision { request_id: 2, audio: PermissionScope::Denied, video: PermissionScope::Denied },
@@ -379,14 +438,13 @@ mod tests {
         assert!(!off.rtc_config().enable_webrtc);
         let listed = flags(&[("MAKEPAD_BROWSER_RTC_ORIGINS", "HTTP://127.0.0.1:8080/x,null")], &["--allow-loopback-ice"]);
         assert_eq!((listed.origins, listed.loopback_ice), (vec!["http://127.0.0.1:8080".to_string()], true));
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn web_audio_chrome_toggle_and_tab_mute_contract() {
         let store = WebAudioPermissionStore::new();
         let policy = WebAudioPolicy::PromptPerOrigin;
-        let tab = |muted| TabAudio::new(policy, store.is_allowed(policy, "https://a.test"), "https://a.test/page", muted);
+        let tab = |muted| TabAudio::new(policy, &store, "https://a.test/page", muted);
         let off = tab(false);
         assert_eq!((off.chip(), off.speaker()), (None, false), "a site without WebAudio shows nothing");
         assert_eq!(off.web_audio_menu().as_deref(), Some("Enable WebAudio for a.test"));
@@ -409,11 +467,21 @@ mod tests {
         assert_eq!(muted.with_activity(AudioActivity { blocked: true, ..Default::default() }).chip(), Some("Muted"));
         store.revoke_origin("https://a.test");
         assert_eq!(tab(true).chip(), Some("Muted"), "a muted tab stays muted when its site loses WebAudio");
-        let local = TabAudio::new(policy, false, "data:text/html,x", false);
+        let local = TabAudio::new(policy, &store, "data:text/html,x", false);
         assert_eq!((local.web_audio_menu(), local.toggleable), (None, false), "an opaque origin offers no switch");
-        let all = TabAudio::new(WebAudioPolicy::AllowAll, false, "https://a.test/", false);
-        assert_eq!((all.chip(), all.web_audio_menu()), (Some("Audio on"), None), "the testing flag allows every site");
-        let disabled = TabAudio::new(WebAudioPolicy::Disabled, true, "https://a.test/", false);
+        let running = AudioActivity { web_audio: true, ..Default::default() };
+        let all = TabAudio::new(WebAudioPolicy::AllowAll, &store, "https://a.test/", false);
+        assert_eq!((all.chip(), all.web_audio_menu()), (None, None), "the testing flag allows every site, so only a page using it shows");
+        assert_eq!(all.with_activity(running).chip(), Some("Audio on"));
+        store.allow_origin("https://a.test".into());
+        let disabled = TabAudio::new(WebAudioPolicy::Disabled, &store, "https://a.test/", false);
         assert_eq!((disabled.chip(), disabled.web_audio_menu()), (None, None), "audio disabled: nothing to switch");
+        // The shipping default: WebAudio on for every site, so a page that never asks for it
+        // (an error page, a plain document) shows no chip; one that runs it can switch it off.
+        store.set_default_allow(true);
+        let quiet = TabAudio::new(policy, &store, "https://b.test/missing", false);
+        assert_eq!((quiet.chip(), quiet.web_audio_menu().as_deref()), (None, Some("Disable WebAudio for b.test")));
+        assert_eq!(quiet.clone().with_activity(AudioActivity { playing: true, ..Default::default() }).chip(), None, "a <video> is no WebAudio");
+        assert_eq!(quiet.with_activity(running).chip(), Some("Audio on"), "a running AudioContext shows its switch");
     }
 }

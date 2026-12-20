@@ -12,7 +12,7 @@
 //! Cost: a request, a release and a grant are one registry lock and a walk of that origin's
 //! queue; a turn with nothing granted costs one locked look.
 use crate::fetch_js::Capability;
-use crate::js_host::{accessor, arg, internal, method, own, prop, with_host, HostClass, WebHost};
+use crate::js_host::{accessor, arg, internal, method, own, prop, host_parts, with_host, HostClass, WebHost};
 use crate::messaging_js::{define_interface, dyn_id, illegal};
 use crate::session::{Events, PageSession};
 use crate::WakeFn;
@@ -205,7 +205,8 @@ pub(crate) fn secure_context(h: &WebHost) -> bool {
     }
 }
 
-pub(crate) fn is_opaque(h: &WebHost) -> bool { matches!(h.page.origin, Origin::Opaque(_)) }
+/// Whether the document of the current realm has an opaque origin.
+pub(crate) fn is_opaque(vm: &Vm, h: &WebHost) -> bool { matches!(crate::frames_nav::realm_origin(vm, h), Origin::Opaque(_)) }
 
 /// `target` with `args` bound in front of the call's own (`Function.prototype.bind`).
 pub(crate) fn bound(vm: &mut Vm, target: ObjId, args: Vec<JsValue>) -> JsValue {
@@ -215,14 +216,13 @@ pub(crate) fn bound(vm: &mut Vm, target: ObjId, args: Vec<JsValue>) -> JsValue {
 
 /// `Promise.resolve(value).then(ok, err)` with the realm's own intrinsics.
 pub(crate) fn when_settled(cx: &mut JsContext, value: JsValue, ok: JsValue, err: JsValue) -> JsResult<()> {
-    let mark = cx.root_mark();
-    for v in [value, ok, err] { cx.root(v); }
-    let cap = Capability::new(cx)?;
-    let promise = cap.settle(cx, Ok(value))?;
-    let then = own(cx.vm, cx.vm.realm.promise_proto, "then");
-    let r = cx.call(then, promise, &[ok, err]).map(|_| ());
-    cx.root_reset(mark);
-    r
+    cx.with_temp_roots(|cx| {
+        cx.root(ok);
+        cx.root(err);
+        let promise = Capability::from_result(cx, Ok(value))?;
+        let then = own(cx.vm, cx.vm.realm.promise_proto, "then");
+        cx.call(then, promise, &[ok, err]).map(|_| ())
+    })
 }
 
 pub(crate) fn dom_error(cx: &mut JsContext, name: &str, message: &str) -> JsException {
@@ -237,6 +237,7 @@ pub(crate) fn native(vm: &mut Vm, name: &str, len: u16, f: makepad_js::NativeCal
 // ----- the per-realm binding -----
 
 struct LockReq {
+    origin: String,
     name: String,
     mode: LockMode,
     callback: ObjId,
@@ -250,9 +251,7 @@ struct LockReq {
 pub(crate) struct LocksState {
     registry: Option<Arc<LockRegistry>>,
     client: u64,
-    origin: String,
     class: Option<HostClassId>,
-    proto: Option<ObjId>,
     /// `settled(req, ok, value)` and `aborted(req)`, the targets of the bound continuations.
     settled_fn: Option<ObjId>,
     aborted_fn: Option<ObjId>,
@@ -267,7 +266,7 @@ impl LocksState {
     pub(crate) fn finalize_object(&mut self, _: HostClassId, _: u64) {}
 
     pub(crate) fn mark_roots(&mut self, tr: &mut GcTracer<'_>) {
-        for o in [self.proto, self.settled_fn, self.aborted_fn].into_iter().flatten() { tr.mark_obj(o); }
+        for o in [self.settled_fn, self.aborted_fn].into_iter().flatten() { tr.mark_obj(o); }
         for r in self.reqs.values() {
             tr.mark_obj(r.callback);
             r.cap.trace(tr);
@@ -294,14 +293,12 @@ pub(crate) fn install(vm: &mut Vm, h: &mut WebHost, registry: Arc<LockRegistry>)
     let st = &mut h.sub.locks;
     st.client = registry.register(h.config.wake.clone());
     st.registry = Some(registry);
-    st.origin = h.page.origin.to_string();
-    st.class = Some(WebHost::register_dynamic_class(vm, "Lock"));
+    st.class = Some(vm.register_host_class("Lock"));
     st.settled_fn = Some(native(vm, "", 3, lock_settled));
     st.aborted_fn = Some(native(vm, "", 1, lock_aborted));
     let lock = define_interface(vm, h, "Lock", "", illegal);
     accessor(vm, lock, "name", Some(|cx, t, _| lock_field(cx, t, 0)), None);
     accessor(vm, lock, "mode", Some(|cx, t, _| lock_field(cx, t, 1)), None);
-    h.sub.locks.proto = Some(lock);
     let mgr = define_interface(vm, h, "LockManager", "", illegal);
     method(vm, mgr, "request", 2, request);
     method(vm, mgr, "query", 0, query);
@@ -310,11 +307,10 @@ pub(crate) fn install(vm: &mut Vm, h: &mut WebHost, registry: Arc<LockRegistry>)
 }
 
 fn lock_field(cx: &mut JsContext, t: JsValue, slot: usize) -> JsResult<JsValue> {
-    with_host(cx, |vm, h| {
-        let class = h.sub.locks.class.unwrap_or(HostClassId(u32::MAX));
-        dyn_id(vm, t, class).ok_or_else(|| vm.type_error("Illegal invocation"))?;
-        Ok(internal(vm, t, slot))
-    })
+    let (vm, h) = host_parts(cx)?;
+    let class = h.sub.locks.class.unwrap_or(crate::js_host::NO_CLASS);
+    dyn_id(vm, t, class).ok_or_else(|| vm.type_error("Illegal invocation"))?;
+    Ok(internal(vm, t, slot))
 }
 
 pub(crate) fn bool_opt(cx: &mut JsContext, opts: JsValue, key: &str) -> JsResult<bool> {
@@ -325,11 +321,7 @@ pub(crate) fn bool_opt(cx: &mut JsContext, opts: JsValue, key: &str) -> JsResult
 
 /// `navigator.locks.request(name, [options], callback)`.
 fn request(cx: &mut JsContext, _: JsValue, a: &[JsValue]) -> JsResult<JsValue> {
-    let cap = Capability::new(cx)?;
-    match request_inner(cx, a, cap) {
-        Ok(()) => Ok(JsValue::from_obj(cap.promise())),
-        Err(e) => cap.settle(cx, Err(e)),
-    }
+    Capability::start(cx, |cx, cap| request_inner(cx, a, cap))
 }
 
 fn request_inner(cx: &mut JsContext, a: &[JsValue], cap: Capability) -> JsResult<()> {
@@ -352,7 +344,7 @@ fn request_inner(cx: &mut JsContext, a: &[JsValue], cap: Capability) -> JsResult
     if !signal.is_undefined() && !with_host(cx, |vm, h| Ok(h.try_id(vm, signal, HostClass::AbortSignal).is_some()))? {
         return Err(cx.vm.type_error("LockManager.request: 'signal' is not an AbortSignal"));
     }
-    if with_host(cx, |_, h| Ok(is_opaque(h)))? {
+    if with_host(cx, |vm, h| Ok(is_opaque(vm, h)))? {
         return Err(dom_error(cx, "SecurityError", "Web Locks are not available in an opaque origin"));
     }
     let bad = if name.starts_with('-') { Some("Lock names starting with '-' are reserved") }
@@ -368,11 +360,12 @@ fn request_inner(cx: &mut JsContext, a: &[JsValue], cap: Capability) -> JsResult
     }
     let callback_obj = callback.as_obj().expect("callable");
     let req = with_host(cx, |vm, h| {
+        let origin = crate::frames_nav::realm_origin(vm, h).to_string();
         let st = &mut h.sub.locks;
         let Some(registry) = st.registry.clone() else { return Err(h.dom_exception(vm, "InvalidStateError", "The document is not active")) };
-        let req = registry.request(st.client, &st.origin, &name, mode, if_available, steal);
+        let req = registry.request(st.client, &origin, &name, mode, if_available, steal);
         match req {
-            Some(req) => { st.reqs.insert(req, LockReq { name, mode, callback: callback_obj, cap, signal, lock: None }); }
+            Some(req) => { st.reqs.insert(req, LockReq { origin, name, mode, callback: callback_obj, cap, signal, lock: None }); }
             None => st.unavailable.push((callback_obj, cap)),
         }
         Ok(req.map(|req| (req, st.aborted_fn)))
@@ -392,8 +385,8 @@ fn lock_aborted(cx: &mut JsContext, _: JsValue, a: &[JsValue]) -> JsResult<JsVal
     let req = arg(a, 0).as_number().unwrap_or(0.) as u64;
     let dropped = with_host(cx, |_, h| {
         let st = &mut h.sub.locks;
-        let waiting = st.reqs.get(&req).is_some_and(|r| r.lock.is_none());
-        let removed = waiting && st.registry.as_ref().is_some_and(|reg| reg.abort(&st.origin, req));
+        let waiting = st.reqs.get(&req).filter(|r| r.lock.is_none());
+        let removed = waiting.zip(st.registry.as_ref()).is_some_and(|(r, reg)| reg.abort(&r.origin, req));
         Ok(if removed { st.reqs.remove(&req).map(|r| (r.cap, r.signal)) } else { None })
     })?;
     if let Some((cap, signal)) = dropped {
@@ -411,7 +404,7 @@ fn lock_settled(cx: &mut JsContext, _: JsValue, a: &[JsValue]) -> JsResult<JsVal
     let cap = with_host(cx, |_, h| {
         let st = &mut h.sub.locks;
         let r = st.reqs.remove(&req);
-        if r.is_some() { if let Some(reg) = &st.registry { reg.release(&st.origin, req); } }
+        if let Some((r, reg)) = r.as_ref().zip(st.registry.as_ref()) { reg.release(&r.origin, req); }
         Ok(r.map(|r| r.cap))
     })?;
     if let Some(cap) = cap { cap.settle(cx, if ok { Ok(value) } else { Err(JsException::Thrown(value)) })?; }
@@ -420,11 +413,11 @@ fn lock_settled(cx: &mut JsContext, _: JsValue, a: &[JsValue]) -> JsResult<JsVal
 
 /// `navigator.locks.query()`.
 fn query(cx: &mut JsContext, _: JsValue, _: &[JsValue]) -> JsResult<JsValue> {
-    let cap = Capability::new(cx)?;
-    let result = with_host(cx, |vm, h| {
-        if is_opaque(h) { return Err(h.dom_exception(vm, "SecurityError", "Web Locks are not available in an opaque origin")); }
-        let st = &h.sub.locks;
-        let (held, pending) = st.registry.as_ref().map(|r| r.query(&st.origin)).unwrap_or_default();
+    Capability::run(cx, |cx| {
+        let (vm, h) = host_parts(cx)?;
+        if is_opaque(vm, h) { return Err(h.dom_exception(vm, "SecurityError", "Web Locks are not available in an opaque origin")); }
+        let origin = crate::frames_nav::realm_origin(vm, h).to_string();
+        let (held, pending) = h.sub.locks.registry.as_ref().map(|r| r.query(&origin)).unwrap_or_default();
         let out = vm.new_object();
         vm.temp_roots.push(JsValue::from_obj(out));
         for (key, list) in [("held", held), ("pending", pending)] {
@@ -444,8 +437,7 @@ fn query(cx: &mut JsContext, _: JsValue, _: &[JsValue]) -> JsResult<JsValue> {
         }
         vm.temp_roots.pop();
         Ok(JsValue::from_obj(out))
-    });
-    cap.settle(cx, result)
+    })
 }
 
 enum Task { Granted(u64), Stolen(u64), Null(ObjId, Capability) }
@@ -454,27 +446,44 @@ impl PageSession {
     /// The lane's turn: run the callbacks of granted requests, reject stolen ones, and answer
     /// `ifAvailable` requests that could not be granted.
     pub(crate) fn step_locks(&mut self, events: &mut Events) {
+        let Some(registry) = self.host.sub.locks.registry.clone() else { return };
+        // A frame's document that is gone holds no lock and waits for none.
+        let gone: Vec<u64> = self.host.sub.locks.reqs.iter()
+            .filter(|(_, r)| !self.host.frame_task_live(r.cap.owner())).map(|(&id, _)| id).collect();
         let st = &mut self.host.sub.locks;
-        let Some(registry) = st.registry.clone() else { return };
+        for id in gone {
+            let Some(r) = st.reqs.remove(&id) else { continue };
+            if !registry.abort(&r.origin, id) { registry.release(&r.origin, id); }
+        }
         let mut tasks: Vec<Task> = st.unavailable.drain(..).map(|(cb, cap)| Task::Null(cb, cap)).collect();
         for ev in registry.take_events(st.client) {
             tasks.push(match ev { LockEvent::Granted(r) => Task::Granted(r), LockEvent::Stolen(r) => Task::Stolen(r) });
         }
         if tasks.is_empty() { return; }
         for task in tasks {
-            self.set_fuel(self.config.turn_ops_budget);
-            let Some(js) = &mut self.js else { return };
-            let result = js.with_context(Some(&mut self.host), |cx| run_task(cx, task));
-            self.record_ops();
-            if let Err(e) = result { self.report_error(e); }
-            self.microtasks(events);
+            if !self.run_js_task(events, |cx| run_task(cx, task)) { return; }
         }
     }
 }
 
+/// Runs `task` in the window whose request it is about. The locks of a document that is gone are
+/// released, and its callbacks never run.
 fn run_task(cx: &mut JsContext, task: Task) -> JsResult<()> {
+    let owner = with_host(cx, |_, h| {
+        let st = &mut h.sub.locks;
+        let cap = match &task { Task::Null(_, cap) => Some(*cap), Task::Granted(r) | Task::Stolen(r) => st.reqs.get(r).map(|r| r.cap) };
+        // A request that was dropped meanwhile gave its lock back then.
+        let Some(owner) = cap.map(Capability::owner) else { return Ok(None) };
+        if h.frame_task_live(owner) { return Ok(Some(owner)); }
+        let st = &mut h.sub.locks;
+        if let Task::Granted(req) = task {
+            if let Some((r, reg)) = st.reqs.remove(&req).zip(st.registry.as_ref()) { reg.release(&r.origin, req); }
+        }
+        Ok(None)
+    })?;
+    let Some(owner) = owner else { return Ok(()) };
     let mark = cx.root_mark();
-    let r = run_task_inner(cx, task);
+    let r = crate::frames::with_frame(cx, Some(owner.frame), |cx| run_task_inner(cx, task));
     cx.root_reset(mark);
     r
 }
@@ -496,13 +505,9 @@ fn run_task_inner(cx: &mut JsContext, task: Task) -> JsResult<()> {
         }
         Task::Granted(req) => {
             let granted = with_host(cx, |vm, h| {
+                let proto = h.proto(vm, "Lock");
                 let st = &mut h.sub.locks;
-                let (Some(class), Some(proto)) = (st.class, st.proto) else { return Ok(None) };
-                let Some(r) = st.reqs.get_mut(&req) else {
-                    // Dropped meanwhile (the realm is going away): never keep a lock nobody runs.
-                    if let Some(reg) = &st.registry { reg.release(&st.origin, req); }
-                    return Ok(None);
-                };
+                let Some((class, r)) = st.class.zip(st.reqs.get_mut(&req)) else { return Ok(None) };
                 let (n, m) = (vm.new_string(&r.name), vm.new_string(r.mode.as_str()));
                 let lock = vm.alloc_host_object(Some(proto), class, req, vec![n, m]);
                 r.lock = Some(lock);

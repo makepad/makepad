@@ -203,7 +203,7 @@ pub(crate) fn aligned_offsets(align: Align, room: f32, count: usize, safe: bool)
     }
 }
 
-#[derive(Clone)]
+#[derive(Clone, PartialEq)]
 pub(crate) struct Positions {
     pub spacing: f32,
     pub start: Vec<f32>,

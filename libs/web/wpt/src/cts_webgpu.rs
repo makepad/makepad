@@ -30,6 +30,36 @@ pub const DONE_PREFIX: &str = "__CTS_WEBGPU_DONE__:";
 pub const ERROR_PREFIX: &str = "__CTS_WEBGPU_ERROR__:";
 /// Where the harness page is served.
 pub const HARNESS_PATH: &str = "__cts_web/webgpu.html";
+/// The JS op budget WebGPU CTS pages get unless `--ops-budget` names one. The CTS parameterizes
+/// and checks its cases in page JavaScript (case caches, expectation tables, readback compares),
+/// far past what a web page needs; the wall-clock `--timeout-ms` (whose watchdog interrupts a
+/// runaway script) still bounds every page.
+pub const DEFAULT_WEBGPU_JS_OPS_BUDGET: u64 = 10_000_000_000;
+/// The microtasks one checkpoint of a WebGPU CTS page may run. The harness awaits every case and
+/// each of its subcases in one promise chain, so a file whose GPU work settles at once (most
+/// validation files) runs all of it in a single checkpoint: the runtime's default (4096) stops
+/// those files before their first case is recorded. The op budget and the wall-clock watchdog
+/// still bound the chain.
+pub const DEFAULT_WEBGPU_MICROTASKS_PER_TURN: usize = 1 << 24;
+/// The live GPU contexts one WebGPU CTS page may hold. Limit and lifetime cases request a device per
+/// subcase and destroy them only when the case ends, while the device pool keeps its shared device:
+/// under the browser's per-origin cap (4) the oldest live device, the pool's, is lost mid-case.
+pub const DEFAULT_WEBGPU_CONTEXTS_PER_ORIGIN: u32 = 64;
+/// The longest failure log a subcase keeps in the report (the rest is cut).
+const MAX_SUBTEST_MESSAGE_BYTES: usize = 16 << 10;
+
+/// `config` with the WebGPU suite's JS op budget, microtask cap and per-origin context cap, unless
+/// it already names them. Every worker's pages share the GPU service and the server origin, so
+/// the context cap grows with the worker count: one worker's devices never evict another's.
+pub fn webgpu_run_config(config: &CtsRunConfig) -> CtsRunConfig {
+    let contexts = DEFAULT_WEBGPU_CONTEXTS_PER_ORIGIN.saturating_mul(config.threads.max(1) as u32);
+    CtsRunConfig {
+        js_ops_budget: Some(config.js_ops_budget.unwrap_or(DEFAULT_WEBGPU_JS_OPS_BUDGET)),
+        js_microtasks_per_turn: Some(config.js_microtasks_per_turn.unwrap_or(DEFAULT_WEBGPU_MICROTASKS_PER_TURN)),
+        gpu_contexts_per_origin: Some(config.gpu_contexts_per_origin.unwrap_or(contexts)),
+        ..config.clone()
+    }
+}
 
 /// The harness page for a CTS whose `out/` directory is served at `base` (`/out`).
 pub fn harness_html(base: &str) -> String {
@@ -162,7 +192,12 @@ pub fn verdict(lines: &[&str], end: DriveEnd) -> CtsVerdict {
             if !names.insert(name.clone()) && duplicate.is_none() {
                 duplicate = Some(name.clone());
             }
-            subtests.push(CtsSubtest { name, status, message: (!logs.is_empty()).then(|| logs.join("\n")) });
+            let message = (!logs.is_empty()).then(|| {
+                let mut m = logs.join("\n");
+                m.truncate((0..=MAX_SUBTEST_MESSAGE_BYTES.min(m.len())).rev().find(|&i| m.is_char_boundary(i)).unwrap_or(0));
+                m
+            });
+            subtests.push(CtsSubtest { name, status, message });
         } else if let Some(rest) = line.strip_prefix(DONE_PREFIX) {
             match parse_json(rest).and_then(|j| j.get("count").and_then(Json::as_f64)).filter(|n| *n >= 0.0 && n.fract() == 0.0) {
                 Some(n) => done.push(n as usize),
@@ -226,15 +261,18 @@ pub fn run_case(s: &mut CtsSession, case: &CtsCase, deadline: Instant, idle_grac
                 || l.strip_prefix(ERROR_PREFIX).is_some_and(|j| j.contains("\"kind\":\"fatal\""))
         })
     });
-    if let Some(why) = s.crashed() {
-        return CtsVerdict::new(CtsOutcome::Error, format!("page crashed: {why}"));
-    }
-    if let Some(why) = s.script_aborted() {
-        return CtsVerdict::new(CtsOutcome::Error, format!("the runtime stopped a script: {why}"));
-    }
+    // The watchdog stops a script that runs past the deadline through the same path as a spent
+    // budget: that is the deadline (a timeout with the cases recorded so far), not an error.
+    let interrupted = s.interrupted();
     let lines: Vec<&str> = s.console.iter().map(|(_, l)| l.as_str()).collect();
-    let mut v = verdict(&lines, end);
-    if v.outcome == CtsOutcome::Timeout {
+    let mut v = verdict(&lines, if interrupted { DriveEnd::Deadline } else { end });
+    // A crash or a script the runtime stopped is an error; the cases recorded before it stay.
+    let stopped = s.crashed().map(|why| format!("page crashed: {why}"))
+        .or_else(|| s.script_aborted().filter(|_| !interrupted).map(|why| format!("the runtime stopped a script: {why}")));
+    if let Some(why) = stopped {
+        v.outcome = CtsOutcome::Error;
+        v.detail = why;
+    } else if v.outcome == CtsOutcome::Timeout {
         let errors = s.console_errors(3);
         let console = if errors.is_empty() { String::new() } else { format!("; console: {}", errors.join(" | ")) };
         v.detail = format!("{}{console}; pending: {}", v.detail, s.pending_at_end);
@@ -245,9 +283,10 @@ pub fn run_case(s: &mut CtsSession, case: &CtsCase, deadline: Instant, idle_grac
 /// Runs `queries` on a server for `root` (with the harness page) and scores them.
 pub fn run_queries(queries: &[String], root: Option<PathBuf>, base: &str, mut files: VirtualFiles, config: &CtsRunConfig) -> Result<CtsReport, String> {
     files.insert(HARNESS_PATH.into(), (harness_html(base).into_bytes(), content_type(HARNESS_PATH).to_owned()));
-    let serve = CtsServeConfig { root, files, html_prelude: None, substitute: false };
+    let serve = CtsServeConfig { root, files, html_prelude: None, wptserve: false };
+    let config = webgpu_run_config(config);
     let grace = config.idle_grace;
-    run_suite("webgpu", &cases(queries), serve, config, &|s, case, deadline| run_case(s, case, deadline, grace))
+    run_suite("webgpu", &cases(queries), serve, &config, &|s, case, deadline| run_case(s, case, deadline, grace))
 }
 
 /// Where the CTS build under `root` (canonical) keeps `<suite>/listing.js`, as `(served path,
@@ -386,6 +425,75 @@ export class DefaultTestFileLoader {
         assert!(report.results[5].detail.contains("bad query"), "{}", report.results[5].detail);
         assert!(run_queries(&[], None, "/out", fake_cts(), &config).is_err(), "an empty selection is an error, not a clean run");
         assert_eq!(report.dirs.iter().map(|d| d.dir.as_str()).collect::<Vec<_>>(), ["other:api", "webgpu:api", "webgpu:api,deep", "webgpu:shader"]);
+    }
+
+    #[test]
+    fn webgpu_raises_the_js_budgets_and_other_suites_keep_theirs() {
+        use crate::cts_web_core::{headless_runtime_config, SilentAudioSink};
+        let base = CtsRunConfig { threads: 1, ..Default::default() };
+        assert_eq!((base.js_ops_budget, base.js_microtasks_per_turn, base.js_jit), (None, None, false));
+        let webgpu = webgpu_run_config(&base);
+        assert_eq!(webgpu.js_ops_budget, Some(DEFAULT_WEBGPU_JS_OPS_BUDGET));
+        assert_eq!(webgpu.js_microtasks_per_turn, Some(DEFAULT_WEBGPU_MICROTASKS_PER_TURN));
+        assert_eq!((base.gpu_contexts_per_origin, webgpu.gpu_contexts_per_origin), (None, Some(DEFAULT_WEBGPU_CONTEXTS_PER_ORIGIN)));
+        let four = webgpu_run_config(&CtsRunConfig { threads: 4, ..Default::default() });
+        assert_eq!(four.gpu_contexts_per_origin, Some(4 * DEFAULT_WEBGPU_CONTEXTS_PER_ORIGIN), "workers share the origin's cap");
+        let explicit = CtsRunConfig { js_ops_budget: Some(7), ..Default::default() };
+        assert_eq!(webgpu_run_config(&explicit).js_ops_budget, Some(7), "--ops-budget wins over the suite default");
+        let audio = SilentAudioSink::default();
+        let rt = |run: &CtsRunConfig| {
+            let c = headless_runtime_config(None, None, &audio, run);
+            (c.script_ops_budget, c.turn_ops_budget, c.max_microtasks_per_turn)
+        };
+        let runtime_cap = makepad_web_runtime::RuntimeConfig::default().max_microtasks_per_turn;
+        assert_eq!(rt(&base), (500_000_000, 500_000_000, runtime_cap), "WebAudio and WebGL keep the runtime's caps");
+        assert_eq!(rt(&webgpu), (10_000_000_000, 10_000_000_000, 1 << 24));
+        let jit = |js_jit: bool| headless_runtime_config(None, None, &audio, &CtsRunConfig { js_jit, ..base.clone() }).jit_enabled;
+        assert_eq!((jit(false), jit(true)), (false, true), "--jit turns on the runtime's JIT");
+    }
+
+    /// A case whose subcases settle without a macrotask turn (a validation file) runs its whole
+    /// await chain in one microtask checkpoint: the WebGPU suite's cap lets it finish, a small
+    /// cap stops it as an exhausted budget.
+    #[test]
+    fn long_await_chains_finish_under_the_webgpu_caps() {
+        let mut files = fake_cts();
+        files.insert("out/common/internal/file_loader.js".into(), (r#"
+export class DefaultTestFileLoader {
+  async loadCases(q) {
+    return [{ query: { toString: () => q.s.replace('*', 'deep') }, async run(rec) {
+      for (let i = 0; i < 20000; i++) await null;
+      rec.res.status = 'pass';
+    } }];
+  }
+}"#.as_bytes().to_vec(), content_type("x.js").to_owned()));
+        let config = CtsRunConfig { threads: 1, timeout: Duration::from_secs(15), idle_grace: Duration::from_millis(300), ..Default::default() };
+        let queries = ["webgpu:api,deep:*".to_owned()];
+        let report = run_queries(&queries, None, "/out", files.clone(), &config).unwrap();
+        assert_eq!(report.results[0].outcome, CtsOutcome::Pass, "{report:#?}");
+        files.insert(HARNESS_PATH.into(), (harness_html("/out").into_bytes(), content_type(HARNESS_PATH).to_owned()));
+        let serve = CtsServeConfig { root: None, files, html_prelude: None, wptserve: false };
+        let grace = config.idle_grace;
+        let config = CtsRunConfig { js_microtasks_per_turn: Some(4_096), ..config };
+        let capped = run_suite("webgpu", &cases(&queries), serve, &config, &|s, case, deadline| run_case(s, case, deadline, grace)).unwrap();
+        assert_eq!(capped.results[0].outcome, CtsOutcome::Error, "{capped:#?}");
+        assert!(capped.results[0].detail.contains("microtasks in one checkpoint"), "{}", capped.results[0].detail);
+    }
+
+    #[test]
+    fn a_script_the_watchdog_stops_is_a_timeout() {
+        let mut files = fake_cts();
+        files.insert("out/common/internal/file_loader.js".into(), (r#"
+export class DefaultTestFileLoader {
+  async loadCases(q) {
+    return [{ query: { toString: () => q.s.replace('*', 'spin') }, async run(rec) { for (;;) {} } }];
+  }
+}"#.as_bytes().to_vec(), content_type("x.js").to_owned()));
+        let config = CtsRunConfig { threads: 1, timeout: Duration::from_millis(400), idle_grace: Duration::from_millis(300), ..Default::default() };
+        let report = run_queries(&["webgpu:api,spin:*".to_owned()], None, "/out", files, &config).unwrap();
+        let r = &report.results[0];
+        assert_eq!(r.outcome, CtsOutcome::Timeout, "{report:#?}");
+        assert!(!r.detail.contains("budget"), "a deadline stop is no budget error: {}", r.detail);
     }
 
     #[test]

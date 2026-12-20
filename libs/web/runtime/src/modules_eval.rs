@@ -23,8 +23,23 @@ impl PageSession {
         }
     }
 
-    /// Reserve each missing URL once, even when several roots share a frontier.
-    /// Submit after the walk so immediate worker failures cannot reenter it.
+    /// Reserves the `missing` modules of graph `id`, each once even when several roots share a
+    /// frontier. They are submitted after the walk, so immediate worker failures cannot reenter it.
+    fn reserve_modules(&mut self, doc: NodeId, id: u64, missing: Vec<(ModuleKey, Url)>, fetches: &mut Vec<ModuleFetch>) {
+        for (key, url) in missing {
+            let url_id = self.host.fresh_id();
+            let Some(mods) = doc_mods!(self.host, doc) else { return };
+            let Some(graph) = mods.graphs.get(&id) else { return };
+            let (credentials, blocks_load) = (graph.credentials, graph.target.node().is_some());
+            if mods.reserve(&key, url_id) {
+                mods.graph_by_fetch.insert(url_id, id);
+                fetches.push(ModuleFetch { id: url_id, url, credentials, blocks_load });
+            }
+        }
+    }
+
+    /// Moves the graphs on with what arrived. A graph follows each of its modules once as it
+    /// comes, and is walked as a whole when the last one is in.
     fn update_module_graphs(&mut self, doc: NodeId, events: &mut Events) -> Vec<ModuleFetch> {
         let mut fetches = Vec::new();
         let Some(mods) = doc_mods!(self.host, doc) else { return fetches };
@@ -34,37 +49,38 @@ impl PageSession {
         }
         mods.advancing = true;
         let nav = self.nav_id;
-        let (limit, max_depth) = (self.config.max_modules_per_document, self.config.max_module_graph_depth);
         loop {
             // A frame that navigated away took its map, and the fetches reserved in it, along.
             let Some(mods) = doc_mods!(self.host, doc) else { return Vec::new() };
             mods.advance_again = false;
+            for key in std::mem::take(&mut mods.arrived) {
+                let Some(mods) = doc_mods!(self.host, doc) else { return Vec::new() };
+                let waiting: Vec<_> = mods.graphs.iter_mut().filter_map(|(&id, g)| g.waits_for.remove(&key).then_some(id)).collect();
+                for id in waiting {
+                    let Some(mods) = doc_mods!(self.host, doc) else { return Vec::new() };
+                    let missing = mods.graphs.get_mut(&id).map(|g| g.follow(&key, &mods.entries)).unwrap_or_default();
+                    self.reserve_modules(doc, id, missing, &mut fetches);
+                }
+            }
+            let Some(mods) = doc_mods!(self.host, doc) else { return Vec::new() };
             let ids: Vec<_> = mods.graphs.keys().copied().collect();
             for id in ids {
                 if self.nav_id != nav { return Vec::new(); }
                 let Some(mods) = doc_mods!(self.host, doc) else { return Vec::new() };
                 let Some(graph) = mods.graphs.get(&id) else { continue };
                 if graph.ready_to_run { continue; }
-                let credentials = graph.credentials;
                 let target = graph.target;
-                let blocks_load = target.node().is_some();
                 let state = match &graph.error {
                     Some(e) => Err(e.clone()),
-                    None => mods.inspect(&graph.root_url, max_depth),
+                    None if !graph.waits_for.is_empty() => continue,
+                    None => mods.inspect(&graph.root_url),
                 };
                 let error = match state {
-                    Ok(GraphState::Loading(missing)) => {
-                        if missing.len() <= limit.saturating_sub(mods.entries.len()) {
-                            for (key, url) in missing {
-                                let url_id = self.host.fresh_id();
-                                let Some(mods) = doc_mods!(self.host, doc) else { return Vec::new() };
-                                if mods.reserve(&key, url_id, limit) == Ok(true) {
-                                    fetches.push(ModuleFetch { id: url_id, url, credentials, blocks_load });
-                                }
-                            }
-                            continue;
-                        }
-                        Some(LoadError::Message("Document module count limit exceeded".into()))
+                    Ok(GraphState::Loading { seen, waits_for, missing }) => {
+                        let graph = mods.graphs.get_mut(&id).unwrap();
+                        (graph.seen, graph.waits_for) = (seen, waits_for);
+                        self.reserve_modules(doc, id, missing, &mut fetches);
+                        continue;
                     }
                     Ok(GraphState::Ready(edges)) => {
                         let js = self.js.as_mut().unwrap();
@@ -110,23 +126,33 @@ impl PageSession {
     }
 
     /// Makes `to`'s realm (`None` = the page's) the running one and returns the one before.
-    /// The closures that the code of the realm being left (`None` = the page's) put on its
-    /// window are wrapped first, so they switch back when called from elsewhere.
-    fn module_realm(&mut self, to: Option<NodeId>, leaving: Option<NodeId>) -> Option<NodeId> {
+    fn module_realm(&mut self, to: Option<NodeId>) -> Option<NodeId> {
         let js = self.js.as_mut()?;
         js.with_context(Some(&mut self.host), |cx| {
-            let _ = crate::frames::wrap_frame_globals(cx, leaving);
             with_host(cx, |vm, h| Ok(crate::frames::switch_frame(vm, h, to)))
         }).ok().flatten()
     }
 
     pub(crate) fn run_graph(&mut self, id: u64, events: &mut Events) {
         let Some(doc) = self.host.modules_doc(|m| m.graphs.contains_key(&id)) else { return };
+        // HTML "execute the script element": a script moved out of its
+        // preparation-time document neither runs nor fires `load` or `error`.
+        let target = doc_mods!(self.host, doc).and_then(|m| m.graphs.get(&id)).map(|g| g.target);
+        if target.and_then(GraphTarget::node).is_some_and(|n| self.host.owner_document(n) != doc) {
+            if let Some(mods) = doc_mods!(self.host, doc) {
+                mods.graphs.remove(&id);
+                if matches!(target, Some(GraphTarget::DeferredScript { .. })) { mods.evaluating_defer = false; }
+            }
+            if doc != self.host.page.doc { self.host.actions.push(HostAction::ModuleFrameProgress(doc)); }
+            self.after_turn(events);
+            return;
+        }
         let frame = if doc == self.host.page.doc { None } else { self.host.frames.frame_of_doc(doc) };
         self.set_fuel(self.config.script_ops_budget);
+        if let Some(js) = &mut self.js { install_import_hook(js); }
         // A frame document's module links and runs in the frame's realm, and so do the
         // reactions its evaluation queues right away.
-        let prev = frame.map(|iframe| self.module_realm(Some(iframe), None));
+        let prev = frame.map(|iframe| self.module_realm(Some(iframe)));
         // Keep the graph (including its promise capability or DOM node) rooted
         // through Link, namespace creation and Evaluate, all of which may fail.
         let mods = doc_mods!(self.host, doc).expect("the graph's document");
@@ -138,25 +164,7 @@ impl PageSession {
             let root_url = mods.url_by_module.get(&root).map(ToString::to_string);
             let js = self.js.as_mut().unwrap();
             (|| -> JsResult<()> {
-                if let Err(e) = js.link_module(root, Some(&mut self.host)) {
-                    if let (JsException::Thrown(val), Some(u)) = (e, root_url.as_deref()) {
-                        let _ = js.with_context(None, |cx| {
-                            if let Some(obj) = val.as_obj() {
-                                let key = cx.vm.atoms.intern("message");
-                                if let Ok(cur) = cx.get_v(val, key) {
-                                    if let Ok(msg) = cx.to_string(cur) {
-                                        if !msg.contains(u) {
-                                            let tagged = cx.vm.new_string(&format!("{msg} ({u})"));
-                                            field(cx.vm, obj, "message", tagged);
-                                        }
-                                    }
-                                }
-                            }
-                            Ok(())
-                        });
-                    }
-                    return Err(e);
-                }
+                js.link_module(root, Some(&mut self.host))?;
                 match target {
                     GraphTarget::DynamicImport { cap } => {
                         let ns = js.module_namespace(root)?;
@@ -174,7 +182,7 @@ impl PageSession {
                 self.stats.js_ops = self.stats.js_ops.saturating_add(js.last_ops_used());
                 let promise = evaluation?;
                 let (yes, no) = js.with_context(Some(&mut self.host), |cx| with_host(cx, |vm, host| {
-                    let cb = *host.modules.settled_cb.get_or_insert_with(|| vm.new_native_fn("", 1, settled, false));
+                    let cb = *host.modules.settled_cb.get_or_insert_with(|| crate::frames::shared_native(vm, "", 1, settled));
                     let waiter = JsValue::number(id as f64);
                     Ok((bound(vm, cb, vec![waiter, JsValue::FALSE]), bound(vm, cb, vec![waiter, JsValue::TRUE])))
                 }))?;
@@ -186,7 +194,7 @@ impl PageSession {
         if let Err(error) = result { self.fail_graph(doc, id, target, error, events); }
         else if let Some(mods) = doc_mods!(self.host, doc) { mods.graphs.remove(&id); }
         self.microtasks(events);
-        if let Some(prev) = prev { self.module_realm(prev, frame); }
+        if let Some(prev) = prev { self.module_realm(prev); }
         // A failed frame module script settles nothing: its document moves on from here.
         if failed && frame.is_some() && target.node().is_some() { self.host.actions.push(HostAction::ModuleFrameProgress(doc)); }
         self.after_turn(events);
@@ -204,9 +212,8 @@ impl PageSession {
         let js = self.js.as_mut().unwrap();
         let result = js.with_context(Some(&mut self.host), |cx| {
             let e = error.exception(cx.vm);
-            let mark = cx.root_mark();
-            if let JsException::Thrown(v) = e { cx.root(v); }
-            let reported = (|| {
+            cx.with_temp_roots(|cx| {
+                if let JsException::Thrown(v) = e { cx.root(v); }
                 if let GraphTarget::DynamicImport { cap } = target {
                     cap.root(cx);
                     let rejection = match e {
@@ -227,9 +234,7 @@ impl PageSession {
                     JsException::Thrown(v) => report_throw(cx, v),
                     other => Err(other),
                 }
-            })();
-            cx.root_reset(mark);
-            reported
+            })
         });
         if let Err(e) = result { self.report_error(e); }
         if let Some(mods) = doc_mods!(self.host, doc) {
@@ -249,6 +254,8 @@ impl PageSession {
         let mods = &mut self.host.modules;
         mods.url_by_fetch.clear();
         mods.integrity_by_fetch.clear();
+        mods.graph_by_fetch.clear();
+        mods.arrived.clear();
         mods.entries.retain(|_, entry| !matches!(entry, ModuleEntry::Fetching));
         mods.script_waiters.clear();
         mods.evaluating_defer = false;
@@ -284,7 +291,8 @@ impl PageSession {
     }
 }
 
-pub(super) fn js_str_lit(s: &str) -> String {
+/// `s` as a JavaScript string literal that is JSON too.
+pub(crate) fn js_str_lit(s: &str) -> String {
     let mut out = String::with_capacity(s.len() + 2);
     out.push('"');
     for c in s.chars() {
@@ -293,9 +301,7 @@ pub(super) fn js_str_lit(s: &str) -> String {
             '"' => out.push_str("\\\""),
             '\n' => out.push_str("\\n"),
             '\r' => out.push_str("\\r"),
-            '\0' => out.push_str("\\0"),
-            '\u{2028}' => out.push_str("\\u2028"),
-            '\u{2029}' => out.push_str("\\u2029"),
+            '\0'..=' ' | '\u{2028}' | '\u{2029}' if c != ' ' => out.push_str(&format!("\\u{:04x}", u32::from(c))),
             c => out.push(c),
         }
     }

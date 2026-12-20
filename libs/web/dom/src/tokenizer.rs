@@ -8,11 +8,14 @@
 //! Character tokens leave as runs: a run of whitespace, a run of other
 //! characters, or a single NUL, which is what tree construction tells apart.
 
+mod input;
 mod states;
 
 use std::collections::VecDeque;
 
-use crate::entities::{c1_replacement, match_entity_prefix, MAX_ENTITY_NAME_LEN};
+use crate::markers::MarkerKind;
+
+use crate::entities::{c1_replacement, match_entity_prefix_bytes, MAX_ENTITY_NAME_LEN};
 
 /// A start or end tag token.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -140,7 +143,7 @@ enum CharRef {
     /// The `&` stands for itself.
     Literal,
     Named(&'static str),
-    Numeric(char),
+    Numeric,
 }
 
 fn is_ws(c: char) -> bool {
@@ -156,10 +159,36 @@ fn numeric_reference(code: u32) -> char {
     }
 }
 
+/// `?target data?` (the text of a `<?` construct up to its first `>`) as a
+/// processing instruction's target and data. `xml` and `xml-stylesheet`
+/// declarations stay comments.
+fn split_instruction(comment: &str) -> Option<(&str, &str)> {
+    let rest = comment.strip_prefix('?')?;
+    if !rest.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_') {
+        return None;
+    }
+    let end = rest.find(|c: char| is_ws(c) || c == '?').unwrap_or(rest.len());
+    let target = &rest[..end];
+    if target.eq_ignore_ascii_case("xml") || target.eq_ignore_ascii_case("xml-stylesheet")
+        || !target.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+    {
+        return None;
+    }
+    let data = rest[end..].trim_start_matches(is_ws);
+    Some((target, data.strip_suffix('?').unwrap_or(data)))
+}
+
 /// The tokenizer: an input stream and the state machine over it.
 #[derive(Debug)]
 pub struct Tokenizer {
-    input: Vec<char>,
+    /// Normalized UTF-8, addressed by byte offsets throughout.
+    input: String,
+    partial: [u8; 4],
+    partial_len: usize,
+    /// (base, accumulated value, in attribute) after the first digit.
+    numeric: Option<(u32, u32, bool)>,
+    /// Strip one leading BOM for documents, never for fragments.
+    pub(crate) strip_bom: bool,
     pos: usize,
     /// No more input will be fed.
     eof: bool,
@@ -180,6 +209,14 @@ pub struct Tokenizer {
     tag_is_end: bool,
     attr: Option<(String, String)>,
     comment: String,
+    /// The open bogus comment began with `<?`.
+    instruction_open: bool,
+    /// `(data, target)` of each comment token that is a processing instruction,
+    /// in emission order.
+    pub(crate) instructions: VecDeque<(String, String)>,
+    /// Read every `<?` construct with a target as a processing instruction;
+    /// otherwise only the markers, the rest staying bogus comments.
+    pub(crate) all_instructions: bool,
     doctype: Doctype,
     temp: String,
     last_start_tag: String,
@@ -197,7 +234,11 @@ impl Default for Tokenizer {
 impl Tokenizer {
     pub fn new() -> Tokenizer {
         Tokenizer {
-            input: Vec::new(),
+            input: String::new(),
+            partial: [0; 4],
+            partial_len: 0,
+            numeric: None,
+            strip_bom: false,
             pos: 0,
             eof: false,
             pending_cr: false,
@@ -212,6 +253,9 @@ impl Tokenizer {
             tag_is_end: false,
             attr: None,
             comment: String::new(),
+            instruction_open: false,
+            instructions: VecDeque::new(),
+            all_instructions: false,
             doctype: Doctype::default(),
             temp: String::new(),
             last_start_tag: String::new(),
@@ -221,71 +265,6 @@ impl Tokenizer {
     }
 
     // ----- input stream -----
-
-    /// Appends input. CR and CR LF become LF, also across two calls.
-    pub fn feed(&mut self, chunk: &str) {
-        // Drop the consumed part once it dominates the buffer. Insertion
-        // points are offsets into it, so it stays while a script runs.
-        if self.insertion_points.is_empty() && self.pos > 4096 && self.pos * 2 > self.input.len() {
-            self.input.drain(..self.pos);
-            self.pos = 0;
-        }
-        self.input.reserve(chunk.len());
-        for c in chunk.chars() {
-            match c {
-                '\r' => {
-                    self.input.push('\n');
-                    self.pending_cr = true;
-                }
-                '\n' if self.pending_cr => self.pending_cr = false,
-                c => {
-                    self.input.push(c);
-                    self.pending_cr = false;
-                }
-            }
-        }
-    }
-
-    /// Declares the end of the input.
-    pub fn set_eof(&mut self) {
-        self.eof = true;
-    }
-
-    /// Inserts text at the insertion point of the running script, or at the
-    /// current position when no script runs. Later calls insert after earlier
-    /// ones, as `document.write` does.
-    pub fn insert_at_cursor(&mut self, text: &str) {
-        let mut chars: Vec<char> = Vec::with_capacity(text.len());
-        let mut cr = self.insertion_points.last().map_or(self.pending_write_cr, |&(_, c)| c);
-        for c in text.chars() {
-            match c {
-                '\r' => {
-                    chars.push('\n');
-                    cr = true;
-                }
-                '\n' if cr => cr = false,
-                c => {
-                    chars.push(c);
-                    cr = false;
-                }
-            }
-        }
-        let at = self
-            .insertion_points
-            .last()
-            .map_or(self.pos, |&(p, _)| p)
-            .min(self.input.len());
-        let len = chars.len();
-        self.input.splice(at..at, chars);
-        // Every outer insertion point lies at or after the innermost one.
-        for (point, _) in &mut self.insertion_points {
-            *point += len;
-        }
-        match self.insertion_points.last_mut() {
-            Some((_, pending)) => *pending = cr,
-            None => self.pending_write_cr = cr,
-        }
-    }
 
     /// Marks the current position as the insertion point of a script that is
     /// about to run.
@@ -311,7 +290,7 @@ impl Tokenizer {
         self.limited && !self.insertion_points.is_empty()
     }
 
-    /// One past the last character the tokenizer may take now.
+    /// One past the last byte the tokenizer may take now.
     fn end(&self) -> usize {
         match self.insertion_points.last() {
             Some(&(point, _)) if self.limited => point.min(self.input.len()),
@@ -347,7 +326,11 @@ impl Tokenizer {
             if self.eof_emitted {
                 return None;
             }
-            if !self.step() {
+            let progress = match self.numeric {
+                Some((base, code, in_attr)) => self.continue_numeric(base, code, in_attr),
+                None => self.step(),
+            };
+            if !progress {
                 // Waiting for input: hand out the text collected so far.
                 self.flush_run();
                 return self.queue.pop_front();
@@ -390,12 +373,12 @@ impl Tokenizer {
     fn emit_text(&mut self, first: char, stop: fn(char) -> bool) {
         self.emit_char(first);
         let end = self.end();
-        while self.pos < end {
-            let c = self.input[self.pos];
+        while self.pos < end && self.queue.is_empty() {
+            let c = self.input[self.pos..end].chars().next().unwrap();
             if stop(c) {
                 break;
             }
-            self.pos += 1;
+            self.pos += c.len_utf8();
             self.emit_char(c);
         }
     }
@@ -411,7 +394,16 @@ impl Tokenizer {
     }
 
     fn emit_comment(&mut self) {
-        let comment = std::mem::take(&mut self.comment);
+        let mut comment = std::mem::take(&mut self.comment);
+        if std::mem::take(&mut self.instruction_open) {
+            let split = split_instruction(&comment)
+                .filter(|(target, _)| self.all_instructions || MarkerKind::from_target(target).is_some())
+                .map(|(target, data)| (target.to_owned(), data.to_owned()));
+            if let Some((target, data)) = split {
+                self.instructions.push_back((data.clone(), target));
+                comment = data;
+            }
+        }
         self.emit(Token::Comment(comment));
     }
 
@@ -452,6 +444,7 @@ impl Tokenizer {
     }
 
     fn emit_tag(&mut self) {
+        self.state = State::Data;
         self.finish_attr();
         let mut tag = std::mem::take(&mut self.tag);
         if self.tag_is_end {
@@ -484,8 +477,8 @@ impl Tokenizer {
     /// Compares the input at the current position with `word`. `None` means
     /// the input ends inside a possible match and more may come.
     fn lookahead(&self, word: &str, ignore_case: bool) -> Option<bool> {
-        let rest = &self.input[self.pos..self.end()];
-        for (i, w) in word.chars().enumerate() {
+        let rest = &self.input.as_bytes()[self.pos..self.end()];
+        for (i, w) in word.bytes().enumerate() {
             match rest.get(i) {
                 Some(&c) => {
                     let same = if ignore_case { c.eq_ignore_ascii_case(&w) } else { c == w };
@@ -499,10 +492,38 @@ impl Tokenizer {
         Some(true)
     }
 
+    // Numeric references may contain arbitrarily many leading zeroes.
+    // Once a digit commits us, carry the value instead of retaining and
+    // rescanning the entire reference on every subsequent chunk.
+    fn continue_numeric(&mut self, base: u32, mut code: u32, in_attr: bool) -> bool {
+        let end = self.end();
+        while self.pos < end {
+            let b = self.input.as_bytes()[self.pos];
+            let Some(digit) = (b as char).to_digit(base) else { break };
+            code = code.saturating_mul(base).saturating_add(digit);
+            self.pos += 1;
+        }
+        if self.pos == end && !self.closed() {
+            self.numeric = Some((base, code, in_attr));
+            return false;
+        }
+        if self.pos < end && self.input.as_bytes()[self.pos] == b';' {
+            self.pos += 1;
+        }
+        self.numeric = None;
+        let c = numeric_reference(code);
+        if in_attr {
+            self.attr_value_push(c);
+        } else {
+            self.emit_char(c);
+        }
+        true
+    }
+
     /// Decides what the `&` just consumed stands for, and consumes the rest
     /// of a reference.
     fn char_ref(&mut self, in_attr: bool) -> CharRef {
-        let rest = &self.input[self.pos..self.end()];
+        let rest = &self.input.as_bytes()[self.pos..self.end()];
         let closed = self.closed();
         match rest.first() {
             None => {
@@ -512,27 +533,19 @@ impl Tokenizer {
                     CharRef::Stall
                 }
             }
-            Some('#') => {
-                let hex = matches!(rest.get(1), Some('x' | 'X'));
+            Some(b'#') => {
+                let hex = matches!(rest.get(1), Some(b'x' | b'X'));
                 let start = if hex { 2 } else { 1 };
                 let radix = if hex { 16 } else { 10 };
-                let mut i = start;
-                let mut code: u32 = 0;
-                while let Some(digit) = rest.get(i).and_then(|c| c.to_digit(radix)) {
-                    code = code.saturating_mul(radix).saturating_add(digit);
-                    i += 1;
-                }
-                if i == rest.len() && !closed {
+                if rest.len() == start && !closed {
                     return CharRef::Stall;
                 }
-                if i == start {
+                let Some(code) = rest.get(start).and_then(|&c| (c as char).to_digit(radix)) else {
                     return CharRef::Literal;
-                }
-                if rest.get(i) == Some(&';') {
-                    i += 1;
-                }
-                self.pos += i;
-                CharRef::Numeric(numeric_reference(code))
+                };
+                self.pos += start + 1;
+                self.numeric = Some((radix, code, in_attr));
+                CharRef::Numeric
             }
             Some(c) if c.is_ascii_alphanumeric() => {
                 let mut run = 0;
@@ -542,14 +555,15 @@ impl Tokenizer {
                 if run == rest.len() && run <= MAX_ENTITY_NAME_LEN && !closed {
                     return CharRef::Stall;
                 }
-                let Some((len, value)) = match_entity_prefix(rest) else {
+                let end = run + usize::from(rest.get(run) == Some(&b';'));
+                let Some((len, value)) = match_entity_prefix_bytes(&rest[..end]) else {
                     return CharRef::Literal;
                 };
-                if in_attr && rest[len - 1] != ';' {
+                if in_attr && rest[len - 1] != b';' {
                     // A legacy name directly before `=` or an alphanumeric is
                     // text in an attribute (`?a=1&copy=2`).
                     if let Some(next) = rest.get(len) {
-                        if *next == '=' || next.is_ascii_alphanumeric() {
+                        if *next == b'=' || next.is_ascii_alphanumeric() {
                             return CharRef::Literal;
                         }
                     }
@@ -570,7 +584,7 @@ impl Tokenizer {
             }
             CharRef::Literal => self.emit_char('&'),
             CharRef::Named(value) => self.emit_str(value),
-            CharRef::Numeric(c) => self.emit_char(c),
+            CharRef::Numeric => {}
         }
         true
     }
@@ -588,7 +602,7 @@ impl Tokenizer {
                     v.push_str(value);
                 }
             }
-            CharRef::Numeric(c) => self.attr_value_push(c),
+            CharRef::Numeric => {}
         }
         true
     }

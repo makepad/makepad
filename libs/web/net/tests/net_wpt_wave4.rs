@@ -23,6 +23,7 @@ fn mock_route(
         &url(u),
         RawHttpResponse {
             status,
+            status_text: None,
             headers: headers(hdrs),
             body: body.to_vec(),
         },

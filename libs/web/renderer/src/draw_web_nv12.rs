@@ -6,7 +6,8 @@
 //! in a single GPU fragment pass with zero CPU pixel conversion.
 
 use crate::affine::{Affine, ColorMatrix};
-use crate::draw_web_box::{clip_vectors, RoundedClip};
+use crate::draw_web_box::RoundedClip;
+use crate::draw_web_calls::place_quad;
 use crate::wt;
 use makepad_widgets::makepad_platform::video_file::VideoColor;
 use makepad_widgets::*;
@@ -21,11 +22,20 @@ script_mod! {
         nv12_uv: texture_2d(float)
         ext_video: texture_video()
         world_px: varying(vec2f)
+        plane_x: uniform(vec4(1.0, 0.0, 0.0, 0.0))
+        plane_y: uniform(vec4(0.0, 1.0, 0.0, 0.0))
+        plane_w: uniform(vec4(0.0, 0.0, 1.0, 0.0))
+        plane_on: uniform(float(0.0))
+        plane_px: varying(vec3f)
+        plane_point: mod.draw.DrawWebBox.plane_point
+        place_world: mod.draw.DrawWebBox.place_world
 
         place_quad: mod.draw.DrawWebBox.place_quad
         outside_clip: mod.draw.DrawWebBox.outside_clip
         rrect: mod.draw.DrawWebBox.rrect
+        edge_cover: mod.draw.DrawWebBox.edge_cover
         cover: mod.draw.DrawWebBox.cover
+        tile_cover: mod.draw.DrawWebBox.tile_cover
         rounded_cover: mod.draw.DrawWebBox.rounded_cover
         filter_color: mod.draw.DrawWebTexture.filter_color
 
@@ -76,32 +86,27 @@ script_mod! {
             )
         }
 
-        nv12_rgb: fn(p: vec2) -> vec3 {
-            return self.nv12_color(self.nv12_bytes(p))
-        }
-
         pixel: fn() {
             if self.outside_clip(self.world_px) { discard() }
             let q = self.pos * self.rect_size - self.box_rect.xy
-            let half = self.box_rect.zw * 0.5
-            let distance = self.rrect(q - half, half, vec4(0.0, 0.0, 0.0, 0.0))
+            let inside = self.tile_cover(q, self.box_rect.zw, vec4(0.0))
             let uv = clamp(q / max(self.box_rect.zw, vec2(0.0001, 0.0001)), vec2(0.0, 0.0), vec2(1.0, 1.0))
-            var rgb = vec3(0.0, 0.0, 0.0)
+            var yuv = vec3(0.0, 0.0, 0.0)
             if self.planar > 1.5 {
                 let s = self.ext_video.sample_video(uv)
-                let b = vec3(floor(s.y * 255.0 + 0.5), floor(s.z * 255.0 + 0.5), floor(s.x * 255.0 + 0.5))
-                rgb = self.nv12_color(b)
+                yuv = vec3(floor(s.y * 255.0 + 0.5), floor(s.z * 255.0 + 0.5), floor(s.x * 255.0 + 0.5))
             } else {
                 let src_h = if self.planar > 0.5 { self.nv12_size.y } else { floor(self.nv12_size.y / 1.5 + 0.5) }
                 let s = uv * vec2(self.nv12_size.x, src_h) - vec2(0.5, 0.5)
                 let f = s - floor(s)
                 let p = floor(s)
-                let top = mix(self.nv12_rgb(p), self.nv12_rgb(p + vec2(1.0, 0.0)), f.x)
-                let bottom = mix(self.nv12_rgb(p + vec2(0.0, 1.0)), self.nv12_rgb(p + vec2(1.0, 1.0)), f.x)
-                rgb = mix(top, bottom, f.y)
+                let top = mix(self.nv12_bytes(p), self.nv12_bytes(p + vec2(1.0, 0.0)), f.x)
+                let bottom = mix(self.nv12_bytes(p + vec2(0.0, 1.0)), self.nv12_bytes(p + vec2(1.0, 1.0)), f.x)
+                yuv = mix(top, bottom, f.y)
             }
+            let rgb = self.nv12_color(yuv)
             let out = Pal.premul(self.filter_color(vec4(rgb, 1.0)))
-            return out * self.xf_txty_op.z * self.cover(distance) * self.rounded_cover(self.world_px)
+            return out * self.xf_txty_op.z * inside * self.rounded_cover(self.world_px - self.rect_pos)
         }
     }
 }
@@ -197,11 +202,9 @@ impl DrawWebNv12 {
         self.xf_abcd = vec4(xf.a, xf.b, xf.c, xf.d);
         self.xf_txty_op = vec4(xf.tx, xf.ty, opacity, pad);
         self.box_rect = vec4(pad, pad, rect.width, rect.height);
-        (self.clip_rect, self.clip_radii) = clip_vectors(clip);
-        self.draw_abs(cx, Rect {
-            pos: dvec2(quad.x as f64, quad.y as f64),
-            size: dvec2(quad.width as f64, quad.height as f64),
-        });
+        let placed;
+        (placed, self.clip_rect, self.clip_radii) = place_quad(xf, quad, clip);
+        self.draw_abs(cx, placed);
     }
 }
 

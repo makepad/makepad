@@ -41,6 +41,19 @@ impl NetTransport for Server {
                 return Ok(res);
             }
             "/missing" => RawHttpResponse::new(404, b"missing"),
+            // The body and the whole Content-Type are what the path names.
+            path @ ("/sjis" | "/sjis-declared" | "/latin" | "/xml" | "/untyped") => {
+                let (body, kind): (&[u8], &str) = match path {
+                    "/sjis" => (b"\x83e\x83X\x83g", "text/html;charset=UTF-8"),
+                    "/sjis-declared" => (b"\x83e\x83X\x83g", "text/plain;charset=Shift_JIS"),
+                    "/latin" => (b"\xc2\xf0", "text/plain;charset=windows-1252"),
+                    "/xml" => (b"<?xml version='1.0' encoding='windows-1252'?><a>\xff</a>", "text/xml"),
+                    _ => (b"<a/>", ""),
+                };
+                let mut res = RawHttpResponse::new(200, body);
+                res.headers.push(("Content-Type".into(), kind.into()));
+                return Ok(res);
+            }
             _ => return Err(NetError::NoMockRoute),
         };
         res.headers.extend([
@@ -310,4 +323,53 @@ fn xhr_sync_deadline_and_cross_origin_filtering() {
     "#,
     );
     t.until("errors===1");
+}
+
+#[test]
+fn xhr_override_mime_type_states_and_decoding() {
+    let mut t = Tab::new();
+    t.eval(
+        r#"
+        var got = {}, errors = [];
+        function refused(x) {
+            try { x.overrideMimeType('text/plain'); return 'allowed'; } catch (e) { return e.name; }
+        }
+        function get(key, path, before, read, type) {
+            const x = new XMLHttpRequest();
+            if (before !== null) x.overrideMimeType(before);
+            x.open('GET', path);
+            if (type) x.responseType = type;
+            x.onload = () => got[key] = read(x);
+            x.send();
+            return x;
+        }
+        const text = x => x.responseText;
+        // Set while unsent, the override outlives open().
+        get('unsent', '/sjis', 'text/plain;charset=Shift-JIS', text);
+        const late = get('headers', '/sjis', null, text);
+        late.onreadystatechange = () => {
+            if (late.readyState === 2) late.overrideMimeType('text/plain;charset=shift_jis');
+            if (late.readyState >= 3) errors.push(refused(late));
+        };
+        get('bogus', '/latin', 'bogus;charset=Shift_JIS', text);
+        get('kept', '/sjis-declared', 'text/xml', text);
+        get('unknown', '/latin', 'text/plain;charset=342', text);
+        get('utf16', '/latin', 'text/plain;charset=utf-16le', x => x.responseText.charCodeAt(0));
+        get('declared', '/xml', null, x => x.responseXML.documentElement.textContent + x.responseText.slice(-5));
+        get('textThenXml', '/xml', 'text/plain', x => [x.responseText.length > 0, x.responseXML].join());
+        get('xmlThenText', '/untyped', null, x => [x.responseXML.documentElement.tagName, x.responseText].join());
+        get('fallback', '/untyped', null, x => x.response.type, 'blob');
+        get('invalid', '/untyped', 'bogus', x => x.response.type, 'blob');
+        get('serialized', '/untyped', 'TEXT/Plain; Charset=UTF-8', x => x.response.type, 'blob');
+    "#,
+    );
+    t.until("Object.keys(got).length === 12");
+    assert_eq!(
+        t.eval(
+            r#"[got.unsent, got.headers, got.bogus, got.kept, got.unknown, got.utf16, got.declared,
+                got.textThenXml, got.xmlThenText, got.fallback, got.invalid, got.serialized].join('|')"#
+        ),
+        "テスト|テスト|Âð|テスト|\u{fffd}\u{fffd}|61634|ÿÿ</a>|true,|a,<a/>|text/xml|application/octet-stream|text/plain;charset=UTF-8"
+    );
+    assert_eq!(t.eval("[...new Set(errors)].join()"), "InvalidStateError");
 }

@@ -5,7 +5,7 @@
 use crate::bytecode::{FunctionBytecode, CALLEE_IN_POOL};
 use crate::gc::{BitSet, GcHeap};
 use crate::js_string::JsString;
-use crate::object::{ClosureId, ObjectKind};
+use crate::object::ObjectKind;
 use crate::shape::{ShapeProps, ShapeTable};
 use crate::value::{FuncId, ObjId};
 use crate::{JsRuntime, JsValue};
@@ -65,8 +65,10 @@ pub(crate) fn check_heap(heap: &GcHeap) {
     for (_, o) in heap.objects.iter() {
         match o.kind {
             ObjectKind::Array(a) => assert!(arrays.insert(a.0 as usize), "two arrays share ArrayData {}", a.0),
-            ObjectKind::Closure { extra, .. } if extra != ClosureId::NONE => {
-                assert!(closures.insert(extra.0 as usize), "two closures share ClosureData {}", extra.0)
+            ObjectKind::Closure { .. } => {
+                if let Some(extra) = o.kind.closure_side() {
+                    assert!(closures.insert(extra.0 as usize), "two closures share ClosureData {}", extra.0)
+                }
             }
             _ => {}
         }
@@ -185,8 +187,7 @@ fn function_bytecode_size_is_at_most_128_bytes_and_lazy_ic_table() {
     rt.collect_garbage(None);
     assert!(rt.vm.heap.ic_tables[never.0 as usize].is_empty() && !rt.vm.heap.ic_tables[called.0 as usize].is_empty());
 
-    // Callee names: a span of the source when it reads the same, the
-    // function's pool when it does not; no string per call site either way.
+    // Both names use source spans, even when the error spells one differently.
     // Both functions are compiled by their first (failing) call.
     let plain = closure_func(&mut rt, "function plain() { var o = {}; return o.f(); } plain");
     let quoted = closure_func(&mut rt, "function quoted() { return 'abc'.nope(); } quoted");
@@ -197,7 +198,9 @@ fn function_bytecode_size_is_at_most_128_bytes_and_lazy_ic_table() {
     assert!(cold.callee_pool.is_empty() && cold.callee_src.is_some(), "o.f is named by its source span");
     assert!(cold.callee_spans.iter().all(|&(_, _, end)| end & CALLEE_IN_POOL == 0));
     let cold = heap.func(quoted).cold.as_deref().expect("quoted has cold metadata");
-    assert_eq!(&*cold.callee_pool, "\"abc\".nope", "'abc'.nope is spelled differently, so it is pooled");
+    assert!(cold.callee_pool.is_empty());
+    let &[(_, start, end)] = &*cold.callee_spans else { panic!("expected exactly one quoted callee") };
+    assert_eq!(&heap.str(cold.callee_src.unwrap())[start as usize..end as usize], "'abc'.nope");
     let msg = error_of(&mut rt, "var o = {}; o.f()");
     assert!(msg.contains("o.f is not a function (it is undefined)"), "{msg}");
     let msg = error_of(&mut rt, "var q = { a: { n: 5 } };\nq.a?.n(...[1])");
@@ -206,6 +209,27 @@ fn function_bytecode_size_is_at_most_128_bytes_and_lazy_ic_table() {
     assert!(msg.contains("t.s is not a function (it is the string \"x\")"), "{msg}");
     let msg = error_of(&mut rt, "var w = { m: 1 }; new w . m ()");
     assert!(msg.contains("w.m is not a constructor (it is 1)"), "{msg}");
+}
+
+#[test]
+fn callee_messages_agree_for_source_spans_and_pooled_names() {
+    let mut rt = JsRuntime::new();
+    for (body, expected) in [
+        (r#"var a = {x: 4}; a [ "x" ] (1)"#, "a.x is not a function (it is 4)"),
+        ("var f = () => () => 7; f()()()", "7 is not a function"),
+        ("var f = () => () => ({}); f()().m()", "f(...)(...).m is not a function (it is undefined)"),
+        ("var a = {b: {c: 5}}; a?.b.c?.(1)", "a?.b.c is not a function (it is 5)"),
+        ("class A { m() { super.m() } } new A().m()", "super.m is not a function (it is undefined)"),
+        ("var a = {}; a?.['abcdefghijklmnopqrstuvwxyz']()", "a?.[\"abcdefghijklmnopqrstuvwx\"] is not a function (it is undefined)"),
+        ("var t = {s: 3}; t . s`a`", "t.s is not a function (it is 3)"),
+        ("var w = {m: 1}; new w . m ()", "w.m is not a constructor (it is 1)"),
+        (r#"eval("(function() { '\uD800'.missing() })()")"#, "(...).missing is not a function (it is undefined)"),
+    ] {
+        let script = format!("try {{ {body} }} catch (e) {{ e.message }}");
+        let function = format!("(function() {{ try {{ {body} }} catch (e) {{ return e.message }} }})()");
+        assert_eq!(eval_string(&mut rt, &script), expected, "{script}");
+        assert_eq!(eval_string(&mut rt, &function), expected, "{function}");
+    }
 }
 
 #[test]
@@ -392,8 +416,7 @@ fn direct_mark_shape_retains_parent_across_gc_and_slot_reuse() {
 
 // ---- DOD-10: lazy inner functions and collection pacing ----
 
-/// A body big enough that its stub saves memory (`MIN_STUB_SAVING`);
-/// `{BODY}` in a source is replaced by it.
+/// A body with locals, control flow and property accesses.
 const BODY: &str = "var s = o.a + o.b.c; for (var i = 0; i < o.n; i++) s += o.list[i].v * o.k; return s + o.d.e + o.g;";
 const ARG: &str = "{ a: 1, b: { c: 2 }, n: 3, list: [{ v: 1 }, { v: 2 }, { v: 3 }], k: 10, d: { e: 4 }, g: 5 }";
 
@@ -402,6 +425,7 @@ fn is_stub(rt: &JsRuntime, f: FuncId) -> bool {
     let stub = code.lazy().is_some();
     if stub {
         assert!(code.ops.is_empty() && code.consts.is_empty() && code.ic_atoms.is_empty(), "a stub has no code");
+        assert!(code.children.is_empty() && code.frame_size == 0, "a stub has no child ids or registers");
         assert!(code.source().is_some(), "a stub keeps its source");
     } else {
         assert!(!code.ops.is_empty(), "compiled code has ops");
@@ -422,13 +446,18 @@ fn lazy_inner_functions_defer_bytecode_until_first_call_and_preserve_early_synta
         }
         outer"
         .replace("{BODY}", BODY);
+    let base = rt.lazy_func_stats().total;
     let outer = closure_func(&mut rt, &src);
-    let kids = rt.vm.heap.func(outer).children.to_vec();
     assert!(is_stub(&rt, outer), "outer is a stub before its first call");
-    assert_eq!(kids.len(), 3, "a stub keeps its children's ids");
-    assert!(kids.iter().all(|&k| is_stub(&rt, k)), "its children are stubs too");
+    let pre = &rt.vm.heap.func(outer).lazy().unwrap().pre;
+    assert_eq!(pre.kids.len(), 3, "the validated children have source spans");
+    let child_bytes = pre.kids.iter().map(|k| k.end - k.start).sum::<u32>();
+    let own_bytes = pre.end - pre.start - child_bytes;
+    let skipped_bytes = pre.kids.iter().map(|k| k.end - k.parse.resume_at).sum::<u32>();
+    let read_bytes = pre.end - pre.parse.resume_at - skipped_bytes;
     let s0 = rt.lazy_func_stats();
-    assert!(s0.uncompiled >= 4 && s0.compiled_on_demand == 0, "{s0:?}");
+    assert_eq!(s0.total, base + 2, "only the script and outer have ids");
+    assert_eq!((s0.uncompiled, s0.compiled_on_demand), (1, 0));
 
     // `name`, `length` and `toString` read the stub: nothing compiles.
     assert_eq!(eval_string(&mut rt, "[outer.name, outer.length, String(outer).slice(0, 17)].join()"), "outer,1,function outer(k)");
@@ -437,13 +466,20 @@ fn lazy_inner_functions_defer_bytecode_until_first_call_and_preserve_early_synta
 
     // The first call compiles outer alone; its children stay stubs.
     let before = rt.vm.heap.allocated_bytes;
+    let stats = rt.parse_stats();
+    let first_new_slot = rt.vm.heap.funcs.len();
     eval(&mut rt, "var fns = outer(7)");
+    let call = rt.parse_stats().since(stats);
+    assert_eq!(call.lazy_reparsed_bytes, u64::from(read_bytes));
+    assert!(call.lazy_reparsed_bytes <= u64::from(own_bytes) + 64, "{call:?}");
+    assert_eq!((call.funcs_compiled, call.stubs_made, call.lazy_compiles), (2, 3, 1));
     let s1 = rt.lazy_func_stats();
-    assert_eq!((s1.compiled_on_demand, s1.uncompiled), (1, s0.uncompiled - 1), "only outer compiled");
+    assert_eq!((s1.compiled_on_demand, s1.uncompiled), (1, 3), "only outer compiled on demand");
     assert!(!is_stub(&rt, outer) && rt.vm.heap.allocated_bytes > before, "outer's code is counted");
-    assert_eq!(&*rt.vm.heap.func(outer).children, &kids[..], "the compiled outer reuses its children's ids");
-    assert!(kids.iter().all(|&k| is_stub(&rt, k)));
-    assert_eq!(eval_string(&mut rt, "fns.map(f => f.name + f.length).join()"), "a1,b1,c1");
+    let kids = rt.vm.heap.func(outer).children.to_vec();
+    assert_eq!(kids.len(), 3);
+    assert!(kids.iter().all(|&k| k.0 as usize >= first_new_slot && is_stub(&rt, k)), "outer installed three new stubs");
+    assert_eq!(eval_string(&mut rt, "[fns[0].name+fns[0].length, fns[1].name+fns[1].length, fns[2].name+fns[2].length].join()"), "a1,b1,c1");
     assert_eq!(counts(&rt), (s1.uncompiled, 1));
 
     // A collection keeps stubs, their source and their names.
@@ -477,13 +513,108 @@ fn lazy_inner_functions_defer_bytecode_until_first_call_and_preserve_early_synta
         "class A { m() { return this.#q; } }",
         "function i() { return () => { new.target = 1; }; }",
         "async function i() { function j() { await 1; } }",
+        "let a; { var a; }",
+        "'use strict'; delete x;",
+        "({a=1});",
+        "({__proto__:1,__proto__:2});",
+        "class A { m() { () => super(); } }",
+        "class A { #a; m() { return () => this.#b; } }",
+        "try {} catch (e) { let e; }",
+        "L: { continue L; }",
+        "class C { x = () => arguments; }",
+        "let [a, a] = [];",
+        "for (let x of []) { var x; }",
+        "switch (1) { case 1: let a; case 2: let a; }",
+        "switch (1) { case 1: using x = null; }",
     ];
     for bad in early {
-        let msg = error_of(&mut rt, &format!("var ranBefore = 1;\nfunction host() {{ function deeper() {{ {bad} }} }}"));
+        let src = format!("var ranBefore = 1;\nfunction host() {{ function deeper() {{ {bad} }} }}");
+        let msg = error_of(&mut rt, &src);
         assert!(msg.contains("SyntaxError"), "`{bad}` is an early error: {msg}");
         assert_eq!(eval_string(&mut rt, "typeof ranBefore"), "undefined", "`{bad}`: the script did not start");
+        let err = rt.compile_module(&src, "early.mjs").unwrap_err();
+        assert_eq!(rt.exception_error_name(&err).as_deref(), Some("SyntaxError"), "module: {bad}");
+    }
+    // A surrounding ordinary function would supply the missing new.target.
+    for bad in ["var f = () => new.target;", "var f = () => () => new.target;"] {
+        let msg = error_of(&mut rt, &format!("var ranBefore = 1; {bad}"));
+        assert!(msg.contains("SyntaxError"), "{bad}: {msg}");
+        assert_eq!(eval_string(&mut rt, "typeof ranBefore"), "undefined");
     }
     assert_eq!(rt.lazy_func_stats().compiled_on_demand, 4, "nothing compiled on demand for a failing script");
+}
+
+#[test]
+fn lazy_missing_free_names_do_not_silently_become_globals() {
+    use std::rc::Rc;
+    for expr in ["missing", "() => missing"] {
+        let mut rt = JsRuntime::new();
+        let id = closure_func(&mut rt, &format!("var missing = 1; function read() {{ return {expr}; }} read"));
+        // Model a missed reference in either the function or its child.
+        let code = Rc::get_mut(rt.vm.heap.funcs[id.0 as usize].as_mut().unwrap()).unwrap();
+        let body = code.cold.as_mut().unwrap().lazy.as_mut().unwrap();
+        let pre = Rc::get_mut(&mut body.pre).unwrap();
+        assert_eq!(pre.free.len(), 1);
+        pre.free = Box::new([]);
+        let message = error_of(&mut rt, "read()");
+        assert!(message.contains("SyntaxError") && message.contains("missed capture 'missing'"), "{message}");
+    }
+}
+
+#[test]
+fn skim_releases_sibling_bodies_and_resets_expression_flags() {
+    let siblings = "unused = function() { (unused); return [1,2,3,4,5,6,7,8,9]; };".repeat(80);
+    let source = format!("function parent() {{ let unused; {siblings} return () => (1 + 2); }} parent()()");
+    let mut lazy = JsRuntime::new();
+    let mut eager = JsRuntime::new();
+    eager.set_lazy_functions(false);
+    for rt in [&mut lazy, &mut eager] {
+        assert_eq!(eval(rt, &source).as_number(), Some(3.0));
+    }
+    assert!(lazy.parse_stats().peak_ast_nodes * 2 < eager.parse_stats().peak_ast_nodes);
+    // The same arena slots now hold unparenthesized destructuring targets.
+    assert_eq!(eval(&mut lazy, "function f(){(a);([b]);} let one; [one] = [1]; one").as_number(), Some(1.0));
+}
+
+#[test]
+fn lazy_seek_resumes_at_the_childs_last_line() {
+    let mut rt = JsRuntime::new();
+    let outer = closure_func(&mut rt, "function outer(){\n var k = function(){\n\n};\n throw new Error('x') } outer");
+    assert!(is_stub(&rt, outer));
+    let stack = eval_string(&mut rt, "try { outer() } catch (e) { e.stack }");
+    assert!(stack.contains("outer (dod.js:5)"), "{stack}");
+    let child = rt.vm.heap.func(outer).children[0];
+    assert!(is_stub(&rt, child));
+}
+
+#[test]
+fn lazy_subtree_keeps_grandchild_names_alive_through_collection() {
+    let mut rt = JsRuntime::new();
+    let outer = closure_func(&mut rt, "function outer() {
+        return function middle(uniqueBinding) { return function uniqueLeaf() { return uniqueBinding; }; };
+    } outer");
+    let names = ["uniqueBinding", "uniqueLeaf"].map(|s| (s, rt.vm.atoms.lookup(s).unwrap()));
+    assert!(is_stub(&rt, outer));
+    rt.collect_garbage(None);
+    for (name, id) in names {
+        assert_eq!(rt.vm.atoms.lookup(name), Some(id), "{name} survives in the grandchild");
+    }
+    eval(&mut rt, "var leaf = outer()(42);");
+    rt.collect_garbage(None);
+    assert_eq!(eval_string(&mut rt, "leaf.name + ':' + leaf()"), "uniqueLeaf:42");
+    check_heap(&rt.vm.heap);
+}
+
+#[test]
+fn lazy_first_call_saves_arguments_before_mutating_a_parameter() {
+    let mut rt = JsRuntime::new();
+    let change = closure_func(&mut rt, "function change(a) {
+        let step = 2; let bump = () => a += step; bump(); return [change.arguments[0], a].join();
+    } change");
+    assert!(is_stub(&rt, change));
+    assert_eq!(eval_string(&mut rt, "change(40)"), "40,42");
+    assert!(rt.vm.heap.func(change).mutates_param());
+    assert_eq!(eval_string(&mut rt, "change(20)"), "20,22");
 }
 
 /// Runs `src` with the eager and the lazy compiler and returns the result
@@ -541,6 +672,11 @@ fn lazy_nested_closures_capture_upvalues_and_to_string_identically() {
         ("function ev(a) {$ return eval('a + 1') + (function () {$ return eval('typeof a'); })(); }
           function w(o) {$ with (o) { return (() => {$ return x; })(); } }
           [ev(1), w({ x: 'wx' })].join()", "2number,wx"),
+        // A grandchild's eval reaches bindings absent from its free-name list.
+        ("function throughEval(x) {$ let y = 2; function middle() {$ return (z = eval('x += y')) => z; }
+          const update = middle(); return [update(), update(), x].join(); } throughEval(3)", "5,7,7"),
+        ("function fieldEval(x) {$ let y = 2; return class { field = () => eval('x += y'); }; }
+          const Child = fieldEval(1), child = new Child(); [child.field(), child.field()].join()", "3,5"),
         // Sloppy and strict this, mapped arguments, strict inherited by inner functions.
         ("function sl() {$ return typeof this; } function am(a) {$ arguments[0] = 9; return a; }
           function st() { 'use strict';$ return (function () {$ return this === undefined; })(); }
@@ -691,6 +827,61 @@ fn idle_and_turn_boundary_collections_run_only_between_turns() {
 }
 
 #[test]
+fn budget_set_every_turn_paces_collections_from_the_live_heap() {
+    // A page host sets the budget before each turn and calls in without a boundary
+    // collection: the safepoint trigger alone must keep the garbage of many turns bounded.
+    let mut rt = JsRuntime::new();
+    eval(&mut rt, "var turn = function () { let a = []; for (let i = 0; i < 2000; i++) a.push({ i, s: 'x' + i }); return a.length; }");
+    let turn = rt.get_global("turn").as_obj().unwrap();
+    let call = |rt: &mut JsRuntime| {
+        rt.set_budget(rt.budget());
+        rt.call_function(turn, JsValue::UNDEFINED, &[], None).unwrap();
+    };
+    rt.collect_garbage(None);
+    let (r0, live) = (rt.vm.heap.gc_runs, rt.vm.heap.allocated_bytes);
+    call(&mut rt);
+    let per_turn = rt.vm.heap.allocated_bytes - live;
+    let trigger = crate::gc_pacing::paced_threshold(live);
+    for i in 0..(4 * trigger / per_turn).max(8) {
+        call(&mut rt);
+        assert!(rt.vm.heap.allocated_bytes <= trigger + 2 * per_turn,
+            "turn {i}: {} bytes allocated, the trigger is {trigger} ({per_turn} per turn)", rt.vm.heap.allocated_bytes);
+    }
+    assert!(rt.vm.heap.gc_runs >= r0 + 2, "collections ran: {} -> {}", r0, rt.vm.heap.gc_runs);
+}
+
+#[test]
+fn script_wrappers_run_their_first_compile_and_keep_children_lazy() {
+    let mut rt = JsRuntime::new();
+    let step = "v = (v + 1) | 0;".repeat(12);
+    let src = format!(r#"
+        var ready = 0, later;
+        (function(seed) {{
+            let v = seed; {step}
+            later = function() {{ let v = seed; {step} return v; }};
+            ready = v;
+        }})(5);
+        (() => {{ let v = ready; {step} ready = v; }})();
+        !function() {{ let v = ready; {step} ready = v; }}();
+        if (false) (function() {{ let v = ready; {step} ready = v; }})();
+        (function(n) {{ ready += n; }}).call(this, 1);
+        (function(n) {{ ready += n; }}).apply(this, [2]);
+        +function() {{ ready++; }}();
+        -function() {{ ready++; }}();
+        ~function() {{ ready++; }}();
+        void function() {{ ready++; }}();
+        ready
+    "#);
+    assert_eq!(eval(&mut rt, &src).as_int(), Some(48));
+    assert_eq!(rt.lazy_func_stats().compiled_on_demand, 1, "only the arrow is deferred");
+    assert_eq!(rt.lazy_func_stats().uncompiled, 1, "only the closure remains uncompiled");
+    rt.collect_garbage(None);
+    assert_eq!(rt.lazy_func_stats().uncompiled, 1);
+    assert_eq!(eval(&mut rt, "later()").as_int(), Some(17));
+    assert_eq!(rt.lazy_func_stats().compiled_on_demand, 2);
+}
+
+#[test]
 fn lazy_reparse_keeps_grammar_and_compiles_only_calls_that_go_ahead() {
     // An arrow function is no operand: an early error, before anything runs.
     for bad in ["false || () => { return [o.a, o.b, o.c, o.d, o.e, o.f, o.g, o.h]; } || null", "2 ** () => 1"] {
@@ -726,15 +917,16 @@ fn lazy_reparse_keeps_grammar_and_compiles_only_calls_that_go_ahead() {
     assert_eq!(eval(&mut rt, &format!("coldArrow({ARG})")).as_number(), Some(72.0));
     assert_eq!(rt.lazy_func_stats().compiled_on_demand, 1);
 
-    // A bundle's wrapper with more than 256 children stays compiled; its
-    // children become stubs and compile one by one.
+    // A large child count alone leaves a function lazy.
     let kids: String = (0..300).map(|i| format!("function k{i}(o) {{ {BODY} }}\n")).collect();
     let mega = closure_func(&mut rt, &format!("function mega(o) {{ {kids} return k299(o) + k0(o); }} mega"));
-    let children = rt.vm.heap.func(mega).children.to_vec();
-    assert!(!is_stub(&rt, mega) && children.len() == 300, "the wrapper is compiled code");
-    assert!(children.iter().all(|&k| is_stub(&rt, k)), "its children are stubs");
+    assert!(is_stub(&rt, mega));
+    assert_eq!(rt.vm.heap.func(mega).lazy().unwrap().pre.kids.len(), 300);
     assert_eq!(eval(&mut rt, &format!("mega({ARG})")).as_number(), Some(144.0));
-    assert_eq!(rt.lazy_func_stats().compiled_on_demand, 3, "k299 and k0 compiled; the wrapper had nothing to compile");
+    assert_eq!(rt.lazy_func_stats().compiled_on_demand, 4, "the wrapper, k299 and k0 compiled on this call");
+    let children = rt.vm.heap.func(mega).children.to_vec();
+    assert_eq!(children.len(), 300);
+    assert!(!is_stub(&rt, children[0]) && !is_stub(&rt, children[299]));
     assert_eq!(children.iter().filter(|&&k| is_stub(&rt, k)).count(), 298);
 }
 

@@ -3,21 +3,31 @@
 //! and `PageSession` metadata facade.
 #![forbid(unsafe_code)]
 
-use crate::fetch_js::PendingJsFetch;
 use crate::fetch_worker::{DecodedPayload, FetchCompleted, FetchId, ResourceKind};
+use crate::js_host::WebHost;
 use crate::session::PageSession;
+use crate::{ProfileId, ProfileTag, StorageNamespace};
+use makepad_web_css::{FastMap, FastSet};
 use makepad_web_dom::{Dom, ElementData, NodeId};
 use makepad_web_net::Url;
 use makepad_web_types::{
-    AiNetworkEntry, AiPageState, AiPermissionPrompt, AiSecurityNotice, WebA11yRef,
+    AiGrantScope, AiLocator, AiNetworkEntry, AiPageState, AiPermissionPrompt, AiSecurityNotice, WebA11yRef,
     WebA11yRole, WebA11ySnapshot,
 };
 use std::collections::{HashMap, VecDeque};
 use std::time::Instant;
 
+pub use crate::a11y_diff::{format_node_json, format_node_line as format_node_compact};
+
 pub(crate) const MAX_SNAPSHOT_HISTORY: usize = 4;
 pub(crate) const MAX_NETWORK_LOG: usize = 256;
 pub(crate) const MAX_URL_BYTES: usize = 512;
+
+/// What an action in the tab `tab_id` of `profile` is authorized for.
+pub fn grant_scope(profile: &ProfileId, tab_id: u64) -> AiGrantScope {
+    let (StorageNamespace::Persistent(ProfileTag(context_id)) | StorageNamespace::Transient(context_id)) = profile.0;
+    AiGrantScope { context_id, tab_id }
+}
 
 /// Stable per-document node key: `((doc_id & 0xffff_ffff) << 32) | dom_node_raw`.
 #[inline]
@@ -40,6 +50,29 @@ pub(crate) struct RefTarget {
 pub(crate) struct SnapshotRecord {
     pub snapshot: WebA11ySnapshot,
     pub refs: HashMap<u32, RefTarget>,
+    /// Next option in a snapshot scoped to one select. The snapshot pins the
+    /// reference and DOM generation, so continuation cannot cross a mutation.
+    pub next_option: usize,
+}
+
+/// Continuation for an AI snapshot rooted at a single HTML select. Pass
+/// `root` as the next filter's root. The host checks it like any other ref.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OptionCursor {
+    pub root: AiLocator,
+    pub truncated_options: usize,
+}
+
+impl OptionCursor {
+    /// If no row fit, retry with more room before advancing.
+    pub fn from_snapshot(snapshot: &WebA11ySnapshot) -> Option<Self> {
+        let [select] = snapshot.nodes.as_slice() else { return None };
+        if select.tag != "select" || select.options.is_empty() || snapshot.omitted_nodes == 0 { return None; }
+        Some(Self {
+            root: AiLocator::Ref { ref_id: select.ref_id?, snapshot_id: Some(snapshot.snapshot_id) },
+            truncated_options: snapshot.omitted_nodes,
+        })
+    }
 }
 
 struct NetStart {
@@ -47,12 +80,43 @@ struct NetStart {
     started: Instant,
 }
 
+/// Live references belong to the document's arena. A reused node slot gets a fresh number.
+#[derive(Default)]
+pub(crate) struct StableRefs {
+    next: u32,
+    by_node: FastMap<NodeId, WebA11yRef>,
+}
+
+impl StableRefs {
+    pub(crate) fn assign_ref(&mut self, node: NodeId) -> WebA11yRef {
+        *self.by_node.entry(node).or_insert_with(|| {
+            self.next = self.next.saturating_add(1);
+            WebA11yRef(self.next)
+        })
+    }
+
+    pub(crate) fn lookup_ref(&self, node: NodeId) -> Option<WebA11yRef> {
+        self.by_node.get(&node).copied()
+    }
+
+    pub(crate) fn forget_nodes(&mut self, freed: &FastSet<NodeId>) {
+        if self.by_node.is_empty() { return; }
+        for node in freed { self.by_node.remove(node); }
+    }
+}
+
+impl WebHost {
+    pub(crate) fn lookup_ref(&self, node: NodeId) -> Option<WebA11yRef> {
+        self.stable_refs.borrow().lookup_ref(node)
+    }
+}
+
 pub(crate) struct A11yState {
     next_snapshot_id: u64,
-    current_doc_id: u64,
-    next_ref_num: u32,
-    /// Monotonic `stable_key -> ref_num` table; cleared on navigation (`doc_id` change).
-    stable_refs: HashMap<u64, u32>,
+    /// Snapshots for assistive technology are numbered apart and never kept.
+    next_os_snapshot_id: u64,
+    /// What the last AI snapshot took to tell what shows.
+    pub(crate) paint_work: crate::a11y_tree::PaintWork,
     /// Bounded ring of the last 4 snapshots for diff & ref lookup.
     pub(crate) history: VecDeque<SnapshotRecord>,
     /// Bounded ring of sanitized network entries.
@@ -67,9 +131,8 @@ impl Default for A11yState {
     fn default() -> Self {
         Self {
             next_snapshot_id: 1,
-            current_doc_id: 0,
-            next_ref_num: 1,
-            stable_refs: HashMap::new(),
+            next_os_snapshot_id: 1,
+            paint_work: Default::default(),
             history: VecDeque::with_capacity(MAX_SNAPSHOT_HISTORY),
             network_log: VecDeque::with_capacity(MAX_NETWORK_LOG),
             next_net_id: 1,
@@ -80,31 +143,20 @@ impl Default for A11yState {
 }
 
 impl A11yState {
-    pub(crate) fn on_document_installed(&mut self, doc_id: u64) {
-        self.current_doc_id = doc_id;
-        self.stable_refs.clear();
-        self.next_ref_num = 1;
+    pub(crate) fn on_document_installed(&mut self) {
         self.inflight_net_starts.clear();
         self.pending_permissions.clear();
-    }
-
-    pub(crate) fn assign_ref(&mut self, key: u64) -> WebA11yRef {
-        if let Some(&n) = self.stable_refs.get(&key) {
-            return WebA11yRef(n);
-        }
-        let n = self.next_ref_num.max(1);
-        self.next_ref_num = n.saturating_add(1);
-        self.stable_refs.insert(key, n);
-        WebA11yRef(n)
-    }
-
-    pub(crate) fn lookup_ref(&self, key: u64) -> Option<WebA11yRef> {
-        self.stable_refs.get(&key).copied().map(WebA11yRef)
     }
 
     pub(crate) fn alloc_snapshot_id(&mut self) -> u64 {
         let id = self.next_snapshot_id;
         self.next_snapshot_id = self.next_snapshot_id.saturating_add(1);
+        id
+    }
+
+    pub(crate) fn alloc_os_snapshot_id(&mut self) -> u64 {
+        let id = self.next_os_snapshot_id;
+        self.next_os_snapshot_id = self.next_os_snapshot_id.saturating_add(1);
         id
     }
 
@@ -130,17 +182,6 @@ impl A11yState {
             fetch_id.0,
             NetStart { method: sanitize_method(method), started: Instant::now() },
         );
-    }
-
-    pub(crate) fn track_pending_fetches(&mut self, pending: &HashMap<FetchId, PendingJsFetch>) {
-        let now = Instant::now();
-        for p in pending.values() {
-            if let Some(wid) = p.worker_id {
-                self.inflight_net_starts
-                    .entry(wid.0)
-                    .or_insert_with(|| NetStart { method: "GET".to_string(), started: now });
-            }
-        }
     }
 
     pub(crate) fn on_net_complete(&mut self, done: &FetchCompleted, xhr_method: Option<&str>) {
@@ -231,6 +272,7 @@ fn resource_kind_name(kind: ResourceKind) -> &'static str {
         ResourceKind::FrameDoc { .. } => "iframe",
         ResourceKind::FrameScript { .. } => "iframe-script",
         ResourceKind::FrameStylesheet { .. } => "iframe-stylesheet",
+        ResourceKind::FrameLink { .. } => "iframe-link",
         ResourceKind::JsFetch { .. } => "fetch",
         ResourceKind::Xhr { .. } => "xhr",
         ResourceKind::Media { .. } => "media",
@@ -246,7 +288,7 @@ pub fn sanitize_untrusted(s: &str, max_bytes: usize) -> String {
     if max_bytes == 0 {
         return String::new();
     }
-    let mut cleaned = String::with_capacity(s.len().min(max_bytes + 8));
+    let mut cleaned = String::with_capacity(s.len().min(max_bytes));
     let mut prev_space = true;
     for ch in s.chars() {
         if is_stripped_spoof_or_control(ch) {
@@ -261,6 +303,7 @@ pub fn sanitize_untrusted(s: &str, max_bytes: usize) -> String {
         }
         cleaned.push(ch);
         prev_space = false;
+        if cleaned.len() > max_bytes { break; }
     }
     if cleaned.ends_with(' ') {
         cleaned.pop();
@@ -273,7 +316,22 @@ pub fn sanitize_untrusted(s: &str, max_bytes: usize) -> String {
     truncate_utf8(escaped, max_bytes)
 }
 
-fn is_stripped_spoof_or_control(ch: char) -> bool {
+/// Page text as assistive technology reads it: whole, with runs of white space as one space and
+/// without control characters. Joiners and direction marks belong to the text.
+pub(crate) fn spoken_text(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        if ch.is_ascii_whitespace() {
+            if !out.is_empty() && !out.ends_with(' ') { out.push(' '); }
+        } else if !ch.is_control() && ch != '\u{feff}' {
+            out.push(ch);
+        }
+    }
+    if out.ends_with(' ') { out.pop(); }
+    out
+}
+
+pub(crate) fn is_stripped_spoof_or_control(ch: char) -> bool {
     let cp = ch as u32;
     if ch.is_ascii_whitespace() {
         return false;
@@ -283,11 +341,15 @@ fn is_stripped_spoof_or_control(ch: char) -> bool {
     }
     matches!(
         cp,
-        0x061C
+        0x00AD
+            | 0x061C
             | 0x200B..=0x200F
-            | 0x202A..=0x202E
-            | 0x2066..=0x2069
+            | 0x2028..=0x202E
+            | 0x2060..=0x2069
+            | 0xFE00..=0xFE0F
             | 0xFEFF
+            | 0xE0000..=0xE007F
+            | 0xE0100..=0xE01EF
     )
 }
 
@@ -314,7 +376,12 @@ fn truncate_utf8(mut s: String, max_bytes: usize) -> String {
 
 /// Scrubs userinfo (`user:pass@`) from a parsed URL and bounds length.
 pub fn scrub_url(url: &Url) -> String {
-    let raw = if url.username().is_empty() && url.password().is_empty() {
+    sanitize_untrusted(&scrubbed_url(url), MAX_URL_BYTES)
+}
+
+/// A parsed URL without its userinfo.
+pub(crate) fn scrubbed_url(url: &Url) -> String {
+    if url.username().is_empty() && url.password().is_empty() {
         url.to_string()
     } else {
         let mut out = format!("{}:", url.scheme());
@@ -336,8 +403,7 @@ pub fn scrub_url(url: &Url) -> String {
             out.push_str(f);
         }
         out
-    };
-    sanitize_untrusted(&raw, MAX_URL_BYTES)
+    }
 }
 
 /// Scrubs userinfo from a raw URL string and bounds length.
@@ -359,6 +425,11 @@ pub fn scrub_url_str(raw: &str, max_bytes: usize) -> String {
         raw.to_string()
     };
     sanitize_untrusted(&cleaned, max_bytes)
+}
+
+/// The address an `href` leads to, when it is one to show.
+pub(crate) fn link_target(raw: &str, base: &Url) -> Option<Url> {
+    Url::parse_with_base(raw.trim(), base).ok().filter(|u| matches!(u.scheme(), "http" | "https" | "mailto" | "tel" | "about"))
 }
 
 /// Filters and scrubs an `href` value for safe exposure in snapshots.
@@ -564,7 +635,7 @@ impl PageSession {
     pub fn a11y_page_state(&self) -> AiPageState {
         let active = self.host.input.focus;
         let active_element_ref =
-            active.and_then(|n| self.a11y.lookup_ref(stable_key(self.document, n)));
+            active.and_then(|n| self.host.lookup_ref(n));
         let active_element_role =
             active.map(|n| crate::a11y_tree::compute_role(&self.host, self.host.page.doc, n));
 
@@ -587,7 +658,7 @@ impl PageSession {
                 if let Some(kind) = detect_captcha_node(dom, n) {
                     security_notices.push(AiSecurityNotice::CaptchaDetected {
                         kind: kind.to_string(),
-                        container_ref: self.a11y.lookup_ref(stable_key(self.document, n)),
+                        container_ref: self.host.lookup_ref(n),
                         message: format!("CAPTCHA / anti-bot challenge ({kind}) detected; human interaction required"),
                     });
                     break;

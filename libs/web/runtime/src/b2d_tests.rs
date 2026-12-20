@@ -63,6 +63,57 @@ fn js(page: &mut PageSession, source: &str) -> String {
 }
 
 #[test]
+fn rule_declarations_follow_edits_during_argument_coercion() {
+    let mut p = page(&[], "<style>@media all { .first { width: 1px } .last { width: 2px } }</style>");
+    let out = js(&mut p, r#"
+        const sheet = document.styleSheets[0], media = sheet.cssRules[0], rules = media.cssRules;
+        const rule = rules[1], style = rule.style;
+        style.setProperty('width', {toString() {
+            sheet.insertRule('.before {}', 0);
+            media.insertRule('.middle { width: 3px }', 1);
+            style.height = '4px';
+            return '5px';
+        }});
+        const held = sheet.cssRules[1] === media && rules[2] === rule && rule.style === style;
+        style.left = {toString() { media.deleteRule(0); return '6px'; }};
+        [held, rule.parentStyleSheet === sheet, rule.parentRule === media, rules[1] === rule,
+            rules[0].style.width, style.width, style.height, style.left].join('|')"#);
+    assert_eq!(out, "true|true|true|true|3px|5px|4px|6px");
+}
+
+#[test]
+fn cssom_preserves_logical_subsets_and_physical_side_order() {
+    let mut p = page(&[], "<!doctype html><div id=t></div>");
+    let out = js(&mut p, r#"
+        const s = t.style;
+        s.cssText = 'margin-inline-start: 4px; margin-left: 7px; padding: 1px 2px 3px 4px';
+        const first = [s.marginInlineStart, s.marginLeft, s.paddingLeft, s.length];
+        for (let i = 0; i < s.length; i++) first.push(s.item(i));
+        s.cssText = 'border-width: 1px 2px 3px 4px; border-style: solid none hidden solid';
+        const computed = t.computedStyleMap(), used = getComputedStyle(t);
+        for (const side of ['top', 'right', 'bottom', 'left']) {
+            const key = 'border-' + side + '-width';
+            first.push(s.getPropertyValue(key), String(computed.get(key)), used.getPropertyValue(key));
+        }
+        first.join('|')"#);
+    assert_eq!(out, "4px|7px|4px|6|margin-inline-start|margin-left|padding-top|padding-right|padding-bottom|padding-left|\
+        1px|1px|1px|2px|2px|0px|3px|3px|0px|4px|4px|4px");
+}
+
+#[test]
+fn computed_items_share_the_indexed_declaration_order() {
+    let mut p = page(&[], r#"<!doctype html><div style="--z: 0; --A: 1"><i id=t style="--b: 2; --z: 3"></i></div>"#);
+    let out = js(&mut p, r#"
+        const s = getComputedStyle(t), n = s.length, bad = getComputedStyle(t, '::unknown');
+        const entries = [s[n-3], s.item(n-2), s[n-1], s.item(n) === '', s[n] === undefined,
+            s.item(-1) === '', s.item(NaN) === '', bad.length, bad.item(0) === '', bad[0] === undefined];
+        t.style.setProperty('--aa', '4');
+        entries.push(s.length - n, s.item(n-2), getComputedStyle(t, ':BEFORE').length > 0);
+        entries.join('|')"#);
+    assert_eq!(out, "--A|--b|--z|true|true|true|true|0|true|true|1|--aa|true");
+}
+
+#[test]
 fn typed_om_computed_style_map_unit_keyword_math_and_transform_values() {
     let mut p = page(&[], r#"<!doctype html><div id=t style="width: 100px; display: block; opacity: 0.5;
         transform: translate(10px, 20%) rotate(45deg); --x: a b"></div>"#);
@@ -155,8 +206,9 @@ fn get_computed_style_grid_explicit_range_and_margin_trim_used_zeros() {
     for (id, left) in [("a", true), ("b", false)] {
         let node = h.page.dom.get_element_by_id(h.page.doc, id).unwrap();
         let idx = h.paint_tree.index_of(crate::tree_build::layout_id(node)).unwrap();
-        let trimmed = &mut h.paint_tree.nodes[idx].trimmed_margins;
-        if left { trimmed.left = 7.0 } else { trimmed.right = 1.0 }
+        h.paint_tree.nodes[idx].edit_rare(|r| {
+            if left { r.trimmed_margins.left = 7.0 } else { r.trimmed_margins.right = 1.0 }
+        });
     }
     assert_eq!(js(&mut p, read), "20px [start] 50px [end] 20px 20px|0px|0px", "trimmed margins read 0px, before the auto-margin rule");
 }
@@ -293,4 +345,135 @@ fn longhand_removal_splits_shorthands_and_svg_boxes_resolve_percentages() {
     assert_eq!(mix("10px", "50%", 0.5).as_deref(), Some("calc(25% + 5px)"), "mixed units mix as calc()");
     assert_eq!(mix("calc(20% + 10px)", "calc(60% + 50px)", 0.25).as_deref(), Some("calc(30% + 20px)"), "calc() endpoints");
     assert_eq!(mix("normal", "50px", 0.5), None, "keywords flip discretely");
+}
+
+/// `c`, a canvas, and `x`, its 2D context; `px(i)` names pixel `i` of the top row.
+const CANVAS: &str = "const c = document.createElement('canvas'); c.width = 3; c.height = 1;
+    const x = c.getContext('2d'), px = i => Array.from(x.getImageData(i, 0, 1, 1).data).join(',');";
+
+#[test]
+fn canvas_composite_operations_and_blend_modes() {
+    let mut p = page(&[], "<!doctype html>");
+    // Red under pixels 0 and 2, blue over pixels 0 and 1.
+    let out = js(&mut p, &format!("{CANVAS}
+        const names = {{'255,0,0,255': 'r', '0,0,255,255': 'b', '255,0,255,255': 'm', '0,0,0,0': '-'}};
+        ['source-over','source-in','source-out','source-atop','destination-over','destination-in','destination-out',
+         'destination-atop','lighter','copy','xor'].map(op => {{
+            x.reset(); x.fillStyle = 'red'; x.fillRect(0, 0, 1, 1); x.fillRect(2, 0, 1, 1);
+            x.globalCompositeOperation = op; x.fillStyle = 'blue'; x.fillRect(0, 0, 2, 1);
+            return [0, 1, 2].map(i => names[px(i)] || px(i)).join('');
+        }}).join(' ')"));
+    assert_eq!(out, "bbr b-- -b- b-r rbr r-- --r rb- mbr bb- -br", "the eleven Porter-Duff operators");
+    let out = js(&mut p, "const blend = (op, alpha = 1) => {
+            x.reset(); x.fillStyle = 'rgb(200,100,50)'; x.fillRect(0, 0, 1, 1);
+            x.globalCompositeOperation = op; x.globalAlpha = alpha; x.fillStyle = 'rgb(100,200,150)'; x.fillRect(0, 0, 1, 1);
+            return px(0);
+        };
+        [blend('multiply'), blend('screen'), blend('difference'), blend('difference', 0), blend('source-in', 0)].join(' ')");
+    assert_eq!(out, "78,78,29,255 222,222,171,255 100,100,100,255 200,100,50,255 0,0,0,0");
+    let out = js(&mut p, "const all = ['overlay','darken','lighten','color-dodge','color-burn','hard-light','soft-light',
+            'exclusion','hue','saturation','color','luminosity'];
+        x.reset(); const kept = all.every(op => { x.globalCompositeOperation = op; return x.globalCompositeOperation === op; });
+        x.globalCompositeOperation = 'glow';
+        // `copy` empties only what the clip lets through.
+        x.reset(); x.fillStyle = 'red'; x.fillRect(0, 0, 3, 1); x.beginPath(); x.rect(0, 0, 2, 1); x.clip();
+        x.globalCompositeOperation = 'copy'; x.fillStyle = 'blue'; x.fillRect(0, 0, 1, 1);
+        const clipped = [px(0), px(1), px(2)].join(' ');
+        x.globalCompositeOperation = 'xor'; x.globalCompositeOperation = 'nope';
+        [kept, x.globalCompositeOperation, clipped].join('|')");
+    assert_eq!(out, "true|xor|0,0,255,255 0,0,0,0 255,0,0,255", "names round-trip, unknown ones are ignored");
+}
+
+#[test]
+fn canvas_to_blob_and_convert_to_blob() {
+    let mut p = page(&[], "<!doctype html><canvas id=t width=2 height=2></canvas>");
+    js(&mut p, "window.out = []; const x = t.getContext('2d'); x.fillRect(0, 0, 1, 1);
+        const read = async (name, b) => {
+            if (!b) return out.push(name + ':null');
+            const u = new Uint8Array(await b.arrayBuffer());
+            out.push(name + ':' + [b instanceof Blob, b.type, b.size === u.length, u[0], u[1], u[2], u[3]].join(','));
+        };
+        let called = false;
+        t.toBlob(b => { called = true; read('png', b); });
+        out.push('sync:' + called);
+        t.toBlob(b => read('jpeg', b), 'IMAGE/JPEG', 0.5);
+        t.toBlob(b => read('fallback', b), 'image/x-unknown');
+        const empty = document.createElement('canvas'); empty.width = 0;
+        empty.toBlob(b => read('empty', b));
+        new OffscreenCanvas(2, 2).convertToBlob().then(b => read('offscreen', b));
+        new OffscreenCanvas(0, 0).convertToBlob().catch(e => out.push('zero:' + e.name));
+        try { t.toBlob(); } catch (e) { out.push('callback:' + e.name); }");
+    p.poll_until_idle(&mut FixedTextMeasurer, Duration::from_secs(2));
+    let mut out: Vec<String> = js(&mut p, "out.join(';')").split(';').map(String::from).collect();
+    out.sort();
+    assert_eq!(out, ["callback:TypeError", "empty:null", "fallback:true,image/png,true,137,80,78,71",
+        "jpeg:true,image/jpeg,true,255,216,255,224", "offscreen:true,image/png,true,137,80,78,71",
+        "png:true,image/png,true,137,80,78,71", "sync:false", "zero:IndexSizeError"]);
+    for surface in p.host.canvases.values_mut() { surface.origin_clean = false; }
+    let out = js(&mut p, "try { t.toBlob(() => {}); 'ran' } catch (e) { e.name }");
+    assert_eq!(out, "SecurityError", "a tainted canvas is not exported");
+}
+
+#[test]
+fn canvas_text_metrics_follow_alignment_and_baseline() {
+    let mut p = page(&[], "<!doctype html>");
+    let out = js(&mut p, &format!("{CANVAS}
+        const keys = ['width','actualBoundingBoxLeft','actualBoundingBoxRight','actualBoundingBoxAscent','actualBoundingBoxDescent',
+            'fontBoundingBoxAscent','fontBoundingBoxDescent','emHeightAscent','emHeightDescent','alphabeticBaseline',
+            'hangingBaseline','ideographicBaseline'];
+        const m = x.measureText('Ag'), w = m.width, round = v => Math.round(v * 100) / 100;
+        const box = t => [t.fontBoundingBoxAscent, t.fontBoundingBoxDescent, t.alphabeticBaseline, t.hangingBaseline,
+            t.ideographicBaseline].map(round).join(',');
+        const out = [m instanceof TextMetrics, keys.every(k => Number.isFinite(m[k])), box(m)];
+        x.textBaseline = 'top'; const topMetrics = x.measureText('Ag');
+        out.push(box(topMetrics), round(m.actualBoundingBoxAscent - topMetrics.actualBoundingBoxAscent));
+        x.textAlign = 'right'; const r = x.measureText('Ag');
+        out.push(round(r.actualBoundingBoxLeft - m.actualBoundingBoxLeft - w), round(r.actualBoundingBoxRight - m.actualBoundingBoxRight + w));
+        x.textAlign = 'start'; x.direction = 'rtl';
+        out.push(x.measureText('Ag').actualBoundingBoxLeft === r.actualBoundingBoxLeft);
+        x.letterSpacing = '2px'; x.letterSpacing = '5%'; x.wordSpacing = '1em';
+        out.push(x.letterSpacing, round(x.measureText('A g').width - w));
+        out.join('|')"));
+    // A space advances 3/8 em, the word and letter spacing apply to it too.
+    assert_eq!(out, "true|true|8,2,0,7,-2|0,10,-8,-1,-10|8|0|0|true|2px|19.75");
+}
+
+#[test]
+fn canvas_image_data_color_space_reset_attributes_and_point_in_path() {
+    let mut p = page(&[], "<!doctype html>");
+    let thrown = "const thrown = f => { try { f(); return 'ran'; } catch (e) { return e.name; } };";
+    let out = js(&mut p, &format!("{CANVAS} {thrown}
+        const p3 = {{colorSpace: 'display-p3'}}, data = new Uint8ClampedArray(8);
+        x.fillStyle = 'red'; x.fillRect(0, 0, 1, 1);
+        const wide = x.getImageData(0, 0, 1, 1, p3);
+        x.putImageData(wide, 1, 0);
+        const back = x.getImageData(1, 0, 1, 1).data;
+        [new ImageData(1, 1).colorSpace, new ImageData(1, 1, p3).colorSpace, new ImageData(data, 1, undefined, p3).height,
+         x.createImageData(1, 1, p3).colorSpace, x.createImageData(wide).colorSpace,
+         thrown(() => new ImageData(1, 1, {{colorSpace: 'rec2020'}})), thrown(() => ImageData(1, 1)),
+         wide.colorSpace, Array.from(wide.data).join(','), back[0] >= 253 && back[1] <= 2 && back[2] <= 2].join('|')"));
+    assert_eq!(out, "srgb|display-p3|2|display-p3|display-p3|TypeError|TypeError|display-p3|234,51,35,255|true");
+    let out = js(&mut p, "x.save(); x.translate(1, 0); x.fillStyle = 'blue'; x.globalAlpha = 0.5; x.filter = 'blur(2px)';
+        x.filter = 'sparkle'; x.imageSmoothingQuality = 'high'; x.imageSmoothingQuality = 'best';
+        const set = [x.filter, x.imageSmoothingQuality];
+        x.rect(0, 0, 3, 1); x.reset(); x.restore();
+        [set, px(0), x.fillStyle, x.globalAlpha, x.filter, x.imageSmoothingQuality, x.direction, x.letterSpacing,
+         x.getTransform().e, x.isPointInPath(1, 0.5)].join('|')");
+    assert_eq!(out, "blur(2px),high|0,0,0,0|#000000|1|none|low|inherit|0px|0|false");
+    let out = js(&mut p, "const o = document.createElement('canvas').getContext('2d',
+            {alpha: false, colorSpace: 'display-p3', willReadFrequently: true});
+        o.clearRect(0, 0, 9, 9);
+        [JSON.stringify(x.getContextAttributes()), Array.from(o.getImageData(0, 0, 1, 1).data),
+         o.createImageData(1, 1).colorSpace, JSON.stringify(o.getContextAttributes())].join('|')");
+    assert_eq!(out, "{\"alpha\":true,\"colorSpace\":\"srgb\",\"colorType\":\"unorm8\",\"toneMapping\":{\"mode\":\"standard\"},\"desynchronized\":false,\"willReadFrequently\":false}|\
+        0,0,0,255|display-p3|\
+        {\"alpha\":false,\"colorSpace\":\"display-p3\",\"colorType\":\"unorm8\",\"toneMapping\":{\"mode\":\"standard\"},\"desynchronized\":false,\"willReadFrequently\":true}", "the settings of the call that made the context hold");
+    let out = js(&mut p, "x.beginPath(); x.rect(0, 0, 10, 10); x.rect(2, 2, 4, 4);
+        const q = new Path2D(); q.rect(20, 20, 5, 5);
+        const inside = [x.isPointInPath(3, 3), x.isPointInPath(3, 3, 'evenodd'), x.isPointInPath(8, 8, 'evenodd'),
+            x.isPointInPath(11, 3), x.isPointInPath(10, 3), x.isPointInPath(q, 22, 22), x.isPointInPath(22, 22),
+            x.isPointInPath(NaN, 3), thrown(() => x.isPointInPath(3, 3, 'odd'))];
+        x.translate(100, 0); x.beginPath(); x.rect(0, 0, 1, 1);
+        [...inside, x.isPointInPath(100.5, 0.5), x.isPointInPath(0.5, 0.5)].join()");
+    assert_eq!(out, "true,false,true,false,true,true,false,false,TypeError,true,false");
 }

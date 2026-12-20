@@ -12,17 +12,14 @@ use makepad_web_types::{
     GpuTextureSampleType, GpuTextureViewDimension, WgslEntryPointInfo, WgslModuleReflection,
 };
 
-use crate::parse::parse_texture_format;
+use crate::layout_compat::TextureAccess;
+use crate::parse::DescriptorEnum;
 
 pub(crate) fn fallback_reflect_wgsl(source: &str) -> WgslModuleReflection {
     let cleaned = strip_wgsl_comments(source);
     let bindings = scan_module_bindings(&cleaned);
     let entry_points = scan_entry_points(&cleaned, &bindings);
-    WgslModuleReflection {
-        entry_points,
-        overrides: Vec::new(),
-        messages: Vec::new(),
-    }
+    WgslModuleReflection { entry_points, ..Default::default() }
 }
 
 fn strip_wgsl_comments(src: &str) -> String {
@@ -64,12 +61,20 @@ fn strip_wgsl_comments(src: &str) -> String {
     out
 }
 
+/// The binding types `source` declares, by `(group, binding)`, with each storage texture's
+/// access: what a compiler's reflection may not carry (a multisampled texture, a storage
+/// texture's dimension, read-only versus write-only access) the declarations still name.
+pub(crate) fn scan_binding_decls(source: &str) -> BTreeMap<(u32, u32), (GpuBindingType, Option<TextureAccess>)> {
+    scan_module_bindings(&strip_wgsl_comments(source)).into_iter().map(|b| ((b.group, b.binding), (b.ty, b.access))).collect()
+}
+
 #[derive(Clone, Debug)]
 struct ScannedBinding {
     group: u32,
     binding: u32,
     name: String,
     ty: GpuBindingType,
+    access: Option<TextureAccess>,
 }
 
 fn scan_module_bindings(src: &str) -> Vec<ScannedBinding> {
@@ -102,8 +107,8 @@ fn scan_module_bindings(src: &str) -> Vec<ScannedBinding> {
                 {
                     let stmt_end = src[cursor..].find(';').map(|off| cursor + off).unwrap_or(src.len());
                     let decl = &src[cursor + 3..stmt_end];
-                    if let Some((name, ty)) = parse_var_decl(decl) {
-                        out.push(ScannedBinding { group: g, binding: b, name, ty });
+                    if let Some((name, (ty, access))) = parse_var_decl(decl) {
+                        out.push(ScannedBinding { group: g, binding: b, name, ty, access });
                     }
                     pos = stmt_end.saturating_add(1).min(bytes.len());
                     continue;
@@ -117,7 +122,7 @@ fn scan_module_bindings(src: &str) -> Vec<ScannedBinding> {
     out
 }
 
-fn parse_var_decl(decl: &str) -> Option<(String, GpuBindingType)> {
+fn parse_var_decl(decl: &str) -> Option<(String, (GpuBindingType, Option<TextureAccess>))> {
     let s = decl.trim();
     let (addr_space, rest) = if let Some(inner) = s.strip_prefix('<') {
         let close = inner.find('>')?;
@@ -132,43 +137,55 @@ fn parse_var_decl(decl: &str) -> Option<(String, GpuBindingType)> {
     Some((name, ty))
 }
 
-fn classify_wgsl_binding_type(addr_space: Option<&str>, ty_str: &str) -> Option<GpuBindingType> {
+fn classify_wgsl_binding_type(addr_space: Option<&str>, ty_str: &str) -> Option<(GpuBindingType, Option<TextureAccess>)> {
     if let Some(space) = addr_space {
         let parts: Vec<&str> = space.split(',').map(str::trim).collect();
         match parts.first().copied()? {
             "uniform" => {
-                return Some(GpuBindingType::UniformBuffer {
+                return Some((GpuBindingType::UniformBuffer {
                     has_dynamic_offset: false,
                     min_binding_size: 0,
-                });
+                }, None));
             }
             "storage" => {
                 let read_only = !matches!(parts.get(1).copied(), Some("read_write"));
-                return Some(GpuBindingType::StorageBuffer {
+                return Some((GpuBindingType::StorageBuffer {
                     read_only,
                     has_dynamic_offset: false,
                     min_binding_size: 0,
-                });
+                }, None));
             }
             _ => return None,
         }
     }
     let t = ty_str.trim();
     if t == "sampler" {
-        return Some(GpuBindingType::Sampler { comparison: false, non_filtering: false });
+        return Some((GpuBindingType::Sampler { comparison: false, non_filtering: false }, None));
     }
     if t == "sampler_comparison" {
-        return Some(GpuBindingType::Sampler { comparison: true, non_filtering: false });
+        return Some((GpuBindingType::Sampler { comparison: true, non_filtering: false }, None));
     }
-    if let Some(inner) = t.strip_prefix("texture_storage_2d<").and_then(|x| x.strip_suffix('>')) {
+    if t == "texture_external" {
+        let ty = GpuBindingType::Texture { dimension: GpuTextureViewDimension::D2, sample_type: GpuTextureSampleType::Float, multisampled: false };
+        return Some((ty, Some(TextureAccess::External)));
+    }
+    let storage_dims = [
+        ("texture_storage_1d<", GpuTextureViewDimension::D1),
+        ("texture_storage_2d_array<", GpuTextureViewDimension::D2Array),
+        ("texture_storage_2d<", GpuTextureViewDimension::D2),
+        ("texture_storage_3d<", GpuTextureViewDimension::D3),
+    ];
+    for (prefix, dimension) in storage_dims {
+        let Some(inner) = t.strip_prefix(prefix).and_then(|x| x.strip_suffix('>')) else { continue };
         let mut parts = inner.split(',').map(str::trim);
-        let fmt = parts.next().and_then(parse_texture_format).unwrap_or(GpuTextureFormat::Rgba8Unorm);
-        let read_write = matches!(parts.next(), Some("read_write"));
-        return Some(GpuBindingType::StorageTexture {
-            format: fmt,
-            dimension: GpuTextureViewDimension::D2,
-            read_write,
-        });
+        let format = parts.next().and_then(GpuTextureFormat::parse).unwrap_or(GpuTextureFormat::Rgba8Unorm);
+        let access = match parts.next() {
+            Some("read") => TextureAccess::ReadOnly,
+            Some("read_write") => TextureAccess::ReadWrite,
+            _ => TextureAccess::WriteOnly,
+        };
+        let read_write = access == TextureAccess::ReadWrite;
+        return Some((GpuBindingType::StorageTexture { format, dimension, read_write }, Some(access)));
     }
     let (dim, multisampled, is_depth, rest) = if let Some(r) = t.strip_prefix("texture_depth_2d_array") {
         (GpuTextureViewDimension::D2Array, false, true, r)
@@ -206,7 +223,7 @@ fn classify_wgsl_binding_type(addr_space: Option<&str>, ty_str: &str) -> Option<
             _ => GpuTextureSampleType::Float,
         }
     };
-    Some(GpuBindingType::Texture { dimension: dim, sample_type, multisampled })
+    Some((GpuBindingType::Texture { dimension: dim, sample_type, multisampled }, None))
 }
 
 fn scan_entry_points(src: &str, bindings: &[ScannedBinding]) -> Vec<WgslEntryPointInfo> {
@@ -256,9 +273,11 @@ fn scan_entry_points(src: &str, bindings: &[ScannedBinding]) -> Vec<WgslEntryPoi
                         name,
                         stage: st,
                         workgroup_size: wg_size,
+                        workgroup_storage_size: 0,
                         bind_groups,
                         vertex_locations: Vec::new(),
                         color_outputs: Vec::new(),
+                        sampled_pairs: Vec::new(),
                     });
                     pos = name_end;
                     continue;
@@ -296,20 +315,17 @@ fn collect_referenced_bindings(
 }
 
 fn ident_in_text(text: &str, ident: &str) -> bool {
-    if ident.is_empty() {
-        return false;
-    }
-    let bytes = text.as_bytes();
+    let Some(first) = ident.chars().next() else { return false };
     let mut search = 0;
     while let Some(rel) = text[search..].find(ident) {
         let start = search + rel;
         let end = start + ident.len();
-        let left_ok = start == 0 || !is_ident_byte(bytes[start - 1]);
-        let right_ok = end == bytes.len() || !is_ident_byte(bytes[end]);
+        let left_ok = !text[..start].chars().next_back().is_some_and(is_ident_char);
+        let right_ok = !text[end..].chars().next().is_some_and(is_ident_char);
         if left_ok && right_ok {
             return true;
         }
-        search = start + 1;
+        search = start + first.len_utf8();
     }
     false
 }
@@ -340,16 +356,14 @@ fn skip_ws(src: &str, mut i: usize) -> usize {
     i
 }
 
-fn is_ident_byte(b: u8) -> bool {
-    b.is_ascii_alphanumeric() || b == b'_'
+/// A WGSL identifier character: XID_Continue, approximated by the Unicode alphanumeric property
+/// and `_` as the WGSL lexer reads it.
+fn is_ident_char(c: char) -> bool {
+    c.is_alphanumeric() || c == '_'
 }
 
-fn scan_ident_end(src: &str, mut i: usize) -> usize {
-    let bytes = src.as_bytes();
-    while i < bytes.len() && is_ident_byte(bytes[i]) {
-        i += 1;
-    }
-    i
+fn scan_ident_end(src: &str, i: usize) -> usize {
+    src[i..].find(|c: char| !is_ident_char(c)).map_or(src.len(), |n| i + n)
 }
 
 fn parse_attr(src: &str, at_pos: usize) -> (&str, &str, usize) {

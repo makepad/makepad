@@ -119,7 +119,7 @@ impl Parser<'_> {
             }
         }
         let name = self.ident()?;
-        let f = self.function_flags(Some(name), FuncKind::Normal, false, is_async, star, line, start)?;
+        let f = self.function_flags(Some(name), FuncKind::Normal, Form::Declaration, is_async, star, line, start)?;
         let decl = self.ast.add_stmt(Stmt::FuncDecl(f), line);
         if pos == StmtPos::IfBranch {
             return Ok(self.ast.add_stmt(Stmt::Block(vec![decl]), line));
@@ -204,7 +204,11 @@ impl Parser<'_> {
                     self.expect_p(P::LParen)?;
                     let object = self.expression()?;
                     self.expect_p(P::RParen)?;
-                    Stmt::With(object, self.statement()?)
+                    self.ctx().uses.dynamic = true;
+                    let old = std::mem::replace(&mut self.ctx().mode, Mode::Eager);
+                    let body = self.statement()?;
+                    self.ctx().mode = old;
+                    Stmt::With(object, body)
                 }
                 Kw::Return => {
                     if self.ctx().in_initializer {
@@ -394,14 +398,12 @@ impl Parser<'_> {
 
     pub(super) fn binding_name(&mut self, kind: VarKind) -> PResult<Pattern> {
         let p = self.binding_pattern()?;
-        let mut names = Vec::new();
-        p.names(&mut names);
-        if kind == VarKind::Var {
-            for name in names {
+        for &name in p.bound_names(&mut Vec::new()) {
+            if kind == VarKind::Var {
                 self.declare_var(name);
+            } else if name == Atom::LET {
+                return self.err("let is disallowed as a lexically bound name");
             }
-        } else if names.contains(&Atom::LET) {
-            return self.err("let is disallowed as a lexically bound name");
         }
         Ok(p)
     }
@@ -519,7 +521,7 @@ impl Parser<'_> {
             if self.is_contextual(Atom::OF) {
                 if !awaiting
                     && matches!(self.ast.expr(e), Expr::Ident(Atom::ASYNC))
-                    && !self.ast.parenthesized.contains(&e.0)
+                    && !self.ast.parenthesized.contains(e)
                     && self.escaped_ident != Some(e)
                 {
                     return self.err("The left-hand side of a for-of loop may not be 'async'");
@@ -547,7 +549,7 @@ impl Parser<'_> {
 
     pub(super) fn for_target(&self, e: ExprId) -> PResult<ForInHead> {
         match self.ast.expr(e) {
-            Expr::Array(_) | Expr::Object(_) if !self.ast.parenthesized.contains(&e.0) => {
+            Expr::Array(_) | Expr::Object(_) if !self.ast.parenthesized.contains(e) => {
                 Ok(ForInHead::Pattern(self.expr_to_pattern(e, false)?))
             }
             Expr::Ident(n) => {

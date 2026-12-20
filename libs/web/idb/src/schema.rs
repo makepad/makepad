@@ -1,7 +1,30 @@
 #![forbid(unsafe_code)]
-use crate::IdbError;
+use crate::{IdbError, IdbKvBackend, TransactionState};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::OnceLock;
+
+/// A DOMString ordered by its original UTF-16 code units, including lone surrogates.
+#[derive(Clone, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct IdbName(pub Vec<u16>);
+
+impl IdbName {
+    pub fn as_utf16(&self) -> &[u16] {
+        &self.0
+    }
+}
+
+impl From<&str> for IdbName {
+    fn from(name: &str) -> Self { Self(name.encode_utf16().collect()) }
+}
+impl From<String> for IdbName {
+    fn from(name: String) -> Self { name.as_str().into() }
+}
+impl From<&String> for IdbName {
+    fn from(name: &String) -> Self { name.as_str().into() }
+}
+impl From<&IdbName> for IdbName {
+    fn from(name: &IdbName) -> Self { name.clone() }
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum KeyPath {
@@ -70,14 +93,14 @@ fn identifier_char(c: char, continuation: bool) -> bool {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DbMetadata {
-    pub name: String,
+    pub name: IdbName,
     pub version: u64,
     pub next_store_id: u64,
-    pub stores: BTreeMap<String, StoreMeta>,
+    pub stores: BTreeMap<IdbName, StoreMeta>,
 }
 
 impl DbMetadata {
-    pub fn new(name: String) -> Self {
+    pub fn new(name: IdbName) -> Self {
         Self { name, version: 0, next_store_id: 1, stores: BTreeMap::new() }
     }
 }
@@ -89,7 +112,7 @@ pub struct StoreMeta {
     pub auto_increment: bool,
     pub key_generator: u64,
     pub next_index_id: u64,
-    pub indexes: BTreeMap<String, IndexMeta>,
+    pub indexes: BTreeMap<IdbName, IndexMeta>,
 }
 
 impl StoreMeta {
@@ -104,6 +127,72 @@ pub struct IndexMeta {
     pub key_path: KeyPath,
     pub unique: bool,
     pub multi_entry: bool,
+}
+
+/// A change of the schema by an upgrade, with the names in use when script made it.
+#[derive(Debug)]
+pub enum SchemaChange {
+    CreateStore { name: IdbName, key_path: Option<KeyPath>, auto_increment: bool },
+    DeleteStore { name: IdbName },
+    RenameStore { from: IdbName, to: IdbName },
+    CreateIndex { store: IdbName, name: IdbName, key_path: KeyPath, unique: bool, multi_entry: bool },
+    DeleteIndex { store: IdbName, name: IdbName },
+    RenameIndex { store: IdbName, from: IdbName, to: IdbName },
+}
+impl SchemaChange {
+    /// Validate and update the script-visible schema without touching any records.
+    /// A new store or index gets the same id as on the worker.
+    pub fn apply(&self, meta: &mut DbMetadata) -> Result<(), IdbError> {
+        fn rename<T>(map: &mut BTreeMap<IdbName, T>, from: &IdbName, to: &IdbName) -> Result<(), IdbError> {
+            if from != to && map.contains_key(to) { return Err(IdbError::ConstraintError); }
+            let item = map.remove(from).ok_or(IdbError::NotFoundError)?;
+            map.insert(to.clone(), item);
+            Ok(())
+        }
+        match self {
+            Self::CreateStore { name, key_path, auto_increment } => {
+                if let Some(path) = key_path { path.validate()?; }
+                if meta.stores.contains_key(name) { return Err(IdbError::ConstraintError); }
+                if *auto_increment && key_path.as_ref().is_some_and(|p| !matches!(p, KeyPath::Single(s) if !s.is_empty())) {
+                    return Err(IdbError::InvalidAccessError);
+                }
+                let id = meta.next_store_id;
+                meta.next_store_id = id.checked_add(1).ok_or(IdbError::ConstraintError)?;
+                meta.stores.insert(name.clone(), StoreMeta::new(id, key_path.clone(), *auto_increment));
+            }
+            Self::DeleteStore { name } => { meta.stores.remove(name).ok_or(IdbError::NotFoundError)?; }
+            Self::RenameStore { from, to } => rename(&mut meta.stores, from, to)?,
+            Self::CreateIndex { store, name, key_path, unique, multi_entry } => {
+                let store = meta.stores.get_mut(store).ok_or(IdbError::NotFoundError)?;
+                if store.indexes.contains_key(name) { return Err(IdbError::ConstraintError); }
+                key_path.validate()?;
+                if *multi_entry && matches!(key_path, KeyPath::Sequence(_)) { return Err(IdbError::InvalidAccessError); }
+                let id = store.next_index_id;
+                store.next_index_id = id.checked_add(1).ok_or(IdbError::ConstraintError)?;
+                store.indexes.insert(name.clone(), IndexMeta { id, key_path: key_path.clone(), unique: *unique, multi_entry: *multi_entry });
+            }
+            Self::DeleteIndex { store, name } => {
+                let store = meta.stores.get_mut(store).ok_or(IdbError::NotFoundError)?;
+                store.indexes.remove(name).ok_or(IdbError::NotFoundError)?;
+            }
+            Self::RenameIndex { store, from, to } => {
+                let store = meta.stores.get_mut(store).ok_or(IdbError::NotFoundError)?;
+                rename(&mut store.indexes, from, to)?;
+            }
+        }
+        Ok(())
+    }
+    /// The change in the database, over the records that are there when its turn comes.
+    pub(crate) fn execute(self, tx: &mut TransactionState, kv: &dyn IdbKvBackend) -> Result<(), IdbError> {
+        match self {
+            Self::CreateStore { name, key_path, auto_increment } => tx.create_object_store(name, key_path, auto_increment),
+            Self::DeleteStore { name } => tx.delete_object_store(kv, name),
+            Self::RenameStore { from, to } => tx.rename_object_store(from, to),
+            Self::CreateIndex { store, name, key_path, unique, multi_entry } => tx.create_index(kv, store, name, key_path, unique, multi_entry),
+            Self::DeleteIndex { store, name } => tx.delete_index(kv, store, name),
+            Self::RenameIndex { store, from, to } => tx.rename_index(store, from, to),
+        }
+    }
 }
 
 // Counted fields use little-endian u32 lengths. Check each declared count against the
@@ -151,6 +240,15 @@ impl<'a> Reader<'a> {
     pub fn string(&mut self) -> CodecResult<String> {
         String::from_utf8(self.bytes()?.to_owned()).map_err(|_| IdbError::DataError)
     }
+    /// DOM strings count UTF-16 code units and retain unpaired surrogates.
+    pub fn utf16(&mut self) -> CodecResult<Vec<u16>> {
+        let bytes = self.count()?.checked_mul(2).ok_or(IdbError::DataError)?;
+        Ok(self.take(bytes)?.chunks_exact(2).map(|p| u16::from_le_bytes([p[0], p[1]])).collect())
+    }
+
+    fn name(&mut self, legacy: bool) -> CodecResult<IdbName> {
+        if legacy { self.string().map(IdbName::from) } else { self.utf16().map(IdbName) }
+    }
     pub fn end(self) -> CodecResult<()> {
         if self.0.is_empty() {
             Ok(())
@@ -178,6 +276,11 @@ impl Writer {
     pub fn bytes(&mut self, b: &[u8]) -> CodecResult<()> {
         self.count(b.len())?;
         self.0.extend_from_slice(b);
+        Ok(())
+    }
+    pub fn utf16(&mut self, units: &[u16]) -> CodecResult<()> {
+        self.count(units.len())?;
+        self.0.extend(units.iter().flat_map(|u| u.to_le_bytes()));
         Ok(())
     }
 }
@@ -211,13 +314,13 @@ fn read_path(r: &mut Reader<'_>, tag: u8) -> CodecResult<KeyPath> {
 }
 
 pub fn encode_metadata(meta: &DbMetadata) -> Result<Vec<u8>, IdbError> {
-    let mut w = Writer(b"IDBM01".to_vec());
-    w.bytes(meta.name.as_bytes())?;
+    let mut w = Writer(b"IDBM02".to_vec());
+    w.utf16(meta.name.as_utf16())?;
     w.u64(meta.version);
     w.u64(meta.next_store_id);
     w.count(meta.stores.len())?;
     for (name, store) in &meta.stores {
-        w.bytes(name.as_bytes())?;
+        w.utf16(name.as_utf16())?;
         w.u64(store.id);
         if let Some(path) = &store.key_path {
             write_path(&mut w, path)?;
@@ -229,7 +332,7 @@ pub fn encode_metadata(meta: &DbMetadata) -> Result<Vec<u8>, IdbError> {
         w.u64(store.next_index_id);
         w.count(store.indexes.len())?;
         for (name, index) in &store.indexes {
-            w.bytes(name.as_bytes())?;
+            w.utf16(name.as_utf16())?;
             w.u64(index.id);
             write_path(&mut w, &index.key_path)?;
             w.u8(index.unique.into());
@@ -241,10 +344,12 @@ pub fn encode_metadata(meta: &DbMetadata) -> Result<Vec<u8>, IdbError> {
 
 pub fn decode_metadata(bytes: &[u8]) -> Result<DbMetadata, IdbError> {
     let mut r = Reader(bytes);
-    if r.take(6)? != b"IDBM01" {
-        return Err(IdbError::DataError);
-    }
-    let mut db = DbMetadata::new(r.string()?);
+    let legacy = match r.take(6)? {
+        b"IDBM01" => true,
+        b"IDBM02" => false,
+        _ => return Err(IdbError::DataError),
+    };
+    let mut db = DbMetadata::new(r.name(legacy)?);
     db.version = r.u64()?;
     db.next_store_id = r.u64()?;
     if db.next_store_id == 0 {
@@ -252,7 +357,7 @@ pub fn decode_metadata(bytes: &[u8]) -> Result<DbMetadata, IdbError> {
     }
     let mut store_ids = BTreeSet::new();
     for _ in 0..r.count()? {
-        let name = r.string()?;
+        let name = r.name(legacy)?;
         let id = r.u64()?;
         let tag = r.u8()?;
         let path = if tag == 0 { None } else { Some(read_path(&mut r, tag)?) };
@@ -268,7 +373,7 @@ pub fn decode_metadata(bytes: &[u8]) -> Result<DbMetadata, IdbError> {
         }
         let mut index_ids = BTreeSet::new();
         for _ in 0..r.count()? {
-            let name = r.string()?;
+            let name = r.name(legacy)?;
             let id = r.u64()?;
             let tag = r.u8()?;
             let key_path = read_path(&mut r, tag)?;
@@ -295,3 +400,38 @@ pub fn decode_metadata(bytes: &[u8]) -> Result<DbMetadata, IdbError> {
 const ID_START: &str = "hCaGavBBKBEBFXBfBqOEMOFHBBBhEFBCCEBBGBBDBBBUBzCBrEImFBmBCBGpBnCbEEtBrBjBCBjDBBPCHCKDCBQBBed5CLBYhBJCEBFWEBJBDBXZHLFYBHQqB6B2BDBSBHKPQEICCCWBHBBDEDBQBNCBDOCKBIGECCWBHBCBCBCfEBBTDQJBDBWBHBCBFDBSBPCXBLICCCWBHBCBFDBeCBDPBRBBGDDBEDCBBBCDCDDDMWB0BIBDBXBQDBaDBCCCeBEIBDBXBKBFDBeDBCPCRJBDBpBCBQBFDIDYGFSDYBJBBCH6BwBBCMH6BCBBBFBYBBBKBCJBCFBBVEgBB/BIBkBbFzDrBUBQGEEDBDCHDENMBRmBBBFBCrBBtKBECHBBBECpBBEChBBECHBBBECPB5BBECjClBQQ2CCGDsTCRBaFrCDLHSNTOSONBDP0BjBBEBjC5CHpBBBFmCKfxBeCFLsBEa2BXJ1ByCB9CvBRI2BeNCKsBakBpBDKkBCLFrBCDpBEBGBCDBFgGgC2ICGCmBCGCIBBBBBBBfC1BBHBBDDBHDECGENFDBH0DBNBQNlDBEBCKBBCGGBBBBBBQCEFFEBRpB3zClHGEDCMmBBBFBC4BHBQXJHBHBHBHBHBHBHBHmRDZJHFCFE2CEFB6CBEFrBB+CRgBwBQgQguGgCt0VjCuBCtIDQKCUvBQfCwCnBJCnDCyCURBDBEBXd0BOyB+BGDBBCLcKXZdHvBcBQFBKKFBpBXDBIUXDBDyBBBDCCFCBBBYDCLHDMGCGCGJHBHBrBBOGzDdk9KMXExBkoIuLCqDmBHMFFBBKBNBFBBBCBCBsDhBrLSgCC2BoBM0DFBnEkBaGaL5CDGCGCGCDjBMBaBTBCBPCOiB7DlC1BrIdDxBvBgBNeFmBKeCkBEIBFqB+ESkBEkBEoBI0BMLBPBHBCBLBPBHBCD0BM3JJWKIYGBqBBJlCGCBBsBBCDBCXKXJfhCTBCKWKaGamB4BGCgCBPEBDBdqBdDdjBIBcb2BKWKTNSuDpC3BzBNzBNkBmBcJX6HqBGCQG4BdKBIWqBSuBVbXM1B5BCCBNtBgBZakBdBCBIjBDBMwBOEVBBBjBSBZTC/BHBBBEBPBKHvBmBICCCWBHBCBFDBSBMFeKBBCBBmBBBZBBBsB1BSEUDewBUCBB4FvBpBEkBwBUB7BrBNBnCblBH5FsB0DgCfICBCIBCBYPBBB+CICnBQBBBcBKoBHBVBLuBTBSpCnGhBfJBlBRBxBewDHBCBmBVBZGBCBgBOBXsBkITPBBNBiB8DBvC6cmDvDRkGsyChDPwhBRGZ78DFnS51Gei3B5RHfRvCReSwBQEfVFTwNtBzGgCgBZCZsBrCFBiCNgCCBBOFJ2mHpBgBhDzD9vIEBHBCBjJPBdDCBOEIsMkoCrDFNDJHKm7F1CBnCBCCBCCCEBMBBBHBhCBECIBHBcBEBFBBDHB0KCZBZBfBZBfBZBfBZBfBZBI05BfGGlI+ByEtBKHQBhKeSsBkPckHeCBvGfBDBCBHCFJCgHHBEBCBPBlG7BkCHB0lBEBbBCBBCBBKBEBBBBGBEBBBBBBDBCBBCBBBBBBBBBBCBBCEBHBEBEBBBKBRFDBFBRkqEg3pBgB+oECu0FCxpHPuTitC+QivBr6EFqpI";
 
 const ID_CONTINUE: &str = "wBKHaEBBavBBKBBBCBFXBfBqOEMOFHBBBR1DBCCEBBGFBBBUBzCBrEBFCmFBmBCBGpBItBBBBCBCBBIbEEdLFqCEmDBICKBTCBQ7BClDO2BEBCBCuBScELFYBHHrCBhECKBTBICCCWBHBBDECJCCCEIBECBFCMKBBBCDBGECCWBHBCBCBCCBBFECCDDBHEBBHQLDBJBDBWBHBCBFCKBDBDCBPECKJHBDBICCCWBHBCBFCJCCCDHDECBFCKBBQCBGDDBEDCBBBCDCDDDMEFDDBECBGBOKQNBDBXBQCJBDBEHCBDBCCECKQEBIBDBXBKBFCJBDBEHCFDBECKBDMNBDBzBBDBFFEHFCKKGBDBSDYBJBBCHDBEGBBBIGKCCN6BFPBKnBCBBBFBYBBBXCFBBBHBKCEgBBXCGKLBBBBBEKBkBEUBSBkBJB5BqCGuCCmBBBFBCrBBtKBECHBBBECpBBEChBBECHBBBECPB5BBECjCCDJJOQQ2CCGDsTCRBaFrCDLHWJWLUMNBDBCM0CDBECCKhBDBLG5CHrBFmCKfBMEMKoBCFLsBEaGLlBcE/BBdCLGKNBIOBfCMUtCDKRJM0DM4BIKDxBCLFrBCDQDBnBF2QCGCmBCGCIBBBBBBBfC1BBHBBDDBHDECGENFDBHPCxBCTBcBNBQNzBNEBDMRBEBCKBBCGGBBBBBBQCEFFEBRpB3zClHGJMmBBBFBC4BHBPYJHBHBHBHBHBHBHBHBgBlQDZPBFCFE2CCHB/CFrBB+CRgBwBQgQguGgCt0VjCuBCtIDcUwBEKBzDlBJCnDCyCU3BEBT0BMmCKKGYDBBxBCkBMdDhCOLGfB3BJOCKGXDpCYDCQCFKGCGCGJHBHBrBBOG7DBCCKGk9KMXExBkoIuLCqDmBHMFFMBNBFBBBCBCBsDhBrLSgCC2BoBMEQQQDCYDgBFBnETKHaEBBaK6CDGCGCGCDjBMBaBTBCBPCOiB7DlC1BoEBiEdDxBPBfgBNeFrBFeCkBEIBFqB+ECKGkBEkBEoBI0BMLBPBHBCBLBPBHBCD0BM3JJWKIYGBqBBJlCGCBBsBBCDBCXKXJfhCTBCKWKaGamB4BGCgCEBCFIBDBdCDEBgBdDdjBIBeZ2BKWKTNSuDpC3BzBNzBNoBIKGmBDFBX6HqBBCDCQGyBjBKBIhBfWqBVbXJnCfQJ8BHBNZHKG1BBKEEIkBCBJlCEEBNBBjBSBlBGE+BHBBBEBPBKH7BFKGEBICCCWBHBCBFBKCCCDCBGBFHCHDFLKBBCBBmBBKBBCBBEBINCdrCFKEEemCBBIKmF2BCJXGiBhCDBLKmB5BHKGUcbCPEKGH5F7BlDqCVICBCIBCBeBCCJMKmCICuBCIBCb/BIBIqCDBSpCnDI4ChBPKGJBtBBJPKYeCWBOpCHBCBsBDBBCBJIKGGBCBlBBCBGHKGsBEK2HXJRBpBDFNL1CBvC6cmDvDRkGsyChDPwhBQWK78DFnS51G6Bm2B5RHfBKGvCBKGeCFL3BJEMKJVFTwNtBDKmGgCgBZCZsBrCE5BHRgCCBCLHJ2mHpBgBhDzD9vIEBHBCBjJPBdDCBOEIsMkoCrDFNDJHKDCxiEKmQuBCX+QFDGIICHeE0ED7N1CBnCBCCBCCCEBMBBBHBhCBECIBHBcBEBFBBDHB0KCZBZBfBZBfBZBfBZBfBZBICyBgQ3BEyBIBOBWFBPwiBfGG1GHBRCHBCBFF+BhBBwDtBDOCKEBhKfR6B2OqB2GrBlGfBWICgHHBEBCBPBlGLHpBsCEKmlBEBbBCBBCBBKBEBBBBGBEBBBBBBDBCBBCBBBBBBBBBBCBBCEBHBEBEBBBKBRFDBFBR0pDKmgBg3pBgB+oECu0FCxpHPuTitC+QivBr6EFqpImkzVwH";
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{IdbEngine, OpenResult};
+    use makepad_web_net::Origin;
+
+    #[test]
+    fn optimistic_schema_matches_each_worker_transition() {
+        let engine = IdbEngine::default();
+        let site = Origin::Tuple { scheme: "https".into(), host: "schema.example".into(), port: 443 };
+        let kv = engine.store(&site).unwrap();
+        let ticket = engine.open(&site, "db", None).unwrap();
+        let OpenResult::Upgrade { mut tx, .. } = engine.poll_open(ticket).unwrap() else { panic!("fresh database") };
+        let mut view = tx.meta_snapshot.clone();
+        let create = || SchemaChange::CreateStore { name: "s".into(), key_path: None, auto_increment: true };
+        for change in [
+            create(),
+            SchemaChange::CreateIndex { store: "s".into(), name: "i".into(), key_path: KeyPath::Single("x".into()),
+                unique: false, multi_entry: true },
+            SchemaChange::RenameStore { from: "s".into(), to: "other".into() },
+            SchemaChange::RenameIndex { store: "other".into(), from: "i".into(), to: "j".into() },
+            SchemaChange::DeleteIndex { store: "other".into(), name: "j".into() },
+            SchemaChange::DeleteStore { name: "other".into() },
+            create(),
+        ] {
+            change.apply(&mut view).unwrap();
+            change.execute(&mut tx, kv.as_ref()).unwrap();
+            assert_eq!(view, tx.meta_snapshot);
+        }
+        assert_eq!(create().apply(&mut view), Err(IdbError::ConstraintError));
+        assert_eq!(view, tx.meta_snapshot);
+        tx.abort();
+    }
+}

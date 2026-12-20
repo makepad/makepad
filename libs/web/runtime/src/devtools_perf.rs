@@ -369,7 +369,7 @@ impl WebHost {
     /// A new engine replaces the document's: its sheets get their names, and an armed
     /// recording keeps the old engine's selector counters and arms the new one.
     pub(crate) fn devtools_engine_replaced(&mut self, engine: &mut StyleEngine) {
-        crate::devtools_inspect::label_sheets(engine, &self.page.sheets, &self.page.dom);
+        crate::devtools_inspect::label_sheet_tail(engine, &self.page.sheets, &self.page.dom, 0);
         if self.sub.devtools.recording {
             self.sub.devtools.harvest(&self.engine);
             engine.set_selector_profiling(true);

@@ -1,5 +1,43 @@
 use crate::NetError;
 use std::{collections::BTreeMap, sync::RwLock};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, LazyLock, Mutex, Weak};
+
+pub use makepad_web_paged_store as paged;
+pub use makepad_lock_free::{triple_buffer, Reader, Writer};
+#[doc(hidden)]
+pub use crate::disk_kv::read_legacy_kv;
+
+/// One lock and one admission controller per canonical browser root. History
+/// and the network backend can be constructed independently in either order.
+pub fn profile(root: &Path) -> paged::Result<Arc<paged::Profile>> {
+    static OPEN: LazyLock<Mutex<BTreeMap<PathBuf, Weak<paged::Profile>>>> = LazyLock::new(Mutex::default);
+    let root = std::path::absolute(root)?;
+    let canonical = match root.canonicalize() {
+        Ok(path) => path,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            paged::StdFs::new(&root)?;
+            root.canonicalize()?
+        }
+        Err(e) => return Err(e.into()),
+    };
+    let mut open = OPEN.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(owner) = open.get(&canonical).and_then(Weak::upgrade) { return Ok(owner); }
+    open.retain(|_, entry| entry.strong_count() > 0);
+    let owner = paged::Profile::open(Arc::new(paged::StdFs::new(&canonical)?))?;
+    open.insert(canonical, Arc::downgrade(&owner));
+    Ok(owner)
+}
+
+/// Cold open on the owning worker. Only absence can bootstrap a new store.
+pub fn database(profile: &Arc<paged::Profile>, origin: &[u8], name: &[u8]) -> paged::Result<paged::PagedDb> {
+    let config = paged::Config::default();
+    match profile.open_db(origin, name, config, None) {
+        Err(paged::StoreError::Io(e)) if e.kind() == std::io::ErrorKind::NotFound =>
+            profile.create(origin, name, config, |_| Ok(())),
+        result => result,
+    }
+}
 
 #[derive(Clone, Debug)]
 pub enum KvOp {
@@ -48,5 +86,13 @@ impl KvStore for MemoryKvStore {
     }
     fn approx_bytes(&self) -> usize {
         self.0.read().unwrap().iter().map(|(k, v)| k.len() + v.len()).sum()
+    }
+}
+
+/// Checkpoint on the storage worker once replay would exceed a writer's
+/// normal page budget. Maintenance failures never undo a published commit.
+pub fn maintain(db: &paged::PagedDb) {
+    if db.wal_pressure().checkpoint_lag_bytes >= paged::Config::default().tx_dirty_budget as u64 {
+        if let Err(e) = db.try_checkpoint() { eprintln!("profile checkpoint deferred: {e}"); }
     }
 }

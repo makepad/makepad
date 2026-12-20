@@ -2,7 +2,8 @@
 
 use std::collections::BTreeSet;
 use std::fmt;
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, OnceLock, RwLock, Weak};
+use std::time::{Duration, Instant};
 
 /// Identifies a `<video>` presentation slot in `DisplayList` and `WebResourceStore`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -137,13 +138,55 @@ pub enum AudioCodecKind {
     Pcm,
 }
 
+/// A clockwise turn in quarter turns.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum VideoRotation {
+    #[default]
+    Deg0,
+    Deg90,
+    Deg180,
+    Deg270,
+}
+
+/// How a video track's coded pictures are shown: mirrored left to right (when `mirrored`),
+/// then turned clockwise by `rotation`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub struct VideoOrientation {
+    pub rotation: VideoRotation,
+    pub mirrored: bool,
+}
+
+impl VideoOrientation {
+    /// The size a `width` x `height` coded picture is shown at.
+    pub fn display_size(self, width: u32, height: u32) -> (u32, u32) {
+        match self.rotation {
+            VideoRotation::Deg0 | VideoRotation::Deg180 => (width, height),
+            VideoRotation::Deg90 | VideoRotation::Deg270 => (height, width),
+        }
+    }
+
+    /// Where the coded pixel `(x, y)` of a `width` x `height` picture is shown, within
+    /// [`Self::display_size`].
+    pub fn display_pixel(self, x: u32, y: u32, width: u32, height: u32) -> (u32, u32) {
+        let x = if self.mirrored { width - 1 - x } else { x };
+        match self.rotation {
+            VideoRotation::Deg0 => (x, y),
+            VideoRotation::Deg90 => (height - 1 - y, x),
+            VideoRotation::Deg180 => (width - 1 - x, height - 1 - y),
+            VideoRotation::Deg270 => (y, width - 1 - x),
+        }
+    }
+}
+
 /// Codec configuration extracted from an init segment (`moov`/`Tracks`).
 /// Passed whenever a track opens or switches resolution/profile (ABR).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct VideoCodecConfig {
     pub codec: VideoCodecKind,
+    /// The coded size; `orientation` gives the size it is shown at.
     pub width: u32,
     pub height: u32,
+    pub orientation: VideoOrientation,
     /// Bit depth per luma/chroma sample (8 or 10).
     pub bit_depth: u8,
     pub color: VideoColorSpace,
@@ -232,6 +275,9 @@ pub trait FrameRelease: Send + Sync {
     fn read_rgba8(&self) -> Option<(u32, u32, Vec<u8>)> {
         None
     }
+    /// The decoder's byte conversion when an imported NV12 picture can be sampled
+    /// in place. Other formats and non-importable pictures use the pixel path.
+    fn nv12_conversion(&self) -> Option<Nv12Conversion> { None }
 }
 
 /// Ref-counted frame lease. Dropping the last clone recycles the buffer/DPB slot to the decoder.
@@ -250,6 +296,30 @@ impl FrameLease {
     pub fn read_rgba8(&self) -> Option<(u32, u32, Vec<u8>)> {
         self.0.read_rgba8()
     }
+
+    pub fn nv12_conversion(&self) -> Option<Nv12Conversion> { self.0.nv12_conversion() }
+}
+
+/// 8.8 fixed-point RGB coefficients on (Y - black, Cb - 128, Cr - 128).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Nv12Conversion {
+    pub black: i32,
+    pub rows: [[i32; 3]; 3],
+}
+
+impl VideoColorSpace {
+    /// The byte conversion used for tightly packed software pictures.
+    pub fn nv12_conversion(self) -> Nv12Conversion {
+        let (black, y, rv, gu, gv, bu) = match (self.matrix, self.range) {
+            (VideoColorMatrix::Bt601, VideoColorRange::Limited) => (16, 298, 409, -100, -208, 516),
+            (VideoColorMatrix::Bt601, VideoColorRange::Full) => (0, 256, 359, -88, -183, 454),
+            (VideoColorMatrix::Bt2020, VideoColorRange::Limited) => (16, 298, 430, -48, -167, 548),
+            (VideoColorMatrix::Bt2020, VideoColorRange::Full) => (0, 256, 377, -42, -146, 481),
+            (VideoColorMatrix::Bt709, VideoColorRange::Full) => (0, 256, 403, -48, -120, 475),
+            (VideoColorMatrix::Bt709, VideoColorRange::Limited) => (16, 298, 459, -55, -136, 541),
+        };
+        Nv12Conversion { black, rows: [[y, 0, rv], [y, gu, gv], [y, bu, 0]] }
+    }
 }
 
 impl fmt::Debug for FrameLease {
@@ -261,6 +331,8 @@ impl fmt::Debug for FrameLease {
 /// Backing payload of a decoded frame crossing `libs/web/runtime` -> `ResourceOp` -> `libs/web/renderer`.
 #[derive(Clone, Debug)]
 pub enum VideoFrameBacking {
+    /// Opaque reference to a host-owned frame. Only its issuing broker can resolve it.
+    HostRef(u64),
     /// CPU-resident tightly-packed NV12 or RGBA8 bytes (`Arc` so `DisplayList`/tests clone cheaply;
     /// `FrameLease` returns the `Vec<u8>` to the decoder pool when unique or via dedicated recycler).
     CpuBytes(Arc<Vec<u8>>),
@@ -287,12 +359,26 @@ pub struct VideoFrameSurface {
     pub frame_id: u64,
     pub pts_ns: i64,
     pub duration_ns: i64,
+    /// The size of the stored (coded) pixels; [`Self::display_size`] is the size they are shown at.
     pub width: u32,
     pub height: u32,
+    pub orientation: VideoOrientation,
     pub layout: VideoPixelLayout,
     pub color: VideoColorSpace,
     pub backing: VideoFrameBacking,
     pub lease: Option<FrameLease>,
+}
+
+impl VideoFrameSurface {
+    /// The size the frame is shown at: its stored size, turned by its orientation.
+    pub fn display_size(&self) -> (u32, u32) {
+        self.orientation.display_size(self.width, self.height)
+    }
+
+    /// Whether the frame is the one on screen at `media_ns`: from its time up to its end.
+    pub fn covers(&self, media_ns: i64) -> bool {
+        self.pts_ns <= media_ns && media_ns < self.pts_ns.saturating_add(self.duration_ns.max(1))
+    }
 }
 
 impl PartialEq for VideoFrameSurface {
@@ -301,12 +387,16 @@ impl PartialEq for VideoFrameSurface {
             && self.pts_ns == other.pts_ns
             && self.width == other.width
             && self.height == other.height
+            && self.orientation == other.orientation
             && self.layout == other.layout
             && self.color == other.color
     }
 }
 
 impl Eq for VideoFrameSurface {}
+
+/// Sample rate of the internal mixer bus, including frames in `AudioClockSnapshot`.
+pub const MIXER_SAMPLE_RATE: u32 = 48_000;
 
 /// Decoded interleaved stereo f32 PCM at 48 kHz (normalized by the audio decoder/resampler).
 #[derive(Clone, Debug)]
@@ -371,12 +461,30 @@ pub struct AudioClockSnapshot {
     pub played_pts_ns: i64,
     /// Host monotonic timestamp (ns) when `played_pts_ns` was sampled.
     pub host_time_ns: u64,
-    /// Number of decoded audio frames still queued ahead of the DAC (for backpressure).
+    /// Number of decoded frames still queued ahead of the DAC, at `MIXER_SAMPLE_RATE`.
     pub buffered_frames: u32,
     /// Seek generation that produced this snapshot (stale generations are ignored).
     pub generation: u64,
     /// True once audio EOS has played out to the DAC.
     pub drained_eos: bool,
+}
+
+/// Clock shared with a display that presents decoded pictures between site turns.
+/// A snapshot is read from the mixer's atomics without waiting on the decoder.
+pub trait PlaybackClock: Send + Sync {
+    fn snapshot(&self) -> AudioClockSnapshot;
+}
+
+/// A decoder worker can continue a configured stream while the page is busy.
+/// Each call claims at most one packet. Stop on revocation or a stream boundary.
+pub trait PacketReader<P>: Send + Sync {
+    fn next_packet(&self) -> Option<P>;
+}
+
+/// The track owns the data. A blocked decoder must not pin an evicted range.
+pub enum BufferedInput {
+    Video(Weak<dyn PacketReader<EncodedVideoPacket>>),
+    Audio(Weak<dyn PacketReader<EncodedAudioPacket>>),
 }
 
 /// Host-side streaming decoder + audio sink for ONE `<video>` or `<audio>` element.
@@ -388,15 +496,21 @@ pub trait MediaDecoderSession: Send {
     /// Configure or reconfigure the audio decoder.
     fn configure_audio(&mut self, config: AudioCodecConfig, config_gen: u32) -> Result<(), MediaDecodeError>;
 
-    /// Non-blocking check whether the video decode input queue has room (backpressure bound: 8 packets).
+    /// Non-blocking check whether the video decode input queue has room. A host may
+    /// keep compressed packets ahead of the decoder, subject to sink credit.
     fn wants_video_input(&self) -> bool;
-    /// Non-blocking check whether the audio decode input queue has room (backpressure bound: 16 packets).
+    /// Non-blocking check whether the audio decode input queue has room, including
+    /// the compressed lead a sink may keep ahead of the mixer's PCM ring.
     fn wants_audio_input(&self) -> bool;
 
     /// Queue one compressed video access unit (in decode order).
     fn push_video(&mut self, pkt: EncodedVideoPacket) -> Result<(), MediaDecodeError>;
     /// Queue one compressed audio access unit.
     fn push_audio(&mut self, pkt: EncodedAudioPacket) -> Result<(), MediaDecodeError>;
+
+    /// Optional in-process continuation after the preceding pushes. Read only
+    /// with output credit and wake the page when the reader reaches a boundary.
+    fn read_buffered(&mut self, _input: BufferedInput) -> Result<bool, MediaDecodeError> { Ok(false) }
 
     /// Signal end-of-stream on video or audio so buffered B-frames / lookahead drain.
     fn end_video_input(&mut self);
@@ -411,8 +525,14 @@ pub trait MediaDecoderSession: Send {
     /// Drain newly decoded video frames in presentation order (non-blocking).
     fn poll_video_frames(&mut self, out: &mut Vec<VideoFrameSurface>) -> Result<(), MediaDecodeError>;
 
+    /// A decoder failure when pictures bypass the page through `video_surface`.
+    fn take_error(&mut self) -> Option<MediaDecodeError> { None }
+
     /// Latest audio master-clock snapshot from the realtime audio callback.
     fn audio_clock(&self) -> Option<AudioClockSnapshot>;
+
+    /// Optional live clock for an in-process compositor.
+    fn playback_clock(&self) -> Option<Arc<dyn PlaybackClock>> { None }
 
     /// True when the video decoder has drained all pictures after `end_video_input()`.
     fn video_eos_reached(&self) -> bool;
@@ -423,6 +543,13 @@ pub trait MediaDecoderSession: Send {
     /// Diverts the voice's 48 kHz output into `tap` (a `MediaElementAudioSourceNode`) instead of the
     /// speakers; `None` restores direct output. Hosts without a mixer ignore it.
     fn set_audio_tap(&mut self, _tap: Option<Arc<dyn MediaAudioTap>>) {}
+
+    /// Hands out this element's frame queue, once, starting at `playback` paced by `clock`. From
+    /// then on decoded pictures go to the queue instead of [`Self::poll_video_frames`]. `None`
+    /// when the session presents only through polling, or handed the queue out already.
+    fn video_surface(&mut self, _playback: VideoFrameStamp, _clock: SinkClockMode) -> Option<VideoSurfaceHandoff> {
+        None
+    }
 }
 
 /// Factory injected into `RuntimeConfig::media_backend` by the host (`apps/browser`, MakepadOS, or tests).
@@ -439,6 +566,247 @@ pub trait MediaDecodeBackend: Send + Sync {
     fn attach_audio_render(&self, _source: Box<dyn AudioRenderSource>) -> Option<AudioOutputHandle> {
         None
     }
+}
+
+// ----- Video presentation seam -----
+
+/// Which playback of which placement a decoded frame or a presentation record belongs to. A
+/// load, a seek and a reconfiguration each start another playback. What is stamped for an
+/// earlier one is dropped where it is found: refused when published, discarded when consumed.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub struct VideoFrameStamp {
+    pub placement_id: u64,
+    pub load_gen: u64,
+    pub seek_gen: u64,
+    pub config_gen: u32,
+    /// Counts the playback's frames in presentation order.
+    pub presentation_id: u64,
+}
+
+impl VideoFrameStamp {
+    /// Whether both belong to one playback: they differ in `presentation_id` at most.
+    pub fn same_playback(&self, other: &Self) -> bool {
+        (self.placement_id, self.load_gen, self.seek_gen, self.config_gen)
+            == (other.placement_id, other.load_gen, other.seek_gen, other.config_gen)
+    }
+}
+
+/// What decides which queued frame is due.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum SinkClockMode {
+    /// The element's audio output: media time is where the DAC is, advancing at `rate`.
+    Audio { rate: f64 },
+    /// The host clock, for playback without audio: media time was `media_ns` at host time
+    /// `host_ns` and advances at `rate`.
+    Host { media_ns: i64, host_ns: u64, rate: f64 },
+    /// Nothing advances: the frame covering `media_ns` stays up (a pause, a seek preview).
+    Held { media_ns: i64 },
+    /// Every frame is due as it arrives and the latest wins (a live stream).
+    Live,
+}
+
+impl SinkClockMode {
+    /// The media time at host time `now_ns`. `audio` is the element's clock when it is of the
+    /// current seek generation. `None` when every frame is due, or the audio has not started.
+    pub fn media_time_ns(&self, now_ns: u64, audio: Option<AudioClockSnapshot>) -> Option<i64> {
+        let advanced = |media_ns: i64, since_ns: u64, rate: f64| {
+            media_ns.saturating_add((now_ns.saturating_sub(since_ns) as f64 * rate) as i64)
+        };
+        match *self {
+            Self::Audio { rate } => {
+                let audio = audio?;
+                Some(if audio.drained_eos { audio.played_pts_ns } else { advanced(audio.played_pts_ns, audio.host_time_ns, rate) })
+            }
+            Self::Host { media_ns, host_ns, rate } => Some(advanced(media_ns, host_ns, rate)),
+            Self::Held { media_ns } => Some(media_ns),
+            Self::Live => None,
+        }
+    }
+
+    /// How an element paces its frames. Playing at `rate`, it follows its audio output, or the
+    /// host clock from `media_ns` at `host_ns` when it has none; paused, seeking or at a rate it
+    /// cannot play, it holds the frame that covers `media_ns`.
+    pub fn of_element(playing: bool, rate: f64, has_audio: bool, media_ns: i64, host_ns: u64) -> Self {
+        if !playing || !(rate.is_finite() && rate > 0.0) {
+            Self::Held { media_ns }
+        } else if has_audio {
+            Self::Audio { rate }
+        } else {
+            Self::Host { media_ns, host_ns, rate }
+        }
+    }
+}
+
+/// Where a frame of a live stream came from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct VideoRtpMeta {
+    /// When the frame was captured, on this host's clock, when the sender reported it.
+    pub capture_host_ns: Option<u64>,
+    /// When its last packet arrived.
+    pub receive_host_ns: u64,
+    pub rtp_timestamp: u32,
+}
+
+/// What `requestVideoFrameCallback` reports for one frame. It is recorded when the frame is
+/// handed to composition, not when it is picked from the queue: a picked frame can still fail
+/// to import or be superseded. Times are host monotonic nanoseconds, which the document
+/// converts to its own clock.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct VideoPresentedMeta {
+    pub stamp: VideoFrameStamp,
+    /// When the frame was handed to composition.
+    pub presented_host_ns: u64,
+    /// When the display is expected to show it: its next refresh, at the display's own rate.
+    pub expected_display_host_ns: u64,
+    pub media_time_ns: i64,
+    /// The size the frame is shown at.
+    pub width: u32,
+    pub height: u32,
+    /// Frames of this placement handed to composition so far, this one included. It never
+    /// falls, across playbacks either.
+    pub presented_frames: u64,
+    /// Frames that came due and never reached composition.
+    pub skipped_frames: u64,
+    /// From the packet's submission to the decoded frame.
+    pub processing_ns: Option<u64>,
+    pub rtp: Option<VideoRtpMeta>,
+}
+
+/// A frame a sink did not take. It comes back so that the decoder keeps or drops it on its
+/// own thread.
+#[derive(Clone, Debug)]
+pub enum VideoSinkRefusal {
+    /// No room: keep the frame and publish it again when credit returns.
+    Full(Arc<VideoFrameSurface>),
+    /// The playback has moved on: drop the frame.
+    Stale(Arc<VideoFrameSurface>),
+}
+
+/// The decoder's end of one placement's frame queue. Each end is held by one thread, and no
+/// method of any end waits, spins or takes a lock, so no end can stall another.
+pub trait VideoSurfaceSink: Send {
+    /// How many more frames the queue takes now. It rises as the presenting end takes frames,
+    /// which wakes the decoder.
+    fn credit(&self) -> u32;
+    /// Queues `frame`, in `presentation_id` order within its playback.
+    fn publish(&mut self, stamp: VideoFrameStamp, frame: Arc<VideoFrameSurface>) -> Result<(), VideoSinkRefusal>;
+    /// The decoder has no further frame for `playback`. The stream has ended once the queued
+    /// frames were shown and the audio has played out.
+    fn finish(&mut self, playback: VideoFrameStamp);
+}
+
+/// The presenting end of one placement's frame queue.
+pub trait VideoSurfaceSource: Send {
+    /// Once the display takes ownership, wake it directly on a new picture or clock change.
+    /// Before then, the decoder wakes the page to send the initial resource.
+    fn set_presenter_wake(&mut self, _wake: Arc<dyn Fn() + Send + Sync>) {}
+
+    /// The first ordered picture, still pending until the host accepts it. This lets a page
+    /// install a picture and its presenting end in one resource update, even while paused.
+    fn preview(&mut self) -> Option<(VideoFrameStamp, Arc<VideoFrameSurface>)> {
+        self.take_due(host_now_ns(), None)
+    }
+
+    /// The frame to show at host time `now_ns`, by the playback's clock: the queued frame
+    /// that covers the media time, or the latest one before it. Frames before that one are
+    /// dropped and counted as skipped; a later frame stays pending for a later call, and so
+    /// does everything while the clock gives no time. Frames of an earlier playback are
+    /// dropped unseen. `None` leaves what is shown.
+    fn take_due(&mut self, now_ns: u64, audio: Option<AudioClockSnapshot>) -> Option<(VideoFrameStamp, Arc<VideoFrameSurface>)>;
+    /// Records that a taken frame was handed to composition.
+    fn presented(&mut self, meta: VideoPresentedMeta);
+    /// The display could not import a taken picture. A temporarily full renderer
+    /// must wait for room before taking the picture instead.
+    fn rejected(&mut self, _stamp: VideoFrameStamp) {}
+    /// The host time at which the next frame comes due, for the host's wakeup: `Some(now_ns)`
+    /// when one is due already, `None` when nothing is queued or the clock gives it no time.
+    fn next_due_ns(&mut self, _now_ns: u64, _audio: Option<AudioClockSnapshot>) -> Option<u64> {
+        None
+    }
+    /// The page withdrew this end: nothing of it comes due again, and the host drops it.
+    fn retired(&self) -> bool {
+        false
+    }
+}
+
+/// Older submitted video pictures a placement may keep until GPU reads complete, in
+/// addition to its shown picture. Shared by decoder budgeting and display admission.
+pub const VIDEO_TEXTURES_IN_FLIGHT: usize = 3;
+
+/// Totals for one placement, across seeks. Frames from an earlier playback are discarded
+/// separately from the due frames counted as dropped by getVideoPlaybackQuality().
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct VideoSurfaceCounts {
+    pub presented: u64,
+    pub skipped: u64,
+    pub discarded: u64,
+}
+
+/// The end of one placement's frame queue that loads, seeks and reconfigures.
+pub trait VideoSurfaceControl: Send {
+    /// Starts another playback. From here every frame and record stamped for an earlier one
+    /// is refused or dropped, the presenting end's pending frame included.
+    fn start(&mut self, playback: VideoFrameStamp, clock: SinkClockMode);
+    /// Changes how frames come due within the playback: a pause, a resume, a rate.
+    fn set_clock(&mut self, clock: SinkClockMode);
+    /// An exclusive edge of contiguous media before an unbuffered gap. A frame beyond
+    /// it waits even if the display clock advances while the page is busy.
+    fn set_buffered_end_ns(&mut self, _end_ns: Option<i64>) {}
+    /// The latest record whose `presented_frames` is past the given count. `None` arms a
+    /// wake for the next presentation; the caller asks again after it, so that a
+    /// presentation between the question and the arming is not lost.
+    fn presented_after(&mut self, presented_frames: u64) -> Option<VideoPresentedMeta>;
+    /// Progress of the presenting end, including frames since the last page turn.
+    fn counts(&self) -> VideoSurfaceCounts { VideoSurfaceCounts::default() }
+    /// End of the latest ordered picture the decoder queued for this playback, in media ns.
+    /// Subtract the current media position for the decoded lead. A seek invalidates it.
+    fn queued_end_ns(&mut self) -> Option<i64> { None }
+    /// The frame most recently handed to composition, for canvas sampling and currentTime.
+    /// Reading it must neither advance presentation nor arm a page wake.
+    fn displayed_picture(&self) -> Option<Arc<VideoFrameSurface>> { None }
+    /// A picture of this playback was permanently refused by the display.
+    fn presentation_failed(&self) -> bool { false }
+    /// Whether the playback reached its end: the decoder finished it, every frame it queued
+    /// was presented or dropped and, on the audio clock, the audio played out. `false` arms a
+    /// wake for the end, like [`Self::presented_after`].
+    fn ended(&self) -> bool {
+        false
+    }
+}
+
+/// The ends of one placement's frame queue, each for the thread that has its role.
+pub struct VideoSurfaceEnds {
+    pub sink: Box<dyn VideoSurfaceSink>,
+    pub source: Box<dyn VideoSurfaceSource>,
+    pub control: Box<dyn VideoSurfaceControl>,
+}
+
+/// The ends a decoder session hands to the page: the page passes the presenting end on to the
+/// host's display and keeps the control end. The sink stays with the session's decoder.
+pub struct VideoSurfaceHandoff {
+    pub source: Box<dyn VideoSurfaceSource>,
+    pub control: Box<dyn VideoSurfaceControl>,
+}
+
+/// Host monotonic nanoseconds, counted from one anchor for the whole process. Audio clock
+/// snapshots, presentation records and sink pacing all use it, so their times compare.
+pub fn host_now_ns() -> u64 {
+    host_ns_at(Instant::now())
+}
+
+/// `at` in host nanoseconds; an instant before the anchor is 0.
+pub fn host_ns_at(at: Instant) -> u64 {
+    at.saturating_duration_since(host_anchor()).as_nanos().min(u128::from(u64::MAX)) as u64
+}
+
+/// The instant of host time `ns`.
+pub fn host_instant(ns: u64) -> Instant {
+    host_anchor() + Duration::from_nanos(ns)
+}
+
+fn host_anchor() -> Instant {
+    static ANCHOR: OnceLock<Instant> = OnceLock::new();
+    *ANCHOR.get_or_init(Instant::now)
 }
 
 // ----- WebAudio output seam -----
@@ -635,6 +1003,79 @@ mod tests {
     }
 
     #[test]
+    fn an_orientation_turns_pixels_into_the_display_size() {
+        use VideoRotation::*;
+        // Where the corner (0, 0) of a 4x2 picture and its right neighbour (1, 0) are shown.
+        for (rotation, mirrored, size, corner, right) in [
+            (Deg0, false, (4, 2), (0, 0), (1, 0)),
+            (Deg90, false, (2, 4), (1, 0), (1, 1)),
+            (Deg180, false, (4, 2), (3, 1), (2, 1)),
+            (Deg270, false, (2, 4), (0, 3), (0, 2)),
+            (Deg0, true, (4, 2), (3, 0), (2, 0)),
+            (Deg90, true, (2, 4), (1, 3), (1, 2)),
+            (Deg180, true, (4, 2), (0, 1), (1, 1)),
+            (Deg270, true, (2, 4), (0, 0), (0, 1)),
+        ] {
+            let o = VideoOrientation { rotation, mirrored };
+            assert_eq!(o.display_size(4, 2), size, "{o:?}");
+            assert_eq!((o.display_pixel(0, 0, 4, 2), o.display_pixel(1, 0, 4, 2)), (corner, right), "{o:?}");
+        }
+    }
+
+    #[test]
+    fn a_stamp_separates_playbacks_and_a_clock_mode_gives_the_media_time() {
+        let stamp = VideoFrameStamp { placement_id: 3, load_gen: 2, seek_gen: 5, config_gen: 1, presentation_id: 40 };
+        assert!(stamp.same_playback(&VideoFrameStamp { presentation_id: 41, ..stamp }), "the next frame of one playback");
+        for other in [
+            VideoFrameStamp { placement_id: 4, ..stamp }, VideoFrameStamp { load_gen: 3, ..stamp },
+            VideoFrameStamp { seek_gen: 6, ..stamp }, VideoFrameStamp { config_gen: 2, ..stamp },
+        ] {
+            assert!(!stamp.same_playback(&other), "{other:?}");
+        }
+
+        const MS: u64 = 1_000_000;
+        let audio = AudioClockSnapshot { played_pts_ns: 2_000 * MS as i64, host_time_ns: 100 * MS, ..Default::default() };
+        let at = |mode: SinkClockMode, audio| mode.media_time_ns(110 * MS, audio).map(|ns| ns / MS as i64);
+        assert_eq!(at(SinkClockMode::Audio { rate: 1.0 }, Some(audio)), Some(2_010));
+        assert_eq!(at(SinkClockMode::Audio { rate: 2.0 }, Some(audio)), Some(2_020));
+        assert_eq!(at(SinkClockMode::Audio { rate: 1.0 }, Some(AudioClockSnapshot { drained_eos: true, ..audio })), Some(2_000),
+            "played-out audio no longer advances");
+        assert_eq!(at(SinkClockMode::Audio { rate: 1.0 }, None), None, "no sample of this seek has played");
+        assert_eq!(at(SinkClockMode::Host { media_ns: 500 * MS as i64, host_ns: 90 * MS, rate: 0.5 }, None), Some(510));
+        assert_eq!(at(SinkClockMode::Host { media_ns: 500 * MS as i64, host_ns: 120 * MS, rate: 1.0 }, None), Some(500),
+            "an anchor ahead of now does not run backwards");
+        assert_eq!(at(SinkClockMode::Held { media_ns: 700 * MS as i64 }, Some(audio)), Some(700));
+        assert_eq!(at(SinkClockMode::Live, Some(audio)), None);
+
+        let frame = VideoFrameSurface {
+            frame_id: 1, pts_ns: 40, duration_ns: 10, width: 2, height: 2, orientation: VideoOrientation::default(),
+            layout: VideoPixelLayout::GpuBiplanarNv12, color: VideoColorSpace::BT709, backing: VideoFrameBacking::HostRef(1), lease: None,
+        };
+        assert_eq!([39, 40, 49, 50].map(|at| frame.covers(at)), [false, true, true, false]);
+        assert!(VideoFrameSurface { duration_ns: 0, ..frame }.covers(40), "a frame of unknown length still covers its own time");
+    }
+
+    #[test]
+    fn host_nanoseconds_and_instants_share_one_anchor() {
+        let now = host_now_ns();
+        assert_eq!(host_ns_at(host_instant(now)), now, "a round trip is exact");
+        assert!(host_now_ns() >= now);
+        assert_eq!(host_instant(5_000) - host_instant(2_000), Duration::from_nanos(3_000));
+        if let Some(before) = host_instant(0).checked_sub(Duration::from_millis(1)) {
+            assert_eq!(host_ns_at(before), 0, "before the anchor reads as its start");
+        }
+    }
+
+    #[test]
+    fn an_element_paces_by_its_audio_the_host_clock_or_a_held_frame() {
+        assert_eq!(SinkClockMode::of_element(true, 1.5, true, 7, 9), SinkClockMode::Audio { rate: 1.5 });
+        assert_eq!(SinkClockMode::of_element(true, 2.0, false, 7, 9), SinkClockMode::Host { media_ns: 7, host_ns: 9, rate: 2.0 });
+        for (playing, rate) in [(false, 1.0), (true, 0.0), (true, -1.0), (true, f64::NAN)] {
+            assert_eq!(SinkClockMode::of_element(playing, rate, true, 7, 9), SinkClockMode::Held { media_ns: 7 });
+        }
+    }
+
+    #[test]
     fn frame_lease_tracks_fence_readback_and_release() {
         let dropped = Arc::new(AtomicBool::new(false));
         let fence = Arc::new(AtomicU64::new(0));
@@ -648,6 +1089,7 @@ mod tests {
             duration_ns: 33_333_333,
             width: 2,
             height: 2,
+            orientation: VideoOrientation::default(),
             layout: VideoPixelLayout::GpuBiplanarNv12,
             color: VideoColorSpace::BT709,
             backing: VideoFrameBacking::GpuHandle {

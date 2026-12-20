@@ -222,6 +222,8 @@ impl LazyHalBackend {
 impl GpuBackend for LazyHalBackend {
     fn adapter_info(&self) -> SanitizedAdapterInfo { self.hal().adapter_info() }
     fn limits(&self) -> GpuLimits { self.hal.get().map_or(GpuLimits::DEFAULT, |hal| hal.limits()) }
+    fn supports_shader_f16(&self) -> bool { self.hal().supports_shader_f16() }
+    fn blends_float32(&self) -> bool { self.hal().blends_float32() }
     fn create_device(&self, origin: &str, api: Web3dApi) -> Result<Box<dyn GpuDevice>, GpuError> {
         self.hal().create_device(origin, api)
     }

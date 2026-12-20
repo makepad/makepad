@@ -2,22 +2,28 @@
 //! CSS Grid Layout Level 1 §7.2.4 (`grid-template`), §7.4 (`grid`) and Grid 3 `grid-lanes`
 //! shorthand parsing, validation, expansion, and canonical CSSOM serialization.
 
-use crate::layout_props::{parse_grid_template_areas_dims, parse_line_names, parse_template, parse_track_size, parse_track_sizes};
+use crate::layout_props::{parse_grid_template_areas_dims, parse_line_names, parse_template, parse_track_size, GridAutoFlow};
 use crate::prop_id::PropId;
-use crate::shorthand::{ident_in, ident_tok, trim, Longhand};
-use crate::tokenizer::{serialize, tokenize, Token};
-use crate::values::{comp_ident, split_components, LengthCtx};
+use crate::shorthand::{ident_in, ident_tok, keyword_tokens, trim, Longhand};
+use crate::tokenizer::{quoted_string, tokenize, Token};
+use crate::values::{comp_ident, components, split_components, LengthCtx};
 
 #[path = "subgrid_cssom.rs"]
 mod subgrid_cssom;
 pub use subgrid_cssom::{GridContext, SubgridLineList};
-pub(crate) use subgrid_cssom::{copy_subgrid, finish_subgrid, parse_subgrid_line_list, resolved_subgrid, set_subgrid};
+pub(crate) use subgrid_cssom::{copy_subgrid, finish_subgrid, grid_context, parse_subgrid_line_list, resolved_subgrid, set_subgrid};
 
 /// Splits `v` at the single top-level `/` token, returning `None` if more than one `/` appears.
 fn split_single_slash(v: &[Token]) -> Option<(&[Token], Option<&[Token]>)> {
     let mut slash = None;
+    // A `/` inside a function or block, as in `calc(85px / 2)`, is not a separator.
+    let mut depth = 0usize;
     for (i, t) in v.iter().enumerate() {
-        if *t == Token::Delim('/') {
+        if t.is_open() {
+            depth += 1;
+        } else if matches!(t, Token::RightParen | Token::RightBracket | Token::RightBrace) {
+            depth = depth.saturating_sub(1);
+        } else if depth == 0 && *t == Token::Delim('/') {
             if slash.is_some() {
                 return None;
             }
@@ -36,10 +42,9 @@ fn is_bracket(c: &[Token]) -> bool {
 
 /// Validates an `<explicit-track-list>` (`[ <line-names>? <track-size> ]+ <line-names>?`, no `repeat()`).
 fn valid_explicit_track_list(v: &[Token], ctx: &LengthCtx) -> bool {
-    let comps = split_components(v);
     let mut prev_names = false;
     let mut track_count = 0usize;
-    for c in comps {
+    for c in components(v) {
         if is_bracket(c) {
             if prev_names || parse_line_names(c).is_none() {
                 return false;
@@ -189,39 +194,21 @@ pub(crate) fn expand_grid_template(value: &[Token], out: &mut Vec<Longhand>) -> 
 
 /// Parses `[ auto-flow && dense? ] <'grid-auto-tracks'>?`, returning `(dense, track_tokens)`.
 fn parse_auto_flow_side(side: &[Token], ctx: &LengthCtx) -> Option<(bool, Vec<Token>)> {
-    let comps = split_components(side);
-    if comps.is_empty() {
+    let mut parts = components(side).peekable();
+    let auto_first = parts.next_if(|part| ident_in(part, &["auto-flow"])).is_some();
+    let dense = parts.next_if(|part| ident_in(part, &["dense"])).is_some();
+    if !auto_first && parts.next_if(|part| ident_in(part, &["auto-flow"])).is_none() {
         return None;
     }
-    let mut i = 0;
-    let mut saw_af = false;
-    let mut dense = false;
-    while i < comps.len() && i < 2 {
-        if !saw_af && ident_in(comps[i], &["auto-flow"]) {
-            saw_af = true;
-            i += 1;
-        } else if !dense && ident_in(comps[i], &["dense"]) {
-            dense = true;
-            i += 1;
-        } else {
-            break;
-        }
+    let mut tracks = Vec::new();
+    for part in parts {
+        if part.first() == Some(&Token::LeftBracket) { return None; }
+        parse_track_size(part, ctx)?;
+        if !tracks.is_empty() { tracks.push(Token::Whitespace); }
+        tracks.extend_from_slice(part);
     }
-    if !saw_af {
-        return None;
-    }
-    if i == comps.len() {
-        return Some((dense, ident_tok("auto")));
-    }
-    let mut track_toks = Vec::new();
-    for (k, c) in comps[i..].iter().enumerate() {
-        if k > 0 {
-            track_toks.push(Token::Whitespace);
-        }
-        track_toks.extend_from_slice(c);
-    }
-    parse_track_sizes(&track_toks, ctx, false)?;
-    Some((dense, track_toks))
+    if tracks.is_empty() { tracks = ident_tok("auto"); }
+    Some((dense, tracks))
 }
 
 /// Expands `grid` into all 6 grid template + auto longhands.
@@ -230,39 +217,25 @@ pub(crate) fn expand_grid(value: &[Token], out: &mut Vec<Longhand>) -> bool {
     let ctx = LengthCtx::default();
     let v = trim(value);
     if let Some((lhs, Some(rhs))) = split_single_slash(v) {
-        let lhs_af = parse_auto_flow_side(lhs, &ctx);
-        let rhs_af = parse_auto_flow_side(rhs, &ctx);
-        if lhs_af.is_some() && rhs_af.is_some() {
-            return false;
-        }
-        if let Some((dense, auto_rows)) = lhs_af {
-            if rhs.is_empty() || parse_template(rhs, &ctx).is_none() {
-                return false;
-            }
-            out.push((P::GridTemplateRows, ident_tok("none")));
-            out.push((P::GridTemplateColumns, rhs.to_vec()));
+        let auto = match (parse_auto_flow_side(lhs, &ctx), parse_auto_flow_side(rhs, &ctx)) {
+            (Some(_), Some(_)) => return false,
+            (Some(side), None) => Some((false, side, rhs)),
+            (None, Some(side)) => Some((true, side, lhs)),
+            (None, None) => None,
+        };
+        if let Some((columns, (dense, tracks), template)) = auto {
+            if template.is_empty() || parse_template(template, &ctx).is_none() { return false; }
+            let (rows, cols, auto_rows, auto_cols) = if columns {
+                (template.to_vec(), ident_tok("none"), ident_tok("auto"), tracks)
+            } else {
+                (ident_tok("none"), template.to_vec(), tracks, ident_tok("auto"))
+            };
+            let flow = keyword_tokens(GridAutoFlow::from_flags(columns, dense).css());
+            out.push((P::GridTemplateRows, rows));
+            out.push((P::GridTemplateColumns, cols));
             out.push((P::GridTemplateAreas, ident_tok("none")));
-            out.push((P::GridAutoFlow, if dense { vec![Token::Ident("dense".into())] } else { ident_tok("row") }));
+            out.push((P::GridAutoFlow, flow));
             out.push((P::GridAutoRows, auto_rows));
-            out.push((P::GridAutoColumns, ident_tok("auto")));
-            return true;
-        }
-        if let Some((dense, auto_cols)) = rhs_af {
-            if lhs.is_empty() || parse_template(lhs, &ctx).is_none() {
-                return false;
-            }
-            out.push((P::GridTemplateRows, lhs.to_vec()));
-            out.push((P::GridTemplateColumns, ident_tok("none")));
-            out.push((P::GridTemplateAreas, ident_tok("none")));
-            out.push((
-                P::GridAutoFlow,
-                if dense {
-                    vec![Token::Ident("column".into()), Token::Whitespace, Token::Ident("dense".into())]
-                } else {
-                    ident_tok("column")
-                },
-            ));
-            out.push((P::GridAutoRows, ident_tok("auto")));
             out.push((P::GridAutoColumns, auto_cols));
             return true;
         }
@@ -278,34 +251,24 @@ pub(crate) fn expand_grid(value: &[Token], out: &mut Vec<Longhand>) -> bool {
     true
 }
 
-/// Parses a serialized explicit track list into `(leading_names_per_track, track_strings, trailing_names)`.
-/// Returns `None` if `repeat()` appears or syntax is not an explicit track list.
-fn decompose_explicit_tracks(s: &str) -> Option<(Vec<Option<String>>, Vec<String>, Option<String>)> {
-    let toks = tokenize(s);
-    let comps = split_components(&toks);
-    let mut names_before: Vec<Option<String>> = Vec::new();
-    let mut tracks: Vec<String> = Vec::new();
-    let mut pending: Option<String> = None;
-    for c in comps {
+/// Pair each explicit track with its leading names, keeping a trailing group.
+fn decompose_explicit_tracks(s: &str) -> Option<(Vec<(Option<String>, String)>, Option<String>)> {
+    let tokens = tokenize(s);
+    let mut tracks = Vec::new();
+    let mut pending = None;
+    for c in components(&tokens) {
         if let [Token::LeftBracket, inner @ .., Token::RightBracket] = c {
-            let inner_comps = split_components(inner);
-            if !inner_comps.is_empty() {
-                let text = inner_comps.iter().map(|t| serialize(t).trim().to_owned()).collect::<Vec<_>>().join(" ");
-                pending = Some(format!("[{text}]"));
+            if let Some(names) = crate::cssom_specified::grid_line_names(inner) {
+                pending = Some(names);
             }
         } else {
-            if matches!(c.first(), Some(Token::Function(n)) if n.eq_ignore_ascii_case("repeat")) {
+            if matches!(c.first(), Some(Token::Function(n)) if n.eq_ignore_ascii_case("repeat")) || ident_in(c, &["none"]) {
                 return None;
             }
-            if comp_ident(c).is_some_and(|w| w.eq_ignore_ascii_case("none")) {
-                return None;
-            }
-            names_before.push(pending.take());
-            let ser = crate::cssom_specified::ser_grid_track_item(c);
-            tracks.push(ser);
+            tracks.push((pending.take(), crate::cssom_specified::ser_grid_track_item(c)));
         }
     }
-    (!tracks.is_empty()).then_some((names_before, tracks, pending))
+    (!tracks.is_empty()).then_some((tracks, pending))
 }
 
 /// Rebuilds the `grid-template` shorthand from its 3 serialized longhand strings.
@@ -316,39 +279,24 @@ pub(crate) fn rebuild_grid_template(rows: &str, cols: &str, areas: &str) -> Stri
         }
         return format!("{rows} / {cols}");
     }
-    let area_toks = tokenize(areas);
-    let area_rows: Vec<String> = split_components(&area_toks)
-        .into_iter()
-        .filter_map(|c| match c {
-            [Token::String(s)] => Some(serialize(&[Token::String(s.clone())])),
-            _ => None,
-        })
-        .collect();
-    if area_rows.is_empty() {
-        return String::new();
-    }
-    let Some((names_before, row_tracks, trailing)) = decompose_explicit_tracks(rows) else {
-        return String::new();
-    };
-    if row_tracks.len() != area_rows.len() {
-        return String::new();
-    }
+    let Some((tracks, trailing)) = decompose_explicit_tracks(rows) else { return String::new() };
     if cols != "none" && decompose_explicit_tracks(cols).is_none() {
         return String::new();
     }
-    let mut parts: Vec<String> = Vec::new();
-    for (idx, area_str) in area_rows.iter().enumerate() {
-        if let Some(ln) = &names_before[idx] {
-            parts.push(ln.clone());
-        }
-        parts.push(area_str.clone());
-        if row_tracks[idx] != "auto" {
-            parts.push(row_tracks[idx].clone());
-        }
+    let tokens = tokenize(areas);
+    let mut area_rows = components(&tokens).filter_map(|c| match c {
+        [Token::String(s)] => Some(s),
+        _ => None,
+    });
+    let mut parts = Vec::new();
+    for (leading, size) in tracks {
+        let Some(row) = area_rows.next() else { return String::new() };
+        parts.extend(leading);
+        parts.push(quoted_string(row));
+        if size != "auto" { parts.push(size); }
     }
-    if let Some(ln) = trailing {
-        parts.push(ln);
-    }
+    if area_rows.next().is_some() { return String::new(); }
+    parts.extend(trailing);
     let lhs = parts.join(" ");
     if cols == "none" {
         lhs
@@ -409,10 +357,6 @@ fn area_cells(row: &str) -> Vec<&str> {
     }
     cells.extend(start.map(|i| &row[i..]));
     cells
-}
-
-fn quoted(s: &str) -> String {
-    serialize(&[Token::String(s.to_owned())])
 }
 
 /// Expands Grid 3 `grid-lanes`: `<'grid-template-areas'>? || <track-list>? ||
@@ -493,7 +437,7 @@ pub(crate) fn format_grid_lanes_shorthand(cols: &str, rows: &str, areas: &str, d
             _ if row && cells.iter().all(|c| c.len() == 1) => cells.iter().map(|c| c[0]).collect::<Vec<_>>().join(" "),
             _ => return String::new(),
         };
-        parts.push(quoted(&joined));
+        parts.push(quoted_string(&joined));
     }
     if tracks != "none" {
         parts.push(tracks.to_owned());
@@ -505,50 +449,74 @@ pub(crate) fn format_grid_lanes_shorthand(cols: &str, rows: &str, areas: &str, d
 /// Canonical specified-value serialization for `grid-template`, `grid` or `grid-lanes` directly from tokens.
 pub(crate) fn serialize_grid_shorthand(prop: &str, toks: &[Token]) -> Option<String> {
     let mut expanded = Vec::new();
-    let ok = if prop == "grid-template" {
-        expand_grid_template(toks, &mut expanded)
-    } else if prop == "grid-lanes" {
-        expand_grid_lanes(toks, &mut expanded)
-    } else {
-        expand_grid(toks, &mut expanded)
+    let ok = match prop {
+        "grid-template" => expand_grid_template(toks, &mut expanded),
+        "grid-lanes" => expand_grid_lanes(toks, &mut expanded),
+        _ => expand_grid(toks, &mut expanded),
     };
-    if !ok {
-        return None;
+    if !ok { return None; }
+    // `grid` has the longest expansion, three template and three auto properties.
+    let mut parts: [String; 6] = Default::default();
+    let values = parts.get_mut(..expanded.len())?;
+    for (value, (id, tokens)) in values.iter_mut().zip(expanded) {
+        *value = crate::cssom::specified_longhand(id, trim(&tokens));
     }
-    let ser_one = |id: PropId, v: &[Token]| -> String {
-        let vt = trim(v);
-        crate::cssom_specified::serialize_specified_property(id.name(), vt)
-            .or_else(|| crate::calc_serialize::canonicalize_math_in_tokens(vt))
-            .unwrap_or_else(|| serialize(vt))
-            .trim()
-            .to_owned()
-    };
-    if prop == "grid-template" && expanded.len() == 3 {
-        let r = ser_one(expanded[0].0, &expanded[0].1);
-        let c = ser_one(expanded[1].0, &expanded[1].1);
-        let a = ser_one(expanded[2].0, &expanded[2].1);
-        return Some(rebuild_grid_template(&r, &c, &a));
-    }
-    if prop == "grid-lanes" && expanded.len() == 4 {
-        let v: Vec<String> = expanded.iter().map(|(id, v)| ser_one(*id, v)).collect();
-        return Some(format_grid_lanes_shorthand(&v[0], &v[1], &v[2], &v[3]));
-    }
-    if prop == "grid" && expanded.len() == 6 {
-        let r = ser_one(expanded[0].0, &expanded[0].1);
-        let c = ser_one(expanded[1].0, &expanded[1].1);
-        let a = ser_one(expanded[2].0, &expanded[2].1);
-        let f = ser_one(expanded[3].0, &expanded[3].1);
-        let ar = ser_one(expanded[4].0, &expanded[4].1);
-        let ac = ser_one(expanded[5].0, &expanded[5].1);
-        return Some(rebuild_grid(&r, &c, &a, &f, &ar, &ac));
-    }
-    None
+    format_shorthand(prop, values)
+}
+
+/// Both an authored shorthand and a set of declared longhands use this order.
+pub(crate) fn format_shorthand(prop: &str, values: &[String]) -> Option<String> {
+    Some(match (prop, values) {
+        ("grid-template", [rows, cols, areas]) => rebuild_grid_template(rows, cols, areas),
+        ("grid-lanes", [cols, rows, areas, direction]) => format_grid_lanes_shorthand(cols, rows, areas, direction),
+        ("grid", [rows, cols, areas, flow, auto_rows, auto_cols]) => rebuild_grid(rows, cols, areas, flow, auto_rows, auto_cols),
+        _ => return None,
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use crate::ua::tests::{read, El};
     use crate::{get_inline_property, parse_inline_style, StyleEngine};
+
+    #[test]
+    fn grid_flow_axes_and_inherited_repeat_names() {
+        let engine = StyleEngine::new();
+        for (value, text, flow) in [
+            ("dense auto-flow 4px / 1fr", "auto-flow dense 4px / 1fr", "dense"),
+            ("1fr / auto-flow dense 4px", "1fr / auto-flow dense 4px", "column dense"),
+            ("2fr / auto-flow", "2fr / auto-flow", "column"),
+        ] {
+            let css = format!("grid: {value}");
+            assert_eq!(get_inline_property(&css, "grid"), text);
+            let style = engine.compute_style(El("div"), None, &parse_inline_style(&css), Default::default());
+            assert_eq!(read(&style, "grid-auto-flow"), flow);
+        }
+        for bad in ["auto-flow / auto-flow", "1px / dense", "auto-flow [named] 1px / 2px"] {
+            assert_eq!(get_inline_property(&format!("grid: {bad}"), "grid"), "", "{bad}");
+        }
+        let cols = "repeat(2, 1px [mid] 2px [tail]) 3px repeat(1, [lead] 4px)";
+        let rows = "repeat(3, [row] 5px)";
+        let css = parse_inline_style(&format!("grid-template-columns: {cols}; grid-template-rows: {rows}"));
+        let parent = engine.compute_style(El("div"), None, &css, Default::default());
+        let child = parse_inline_style("grid-template-columns: inherit; grid-template-rows: inherit");
+        let child = engine.compute_style(El("div"), Some(&parent), &child, Default::default());
+        assert_eq!(read(&child, "grid-template-columns"), cols);
+        assert_eq!(read(&child, "grid-template-rows"), rows);
+    }
+
+    #[test]
+    fn slash_inside_a_function_does_not_split_the_grid_shorthands() {
+        for prop in ["grid-template", "grid"] {
+            let decl = format!("{prop}: calc(40px / 2) / calc(85px / 2) 5px");
+            let style = StyleEngine::new().compute_style(El("div"), None, &parse_inline_style(&decl), Default::default());
+            assert_eq!(read(&style, "grid-template-rows"), "20px", "{decl}");
+            assert_eq!(read(&style, "grid-template-columns"), "42.5px 5px", "{decl}");
+        }
+        let areas = r#"grid-template: "a" calc(40px / 2) / calc(85px / 2)"#;
+        assert_ne!(get_inline_property(areas, "grid-template-columns"), "", "the areas form too");
+        assert_eq!(get_inline_property("grid-template: 1px / 2px / 3px", "grid-template-columns"), "", "two separators stay invalid");
+    }
 
     #[test]
     fn grid_lanes_expands_along_its_axis_and_serializes_canonically() {

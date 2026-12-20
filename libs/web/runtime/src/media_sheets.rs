@@ -37,7 +37,8 @@ pub(crate) fn register_link_stylesheet(h: &mut WebHost, n: NodeId, url: &Url) {
     if h.page.parser_sheet_turn && !h.media.notified.contains_key(&n) && sheet_media_matches(h, n) {
         h.page.parser_sheets.insert(n);
     }
-    let key = url.to_string();
+    let request = h.page.dom.element_data(n).and_then(ResourceFetchOverride::for_link);
+    let key = crate::page::sheet_key(url, request.as_ref());
     if h.media.notified.get(&n).is_some_and(|prev| prev == &key) {
         return;
     }
@@ -50,7 +51,7 @@ pub(crate) fn register_link_stylesheet(h: &mut WebHost, n: NodeId, url: &Url) {
     }
 }
 
-pub(crate) fn register_style_element(h: &mut WebHost, n: NodeId, css: String) {
+pub(crate) fn register_style_element(h: &mut WebHost, n: NodeId, css: std::sync::Arc<str>, sheet: &makepad_web_css::Stylesheet) {
     // Reconciliation revisits every sheet. Only its first registration records parser ownership.
     if h.page.parser_sheet_turn && !h.media.style_notified.contains_key(&n) && sheet_media_matches(h, n) {
         h.page.parser_sheets.insert(n);
@@ -58,8 +59,7 @@ pub(crate) fn register_style_element(h: &mut WebHost, n: NodeId, css: String) {
     if h.media.style_notified.get(&n).is_some_and(|prev| prev == &css) {
         return;
     }
-    h.media.style_notified.insert(n, css.clone());
-    let sheet = makepad_web_css::parse_stylesheet(&css);
+    h.media.style_notified.insert(n, css);
     let mut pending = HashSet::new();
     for import in sheet.imports() {
         if let Ok(url) = Url::parse_with_base(&import.url, &h.page.base) {
@@ -99,7 +99,17 @@ impl PageSession {
         !self.host.page.parser_sheets.is_empty()
     }
 
-    pub(crate) fn stylesheet_arrived(&mut self, requested_url: Url, result: Result<DecodedPayload, String>, events: &mut Events) {
+    /// The encoding a sheet without its own is read in (CSS Syntax 3 §3.2): its `<link charset>`
+    /// when that names an encoding, else the document's.
+    fn sheet_environment_encoding(&self, slot: usize) -> &'static str {
+        let dom = &self.host.page.dom;
+        self.host.page.sheets.slots.get(slot).and_then(|s| s.origin)
+            .and_then(|owner| dom.element_data(owner)?.attr("charset"))
+            .and_then(charset::from_label)
+            .map_or(self.host.page.charset_name, |c| c.name())
+    }
+
+    pub(crate) fn stylesheet_arrived(&mut self, slot: usize, requested_url: Url, result: Result<DecodedPayload, String>, events: &mut Events) {
         self.outstanding = self.outstanding.saturating_sub(1);
         self.pending_stylesheets = self.pending_stylesheets.saturating_sub(1);
         let url_key = requested_url.to_string();
@@ -114,10 +124,10 @@ impl PageSession {
                 false
             }
             Ok(DecodedPayload::Bytes { bytes, content_type, final_url, .. }) => {
-                let css = charset::decode_css(&bytes, content_type.as_deref());
+                let environment = self.sheet_environment_encoding(slot);
+                let css = charset::decode_css_with_fallback(&bytes, content_type.as_deref(), Some(environment));
                 self.stats.stylesheets_loaded += 1;
-                self.host.page.sheet_cache.insert(cache_key.clone(), (css, final_url));
-                self.host.page.sheets_changed = true;
+                self.host.page.cache_stylesheet(cache_key.clone(), css, final_url);
                 true
             }
             Err(err) => {
@@ -185,10 +195,11 @@ impl PageSession {
         };
         if let Some(slot) = self.host.page.pictures.states.get_mut(idx) {
             *slot = state;
-            self.host.dirty.layout = true;
+            crate::media_js::relayout_picture_users(&mut self.host, idx);
         }
         self.host.upload_unoriented_pictures();
         crate::page::fe_image::refresh_fe_images(&mut self.host);
+        crate::svg_embed::use_document_arrived(&mut self.host, idx);
         let ok = !matches!(state, ImageState::Failed);
         let decode_waiters = self.host.media.decode_waiters.remove(&idx).unwrap_or_default();
         if !decode_waiters.is_empty() {
@@ -213,28 +224,18 @@ impl PageSession {
     }
 
     pub(super) fn settle_decode_waiters(&mut self, caps: Vec<Capability>, ok: bool, events: &mut Events) {
-        self.set_fuel(self.config.turn_ops_budget);
-        let Some(js) = self.js.as_mut() else { return };
-        let res = js.with_context(Some(&mut self.host), |cx| {
-            let mark = cx.root_mark();
+        if !self.run_js_task(events, |cx| {
             for cap in &caps { cap.root(cx); }
-            let r = (|| {
-                for cap in caps {
-                    let val = if ok {
-                        Ok(JsValue::UNDEFINED)
-                    } else {
-                        with_host(cx, |vm, h| Err(h.dom_exception(vm, "EncodingError", "Image failed to decode")))
-                    };
-                    cap.settle(cx, val)?;
-                }
-                Ok(())
-            })();
-            cx.root_reset(mark);
-            r
-        });
-        self.record_ops();
-        if let Err(e) = res { self.report_error(e); }
-        self.microtasks(events);
+            for cap in caps {
+                let val = if ok {
+                    Ok(JsValue::UNDEFINED)
+                } else {
+                    with_host(cx, |vm, h| Err(h.dom_exception(vm, "EncodingError", "Image failed to decode")))
+                };
+                cap.settle(cx, val)?;
+            }
+            Ok(())
+        }) { return; }
         self.after_turn(events);
     }
 
@@ -244,7 +245,11 @@ impl PageSession {
         for _ in 0..count {
             if self.document != doc || self.pending.is_some() { break; }
             let Some((node, kind)) = self.host.media.pending_events.pop_front() else { break };
-            if self.host.page.dom.node(node).is_some() {
+            if kind == crate::content_visibility::STATE_CHANGE {
+                let Some(skipped) = self.host.take_contents_news(node) else { continue };
+                let init = crate::events_extra::EventInit { flags: &[("skipped", skipped)], ..Default::default() };
+                self.fire_node(node, kind, "ContentVisibilityAutoStateChangeEvent", true, true, init, events);
+            } else if self.host.page.dom.node(node).is_some() {
                 self.fire_node(node, kind, "Event", false, false, Default::default(), events);
             }
         }

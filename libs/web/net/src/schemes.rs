@@ -56,11 +56,14 @@ impl BlobRegistry {
         if blob.data.len() > limit {
             return Err(NetError::ResponseTooLarge);
         }
+        // A `Blob` keeps any type string; one that is no MIME type is not sent as one.
+        let mime = crate::mime::MimeType::parse(&blob.mime).map(|_| blob.mime.clone()).unwrap_or_default();
         Ok(RawHttpResponse {
             status: 200,
+            status_text: Some("OK".into()),
             headers: vec![
                 ("Content-Length".into(), blob.data.len().to_string()),
-                ("Content-Type".into(), blob.mime.clone()),
+                ("Content-Type".into(), mime),
             ],
             body: blob.data.clone(),
         })
@@ -70,59 +73,74 @@ impl BlobRegistry {
 fn response(mime: String, body: Vec<u8>) -> RawHttpResponse {
     RawHttpResponse {
         status: 200,
+        status_text: Some("OK".into()),
         headers: vec![("Content-Type".into(), mime)],
         body,
     }
 }
-fn data_url(url: &Url, limit: usize) -> Result<RawHttpResponse, NetError> {
-    let source = url.without_fragment();
-    let (meta, data) = source["data:".len()..]
-        .split_once(',')
-        .ok_or(NetError::InvalidDataUrl)?;
-    let mut meta = meta.trim_matches(|c| matches!(c, ' ' | '\t' | '\r' | '\n' | '\x0c'));
+
+/// The serialized MIME type, encoded body and base64 flag of a serialized data URL.
+/// A leading semicolon supplies a text/plain type, preserving its parameters.
+pub fn data_url_parts(source: &str) -> Result<(String, &str, bool), &'static str> {
+    let rest = source.strip_prefix("data:").ok_or("invalid data URL")?;
+    let (meta, data) = rest.split('#').next().unwrap_or(rest).split_once(',').ok_or("data URL missing comma")?;
+    let mut meta = meta.trim_matches(|c: char| c.is_ascii_whitespace());
     let mut base64 = false;
     if meta.len() >= 6 && meta.as_bytes()[meta.len() - 6..].eq_ignore_ascii_case(b"base64") {
-        let prefix = meta[..meta.len() - 6].trim_end_matches(' ');
+        let prefix = meta[..meta.len() - 6].trim_end_matches(|c: char| c.is_ascii_whitespace());
         if let Some(before_semi) = prefix.strip_suffix(';') {
             meta = before_semi;
             base64 = true;
         }
     }
-    let candidate = if meta.starts_with(';') {
-        format!("text/plain{meta}")
-    } else {
-        meta.to_owned()
-    };
-    let mime = MimeType::parse(&candidate)
+    let defaulted;
+    if meta.starts_with(';') {
+        defaulted = format!("text/plain{meta}");
+        meta = &defaulted;
+    }
+    let mime = MimeType::parse(meta)
         .map(|m| m.serialize())
         .unwrap_or_else(|| "text/plain;charset=US-ASCII".into());
-    let decoded = percent_bytes(data.as_bytes());
+    Ok((mime, data, base64))
+}
+
+/// Validate whitespace-free input for forgiving-base64, then add any missing padding.
+/// Return the number of digits so callers can check their budget before decoding.
+pub fn prepare_base64(input: &mut Vec<u8>) -> Result<usize, &'static str> {
+    let mut digits = input.len();
+    if digits % 4 == 0 {
+        if input.ends_with(b"==") {
+            digits -= 2;
+        } else if input.ends_with(b"=") {
+            digits -= 1;
+        }
+    }
+    if digits % 4 == 1 {
+        return Err("invalid base64 length");
+    }
+    if !input[..digits].iter().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/')) {
+        return Err("invalid base64 character");
+    }
+    input.resize(digits.next_multiple_of(4), b'=');
+    Ok(digits)
+}
+
+fn data_url(url: &Url, limit: usize) -> Result<RawHttpResponse, NetError> {
+    let source = url.without_fragment();
+    let (mime, data, base64) = data_url_parts(&source).map_err(|_| NetError::InvalidDataUrl)?;
+    let decoded = percent_bytes(data.as_bytes(), false);
     let bytes = if base64 {
         let mut input = Vec::new();
         let max_encoded = limit.div_ceil(3).saturating_mul(4);
-        for b in decoded.filter(|b| !matches!(b, b' ' | b'\n' | b'\r' | b'\t' | 12)) {
+        for b in decoded.filter(|b| !b.is_ascii_whitespace()) {
             if input.len() == max_encoded {
                 return Err(NetError::ResponseTooLarge);
             }
             input.push(b);
         }
-        let digits = input.iter().position(|&b| b == b'=').unwrap_or(input.len());
-        let pad = input.len() - digits;
-        if digits % 4 == 1
-            || pad > 2
-            || (pad > 0 && input.len() % 4 != 0)
-            || !input[digits..].iter().all(|&b| b == b'=')
-            || !input[..digits]
-                .iter()
-                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/'))
-        {
-            return Err(NetError::InvalidDataUrl);
-        }
+        let digits = prepare_base64(&mut input).map_err(|_| NetError::InvalidDataUrl)?;
         if digits / 4 * 3 + digits % 4 * 3 / 4 > limit {
             return Err(NetError::ResponseTooLarge);
-        }
-        while input.len() % 4 != 0 {
-            input.push(b'=');
         }
         makepad_base64::base64_decode(&input).map_err(|_| NetError::InvalidDataUrl)?
     } else {

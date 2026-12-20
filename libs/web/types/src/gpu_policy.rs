@@ -187,6 +187,8 @@ pub struct GpuLimits {
     pub max_compute_workgroup_size: [u32; 3],
     pub max_compute_invocations: u32,
     pub max_compute_workgroups_per_dim: u32,
+    /// `maxComputeWorkgroupStorageSize`: the workgroup variables one compute entry point uses.
+    pub max_compute_workgroup_storage_size: u32,
 }
 
 impl GpuLimits {
@@ -203,14 +205,15 @@ impl GpuLimits {
         max_contexts_per_origin: 4,
         max_draws_per_frame: 16_384,
         max_dispatches_per_frame: 4_096,
-        max_color_attachments: 4,
+        max_color_attachments: 8,
         max_vertex_attribs: 16,
         max_sampled_textures_per_stage: 16,
-        max_uniform_buffers_per_stage: 8,
+        max_uniform_buffers_per_stage: 12,
         max_storage_buffers_per_stage: 8,
         max_compute_workgroup_size: [256, 256, 64],
         max_compute_invocations: 256,
         max_compute_workgroups_per_dim: 65_535,
+        max_compute_workgroup_storage_size: 16_384,
     };
 }
 
@@ -293,7 +296,7 @@ mod tests {
         assert_eq!(info.gl_renderer, "Makepad WebGL");
         let limits = GpuLimits::default();
         assert_eq!(limits.max_contexts_per_origin, 4);
-        assert_eq!(limits.max_color_attachments, 4);
+        assert_eq!(limits.max_color_attachments, 8);
         assert_eq!(limits.max_vram_bytes_per_origin, 512 * 1024 * 1024);
         // The WebGPU spec defaults every adapter must at least offer.
         assert_eq!(limits.max_buffer_size, 268_435_456, "maxBufferSize spec default");

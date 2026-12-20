@@ -1,18 +1,18 @@
 //! Strict TC39 Temporal / RFC 9557 ISO-8601 string parser for dates, times,
 //! instants, zoned date-times, durations, calendars, and time zones.
 
-use super::calendars::{cal_md_from_fields, cal_ym_from_fields, iso_to_cal, CalendarId};
+use super::calendars::{iso_to_cal, CalendarId};
 use super::iso::*;
 
 #[derive(Clone, Debug)]
-pub struct ParsedIso {
-    pub date: Option<IsoDate>,
+pub struct ParsedIso<'a> {
+    pub date: IsoDate,
     pub time: Option<IsoTime>,
     pub z: bool,
     pub offset_ns: Option<i64>,
     pub offset_has_subminute: bool,
-    pub tz_annotation: Option<(String, bool)>,
-    pub calendar: Option<String>,
+    pub tz_annotation: Option<&'a str>,
+    pub calendar: CalendarId,
 }
 
 /// Validates and canonicalizes a bare calendar identifier (`CanonicalizeCalendar`).
@@ -27,13 +27,8 @@ pub fn parse_timezone_identifier(s: &str) -> Result<TimeZone, &'static str> {
         return Ok(TimeZone::Utc);
     }
     let b = s.as_bytes();
-    if let Some((sign, rest)) = parse_sign_prefix(b) {
-        let (h, m, rem) = parse_offset_hm(rest).ok_or("Invalid time zone identifier")?;
-        if !rem.is_empty() {
-            return Err("Invalid time zone identifier");
-        }
-        let ns = (sign as i64) * ((h as i64) * 3600 + (m as i64) * 60) * 1_000_000_000;
-        return Ok(TimeZone::Offset(if ns == 0 { 0 } else { ns }));
+    if parse_sign_prefix(b).is_some() {
+        return parse_minute_offset(b).map(TimeZone::Offset).ok_or("Invalid time zone identifier");
     }
     if let Some(rec) = crate::builtins::intl::tz_rules::lookup_tz(s) {
         return Ok(TimeZone::Named(rec));
@@ -45,7 +40,7 @@ pub fn parse_timezone_identifier(s: &str) -> Result<TimeZone, &'static str> {
 /// `:SS[.fffffffff]` or `SS[.fffffffff]`).
 pub fn parse_offset_string(s: &str) -> Result<i64, &'static str> {
     let b = s.as_bytes();
-    let (ns, rest, _) = parse_utc_offset(b, true).ok_or("Invalid UTC offset string")?;
+    let (ns, rest, _) = parse_utc_offset(b).ok_or("Invalid UTC offset string")?;
     if !rest.is_empty() {
         return Err("Invalid UTC offset string");
     }
@@ -77,80 +72,18 @@ fn parse_digits(b: &[u8], n: usize) -> Option<(u32, &[u8])> {
     Some((v, &b[n..]))
 }
 
-/// Parses `HH`, `HH:MM`, or `HHMM` (no seconds).
-fn parse_offset_hm(b: &[u8]) -> Option<(u8, u8, &[u8])> {
-    let (h, rest) = parse_digits(b, 2)?;
-    if h > 23 {
-        return None;
-    }
-    if let Some(after_colon) = rest.strip_prefix(b":") {
-        let (m, rest2) = parse_digits(after_colon, 2)?;
-        if m > 59 {
-            return None;
-        }
-        Some((h as u8, m as u8, rest2))
-    } else if rest.len() >= 2 && rest[0].is_ascii_digit() && rest[1].is_ascii_digit() {
-        let (m, rest2) = parse_digits(rest, 2)?;
-        if m > 59 {
-            return None;
-        }
-        Some((h as u8, m as u8, rest2))
-    } else {
-        Some((h as u8, 0, rest))
-    }
+/// A time zone identifier ends after HH or MM. Explicit zero seconds
+/// are still sub-minute precision.
+fn parse_minute_offset(b: &[u8]) -> Option<i64> {
+    let (ns, rest, seconds) = parse_utc_offset(b)?;
+    (rest.is_empty() && !seconds).then_some(ns)
 }
 
 /// Parses `[+-]HH([:]MM([:]SS([.,]fffffffff)?)?)?`. Returns `(ns, rest, has_subminute)`.
-fn parse_utc_offset(b: &[u8], allow_subminute: bool) -> Option<(i64, &[u8], bool)> {
+fn parse_utc_offset(b: &[u8]) -> Option<(i64, &[u8], bool)> {
     let (sign, rest) = parse_sign_prefix(b)?;
-    let (h, rest) = parse_digits(rest, 2)?;
-    if h > 23 {
-        return None;
-    }
-    let (m, rest, extended) = if let Some(r) = rest.strip_prefix(b":") {
-        let (m, r2) = parse_digits(r, 2)?;
-        if m > 59 { return None; }
-        (m, r2, Some(true))
-    } else if rest.len() >= 2 && rest[0].is_ascii_digit() {
-        let (m, r2) = parse_digits(rest, 2)?;
-        if m > 59 { return None; }
-        (m, r2, Some(false))
-    } else {
-        (0, rest, None)
-    };
-    let mut s = 0u32;
-    let mut frac_ns = 0u64;
-    let mut has_subminute = false;
-    let mut rest = rest;
-    if let Some(is_ext) = extended {
-        let sec_part = if is_ext {
-            rest.strip_prefix(b":")
-        } else if rest.len() >= 2 && rest[0].is_ascii_digit() {
-            Some(rest)
-        } else {
-            None
-        };
-        if let Some(r) = sec_part {
-            if !allow_subminute {
-                return None;
-            }
-            let (sec, r2) = parse_digits(r, 2)?;
-            if sec > 59 {
-                return None;
-            }
-            s = sec;
-            has_subminute = true;
-            rest = r2;
-            if matches!(rest.first(), Some(b'.' | b',')) {
-                let (ns, r3) = parse_fraction(&rest[1..])?;
-                frac_ns = ns as u64;
-                rest = r3;
-            }
-        }
-    }
-    let total = ((h as i64) * 3600 + (m as i64) * 60 + (s as i64)) * 1_000_000_000 + frac_ns as i64;
-    let signed = (sign as i64) * total;
-    Some((if signed == 0 { 0 } else { signed }, rest, has_subminute))
+    let (time, rest, seconds) = parse_clock(rest, false)?;
+    Some((sign as i64 * time.total_ns() as i64, rest, seconds))
 }
 
 fn parse_fraction(b: &[u8]) -> Option<(u32, &[u8])> {
@@ -205,53 +138,52 @@ fn parse_date_part(b: &[u8]) -> Option<(IsoDate, &[u8])> {
 }
 
 /// Parses `HH[:MM[:SS[.fffffffff]]]` or `HH[MM[SS[.fffffffff]]]`.
-/// Allows leap second `60` (clamped to `59`).
-fn parse_time_part(b: &[u8]) -> Option<(IsoTime, &[u8])> {
+/// Only wall-clock times allow leap second `60` (clamped to `59`).
+/// The last result records whether seconds were written.
+fn parse_clock(b: &[u8], allow_leap_second: bool) -> Option<(IsoTime, &[u8], bool)> {
     let (h, rest) = parse_digits(b, 2)?;
     if h > 23 {
         return None;
     }
-    let (m, rest, extended) = if let Some(r) = rest.strip_prefix(b":") {
-        let (m, r2) = parse_digits(r, 2)?;
-        if m > 59 { return None; }
-        (m, r2, Some(true))
-    } else if rest.len() >= 2 && rest[0].is_ascii_digit() {
-        let (m, r2) = parse_digits(rest, 2)?;
-        if m > 59 { return None; }
-        (m, r2, Some(false))
-    } else {
-        return Some((IsoTime { hour: h as u8, ..Default::default() }, rest));
-    };
-    let sec_start = match extended {
-        Some(true) => rest.strip_prefix(b":"),
-        Some(false) if rest.len() >= 2 && rest[0].is_ascii_digit() => Some(rest),
-        _ => None,
-    };
-    let Some(r) = sec_start else {
-        return Some((IsoTime { hour: h as u8, minute: m as u8, ..Default::default() }, rest));
-    };
-    let (mut s, mut rest) = parse_digits(r, 2)?;
-    if s == 60 {
-        s = 59;
-    } else if s > 59 {
+    let mut time = IsoTime { hour: h as u8, ..Default::default() };
+    let extended = rest.starts_with(b":");
+    if !extended && (rest.len() < 2 || !rest[0].is_ascii_digit()) {
+        return Some((time, rest, false));
+    }
+    let (m, rest) = parse_digits(if extended { &rest[1..] } else { rest }, 2)?;
+    if m > 59 {
         return None;
     }
-    let mut frac_ns = 0u32;
-    if matches!(rest.first(), Some(b'.' | b',')) {
-        let (ns, r2) = parse_fraction(&rest[1..])?;
-        frac_ns = ns;
-        rest = r2;
+    time.minute = m as u8;
+    let seconds = if extended {
+        rest.strip_prefix(b":")
+    } else if rest.len() >= 2 && rest[0].is_ascii_digit() {
+        Some(rest)
+    } else {
+        None
+    };
+    let Some(seconds) = seconds else {
+        return Some((time, rest, false));
+    };
+    let (s, mut rest) = parse_digits(seconds, 2)?;
+    if s > 59 && !(allow_leap_second && s == 60) {
+        return None;
     }
-    let ms = (frac_ns / 1_000_000) as u16;
-    let us = ((frac_ns / 1_000) % 1_000) as u16;
-    let ns = (frac_ns % 1_000) as u16;
-    Some((IsoTime { hour: h as u8, minute: m as u8, second: s as u8, ms, us, ns }, rest))
+    time.second = s.min(59) as u8;
+    if matches!(rest.first(), Some(b'.' | b',')) {
+        let (ns, suffix) = parse_fraction(&rest[1..])?;
+        time.ms = (ns / 1_000_000) as u16;
+        time.us = ((ns / 1_000) % 1_000) as u16;
+        time.ns = (ns % 1_000) as u16;
+        rest = suffix;
+    }
+    Some((time, rest, true))
 }
 
 /// Parses RFC 9557 bracketed annotations `[tz]` and `[key=value]` after date/time.
-fn parse_annotations(mut rest: &[u8], check_calendar: bool) -> Result<(Option<(String, bool)>, Option<String>), &'static str> {
-    let mut tz: Option<(String, bool)> = None;
-    let mut calendar: Option<String> = None;
+fn parse_annotations(mut rest: &[u8], check_calendar: bool) -> Result<(Option<&str>, CalendarId), &'static str> {
+    let mut tz = None;
+    let mut calendar = None;
     let mut calendar_critical = false;
     let mut first = true;
     while let Some(after_open) = rest.strip_prefix(b"[") {
@@ -274,7 +206,7 @@ fn parse_annotations(mut rest: &[u8], check_calendar: bool) -> Result<(Option<(S
             if key == b"u-ca" {
                 let cal_str = std::str::from_utf8(val).map_err(|_| "Invalid UTF-8")?;
                 if calendar.is_none() {
-                    calendar = Some(cal_str.to_string());
+                    calendar = Some(cal_str);
                     calendar_critical = critical;
                 } else if critical || calendar_critical {
                     return Err("Duplicate critical calendar annotation");
@@ -288,18 +220,18 @@ fn parse_annotations(mut rest: &[u8], check_calendar: bool) -> Result<(Option<(S
             }
             let tz_str = std::str::from_utf8(body).map_err(|_| "Invalid UTF-8")?;
             validate_tz_annotation_syntax(tz_str)?;
-            tz = Some((tz_str.to_string(), critical));
+            tz = Some(tz_str);
         }
         first = false;
     }
     if !rest.is_empty() {
         return Err("Trailing characters in ISO string");
     }
-    if check_calendar {
-        if let Some(ref c) = calendar {
-            canonicalize_calendar(c)?;
-        }
-    }
+    // Finish syntax and duplicate checks before validating the first value.
+    let calendar = match calendar {
+        Some(name) if check_calendar => canonicalize_calendar(name)?,
+        _ => CalendarId::Iso8601,
+    };
     Ok((tz, calendar))
 }
 
@@ -328,13 +260,7 @@ fn validate_tz_annotation_syntax(s: &str) -> Result<(), &'static str> {
         return Err("Empty time zone annotation");
     }
     if parse_sign_prefix(b).is_some() {
-        // Offset time zone annotation: only ±HH[:MM], NO sub-minute offsets!
-        let (_, rest) = parse_sign_prefix(b).unwrap();
-        let (_, _, rem) = parse_offset_hm(rest).ok_or("Invalid offset time zone annotation")?;
-        if !rem.is_empty() {
-            return Err("Invalid offset time zone annotation");
-        }
-        return Ok(());
+        return parse_minute_offset(b).map(|_| ()).ok_or("Invalid offset time zone annotation");
     }
     // IANA time zone name grammar: TZLeadingChar TZChar* ('/' TZLeadingChar TZChar*)*
     for seg in s.split('/') {
@@ -354,11 +280,11 @@ fn validate_tz_annotation_syntax(s: &str) -> Result<(), &'static str> {
 
 /// Parses a full Temporal DateTime string (optional time, optional Z/offset,
 /// optional RFC 9557 annotations).
-pub fn parse_iso_date_time_str(s: &str) -> Result<ParsedIso, &'static str> {
+pub fn parse_iso_date_time_str(s: &str) -> Result<ParsedIso<'_>, &'static str> {
     parse_iso_date_time_str_opt(s, true)
 }
 
-fn parse_iso_date_time_str_opt(s: &str, check_calendar: bool) -> Result<ParsedIso, &'static str> {
+fn parse_iso_date_time_str_opt(s: &str, check_calendar: bool) -> Result<ParsedIso<'_>, &'static str> {
     let b = s.as_bytes();
     let (date, mut rest) = parse_date_part(b).ok_or("Invalid ISO date")?;
     let mut time = None;
@@ -367,34 +293,30 @@ fn parse_iso_date_time_str_opt(s: &str, check_calendar: bool) -> Result<ParsedIs
     let mut offset_has_subminute = false;
 
     if matches!(rest.first(), Some(b'T' | b't' | b' ')) {
-        let (t, r) = parse_time_part(&rest[1..]).ok_or("Invalid ISO time")?;
+        let (t, r, _) = parse_clock(&rest[1..], true).ok_or("Invalid ISO time")?;
         time = Some(t);
         rest = r;
         if matches!(rest.first(), Some(b'Z' | b'z')) {
             z = true;
             rest = &rest[1..];
         } else if parse_sign_prefix(rest).is_some() {
-            let (ns, r2, sub) = parse_utc_offset(rest, true).ok_or("Invalid UTC offset")?;
+            let (ns, r2, sub) = parse_utc_offset(rest).ok_or("Invalid UTC offset")?;
             offset_ns = Some(ns);
             offset_has_subminute = sub;
             rest = r2;
         }
     }
     let (tz_annotation, calendar) = parse_annotations(rest, check_calendar)?;
-    Ok(ParsedIso { date: Some(date), time, z, offset_ns, offset_has_subminute, tz_annotation, calendar })
+    Ok(ParsedIso { date, time, z, offset_ns, offset_has_subminute, tz_annotation, calendar })
 }
 
 /// Parses an ISO instant string: MUST have date, time, and Z or UTC offset.
 /// Calendar annotations are syntax-checked and ignored for Instant.
 pub fn parse_iso_instant(s: &str) -> Result<i128, &'static str> {
     let p = parse_iso_date_time_str_opt(s, false)?;
-    let _ = &p.calendar;
-    let date = p.date.ok_or("Missing date")?;
+    let date = p.date;
     let time = p.time.ok_or("Instant string requires a time component")?;
-    if !p.z && p.offset_ns.is_none() {
-        return Err("Instant string requires Z or UTC offset");
-    }
-    let offset = if p.z { 0 } else { p.offset_ns.unwrap() as i128 };
+    let offset = if p.z { 0 } else { p.offset_ns.ok_or("Instant string requires Z or UTC offset")? as i128 };
     let epoch_ns = epoch_ns_from_dt(IsoDateTime { date, time }) - offset;
     if !instant_within_limits(epoch_ns) {
         return Err("Instant out of range");
@@ -408,15 +330,11 @@ pub fn parse_iso_plain_date(s: &str) -> Result<(IsoDate, CalendarId), &'static s
     if p.z {
         return Err("PlainDate string cannot contain UTC designator Z");
     }
-    let date = p.date.ok_or("Missing date")?;
+    let date = p.date;
     if !iso_date_within_limits(date) {
         return Err("PlainDate out of range");
     }
-    let cal = match p.calendar {
-        Some(ref c) => canonicalize_calendar(c)?,
-        None => CalendarId::Iso8601,
-    };
-    Ok((date, cal))
+    Ok((date, p.calendar))
 }
 
 /// Parses a `PlainDateTime` ISO string (rejects `Z`).
@@ -425,17 +343,13 @@ pub fn parse_iso_plain_date_time(s: &str) -> Result<(IsoDateTime, CalendarId), &
     if p.z {
         return Err("PlainDateTime string cannot contain UTC designator Z");
     }
-    let date = p.date.ok_or("Missing date")?;
+    let date = p.date;
     let time = p.time.unwrap_or_default();
     let dt = IsoDateTime { date, time };
     if !iso_dt_within_limits(dt) {
         return Err("PlainDateTime out of range");
     }
-    let cal = match p.calendar {
-        Some(ref c) => canonicalize_calendar(c)?,
-        None => CalendarId::Iso8601,
-    };
-    Ok((dt, cal))
+    Ok((dt, p.calendar))
 }
 
 /// Parses a `PlainTime` ISO string (either full datetime without Z, or bare
@@ -447,21 +361,25 @@ pub fn parse_iso_plain_time(s: &str) -> Result<IsoTime, &'static str> {
         }
         return p.time.ok_or("PlainTime string requires a time component");
     }
+    parse_time_bare(s, false).map(|(time, _)| time)
+}
+
+fn parse_time_bare(s: &str, check_calendar: bool) -> Result<(IsoTime, CalendarId), &'static str> {
     let b = s.as_bytes();
     let (had_t, rest) = if matches!(b.first(), Some(b'T' | b't')) { (true, &b[1..]) } else { (false, b) };
     if !had_t && is_ambiguous_bare_time(s) {
         return Err("Ambiguous PlainTime string");
     }
-    let (time, mut rest) = parse_time_part(rest).ok_or("Invalid PlainTime string")?;
+    let (time, mut rest, _) = parse_clock(rest, true).ok_or("Invalid PlainTime string")?;
     if matches!(rest.first(), Some(b'Z' | b'z')) {
         return Err("PlainTime string cannot contain UTC designator Z");
     }
     if parse_sign_prefix(rest).is_some() {
-        let (_, r2, _) = parse_utc_offset(rest, true).ok_or("Invalid UTC offset")?;
+        let (_, r2, _) = parse_utc_offset(rest).ok_or("Invalid UTC offset")?;
         rest = r2;
     }
-    let _ = parse_annotations(rest, false)?;
-    Ok(time)
+    let (_, cal) = parse_annotations(rest, check_calendar)?;
+    Ok((time, cal))
 }
 
 fn is_ambiguous_bare_time(s: &str) -> bool {
@@ -476,11 +394,7 @@ fn parse_ym_bare(s: &str, check_calendar: bool) -> Result<(IsoDate, CalendarId),
     if !(1..=12).contains(&month) {
         return Err("Invalid month");
     }
-    let (_, cal_opt) = parse_annotations(rest, check_calendar)?;
-    let cal = match cal_opt {
-        Some(ref c) if check_calendar => canonicalize_calendar(c)?,
-        _ => CalendarId::Iso8601,
-    };
+    let (_, cal) = parse_annotations(rest, check_calendar)?;
     Ok((IsoDate { year, month: month as u8, day: 1 }, cal))
 }
 
@@ -493,11 +407,7 @@ fn parse_md_bare(s: &str, check_calendar: bool) -> Result<(IsoDate, CalendarId),
     if !is_valid_iso_date(1972, month as i64, day as i64) {
         return Err("Invalid PlainMonthDay");
     }
-    let (_, cal_opt) = parse_annotations(rest, check_calendar)?;
-    let cal = match cal_opt {
-        Some(ref c) if check_calendar => canonicalize_calendar(c)?,
-        _ => CalendarId::Iso8601,
-    };
+    let (_, cal) = parse_annotations(rest, check_calendar)?;
     Ok((IsoDate { year: 1972, month: month as u8, day: day as u8 }, cal))
 }
 
@@ -507,11 +417,8 @@ pub fn parse_iso_plain_year_month(s: &str) -> Result<(IsoDate, CalendarId), &'st
         if p.z {
             return Err("PlainYearMonth string cannot contain Z");
         }
-        let d = p.date.ok_or("Missing date")?;
-        let cal = match p.calendar {
-            Some(ref c) => canonicalize_calendar(c)?,
-            None => CalendarId::Iso8601,
-        };
+        let d = p.date;
+        let cal = p.calendar;
         if cal == CalendarId::Iso8601 {
             if !iso_ym_within_limits(d.year, d.month) {
                 return Err("PlainYearMonth out of range");
@@ -521,9 +428,7 @@ pub fn parse_iso_plain_year_month(s: &str) -> Result<(IsoDate, CalendarId), &'st
         if !iso_date_within_limits(d) {
             return Err("PlainYearMonth out of range");
         }
-        let c = iso_to_cal(cal, d);
-        let mc = c.month_code();
-        let ref_d = cal_ym_from_fields(cal, Some(c.year as i64), None, None, None, Some(&mc), Overflow::Constrain)
+        let ref_d = iso_to_cal(cal, d).first_of_month(cal)
             .map_err(|_| "PlainYearMonth out of range")?;
         if !iso_ym_within_limits(ref_d.year, ref_d.month) {
             return Err("PlainYearMonth out of range");
@@ -546,20 +451,15 @@ pub fn parse_iso_plain_month_day(s: &str) -> Result<(IsoDate, CalendarId), &'sta
         if p.z {
             return Err("PlainMonthDay string cannot contain Z");
         }
-        let d = p.date.ok_or("Missing date")?;
-        let cal = match p.calendar {
-            Some(ref c) => canonicalize_calendar(c)?,
-            None => CalendarId::Iso8601,
-        };
+        let d = p.date;
+        let cal = p.calendar;
         if cal == CalendarId::Iso8601 {
             return Ok((IsoDate { year: 1972, month: d.month, day: d.day }, cal));
         }
         if !iso_date_within_limits(d) {
             return Err("PlainMonthDay out of range");
         }
-        let c = iso_to_cal(cal, d);
-        let mc = c.month_code();
-        let ref_d = cal_md_from_fields(cal, None, None, None, None, Some(&mc), Some(c.day as i64), Overflow::Constrain)
+        let ref_d = iso_to_cal(cal, d).reference_month_day(cal)
             .map_err(|_| "PlainMonthDay out of range")?;
         return Ok((ref_d, cal));
     }
@@ -571,15 +471,10 @@ pub fn parse_iso_plain_month_day(s: &str) -> Result<(IsoDate, CalendarId), &'sta
 }
 
 /// Parses a `ZonedDateTime` ISO string (MUST have `[tz]` annotation!).
-pub fn parse_iso_zoned_date_time(s: &str) -> Result<(ParsedIso, TimeZone, CalendarId), &'static str> {
+pub fn parse_iso_zoned_date_time(s: &str) -> Result<(ParsedIso<'_>, TimeZone), &'static str> {
     let p = parse_iso_date_time_str(s)?;
-    let (ref tz_name, _) = p.tz_annotation.as_ref().ok_or("ZonedDateTime string requires time zone annotation")?;
-    let tz = parse_timezone_identifier(tz_name)?;
-    let cal = match p.calendar {
-        Some(ref c) => canonicalize_calendar(c)?,
-        None => CalendarId::Iso8601,
-    };
-    Ok((p, tz, cal))
+    let name = p.tz_annotation.ok_or("ZonedDateTime string requires time zone annotation")?;
+    Ok((p, parse_timezone_identifier(name)?))
 }
 
 /// Parses a calendar ID or ISO string carrying a calendar annotation (`ToTemporalCalendarIdentifier`).
@@ -588,10 +483,7 @@ pub fn parse_calendar_from_string(s: &str) -> Result<CalendarId, &'static str> {
         return Ok(c);
     }
     if let Ok(p) = parse_iso_date_time_str(s) {
-        return match p.calendar {
-            Some(ref c) => canonicalize_calendar(c),
-            None => Ok(CalendarId::Iso8601),
-        };
+        return Ok(p.calendar);
     }
     if let Ok((_, cal)) = parse_ym_bare(s, true) {
         return Ok(cal);
@@ -599,34 +491,7 @@ pub fn parse_calendar_from_string(s: &str) -> Result<CalendarId, &'static str> {
     if let Ok((_, cal)) = parse_md_bare(s, true) {
         return Ok(cal);
     }
-    // Check PlainTime with calendar validation:
-    let b = s.as_bytes();
-    let (had_t, rest) = if matches!(b.first(), Some(b'T' | b't')) { (true, &b[1..]) } else { (false, b) };
-    if had_t || !is_ambiguous_bare_time(s) {
-        if let Some((_, mut r)) = parse_time_part(rest) {
-            if !matches!(r.first(), Some(b'Z' | b'z')) {
-                let ok_off = if parse_sign_prefix(r).is_some() {
-                    if let Some((_, r2, _)) = parse_utc_offset(r, true) {
-                        r = r2;
-                        true
-                    } else {
-                        false
-                    }
-                } else {
-                    true
-                };
-                if ok_off {
-                    if let Ok((_, cal_opt)) = parse_annotations(r, true) {
-                        return match cal_opt {
-                            Some(ref c) => canonicalize_calendar(c),
-                            None => Ok(CalendarId::Iso8601),
-                        };
-                    }
-                }
-            }
-        }
-    }
-    Err("Invalid calendar string")
+    parse_time_bare(s, true).map(|(_, cal)| cal).map_err(|_| "Invalid calendar string")
 }
 
 /// Parses a time zone ID or ISO string carrying a time zone annotation, Z, or minute-precision offset.
@@ -635,7 +500,7 @@ pub fn parse_timezone_from_string(s: &str) -> Result<TimeZone, &'static str> {
         return Ok(tz);
     }
     if let Ok(p) = parse_iso_date_time_str_opt(s, false) {
-        if let Some((ref name, _)) = p.tz_annotation {
+        if let Some(name) = p.tz_annotation {
             return parse_timezone_identifier(name);
         }
         if p.z {

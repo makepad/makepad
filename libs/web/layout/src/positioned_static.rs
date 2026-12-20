@@ -50,13 +50,13 @@ pub(super) fn rel_offset(style: &makepad_web_css::ComputedStyle, cb_w: f32, cb_h
     if bs.position != Position::Relative {
         return Point::ZERO;
     }
-    let dx = match (bs.inset.left.resolve(cb_w), bs.inset.right.resolve(cb_w)) {
+    let dx = match (bs.pos.inset.left.resolve(cb_w), bs.pos.inset.right.resolve(cb_w)) {
         (Some(l), Some(r)) => if start_at_max(ws, true) { -r } else { l },
         (Some(l), None) => l,
         (None, Some(r)) => -r,
         (None, None) => 0.0,
     };
-    let dy = match (bs.inset.top.resolve_opt(cb_h), bs.inset.bottom.resolve_opt(cb_h)) {
+    let dy = match (bs.pos.inset.top.resolve_opt(cb_h), bs.pos.inset.bottom.resolve_opt(cb_h)) {
         (Some(_), Some(b)) if start_at_max(ws, false) => -b,
         (Some(t), _) => t,
         (None, Some(b)) => -b,
@@ -89,7 +89,7 @@ pub(super) fn rel_cb_height(frag: &Frag<'_>, inherited_cb_h: Option<f32>) -> Opt
             &bs.height,
             inherited_cb_h,
             frag.border.vertical() + frag.padding.vertical(),
-            bs.box_sizing,
+            bs.limits.box_sizing,
         );
     }
     frag.definite_height
@@ -207,7 +207,7 @@ fn collect_inline_cb<'f>(
         if c.style.is_out_of_flow() {
             continue;
         }
-        let stops_cb = (c.style.box_style.position != Position::Static && !c.is_ib_rel_wrapper)
+        let stops_cb = (c.style.box_style.positioned_containing_block() && !c.is_ib_rel_wrapper)
             || captures_fixed(c);
         if !stops_cb {
             collect_inline_cb(c, target, Point::new(at.x + c.pos.x, at.y + c.pos.y), rects, fallback);
@@ -226,7 +226,7 @@ pub(super) fn captures_fixed(f: &Frag<'_>) -> bool {
         | Display::TableRow | Display::TableRowGroup | Display::TableHeaderGroup | Display::TableFooterGroup)
         || ext.display_css.is_some_and(|s| s.starts_with("ruby-")) { return false; }
     bs.has_paint_containment() || ext.extra(makepad_web_css::PropId::Contain)
-        .is_some_and(|value| value.split_ascii_whitespace().any(|token| token == "layout"))
+        .is_some_and(|value| value.split_ascii_whitespace().any(|token| matches!(token, "layout" | "content" | "strict")))
 }
 
 pub(super) fn find_inline_cb(frag: &Frag<'_>, target: LayoutNodeId) -> Option<(Rect, WritingSpace)> {
@@ -304,14 +304,14 @@ mod tests {
                 start.box_style.ext.get_or_insert_with(Default::default)
                     .set_extra(PropId::Overlay, Some("auto".into()));
                 let mut center = start.clone();
-                center.box_style.justify_self = JustifySelf::Center;
+                center.box_style.grid_mut().justify_self = JustifySelf::Center;
                 center.box_style.align_self = AlignSelf::Center;
                 start.box_style.position = Position::Fixed;
                 let mut ancestor = ComputedStyle::default();
                 ancestor.box_style.display = Display::Block;
                 ancestor.box_style.position = Position::Absolute;
-                ancestor.box_style.inset.left = LengthOrAuto::px(31.);
-                ancestor.box_style.inset.top = LengthOrAuto::px(23.);
+                ancestor.box_style.pos_mut().inset.left = LengthOrAuto::px(31.);
+                ancestor.box_style.pos_mut().inset.top = LengthOrAuto::px(23.);
                 ancestor.box_style.width = LengthOrAuto::px(40.);
                 let children = vec![
                     LayoutInputNode::element(3, "div", ancestor, vec![

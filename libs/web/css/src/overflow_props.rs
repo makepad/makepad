@@ -102,7 +102,7 @@ pub(crate) fn serialize_line_clamp(spec: Option<&ClampSpec>) -> String {
     match &s.ellipsis {
         ClampEllipsis::Ellipsis => {}
         ClampEllipsis::NoEllipsis => parts.push("no-ellipsis".into()),
-        ClampEllipsis::Text(t) => parts.push(serialize(&[Token::String(t.clone())])),
+        ClampEllipsis::Text(t) => parts.push(crate::tokenizer::quoted_string(t)),
     }
     if s.legacy {
         parts.push("-webkit-legacy".into());
@@ -189,8 +189,8 @@ mod tests {
         let computed = |s: &crate::ComputedStyle, p| crate::serialize_computed_property(s, None, None, Default::default(), p);
         assert_eq!(computed(&s, "background-position-x"), "1px, 2px");
         assert_eq!(computed(&s, "background-position-y"), "3px, 4px, 5px");
-        assert_eq!(s.box_style.background_positions.len(), 6, "layers pair over lcm(2, 3)");
-        assert_eq!(s.box_style.background_positions[5], crate::BackgroundPosition { x: px(2.0), y: px(5.0) });
+        assert_eq!(s.box_style.paint.background_positions.len(), 6, "layers pair over lcm(2, 3)");
+        assert_eq!(s.box_style.paint.background_positions[5], crate::BackgroundPosition { x: px(2.0), y: px(5.0) });
         s.box_style.set_bg_position_axis(true, vec![px(7.0), px(8.0)]);
         assert!(s.box_style.ext.as_ref().is_none_or(|e| e.bg_pos_x.is_none() && e.bg_pos_y.is_none()), "equal lists keep no side lists");
         assert_eq!(computed(&s, "background-position"), "1px 7px, 2px 8px");

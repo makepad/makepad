@@ -1,38 +1,55 @@
 #![forbid(unsafe_code)]
 //! IndexedDB WebIDL wrappers and the boundary between the JS heap and stored records.
 use crate::blob_js::{alloc_blob, BlobData};
-use crate::events_js::{construct_event, idl};
+use crate::events_js::{construct_event, event_handlers};
 use crate::fetch_js::option;
 use crate::idb_req_js as req;
-use crate::js_host::{accessor, arg, internal, method, own, with_host, HostClass, WebHost};
+use crate::js_host::{accessor, arg, internal, method, own, host_parts, with_host, HostClass, WebHost};
 use makepad_js::error::JsResult;
 use makepad_js::object::{SlotValue, TypedArrayKind};
 use makepad_js::vm::Vm;
-use makepad_js::{Atom, GcTracer, HostClassDef, HostClassId, JsContext, JsException, JsValue, NativeCallback, ObjId, ObjectClass, PropFlags};
-use makepad_web_idb::{CursorDirection, IdbAtom, IdbError, IdbKey, IdbKeyRange, IdbNode, IdbValue, KeyPath};
+use makepad_js::{Atom, GcTracer, HostClassId, JsContext, JsException, JsValue, NativeCallback, ObjId, ObjectClass, PropFlags};
+use makepad_web_idb::{
+    CursorDirection, CursorOp, DbMetadata, IdbAtom, IdbBlob, IdbError, IdbKey, IdbKeyRange, IdbName, IdbNode, IdbValue, IndexMeta,
+    KeyPath, ReadKind, RequestOp as Op, RequestResult, SchemaChange, StorageKey,
+};
 use makepad_web_net::Origin;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::time::Duration;
+
+crate::js_host::class_group!(Classes {
+    list STRING_LIST: "DOMStringList", factory FACTORY: "IDBFactory",
+    store OBJECT_STORE: "IDBObjectStore", index INDEX: "IDBIndex", range KEY_RANGE: "IDBKeyRange",
+    cursor CURSOR: "IDBCursor", value_cursor VALUE_CURSOR: "IDBCursorWithValue", record RECORD: "IDBRecord",
+});
+
+impl Classes {
+    fn is_cursor(&self, class: HostClassId) -> bool {
+        class == self.cursor || class == self.value_cursor
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct IdbHost {
     pub requests: req::RequestHost,
     pub(crate) serializing: Vec<u64>,
-    classes: HashMap<&'static str, HostClassId>,
+    classes: Classes,
     ranges: HashMap<u64, IdbKeyRange>,
     cache_slot: Option<Atom>,
-    string_methods: Option<(ObjId, ObjId)>,
+    /// The private slot behind each prototype attribute getter, by attribute name.
+    attr_slots: HashMap<&'static str, Atom>,
 }
 impl IdbHost {
-    pub fn owns_class(&self, class: HostClassId) -> bool { self.classes.values().any(|&c| c == class) }
+    pub fn owns_class(&self, class: HostClassId) -> bool { self.classes.contains(class) }
     pub fn mark_roots(&mut self, tr: &mut GcTracer<'_>) {
         self.requests.mark_roots(tr);
         if let Some(slot) = self.cache_slot { tr.mark_atom(slot); }
-        if let Some((a, b)) = self.string_methods { tr.mark_obj(a); tr.mark_obj(b); }
+        for &slot in self.attr_slots.values() { tr.mark_atom(slot); }
     }
     pub fn trace_object(&mut self, _: HostClassId, _: u64, _: &mut GcTracer<'_>) {}
     pub fn finalize_object(&mut self, class: HostClassId, id: u64) {
-        if self.classes.get("IDBKeyRange") == Some(&class) { self.ranges.remove(&id); }
-        if ["IDBCursor", "IDBCursorWithValue"].iter().any(|name| self.classes.get(name) == Some(&class)) {
+        if class == self.classes.range { self.ranges.remove(&id); }
+        if self.classes.is_cursor(class) {
             self.requests.cursors.remove(&id);
         }
     }
@@ -42,34 +59,63 @@ impl IdbHost {
 }
 
 pub(crate) fn caller_origin(vm: &Vm, h: &WebHost) -> Origin {
-    let mut doc = crate::frames_nav::caller_doc(vm, h).unwrap_or(h.page.doc);
-    let mut origin = None;
-    while doc != h.page.doc {
-        let Some(id) = h.frames.frame_of_doc(doc) else { return Origin::opaque(); };
-        let frame = &h.frames.by_iframe[&id];
-        if frame.doc != doc || h.page.dom.get_attr(id, "sandbox").is_some_and(|tokens|
-            !tokens.split_ascii_whitespace().any(|t| t.eq_ignore_ascii_case("allow-same-origin"))) {
-            return Origin::opaque();
-        }
-        let inherited = frame.url.scheme() == "about" && matches!(frame.url.path(), "blank" | "srcdoc");
-        if !inherited && origin.is_none() { origin = Some(frame.url.origin()); }
-        doc = h.owner_document(id);
-    }
-    origin.unwrap_or_else(|| h.page.origin.clone())
+    h.document_origin(crate::frames_nav::caller_doc(vm, h).unwrap_or(h.page.doc))
+}
+
+/// The databases the calling document sees: those of its origin, kept apart under each site that
+/// embeds it.
+pub(crate) fn storage_key(vm: &Vm, h: &WebHost) -> Result<StorageKey, IdbError> {
+    use crate::frame_proxy::{caller_context, context_doc, top_context_of};
+    // A window the page opened is hosted by this page but is a top-level context of its own.
+    let top = context_doc(h, top_context_of(h, caller_context(vm, h))).unwrap_or(h.page.doc);
+    let origin = caller_origin(vm, h);
+    // A service worker outlives the page that registered it, and serves every page of its origin.
+    if top == h.page.doc && h.sub.sw_cache.scope.is_none() {
+        h.storage_key(&origin)
+    } else {
+        StorageKey::from_origins(&h.document_origin(top), &origin)
+    }.ok_or(IdbError::SecurityError)
 }
 
 pub(crate) fn alloc_target(vm: &mut Vm, h: &mut WebHost, proto: &str, id: u64) -> JsValue {
     h.host_event_targets.entry(id).or_default();
     if let Some(doc) = crate::frames_nav::caller_doc(vm, h) { h.events.target_owner_frame.insert(id, doc); }
-    h.alloc_with_proto(vm, HostClass::EventTargetObj, h.protos[proto], id, vec![])
+    h.alloc_with_proto(vm, HostClass::EventTargetObj, h.proto(vm, proto), id, vec![])
 }
 
-pub(crate) fn readonly(vm: &mut Vm, obj: JsValue, name: &str, value: JsValue) {
-    attr(vm, obj.as_obj().unwrap(), name, value);
+/// Sets the value the `name` getter of `obj`'s prototype answers with.
+pub(crate) fn readonly(vm: &mut Vm, h: &mut WebHost, obj: JsValue, name: &'static str, value: JsValue) {
+    let slot = *h.sub.idb.attr_slots.entry(name).or_insert_with(|| vm.atoms.new_private(name.into()));
+    vm.define_value(obj.as_obj().unwrap(), slot, value, PropFlags(PropFlags::CONFIGURABLE));
 }
-pub(crate) fn attr(vm: &mut Vm, obj: ObjId, name: &str, value: JsValue) {
-    let k = vm.atoms.intern(name);
-    vm.define_value(obj, k, value, PropFlags(PropFlags::ENUMERABLE));
+fn attr(vm: &mut Vm, h: &WebHost, t: JsValue, name: &str) -> Option<JsValue> {
+    match vm.get_own(t.as_obj()?, *h.sub.idb.attr_slots.get(name)?) { Some((SlotValue::Data(v), _)) => Some(v), _ => None }
+}
+fn read_attr(cx: &mut JsContext, t: JsValue, name: &str) -> JsResult<JsValue> {
+    with_host(cx, |vm, h| attr(vm, h, t, name).ok_or_else(|| vm.type_error("Incompatible IndexedDB receiver")))
+}
+/// `indexedDB`: one factory for each global object.
+fn indexed_db(cx: &mut JsContext, t: JsValue, _: &[JsValue]) -> JsResult<JsValue> {
+    let (vm, h) = host_parts(cx)?;
+    let global = if t.is_nullish() { Some(vm.global) } else { t.as_obj() };
+    let Some(global) = global.filter(|&g| g == vm.global
+        || vm.object_proto(g).is_some_and(|p| h.is_proto_any_realm("Window", p)))
+    else {
+        return Err(vm.type_error("Expected a global object"));
+    };
+    let slot = *h.sub.idb.attr_slots.entry("indexedDB").or_insert_with(|| vm.atoms.new_private("indexedDB".into()));
+    if let Some((SlotValue::Data(v), _)) = vm.get_own(global, slot) { return Ok(v); }
+    let factory = make_wrapper(vm, h, FACTORY, 0, vec![]);
+    vm.define_value(global, slot, factory, PropFlags::NONE);
+    Ok(factory)
+}
+pub(crate) fn is_factory(vm: &Vm, h: &WebHost, t: JsValue) -> bool {
+    t.as_obj().and_then(|o| vm.host_data(o)).is_some_and(|(class, _)| class == h.sub.idb.classes.factory)
+}
+/// Web IDL's check that the required arguments are there.
+pub(crate) fn require(cx: &mut JsContext, a: &[JsValue], count: usize) -> JsResult<()> {
+    if a.len() < count { return Err(cx.vm.type_error("Missing required argument")); }
+    Ok(())
 }
 
 pub(crate) fn exception(vm: &mut Vm, h: &WebHost, error: IdbError) -> JsException {
@@ -90,119 +136,112 @@ fn version_event(cx: &mut JsContext, _: JsValue, a: &[JsValue]) -> JsResult<JsVa
     let new = option(cx, arg(a, 1), "newVersion")?;
     let old = JsValue::number(if old.is_undefined() { 0. } else { cx.to_number(old)? });
     let new = if new.is_nullish() { JsValue::NULL } else { JsValue::number(cx.to_number(new)?) };
-    attr(cx.vm, event.as_obj().unwrap(), "oldVersion", old);
-    attr(cx.vm, event.as_obj().unwrap(), "newVersion", new);
+    with_host(cx, |vm, h| {
+        readonly(vm, h, event, "oldVersion", old);
+        readonly(vm, h, event, "newVersion", new);
+        Ok(())
+    })?;
     Ok(event)
 }
 
 pub(crate) fn install(vm: &mut Vm, h: &mut WebHost) {
     for (name, parent) in [
-        ("DOMStringList", ""), ("IDBFactory", ""), ("IDBDatabase", "EventTarget"), ("IDBTransaction", "EventTarget"),
-        ("IDBObjectStore", ""), ("IDBIndex", ""), ("IDBKeyRange", ""), ("IDBVersionChangeEvent", "Event"),
+        (STRING_LIST, ""), (FACTORY, ""), ("IDBDatabase", "EventTarget"), ("IDBTransaction", "EventTarget"),
+        (OBJECT_STORE, ""), (INDEX, ""), (KEY_RANGE, ""), ("IDBVersionChangeEvent", "Event"),
         ("IDBRequest", "EventTarget"), ("IDBOpenDBRequest", "IDBRequest"),
-        ("IDBCursor", ""), ("IDBCursorWithValue", "IDBCursor"),
+        (CURSOR, ""), (VALUE_CURSOR, CURSOR), (RECORD, ""),
     ] {
-        let base = h.protos.get(parent).copied().unwrap_or(vm.realm.object_proto);
-        let proto = vm.alloc_ordinary(Some(base));
-        let cb: NativeCallback = if name == "IDBVersionChangeEvent" { version_event }
-            else { |cx, _, _| Err(cx.vm.type_error("Illegal constructor")) };
-        let ctor = vm.new_native_fn(name, u16::from(name == "IDBVersionChangeEvent"), cb, true);
-        if !parent.is_empty() {
-            let base_ctor = own(vm, base, "constructor").as_obj();
-            vm.set_object_proto(ctor, base_ctor);
-        }
-        let tag = vm.new_string(name);
-        vm.define_value(proto, Atom::SYM_TO_STRING_TAG, tag, PropFlags(PropFlags::CONFIGURABLE));
-        vm.define_value(proto, Atom::CONSTRUCTOR, JsValue::from_obj(ctor), PropFlags::HIDDEN);
-        vm.define_value(ctor, Atom::PROTOTYPE, JsValue::from_obj(proto), PropFlags::NONE);
-        let atom = vm.atoms.intern(name);
-        vm.define_value(vm.global, atom, JsValue::from_obj(ctor), PropFlags::HIDDEN);
-        h.frames.intrinsic_keys.push(atom);
-        h.protos.insert(name, proto);
-        if parent.is_empty() || name == "IDBCursorWithValue" {
-            let id = HostClassId(vm.host_classes.len() as u32);
-            vm.host_classes.push(HostClassDef { name: name.into() });
-            h.sub.idb.classes.insert(name, id);
-        }
+        let (length, callback): (_, NativeCallback) = if name == "IDBVersionChangeEvent" {
+            (1, version_event)
+        } else {
+            (0, crate::js_host::illegal)
+        };
+        let (_, key) = crate::js_host::install_interface(vm, h, name, parent, length, callback);
+        h.frames.intrinsic_keys.push(key);
     }
+    h.sub.idb.classes = Classes::register(vm);
     h.sub.idb.cache_slot = Some(vm.atoms.new_private("IndexedDB schema handles".into()));
-    let list = h.protos["DOMStringList"];
+    let list = h.bootstrap_root_proto(STRING_LIST);
     let values = own(vm, vm.realm.array_proto, "values");
     vm.define_value(list, Atom::SYM_ITERATOR, values, PropFlags::HIDDEN);
     method(vm, list, "contains", 1, |cx, t, a| {
-        let name = cx.to_string(arg(a, 0))?;
-        with_host(cx, |vm, h| {
-            let Some(entries) = list_items(vm, h, t) else { return Err(vm.type_error("Expected DOMStringList")); };
-            Ok(JsValue::from_bool(entries.iter().any(|s| vm.str_of(s.as_str_id().unwrap()) == &*name)))
-        })
+        let name = cx.to_string_value(arg(a, 0))?;
+        let (vm, h) = host_parts(cx)?;
+        let Some(entries) = list_items(vm, h, t) else { return Err(vm.type_error("Expected DOMStringList")); };
+        Ok(JsValue::from_bool(entries.iter().any(|&s| vm.strict_equals(s, name))))
     });
     method(vm, list, "item", 1, |cx, t, a| {
         let i = cx.to_uint32(arg(a, 0))? as usize;
-        with_host(cx, |vm, h| {
-            let Some(items) = list_items(vm, h, t) else { return Err(vm.type_error("Expected DOMStringList")); };
-            Ok(items.get(i).copied().unwrap_or(JsValue::NULL))
-        })
+        let (vm, h) = host_parts(cx)?;
+        let Some(items) = list_items(vm, h, t) else { return Err(vm.type_error("Expected DOMStringList")); };
+        Ok(items.get(i).copied().unwrap_or(JsValue::NULL))
     });
-    let str_ctor = own(vm, vm.global, "String").as_obj().unwrap();
-    let from = own(vm, str_ctor, "fromCharCode").as_obj().unwrap();
-    let at = own(vm, vm.realm.string_proto, "charCodeAt").as_obj().unwrap();
-    h.sub.idb.string_methods = Some((from, at));
-    let factory = make_wrapper(vm, h, "IDBFactory", 0, vec![]);
+    accessor(vm, vm.global, "indexedDB", Some(indexed_db), None);
     let prop = vm.atoms.intern("indexedDB");
-    vm.define_value(vm.global, prop, factory, PropFlags(PropFlags::CONFIGURABLE | PropFlags::ENUMERABLE));
     h.frames.intrinsic_keys.push(prop);
-    macro_rules! handlers { ($proto:literal,$($kind:literal),+) => {$(
-        accessor(vm,h.protos[$proto],concat!("on",$kind),
-            Some(|cx,t,_| idl(cx,t,$kind,None)), Some(|cx,t,a| idl(cx,t,$kind,Some(arg(a,0)))));
+    macro_rules! getters { ($proto:expr,$($name:literal),+) => {$(
+        accessor(vm, h.bootstrap_root_proto($proto), $name, Some(|cx, t, _| read_attr(cx, t, $name)), None);
     )+} }
-    handlers!("IDBDatabase", "abort", "close", "error", "versionchange");
-    handlers!("IDBTransaction", "abort", "complete", "error");
-    handlers!("IDBRequest", "error", "success");
-    handlers!("IDBOpenDBRequest", "blocked", "upgradeneeded");
-    method(vm, h.protos["IDBFactory"], "cmp", 2, |cx, _, a| {
+    getters!("IDBDatabase", "name");
+    getters!("IDBTransaction", "mode", "db", "durability");
+    getters!(OBJECT_STORE, "keyPath", "transaction", "autoIncrement");
+    getters!(INDEX, "objectStore", "keyPath", "multiEntry", "unique");
+    getters!(KEY_RANGE, "lower", "upper", "lowerOpen", "upperOpen");
+    getters!("IDBVersionChangeEvent", "oldVersion", "newVersion");
+    getters!(RECORD, "key", "primaryKey", "value");
+    event_handlers!(vm, h.bootstrap_root_proto("IDBDatabase"); "abort", "close", "error", "versionchange");
+    event_handlers!(vm, h.bootstrap_root_proto("IDBTransaction"); "abort", "complete", "error");
+    event_handlers!(vm, h.bootstrap_root_proto("IDBRequest"); "error", "success");
+    event_handlers!(vm, h.bootstrap_root_proto("IDBOpenDBRequest"); "blocked", "upgradeneeded");
+    method(vm, h.bootstrap_root_proto(FACTORY), "cmp", 2, |cx, t, a| {
+        with_host(cx, |vm, h| if is_factory(vm, h, t) { Ok(()) } else { Err(vm.type_error("Expected IDBFactory")) })?;
+        require(cx, a, 2)?;
         let first = key_from_js(cx, arg(a, 0))?;
         let second = key_from_js(cx, arg(a, 1))?;
         Ok(JsValue::from_i32(first.cmp(&second) as i32))
     });
-    let db = h.protos["IDBDatabase"];
+    let db = h.bootstrap_root_proto("IDBDatabase");
     accessor(vm, db, "objectStoreNames", Some(|cx, t, _| with_host(cx, |vm, h| req::db_names(vm, h, t))), None);
     method(vm, db, "createObjectStore", 1, |cx, t, a| change_store(cx, t, a, true));
     method(vm, db, "deleteObjectStore", 1, |cx, t, a| change_store(cx, t, a, false));
-    method(vm, h.protos["IDBTransaction"], "objectStore", 1, |cx, t, a| {
-        let name = cx.to_string(arg(a, 0))?;
+    method(vm, h.bootstrap_root_proto("IDBTransaction"), "objectStore", 1, |cx, t, a| {
+        let name = name_from_js(cx, arg(a, 0))?;
         with_host(cx, |vm, h| schema_handle(vm, h, t, t, &name, None))
     });
-    let store = h.protos["IDBObjectStore"];
+    let store = h.bootstrap_root_proto(OBJECT_STORE);
     method(vm, store, "createIndex", 2, |cx, t, a| change_index(cx, t, a, true));
     method(vm, store, "deleteIndex", 1, |cx, t, a| change_index(cx, t, a, false));
     method(vm, store, "index", 1, |cx, t, a| {
-        let index = cx.to_string(arg(a, 0))?;
-        with_host(cx, |vm, h| {
-            let src = source(vm, h, t, None)?;
-            schema_handle(vm, h, src.tx, t, &src.store, Some(&index))
-        })
+        let index = name_from_js(cx, arg(a, 0))?;
+        let (vm, h) = host_parts(cx)?;
+        let src = source(vm, h, t)?;
+        schema_handle(vm, h, src.tx, t, &src.store, Some(&index))
     });
     accessor(vm, store, "indexNames", Some(|cx, t, _| with_host(cx, |vm, h| {
-        let Some(obj) = t.as_obj() else { return Err(vm.type_error("Expected IDBObjectStore")); };
-        if !vm.host_data(obj).is_some_and(|(class, _)| class == h.sub.idb.classes["IDBObjectStore"]) {
-            return Err(vm.type_error("Expected IDBObjectStore"));
-        }
-        Ok(internal(vm, t, 4))
+        if is_index(vm, h, t)? { return Err(vm.type_error("Expected IDBObjectStore")); }
+        Ok(internal(vm, t, NAMES))
     })), None);
-    macro_rules! methods { ($proto:expr,$($name:literal $len:literal),+) => {$(
-        method(vm,$proto,$name,$len,|cx,t,a| record_call(cx,t,a,$name));
-    )+} }
-    methods!(store,"put" 1,"add" 1,"delete" 1,"clear" 0);
-    for proto in [store, h.protos["IDBIndex"]] {
-        methods!(proto,"get" 1,"getKey" 1,"getAll" 0,"getAllKeys" 0,"count" 0,"openCursor" 0,"openKeyCursor" 0);
+    accessor(vm, store, "name", Some(|cx, t, _| handle_name(cx, t, false)), Some(|cx, t, a| rename(cx, t, arg(a, 0), false)));
+    accessor(vm, h.bootstrap_root_proto(INDEX), "name", Some(|cx, t, _| handle_name(cx, t, true)), Some(|cx, t, a| rename(cx, t, arg(a, 0), true)));
+    for proto in [store, h.bootstrap_root_proto(INDEX)] {
+        method(vm, proto, "getAllRecords", 0, |cx, t, a| record_call(cx, t, a, "getAllRecords"));
     }
-    let range = h.protos["IDBKeyRange"];
+    crate::js_host::named_methods!(vm, store, record_call, "put": 1, "add": 1, "delete": 1, "clear": 0);
+    for proto in [store, h.bootstrap_root_proto(INDEX)] {
+        crate::js_host::named_methods!(vm, proto, record_call,
+            "get": 1, "getKey": 1, "getAll": 0, "getAllKeys": 0,
+            "count": 0, "openCursor": 0, "openKeyCursor": 0,
+        );
+    }
+    let range = h.bootstrap_root_proto(KEY_RANGE);
     let ctor = own(vm, range, "constructor").as_obj().unwrap();
     macro_rules! ranges { ($($name:literal $len:literal),+) => {$(
         method(vm,ctor,$name,$len,|cx,_,a| new_range(cx,a,$name));
     )+} }
     ranges!("only" 1,"bound" 2,"lowerBound" 1,"upperBound" 1);
     method(vm, range, "includes", 1, |cx, t, a| {
+        with_host(cx, |vm, h| range_of(vm, h, t).map(|_| ()).ok_or_else(|| vm.type_error("Expected IDBKeyRange")))?;
+        require(cx, a, 1)?;
         let key = key_from_js(cx, arg(a, 0))?;
         with_host(cx, |vm, h| Ok(JsValue::from_bool(range_of(vm, h, t)
             .ok_or_else(|| vm.type_error("Expected IDBKeyRange"))?.includes(&key))))
@@ -211,17 +250,16 @@ pub(crate) fn install(vm: &mut Vm, h: &mut WebHost) {
 }
 
 fn make_wrapper(vm: &mut Vm, h: &WebHost, name: &str, id: u64, internal: Vec<JsValue>) -> JsValue {
-    JsValue::from_obj(vm.alloc_host_object(Some(h.protos[name]), h.sub.idb.classes[name], id, internal))
+    JsValue::from_obj(vm.alloc_host_object(Some(h.proto(vm, name)), h.sub.idb.classes.named(name), id, internal))
 }
 fn list_items<'a>(vm: &'a Vm, h: &WebHost, t: JsValue) -> Option<&'a [JsValue]> {
     let obj = t.as_obj()?;
     let (class_id, _) = vm.host_data(obj)?;
-    if class_id == h.sub.idb.classes["DOMStringList"] { vm.host_internal(obj) } else { None }
+    if class_id == h.sub.idb.classes.list { vm.host_internal(obj) } else { None }
 }
-pub(crate) fn name_list(vm: &mut Vm, h: &WebHost, mut names: Vec<String>) -> JsValue {
-    names.sort_by(|a, b| a.encode_utf16().cmp(b.encode_utf16()));
-    let values: Vec<_> = names.into_iter().map(|n| vm.new_string(&n)).collect();
-    let v = make_wrapper(vm, h, "DOMStringList", 0, values.clone());
+pub(crate) fn name_list(vm: &mut Vm, h: &WebHost, names: Vec<IdbName>) -> JsValue {
+    let values: Vec<_> = names.into_iter().map(|n| vm.new_string_utf16(n.as_utf16())).collect();
+    let v = make_wrapper(vm, h, STRING_LIST, 0, values.clone());
     let o = v.as_obj().unwrap();
     vm.define_value(o, Atom::LENGTH, JsValue::number(values.len() as f64), PropFlags::NONE);
     for (i, s) in values.into_iter().enumerate() {
@@ -231,31 +269,15 @@ pub(crate) fn name_list(vm: &mut Vm, h: &WebHost, mut names: Vec<String>) -> JsV
     v
 }
 
-fn utf16(cx: &mut JsContext, v: JsValue) -> JsResult<Vec<u16>> {
-    let text = cx.vm.str_of(v.as_str_id().unwrap());
-    let mut units: Vec<_> = text.encode_utf16().collect();
-    if text.contains('\u{fffd}') {
-        let at = with_host(cx, |_, h| Ok(h.sub.idb.string_methods.unwrap().1))?;
-        for (i, u) in units.iter_mut().enumerate() {
-            if *u == 0xfffd {
-                *u = cx.call(JsValue::from_obj(at), v, &[JsValue::number(i as f64)])?.as_number().unwrap() as u16;
-            }
-        }
-    }
-    Ok(units)
-}
-
-fn js_string(vm: &mut Vm, h: &mut WebHost, units: &[u16]) -> JsResult<JsValue> {
-    if let Ok(s) = String::from_utf16(units) { return Ok(vm.new_string(&s)); }
-    let from = JsValue::from_obj(h.sub.idb.string_methods.unwrap().0);
-    let args: Vec<_> = units.iter().map(|&u| JsValue::from_i32(u.into())).collect();
-    JsContext::new(vm, Some(h)).call(from, JsValue::UNDEFINED, &args)
+pub(crate) fn name_from_js(cx: &mut JsContext, v: JsValue) -> JsResult<IdbName> {
+    let name = cx.to_string_value(v)?;
+    Ok(IdbName(cx.vm.str_to_utf16(name.as_str_id().unwrap()).into_owned()))
 }
 
 pub(crate) fn key_from_js(cx: &mut JsContext, v: JsValue) -> JsResult<IdbKey> {
     fn read(cx: &mut JsContext, v: JsValue, stack: &mut HashSet<ObjId>) -> JsResult<IdbKey> {
         if let Some(n) = v.as_number().filter(|n| !n.is_nan()) { return Ok(IdbKey::Number(if n == 0. { 0. } else { n })); }
-        if v.as_str_id().is_some() { return Ok(IdbKey::String(utf16(cx, v)?)); }
+        if let Some(id) = v.as_str_id() { return Ok(IdbKey::String(cx.vm.str_to_utf16(id).into_owned())); }
         if let Some(obj) = v.as_obj() {
             match cx.vm.object_class(obj) {
                 ObjectClass::Date => {
@@ -276,7 +298,7 @@ pub(crate) fn key_from_js(cx: &mut JsContext, v: JsValue) -> JsResult<IdbKey> {
                     stack.remove(&obj);
                     return Ok(IdbKey::Array(keys));
                 }
-                _ => if let Some(bytes) = cx.vm.as_bytes_view(v) { return Ok(IdbKey::Binary(bytes.to_vec())); },
+                _ => if let Some(bytes) = key_bytes(cx, v, obj)? { return Ok(IdbKey::Binary(bytes)); },
             }
         }
         fail(cx, IdbError::DataError)
@@ -284,29 +306,48 @@ pub(crate) fn key_from_js(cx: &mut JsContext, v: JsValue) -> JsResult<IdbKey> {
     read(cx, v, &mut HashSet::new())
 }
 
-pub(crate) fn key_to_js(vm: &mut Vm, h: &mut WebHost, key: &IdbKey) -> JsResult<JsValue> {
-    Ok(match key {
+/// Copy the exact byte range. The intrinsic typed-array copy reads the shared storage directly,
+/// without invoking the page's constructor, iterator or indexed properties.
+fn key_bytes(cx: &mut JsContext, v: JsValue, obj: ObjId) -> JsResult<Option<Vec<u8>>> {
+    let vm = &mut *cx.vm;
+    let part = vm.typed_array_info(obj).map(|view| (view.buffer, view.byte_offset, view.len * view.kind.elem_size()))
+        .or_else(|| vm.data_view_info(obj).map(|view| (view.buffer, view.byte_offset, view.byte_len)));
+    let Some(block) = vm.shared_block(part.map_or(obj, |p| p.0)) else { return Ok(vm.as_bytes_view(v).map(<[u8]>::to_vec)) };
+    let (buffer, offset, len) = part.unwrap_or((obj, 0, block.byte_len()));
+    let Some(bytes) = vm.try_alloc_typed_array(TypedArrayKind::Uint8, buffer, offset, len) else { return Ok(None) };
+    let ctor = JsValue::from_obj(vm.realm.typed_ctors[TypedArrayKind::Uint8 as usize]);
+    let mark = cx.root_mark();
+    let bytes = cx.root(JsValue::from_obj(bytes));
+    let copy = cx.construct(ctor, &[bytes], ctor);
+    cx.root_reset(mark);
+    let view = copy?.as_obj().and_then(|o| cx.vm.typed_array_info(o));
+    Ok(view.and_then(|v| cx.vm.take_transferable_array_buffer(v.buffer)))
+}
+
+pub(crate) fn key_to_js(vm: &mut Vm, key: &IdbKey) -> JsValue {
+    match key {
         IdbKey::Number(n) => JsValue::number(*n),
         IdbKey::Date(n) => JsValue::from_obj(vm.alloc_date(*n)),
-        IdbKey::String(s) => js_string(vm, h, s)?,
+        IdbKey::String(s) => vm.new_string_utf16(s),
         IdbKey::Binary(bytes) => JsValue::from_obj(vm.new_array_buffer(bytes.clone())),
         IdbKey::Array(keys) => {
             let mut values = Vec::with_capacity(keys.len());
-            for k in keys { let v = key_to_js(vm, h, k)?; vm.temp_roots.push(v); values.push(v); }
+            for k in keys { let v = key_to_js(vm, k); vm.temp_roots.push(v); values.push(v); }
             JsValue::from_obj(vm.new_array(values))
         }
-    })
+    }
 }
 
 fn range_of<'a>(vm: &Vm, h: &'a WebHost, v: JsValue) -> Option<&'a IdbKeyRange> {
     let (class_id, data_id) = vm.host_data(v.as_obj()?)?;
-    if class_id == h.sub.idb.classes["IDBKeyRange"] { h.sub.idb.ranges.get(&data_id) } else { None }
+    if class_id == h.sub.idb.classes.range { h.sub.idb.ranges.get(&data_id) } else { None }
 }
 pub(crate) fn parse_range(cx: &mut JsContext, v: JsValue) -> JsResult<IdbKeyRange> {
     if let Some(r) = with_host(cx, |vm, h| Ok(range_of(vm, h, v).cloned()))? { Ok(r) }
     else { Ok(IdbKeyRange::only(key_from_js(cx, v)?)) }
 }
 fn new_range(cx: &mut JsContext, a: &[JsValue], name: &str) -> JsResult<JsValue> {
+    require(cx, a, if name == "bound" { 2 } else { 1 })?;
     let first = key_from_js(cx, arg(a, 0))?;
     let range = match name {
         "only" => IdbKeyRange::only(first),
@@ -319,30 +360,26 @@ fn new_range(cx: &mut JsContext, a: &[JsValue], name: &str) -> JsResult<JsValue>
             }
         }
     };
-    with_host(cx, |vm, h| {
-        let id = h.fresh_id();
-        let value = make_wrapper(vm, h, "IDBKeyRange", id, vec![]);
-        vm.temp_roots.push(value);
-        let obj = value.as_obj().unwrap();
-        for (name, k) in [("lower", &range.lower), ("upper", &range.upper)] {
-            let v = match k { Some(k) => key_to_js(vm, h, k)?, None => JsValue::UNDEFINED };
-            attr(vm, obj, name, v);
-        }
-        attr(vm, obj, "lowerOpen", JsValue::from_bool(range.lower_open));
-        attr(vm, obj, "upperOpen", JsValue::from_bool(range.upper_open));
-        h.sub.idb.ranges.insert(id, range);
-        Ok(value)
-    })
+    let (vm, h) = host_parts(cx)?;
+    let id = h.fresh_id();
+    let value = make_wrapper(vm, h, KEY_RANGE, id, vec![]);
+    vm.temp_roots.push(value);
+    for (name, k) in [("lower", &range.lower), ("upper", &range.upper)] {
+        let v = match k { Some(k) => key_to_js(vm, k), None => JsValue::UNDEFINED };
+        readonly(vm, h, value, name, v);
+    }
+    readonly(vm, h, value, "lowerOpen", JsValue::from_bool(range.lower_open));
+    readonly(vm, h, value, "upperOpen", JsValue::from_bool(range.upper_open));
+    h.sub.idb.ranges.insert(id, range);
+    Ok(value)
 }
 
-pub(crate) fn alloc_cursor(vm: &mut Vm, h: &mut WebHost, proto: &str, id: u64, slots: Vec<JsValue>) -> JsValue {
-    make_wrapper(vm, h, proto, id, slots)
+pub(crate) fn alloc_cursor(vm: &mut Vm, h: &WebHost, keys_only: bool, id: u64, slots: Vec<JsValue>) -> JsValue {
+    make_wrapper(vm, h, if keys_only { CURSOR } else { VALUE_CURSOR }, id, slots)
 }
 pub(crate) fn cursor_id(vm: &mut Vm, h: &WebHost, t: JsValue) -> JsResult<u64> {
-    if let Some(obj) = t.as_obj() {
-        if let Some((class_id, data_id)) = vm.host_data(obj) {
-            if ["IDBCursor", "IDBCursorWithValue"].iter().any(|n| h.sub.idb.classes[n] == class_id) { return Ok(data_id); }
-        }
+    if let Some((class, id)) = t.as_obj().and_then(|obj| vm.host_data(obj)) {
+        if h.sub.idb.classes.is_cursor(class) { return Ok(id); }
     }
     Err(vm.type_error("Expected IDBCursor"))
 }
@@ -369,57 +406,127 @@ fn js_path(vm: &mut Vm, path: Option<&KeyPath>) -> JsValue {
 }
 fn change_store(cx: &mut JsContext, t: JsValue, a: &[JsValue], create: bool) -> JsResult<JsValue> {
     if a.is_empty() { return Err(cx.vm.type_error("Expected object store name")); }
-    let name = cx.to_string(a[0])?;
+    let name = name_from_js(cx, a[0])?;
     let options = if create { arg(a, 1) } else { JsValue::UNDEFINED };
     let path = option(cx, options, "keyPath")?;
     let path = if path.is_nullish() { None } else { Some(key_path(cx, path)?) };
     let auto = option(cx, options, "autoIncrement")?;
     let auto = cx.vm.truthy(auto);
-    with_host(cx, |vm, h| {
-        let db = h.receiver_id(vm, t, HostClass::EventTargetObj)?;
-        let (id, tx) = req::upgrade_tx(h, db).map_err(|e| exception(vm, h, e))?;
-        req::check_active(h, id, true).map_err(|e| exception(vm, h, e))?;
-        req::with_tx(h, id, |state, kv| if create { state.create_object_store(&name, path, auto) }
-            else { state.delete_object_store(kv, &name) }).map_err(|e| exception(vm, h, e))?;
-        if create { schema_handle(vm, h, tx, tx, &name, None) } else { Ok(JsValue::UNDEFINED) }
-    })
-}
-struct Source { tx: JsValue, tx_id: u64, store: String, index: Option<String> }
-fn source(vm: &mut Vm, h: &WebHost, t: JsValue, record_write: Option<bool>) -> JsResult<Source> {
-    let bad = |vm: &mut Vm| vm.type_error("Expected IDBObjectStore or IDBIndex");
-    let obj = t.as_obj().ok_or_else(|| bad(vm))?;
-    let Some((class_id, data_id)) = vm.host_data(obj) else { return Err(bad(vm)); };
-    let is_index = class_id == h.sub.idb.classes["IDBIndex"];
-    if !is_index && class_id != h.sub.idb.classes["IDBObjectStore"] { return Err(bad(vm)); }
-    let tx = internal(vm, t, 0);
-    let tx_id = req::tx_id(vm, h, tx)?;
-    if let Some(write) = record_write {
-        if write && is_index { return Err(vm.type_error("Expected IDBObjectStore")); }
-        req::check_active(h, tx_id, write).map_err(|e| exception(vm, h, e))?;
+    let (vm, h) = host_parts(cx)?;
+    let db = h.receiver_id(vm, t, HostClass::EventTargetObj)?;
+    let (id, tx) = req::upgrade_tx(h, db).map_err(|e| exception(vm, h, e))?;
+    req::check_active(h, id, true).map_err(|e| exception(vm, h, e))?;
+    if create {
+        let change = SchemaChange::CreateStore { name: name.clone(), key_path: path, auto_increment: auto };
+        req::change_schema(h, id, change).map_err(|e| exception(vm, h, e))?;
+        return schema_handle(vm, h, tx, tx, &name, None);
     }
-    let store = vm.str_of(internal(vm, t, 1).as_str_id().unwrap()).to_string();
-    let index = internal(vm, t, 2).as_str_id().map(|id| vm.str_of(id).to_string());
-    let schema = req::tx_schema(h, tx_id).map_err(|e| exception(vm, h, e))?;
-    let live = schema.stores.get(&store).is_some_and(|s| {
-        if let Some(name) = &index {
-            let parent = internal(vm, t, 3).as_obj().unwrap();
-            vm.host_data(parent).is_some_and(|(_, id)| s.id == id)
-                && s.indexes.get(name).is_some_and(|idx| idx.id == data_id)
-        } else { s.id == data_id }
-    });
-    if !live { return Err(exception(vm, h, IdbError::InvalidStateError)); }
-    Ok(Source { tx, tx_id, store, index })
+    let store = req::tx_schema(h, id).map_err(|e| exception(vm, h, e))?.stores.get(&name).map(|s| s.id);
+    req::change_schema(h, id, SchemaChange::DeleteStore { name }).map_err(|e| exception(vm, h, e))?;
+    if let Some(handle) = store.and_then(|id| known_handle(vm, h, tx, id)) {
+        update_store_handle(vm, h, handle, None, vec![]);
+    }
+    Ok(JsValue::UNDEFINED)
 }
-fn schema_handle(vm: &mut Vm, h: &mut WebHost, tx: JsValue, parent: JsValue, store: &str, index: Option<&str>) -> JsResult<JsValue> {
+
+/// The slots of a store or index handle: its transaction, the store's handle for an index, the
+/// list of a store's index names, and whether what it stands for is deleted.
+const TX: usize = 0;
+const STORE: usize = 1;
+const NAMES: usize = 2;
+const DELETED: usize = 3;
+
+fn is_index(vm: &mut Vm, h: &WebHost, t: JsValue) -> JsResult<bool> {
+    let class = t.as_obj().and_then(|o| vm.host_data(o)).map(|(class, _)| class);
+    if class == Some(h.sub.idb.classes.index) { Ok(true) }
+    else if class == Some(h.sub.idb.classes.store) { Ok(false) }
+    else { Err(vm.type_error("Expected IDBObjectStore or IDBIndex")) }
+}
+fn name_of(vm: &mut Vm, h: &WebHost, handle: JsValue) -> IdbName {
+    attr(vm, h, handle, "name").and_then(|v| v.as_str_id()).map_or_else(IdbName::default, |id| IdbName(vm.str_to_utf16(id).into_owned()))
+}
+fn handle_name(cx: &mut JsContext, t: JsValue, index: bool) -> JsResult<JsValue> {
+    let (vm, h) = host_parts(cx)?;
+    if is_index(vm, h, t)? != index { return Err(vm.type_error("Incompatible IndexedDB receiver")); }
+    Ok(attr(vm, h, t, "name").unwrap())
+}
+/// Whether the transaction is an upgrade, which it stays when it is over.
+fn upgrades(vm: &mut Vm, h: &WebHost, tx: JsValue) -> bool {
+    attr(vm, h, tx, "mode").and_then(|v| v.as_str_id()).is_some_and(|mode| vm.str_of(mode) == "versionchange")
+}
+/// The handle of the store or index `id` that script got from `owner`, the transaction or the store.
+fn known_handle(vm: &mut Vm, h: &WebHost, owner: JsValue, id: u64) -> Option<JsValue> {
+    let cache = match vm.get_own(owner.as_obj()?, h.sub.idb.cache_slot?) { Some((SlotValue::Data(v), _)) => v.as_obj()?, _ => return None };
+    let key = vm.atoms.intern(&id.to_string());
+    match vm.get_own(cache, key) { Some((SlotValue::Data(v), _)) => Some(v), _ => None }
+}
+fn known_handles(vm: &mut Vm, h: &WebHost, owner: JsValue) -> Vec<JsValue> {
+    let Some(slot) = h.sub.idb.cache_slot else { return vec![] };
+    let cache = match vm.get_own(owner.as_obj().unwrap(), slot) { Some((SlotValue::Data(v), _)) => v.as_obj().unwrap(), _ => return vec![] };
+    vm.own_keys(cache).into_iter().filter_map(|k| match vm.get_own(cache, k) { Some((SlotValue::Data(v), _)) => Some(v), _ => None }).collect()
+}
+/// Shows what is left of a store or index: its name, or `None` once it is deleted, when the last name stays.
+fn update_handle(vm: &mut Vm, h: &mut WebHost, handle: JsValue, name: Option<&IdbName>) {
+    vm.host_internal_mut(handle.as_obj().unwrap()).unwrap()[DELETED] = JsValue::from_bool(name.is_none());
+    if let Some(name) = name { let name = vm.new_string_utf16(name.as_utf16()); readonly(vm, h, handle, "name", name); }
+}
+fn update_store_handle(vm: &mut Vm, h: &mut WebHost, store: JsValue, name: Option<&IdbName>, indexes: Vec<IdbName>) {
+    update_handle(vm, h, store, name);
+    let names = name_list(vm, h, indexes);
+    vm.host_internal_mut(store.as_obj().unwrap()).unwrap()[NAMES] = names;
+}
+/// Puts the handles of an upgrade back to the schema from before it. What the upgrade made is deleted.
+pub(crate) fn revert_handles(vm: &mut Vm, h: &mut WebHost, tx: JsValue, meta: &DbMetadata) {
+    let stores: HashMap<u64, _> = meta.stores.iter().map(|(name, store)| (store.id, (name, store))).collect();
+    for store in known_handles(vm, h, tx) {
+        let known = vm.host_data(store.as_obj().unwrap()).and_then(|(_, id)| stores.get(&id));
+        let names = known.map_or_else(Vec::new, |(_, meta)| meta.indexes.keys().cloned().collect());
+        update_store_handle(vm, h, store, known.map(|(name, _)| *name), names);
+        for index in known_handles(vm, h, store) {
+            let id = vm.host_data(index.as_obj().unwrap()).map(|(_, id)| id);
+            let name = known.and_then(|(_, meta)| meta.indexes.iter().find(|(_, i)| Some(i.id) == id)).map(|(name, _)| name);
+            update_handle(vm, h, index, name);
+        }
+    }
+}
+
+/// What a store or index handle stands for, under the names in use now.
+pub(crate) struct Source { tx: JsValue, tx_id: u64, pub store: IdbName, index: Option<IdbName> }
+pub(crate) fn source(vm: &mut Vm, h: &WebHost, t: JsValue) -> JsResult<Source> {
+    let index = is_index(vm, h, t)?;
+    let store = if index { internal(vm, t, STORE) } else { t };
+    if internal(vm, t, DELETED) == JsValue::TRUE || internal(vm, store, DELETED) == JsValue::TRUE {
+        return Err(exception(vm, h, IdbError::InvalidStateError));
+    }
+    let tx = internal(vm, t, TX);
+    Ok(Source { tx, tx_id: req::tx_id(vm, h, tx)?, store: name_of(vm, h, store), index: index.then(|| name_of(vm, h, t)) })
+}
+fn schema_handle(vm: &mut Vm, h: &mut WebHost, tx: JsValue, parent: JsValue, store: &IdbName, index: Option<&IdbName>) -> JsResult<JsValue> {
     let tid = req::tx_id(vm, h, tx)?;
+    if req::is_finished(h, tid) { return Err(exception(vm, h, IdbError::InvalidStateError)); }
     let db = req::tx_schema(h, tid).map_err(|e| exception(vm, h, e))?;
     if !req::in_scope(h, tid, store) { return Err(exception(vm, h, IdbError::NotFoundError)); }
     let meta = db.stores.get(store)
         .ok_or_else(|| exception(vm, h, IdbError::NotFoundError))?;
     let (proto, id, path, auto, unique, multi) = if let Some(name) = index {
         let i = meta.indexes.get(name).ok_or_else(|| exception(vm, h, IdbError::NotFoundError))?;
-        ("IDBIndex", i.id, Some(&i.key_path), false, i.unique, i.multi_entry)
-    } else { ("IDBObjectStore", meta.id, meta.key_path.as_ref(), meta.auto_increment, false, false) };
+        (INDEX, i.id, Some(&i.key_path), false, i.unique, i.multi_entry)
+    } else { (OBJECT_STORE, meta.id, meta.key_path.as_ref(), meta.auto_increment, false, false) };
+    if let Some(handle) = known_handle(vm, h, parent, id) { return Ok(handle); }
+    let path = js_path(vm, path);
+    let name = vm.new_string_utf16(index.unwrap_or(store).as_utf16());
+    let names = if index.is_none() { name_list(vm, h, meta.indexes.keys().cloned().collect()) } else { JsValue::UNDEFINED };
+    let wrapper = make_wrapper(vm, h, proto, id, vec![tx, parent, names, JsValue::FALSE]);
+    readonly(vm, h, wrapper, "name", name);
+    readonly(vm, h, wrapper, "keyPath", path);
+    if index.is_some() {
+        readonly(vm, h, wrapper, "objectStore", parent);
+        readonly(vm, h, wrapper, "multiEntry", JsValue::from_bool(multi));
+        readonly(vm, h, wrapper, "unique", JsValue::from_bool(unique));
+    } else {
+        readonly(vm, h, wrapper, "transaction", tx);
+        readonly(vm, h, wrapper, "autoIncrement", JsValue::from_bool(auto));
+    }
     let slot = h.sub.idb.cache_slot.unwrap();
     let owner = parent.as_obj().unwrap();
     let cache = match vm.get_own(owner, slot) {
@@ -427,60 +534,82 @@ fn schema_handle(vm: &mut Vm, h: &mut WebHost, tx: JsValue, parent: JsValue, sto
         _ => { let o = vm.new_object(); vm.define_value(owner, slot, JsValue::from_obj(o), PropFlags::NONE); o }
     };
     let key = vm.atoms.intern(&id.to_string());
-    if let Some((SlotValue::Data(v), _)) = vm.get_own(cache, key) { return Ok(v); }
-    let path = js_path(vm, path);
-    let s = vm.new_string(store);
-    let i = index.map_or(JsValue::UNDEFINED, |n| vm.new_string(n));
-    let names = if index.is_none() { name_list(vm, h, meta.indexes.keys().cloned().collect()) } else { JsValue::UNDEFINED };
-    let wrapper = make_wrapper(vm, h, proto, id, vec![tx, s, i, parent, names]);
-    let obj = wrapper.as_obj().unwrap();
-    attr(vm, obj, "name", if index.is_some() { i } else { s });
-    attr(vm, obj, "keyPath", path);
-    if index.is_some() {
-        attr(vm, obj, "objectStore", parent);
-        attr(vm, obj, "multiEntry", JsValue::from_bool(multi));
-        attr(vm, obj, "unique", JsValue::from_bool(unique));
-    } else {
-        attr(vm, obj, "transaction", tx);
-        attr(vm, obj, "autoIncrement", JsValue::from_bool(auto));
-    }
     vm.define_value(cache, key, wrapper, PropFlags::NONE);
     Ok(wrapper)
 }
+/// What `createIndex`, `deleteIndex` and a new name ask of a handle first, in this order.
+fn changeable(vm: &mut Vm, h: &WebHost, t: JsValue) -> JsResult<Source> {
+    let src = source(vm, h, t)?;
+    if !upgrades(vm, h, src.tx) { return Err(exception(vm, h, IdbError::InvalidStateError)); }
+    req::check_active(h, src.tx_id, false).map_err(|e| exception(vm, h, e))?;
+    Ok(src)
+}
+fn indexes<'a>(vm: &mut Vm, h: &'a WebHost, src: &Source) -> JsResult<&'a BTreeMap<IdbName, IndexMeta>> {
+    req::tx_schema(h, src.tx_id).map(|db| &db.stores[&src.store].indexes).map_err(|e| exception(vm, h, e))
+}
 fn change_index(cx: &mut JsContext, t: JsValue, a: &[JsValue], create: bool) -> JsResult<JsValue> {
     if a.len() < if create { 2 } else { 1 } { return Err(cx.vm.type_error("Missing index argument")); }
-    let name = cx.to_string(a[0])?;
+    let name = name_from_js(cx, a[0])?;
     let path = if create { Some(key_path(cx, a[1])?) } else { None };
     let u = option(cx, arg(a, 2), "unique")?;
     let m = option(cx, arg(a, 2), "multiEntry")?;
     let (unique, multi) = (cx.vm.truthy(u), cx.vm.truthy(m));
-    with_host(cx, |vm, h| {
-        let src = source(vm, h, t, None)?;
-        if src.index.is_some() { return Err(vm.type_error("Expected IDBObjectStore")); }
-        let mode = own(vm, src.tx.as_obj().unwrap(), "mode");
-        if !mode.as_str_id().is_some_and(|id| vm.str_of(id) == "versionchange") {
-            return Err(exception(vm, h, IdbError::InvalidStateError));
-        }
-        req::check_active(h, src.tx_id, false).map_err(|e| exception(vm, h, e))?;
-        req::with_tx(h, src.tx_id, |state, kv| if let Some(p) = path {
-            state.create_index(kv, &src.store, &name, p, unique, multi)
-        } else { state.delete_index(kv, &src.store, &name) }).map_err(|e| exception(vm, h, e))?;
-        let schema = req::tx_schema(h, src.tx_id).map_err(|e| exception(vm, h, e))?;
-        let names = name_list(vm, h, schema.stores[&src.store].indexes.keys().cloned().collect());
-        if let Some(internal) = vm.host_internal_mut(t.as_obj().unwrap()) { internal[4] = names; }
-        if create { schema_handle(vm, h, src.tx, t, &src.store, Some(&name)) } else { Ok(JsValue::UNDEFINED) }
-    })
+    let (vm, h) = host_parts(cx)?;
+    if is_index(vm, h, t)? { return Err(vm.type_error("Expected IDBObjectStore")); }
+    let src = changeable(vm, h, t)?;
+    let store = src.store.clone();
+    if let Some(key_path) = path {
+        let change = SchemaChange::CreateIndex { store, name: name.clone(), key_path, unique, multi_entry: multi };
+        req::change_schema(h, src.tx_id, change).map_err(|e| exception(vm, h, e))?;
+    } else {
+        let known = indexes(vm, h, &src)?.get(&name).map(|i| i.id);
+        let change = SchemaChange::DeleteIndex { store, name: name.clone() };
+        req::change_schema(h, src.tx_id, change).map_err(|e| exception(vm, h, e))?;
+        if let Some(index) = known.and_then(|id| known_handle(vm, h, t, id)) { update_handle(vm, h, index, None); }
+    }
+    let names = indexes(vm, h, &src)?.keys().cloned().collect();
+    update_store_handle(vm, h, t, Some(&src.store), names);
+    if create { schema_handle(vm, h, src.tx, t, &src.store, Some(&name)) } else { Ok(JsValue::UNDEFINED) }
+}
+/// `store.name = to` or `index.name = to`.
+fn rename(cx: &mut JsContext, t: JsValue, to: JsValue, index: bool) -> JsResult<JsValue> {
+    handle_name(cx, t, index)?;
+    let to = name_from_js(cx, to)?;
+    let (vm, h) = host_parts(cx)?;
+    let src = changeable(vm, h, t)?;
+    let from = src.index.clone().unwrap_or_else(|| src.store.clone());
+    if from == to { return Ok(JsValue::UNDEFINED); }
+    let change = if index { SchemaChange::RenameIndex { store: src.store.clone(), from, to: to.clone() } }
+        else { SchemaChange::RenameStore { from, to: to.clone() } };
+    req::change_schema(h, src.tx_id, change).map_err(|e| exception(vm, h, e))?;
+    update_handle(vm, h, t, Some(&to));
+    if index {
+        let names = indexes(vm, h, &src)?.keys().cloned().collect();
+        let store = internal(vm, t, STORE);
+        update_store_handle(vm, h, store, Some(&src.store), names);
+    }
+    Ok(JsValue::UNDEFINED)
 }
 
-pub(crate) enum Op {
-    Cursor(req::CursorOp),
-    Write { store: String, value: IdbValue, key: Option<IdbKey>, add: bool },
-    Remove { store: String, range: Option<IdbKeyRange> },
-    Read { store: String, index: Option<String>, range: Option<IdbKeyRange>, count: Option<usize>, kind: &'static str },
+fn read_kind(method: &str) -> ReadKind {
+    match method {
+        "get" => ReadKind::Get,
+        "getKey" => ReadKind::GetKey,
+        "getAll" => ReadKind::GetAll,
+        "getAllKeys" => ReadKind::GetAllKeys,
+        "getAllRecords" => ReadKind::GetAllRecords,
+        "count" => ReadKind::Count,
+        _ => unreachable!("not a registered read method"),
+    }
 }
 fn record_call(cx: &mut JsContext, t: JsValue, a: &[JsValue], kind: &'static str) -> JsResult<JsValue> {
     let writing = matches!(kind, "add" | "put" | "delete" | "clear");
-    let src = with_host(cx, |vm, h| source(vm, h, t, Some(writing)))?;
+    let src = with_host(cx, |vm, h| {
+        let src = source(vm, h, t)?;
+        if writing && src.index.is_some() { return Err(vm.type_error("Expected IDBObjectStore")); }
+        req::check_active(h, src.tx_id, writing).map_err(|e| exception(vm, h, e))?;
+        Ok(src)
+    })?;
     if a.is_empty() && matches!(kind, "put" | "add" | "get" | "getKey" | "delete") {
         return Err(cx.vm.type_error("Missing required argument"));
     }
@@ -492,7 +621,7 @@ fn record_call(cx: &mut JsContext, t: JsValue, a: &[JsValue], kind: &'static str
                 .ok_or_else(|| exception(vm, h, IdbError::InvalidStateError))?;
             if let Some(path) = &meta.key_path {
                 if key.is_some() { return Err(exception(vm, h, IdbError::DataError)); }
-                if value.extract_key(path).map_err(|e| exception(vm, h, e))?.is_none() {
+                if value.extract_key(path, h.config.shared_idb.limits.quota_bytes).map_err(|e| exception(vm, h, e))?.is_none() {
                     if !meta.auto_increment { return Err(exception(vm, h, IdbError::DataError)); }
                     if !value.can_inject_key(path) { return Err(exception(vm, h, IdbError::DataError)); }
                 }
@@ -500,6 +629,8 @@ fn record_call(cx: &mut JsContext, t: JsValue, a: &[JsValue], kind: &'static str
             Ok(())
         })?;
         Op::Write { store: src.store, value, key, add: kind == "add" }
+    } else if kind == "getAllRecords" || (matches!(kind, "getAll" | "getAllKeys") && with_host(cx, |vm, h| Ok(is_options(vm, h, arg(a, 0))))?) {
+        records_op(cx, arg(a, 0), src.store, src.index, read_kind(kind))?
     } else {
         let query = arg(a, 0);
         let range = if kind == "clear" || (query.is_nullish() && !matches!(kind, "delete" | "get" | "getKey")) {
@@ -507,13 +638,9 @@ fn record_call(cx: &mut JsContext, t: JsValue, a: &[JsValue], kind: &'static str
         } else { Some(parse_range(cx, query)?) };
         if matches!(kind, "delete" | "clear") { Op::Remove { store: src.store, range } }
         else if matches!(kind, "openCursor" | "openKeyCursor") {
-            let direction = if arg(a, 1).is_undefined() { CursorDirection::Next }
-            else { match cx.to_string(a[1])?.as_ref() {
-                "next" => CursorDirection::Next, "prev" => CursorDirection::Prev,
-                "nextunique" => CursorDirection::NextUnique, "prevunique" => CursorDirection::PrevUnique,
-                _ => return Err(cx.vm.type_error("Invalid cursor direction")),
-            } };
-            Op::Cursor(req::CursorOp::Open { store: src.store, index: src.index, range, direction, keys_only: kind == "openKeyCursor"})
+            let direction = direction(cx, arg(a, 1))?;
+            let id = with_host(cx, |_, h| Ok(h.fresh_id()))?;
+            Op::Cursor(CursorOp::Open { id, store: src.store, index: src.index, range, direction, keys_only: kind == "openKeyCursor"})
         } else {
             let count = if matches!(kind, "get" | "getKey") { Some(1) }
             else if matches!(kind, "getAll" | "getAllKeys") && !arg(a, 1).is_undefined() {
@@ -521,48 +648,77 @@ fn record_call(cx: &mut JsContext, t: JsValue, a: &[JsValue], kind: &'static str
                 if !(0.0..=u32::MAX as f64).contains(&n) { return Err(cx.vm.type_error("Invalid record count")); }
                 (n > 0.).then_some(n as usize)
             } else { None };
-            Op::Read { store: src.store, index: src.index, range, count, kind }
+            Op::Read { store: src.store, index: src.index, range, direction: CursorDirection::Next, count, kind: read_kind(kind) }
         }
     };
     req::enqueue(cx, t, src.tx, op)
 }
-impl Op {
-    pub fn execute(self, vm: &mut Vm, h: &mut WebHost, id: u64, request: JsValue) -> JsResult<JsValue> {
-        if !matches!(&self, Op::Cursor(req::CursorOp::Move(..) | req::CursorOp::Write(..))) {
-            source(vm, h, internal(vm, request, 0), None)?;
-        }
-        match self {
-            Op::Cursor(op) => op.execute(vm, h, id, request),
-            Op::Write { store, mut value, key, add } => {
-                let key = req::with_tx(h, id, |tx, kv| tx.put(kv, &store, &mut value, key, add)).map_err(|e| exception(vm, h, e))?;
-                key_to_js(vm, h, &key)
+fn direction(cx: &mut JsContext, v: JsValue) -> JsResult<CursorDirection> {
+    if v.is_undefined() { return Ok(CursorDirection::Next); }
+    Ok(match cx.to_string(v)?.as_ref() {
+        "next" => CursorDirection::Next, "prev" => CursorDirection::Prev,
+        "nextunique" => CursorDirection::NextUnique, "prevunique" => CursorDirection::PrevUnique,
+        _ => return Err(cx.vm.type_error("Invalid cursor direction")),
+    })
+}
+/// An object that is neither an `IDBKeyRange` nor shaped like a key is an `IDBGetAllOptions` dictionary.
+fn is_options(vm: &Vm, h: &WebHost, v: JsValue) -> bool {
+    let Some(obj) = v.as_obj() else { return false };
+    range_of(vm, h, v).is_none() && !matches!(vm.object_class(obj),
+        ObjectClass::Date | ObjectClass::Array | ObjectClass::ArrayBuffer | ObjectClass::TypedArray | ObjectClass::DataView)
+}
+/// The `IDBGetAllOptions` form of `getAll`, `getAllKeys` and `getAllRecords`.
+fn records_op(cx: &mut JsContext, options: JsValue, store: IdbName, index: Option<IdbName>, kind: ReadKind) -> JsResult<Op> {
+    if !options.is_nullish() && !options.is_object() { return Err(cx.vm.type_error("Options must be an object")); }
+    let count = option(cx, options, "count")?;
+    let count = if count.is_undefined() { None } else {
+        let n = cx.to_number(count)?.trunc();
+        if !(0.0..=u32::MAX as f64).contains(&n) { return Err(cx.vm.type_error("Invalid record count")); }
+        (n > 0.).then_some(n as usize)
+    };
+    let order = option(cx, options, "direction")?;
+    let direction = direction(cx, order)?;
+    let query = option(cx, options, "query")?;
+    let range = if query.is_nullish() { None } else { Some(parse_range(cx, query)?) };
+    Ok(Op::Read { store, index, range, direction, count, kind })
+}
+/// Reconstruct results in the request's realm. The worker has already read every row.
+pub(crate) fn request_result(vm: &mut Vm, h: &mut WebHost, request: JsValue, result: RequestResult) -> JsResult<JsValue> {
+    match result {
+        RequestResult::Undefined => Ok(JsValue::UNDEFINED),
+        RequestResult::Key(key) => Ok(key_to_js(vm, &key)),
+        RequestResult::Count(n) => Ok(JsValue::number(n as f64)),
+        RequestResult::Cursor(reply) => req::cursor_result(vm, h, request, reply),
+        RequestResult::Rows(kind, rows) => {
+            let mut values = Vec::with_capacity(rows.len());
+            for (row, value) in rows {
+                let v = if matches!(kind, ReadKind::GetKey | ReadKind::GetAllKeys) { key_to_js(vm, &row.primary_key) }
+                else {
+                    let value = value.ok_or_else(|| exception(vm, h, IdbError::UnknownError))?;
+                    let value = value_to_js(vm, h, value)?;
+                    if matches!(kind, ReadKind::GetAllRecords) {
+                        vm.temp_roots.push(value);
+                        record(vm, h, &row.key, &row.primary_key, value)
+                    } else { value }
+                };
+                vm.temp_roots.push(v);
+                values.push(v);
             }
-            Op::Remove { store, range } => {
-                req::with_tx(h, id, |tx, kv| match range {
-                    Some(r) => tx.delete(kv, &store, &r), None => tx.clear(kv, &store),
-                }).map_err(|e| exception(vm, h, e))?;
-                Ok(JsValue::UNDEFINED)
-            }
-            Op::Read { store, index, range, count, kind } => {
-                let rows = req::with_tx(h, id, |tx, kv| tx.rows(kv, &store, index.as_deref(), range.as_ref(),
-                    CursorDirection::Next, count)).map_err(|e| exception(vm, h, e))?;
-                if kind == "count" { return Ok(JsValue::number(rows.len() as f64)); }
-                let mut values = Vec::with_capacity(rows.len());
-                for row in rows {
-                    let v = if matches!(kind, "getKey" | "getAllKeys") { key_to_js(vm, h, &row.primary_key)? }
-                    else {
-                        let value = req::with_tx(h, id, |tx, kv| tx.get(kv, &store, &IdbKeyRange::only(row.primary_key)))
-                            .map_err(|e| exception(vm, h, e))? .ok_or_else(|| exception(vm, h, IdbError::UnknownError))?;
-                        value_to_js(vm, h, &value)?
-                    };
-                    vm.temp_roots.push(v);
-                    values.push(v);
-                }
-                Ok(if matches!(kind, "get" | "getKey") { values.pop().unwrap_or(JsValue::UNDEFINED) }
-                else { JsValue::from_obj(vm.new_array(values)) })
-            }
+            Ok(if matches!(kind, ReadKind::Get | ReadKind::GetKey) { values.pop().unwrap_or(JsValue::UNDEFINED) }
+            else { JsValue::from_obj(vm.new_array(values)) })
         }
     }
+}
+
+fn record(vm: &mut Vm, h: &mut WebHost, key: &IdbKey, primary: &IdbKey, value: JsValue) -> JsValue {
+    let record = make_wrapper(vm, h, RECORD, 0, vec![]);
+    vm.temp_roots.push(record);
+    let key = key_to_js(vm, key);
+    readonly(vm, h, record, "key", key);
+    let primary = key_to_js(vm, primary);
+    readonly(vm, h, record, "primaryKey", primary);
+    readonly(vm, h, record, "value", value);
+    record
 }
 
 /// Accessor calls made by the structured serializer execute with this transaction inactive.
@@ -578,7 +734,7 @@ fn primitive(cx: &mut JsContext, v: JsValue) -> JsResult<IdbAtom> {
     if v.is_null() { return Ok(IdbAtom::Null); }
     if let Some(b) = v.as_bool() { return Ok(IdbAtom::Bool(b)); }
     if let Some(n) = v.as_number() { return Ok(IdbAtom::Number(n)); }
-    if v.as_str_id().is_some() { return Ok(IdbAtom::String(utf16(cx, v)?)); }
+    if let Some(id) = v.as_str_id() { return Ok(IdbAtom::String(cx.vm.str_to_utf16(id).into_owned())); }
     if let Some(big) = cx.vm.bigint_of(v) {
         let text = big.to_string_radix(16);
         let digits = text.trim_start_matches('-').as_bytes();
@@ -624,10 +780,11 @@ fn serialize(cx: &mut JsContext, input: JsValue) -> JsResult<IdbValue> {
                         }
                     }
                     ObjectClass::Date => IdbNode::Date(cx.vm.date_value(obj).unwrap()),
-                    ObjectClass::ArrayBuffer => {
-                        let Some(bytes) = crate::js_host::buffer_or_shared_placeholder(cx.vm, obj) else { return fail(cx, IdbError::DataCloneError) };
-                        IdbNode::Buffer(bytes.to_vec())
-                    }
+                    // A shared or detached buffer cannot be stored.
+                    ObjectClass::ArrayBuffer => match cx.vm.array_buffer_bytes(obj) {
+                        Some(bytes) => IdbNode::Buffer(bytes.to_vec()),
+                        None => return fail(cx, IdbError::DataCloneError),
+                    },
                     ObjectClass::TypedArray => {
                         let view = cx.vm.typed_array_info(obj).unwrap();
                         work.push((JsValue::from_obj(view.buffer), Edge::Buffer(id)));
@@ -668,7 +825,9 @@ fn serialize(cx: &mut JsContext, input: JsValue) -> JsResult<IdbValue> {
                     ObjectClass::Host => with_host(cx, |vm, h| {
                         let data = h.try_id(vm, v, HostClass::Blob).and_then(|id| h.host_blobs.get(&id))
                             .ok_or_else(|| exception(vm, h, IdbError::DataCloneError))?;
-                        Ok(IdbNode::Blob { mime: data.mime.clone(), bytes: data.slice_bytes().to_vec(), name: data.name.clone(), last_modified: data.last_modified as i64})
+                        // A paged blob is read whole here: the store writes its own copy.
+                        let bytes = crate::blob_js::blob_bytes(vm, h, data)?.into_owned();
+                        Ok(IdbNode::Blob { mime: data.mime.clone(), bytes, name: data.name.clone(), last_modified: data.last_modified as i64})
                     })?,
                     _ => return fail(cx, IdbError::DataCloneError),
                 };
@@ -697,7 +856,7 @@ fn atom_to_js(vm: &mut Vm, h: &mut WebHost, a: &IdbAtom, objects: &[JsValue]) ->
     Ok(match a {
         IdbAtom::Undefined => JsValue::UNDEFINED, IdbAtom::Null => JsValue::NULL,
         IdbAtom::Bool(b) => JsValue::from_bool(*b), IdbAtom::Number(n) => JsValue::number(*n),
-        IdbAtom::String(s) => js_string(vm, h, s)?,
+        IdbAtom::String(s) => vm.new_string_utf16(s),
         IdbAtom::Ref(i) => *objects.get(*i as usize).ok_or_else(|| exception(vm, h, IdbError::DataError))?,
         IdbAtom::BigInt { negative, bytes } => {
             use std::fmt::Write;
@@ -711,15 +870,15 @@ fn atom_to_js(vm: &mut Vm, h: &mut WebHost, a: &IdbAtom, objects: &[JsValue]) ->
 
 /// Allocate all object identities first, then link views and fill containers. A Map can
 /// contain itself, and any number of views may share one buffer regardless of graph order.
-pub(crate) fn value_to_js(vm: &mut Vm, h: &mut WebHost, value: &IdbValue) -> JsResult<JsValue> {
+pub(crate) fn value_to_js(vm: &mut Vm, h: &mut WebHost, value: IdbValue<IdbBlob>) -> JsResult<JsValue> {
     let mark = vm.temp_roots.len();
     let result = restore(vm, h, value);
     vm.temp_roots.truncate(mark);
     result
 }
-fn restore(vm: &mut Vm, h: &mut WebHost, record: &IdbValue) -> JsResult<JsValue> {
+fn restore(vm: &mut Vm, h: &mut WebHost, mut record: IdbValue<IdbBlob>) -> JsResult<JsValue> {
     let mut objects = Vec::with_capacity(record.nodes.len());
-    for node in &record.nodes {
+    for node in &mut record.nodes {
         vm.tick()?;
         let obj = match node {
             IdbNode::Object(_) => vm.alloc_ordinary(Some(vm.realm.object_proto)),
@@ -727,7 +886,7 @@ fn restore(vm: &mut Vm, h: &mut WebHost, record: &IdbValue) -> JsResult<JsValue>
             IdbNode::Date(n) => vm.alloc_date(*n),
             IdbNode::Buffer(data) => {
                 vm.check_alloc(data.len())?;
-                vm.new_array_buffer(data.clone())
+                vm.new_array_buffer(std::mem::take(data))
             }
             IdbNode::View { .. } => { objects.push(JsValue::UNDEFINED); continue; }
             IdbNode::Map(_) => vm.alloc_map(Some(vm.realm.collection_protos[0])),
@@ -743,15 +902,18 @@ fn restore(vm: &mut Vm, h: &mut WebHost, record: &IdbValue) -> JsResult<JsValue>
                 vm.alloc_boxed_primitive(Some(p), v)
             }
             IdbNode::Error { name, message, .. } => {
-                let idx = makepad_js::ErrorKind::ALL.iter().position(|kind| kind.name() == name).unwrap_or(0);
+                let idx = makepad_js::ErrorKind::ALL.iter().position(|kind| kind.name() == name.as_str()).unwrap_or(0);
                 let obj = vm.new_error_with_proto(vm.realm.error_protos[idx], name, message);
                 let val = vm.new_string(name);
                 vm.define_value(obj, Atom::NAME, val, PropFlags::HIDDEN);
                 obj
             }
             IdbNode::Blob { mime, bytes, name, last_modified } => {
-                vm.check_alloc(bytes.len())?;
-                let data = BlobData { len: bytes.len(), bytes: std::sync::Arc::new(bytes.clone()), offset: 0, mime: mime.clone(), name: name.clone(), last_modified: *last_modified as f64};
+                // A sidecar stays in its file, pinned, until script reads it.
+                let bytes = std::mem::replace(bytes, IdbBlob::Inline(Vec::new()));
+                if let IdbBlob::Inline(bytes) = &bytes { vm.check_alloc(bytes.len())?; }
+                let mut data = BlobData::from(bytes);
+                (data.mime, data.name, data.last_modified) = (std::mem::take(mime), name.take(), *last_modified as f64);
                 let v = alloc_blob(vm, h, data);
                 objects.push(v); vm.temp_roots.push(v); continue;
             }

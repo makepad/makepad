@@ -1,5 +1,4 @@
-use crate::{Result, TrapKind, Val, ValType, V128};
-use crate::store::region;
+use crate::{Result, Val, ValType, V128};
 use ValType::{F32, F64, I32, I64, V128 as V};
 
 /// Relaxed SIMD takes one fixed, spec-permitted result. Where that result is an existing
@@ -31,7 +30,13 @@ pub fn lane_count(op: u16) -> Option<u8> {
     })
 }
 pub fn signature(op: u16) -> Option<(&'static [ValType], &'static [ValType])> {
+    signature_for(op, false)
+}
+pub(crate) fn signature_for(op: u16, wide: bool) -> Option<(&'static [ValType], &'static [ValType])> {
     Some(match op {
+        0..=10 | 0x5c..=0x5d if wide => (&[I64], &[V]),
+        11 | 0x58..=0x5b if wide => (&[I64, V], &[]),
+        0x54..=0x57 if wide => (&[I64, V], &[V]),
         0x105..=0x108 | 0x113 => (&[V, V, V], &[V]), 0x112 => (&[V, V], &[V]), 0x100.. => return None,
         0x9a | 0xa2 | 0xa5..=0xa6 | 0xaf..=0xb0 | 0xb2..=0xb4 | 0xbb |
         0xc2 | 0xc5..=0xc6 | 0xcf..=0xd0 | 0xd2..=0xd4 | 0xe2 | 0xee => return None,
@@ -79,12 +84,10 @@ fn bits(v: Val) -> u64 {
         Val::F32(x) => x.to_bits() as u64, Val::F64(x) => x.to_bits(), _ => unreachable!() }
 }
 
-pub(crate) fn execute(op: u16, offset: u32, lane: u8, imm: &V128, args: &[Val], mem: &mut [u8]) -> Result<Option<Val>> {
-    if alignment(op).is_some() {
-        let addr = (bits(args[0]) as usize).checked_add(offset as usize).ok_or(TrapKind::MemoryOutOfBounds)?;
-        let size = match op { 0 | 11 => 16, 1..=6 => 8, 7..=10 => 1 << (op - 7),
-            0x5c => 4, 0x5d => 8, _ => 1 << ((op - 0x54) % 4) };
-        let r = region(addr, size, mem.len(), TrapKind::MemoryOutOfBounds)?;
+pub(crate) fn execute(op: u16, offset: u64, lane: u8, imm: &V128, args: &[Val], mem: &mut [u8]) -> Result<Option<Val>> {
+    if let Some(align) = alignment(op) {
+        let size = 1 << align;
+        let r = crate::exec::address(bits(args[0]), offset, size, mem.len())?;
         let mut v = if args.len() > 1 { vector(args[1]) } else { [0;16] };
         let at = usize::from(lane) * size;
         if op == 11 || (0x58..=0x5b).contains(&op) { mem[r].copy_from_slice(&v[at..at+size]); return Ok(None); }
@@ -224,20 +227,20 @@ fn relaxed_dot(a: &V128, b: &V128) -> V128 {
     lanes(2, |i| product(2 * i).wrapping_add(product(2 * i + 1)) as u16 as u64)
 }
 
-/// madd/nmadd round the product and then the sum (unfused); the i32x4 dot adds pairs of the
-/// i16x8 dot lanes and the accumulator, matching relaxed_dot above.
+/// Choose the fused, single-rounding result for relaxed madd/nmadd in both engines.
+/// The i32x4 dot adds pairs of the i16x8 dot lanes and the accumulator.
 fn relaxed_ternary(op: u16, a: &V128, b: &V128, c: &V128) -> V128 {
     match op {
         0x105 | 0x106 => lanes(4, |i| {
             let f = |v, i| f32::from_bits(word(v, i, 4) as u32);
-            let product = if op == 0x105 { f(a, i) * f(b, i) } else { -(f(a, i) * f(b, i)) };
-            let n = product + f(c, i);
+            let x = if op == 0x105 { f(a, i) } else { -f(a, i) };
+            let n = x.mul_add(f(b, i), f(c, i));
             u64::from((if n.is_nan() { f32::NAN } else { n }).to_bits())
         }),
         0x107 | 0x108 => lanes(8, |i| {
             let f = |v, i| f64::from_bits(word(v, i, 8));
-            let product = if op == 0x107 { f(a, i) * f(b, i) } else { -(f(a, i) * f(b, i)) };
-            let n = product + f(c, i);
+            let x = if op == 0x107 { f(a, i) } else { -f(a, i) };
+            let n = x.mul_add(f(b, i), f(c, i));
             (if n.is_nan() { f64::NAN } else { n }).to_bits()
         }),
         _ => {

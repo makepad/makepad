@@ -27,16 +27,21 @@
     Object.defineProperty(AudioContext.prototype, 'close', {
         writable: true, configurable: true,
         value: function close() {
-            const port = armClose(this);
-            const closed = nativeClose(this);
+            let port, closed;
+            try {
+                port = armClose(this);
+                closed = nativeClose(this);
+            } catch (error) {
+                return Promise.reject(error);
+            }
             return port ? closed.then(() => completion(port)) : closed;
         }
     });
     const scopes = new WeakMap(), contexts = new WeakMap();
     const fetchScript = fetch, resolveURL = URL;
-    Object.defineProperty(BaseAudioContext.prototype, 'audioWorklet', {
-        configurable: true, enumerable: true,
-        get() {
+    const attribute = (target, source) => Object.defineProperties(target, Object.getOwnPropertyDescriptors(source));
+    attribute(BaseAudioContext.prototype, {
+        get audioWorklet() {
             base(this);
             if (!scopes.has(this)) {
                 const worklet = Object.create(proto);
@@ -47,9 +52,8 @@
         }
     });
     const ports = new WeakMap();
-    Object.defineProperty(proto, 'port', {
-        configurable: true, enumerable: true,
-        get() {
+    attribute(proto, {
+        get port() {
             if (!ports.has(this)) ports.set(this, sharedPort(contexts.get(this)));
             return ports.get(this);
         }
@@ -77,7 +81,7 @@
         }
         await completion(submit(ctx, root, entries));
     }
-    Object.defineProperty(proto, 'addModule', {
+    Object.defineProperty(Worklet.prototype, 'addModule', {
         writable: true, configurable: true,
         async value(url, options = {}) {
             const ctx = contexts.get(this), root = new resolveURL(url, base(ctx)).href;
@@ -93,7 +97,7 @@
     const node = AudioWorkletNode.prototype, backing = node.paramMap;
     delete node.paramMap;
     const maps = new WeakMap(), wrappers = new WeakMap(), mapProto = AudioParamMap.prototype;
-    Object.defineProperty(node, 'parameters', {enumerable: true, configurable: true, get() {
+    attribute(node, {get parameters() {
         const inner = backing.call(this);
         if (!wrappers.has(inner)) {
             const view = Object.create(mapProto);
@@ -102,14 +106,21 @@
         }
         return wrappers.get(inner);
     }});
-    for (const key of ['get', 'has', 'keys', 'values', 'entries', Symbol.iterator]) {
+    for (const key of ['get', 'has', 'keys', 'values', 'entries']) {
         const method = Map.prototype[key];
-        Object.defineProperty(mapProto, key, {configurable: true, writable: true,
-            value: function(...args) { return method.apply(maps.get(this), args); }});
+        const value = function(...args) { return method.apply(maps.get(this), args); };
+        Object.defineProperties(value, {name: {value: key, configurable: true},
+            length: {value: method.length, configurable: true}});
+        Object.defineProperty(mapProto, key, {value, configurable: true, writable: true, enumerable: true});
     }
-    Object.defineProperty(mapProto, 'size', {configurable: true, get() { return maps.get(this).size; }});
-    Object.defineProperty(mapProto, 'forEach', {configurable: true, writable: true,
-        value(callback, receiver) {
+    // A maplike's `@@iterator` is its `entries` function.
+    Object.defineProperty(mapProto, Symbol.iterator, {value: mapProto.entries, configurable: true, writable: true});
+    // An accessor literal names its getter "get size".
+    Object.defineProperty(mapProto, 'size',
+        Object.getOwnPropertyDescriptor({get size() { return maps.get(this).size; }}, 'size'));
+    Object.defineProperty(mapProto, 'forEach', {configurable: true, writable: true, enumerable: true,
+        value: {forEach(callback) {
+            const receiver = arguments[1];
             maps.get(this).forEach((value, key) => callback.call(receiver, value, key, this));
-        }});
+        }}.forEach});
 })();

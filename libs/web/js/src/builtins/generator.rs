@@ -32,8 +32,7 @@ pub(super) fn install(vm: &mut Vm) {
         false,
     );
     for (p, name) in [(sync, "Generator"), (asynchronous, "AsyncGenerator"), (adapter, "Async-from-Sync Iterator")] {
-        let v = vm.new_string(name);
-        vm.define_value(p, Atom::SYM_TO_STRING_TAG, v, PropFlags(PropFlags::CONFIGURABLE));
+        vm.define_tag(p, name);
     }
     methods(
         vm,
@@ -68,8 +67,7 @@ fn install_function_kinds(vm: &mut Vm, gen_proto: ObjId, async_gen_proto: ObjId)
         vm.set_object_proto(ctor, Some(fn_ctor));
         vm.define_value(ctor, Atom::PROTOTYPE, JsValue::from_obj(fn_proto), PropFlags::NONE);
         vm.define_value(fn_proto, Atom::CONSTRUCTOR, JsValue::from_obj(ctor), configurable);
-        let tag = vm.new_string(name);
-        vm.define_value(fn_proto, Atom::SYM_TO_STRING_TAG, tag, configurable);
+        vm.define_tag(fn_proto, name);
         if let Some(p) = instance_proto {
             vm.define_value(fn_proto, Atom::PROTOTYPE, JsValue::from_obj(p), configurable);
             vm.define_value(p, Atom::CONSTRUCTOR, JsValue::from_obj(fn_proto), configurable);
@@ -157,25 +155,22 @@ impl JsContext<'_> {
     pub(crate) fn get_async_iterator(&mut self) -> JsResult<()> {
         let source = *self.vm.stack.last().unwrap();
         let m = self.get_v(source, Atom::SYM_ASYNC_ITERATOR)?;
-        let mark = self.root_mark();
-        let record = (|| {
+        let record = self.with_temp_roots(|cx| {
             if !m.is_nullish() {
-                return IteratorRecord::from_method(self, source, m);
+                return IteratorRecord::from_method(cx, source, m);
             }
-            let sync = self.get_v(source, Atom::SYM_ITERATOR)?;
-            let record = IteratorRecord::from_method(self, source, sync)?;
-            let id = self.vm.alloc_object(
-                Some(self.vm.realm.async_from_sync_proto),
+            let sync = cx.get_v(source, Atom::SYM_ITERATOR)?;
+            let record = IteratorRecord::from_method(cx, source, sync)?;
+            let id = cx.vm.alloc_object(
+                Some(cx.vm.realm.async_from_sync_proto),
                 ObjectKind::AsyncFromSync(Box::new(AsyncFromSyncData { iterator: record.object, next: record.next })),
             );
-            let object = self.root(JsValue::from_obj(id));
-            let next = self.get_v(object, Atom::NEXT)?;
+            let object = cx.root(JsValue::from_obj(id));
+            let next = cx.get_v(object, Atom::NEXT)?;
             Ok(IteratorRecord { object, next })
-        })();
-        self.root_reset(mark);
-        let r = record?;
+        })?;
         self.vm.stack.pop();
-        self.vm.stack.extend([r.object, r.next]);
+        self.vm.stack.extend([record.object, record.next]);
         Ok(())
     }
 }

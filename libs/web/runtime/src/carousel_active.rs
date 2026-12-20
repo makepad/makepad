@@ -14,7 +14,7 @@ use crate::js_host::WebHost;
 use crate::session::{Events, PageSession};
 use crate::tree_build::carousel::{column_boxes_of, CarouselStyles, CarouselTarget, ScrollerBoxes};
 use crate::tree_build::layout_id;
-use makepad_web_css::{ComputedStyle, Direction, PhysicalEdge, PseudoElemState, PseudoElement, ScrollMarkerGroupMode, ScrollMarkerGroupPos};
+use makepad_web_css::{ComputedStyle, FastSet, PhysicalEdge, PseudoElemState, PseudoElement, ScrollMarkerGroupMode, ScrollMarkerGroupPos};
 use makepad_web_dom::{NodeId, PseudoState};
 use makepad_web_layout::{LayoutNodeId, PaintableTree};
 use makepad_web_types::{Point, Rect};
@@ -31,8 +31,8 @@ const BUTTON_STEP: f32 = 0.85;
 pub(crate) struct CarouselState {
     /// Scroll container to the index of its active marker.
     pub active_by_group: HashMap<NodeId, usize>,
-    /// A marker the user activated, kept active while it is still generated and its container
-    /// stays where it scrolled to.
+    /// A marker the user activated, or whose target was asked to show, kept active while it is
+    /// still generated and its container heads for or stays where it scrolled to.
     pub pinned_by_group: HashMap<NodeId, (CarouselTarget, Point)>,
     pub focused_pseudo: Option<CarouselTarget>,
     pub hovered_pseudo: Option<CarouselTarget>,
@@ -114,7 +114,7 @@ impl CarouselState {
     }
 
     /// Forgets the state of nodes that left the document.
-    pub(crate) fn forget(&mut self, freed: &HashSet<NodeId>) {
+    pub(crate) fn forget(&mut self, freed: &FastSet<NodeId>) {
         let gone = |t: &CarouselTarget| freed.contains(&t.scroller()) || freed.contains(&t.owner());
         self.id_by_target.retain(|t, _| !gone(t));
         self.hit_map.retain(|_, t| !gone(t));
@@ -196,7 +196,8 @@ fn aligned_offset(p: &Port, rect: Rect, (block, inline): (ScrollAlign, ScrollAli
 
 /// CSS Overflow 5 §3.4: the active target is the one whose aligned scroll position is nearest
 /// the current one; among equals the first at the scroll start, else the last (so the targets
-/// that can never reach the start become active at the end). A target the user activated stays
+/// that can never reach the start become active at the end). One that is still more than half a
+/// scrollport ahead only counts while no other does. A target the user activated stays
 /// active while its container rests where the activation scrolled it.
 fn select_active(p: &Port, targets: &[Option<Rect>], pinned: Option<usize>, align: impl Fn(usize) -> (ScrollAlign, ScrollAlign)) -> Option<usize> {
     if let Some(index) = pinned.filter(|&i| i < targets.len()) {
@@ -207,7 +208,9 @@ fn select_active(p: &Port, targets: &[Option<Rect>], pinned: Option<usize>, alig
     for (i, rect) in targets.iter().enumerate() {
         let Some(rect) = rect else { continue };
         let a = aligned_offset(p, *rect, align(i));
-        let d = (a.x - p.offset.x).hypot(a.y - p.offset.y);
+        let ahead = |by: f32, min: f32, port: f32| (if min < 0.0 { -by } else { by }) > port / 2.0;
+        let far = ahead(a.x - p.offset.x, p.min.x, p.rect.width) || ahead(a.y - p.offset.y, p.min.y, p.rect.height);
+        let d = (a.x - p.offset.x).hypot(a.y - p.offset.y) + if far { p.max.x - p.min.x + p.max.y - p.min.y } else { 0.0 };
         let better = match best {
             None => true,
             Some((bd, _)) => d < bd - 0.01 || (!at_start && (d - bd).abs() <= 0.01),
@@ -318,7 +321,7 @@ pub(crate) fn update_anchors(h: &mut WebHost) -> bool {
 pub(crate) fn update_states(h: &mut WebHost) -> bool {
     let anchors_changed = (!h.page.pictures.carousel.target_groups.is_empty() || !h.input.carousel.anchor_bits.is_empty()) && update_anchors(h);
     let carousel = &h.page.pictures.carousel;
-    let (tree, state) = (&h.paint_tree, &mut h.input.carousel);
+    let (tree, state, scrolls) = (&h.paint_tree, &mut h.input.carousel, &h.smooth_scrolls);
     let mut changed = false;
     for &scroller in &carousel.order {
         let Some(boxes) = carousel.scrollers.get(&scroller) else { continue };
@@ -327,7 +330,9 @@ pub(crate) fn update_states(h: &mut WebHost) -> bool {
         for &(origin, seen) in &boxes.columns_seen {
             changed |= tree.find(layout_id(origin)).map_or(0, |n| column_boxes_of(tree, n).len()) != seen;
         }
-        if let Some(p) = port(tree, scroller, boxes.is_root) {
+        if let Some(mut p) = port(tree, scroller, boxes.is_root) {
+            // A smooth scroll selects by where it ends, not by what it passes.
+            if let Some(end) = scrolls.destination((!boxes.is_root).then(|| layout_id(scroller))) { p.offset = end; }
             if !boxes.markers.is_empty() {
                 // A pin holds while its marker is still generated and the offset is the one
                 // its activation scrolled to; otherwise it is dropped.
@@ -339,7 +344,13 @@ pub(crate) fn update_states(h: &mut WebHost) -> bool {
                     state.pinned_by_group.remove(&scroller);
                 }
                 if let Some(active) = select_active(&p, &marker_rects(tree, boxes), pinned, |i| boxes.markers[i].snap) {
-                    changed |= state.active_by_group.insert(scroller, active) != Some(active);
+                    let before = state.active_by_group.insert(scroller, active);
+                    changed |= before != Some(active);
+                    // The focus of a tab goes to the one that is active now.
+                    let focused = before.and_then(|i| boxes.markers.get(i)).map(|b| b.target);
+                    if before != Some(active) && boxes.mode == ScrollMarkerGroupMode::Tabs && focused.is_some() && state.focused_pseudo == focused {
+                        state.focused_pseudo = Some(boxes.markers[active].target);
+                    }
                 }
             }
         }
@@ -351,6 +362,35 @@ pub(crate) fn update_states(h: &mut WebHost) -> bool {
         }
     }
     changed || anchors_changed
+}
+
+/// The marker that stands for `node`, which may have none of its own: of the elements with a
+/// marker around or before it the last, unless `node` is in a column that has a marker and
+/// starts after that element.
+fn marker_for(h: &WebHost, boxes: &ScrollerBoxes, node: NodeId) -> Option<usize> {
+    let (dom, tree) = (&h.page.dom, &h.paint_tree);
+    let middle = |n: NodeId| tree.find(layout_id(n)).map(|n| Point::new(n.border_box.x + n.border_box.width / 2.0, n.border_box.y + n.border_box.height / 2.0));
+    let column = middle(node).and_then(|at| boxes.markers.iter().zip(marker_rects(tree, boxes))
+        .position(|(b, rect)| matches!(b.target, CarouselTarget::ColumnMarker { .. }) && rect.is_some_and(|r| r.contains(at))));
+    let element = boxes.markers.iter().rposition(|b| matches!(b.target, CarouselTarget::ElementMarker { target, .. } if target == node || dom.precedes(target, node)));
+    let (Some(c), Some(e)) = (column, element) else { return column.or(element) };
+    let starts_in = marker_rects(tree, boxes)[c].zip(middle(boxes.markers[e].target.owner())).is_some_and(|(r, at)| r.contains(at));
+    Some(if starts_in { e } else { c })
+}
+
+/// After a scroll that was asked to show `node`: the marker that stands for it is the active
+/// one of every group whose container is around it.
+pub(crate) fn pin_shown(h: &mut WebHost, node: NodeId) {
+    let carousel = &h.page.pictures.carousel;
+    if carousel.is_empty() || h.frame_view.is_some() { return; }
+    let pins: Vec<_> = carousel.scrollers.iter().filter(|(&s, _)| s != node && h.page.dom.contains(s, node)).filter_map(|(&s, boxes)| {
+        let end = h.smooth_scrolls.destination((!boxes.is_root).then(|| layout_id(s)));
+        let offset = end.or_else(|| port(&h.paint_tree, s, boxes.is_root).map(|p| p.offset))?;
+        Some((s, (boxes.markers[marker_for(h, boxes, node)?].target, offset)))
+    }).collect();
+    if pins.is_empty() { return; }
+    h.input.carousel.pinned_by_group.extend(pins);
+    on_scroll(h);
 }
 
 /// After a scroll of `_port`: the states the new offset selects; a change restyles.

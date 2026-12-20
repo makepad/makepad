@@ -2,20 +2,21 @@
 
 use super::typed_array::index;
 use super::{arg, constructor, methods};
-use crate::atom::Atom;
 use crate::bigint::{JsBigInt, MAX_BIGINT_BITS};
 use crate::error::JsResult;
-use crate::object::{ObjectKind, PropFlags};
+use crate::object::ObjectKind;
 use crate::value::{number_to_string, Hint, JsValue};
 use crate::vm::{JsContext, Vm};
 
 pub(super) fn install(vm: &mut Vm) {
     let proto = vm.realm.bigint_proto;
     let ctor = constructor(vm, "BigInt", 1, bigint_ctor, proto);
-    methods(vm, ctor, &[("asIntN", 2, as_int_n), ("asUintN", 2, as_uint_n)]);
+    methods(vm, ctor, &[
+        ("asIntN", 2, |cx, _, args| wrap(cx, args, true)),
+        ("asUintN", 2, |cx, _, args| wrap(cx, args, false)),
+    ]);
     methods(vm, proto, &[("toString", 0, to_string), ("toLocaleString", 0, to_locale_string), ("valueOf", 0, value_of)]);
-    let tag = vm.new_string("BigInt");
-    vm.define_value(proto, Atom::SYM_TO_STRING_TAG, tag, PropFlags(PropFlags::CONFIGURABLE));
+    vm.define_tag(proto, "BigInt");
 }
 
 fn bigint_ctor(cx: &mut JsContext<'_>, _this: JsValue, args: &[JsValue]) -> JsResult<JsValue> {
@@ -48,14 +49,6 @@ fn wrap(cx: &mut JsContext<'_>, args: &[JsValue], signed: bool) -> JsResult<JsVa
         Ok(r) => cx.vm.new_bigint(r),
         Err(e) => Err(cx.vm.bigint_error(e)),
     }
-}
-
-fn as_int_n(cx: &mut JsContext<'_>, _this: JsValue, args: &[JsValue]) -> JsResult<JsValue> {
-    wrap(cx, args, true)
-}
-
-fn as_uint_n(cx: &mut JsContext<'_>, _this: JsValue, args: &[JsValue]) -> JsResult<JsValue> {
-    wrap(cx, args, false)
 }
 
 /// `thisBigIntValue`: a BigInt or the object that wraps one.

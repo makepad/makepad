@@ -12,7 +12,7 @@
 //! renderer hands back, so a steady stream allocates nothing. Microphone audio becomes 48 kHz mono
 //! in 20 ms chunks on the audio thread (allocation-free, through a bounded ring the UI side reads).
 //! Where the OS has no voice processing (everything but Apple's), echo of what the browser plays is
-//! removed in software: the mixer's render tap feeds `makepad_call`'s canceller at 16 kHz.
+//! removed in software, using three 16 kHz bands of the full 48 kHz reference.
 #![forbid(unsafe_code)]
 
 use crate::media_perm::MediaPermStore;
@@ -38,10 +38,9 @@ use std::time::Instant;
 /// 20 ms at 48 kHz: one Opus frame.
 pub const MIC_CHUNK: usize = 960;
 const MIC_RATE: u32 = 48_000;
-/// The ring from the audio thread holds 1.28 s; a UI stall longer than that drops the oldest audio.
-const MIC_RING_CHUNKS: usize = 64;
-/// Chunks kept for capture handles that read late (another 1.28 s).
-const MIC_KEEP_CHUNKS: usize = 64;
+/// Keep the same playout horizon as the largest receiver jitterBufferTarget.
+const MIC_KEEP_CHUNKS: usize = 4 * MIC_RATE as usize / MIC_CHUNK;
+const MIC_RING_CHUNKS: usize = MIC_KEEP_CHUNKS.next_power_of_two();
 /// Apple's input unit cancels echo itself (VoiceProcessingIO); elsewhere the browser does it.
 const OS_AEC: bool = cfg!(target_vendor = "apple");
 
@@ -159,10 +158,12 @@ struct MicChunk { samples: [f32; MIC_CHUNK], t_us: u64 }
 
 /// The UI side of the microphone: the ring from the audio thread and the recent chunks.
 #[derive(Default)]
-struct MicReader { ring: Option<SpscConsumer<MicChunk>>, recent: VecDeque<MicChunk>, base: u64 }
+struct MicReader { dropped: Arc<AtomicU64>, ring: Option<SpscConsumer<MicChunk>>, recent: VecDeque<MicChunk>, base: u64 }
 
 impl MicReader {
     fn pump(&mut self) {
+        let lost = self.dropped.swap(0, Ordering::Relaxed);
+        if lost != 0 { log!("browser: microphone ring full, lost {} chunks", lost); }
         let Some(ring) = self.ring.as_mut() else { return };
         while let Some(c) = ring.pop() {
             self.recent.push_back(c);
@@ -202,7 +203,9 @@ impl AudioCaptureHandle for MicHandle {
         if self.released.load(Ordering::Acquire) { return; }
         let mut r = lock(&self.hub.reader);
         r.pump();
-        let from = self.next.load(Ordering::Acquire).max(r.base);
+        let next = self.next.load(Ordering::Acquire);
+        let from = next.max(r.base);
+        if next < from { log!("browser: microphone reader fell behind by {} chunks", from - next); }
         for c in r.recent.iter().skip((from - r.base) as usize) {
             out.push(CapturedAudioChunk { samples: c.samples.to_vec(), sample_rate: MIC_RATE, channels: 1, timestamp_us: c.t_us });
         }
@@ -213,24 +216,6 @@ impl AudioCaptureHandle for MicHandle {
 
 impl Drop for MicHandle {
     fn drop(&mut self) { self.release() }
-}
-
-/// Box-filter decimation to a lower rate (the AEC's 16 kHz): averages the input samples behind
-/// each output sample.
-#[derive(Default)]
-struct Decimator { phase: f64, acc: f32, n: u32 }
-
-impl Decimator {
-    fn push(&mut self, ratio: f64, x: f32, mut out: impl FnMut(f32)) {
-        self.acc += x;
-        self.n += 1;
-        self.phase += ratio;
-        if self.phase >= 1.0 {
-            self.phase -= 1.0;
-            out(self.acc / self.n as f32);
-            (self.acc, self.n) = (0.0, 0);
-        }
-    }
 }
 
 /// Linear-interpolation resampling: `step` input samples per output sample.
@@ -248,52 +233,132 @@ impl Linear {
     }
 }
 
-/// The mixer's render tap: what the speakers play, as 16 kHz mono for the echo canceller.
-struct AecTap { ring: Arc<RenderRefRing>, state: Mutex<Decimator> }
+/// The mixer is the sole writer. Carry its resampling phase across callbacks.
+struct AecTap { ring: Arc<RenderRefRing>, phase: AtomicU64, previous: AtomicU32 }
+
+impl AecTap {
+    fn new(ring: Arc<RenderRefRing>) -> Self {
+        Self { ring, phase: AtomicU64::new(0), previous: AtomicU32::new(0) }
+    }
+}
 
 impl AecRenderTap for AecTap {
     fn push_render_stereo(&self, sample_rate: f64, left: &[f32], right: &[f32]) {
-        let Ok(mut d) = self.state.try_lock() else { return };
-        let ratio = AEC_SAMPLE_RATE as f64 / sample_rate.max(1000.0);
-        let (mut buf, mut n) = ([0.0f32; 256], 0);
-        for (l, r) in left.iter().zip(right) {
-            d.push(ratio, (l + r) * 0.5, |y| { buf[n] = y; n += 1; });
+        let mut resample = Linear {
+            t: f64::from_bits(self.phase.load(Ordering::Relaxed)),
+            prev: f32::from_bits(self.previous.load(Ordering::Relaxed)),
+        };
+        let step = sample_rate.max(1000.0) / MIC_RATE as f64;
+        let (mut buf, mut n) = ([0.0; 256], 0);
+        let mut push = |y| {
+            buf[n] = y;
+            n += 1;
             if n == buf.len() { self.ring.push_mono(&buf); n = 0; }
+        };
+        for (&l, &r) in left.iter().zip(right) {
+            let x = (l + r) * 0.5;
+            if step == 1.0 { push(x); } else { resample.push(step, x, &mut push); }
         }
         self.ring.push_mono(&buf[..n]);
+        self.phase.store(resample.t.to_bits(), Ordering::Relaxed);
+        self.previous.store(resample.prev.to_bits(), Ordering::Relaxed);
     }
 }
 
-/// The echo canceller on the capture side.
-struct MicAec { ring: Arc<RenderRefRing>, processor: Box<AecProcessor>, far: [f32; AEC_BLOCK], far_fill: usize, near: [f32; AEC_BLOCK], near_fill: usize, epoch: u64 }
+const FULL_BLOCK: usize = AEC_BLOCK * 3;
+type Bands = [[f32; AEC_BLOCK]; 3];
+
+/// Three-point cosine transform. The first coefficient is the old low-band
+/// average. Keeping the two detail coefficients makes synthesis lossless.
+fn split_bands(samples: &[f32; FULL_BLOCK]) -> Bands {
+    let mut bands = [[0.0; AEC_BLOCK]; 3];
+    for (i, chunk) in samples.chunks_exact(3).enumerate() {
+        let (a, b, c) = (chunk[0], chunk[1], chunk[2]);
+        bands[0][i] = (a + b + c) / 3.0;
+        bands[1][i] = (a - c) * 0.5;
+        bands[2][i] = (a - b - b + c) / 6.0;
+    }
+    bands
+}
+
+struct MicAec {
+    ring: Arc<RenderRefRing>,
+    processors: [Box<AecProcessor>; 3],
+    far: [f32; FULL_BLOCK],
+    far_fill: usize,
+    epoch: u64,
+}
 
 impl MicAec {
-    fn feed_render(&mut self) {
-        // A backlog past the canceller's reach (or a reset) starts its echo path over.
-        if self.ring.reset_epoch() != self.epoch || self.ring.available() > AEC_SAMPLE_RATE / 4 {
+    fn process(&mut self, samples: &mut [f32; MIC_CHUNK]) {
+        if self.ring.reset_epoch() != self.epoch || self.ring.available() > 3 * AEC_SAMPLE_RATE / 4 {
             self.epoch = self.ring.reset_epoch();
             self.ring.discard();
-            self.processor.reset();
+            self.ring.note_capture_active();
+            for p in &mut self.processors { p.reset(); }
             self.far_fill = 0;
         }
-        let mut scratch = [0.0f32; 256];
-        loop {
-            let n = self.ring.pop_into(&mut scratch);
-            for &x in &scratch[..n] {
-                self.far[self.far_fill] = x;
-                self.far_fill += 1;
-                if self.far_fill == AEC_BLOCK {
-                    self.processor.feed_render(&self.far);
-                    self.far_fill = 0;
-                }
+        while self.far_fill < FULL_BLOCK {
+            self.far_fill += self.ring.pop_into(&mut self.far[self.far_fill..]);
+            if self.far_fill != FULL_BLOCK { break; }
+            for (p, reference) in self.processors.iter_mut().zip(split_bands(&self.far)) { p.feed_render(&reference); }
+            self.far_fill = 0;
+        }
+        for block in samples.chunks_exact_mut(FULL_BLOCK) {
+            let mut bands = split_bands((&*block).try_into().unwrap());
+            for (p, band) in self.processors.iter_mut().zip(&mut bands) { p.process_capture(band); }
+            for (i, out) in block.chunks_exact_mut(3).enumerate() {
+                let (m, d, q) = (bands[0][i], bands[1][i], bands[2][i]);
+                out.copy_from_slice(&[m + d + q, m - 2.0 * q, m - d + q]);
             }
-            if n < scratch.len() { break; }
         }
     }
 }
 
-/// The audio thread's half of the microphone: to 48 kHz mono chunks, echo removed when asked.
-struct MicPipe { out: SpscProducer<MicChunk>, chunk: MicChunk, fill: usize, aec: Option<MicAec>, down: Decimator, resample: Linear, up_prev: f32 }
+/// Smooth gain between 20 ms frames. Estimate background from quiet periods
+/// and never amplify it while adapting the speech gain.
+struct VoiceLevel {
+    suppress: bool,
+    auto_gain: bool,
+    floor: f32,
+    gain: f32,
+}
+
+impl VoiceLevel {
+    fn new(params: &AudioCaptureParams) -> Self {
+        Self { suppress: params.noise_suppression, auto_gain: params.auto_gain_control, floor: 0.002, gain: 1.0 }
+    }
+
+    fn process(&mut self, samples: &mut [f32; MIC_CHUNK]) {
+        if !self.suppress && !self.auto_gain { return; }
+        let mut peak = 0.0f32;
+        let mut energy = 0.0;
+        for &s in samples.iter() {
+            peak = peak.max(s.abs());
+            energy += s * s;
+        }
+        let rms = (energy / MIC_CHUNK as f32).sqrt();
+        let follow = if rms < self.floor { 0.2 } else { 0.005 };
+        self.floor += (rms.min(0.01) - self.floor) * follow;
+        let quiet = (2.0 * self.floor).max(0.001);
+        let target = if rms <= quiet {
+            if self.suppress { 0.15 } else { 1.0 }
+        } else if self.auto_gain {
+            (0.12 / rms).clamp(0.1, 8.0).min(0.98 / peak)
+        } else { 1.0 };
+        let next = self.gain + (target - self.gain) * if target < self.gain { 0.6 } else { 0.12 };
+        let delta = (next - self.gain) / MIC_CHUNK as f32;
+        for (i, sample) in samples.iter_mut().enumerate() {
+            *sample = (*sample * (self.gain + delta * (i + 1) as f32)).clamp(-1.0, 1.0);
+        }
+        self.gain = next;
+    }
+}
+
+struct MicPipe {
+    out: SpscProducer<MicChunk>, dropped: Arc<AtomicU64>, chunk: MicChunk, fill: usize,
+    aec: Option<MicAec>, level: VoiceLevel, resample: Linear,
+}
 
 impl MicPipe {
     fn emit(&mut self, y: f32) {
@@ -301,48 +366,22 @@ impl MicPipe {
         self.chunk.samples[self.fill] = y;
         self.fill += 1;
         if self.fill == MIC_CHUNK {
-            // A full ring (the UI stalled for over a second) loses this chunk, not the capture.
-            let _ = self.out.push(self.chunk);
+            if let Some(aec) = &mut self.aec { aec.process(&mut self.chunk.samples); }
+            self.level.process(&mut self.chunk.samples);
+            if self.out.push(self.chunk).is_err() { self.dropped.fetch_add(1, Ordering::Relaxed); }
             self.fill = 0;
         }
     }
 
     fn push(&mut self, rate: f64, buf: &AudioBuffer) {
         let channels = buf.channel_count().max(1);
-        let rate = rate.max(1000.0);
+        let step = rate.max(1000.0) / MIC_RATE as f64;
+        let mut resample = std::mem::take(&mut self.resample);
         for i in 0..buf.frame_count() {
             let x = (0..buf.channel_count()).map(|c| buf.channel(c)[i]).sum::<f32>() / channels as f32;
-            if self.aec.is_none() {
-                if (rate - MIC_RATE as f64).abs() < 1.0 {
-                    self.emit(x);
-                } else {
-                    let mut resample = std::mem::take(&mut self.resample);
-                    resample.push(rate / MIC_RATE as f64, x, |y| self.emit(y));
-                    self.resample = resample;
-                }
-                continue;
-            }
-            let mut down = std::mem::take(&mut self.down);
-            down.push(AEC_SAMPLE_RATE as f64 / rate, x, |y| self.near_sample(y));
-            self.down = down;
+            if step == 1.0 { self.emit(x); } else { resample.push(step, x, |y| self.emit(y)); }
         }
-    }
-
-    /// One 16 kHz capture sample: a full block runs the canceller and comes out at 48 kHz.
-    fn near_sample(&mut self, y: f32) {
-        let Some(aec) = self.aec.as_mut() else { return };
-        aec.near[aec.near_fill] = y;
-        aec.near_fill += 1;
-        if aec.near_fill < AEC_BLOCK { return; }
-        aec.near_fill = 0;
-        aec.feed_render();
-        aec.processor.process_capture(&mut aec.near);
-        let block = aec.near;
-        for s in block {
-            let prev = self.up_prev;
-            for k in 1..=3 { self.emit(prev + (s - prev) * k as f32 / 3.0); }
-            self.up_prev = s;
-        }
+        self.resample = resample;
     }
 }
 
@@ -495,16 +534,17 @@ impl BrowserMediaDeviceHost {
         let aec = soft_aec.then(|| {
             self.render_ring.request_reset();
             MicAec {
-                ring: self.render_ring.clone(), processor: Box::new(AecProcessor::new()), far: [0.0; AEC_BLOCK], far_fill: 0,
-                near: [0.0; AEC_BLOCK], near_fill: 0, epoch: u64::MAX,
+                ring: self.render_ring.clone(), processors: std::array::from_fn(|_| Box::new(AecProcessor::new())),
+                far: [0.0; FULL_BLOCK], far_fill: 0, epoch: u64::MAX,
             }
         });
         if let (true, Some(mixer)) = (soft_aec, &self.mixer) {
-            mixer.set_aec_render_tap(Some(Arc::new(AecTap { ring: self.render_ring.clone(), state: Mutex::default() })));
+            mixer.set_aec_render_tap(Some(Arc::new(AecTap::new(self.render_ring.clone()))));
         }
         let mut pipe = MicPipe {
-            out: tx, chunk: MicChunk { samples: [0.0; MIC_CHUNK], t_us: 0 }, fill: 0, aec,
-            down: Decimator::default(), resample: Linear::default(), up_prev: 0.0,
+            // Starts the clock here, so the audio callback never runs its one-time setup.
+            out: tx, chunk: MicChunk { samples: [0.0; MIC_CHUNK], t_us: now_us() }, fill: 0, aec,
+            dropped: lock(&self.mic.reader).dropped.clone(), level: VoiceLevel::new(&want), resample: Linear::default(),
         };
         // No wake per buffer: the page's session reads the microphone on its live-capture tick.
         cx.audio_input(0, move |info, buf| pipe.push(info.sample_rate, buf));
@@ -636,7 +676,19 @@ impl MediaDeviceHost for BrowserMediaDeviceHost {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use makepad_web_renderer::wt::rtc::MediaDevicePolicy;
+    use makepad_web_rtc::RtcEngine;
     use makepad_widgets::makepad_live_id::LiveId;
+
+    /// A 4x2 YUY2 frame with a 2-byte row pad.
+    const YUY2: [u8; 20] = [10, 100, 20, 200, 30, 110, 40, 210, 0, 0, 50, 120, 60, 220, 70, 130, 80, 230, 0, 0];
+
+    fn camera_frame() -> CameraFrameRef<'static> {
+        let mut frame = CameraFrameRef::empty();
+        (frame.width, frame.height, frame.layout, frame.plane_count, frame.timestamp_ns) = (4, 2, CameraFrameLayout::YUY2, 1, 5_000);
+        frame.planes[0] = makepad_widgets::makepad_platform::video::CameraFramePlaneRef { bytes: &YUY2, row_stride: 10, pixel_stride: 2 };
+        frame
+    }
 
     fn host() -> Arc<BrowserMediaDeviceHost> {
         BrowserMediaDeviceHost::new(Arc::new(MediaPermStore::load(None)), None, Arc::new(|| {}))
@@ -680,7 +732,9 @@ mod tests {
         // The microphone pipe: 44.1 kHz stereo in, 48 kHz mono 20 ms chunks out, read by every handle.
         let (tx, rx) = spsc_ring(MIC_RING_CHUNKS);
         *lock(&host.mic.reader) = MicReader { ring: Some(rx), ..MicReader::default() };
-        let mut pipe = MicPipe { out: tx, chunk: MicChunk { samples: [0.0; MIC_CHUNK], t_us: 0 }, fill: 0, aec: None, down: Decimator::default(), resample: Linear::default(), up_prev: 0.0 };
+        let mut pipe = MicPipe { out: tx, chunk: MicChunk { samples: [0.0; MIC_CHUNK], t_us: 0 }, fill: 0, aec: None,
+            dropped: lock(&host.mic.reader).dropped.clone(), resample: Linear::default(),
+            level: VoiceLevel::new(&AudioCaptureParams { noise_suppression: false, auto_gain_control: false, ..Default::default() }) };
         let (a, b) = (host.open_audio_capture(&AudioCaptureParams::default(), wake.clone()).unwrap(), host.open_audio_capture(&AudioCaptureParams::default(), wake).unwrap());
         pipe.push(44_100.0, &AudioBuffer::from_data(vec![0.5; 2 * 2205], 2));
         let (mut got_a, mut got_b) = (Vec::new(), Vec::new());
@@ -692,18 +746,78 @@ mod tests {
         assert_eq!(got_a.len(), 2, "a chunk is read once per track");
     }
 
+    /// Two tabs share the camera. Each tab's indicator follows its own live tracks, clones too, and
+    /// the camera closes with the last of them all.
+    #[test]
+    fn tab_indicators_and_the_camera_follow_cloned_tracks() {
+        let host = host();
+        let tab = |origin: &str| RtcEngine::new(origin.into(), Default::default(), MediaDevicePolicy::AllowAllForTests, Some(host.clone()));
+        let open = |tab: &mut RtcEngine| tab.open_local_capture(Some(VideoCaptureParams::default()), None, Arc::new(|| {})).unwrap();
+        let on = |tab: &RtcEngine| tab.active_capture_state().camera_active;
+        let (mut shown, mut hidden) = (tab("https://shown.example"), tab("https://hidden.example"));
+        let (_stream, stream) = (open(&mut shown), open(&mut hidden));
+        assert_eq!((host.take_ops(), on(&shown), on(&hidden)), (vec![CxMediaOp::StartVideo], true, true));
+        let clone = stream.tracks()[0].clone_track();
+        stream.tracks()[0].stop();
+        shown.shutdown_all();
+        assert_eq!((host.take_ops(), on(&shown), on(&hidden)), (vec![], false, true), "one tab navigated, the other's clone records on");
+        assert!(host.camera.publish(&camera_frame()));
+        assert!(clone.video_source().unwrap().poll_capture().is_some(), "the hidden tab still gets the camera's pictures");
+        clone.stop();
+        assert_eq!((host.take_ops(), on(&hidden)), (vec![CxMediaOp::StopVideo], false));
+
+        let clone = open(&mut hidden).tracks()[0].clone_track();
+        assert_eq!((host.take_ops(), on(&hidden)), (vec![CxMediaOp::StartVideo], true));
+        drop(hidden);
+        assert_eq!(host.take_ops(), [CxMediaOp::StopVideo], "closing the tab closes the camera under a clone script still holds");
+        assert!(host.camera.publish(&camera_frame()) && clone.video_source().unwrap().poll_capture().is_none());
+    }
+
+    #[test]
+    fn aec_tap_keeps_the_full_rate_across_callbacks_without_a_lock() {
+        let input: Vec<f32> = (0..1440).map(|i| (i as f32 * 0.01).sin()).collect();
+        let pushed = |blocks: &[usize]| {
+            let ring = RenderRefRing::new();
+            let tap = AecTap::new(ring.clone());
+            let mut at = 0;
+            for &len in blocks.iter().cycle() {
+                let end = (at + len).min(input.len());
+                tap.push_render_stereo(48_000.0, &input[at..end], &input[at..end]);
+                at = end;
+                if at == input.len() { break; }
+            }
+            let mut out = vec![0.0; input.len()];
+            let n = ring.pop_into(&mut out);
+            out.truncate(n);
+            out
+        };
+        let whole = pushed(&[1440]);
+        assert_eq!(whole, input, "the full 48 kHz waveform reaches the canceller");
+        let bands = split_bands(whole[..FULL_BLOCK].try_into().unwrap());
+        assert!((bands[0][1] - (input[3] + input[4] + input[5]) / 3.0).abs() < 1e-6, "the low band averages the three input samples");
+        assert_eq!(pushed(&[1, 7, 128, 5]), whole, "the callback's block size never shows in the reference");
+    }
+
+    #[test]
+    fn speech_gain_and_noise_suppression_follow_capture_options() {
+        let mut voice = VoiceLevel::new(&AudioCaptureParams::default());
+        let mut samples = [0.0; MIC_CHUNK];
+        for _ in 0..20 { samples.fill(0.001); voice.process(&mut samples); }
+        assert!(samples[MIC_CHUNK - 1] < 0.0002);
+        for _ in 0..20 { samples.fill(0.04); voice.process(&mut samples); }
+        assert!(samples[MIC_CHUNK - 1] > 0.1);
+        samples.fill(0.99);
+        voice.process(&mut samples);
+        assert!(samples.iter().all(|v| v.abs() <= 1.0));
+    }
+
     #[test]
     fn camera_frames_pack_to_pooled_nv12_and_pick_the_ideal_format() {
         let host = host();
         let wake: Arc<dyn Fn() + Send + Sync> = Arc::new(|| {});
         let handle = host.open_video_capture(&VideoCaptureParams::default(), wake).unwrap();
         assert!(handle.poll_latest_frame().is_none(), "no frame before the camera delivers one");
-        // A 4x2 YUY2 frame with a 2-byte row pad.
-        let yuy2 = [10u8, 100, 20, 200, 30, 110, 40, 210, 0, 0, 50, 120, 60, 220, 70, 130, 80, 230, 0, 0];
-        let mut frame = CameraFrameRef::empty();
-        (frame.width, frame.height, frame.layout, frame.plane_count, frame.timestamp_ns) = (4, 2, CameraFrameLayout::YUY2, 1, 5_000);
-        frame.planes[0] = makepad_widgets::makepad_platform::video::CameraFramePlaneRef { bytes: &yuy2, row_stride: 10, pixel_stride: 2 };
-        assert!(host.camera.publish(&frame));
+        assert!(host.camera.publish(&camera_frame()));
         let got = handle.poll_latest_frame().expect("the published frame");
         assert_eq!((got.surface.width, got.surface.height, got.timestamp_us), (4, 2, 5));
         match &got.surface.backing {

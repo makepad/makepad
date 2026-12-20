@@ -145,3 +145,41 @@ fn discrete_transition_boundaries_and_infinite_keyframe_lengths() {
         Number.isFinite(start) && start > 100 && mid === start && leftAt(100) === 10
     "#), "true");
 }
+
+#[test]
+fn inheriting_child_follows_its_transitioning_parent_without_its_own_transition() {
+    let mut tab = page(r#"<!doctype html><style>
+        #p { letter-spacing: 0px; left: 0px; transition: all 100s linear; }
+        #p.to { letter-spacing: 100px; left: 100px; }
+        #c { letter-spacing: inherit; left: 0px; transition: all 100s linear; }
+        #c.to { left: 100px; }
+        </style><div id="p"><div id="c"></div></div>"#);
+    // The child inherits letter-spacing but sets `left` itself, to the same values.
+    assert_eq!(eval(&mut tab, r#"
+        const p = document.getElementById('p'), c = document.getElementById('c');
+        getComputedStyle(c).left; p.className = c.className = 'to';
+        for (const t of p.getAnimations()) { t.pause(); t.currentTime = 25000; }
+        [c.getAnimations().map(t => t.transitionProperty).join(), getComputedStyle(p).letterSpacing,
+         getComputedStyle(c).letterSpacing].join('|')
+    "#), "left|25px|25px");
+    assert_eq!(eval(&mut tab, "for (const t of p.getAnimations()) t.finish(); getComputedStyle(c).letterSpacing"), "100px");
+}
+
+#[test]
+fn computed_timing_follows_phases_iterations_and_direction() {
+    let mut tab = page(r#"<!doctype html><style>
+        @keyframes k { to { opacity: 0 } }
+        #a { animation: k 0s 100s infinite; } #b { animation: k 0s 10.5 both; }
+        #c { animation: k 100s 3.5 alternate; }
+        </style><div id="a"></div><div id="b"></div><div id="c"></div>"#);
+    assert_eq!(eval(&mut tab, r#"
+        const t = id => document.getElementById(id).getAnimations()[0];
+        const a = t('a').effect.getComputedTiming(), b = t('b');
+        const first = b.effect.getComputedTiming().currentIteration;
+        b.currentTime = -2000;
+        const c = t('c'); c.currentTime = 150000;
+        const ct = c.effect.getComputedTiming();
+        [a.endTime, a.activeDuration, a.progress, a.currentIteration, first,
+         b.effect.getComputedTiming().currentIteration, ct.currentIteration, ct.progress].join()
+    "#), "100000,0,,,10,0,1,0.5");
+}

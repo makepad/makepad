@@ -425,6 +425,12 @@ fn entities_and_c1_replacements() {
     assert_eq!(lookup_entity("nbsp"), Some("\u{A0}"), "a legacy name without semicolon");
     assert_eq!(lookup_entity("mdash"), None, "mdash needs its semicolon");
     assert_eq!(NAMED_ENTITIES.len(), 2231, "the standard's full list");
+    for &(name, value) in &NAMED_ENTITIES {
+        let chars: Vec<_> = name.chars().chain(['!']).collect();
+        let matched = makepad_web_dom::entities::match_entity_prefix(&chars);
+        assert_eq!(matched, Some((name.len(), value)), "{name}");
+        assert_eq!(makepad_web_dom::entities::match_entity_prefix_bytes(name.as_bytes()), matched);
+    }
     assert!(
         NAMED_ENTITIES.windows(2).all(|w| w[0].0.as_bytes() < w[1].0.as_bytes()),
         "the table is sorted for binary search"
@@ -600,6 +606,33 @@ fn dom_mutations_and_cycle_rejection() {
     assert_eq!(dom.serialize_children(body), "<div></div><i></i><!--y-->");
     let reused = dom.create_text("new");
     assert!([a, c, text].contains(&reused), "a freed slot is reused");
+}
+
+#[test]
+fn character_data_records_capture_each_requested_prefix_once() {
+    let (mut dom, doc) = Dom::new_document();
+    let root = dom.create_element(Namespace::Html, "html");
+    let text = dom.create_text("");
+    let comment = dom.create_comment("first");
+    dom.append_child(doc, root).unwrap();
+    dom.append_child(root, text).unwrap();
+    dom.append_child(root, comment).unwrap();
+    let (plain, old) = (ObserverId(1), ObserverId(2));
+    let init = MutationObserverInit { character_data: true, subtree: true, ..Default::default() };
+    dom.observe(plain, root, init.clone());
+    dom.observe(old, text, init.clone());
+    dom.observe(old, root, MutationObserverInit { character_data_old_value: true, ..init });
+    dom.append_character_data(text, "ø");
+    dom.append_character_data(text, "k");
+    dom.set_character_data(text, "");
+    dom.set_character_data(comment, "second");
+    dom.append_character_data(root, "no character data");
+    let records = dom.take_mutation_records(plain);
+    assert_eq!(records.len(), 4);
+    assert!(records.iter().all(|r| r.old_value.is_none() && r.kind == MutationKind::CharacterData));
+    let records = dom.take_mutation_records(old);
+    assert_eq!(records.iter().map(|r| (r.target, r.old_value.as_deref())).collect::<Vec<_>>(),
+        [(text, Some("")), (text, Some("ø")), (text, Some("øk")), (comment, Some("first"))]);
 }
 
 #[test]

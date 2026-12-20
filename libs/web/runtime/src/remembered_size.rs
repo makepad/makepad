@@ -2,7 +2,7 @@
 //! Sizes one rendering update measures for the next layout (CSS Sizing 4), taken at the
 //! ResizeObserver step, after layout:
 //! - the last remembered size (§5.2.1) of a box with `contain-intrinsic-size: auto ...`, which
-//!   sizes it while it skips its contents (`content-visibility: hidden`);
+//!   sizes it while it skips its contents (`content-visibility`, see `content_visibility.rs`);
 //! - the natural size of a responsive `<iframe>` (§7, `frame-sizing`): its child document's
 //!   content size, when that document opts in with `<meta name="responsive-embedded-sizing"
 //!   content="allow-origins=...">` in its `<head>` and the list admits the embedder's origin.
@@ -11,13 +11,13 @@
 //! size costs one more layout of the page in the same update (bounded: one pass, not a loop).
 //! Cost: one pass over the rendered elements' styles per rendering update for remembered sizes
 //! (a lookup in each box's extra properties), and one look at each active frame.
+use crate::content_visibility::{is_auto, Remembered, RememberedMap};
 use crate::js_host::WebHost;
 use crate::tree_build::{layout_id, Styles};
 use makepad_web_layout::{PaintContent, PaintableTree};
 use makepad_web_css::{ComputedStyle, ContainIntrinsicAxis, PropId};
 use makepad_web_dom::{ElementData, NodeId};
-use makepad_web_types::{Rect, Size};
-use std::collections::HashMap;
+use makepad_web_types::Size;
 
 /// The axis `frame-sizing` takes from the child document: `Some(true)` width, `Some(false)` height.
 pub(crate) fn frame_axis(style: &ComputedStyle) -> Option<bool> {
@@ -42,42 +42,20 @@ pub(crate) fn frame_natural_size(data: &ElementData, style: &ComputedStyle, natu
     size
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
-pub(crate) struct RememberedAxes {
-    pub inline: Option<f32>,
-    pub block: Option<f32>,
-    pub offscreen: bool,
-}
-
-impl RememberedAxes {
-    // Pictures stores Size. Its two slots carry logical dimensions so that changing
-    // writing-mode while contents are skipped preserves the remembered inline size.
-    fn decode(size: Size) -> Self {
-        let offscreen = size.width <= -4.0 || size.height <= -4.0;
-        let axis = |v: f32| if offscreen { (v <= -16.0).then(|| (-v - 16.0f32).max(0.0)) } else { (v >= 0.0).then_some(v) };
-        Self { inline: axis(size.width), block: axis(size.height), offscreen }
-    }
-
-    fn encode(self) -> Option<Size> {
-        let axis = |v: Option<f32>| if self.offscreen { v.map_or(-8.0, |px| -(px + 16.0)) } else { v.unwrap_or(-1.0) };
-        (self.inline.is_some() || self.block.is_some() || self.offscreen).then(|| Size::new(axis(self.inline), axis(self.block)))
-    }
-}
-
 pub(crate) fn style_uses_auto_sizing(style: &ComputedStyle) -> bool {
-    auto_axis(style, true) || auto_axis(style, false)
+    style.box_style.ext.is_some() && (auto_axis(style, true) || auto_axis(style, false))
 }
 
 fn auto_axis(style: &ComputedStyle, width: bool) -> bool {
     let bs = &style.box_style;
     matches!(bs.contain_intrinsic(width), ContainIntrinsicAxis::AutoNone | ContainIntrinsicAxis::AutoLength(_))
-        || bs.ext.as_ref().and_then(|e| e.extra(PropId::ContentVisibility)) == Some("auto")
+        || is_auto(style)
 }
 
-pub(crate) fn apply_remembered(used: &mut ComputedStyle, size: Size) {
-    let axes = RememberedAxes::decode(size);
-    let cv_auto = used.box_style.ext.as_ref().and_then(|e| e.extra(PropId::ContentVisibility)) == Some("auto");
-    if !(used.box_style.skips_contents() || cv_auto && axes.offscreen) { return; }
+/// Makes the box of an `auto` element that skips its contents `hidden`, with its remembered size.
+pub(crate) fn apply_remembered(used: &mut ComputedStyle, axes: Remembered) {
+    let skips_auto = is_auto(used) && axes.skipped != Some(false);
+    if !(used.box_style.skips_contents() || skips_auto) { return; }
     let vertical = used.inherited.writing_mode().is_vertical();
     for (width, id) in [(true, PropId::ContainIntrinsicWidth), (false, PropId::ContainIntrinsicHeight)] {
         let remembered = if width != vertical { axes.inline } else { axes.block };
@@ -85,18 +63,13 @@ pub(crate) fn apply_remembered(used: &mut ComputedStyle, size: Size) {
             used.box_style.ext.get_or_insert_with(Default::default).set_extra(id, Some(format!("{px}px")));
         }
     }
-    if cv_auto && axes.offscreen {
+    if skips_auto {
         used.box_style.ext.get_or_insert_with(Default::default).set_extra(PropId::ContentVisibility, Some("hidden".into()));
     }
 }
 
-fn observe_sizes(remembered: &mut HashMap<NodeId, Size>, styles: &Styles, tree: &PaintableTree) -> bool {
-    if !styles.has_auto_sizing && remembered.is_empty() {
-        return false;
-    }
-    let vp = Rect::new(tree.viewport_scroll.x, tree.viewport_scroll.y, tree.viewport.width, tree.viewport.height);
-    let mut changed = false;
-    for (&node, style) in &styles.elements {
+fn observe_sizes(remembered: &mut RememberedMap, styles: &Styles, tree: &PaintableTree) {
+    for (node, style) in styles.auto_sized_elements() {
         if style.box_style.ext.is_none() && !remembered.contains_key(&node) { continue; }
         let vertical = style.inherited.writing_mode().is_vertical();
         let track_inline = auto_axis(style, !vertical);
@@ -104,56 +77,29 @@ fn observe_sizes(remembered: &mut HashMap<NodeId, Size>, styles: &Styles, tree: 
         if !track_inline && !track_block && !remembered.contains_key(&node) { continue; }
         let Some(paint) = tree.find(layout_id(node)) else { continue };
         if paint.content == PaintContent::Inline { continue; }
-        let old = remembered.get(&node).copied().map(RememberedAxes::decode).unwrap_or_default();
-        let cv_auto = style.box_style.ext.as_ref().and_then(|e| e.extra(PropId::ContentVisibility)) == Some("auto");
-        let (mut x0, mut y0, mut x1, mut y1) = (
-            paint.border_box.x,
-            paint.border_box.y,
-            paint.border_box.right(),
-            paint.border_box.bottom(),
-        );
-        if cv_auto && !style.box_style.is_scroll_container() {
-            let (visual, margin) = style.box_style.overflow_clip_margin();
-            if margin > 0.0 {
-                let edge = match visual {
-                    makepad_web_css::VisualBox::ContentBox => paint.content_box,
-                    makepad_web_css::VisualBox::PaddingBox => paint.padding_box,
-                    makepad_web_css::VisualBox::BorderBox => paint.border_box,
-                };
-                x0 = x0.min(edge.x - margin);
-                y0 = y0.min(edge.y - margin);
-                x1 = x1.max(edge.right() + margin);
-                y1 = y1.max(edge.bottom() + margin);
-            }
-        }
-        let offscreen = (track_inline || track_block)
-            && !(x1 >= vp.x && x0 <= vp.right() && y1 >= vp.y && y0 <= vp.bottom());
-        changed |= cv_auto && old.offscreen != offscreen;
-        let skipping = style.box_style.skips_contents() || (cv_auto && old.offscreen);
+        let old = remembered.get(&node).copied().unwrap_or_default();
+        let skipping = style.box_style.skips_contents() || is_auto(style) && old.skipped != Some(false);
         let observe = |track: bool, old: Option<f32>, size: f32| {
             if !track { None } else if skipping { old } else { Some(size) }
         };
         let rect = paint.content_box;
-        let axes = RememberedAxes {
-            offscreen,
+        let axes = Remembered {
             inline: observe(track_inline, old.inline, if vertical { rect.height } else { rect.width }),
             block: observe(track_block, old.block, if vertical { rect.width } else { rect.height }),
+            ..old
         };
-        if let Some(size) = axes.encode() { remembered.insert(node, size); }
-        else { remembered.remove(&node); }
+        if axes == Remembered::default() { remembered.remove(&node); } else { remembered.insert(node, axes); }
     }
-    changed
 }
 
-fn retain_auto_axes(slot: &mut Size, style: &ComputedStyle) -> bool {
-    let mut axes = RememberedAxes::decode(*slot);
+fn retain_auto_axes(axes: &mut Remembered, style: &ComputedStyle) -> bool {
     let vertical = style.inherited.writing_mode().is_vertical();
     let track_inline = auto_axis(style, !vertical);
     let track_block = auto_axis(style, vertical);
     if !track_inline { axes.inline = None; }
     if !track_block { axes.block = None; }
-    axes.offscreen &= track_inline || track_block;
-    if let Some(size) = axes.encode() { *slot = size; true } else { false }
+    if !is_auto(style) { (axes.skipped, axes.told) = (None, None); }
+    *axes != Remembered::default()
 }
 
 pub(crate) fn forget_disconnected_and_non_auto(h: &mut WebHost) {
@@ -228,19 +174,16 @@ impl WebHost {
     /// when a natural size changed: the page needs one more layout.
     pub(crate) fn sync_rendered_sizes(&mut self) -> bool {
         let mut remembered = std::mem::take(&mut self.page.pictures.remembered);
-        let mut changed = observe_sizes(&mut remembered, &self.styles, &self.paint_tree);
+        observe_sizes(&mut remembered, &self.styles, &self.paint_tree);
         let active_frames: Vec<_> = self.frames.by_iframe.iter().filter_map(|(&iframe, frame)| {
             (frame.active && self.is_in_active_doc(iframe)).then_some(iframe)
         }).collect();
         for iframe in active_frames {
-            let Some(frame) = self.frames.by_iframe.get_mut(&iframe) else { continue };
-            let update = observe_sizes(&mut remembered, &frame.render.styles, &frame.render.paint_tree);
-            frame.render.dirty_layout |= update;
-            changed |= update;
+            let Some(frame) = self.frames.by_iframe.get(&iframe) else { continue };
+            observe_sizes(&mut remembered, &frame.render.styles, &frame.render.paint_tree);
         }
         self.page.pictures.remembered = remembered;
-        self.dirty.layout |= changed;
-        self.sync_responsive_frames() || changed
+        self.sync_responsive_frames()
     }
 
     pub(crate) fn sync_responsive_frames(&mut self) -> bool {
@@ -281,8 +224,6 @@ mod tests {
 
     #[test]
     fn remembered_size_per_axis_contain_size_and_disconnect_forget() {
-        let axes = RememberedAxes { offscreen: false, inline: None, block: Some(0.) };
-        assert_eq!(axes.encode().map(RememberedAxes::decode), Some(axes));
         let mut page = PageSession::with_transport(Size::new(200., 100.), Default::default(), MockTransport::default());
         let html = "<!doctype html><div id=t style='width:fit-content;contain:size;contain-intrinsic-width:auto 37px;contain-intrinsic-height:12px'><div style='width:80px;height:40px'></div></div><iframe id=f srcdoc='<div id=child style=&quot;width:42px;contain-intrinsic-width:auto 3px&quot;></div>'></iframe>";
         page.handle_command(PageCommand::LoadHtml { base_url: "about:blank".into(), html: html.into() }, &mut FixedTextMeasurer);
@@ -290,7 +231,7 @@ mod tests {
         let t = page.host.page.dom.get_element_by_id(doc, "t").expect("test target");
         page.host.sync_rendered_sizes();
         let size = page.host.page.pictures.remembered.get(&t).copied();
-        assert_eq!(size.map(RememberedAxes::decode), Some(RememberedAxes { offscreen: false, inline: Some(37.), block: None }));
+        assert_eq!(size, Some(Remembered { inline: Some(37.), ..Default::default() }));
         let eval = |page: &mut PageSession, source: &str| {
             page.handle_command(PageCommand::EvalJs { id: 1, source: source.into() }, &mut FixedTextMeasurer)
                 .into_iter().find_map(|e| match e {
@@ -304,7 +245,7 @@ mod tests {
         let child_doc = frame.doc;
         let child = page.host.page.dom.get_element_by_id(child_doc, "child").expect("child box");
         let remembered = page.host.page.pictures.remembered.get(&child).copied();
-        assert_eq!(remembered.map(RememberedAxes::decode), Some(RememberedAxes { offscreen: false, inline: Some(42.), block: None }));
+        assert_eq!(remembered, Some(Remembered { inline: Some(42.), ..Default::default() }));
         eval(&mut page, r#"var nested = f.contentDocument.createElement('iframe'); nested.id = 'nested';
             nested.srcdoc = '<div id=leaf style="contain-intrinsic-width:auto 3px"></div>';
             f.contentDocument.body.appendChild(nested); 'ok'"#);

@@ -13,18 +13,50 @@ use makepad_web_net::{
 };
 
 #[test]
+fn address_equality_matches_serialization_including_empty_components() {
+    let mut urls: Vec<_> = [
+        "about:blank", "about:blank", "about:blank#", "about:blank?",
+        "data:,a#b#c", "data:,a", "blob:https://example.org/a#b",
+        "http://127.0.0.1/", "http://0x7f.1:80/#p", "http://127.0.0.1:90/",
+        "https://[::1]/a", "https://[::1]/a?", "https://[::1]/a#",
+        "https://a:b@[::1]/a", "https://a@[::1]/a", "https://x:b@[::1]/a",
+        "file:///a", "file:///a#b", "foo:/.//a", "foo://a", "foo:/a", "foo:a",
+    ].map(|s| Url::parse(s).unwrap()).into();
+    assert!(!urls[0].origin().same_origin(&urls[1].origin()));
+    let mut encoded = urls[12].clone();
+    encoded.set_pathname("/a#b");
+    encoded.set_search("?x#y");
+    urls.push(encoded);
+    for a in &urls {
+        let text = a.to_string();
+        let bare = text.split('#').next().unwrap();
+        assert_eq!(a.without_fragment(), bare);
+        let mut stripped = a.clone();
+        stripped.set_username("");
+        stripped.set_password("");
+        stripped.set_hash("");
+        assert_eq!(a.without_credentials_and_fragment(), stripped.to_string());
+        for b in &urls {
+            let other = b.to_string();
+            assert_eq!(a == b, text == other, "{text} and {other}");
+            assert_eq!(a.eq_excluding_fragment(b), Some(bare) == other.split('#').next(), "{text} and {other}");
+        }
+    }
+}
+
+#[test]
 fn w5_url_opaque_base_resolution_and_ipv4_hex() {
     let about = Url::parse("about:blank").unwrap();
-    assert_eq!(Url::parse_with_base("", &about).unwrap().as_str(), "about:blank");
+    // An opaque-path base resolves fragment-only input and nothing else.
+    assert!(Url::parse_with_base("", &about).is_err());
     assert_eq!(Url::parse_with_base("#sec", &about).unwrap().as_str(), "about:blank#sec");
-    assert_eq!(Url::parse_with_base("?a=1", &about).unwrap().as_str(), "about:blank?a=1");
-    assert_eq!(Url::parse_with_base("?a=1#h", &about).unwrap().as_str(), "about:blank?a=1#h");
+    assert!(Url::parse_with_base("?a=1", &about).is_err());
     assert!(Url::parse_with_base("rel", &about).is_err());
 
     let data = Url::parse("data:text/plain,hello?k=v#old").unwrap();
-    assert_eq!(Url::parse_with_base("", &data).unwrap().as_str(), "data:text/plain,hello?k=v");
+    assert!(Url::parse_with_base("", &data).is_err());
     assert_eq!(Url::parse_with_base("#new", &data).unwrap().as_str(), "data:text/plain,hello?k=v#new");
-    assert_eq!(Url::parse_with_base("?x=2", &data).unwrap().as_str(), "data:text/plain,hello?x=2");
+    assert!(Url::parse_with_base("?x=2", &data).is_err());
     assert!(Url::parse_with_base("foo", &data).is_err());
 
     // Uppercase 0X hex IPv4 component and dangling-markup helper.
@@ -188,4 +220,77 @@ fn w5_form_data_multipart_and_mime_boundary_edge_cases() {
             FormDataEntry { name: "b".into(), value: FormDataValue::Text("\u{00e9}".into()) },
         ]
     );
+}
+
+#[test]
+fn percent_decoding_distinguishes_form_and_url_data() {
+    use makepad_web_net::url::{percent_decode, percent_decode_bytes, UrlSearchParams};
+    assert_eq!(percent_decode_bytes("x+%2B%ff%2%zz%"), b"x++\xff%2%zz%");
+    assert_eq!(percent_decode("%41+%2b%ff"), "A++�");
+    let form = UrlSearchParams::parse_urlencoded_bytes(b"x+%2B=%2b+%FF&y=%2%zz%");
+    assert_eq!(form.get("x +"), Some("+ �"));
+    assert_eq!(form.get("y"), Some("%2%zz%"));
+}
+
+#[test]
+fn multipart_boundary_with_preamble_and_mixed_line_endings() {
+    let source = b"preamble\n--b \t\nContent-Disposition: form-data; name=x\n\n\
+        a\r\n--b-mid\n--b \r\nContent-Disposition: form-data; name=y\r\n\r\nb\r\n--b--\t";
+    let parts = parse_form_data("multipart/form-data; boundary=b", source).unwrap();
+    assert_eq!(parts.len(), 2);
+    assert_eq!(parts[0].value, FormDataValue::Text("a\r\n--b-mid".into()));
+    assert_eq!(parts[1].value, FormDataValue::Text("b".into()));
+}
+
+#[test]
+fn mime_and_form_parameters_keep_their_distinct_whitespace_and_escape_rules() {
+    let mime = MimeType::parse("text/plain; flag; name =a; name= b ; blank=; b=\"\"; quoted=\"x;y\\").unwrap();
+    assert_eq!(mime.parameter("name"), Some(" b"));
+    assert_eq!(mime.parameter("blank"), None);
+    assert_eq!(mime.parameter("b"), Some(""));
+    assert_eq!(mime.parameter("quoted"), Some("x;y\\"));
+
+    let body = b"--x\r\nContent-Disposition: form-data; flag; name = \"a;b\"; name=c; FILENAME = \"d\\\";e\"; filename=f\r\n\r\none\r\n--x\r\nContent-Disposition: form-data; name=; filename=\"a\\\r\n\r\ntwo\r\n--x--";
+    let parts = parse_form_data("multipart/form-data;boundary=x", body).unwrap();
+    assert_eq!(parts.len(), 2);
+    for (part, name, filename, bytes) in [(&parts[0], "a;b", "d\";e", "one"), (&parts[1], "", "a", "two")] {
+        assert_eq!(part.name, name);
+        assert_eq!(part.value, FormDataValue::File {
+            filename: filename.into(), content_type: "text/plain".into(), bytes: bytes.as_bytes().to_vec(),
+        });
+    }
+}
+
+#[test]
+fn multipart_escapes_names_preserves_binary_and_always_closes() {
+    assert_eq!(serialize_multipart(&[], "z"), b"--z--\r\n");
+    let entries = [
+        FormDataEntry { name: "a\nb\"".into(), value: FormDataValue::Text("x\ry\r\nz\n".into()) },
+        FormDataEntry {
+            name: "ä".into(),
+            value: FormDataValue::File { filename: "c\n\"".into(), content_type: String::new(), bytes: vec![0, 255] },
+        },
+    ];
+    let expected = concat!(
+        "--z\r\nContent-Disposition: form-data; name=\"a%0D%0Ab%22\"\r\n\r\nx\r\ny\r\nz\r\n\r\n",
+        "--z\r\nContent-Disposition: form-data; name=\"ä\"; filename=\"c%0A%22\"\r\n",
+        "Content-Type: application/octet-stream\r\n\r\n",
+    );
+    let mut wire = expected.as_bytes().to_vec();
+    wire.extend_from_slice(b"\0\xff\r\n--z--\r\n");
+    assert_eq!(serialize_multipart(&entries, "z"), wire);
+}
+
+#[test]
+fn download_names_handle_escaped_quotes_extensions_and_repeated_parameters() {
+    use makepad_web_net::mime::disposition_filename;
+    let header = "attachment; filename=\"a;\\\"b\"";
+    assert_eq!(disposition_filename(header).as_deref(), Some("a;\"b"));
+    let header = "attachment; filename*=utf-8'en'%E2%82%AC+file; filename=plain";
+    assert_eq!(disposition_filename(header).as_deref(), Some("€+file"));
+    let header = "attachment; filename=x; filename=y; filename*=utf-8''%FF";
+    assert_eq!(disposition_filename(header).as_deref(), Some("y"));
+    let header = "attachment; filename*=iso-8859-1''cafe%E9";
+    assert_eq!(disposition_filename(header).as_deref(), Some("cafeé"));
+    assert_eq!(disposition_filename("attachment; filename=a; flag"), None);
 }

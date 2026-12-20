@@ -1,5 +1,6 @@
 use super::*;
 use crate::image_store::WebResourceStore;
+use crate::wt::{BackdropFilterData, DisplayItem, FillImageData, PushFilterData};
 use makepad_widgets::makepad_draw::cx_draw::CxDraw;
 use makepad_widgets::test_cx::{checkout_test_cx, on_test_cx};
 use wt::DisplayItem::*;
@@ -8,6 +9,7 @@ struct PaintHarness {
     cx: makepad_widgets::test_cx::PooledCx,
     pass: DrawPass,
     draws: DrawList2d,
+    event: DrawEvent,
     store: WebResourceStore,
     painter: DisplayListPainter,
     origin: Vec2d,
@@ -19,20 +21,19 @@ impl PaintHarness {
         let painter = cx.with_vm(DisplayListPainter::script_new_with_default);
         let pass = DrawPass::new(&mut cx);
         let draws = DrawList2d::new(&mut cx);
-        Self { cx, pass, draws, store: WebResourceStore::new(), painter, origin: dvec2(4., 8.) }
+        Self { cx, pass, draws, event: DrawEvent::default(), store: WebResourceStore::new(), painter, origin: dvec2(4., 8.) }
     }
 
     fn paint(&mut self, list: &wt::DisplayList, frames: usize) -> &DisplayListPainter {
         let size = dvec2(f64::from(list.viewport.width) * 2.0, f64::from(list.viewport.height) * 2.0);
         self.pass.set_size(&mut self.cx, size);
         for _ in 0..frames {
-            let event = DrawEvent::default();
-            let mut draw = CxDraw::new(&mut self.cx, &event);
+            let mut draw = CxDraw::new(&mut self.cx, &self.event);
             let mut drawing = Cx2d::new(&mut draw);
             drawing.begin_pass(&self.pass, Some(2.0));
             self.draws.begin_always(&mut drawing);
             drawing.begin_root_turtle(size, Layout::flow_down());
-            self.painter.paint(&mut drawing, self.origin, list, &self.store);
+            self.painter.paint(&mut drawing, self.origin, list, &mut self.store);
             drawing.end_pass_sized_turtle();
             self.draws.end(&mut drawing);
             drawing.end_pass(&self.pass);
@@ -43,7 +44,7 @@ impl PaintHarness {
 
 fn layer_scene() -> wt::DisplayList {
     let fill = |x: f32| FillRect { rect: wt::Rect::new(x, 20.5, 30.0, 20.0), color: wt::Color::WHITE, radii: wt::BorderRadii::ZERO };
-    let blur = PushFilter { bounds: wt::Rect::ZERO, ops: vec![wt::FilterOp::Blur(1.0)] };
+    let blur = DisplayItem::from(PushFilterData { bounds: wt::Rect::ZERO, ops: vec![wt::FilterOp::Blur(1.0)] });
     wt::DisplayList { viewport: wt::Size::new(200.0, 120.0), items: vec![
         PushOpacity(0.5), fill(10.0), blur, fill(20.0), PopFilter, PopOpacity], ..Default::default() }
 }
@@ -117,7 +118,7 @@ fn pool_texels_never_exceed_the_plan() {
         let radii = wt::BorderRadii::ZERO;
         let fill = FillRect { rect, color: wt::Color::WHITE, radii };
         let list = wt::DisplayList { viewport: wt::Size::new(10., 10.), items: vec![
-            PushOpacity(0.5), fill.clone(), BackdropFilter { rect, radii, ops: vec![wt::FilterOp::Blur(30000.)] },
+            PushOpacity(0.5), fill.clone(), DisplayItem::from(BackdropFilterData { rect, radii, ops: vec![wt::FilterOp::Blur(30000.)] }),
             fill, PopOpacity], ..Default::default() };
         // A newly painted surface exposes any allocation made for the folded group.
         harness.painter = harness.cx.with_vm(DisplayListPainter::script_new_with_default);
@@ -125,6 +126,103 @@ fn pool_texels_never_exceed_the_plan() {
         slots_fit(p);
         assert_eq!((p.stats.layer_fallbacks, p.stats.flattened_opacity), (1, 2));
         assert!(p.layers.slots.is_empty());
+    });
+}
+
+fn repaint(h: &mut PaintHarness, list: &wt::DisplayList) -> usize {
+    for slot in &h.painter.layers.slots { h.cx.passes[slot.target.pass.draw_pass_id()].paint_dirty = false; }
+    h.paint(list, 1);
+    let mut count = 0;
+    for slot in &h.painter.layers.slots {
+        let pass = slot.target.pass.draw_pass_id();
+        if slot.used != h.painter.layers.paint { continue; }
+        assert!(!h.cx.pass_attachment_is_stale(pass));
+        count += usize::from(h.cx.passes[pass].paint_dirty);
+    }
+    count
+}
+
+#[test]
+fn replacing_a_video_page_reuses_unchanged_mask_segments() {
+    on_test_cx(|| {
+        let mut h = PaintHarness::new();
+        h.event.draw_lists.push(h.draws.id());
+        let image = wt::ImageHandle(1);
+        h.store.put_image_rgba(&mut h.cx, image, 1, 1, &[255; 4]).unwrap();
+        let rect = wt::Rect::new(0., 0., 80., 45.);
+        let fill = |rect, color| FillRect { rect, color, radii: wt::BorderRadii::ZERO };
+        let mut list = wt::DisplayList { viewport: wt::Size::new(120., 96.), ..Default::default() };
+        list.items.push(DrawVideo { video: wt::VideoHandle(1), rect });
+        list.items.push(fill(rect, wt::Color::WHITE));
+        for n in 0..33 {
+            let at = wt::Rect::new((n % 11) as f32 * 10., 50. + (n / 11) as f32 * 10., 8., 8.);
+            list.items.extend([PushMask { bounds: at }, fill(at, wt::Color::WHITE),
+                MaskSource { luminance: false }, DisplayItem::DrawImage { rect: at, image }, PopMask]);
+        }
+        assert_eq!(repaint(&mut h, &list), 66);
+        list.items[1] = fill(rect, wt::Color::BLACK);
+        h.store.put_image_rgba(&mut h.cx, image, 1, 1, &[128; 4]).unwrap();
+        assert_eq!(repaint(&mut h, &list), 33, "each resource-dependent mask still paints");
+        let FillRect { color, .. } = &mut list.items[3] else { panic!() };
+        *color = wt::Color::BLACK;
+        assert_eq!(repaint(&mut h, &list), 1, "only the changed fill must redraw");
+        list.items.insert(4, list.items[3].clone());
+        assert_eq!(repaint(&mut h, &list), 1, "a second draw changes the segment");
+        list.items.remove(4);
+        assert_eq!(repaint(&mut h, &list), 1, "the multi-draw picture replaced the kept fill");
+        assert_eq!(repaint(&mut h, &list), 0);
+        h.event.redraw_all = true;
+        assert_eq!(repaint(&mut h, &list), 66, "a forced redraw reaches the retained children");
+        h.event.redraw_all = false;
+        h.origin.x += 0.125;
+        assert_eq!(repaint(&mut h, &list), 66, "subpixel placement changes coverage");
+        h.painter.layers.release_all(&mut h.cx);
+        assert_eq!(repaint(&mut h, &list), 66, "a released target has no retained picture");
+    });
+}
+
+#[test]
+fn mask_targets_track_gradient_stops_and_direct_svg_generation() {
+    on_test_cx(|| {
+        let mut h = PaintHarness::new();
+        h.event.draw_lists.push(h.draws.id());
+        let svg = wt::SvgHandle(1);
+        let rect = wt::Rect::new(0., 0., 24., 24.);
+        let gradient = wt::FillGradientData {
+            rect, tile: rect, radii: wt::BorderRadii::ZERO, pitch: wt::Size::ZERO,
+            fill: wt::GradientFill { kind: wt::GradientKind::Linear { angle_deg: 90. }, repeating: false,
+                stops: vec![wt::GradientStop { offset: 0., color: wt::Color::WHITE },
+                    wt::GradientStop { offset: 1., color: wt::Color::BLACK }] },
+        };
+        let image = FillImageData { rect, tile: rect, radii: wt::BorderRadii::ZERO, pitch: wt::Size::ZERO,
+            picture: wt::PictureRef::Svg(svg) };
+        let mut list = wt::DisplayList { viewport: wt::Size::new(64., 64.), items: vec![
+            PushMask { bounds: rect }, FillGradient(Box::new(gradient)), MaskSource { luminance: false },
+            DisplayItem::from(image), PopMask], ..Default::default() };
+        let square = "<svg width='24' height='24'><rect width='24' height='24'/></svg>";
+        h.store.put_svg(svg, square).unwrap();
+        assert_eq!(repaint(&mut h, &list), 2);
+        assert_eq!(repaint(&mut h, &list.clone()), 0);
+        let FillGradient(g) = &mut list.items[1] else { panic!() };
+        g.fill.stops[0].offset = 0.5;
+        assert_eq!(repaint(&mut h, &list), 1, "only the changed gradient");
+        h.store.put_svg(svg, "<svg width='24' height='24'><circle r='6'/></svg>").unwrap();
+        assert_eq!(repaint(&mut h, &list), 1, "new art behind the same handle");
+        let FillImage(f) = &mut list.items[3] else { panic!() };
+        f.tile.x += 1.;
+        assert_eq!(repaint(&mut h, &list), 1, "tile placement affects coverage");
+        assert_eq!(repaint(&mut h, &list), 0);
+        h.store.remove_svg(svg);
+        assert_eq!(repaint(&mut h, &list), 1);
+        assert_eq!(h.painter.missing_resources, 1);
+        h.store.put_svg(svg, square).unwrap();
+        assert_eq!(repaint(&mut h, &list), 1);
+        let FillImage(f) = &mut list.items[3] else { panic!() };
+        f.pitch.width = 24.;
+        assert_eq!(repaint(&mut h, &list), 2);
+        let debit = h.painter.stats.texels_left;
+        assert_eq!(repaint(&mut h, &list), 0, "the SVG tile and mask are kept together");
+        assert_eq!(h.painter.stats.texels_left, debit, "reuse preserves the budget for later SVGs");
     });
 }
 
@@ -177,7 +275,7 @@ fn mask_and_blend_targets_follow_their_passes() {
             "a released pool names no texture, a shared one included");
 
         h.painter = h.cx.with_vm(DisplayListPainter::script_new_with_default);
-        let tint = BackdropFilter { rect: r, radii, ops: vec![wt::FilterOp::ColorMatrix([0.; 20])] };
+        let tint = DisplayItem::from(BackdropFilterData { rect: r, radii, ops: vec![wt::FilterOp::ColorMatrix([0.; 20])] });
         list.items = vec![PushMask { bounds: r }, fill.clone(), tint.clone(), group.clone(), fill.clone(), PopGroup,
             MaskSource { luminance: true }, tint, group, fill, PopGroup, PopMask];
         let p = h.paint(&list, 2);
@@ -206,7 +304,13 @@ fn release_all_empties_and_repaint_reuses() {
         let with_new_size = sizes(harness.paint(&other, 1));
         assert_eq!(&with_new_size[..4], before.as_slice(), "live targets keep their size");
         assert_eq!(with_new_size[4..], [(4, 6)]);
-        assert_eq!(sizes(harness.paint(&list, 3)), before, "the idle trailing slot was trimmed");
+        assert_eq!(sizes(harness.paint(&list, 3)), with_new_size, "idle pictures stay while the budget fits");
+        let budget = crate::PaintStats { layer_texels: harness.painter.layers.slots[..4].iter().map(|s| {
+            let (w, h) = s.target.size();
+            u64::from(w) * u64::from(h)
+        }).sum(), ..Default::default() };
+        harness.painter.layers.trim(&mut harness.cx, &budget);
+        assert_eq!(sizes(harness.paint(&list, 1)), before, "the idle trailing slot was trimmed");
     });
 }
 
@@ -216,8 +320,8 @@ fn svg_tiles_debit_the_budget() {
         let mut harness = PaintHarness::new();
         let svg = wt::SvgHandle(1);
         harness.store.put_svg(svg, "<svg width='2' height='2'><rect width='2' height='2'/></svg>").unwrap();
-        let image = |w, h| FillImage { rect: wt::Rect::new(0., 0., 1., 1.), tile: wt::Rect::new(0., 0., w, h),
-            radii: wt::BorderRadii::all(0.25), pitch: wt::Size::new(w, h), picture: wt::PictureRef::Svg(svg) };
+        let image = |w, h| DisplayItem::from(FillImageData { rect: wt::Rect::new(0., 0., 1., 1.), tile: wt::Rect::new(0., 0., w, h),
+            radii: wt::BorderRadii::all(0.25), pitch: wt::Size::new(w, h), picture: wt::PictureRef::Svg(svg) });
         let mut list = wt::DisplayList { viewport: wt::Size::new(1., 1.), items: vec![image(2., 2.), image(2., 2.)],
             ..Default::default() };
         let p = harness.paint(&list, 1);
@@ -249,7 +353,8 @@ fn svg_tiles_debit_the_budget() {
         harness.paint(&list, 1);
         let items = &harness.cx.draw_lists[harness.draws.draw_list_id()].draw_items;
         let image = items[items.len() - 1].kind.draw_call().expect("the image SVG in the page pass");
-        assert_eq!(image.dyn_uniforms[view..view + 2], [59.35, 34.], "an image SVG is clipped to its box");
+        // The right edge, 69.35, is on the nearest device pixel (two to a unit): 69.5.
+        assert_eq!(image.dyn_uniforms[view..view + 2], [59.5, 34.], "an image SVG is clipped to its box");
         assert_eq!(image.dyn_uniforms[background + 2..background + 4], [0.; 2], "an image SVG has no background clip");
     });
 }
@@ -257,9 +362,8 @@ fn svg_tiles_debit_the_budget() {
 #[test]
 fn shape_mask_handles_empty_coverage_at_device_edges() {
     let shape = wt::ClipShape::Ellipse { center: wt::Point::ZERO, radii: wt::Size::new(2., 2.) };
-    let mask = ShapeMask { shape: &shape, transform: Affine::IDENTITY };
     for first in [(i32::MAX, 0), (0, i32::MAX), (i32::MIN, 0)] {
-        assert_eq!(shape_mask(&mask, first, (2, 2), 1.), [0; 4]);
+        assert_eq!(shape_mask(&shape, Affine::IDENTITY, first, (2, 2), 1.), [0; 4]);
     }
 }
 
@@ -271,13 +375,13 @@ fn backdrop_host_uses_root_crop_registers_reader_and_fits_budget() {
         let r = wt::Rect::new(15., 15., 20., 20.);
         let fg = FillRect { rect: r, color: wt::Color::rgba(255, 255, 255, 80), radii: wt::BorderRadii::ZERO };
         let host = PushGroup { blend: wt::BlendMode::Normal, isolate: false };
-        let blur = BackdropFilter { rect: r, radii: wt::BorderRadii::ZERO, ops: vec![wt::FilterOp::Blur(2.0)] };
-        let tint = BackdropFilter { rect: r, radii: wt::BorderRadii::ZERO, ops: vec![wt::FilterOp::ColorMatrix([0.5; 20])] };
+        let blur = DisplayItem::from(BackdropFilterData { rect: r, radii: wt::BorderRadii::ZERO, ops: vec![wt::FilterOp::Blur(2.0)] });
+        let tint = DisplayItem::from(BackdropFilterData { rect: r, radii: wt::BorderRadii::ZERO, ops: vec![wt::FilterOp::ColorMatrix([0.5; 20])] });
         let ellipse = wt::ClipShape::Ellipse { center: wt::Point::new(25., 25.), radii: wt::Size::new(10., 10.) };
 
         let cases = [
             ("opacity_blur", vec![bg.clone(), host.clone(), PushOpacity(0.5), blur.clone(), fg.clone(), PopOpacity, PopGroup]),
-            ("folded_opacity_clip_blur", vec![bg.clone(), host.clone(), PushOpacity(0.5), PushClipShape(ellipse), blur.clone(), fg.clone(), PopClip, PopOpacity, PopGroup]),
+            ("folded_opacity_clip_blur", vec![bg.clone(), host.clone(), PushOpacity(0.5), PushClipShape(Box::new(ellipse)), blur.clone(), fg.clone(), PopClip, PopOpacity, PopGroup]),
             ("blend_and_blur", vec![bg.clone(), host.clone(), PushGroup { blend: wt::BlendMode::Multiply, isolate: false }, blur, fg.clone(), PopGroup, PopGroup]),
             ("isolate_matrix_and_nested", vec![bg, host, PushGroup { blend: wt::BlendMode::Normal, isolate: true }, tint.clone(), fg, tint, PopGroup, PopGroup]),
         ];
@@ -293,5 +397,81 @@ fn backdrop_host_uses_root_crop_registers_reader_and_fits_budget() {
             assert!(allocated <= p.stats.layer_texels, "{name}: {allocated} allocated > {} funded", p.stats.layer_texels);
             assert!(p.layers.slots.iter().any(|s| s.shared.is_some()), "{name}: host surface uses shared-texture split");
         }
+    });
+}
+
+#[test]
+fn filter_reuse_tracks_canvas_generation_inner_alpha_and_child_redraws() {
+    on_test_cx(|| {
+        let mut h = PaintHarness::new();
+        let rect = wt::Rect::new(10., 10., 60., 40.);
+        let canvas = wt::CanvasHandle(7);
+        h.store.put_rgba(&mut h.cx, canvas, 1, 1, &[200; 4]);
+        let draw = DrawCanvas { canvas, rect };
+        let mut list = wt::DisplayList { viewport: wt::Size::new(100., 80.), items: vec![
+            PushOpacity(0.3), DisplayItem::push_filter(rect, vec![wt::FilterOp::Blur(2.)]),
+            draw.clone(), PushOpacity(0.4), draw, PopOpacity, PopFilter, PopOpacity,
+        ], ..Default::default() };
+        let passes = repaint(&mut h, &list);
+        assert!(passes >= 3);
+        list.items[0] = PushOpacity(0.6);
+        assert_eq!(repaint(&mut h, &list), 0);
+        assert_eq!(h.painter.draw_layer.opacity, 0.6);
+        list.items[3] = PushOpacity(0.7);
+        assert_eq!(repaint(&mut h, &list), passes, "the other canvas is below the crossfade");
+        h.store.put_rgba(&mut h.cx, canvas, 1, 1, &[0; 4]);
+        assert_eq!(repaint(&mut h, &list), passes);
+        assert_eq!(repaint(&mut h, &list), 0);
+        h.event.draw_lists.push(h.painter.layers.slots.last().unwrap().target.list.id());
+        assert_eq!(repaint(&mut h, &list), passes);
+        h.event.draw_lists.clear();
+        h.cx.record_list_when_reached(h.painter.layers.slots.last().unwrap().target.list.id());
+        assert_eq!(repaint(&mut h, &list), passes, "the pass was marked outside the draw event");
+        assert_eq!(repaint(&mut h, &list), 0);
+        h.store.remove_canvas(canvas);
+        assert_eq!(repaint(&mut h, &list), passes);
+        assert_eq!(h.painter.missing_resources, 2);
+        let image = wt::ImageHandle(7);
+        list.items[2] = DisplayItem::DrawImage { image, rect };
+        list.items[4] = FillRect { rect, color: wt::Color::BLACK, radii: wt::BorderRadii::ZERO };
+        for color in [0, 255] {
+            h.store.put_image_rgba(&mut h.cx, image, 1, 1, &[color; 4]).unwrap();
+            assert_eq!(repaint(&mut h, &list), passes);
+            assert_eq!(repaint(&mut h, &list), 0);
+        }
+        h.store.remove_image(image);
+        assert_eq!(repaint(&mut h, &list), passes);
+        assert_eq!(h.painter.missing_resources, 1);
+        for item in [DrawVideo { rect, video: wt::VideoHandle(1) },
+            EmbedSurface { rect, surface_id: wt::SurfaceId(1), clip_radii: wt::BorderRadii::ZERO }] {
+            list.items[2] = item;
+            assert_eq!(repaint(&mut h, &list), passes);
+            assert_eq!(repaint(&mut h, &list), passes, "live pictures are resolved on every draw");
+        }
+    });
+}
+
+#[test]
+fn isolated_blend_retains_its_crop_but_a_root_backdrop_always_paints() {
+    on_test_cx(|| {
+        let mut h = PaintHarness::new();
+        let rect = wt::Rect::new(1., 1., 30., 20.);
+        let radii = wt::BorderRadii::ZERO;
+        let fill = FillRect { rect, color: wt::Color::WHITE, radii };
+        let mut list = wt::DisplayList { viewport: wt::Size::new(100., 80.), items: vec![
+            PushMask { bounds: rect }, PushGroup { blend: wt::BlendMode::Normal, isolate: true },
+            fill.clone(), PushGroup { blend: wt::BlendMode::Exclusion, isolate: false }, fill.clone(),
+            PopGroup, PopGroup, MaskSource { luminance: false }, fill.clone(), PopMask,
+        ], ..Default::default() };
+        assert_eq!(repaint(&mut h, &list), 6);
+        assert_eq!(repaint(&mut h, &list), 0);
+        list.items[2] = FillRect { rect, color: wt::Color::BLACK, radii };
+        assert_eq!(repaint(&mut h, &list), 5, "a new owner changes the blend, not the mask source");
+        list.items = vec![fill, DisplayItem::from(BackdropFilterData {
+            rect, radii, ops: vec![wt::FilterOp::Blur(2.)],
+        })];
+        let passes = repaint(&mut h, &list);
+        assert!(passes > 1);
+        assert_eq!(repaint(&mut h, &list), passes);
     });
 }

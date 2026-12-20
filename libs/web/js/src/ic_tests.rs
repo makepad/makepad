@@ -1,6 +1,6 @@
 //! Unit tests for Slices 2 & 3: PrototypeEpoch, inline caches (Mono/Poly/Mega),
 //! GC weak-sweep ABA prevention, cross-realm isolation, lazy `.prototype`,
-//! flat `saved_args`/`try_stack` arenas, `> 8` native args, and register-pinned
+//! the flat `saved_args` arena, static handler tables, `> 8` native args, and register-pinned
 //! `sync_out!` stack traces.
 
 use crate::conformance::install_test262_host;
@@ -55,6 +55,237 @@ fn ic_proto_mutation_invalidates() {
         "#,
     );
     assert_eq!(out, "10,1,20,2,30,3,20,2,40,4");
+}
+
+#[test]
+fn absent_reads_guard_receiver_chain_and_weak_prototypes() {
+    let mut rt = JsRuntime::new();
+    assert_eq!(eval_str(&mut rt, r#"
+        function read(o) { return o.x; }
+        const ancestor = {}, middle = Object.create(ancestor);
+        var item = Object.create(middle);
+        read(item)
+    "#), "undefined");
+    let read = rt.get_global("read").as_obj().unwrap();
+    let func = rt.vm.closure_func(read).unwrap();
+    let item = rt.get_global("item");
+    assert_eq!(rt.vm.jit_fast_get_prop(func, 0, item), Some(JsValue::UNDEFINED));
+    let proto = rt.vm.heap.obj(item.as_obj().unwrap()).proto().unwrap();
+    rt.vm.heap.ic_site_mut(func, 0).sweep(&|_| true, &|id| id != proto);
+    assert_eq!(rt.vm.jit_fast_get_prop(func, 0, item), None);
+    assert_eq!(eval_str(&mut rt, r#"
+        const seen = [read(item)];
+        ancestor.x = 1;
+        seen.push(read(item));
+        delete ancestor.x;
+        seen.push(read(item));
+        Object.defineProperty(middle, "x", {get() { return this.y; }});
+        item.y = 2;
+        seen.push(read(item));
+        Object.setPrototypeOf(item, null);
+        seen.push(read(item));
+        Object.setPrototypeOf(item, { x: 7 });
+        seen.push(read(item));
+        item.x = 3;
+        seen.push(read(item));
+        seen.join()
+    "#), ",1,,2,,7,3");
+}
+
+#[test]
+fn missing_optional_field_preserves_the_present_field_prediction() {
+    let mut rt = JsRuntime::new();
+    assert_eq!(eval_str(&mut rt, r#"
+        function read(o) { return o.x; }
+        const empty = { tag: 0 }, full = { x: 7 };
+        [read(empty), read(full), read(empty), read(full)].join()
+    "#), ",7,,7");
+    let read = rt.get_global("read").as_obj().unwrap();
+    let func = rt.vm.closure_func(read).unwrap();
+    assert!(matches!(rt.vm.heap.ic_site(func, 0), IcSite::OwnData { .. }));
+}
+
+#[test]
+fn mixed_optional_fields_reuse_guarded_absences_without_displacing_data() {
+    let mut rt = JsRuntime::new();
+    assert_eq!(eval_str(&mut rt, r#"
+        function shared(o) { return o.x; }
+        for (let i = 0; i < 10; ++i) shared({["field" + i]: i, x: i});
+        function read(o) { return o.optional; }
+        const base = {}, a = Object.create(base), b = Object.create(base);
+        b.tag = 1;
+        const full = { optional: 9 };
+        [read(full), read(a), read(b), read(full)].join()
+    "#), "9,,,9");
+    let read = rt.get_global("read").as_obj().unwrap();
+    let func = rt.vm.closure_func(read).unwrap();
+    let a = rt.get_global("a");
+    let b = rt.get_global("b");
+    let field = rt.vm.atoms.lookup("optional").unwrap();
+    assert!(matches!(rt.vm.heap.ic_site(func, 0), IcSite::OwnData { .. }));
+    for obj in [a, b] {
+        assert_eq!(rt.vm.jit_fast_get_prop(func, 0, obj), Some(JsValue::UNDEFINED));
+    }
+    rt.vm.mega_cache.sweep(&|_| true, &|_| true, &|key| key != field);
+    assert_eq!(rt.vm.jit_fast_get_prop(func, 0, a), None);
+    assert_eq!(eval_str(&mut rt, r#"
+        const seen = [read(a), read(b)];
+        a.optional = 1;
+        Object.defineProperty(base, "optional", {get() { return this.tag + 1; }});
+        seen.push(read(a), read(b), read(full));
+        Object.setPrototypeOf(b, new Proxy({}, {get() {return 7;}}));
+        seen.push(read(b));
+        seen.join()
+    "#), ",,1,2,9,7");
+}
+
+#[test]
+fn absent_reads_do_not_hide_exotic_or_dictionary_properties() {
+    let mut rt = JsRuntime::new();
+    assert_eq!(eval_str(&mut rt, r#"
+        function read(o) { return o.x; }
+        function first(o) { return o[0]; }
+        function lengthOf(o) { return o.length; }
+        let hits = 0;
+        const proxy = new Proxy({}, {get() { return ++hits; }});
+        const node = Object.create(proxy);
+        const dict = {};
+        for (let i = 0; i < 300; i++) dict['k'+i] = i;
+        const array = [];
+        const plain = Object.create(Array.prototype);
+        const seen = [read({}), read(node), read(node), read(dict), first(plain), first(array)];
+        dict.x = 3;
+        array[0] = 4;
+        seen.push(read(dict), first(array), lengthOf(plain), lengthOf(array));
+        const view = new Uint8Array([5]);
+        seen.push(first(Object.create(Object.getPrototypeOf(view))), first(view));
+        let deep = { x: 6 };
+        for (let i = 0; i < 80; i++) deep = Object.create(deep);
+        seen.push(read(deep));
+        seen.join()
+    "#), ",1,2,,,,3,4,0,1,,5,6");
+}
+
+#[test]
+fn proxy_non_proto_preserves_array_and_json_fast_paths() {
+    let mut rt = JsRuntime::new();
+    let a = rt.eval("const proxy = new Proxy({}, {}); const a = []; a", "proxy.js").unwrap().as_obj().unwrap();
+    assert!(rt.vm.has_proxies && !rt.vm.has_proxy_proto);
+    assert!(rt.vm.array_push_dense(a, JsValue::from_i32(1)));
+    assert!(rt.vm.json_fast_protos_clean());
+    assert_eq!(eval_str(&mut rt, r#"
+        const receiver = new Proxy({}, {get(t, k) { if (k === "toJSON") return () => 42; }});
+        JSON.stringify([a, receiver])
+    "#), "[[1],42]");
+    assert!(!rt.vm.has_proxy_proto);
+    rt.eval("Object.setPrototypeOf({}, proxy)", "proxy.js").unwrap();
+    assert!(rt.vm.has_proxy_proto);
+    assert!(!rt.vm.dense_append_ok(a));
+    assert!(!rt.vm.json_fast_protos_clean());
+
+    let mut rt = JsRuntime::new();
+    rt.eval("Object.create(new Proxy({}, {}))", "proxy.js").unwrap();
+    assert!(rt.vm.has_proxy_proto);
+}
+
+#[test]
+fn dense_writes_recheck_prototypes_and_descriptors() {
+    let mut rt = JsRuntime::new();
+    let a = rt.eval(r#"
+        Object.create(new Proxy({}, {}));
+        Object.defineProperty({}, 1, { value: 9 });
+        const a = [];
+        let seen = '';
+        a
+    "#, "index.js").unwrap().as_obj().unwrap();
+    assert!(rt.vm.has_proxy_proto && rt.vm.index_guards);
+    assert!(!rt.vm.dense_append_ok(a));
+    assert!(rt.vm.array_push_dense(a, JsValue::from_i32(1)));
+    assert_eq!(eval_str(&mut rt, r#"
+        Object.defineProperty(Array.prototype, 1, {
+            set(v) { if (this === a) seen += v; }, configurable: true
+        });
+        a[1] = 2;
+        seen + '/' + a.length
+    "#), "2/1");
+    assert!(!rt.vm.array_push_dense(a, JsValue::from_i32(3)));
+    assert_eq!(eval_str(&mut rt, "a.push(4); seen + '/' + a.length"), "24/2");
+    rt.eval("delete Array.prototype[1]; a[1] = 4", "index.js").unwrap();
+    assert!(rt.vm.array_push_dense(a, JsValue::from_i32(5)));
+    assert_eq!(eval_str(&mut rt, r#"
+        Object.defineProperty(Object.prototype, 3, { value: 7, configurable: true });
+        let caught = false;
+        try { a.push(6) } catch (e) { caught = e instanceof TypeError }
+        caught + '/' + a.length + '/' + a[3]
+    "#), "true/3/7");
+    rt.eval("delete Object.prototype[3]", "index.js").unwrap();
+    assert!(rt.vm.array_push_dense(a, JsValue::from_i32(8)));
+    assert_eq!(eval_str(&mut rt, r#"
+        Object.setPrototypeOf(Array.prototype, new Proxy(Object.prototype, {
+            set(t, k, v, r) { if (r === a) seen += k + ':' + v; return true; }
+        }));
+        a[4] = 9;
+        seen + '/' + a.length
+    "#), "244:9/4");
+    assert!(!rt.vm.array_push_dense(a, JsValue::from_i32(10)));
+}
+
+#[test]
+fn dense_writes_observe_partial_push_and_inherited_integer_indexed_set() {
+    let mut rt = JsRuntime::new();
+    assert_eq!(eval_str(&mut rt, r#"
+        const a = [];
+        Object.setPrototypeOf(a, new Uint8Array(0));
+        a[0] = 7;
+        const initial = a.length;
+        Array.prototype.push.call(a, 8, 9);
+        initial + '/' + a.length + '/' + Object.hasOwn(a, 0) + '/' + Object.hasOwn(a, 1)
+    "#), "0/2/false/false");
+    assert_eq!(eval_str(&mut rt, r#"
+        const b = [];
+        Object.defineProperty(Array.prototype, 1, { value: 7, configurable: true });
+        let caught = false;
+        try { b.push(8, 9) } catch (e) { caught = e instanceof TypeError }
+        caught + '/' + b.length + '/' + b[0] + '/' + Object.hasOwn(b, 1)
+    "#), "true/1/8/false");
+}
+
+#[test]
+fn dictionary_indices_remain_in_slots_after_dense_mutations() {
+    let mut rt = JsRuntime::new();
+    assert_eq!(eval_str(&mut rt, r#"
+        function replace(a) {
+            Object.defineProperty(a, 0, {value: 42, writable: false});
+            a[0] = 17;
+            const d = Object.getOwnPropertyDescriptor(a, 0);
+            const ok = a[0] === 42 && !d.writable && d.value === 42 &&
+                Object.keys(a).filter(k => k === '0').length === 1;
+            return ok && delete a[0] && !(0 in a);
+        }
+        const cases = [a => a.push(9), a => a.unshift(9), a => a.splice(0, 0, 9)];
+        const results = cases.map(insert => {
+            const a = [1];
+            Object.defineProperty(a, 0, {enumerable: false});
+            a.length = 0;
+            insert(a);
+            return a.length === 1 && a[0] === 9 && replace(a);
+        });
+        const large = [1, , 3];
+        for (let i = 0; i < 300; ++i) large['k' + i] = i;
+        results.push(large.k299 === 299 && !(1 in large) && large[2] === 3 && replace(large));
+        results.join()
+    "#), "true,true,true,true");
+}
+
+#[test]
+fn second_pushed_value_retains_a_young_object() {
+    let mut rt = JsRuntime::new();
+    rt.eval("const a = [0];", "push.js").unwrap();
+    rt.vm.heap.stress_minor_gc(true);
+    rt.collect_garbage(None);
+    assert_eq!(eval_str(&mut rt, "a.push(1, {value: 42})"), "3");
+    rt.collect_garbage(None);
+    assert_eq!(eval_str(&mut rt, "a[2].value"), "42");
 }
 
 #[test]
@@ -171,6 +402,86 @@ fn ic_proto_setter_blocks_add_transition() {
 }
 
 #[test]
+fn inherited_data_transition_observes_descriptor_changes() {
+    let mut rt = JsRuntime::new();
+    let out = eval_str(&mut rt, r#"
+        function Item(x) { "use strict"; this.value = x; }
+        Item.prototype.value = 0;
+        var a = new Item(1), b = new Item(2);
+        [a.value, b.value, Item.prototype.value].join(",");
+    "#);
+    assert_eq!(out, "1,2,0");
+    let instance = rt.get_global("b").as_obj().unwrap();
+    let item_proto = rt.vm.object_proto(instance).unwrap();
+    assert!(rt.vm.heap.ic_tables.iter().flatten().any(|site| matches!(site,
+        IcSite::SetTransitionAdd { receiver_proto, .. }
+            if *receiver_proto == item_proto
+    )));
+    let out = eval_str(&mut rt, r#"
+        var result = [];
+        Object.defineProperty(Item.prototype, "value", {set(x) { result.push(x); }});
+        result.push(Object.hasOwn(new Item(3), "value"));
+        Object.defineProperty(Item.prototype, "value", {value: 4, writable: true});
+        result.push(new Item(5).value);
+        Object.freeze(Item.prototype);
+        try { new Item(6); } catch (e) { result.push(e instanceof TypeError); }
+        result.join(",");
+    "#);
+    assert_eq!(out, "3,false,5,true");
+}
+
+#[test]
+fn instanceof_checks_current_constructor_and_hooks() {
+    let mut rt = JsRuntime::new();
+    let out = eval_str(&mut rt, r#"
+        function C() {}
+        function test(x) { return x instanceof C; }
+        const obj = new C();
+        const results = [test(obj), test(3), test(Object.create(obj))];
+        C.prototype = {};
+        results.push(test(obj), test(new C()));
+        C.prototype = 0;
+        try { test(obj); } catch (e) { results.push(e instanceof TypeError); }
+        Object.setPrototypeOf(C, {[Symbol.hasInstance](x) { return x === 9; }});
+        results.push(test(9), test(obj));
+        Object.defineProperty(C, Symbol.hasInstance, {value: () => true});
+        results.push(test(obj));
+        results.join(",");
+    "#);
+    assert_eq!(out, "true,false,true,false,true,true,true,false,true");
+}
+
+#[test]
+fn instanceof_walks_classes_and_native_constructors_until_a_hook() {
+    let mut rt = JsRuntime::new();
+    rt.eval(r#"
+        var Base = class { static key() {} };
+        var Derived = class extends Base {};
+        var item = new Derived(), array = [];
+    "#, "classes.js").unwrap();
+    let item = rt.get_global("item");
+    let base = rt.get_global("Base");
+    let derived = rt.get_global("Derived");
+    let array = rt.get_global("array");
+    let native = rt.get_global("Array");
+    rt.vm.charge_atoms();
+    let mut fuel = 10;
+    assert_eq!(rt.vm.plain_instance_of(item, derived, &mut fuel), Some(true));
+    assert_eq!(rt.vm.plain_instance_of(item, base, &mut fuel), Some(true));
+    assert_eq!(rt.vm.plain_instance_of(array, native, &mut fuel), Some(true));
+    assert_eq!(fuel, 6);
+    assert_eq!(eval_str(&mut rt, r#"
+        let hits = 0;
+        Object.defineProperty(Base, Symbol.hasInstance, {
+            get() { ++hits; return function(v) { return this === Derived && v === 3; } }
+        });
+        [item instanceof Derived, 3 instanceof Derived, hits].join()
+    "#), "false,true,2");
+    assert_eq!(rt.vm.plain_instance_of(item, derived, &mut fuel), None);
+    assert_eq!(fuel, 6);
+}
+
+#[test]
 fn ic_poly4_and_megamorphic() {
     let mut rt = JsRuntime::new();
     let sum4 = eval_num(
@@ -230,6 +541,247 @@ fn ic_poly4_and_megamorphic() {
 }
 
 #[test]
+fn megamorphic_inherited_slots_distinguish_receiver_prototypes() {
+    let mut rt = JsRuntime::new();
+    let total = eval_num(&mut rt, r#"
+        const receivers = [], parents = [];
+        function read(o) { return o.x; }
+        for (let i = 0; i < 8; ++i) {
+            const parent = {x:i+1};
+            parents.push(parent);
+            receivers.push(Object.create(Object.create(parent)));
+        }
+        var a = receivers[0], b = receivers[1];
+        let total = 0;
+        for (let j = 0; j < 80; ++j) total += read(receivers[j & 7]);
+        total
+    "#);
+    assert_eq!(total, 360.0);
+    let read = rt.get_global("read").as_obj().unwrap();
+    let func = rt.vm.closure_func(read).unwrap();
+    assert!(matches!(rt.vm.heap.ic_site(func, 0), IcSite::Megamorphic));
+    let (a, b) = (rt.get_global("a"), rt.get_global("b"));
+    assert_eq!(rt.vm.jit_fast_get_prop(func, 0, a), Some(JsValue::from_i32(1)));
+    assert_eq!(rt.vm.jit_fast_get_prop(func, 0, b), Some(JsValue::from_i32(2)));
+    // A surviving grandparent must not keep an intermediate guard alive.
+    let middle = rt.vm.heap.obj(a.as_obj().unwrap()).proto().unwrap();
+    rt.vm.mega_cache.sweep(&|_| true, &|id| id != middle, &|_| true);
+    assert_eq!(rt.vm.jit_fast_get_prop(func, 0, a), None);
+    assert_eq!(rt.vm.jit_fast_get_prop(func, 0, b), Some(JsValue::from_i32(2)));
+    let out = eval_str(&mut rt, r#"
+        Object.setPrototypeOf(a, parents[4]);
+        let hits = 0;
+        Object.defineProperty(parents[1], "x", {get() { ++hits; return 42; }});
+        [read(a), read(b), hits].join(",")
+    "#);
+    assert_eq!(out, "5,42,1");
+}
+
+#[test]
+fn native_accessor_ic_keeps_receiver_and_callback_live() {
+    let mut rt = JsRuntime::new();
+    let class = rt.register_host_class(crate::HostClassDef { name: "Node".into() });
+    let proto = rt.vm.new_object();
+    let atom = rt.vm.atoms.intern("value");
+    let getter = rt.register_native_fn("get value", 0, |cx, receiver, args| {
+        assert!(args.is_empty());
+        cx.collect_garbage();
+        let (_, value) = cx.vm.host_data(receiver.as_obj().unwrap()).unwrap();
+        Ok(JsValue::number(value as f64))
+    });
+    let setter = rt.register_native_fn("set value", 1, |cx, receiver, args| {
+        let v = args[0].as_int().unwrap();
+        if v == 9 { cx.collect_garbage(); }
+        assert!(cx.vm.set_host_data_id(receiver.as_obj().unwrap(), v as u64));
+        Ok(JsValue::UNDEFINED)
+    });
+    rt.vm.define_accessor(proto, atom, getter, true, crate::PropFlags::HIDDEN);
+    rt.vm.define_accessor(proto, atom, setter, false, crate::PropFlags::HIDDEN);
+    for name in ["a", "b"] {
+        let node = rt.create_host_object(class, 0, Some(proto));
+        rt.set_global(name, JsValue::from_obj(node));
+    }
+    let out = eval_str(&mut rt, r#"
+        function read(o) { return o.value; }
+        function write(o, v) { o.value = v; }
+        write(a, 2); write(b, 9);
+        [read(a), read(b), read(a)].join(",");
+    "#);
+    assert_eq!(out, "2,9,2");
+    let read = rt.get_global("read").as_obj().unwrap();
+    let write = rt.get_global("write").as_obj().unwrap();
+    let read = rt.vm.closure_func(read).unwrap();
+    let write = rt.vm.closure_func(write).unwrap();
+    let IcSite::ProtoGetter { holder, holder_slot, .. } = *rt.vm.heap.ic_site(read, 0) else { panic!("getter") };
+    assert_eq!(holder, proto);
+    assert!(matches!(rt.vm.heap.ic_site(write, 0), IcSite::ProtoSetter { holder: h, holder_slot: i, .. }
+        if *h == proto && *i == holder_slot));
+    let id = rt.vm.heap.obj(proto).get_slot_raw(holder_slot as usize).as_accessor().unwrap();
+    let pair = rt.vm.heap.accessor(id);
+    assert_eq!((pair.get, pair.set), (Some(getter), Some(setter)));
+    let replacement = rt.register_native_fn("replacement", 0, |_, _, _| Ok(JsValue::from_i32(77)));
+    rt.vm.heap.set_accessor(id, crate::gc::AccessorPair { get: Some(replacement), set: None });
+    assert_eq!(eval_num(&mut rt, "write(a, 15); read(a)"), 77.0);
+    let node = rt.get_global("a").as_obj().unwrap();
+    assert_eq!(rt.vm.host_data(node).unwrap().1, 2);
+    assert!(rt.vm.temp_roots.is_empty());
+}
+
+#[test]
+fn nested_cached_getters_preserve_caller_registers_and_unwind() {
+    let mut rt = JsRuntime::with_budget(JsBudget {
+        max_call_depth: 512,
+        max_native_stack_bytes: 384 << 10,
+        ..JsBudget::default()
+    });
+    let result = eval_str(&mut rt, r#"
+        const node = {
+            left: 0, fail: false,
+            get depth() {
+                if (this.left-- > 0) return 1 + this.depth;
+                if (this.fail) throw 17;
+                return 0;
+            }
+        };
+        function read(n, fail) {
+            node.left = n;
+            node.fail = fail;
+            const keep = { value: 10 };
+            try { return 1 + node.depth + keep.value; }
+            catch (e) { return e instanceof RangeError ? "limit" : keep.value + e; }
+        }
+        [read(2, false), read(400, false), read(10, true), read(600, false), read(3, false)].join()
+    "#);
+    assert_eq!(result, "13,411,27,limit,14");
+}
+
+#[test]
+fn accessor_ic_handles_six_shapes_then_mega_and_redefinition() {
+    let mut rt = JsRuntime::new();
+    let sum = eval_num(&mut rt, r#"
+        function read(o) { return o.x; }
+        function write(o, v) { "use strict"; o.x = v; }
+        const nodes = [], proto = { get x() { return this.y; }, set x(v) { this.y = v; } };
+        for (let i = 0; i < 8; ++i) {
+            const node = Object.create(proto);
+            node.y = 0; node["field" + i] = 1;
+            nodes.push(node);
+        }
+        let sum = 0;
+        for (let i = 0; i < 12; ++i) {
+            const node = nodes[i % 6];
+            write(node, i);
+            sum += read(node);
+        }
+        sum
+    "#);
+    assert_eq!(sum, 66.0);
+    let read = rt.get_global("read").as_obj().unwrap();
+    let write = rt.get_global("write").as_obj().unwrap();
+    let read = rt.vm.closure_func(read).unwrap();
+    let write = rt.vm.closure_func(write).unwrap();
+    for func in [read, write] {
+        assert!(matches!(rt.vm.heap.ic_site(func, 0), IcSite::Poly { len: 6, .. }));
+    }
+    let out = eval_str(&mut rt, r#"
+        for (let i = 0; i < 24; ++i) {
+            const node = nodes[i % 8];
+            write(node, i);
+            if (read(node) !== i) throw "wrong receiver";
+        }
+        var last = nodes[7];
+        String(read(last))
+    "#);
+    assert_eq!(out, "23");
+    let last = rt.get_global("last").as_obj().unwrap();
+    let x = rt.vm.atoms.intern("x");
+    let obj = rt.vm.heap.obj(last);
+    assert!(matches!(rt.vm.mega_cache.ic_entry(obj, x, false), Some(IcSite::ProtoGetter { .. })));
+    assert!(matches!(rt.vm.mega_cache.ic_entry(obj, x, true), Some(IcSite::ProtoSetter { .. })));
+    let out = eval_str(&mut rt, r#"
+        Object.defineProperty(proto, "x", {
+            get() { return this.y + 1; }, set(v) { this.y = v * 2; }
+        });
+        write(last, 5);
+        let seen = [read(last)];
+        Object.setPrototypeOf(last, {get x() { throw 43; }});
+        try { read(last); } catch (e) { seen.push(e); }
+        try { write(last, 6); } catch (e) { seen.push(e instanceof TypeError); }
+        const a = {get x() { return 7; }}, b = {get x() { return 8; }};
+        seen.push(read(a), read(b));
+        Object.defineProperty(a, "x", {get() { return 9; }});
+        seen.push(read(a));
+        seen.join(",")
+    "#);
+    assert_eq!(out, "11,43,true,7,8,9");
+}
+
+#[test]
+fn detached_realm_accessor_entries_are_weak() {
+    let mut rt = JsRuntime::new();
+    let (realm, global) = rt.vm.create_realm_id();
+    rt.vm.switch_realm(realm);
+    let node = rt.eval(r#"
+        let state = 0;
+        Object.create({get x() { return state; }, set x(v) { state = v + 1; }})
+    "#, "child.js").unwrap();
+    rt.vm.switch_realm(crate::RealmId(0));
+    rt.set_global("node", node);
+    assert_eq!(eval_num(&mut rt, r#"
+        let state = 100;
+        function read(o) { return o.x; }
+        function write(o, v) { o.x = v; }
+        write(node, 1); read(node);
+    "#), 2.0);
+    let read = rt.get_global("read").as_obj().unwrap();
+    let write = rt.get_global("write").as_obj().unwrap();
+    let read = rt.vm.closure_func(read).unwrap();
+    let write = rt.vm.closure_func(write).unwrap();
+    assert!(matches!(rt.vm.heap.ic_site(read, 0), IcSite::ProtoGetter { .. }));
+    assert!(matches!(rt.vm.heap.ic_site(write, 0), IcSite::ProtoSetter { .. }));
+    assert!(rt.drop_realm(realm));
+    rt.collect_garbage(None);
+    assert_eq!(eval_num(&mut rt, "write(node, 4); read(node) + state"), 105.0);
+    rt.set_global("node", JsValue::UNDEFINED);
+    rt.collect_garbage(None);
+    assert!(!rt.vm.heap.is_live_obj(global));
+    for func in [read, write] {
+        assert!(matches!(rt.vm.heap.ic_site(func, 0), IcSite::Empty));
+    }
+}
+
+#[test]
+fn mega_transition_checks_new_shape_and_inherited_setters() {
+    let mut rt = JsRuntime::new();
+    eval_str(&mut rt, r#"
+        const proto = {};
+        function add(o, v) { o.x = v; }
+        function make(i) {
+            const node = Object.create(proto);
+            node["field" + i] = 0;
+            return node;
+        }
+        for (let i = 0; i < 16; ++i) add(make(i % 8), i);
+        var a = make(7), b = make(7);
+    "#);
+    let add = rt.get_global("add").as_obj().unwrap();
+    let func = rt.vm.closure_func(add).unwrap();
+    assert!(matches!(rt.vm.heap.ic_site(func, 0), IcSite::Megamorphic));
+    let (a, b) = (rt.get_global("a"), rt.get_global("b"));
+    assert!(rt.vm.jit_fast_set_prop(func, 0, a, JsValue::from_i32(42)));
+    let target = rt.vm.heap.obj(a.as_obj().unwrap()).shape();
+    rt.vm.mega_cache.sweep(&|s| s != target, &|_| true, &|_| true);
+    assert!(!rt.vm.jit_fast_set_prop(func, 0, b, JsValue::from_i32(5)));
+    let out = eval_str(&mut rt, r#"
+        add(make(7), 99);
+        Object.defineProperty(proto, "x", {set(v) { this.y = v; }});
+        add(b, 6);
+        [a.x, Object.hasOwn(b, "x"), b.y].join(",");
+    "#);
+    assert_eq!(out, "42,false,6");
+}
+
+#[test]
 fn ic_gc_shape_reuse_no_aba() {
     let mut rt = JsRuntime::new();
     eval_str(
@@ -286,6 +838,122 @@ fn ic_gc_shape_reuse_no_aba() {
         "#,
     );
     assert_eq!(out2, "660");
+}
+
+#[test]
+fn dictionary_reads_recheck_the_key_and_kind_after_in_place_edits() {
+    let mut rt = JsRuntime::new();
+    assert_eq!(eval_num(&mut rt, r#"
+        var dict = { first: 0, cachedMember: 42 };
+        for (let i = 0; i < 300; ++i) dict["item" + i] = i;
+        dict.other = 13;
+        function read(o) { return o.cachedMember; }
+        function last(o) { return o.other; }
+        last(dict);
+        read(dict)
+    "#), 42.);
+    let f = rt.get_global("read").as_obj().unwrap();
+    let func = rt.vm.closure_func(f).unwrap();
+    assert!(matches!(rt.vm.heap.ic_site(func, 0), IcSite::DictionaryData { slot: 1, .. }));
+    let f = rt.get_global("last").as_obj().unwrap();
+    let func = rt.vm.closure_func(f).unwrap();
+    assert!(matches!(rt.vm.heap.ic_site(func, 0), IcSite::DictionaryData { slot: 302, .. }));
+    rt.collect_garbage(None);
+    assert_eq!(eval_str(&mut rt, r#"
+        let seen = [read(dict), read({ first: 0, unrelated: 99 }),
+            read({ first: 0, get cachedMember() { return this.first + 3; } })];
+        dict.cachedMember++;
+        seen.push(read(dict));
+        delete dict.first;
+        seen.push(read(dict));
+        Object.defineProperty(dict, "cachedMember", { get() { return ++this.other; }, configurable: true });
+        seen.push(read(dict), read(dict));
+        delete dict.cachedMember;
+        Object.setPrototypeOf(dict, {cachedMember: 7});
+        seen.push(read(dict));
+        Object.defineProperty(dict, "cachedMember", {value: 8, configurable: true});
+        seen.push(read(dict), read(new Proxy(dict, {get: () => 17})), last(dict));
+        seen.join()
+    "#), "42,,3,43,43,14,15,7,8,17,15");
+}
+
+#[test]
+fn dictionary_prototype_caches_the_holder_and_tracks_slot_changes() {
+    let mut rt = JsRuntime::new();
+    assert_eq!(eval_num(&mut rt, r#"
+        var proto = { first: 0 };
+        for (let i = 0; i < 300; ++i) proto["key" + i] = i;
+        proto.saved = 5;
+        proto.last = 99;
+        var receiver = Object.create(proto);
+        function read(o) { return o.saved; }
+        read(receiver);
+    "#), 5.);
+    let f = rt.get_global("read").as_obj().unwrap();
+    let func = rt.vm.closure_func(f).unwrap();
+    let holder = rt.get_global("proto").as_obj().unwrap();
+    assert!(rt.vm.heap.shapes.is_dictionary(rt.vm.heap.obj(holder).shape()));
+    assert!(matches!(rt.vm.heap.ic_site(func, 0), IcSite::ProtoData { holder: h, .. } if *h == holder));
+    rt.collect_garbage(None);
+    assert!(matches!(rt.vm.heap.ic_site(func, 0), IcSite::ProtoData { holder: h, holder_slot, .. }
+        if *h == holder && *holder_slot > 255));
+    assert_eq!(eval_str(&mut rt, r#"
+        let seen = [];
+        proto.saved = 6;
+        seen.push(read(receiver));
+        delete proto.first;
+        seen.push(read(receiver));
+        Object.defineProperty(proto, "saved", { get() { return this.last + 1; }, configurable: true });
+        seen.push(read(receiver), read(receiver));
+        delete proto.saved;
+        seen.push(read(receiver));
+        Object.setPrototypeOf(receiver, { saved: 8 });
+        seen.push(read(receiver));
+        seen.join(",");
+    "#), "6,6,100,100,,8");
+}
+
+#[test]
+fn dictionary_global_rechecks_slot_and_descriptor() {
+    let mut rt = JsRuntime::new();
+    rt.vm.to_dictionary(rt.vm.global);
+    let initial = eval_num(&mut rt, r#"
+        function read() { return saved; }
+        function write(v) { saved = v; }
+        function writeStrict(v) { "use strict"; saved = v; }
+        globalThis.first = 0;
+        globalThis.saved = 1;
+        globalThis.last = 99;
+        write(2);
+        read();
+    "#);
+    assert_eq!(initial, 2.0);
+    for name in ["read", "write"] {
+        let f = rt.get_global(name).as_obj().unwrap();
+        let func = rt.vm.closure_func(f).unwrap();
+        let site = rt.vm.heap.ic_site(func, 0);
+        assert!(matches!(site, IcSite::GlobalSlot { .. }), "{name} must populate its cache");
+    }
+
+    let out = eval_str(&mut rt, r#"
+        delete globalThis.first;
+        var seen = [read()];
+        write(3);
+        seen.push(read(), last);
+        Object.defineProperty(globalThis, "saved", {writable: false});
+        write(4);
+        try { writeStrict(4); } catch (e) { seen.push(e instanceof TypeError); }
+        seen.push(read());
+        Object.defineProperty(globalThis, "saved", {
+            get() { return 7; }, set(x) { seen.push(x); }
+        });
+        write(5);
+        seen.push(read());
+        delete globalThis.saved;
+        try { read(); } catch (e) { seen.push(e instanceof ReferenceError); }
+        seen.join(",");
+    "#);
+    assert_eq!(out, "2,3,99,true,3,5,7,true");
 }
 
 #[test]
@@ -380,10 +1048,54 @@ fn lazy_fn_prototype_identity_and_freeze() {
         const arrow = () => 1;
         const ok7 = !("prototype" in arrow) && arrow.prototype === undefined;
 
-        [id1, ok2, ok3, ok4, ok5, ok6, ok7].join(",");
+        // The same lookup site sees lazy slots in constructors sharing a shape.
+        function read(x) { return x.prototype; }
+        function A() {}
+        function B() {}
+        function C() {}
+        const a = read(A), b = read(B);
+        const ordinary = read({prototype: 17});
+        const c = read(C);
+        const distinct = a.constructor === A && b.constructor === B && c.constructor === C
+            && a !== b && b !== c && a !== c && read(A) === a && ordinary === 17;
+
+        [id1, ok2, ok3, ok4, ok5, ok6, ok7, distinct].join(",");
         "#,
     );
-    assert_eq!(out, "true,true,true,true,true,true,true");
+    assert_eq!(out, "true,true,true,true,true,true,true,true");
+}
+
+#[test]
+fn sloppy_fn_arguments_zero_copy_and_mutated_param() {
+    let mut rt = JsRuntime::new();
+    rt.set_stress_gc(true);
+    let inspect = rt.register_native_fn("inspect", 0, |cx, _, _| {
+        let frame = cx.vm.frames.last().unwrap();
+        assert!(cx.vm.saved_args.is_empty());
+        assert_eq!(frame.args_start, u32::MAX);
+        Ok(JsValue::from_i32(frame.args_len as i32))
+    });
+    rt.set_global("inspect", JsValue::from_obj(inspect));
+    let out = eval_str(&mut rt, r#"
+        function plain(a, b) { return inspect() + ":" + plain.arguments[0].x; }
+        function extra(a) { return extra.arguments[1]; }
+        function write(a) { a = 99; return write.arguments[0]; }
+        function capture(a) { (() => { a++; })(); return capture.arguments[0]; }
+        function dyn(a) { eval("a = 99"); return dyn.arguments[0]; }
+        function scoped(a) { with ({}) { a = 99; } return scoped.arguments[0]; }
+        function rec(n) {
+            if (n) rec(n - 1, n);
+            return rec.arguments[0] + ":" + rec.arguments.length;
+        }
+        function tail(x) { "use strict"; return plain(x); }
+        function strict() { "use strict"; return inspect(); }
+        function fail(x) { x++; throw 0; }
+        function outer(x) { x++; try { fail(1); } catch {} return outer.arguments[0]; }
+        [plain({x: 1}), extra(2, 3), write(4), capture(5), dyn(6), scoped(7),
+         rec(2), tail({x: 8}), strict(1, 2), (() => inspect())(3), outer(9)].join(",")
+    "#);
+    assert_eq!(out, "1:1,3,4,5,6,7,2:1,1:8,0,0,9");
+    assert!(rt.vm.saved_args.is_empty());
 }
 
 #[test]
@@ -440,7 +1152,7 @@ fn sloppy_fn_arguments_with_saved_args_arena() {
         "1:2|2:1|2:0|after:0|after:1|after:2 / true / 20100 / 3:3:4|5|7|true / 11"
     );
     assert!(rt.vm.saved_args.is_empty(), "saved_args arena must be empty after eval");
-    assert!(rt.vm.try_stack.is_empty(), "try_stack arena must be empty after eval");
+    assert!(rt.vm.stack.is_empty() && rt.vm.frames.is_empty(), "registers and frames must be released after eval");
 }
 
 #[test]
@@ -516,9 +1228,12 @@ fn stress_gc_ic_and_closure_torture() {
     let mut rt = JsRuntime::new();
     rt.set_budget(JsBudget {
         ops_remaining: 5_000_000,
+        max_run_time: None,
         max_call_depth: 512,
         max_heap_bytes: 64 << 20,
         max_regex_steps: 100_000,
+        enable_shared_array_buffer: true,
+        ..JsBudget::default()
     });
     rt.set_stress_gc(true);
     let out = eval_str(

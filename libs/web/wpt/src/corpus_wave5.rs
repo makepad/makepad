@@ -118,9 +118,10 @@ fn registered(b: &mut Builder) {
 .parent { --b:100px } .child { --a:var(--b); width:var(--a) } #k { --b:inherit }</style>
 <div class=parent><div id=c class=child></div><div id=k class=child></div></div>"#,
         "assert_equals(cs('c', '--a'), '10px'); assert_equals(cs('c', 'width'), '10px'); assert_equals(cs('k', 'width'), '100px');");
-    harness(b, "w5-property-rule-missing-required-descriptor",
-        r#"<style>@property --gap { syntax:'<length>'; inherits:false }</style><div style="--gap:11px"><div id=c></div></div>"#,
-        "assert_equals(cs('c', '--gap'), '11px');");
+    harness(b, "w5-property-rule-descriptors-are-optional",
+        r#"<style>@property --gap { syntax:'<length>'; inherits:false } @property --pad { syntax:'<length>'; initial-value:2px }</style>
+<div id=p style="--gap:11px;--pad:5px"><div id=c></div></div><div id=d></div>"#,
+        "assert_equals(cs('p', '--gap'), '11px'); assert_equals(cs('c', '--gap'), ''); assert_equals(cs('c', '--pad'), '5px'); assert_equals(cs('d', '--pad'), '2px');");
     harness(b, "w5-property-syntax-list-of-lengths",
         r#"<style>@property --pads { syntax:'<length>+'; inherits:false; initial-value:2px }</style>
 <div id=a style="--pads:4px 8px;padding:var(--pads)"></div><div id=b style="--pads:4px red;padding:var(--pads)"></div>"#,
@@ -138,9 +139,10 @@ fn registered(b: &mut Builder) {
         "CSS.registerProperty({name:'--gap', syntax:'<length>', inherits:false, initialValue:'4px'});
          assert_throws_dom('InvalidModificationError', function () { CSS.registerProperty({name:'--gap', inherits:true}); });
          assert_equals(cs('t', '--gap'), '4px');");
-    harness(b, "w5-register-property-required-dictionary-members", "",
-        "assert_throws_js(TypeError, function () { CSS.registerProperty({name:'--gap'}); });
-         assert_throws_js(TypeError, function () { CSS.registerProperty({inherits:true}); });");
+    harness(b, "w5-register-property-dictionary-members", r#"<div style="--gap:9px"><div id=c></div></div>"#,
+        "assert_throws_js(TypeError, function () { CSS.registerProperty({inherits:true}); });
+         CSS.registerProperty({name:'--gap'});
+         assert_equals(cs('c', '--gap'), '9px');");
 }
 
 /// A non-square box with room to rotate about its top left corner.

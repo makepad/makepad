@@ -3,171 +3,60 @@
 use makepad_js::error::JsResult;
 use makepad_js::{JsContext, JsValue};
 use makepad_web_types::{
-    GpuTextureAspect, GpuTextureCopyEndpoint, GpuTextureCopyOp, GpuTextureDesc,
-    GpuTextureDimension, GpuTextureFormat, GpuTextureUsage,
+    GpuColorAttachment, GpuCommand, GpuDepthStencilAttachment, GpuLoadOp, GpuRenderTarget,
+    GpuStoreOp, GpuTextureDesc, GpuTextureDimension, GpuTextureFormat, GpuTextureUsage,
 };
 
 use crate::constants as gl;
+use crate::scalar::components;
 use crate::state::{
     FboAttachment, GlFramebuffer, GlRenderbuffer, GlSampler, MAX_COLOR_ATTACHMENTS,
     MAX_TEXTURE_UNITS,
 };
 use crate::texture_ops::gl_to_gpu_texture_format;
-use crate::{arg, extract_res_handle, make_res_obj, with_ctx_and_state, with_ctx_mut, ResKind};
+use crate::{arg, update_ctx, with_active_ctx, with_ctx_mut, ResKind};
 
 // --- WebGL 2 Samplers ---
 
 pub(crate) fn gl_create_sampler(cx: &mut JsContext<'_>, this: JsValue, _: &[JsValue]) -> JsResult<JsValue> {
-    with_ctx_and_state(cx, this, |vm, state, ctx_id| {
-        let ctx = state.ctx_mut(ctx_id).unwrap();
-        if ctx.is_lost() { return Ok(JsValue::NULL); }
-        let id = ctx.alloc_res_id();
-        let obj = make_res_obj(vm, state, ResKind::Sampler, ctx_id, id);
-        state.ctx_mut(ctx_id).unwrap().samplers.insert(id, GlSampler::new(Some(obj)));
-        Ok(JsValue::from_obj(obj))
+    crate::create_resource(cx, this, ResKind::Sampler, |ctx, id, obj| {
+        ctx.samplers.insert(id, GlSampler { sampling: Default::default(), js_obj: obj });
     })
 }
 
 pub(crate) fn gl_delete_sampler(cx: &mut JsContext<'_>, this: JsValue, args: &[JsValue]) -> JsResult<JsValue> {
-    let val = arg(args, 0);
-    with_ctx_and_state(cx, this, |vm, state, ctx_id| {
-        let handle = extract_res_handle(vm, state, ResKind::Sampler, val);
-        let ctx = state.ctx_mut(ctx_id).unwrap();
-        if ctx.is_lost() { return Ok(JsValue::UNDEFINED); }
-        let Some((c, id)) = handle else { return Ok(JsValue::UNDEFINED); };
-        if c != ctx_id { ctx.record_error(gl::INVALID_OPERATION); return Ok(JsValue::UNDEFINED); }
-        if let Some(s) = ctx.samplers.get_mut(&id) { s.deleted = true; }
+    crate::delete_resource(cx, this, args, ResKind::Sampler, |ctx, id| {
+        if ctx.samplers.remove(&id).is_none() { return; }
         for slot in &mut ctx.bound_samplers {
             if *slot == Some(id) { *slot = None; }
         }
-        Ok(JsValue::UNDEFINED)
     })
 }
 
 pub(crate) fn gl_is_sampler(cx: &mut JsContext<'_>, this: JsValue, args: &[JsValue]) -> JsResult<JsValue> {
-    let val = arg(args, 0);
-    with_ctx_and_state(cx, this, |vm, state, ctx_id| {
-        let handle = extract_res_handle(vm, state, ResKind::Sampler, val);
-        let ctx = state.ctx_mut(ctx_id).unwrap();
-        if ctx.is_lost() { return Ok(JsValue::FALSE); }
-        let ok = handle
-            .filter(|(c, _)| *c == ctx_id)
-            .and_then(|(_, id)| ctx.samplers.get(&id))
-            .is_some_and(|s| !s.deleted);
-        Ok(JsValue::from_bool(ok))
+    crate::is_resource(cx, this, args, ResKind::Sampler, |ctx, id| {
+        ctx.samplers.contains_key(&id)
     })
 }
 
 pub(crate) fn gl_bind_sampler(cx: &mut JsContext<'_>, this: JsValue, args: &[JsValue]) -> JsResult<JsValue> {
     let unit = cx.to_uint32(arg(args, 0))? as usize;
     let val = arg(args, 1);
-    with_ctx_and_state(cx, this, |vm, state, ctx_id| {
-        let handle = if val.is_nullish() {
-            None
-        } else {
-            match extract_res_handle(vm, state, ResKind::Sampler, val) {
-                Some((c, id)) if c == ctx_id => Some(id),
-                _ => {
-                    state.ctx_mut(ctx_id).unwrap().record_error(gl::INVALID_OPERATION);
-                    return Ok(JsValue::UNDEFINED);
-                }
-            }
-        };
-        let ctx = state.ctx_mut(ctx_id).unwrap();
-        if ctx.is_lost() { return Ok(JsValue::UNDEFINED); }
-        if unit >= MAX_TEXTURE_UNITS { ctx.record_error(gl::INVALID_VALUE); return Ok(JsValue::UNDEFINED); }
-        if let Some(id) = handle {
-            if !ctx.samplers.get(&id).is_some_and(|s| !s.deleted) {
-                ctx.record_error(gl::INVALID_OPERATION);
-                return Ok(JsValue::UNDEFINED);
-            }
+    crate::with_binding(cx, this, ResKind::Sampler, val, |ctx, handle| {
+        if unit >= MAX_TEXTURE_UNITS { return Err(gl::INVALID_VALUE); }
+        if handle.is_some_and(|id| !ctx.samplers.contains_key(&id)) {
+            return Err(gl::INVALID_OPERATION);
         }
         ctx.bound_samplers[unit] = handle;
-        Ok(JsValue::UNDEFINED)
-    })
-}
-
-fn set_sampler_param(cx: &mut JsContext<'_>, this: JsValue, val: JsValue, pname: u32, fval: f32, ival: i32) -> JsResult<JsValue> {
-    with_ctx_and_state(cx, this, |vm, state, ctx_id| {
-        let handle = extract_res_handle(vm, state, ResKind::Sampler, val);
-        let ctx = state.ctx_mut(ctx_id).unwrap();
-        if ctx.is_lost() { return Ok(JsValue::UNDEFINED); }
-        let Some((c, id)) = handle else { ctx.record_error(gl::INVALID_OPERATION); return Ok(JsValue::UNDEFINED); };
-        if c != ctx_id { ctx.record_error(gl::INVALID_OPERATION); return Ok(JsValue::UNDEFINED); }
-        let aniso_ok = ctx.enabled_extensions.contains("EXT_texture_filter_anisotropic");
-        let Some(s) = ctx.samplers.get_mut(&id) else {
-            ctx.record_error(gl::INVALID_OPERATION);
-            return Ok(JsValue::UNDEFINED);
-        };
-        let uval = ival as u32;
-        match pname {
-            gl::TEXTURE_MIN_FILTER => s.min_filter = uval,
-            gl::TEXTURE_MAG_FILTER => s.mag_filter = uval,
-            gl::TEXTURE_WRAP_S => s.wrap_s = uval,
-            gl::TEXTURE_WRAP_T => s.wrap_t = uval,
-            gl::TEXTURE_WRAP_R => s.wrap_r = uval,
-            gl::TEXTURE_MIN_LOD => s.min_lod = fval,
-            gl::TEXTURE_MAX_LOD => s.max_lod = fval,
-            gl::TEXTURE_COMPARE_MODE => s.compare_mode = uval,
-            gl::TEXTURE_COMPARE_FUNC => s.compare_func = uval,
-            gl::TEXTURE_MAX_ANISOTROPY_EXT if aniso_ok => s.max_anisotropy = fval.clamp(1.0, 16.0),
-            _ => ctx.record_error(gl::INVALID_ENUM),
-        }
-        Ok(JsValue::UNDEFINED)
-    })
-}
-
-pub(crate) fn gl_sampler_parameteri(cx: &mut JsContext<'_>, this: JsValue, args: &[JsValue]) -> JsResult<JsValue> {
-    let val = arg(args, 0);
-    let pname = cx.to_uint32(arg(args, 1))?;
-    let p = cx.to_int32(arg(args, 2))?;
-    set_sampler_param(cx, this, val, pname, p as f32, p)
-}
-
-pub(crate) fn gl_sampler_parameterf(cx: &mut JsContext<'_>, this: JsValue, args: &[JsValue]) -> JsResult<JsValue> {
-    let val = arg(args, 0);
-    let pname = cx.to_uint32(arg(args, 1))?;
-    let p = cx.to_number(arg(args, 2))? as f32;
-    set_sampler_param(cx, this, val, pname, p, p as i32)
-}
-
-pub(crate) fn gl_get_sampler_parameter(cx: &mut JsContext<'_>, this: JsValue, args: &[JsValue]) -> JsResult<JsValue> {
-    let val = arg(args, 0);
-    let pname = cx.to_uint32(arg(args, 1))?;
-    with_ctx_and_state(cx, this, |vm, state, ctx_id| {
-        let handle = extract_res_handle(vm, state, ResKind::Sampler, val);
-        let ctx = state.ctx_mut(ctx_id).unwrap();
-        if ctx.is_lost() { return Ok(JsValue::NULL); }
-        let Some((c, id)) = handle else { ctx.record_error(gl::INVALID_OPERATION); return Ok(JsValue::NULL); };
-        if c != ctx_id { ctx.record_error(gl::INVALID_OPERATION); return Ok(JsValue::NULL); }
-        let Some(s) = ctx.samplers.get(&id) else { return Ok(JsValue::NULL); };
-        match pname {
-            gl::TEXTURE_MIN_FILTER => Ok(JsValue::from_i32(s.min_filter as i32)),
-            gl::TEXTURE_MAG_FILTER => Ok(JsValue::from_i32(s.mag_filter as i32)),
-            gl::TEXTURE_WRAP_S => Ok(JsValue::from_i32(s.wrap_s as i32)),
-            gl::TEXTURE_WRAP_T => Ok(JsValue::from_i32(s.wrap_t as i32)),
-            gl::TEXTURE_WRAP_R => Ok(JsValue::from_i32(s.wrap_r as i32)),
-            gl::TEXTURE_MIN_LOD => Ok(JsValue::number(s.min_lod as f64)),
-            gl::TEXTURE_MAX_LOD => Ok(JsValue::number(s.max_lod as f64)),
-            gl::TEXTURE_COMPARE_MODE => Ok(JsValue::from_i32(s.compare_mode as i32)),
-            gl::TEXTURE_COMPARE_FUNC => Ok(JsValue::from_i32(s.compare_func as i32)),
-            gl::TEXTURE_MAX_ANISOTROPY_EXT if ctx.enabled_extensions.contains("EXT_texture_filter_anisotropic") => {
-                Ok(JsValue::number(s.max_anisotropy as f64))
-            }
-            _ => { ctx.record_error(gl::INVALID_ENUM); Ok(JsValue::NULL) }
-        }
+        Ok(())
     })
 }
 
 // --- Renderbuffers ---
 
 pub(crate) fn gl_create_renderbuffer(cx: &mut JsContext<'_>, this: JsValue, _: &[JsValue]) -> JsResult<JsValue> {
-    with_ctx_and_state(cx, this, |vm, state, ctx_id| {
-        let ctx = state.ctx_mut(ctx_id).unwrap();
-        if ctx.is_lost() { return Ok(JsValue::NULL); }
-        let id = ctx.alloc_res_id();
-        let obj = make_res_obj(vm, state, ResKind::Renderbuffer, ctx_id, id);
-        state.ctx_mut(ctx_id).unwrap().renderbuffers.insert(
+    crate::create_resource(cx, this, ResKind::Renderbuffer, |ctx, id, obj| {
+        ctx.renderbuffers.insert(
             id,
             GlRenderbuffer {
                 gpu_id: None,
@@ -175,75 +64,87 @@ pub(crate) fn gl_create_renderbuffer(cx: &mut JsContext<'_>, this: JsValue, _: &
                 format: GpuTextureFormat::Rgba8Unorm,
                 width: 0,
                 height: 0,
-                samples: 1,
+                samples: 0,
+                ever_bound: false,
+                needs_init: false,
                 deleted: false,
-                js_obj: Some(obj),
+                js_obj: obj,
             },
         );
-        Ok(JsValue::from_obj(obj))
     })
 }
 
 pub(crate) fn gl_delete_renderbuffer(cx: &mut JsContext<'_>, this: JsValue, args: &[JsValue]) -> JsResult<JsValue> {
-    let val = arg(args, 0);
-    with_ctx_and_state(cx, this, |vm, state, ctx_id| {
-        let handle = extract_res_handle(vm, state, ResKind::Renderbuffer, val);
-        let ctx = state.ctx_mut(ctx_id).unwrap();
-        if ctx.is_lost() { return Ok(JsValue::UNDEFINED); }
-        let Some((c, id)) = handle else { return Ok(JsValue::UNDEFINED); };
-        if c != ctx_id { ctx.record_error(gl::INVALID_OPERATION); return Ok(JsValue::UNDEFINED); }
+    crate::delete_resource(cx, this, args, ResKind::Renderbuffer, |ctx, id| {
+        if ctx.renderbuffers.get(&id).is_some_and(|r| r.deleted) { return; }
         ctx.flush_pending_pass();
+        ctx.detach_bound_fbo_resource(|a| matches!(a, FboAttachment::Renderbuffer { rbo_id } if rbo_id == id));
+        let attached = ctx.has_fbo_attachment(|a| matches!(a, FboAttachment::Renderbuffer { rbo_id } if rbo_id == id));
         if let Some(rbo) = ctx.renderbuffers.get_mut(&id) {
             rbo.deleted = true;
-            if let Some(gid) = rbo.gpu_id.take() { ctx.device.destroy_texture(gid); }
+            if !attached {
+                if let Some(gid) = rbo.gpu_id.take() { ctx.device.destroy_texture(gid); }
+            }
         }
         if ctx.renderbuffer == Some(id) { ctx.renderbuffer = None; }
-        Ok(JsValue::UNDEFINED)
     })
 }
 
 pub(crate) fn gl_is_renderbuffer(cx: &mut JsContext<'_>, this: JsValue, args: &[JsValue]) -> JsResult<JsValue> {
-    let val = arg(args, 0);
-    with_ctx_and_state(cx, this, |vm, state, ctx_id| {
-        let handle = extract_res_handle(vm, state, ResKind::Renderbuffer, val);
-        let ctx = state.ctx_mut(ctx_id).unwrap();
-        if ctx.is_lost() { return Ok(JsValue::FALSE); }
-        let ok = handle
-            .filter(|(c, _)| *c == ctx_id)
-            .and_then(|(_, id)| ctx.renderbuffers.get(&id))
-            .is_some_and(|r| !r.deleted);
-        Ok(JsValue::from_bool(ok))
+    crate::is_resource(cx, this, args, ResKind::Renderbuffer, |ctx, id| {
+        ctx.renderbuffers.get(&id).is_some_and(|r| !r.deleted && r.ever_bound)
     })
 }
 
 pub(crate) fn gl_bind_renderbuffer(cx: &mut JsContext<'_>, this: JsValue, args: &[JsValue]) -> JsResult<JsValue> {
     let target = cx.to_uint32(arg(args, 0))?;
     let val = arg(args, 1);
-    with_ctx_and_state(cx, this, |vm, state, ctx_id| {
-        let handle = if val.is_nullish() {
-            None
-        } else {
-            match extract_res_handle(vm, state, ResKind::Renderbuffer, val) {
-                Some((c, id)) if c == ctx_id => Some(id),
-                _ => {
-                    state.ctx_mut(ctx_id).unwrap().record_error(gl::INVALID_OPERATION);
-                    return Ok(JsValue::UNDEFINED);
-                }
-            }
-        };
-        let ctx = state.ctx_mut(ctx_id).unwrap();
-        if ctx.is_lost() { return Ok(JsValue::UNDEFINED); }
-        if target != gl::RENDERBUFFER { ctx.record_error(gl::INVALID_ENUM); return Ok(JsValue::UNDEFINED); }
+    crate::with_binding(cx, this, ResKind::Renderbuffer, val, |ctx, handle| {
+        if target != gl::RENDERBUFFER { return Err(gl::INVALID_ENUM); }
         if let Some(id) = handle {
-            if !ctx.renderbuffers.get(&id).is_some_and(|r| !r.deleted) {
-                ctx.record_error(gl::INVALID_OPERATION);
-                return Ok(JsValue::UNDEFINED);
-            }
+            let r = ctx.renderbuffers.get_mut(&id).filter(|r| !r.deleted).ok_or(gl::INVALID_OPERATION)?;
+            r.ever_bound = true;
         }
         ctx.renderbuffer = handle;
-        Ok(JsValue::UNDEFINED)
+        Ok(())
     })
 }
+
+pub(crate) fn color_renderable(ctx: &crate::state::WebGlContext, internal: u32, format: GpuTextureFormat) -> bool {
+    use GpuTextureFormat::*;
+    if crate::compressed_texture::format(internal).is_some() || matches!(internal, gl::ALPHA | gl::LUMINANCE | gl::LUMINANCE_ALPHA | gl::SRGB | gl::SRGB8
+        | gl::RGB8_SNORM | gl::RGB8I | gl::RGB8UI | gl::RGB16I | gl::RGB16UI | gl::RGB32I | gl::RGB32UI)
+        || (ctx.is_webgl2 && matches!(internal, gl::RGB16F | gl::RGB32F)) {
+        return false;
+    }
+    let exts = &ctx.enabled_extensions;
+    match format {
+        R16Float | Rg16Float | Rgba16Float => exts.contains("EXT_color_buffer_half_float") || exts.contains("EXT_color_buffer_float"),
+        R32Float | Rg32Float | Rgba32Float | Rg11b10Ufloat => exts.contains("EXT_color_buffer_float")
+            || (!ctx.is_webgl2 && internal != gl::RGB && exts.contains("WEBGL_color_buffer_float")),
+        R8Snorm | Rg8Snorm | Rgba8Snorm => exts.contains("EXT_render_snorm"),
+        Rgba8UnormSrgb => ctx.is_webgl2 || exts.contains("EXT_sRGB"),
+        Rgb9e5Ufloat => exts.contains("WEBGL_render_shared_exponent"),
+        _ => !format.is_compressed() && !format.is_depth_stencil(),
+    }
+}
+
+pub(crate) fn renderbuffer_format(ctx: &crate::state::WebGlContext, internal: u32) -> Option<GpuTextureFormat> {
+    let fmt = gl_to_gpu_texture_format(internal, gl::UNSIGNED_BYTE)?;
+    if matches!(internal, gl::RGBA4 | gl::RGB5_A1 | gl::RGB565 | gl::DEPTH_COMPONENT16 | gl::STENCIL_INDEX8 | gl::DEPTH_STENCIL) {
+        return Some(fmt);
+    }
+    if !ctx.is_webgl2 && !matches!(internal, gl::SRGB8_ALPHA8 | gl::RGB16F | gl::RGBA16F | gl::RGBA32F) { return None; }
+    match internal {
+        gl::DEPTH_COMPONENT24 | gl::DEPTH_COMPONENT32F | gl::DEPTH24_STENCIL8 | gl::DEPTH32F_STENCIL8 => Some(fmt),
+        gl::RGB | gl::RGBA | gl::ALPHA | gl::LUMINANCE | gl::LUMINANCE_ALPHA | gl::DEPTH_COMPONENT
+            | gl::SRGB | gl::SRGB_ALPHA | gl::RED | gl::RG => None,
+        _ => color_renderable(ctx, internal, fmt).then_some(fmt),
+    }
+}
+
+/// Descending supported sample counts for non-integer renderbuffers.
+pub(crate) const RENDERBUFFER_SAMPLE_COUNTS: &[i32] = &[makepad_web_types::WEBGL_MAX_SAMPLES as i32, 2];
 
 fn alloc_rbo_storage(
     cx: &mut JsContext<'_>,
@@ -254,37 +155,36 @@ fn alloc_rbo_storage(
     width: i32,
     height: i32,
 ) -> JsResult<JsValue> {
-    with_ctx_mut(cx, this, |_, ctx| {
-        if ctx.is_lost() { return Ok(JsValue::UNDEFINED); }
-        if target != gl::RENDERBUFFER { ctx.record_error(gl::INVALID_ENUM); return Ok(JsValue::UNDEFINED); }
+    with_active_ctx(cx, this, JsValue::UNDEFINED, |_, ctx| {
+        if target != gl::RENDERBUFFER { return Err(gl::INVALID_ENUM); }
         let max_dim = ctx.limits.max_texture_dim_2d as i32;
-        if samples < 0 || samples > 4 || width < 0 || height < 0 || width > max_dim || height > max_dim {
-            ctx.record_error(gl::INVALID_VALUE);
-            return Ok(JsValue::UNDEFINED);
+        if samples < 0 || width < 0 || height < 0 || width > max_dim || height > max_dim {
+            return Err(gl::INVALID_VALUE);
         }
-        let Some(gpu_fmt) = gl_to_gpu_texture_format(internalformat, gl::RGBA, gl::UNSIGNED_BYTE) else {
-            ctx.record_error(gl::INVALID_ENUM);
-            return Ok(JsValue::UNDEFINED);
-        };
-        let Some(rbo_id) = ctx.renderbuffer else {
-            ctx.record_error(gl::INVALID_OPERATION);
-            return Ok(JsValue::UNDEFINED);
-        };
+        let gpu_fmt = renderbuffer_format(ctx, internalformat).ok_or(gl::INVALID_ENUM)?;
+        let int_fmt = crate::read_pixels::read_class(gpu_fmt, internalformat).is_integer();
+        if samples > RENDERBUFFER_SAMPLE_COUNTS[0] || (samples > 0 && (internalformat == gl::DEPTH_STENCIL || int_fmt)) {
+            return Err(gl::INVALID_OPERATION);
+        }
+        let rbo_id = ctx.renderbuffer.ok_or(gl::INVALID_OPERATION)?;
         ctx.flush_pending_pass();
-        let sc = (samples as u32).max(1);
+        let sc = if samples == 0 { 0 } else {
+            *RENDERBUFFER_SAMPLE_COUNTS.iter().rev().find(|&&n| n >= samples).unwrap() as u32
+        };
         let new_gid = if width > 0 && height > 0 {
             let desc = GpuTextureDesc {
                 width: width as u32,
                 height: height as u32,
                 depth_or_array_layers: 1,
                 mip_level_count: 1,
-                sample_count: sc,
+                sample_count: sc.max(1),
                 dimension: GpuTextureDimension::D2,
                 format: gpu_fmt,
                 usage: GpuTextureUsage::RENDER_ATTACHMENT
                     .union(GpuTextureUsage::COPY_SRC)
                     .union(GpuTextureUsage::COPY_DST),
                 is_cubemap: false,
+                is_array: false,
                 label: Some("webgl-rbo".to_string()),
             };
             match ctx.device.create_texture(desc) {
@@ -302,29 +202,70 @@ fn alloc_rbo_storage(
             rbo.width = width as u32;
             rbo.height = height as u32;
             rbo.samples = sc;
+            rbo.needs_init = new_gid.is_some()
+                && (gpu_fmt.is_depth_stencil() || (!int_fmt && crate::texture_ops::is_rgb_no_alpha(internalformat)));
         }
         Ok(JsValue::UNDEFINED)
     })
 }
 
-pub(crate) fn gl_renderbuffer_storage(cx: &mut JsContext<'_>, this: JsValue, args: &[JsValue]) -> JsResult<JsValue> {
-    let target = cx.to_uint32(arg(args, 0))?;
-    let internalformat = cx.to_uint32(arg(args, 1))?;
-    let width = cx.to_int32(arg(args, 2))?;
-    let height = cx.to_int32(arg(args, 3))?;
-    alloc_rbo_storage(cx, this, target, 0, internalformat, width, height)
+pub(crate) fn flush_rbo_init(ctx: &mut crate::state::WebGlContext, rbo_id: u64) {
+    let Some(rbo) = ctx.renderbuffers.get_mut(&rbo_id) else { return; };
+    if !rbo.needs_init { return; }
+    rbo.needs_init = false;
+    let Some(gid) = rbo.gpu_id else { return; };
+    let (gpu_fmt, internal) = (rbo.format, rbo.gl_internal_format);
+    if gpu_fmt.is_depth_stencil() {
+        let _ = ctx.device.submit(&[GpuCommand::RenderPass {
+            color_attachments: Vec::new(),
+            depth_stencil_attachment: Some(GpuDepthStencilAttachment {
+                target: GpuRenderTarget::Texture { texture: gid, mip_level: 0, array_layer: 0 },
+                depth_load_op: gpu_fmt.has_depth().then_some(GpuLoadOp::Clear(1.0)),
+                depth_store_op: gpu_fmt.has_depth().then_some(GpuStoreOp::Store),
+                depth_read_only: false,
+                stencil_load_op: gpu_fmt.has_stencil().then_some(GpuLoadOp::Clear(0)),
+                stencil_store_op: gpu_fmt.has_stencil().then_some(GpuStoreOp::Store),
+                stencil_read_only: false,
+            }),
+            commands: Vec::new(),
+            label: Some("webgl-rbo-ds-init".to_string()),
+        }]);
+    } else if crate::texture_ops::is_rgb_no_alpha(internal) {
+        let _ = ctx.device.submit(&[GpuCommand::RenderPass {
+            color_attachments: vec![GpuColorAttachment {
+                view_format: None,
+                target: GpuRenderTarget::Texture { texture: gid, mip_level: 0, array_layer: 0 },
+                resolve_target: None,
+                load_op: GpuLoadOp::Clear([0.0, 0.0, 0.0, 1.0]),
+                store_op: GpuStoreOp::Store,
+            }],
+            depth_stencil_attachment: None,
+            commands: Vec::new(),
+            label: Some("webgl-rbo-rgb-init".to_string()),
+        }]);
+    }
 }
 
-pub(crate) fn gl_renderbuffer_storage_multisample(
-    cx: &mut JsContext<'_>,
-    this: JsValue,
-    args: &[JsValue],
+pub(crate) fn ensure_fbo_initialized(ctx: &mut crate::state::WebGlContext, fbo_id: Option<u64>) {
+    let Some(fbo) = fbo_id.and_then(|id| ctx.framebuffers.get(&id)) else { return; };
+    let atts: Vec<FboAttachment> = fbo.color.iter().chain([&fbo.depth, &fbo.stencil, &fbo.depth_stencil])
+        .flatten().copied().collect();
+    for att in atts {
+        match att {
+            FboAttachment::Renderbuffer { rbo_id } => flush_rbo_init(ctx, rbo_id),
+            FboAttachment::Texture { tex_id, level, layer, .. } => crate::textures_fbo::flush_tex_level_init(ctx, tex_id, level, layer),
+        }
+    }
+}
+
+pub(crate) fn gl_renderbuffer_storage<const MULTISAMPLE: bool>(
+    cx: &mut JsContext<'_>, this: JsValue, args: &[JsValue],
 ) -> JsResult<JsValue> {
     let target = cx.to_uint32(arg(args, 0))?;
-    let samples = cx.to_int32(arg(args, 1))?;
-    let internalformat = cx.to_uint32(arg(args, 2))?;
-    let width = cx.to_int32(arg(args, 3))?;
-    let height = cx.to_int32(arg(args, 4))?;
+    let samples = if MULTISAMPLE { cx.to_int32(arg(args, 1))? } else { 0 };
+    let index = 1 + usize::from(MULTISAMPLE);
+    let internalformat = cx.to_uint32(arg(args, index))?;
+    let [width, height] = components::<i32, 2>(cx, args, index + 1)?;
     alloc_rbo_storage(cx, this, target, samples, internalformat, width, height)
 }
 
@@ -333,24 +274,22 @@ pub(crate) fn gl_get_renderbuffer_parameter(
     this: JsValue,
     args: &[JsValue],
 ) -> JsResult<JsValue> {
-    let target = cx.to_uint32(arg(args, 0))?;
-    let pname = cx.to_uint32(arg(args, 1))?;
-    with_ctx_mut(cx, this, |_, ctx| {
-        if ctx.is_lost() { return Ok(JsValue::NULL); }
-        if target != gl::RENDERBUFFER { ctx.record_error(gl::INVALID_ENUM); return Ok(JsValue::NULL); }
-        let Some(rbo_id) = ctx.renderbuffer else { ctx.record_error(gl::INVALID_OPERATION); return Ok(JsValue::NULL); };
+    let [target, pname] = components::<u32, 2>(cx, args, 0)?;
+    with_active_ctx(cx, this, JsValue::NULL, |_, ctx| {
+        if target != gl::RENDERBUFFER { return Err(gl::INVALID_ENUM); }
+        let rbo_id = ctx.renderbuffer.ok_or(gl::INVALID_OPERATION)?;
         let rbo = &ctx.renderbuffers[&rbo_id];
         let v = match pname {
             gl::RENDERBUFFER_WIDTH => rbo.width as i32,
             gl::RENDERBUFFER_HEIGHT => rbo.height as i32,
             gl::RENDERBUFFER_INTERNAL_FORMAT => rbo.gl_internal_format as i32,
-            gl::RENDERBUFFER_SAMPLES if ctx.is_webgl2 => if rbo.samples <= 1 { 0 } else { rbo.samples as i32 },
+            gl::RENDERBUFFER_SAMPLES if ctx.is_webgl2 => rbo.samples as i32,
             gl::RENDERBUFFER_RED_SIZE | gl::RENDERBUFFER_GREEN_SIZE | gl::RENDERBUFFER_BLUE_SIZE | gl::RENDERBUFFER_ALPHA_SIZE => {
                 if rbo.format.is_depth_stencil() { 0 } else { 8 }
             }
             gl::RENDERBUFFER_DEPTH_SIZE => if rbo.format.has_depth() { 24 } else { 0 },
             gl::RENDERBUFFER_STENCIL_SIZE => if rbo.format.has_stencil() { 8 } else { 0 },
-            _ => { ctx.record_error(gl::INVALID_ENUM); return Ok(JsValue::NULL); }
+            _ => return Err(gl::INVALID_ENUM),
         };
         Ok(JsValue::from_i32(v))
     })
@@ -359,87 +298,47 @@ pub(crate) fn gl_get_renderbuffer_parameter(
 // --- Framebuffers & MRT ---
 
 pub(crate) fn gl_create_framebuffer(cx: &mut JsContext<'_>, this: JsValue, _: &[JsValue]) -> JsResult<JsValue> {
-    with_ctx_and_state(cx, this, |vm, state, ctx_id| {
-        let ctx = state.ctx_mut(ctx_id).unwrap();
-        if ctx.is_lost() { return Ok(JsValue::NULL); }
-        let id = ctx.alloc_res_id();
-        let obj = make_res_obj(vm, state, ResKind::Framebuffer, ctx_id, id);
-        state.ctx_mut(ctx_id).unwrap().framebuffers.insert(id, GlFramebuffer::new(Some(obj)));
-        Ok(JsValue::from_obj(obj))
+    crate::create_resource(cx, this, ResKind::Framebuffer, |ctx, id, obj| {
+        ctx.framebuffers.insert(id, GlFramebuffer::new(obj));
     })
 }
 
 pub(crate) fn gl_delete_framebuffer(cx: &mut JsContext<'_>, this: JsValue, args: &[JsValue]) -> JsResult<JsValue> {
-    let val = arg(args, 0);
-    with_ctx_and_state(cx, this, |vm, state, ctx_id| {
-        let handle = extract_res_handle(vm, state, ResKind::Framebuffer, val);
-        let ctx = state.ctx_mut(ctx_id).unwrap();
-        if ctx.is_lost() { return Ok(JsValue::UNDEFINED); }
-        let Some((c, id)) = handle else { return Ok(JsValue::UNDEFINED); };
-        if c != ctx_id { ctx.record_error(gl::INVALID_OPERATION); return Ok(JsValue::UNDEFINED); }
+    crate::delete_resource(cx, this, args, ResKind::Framebuffer, |ctx, id| {
         ctx.flush_pending_pass();
         if let Some(fbo) = ctx.framebuffers.get_mut(&id) { fbo.deleted = true; }
         if ctx.draw_framebuffer == Some(id) { ctx.draw_framebuffer = None; }
         if ctx.read_framebuffer == Some(id) { ctx.read_framebuffer = None; }
-        Ok(JsValue::UNDEFINED)
     })
 }
 
 pub(crate) fn gl_is_framebuffer(cx: &mut JsContext<'_>, this: JsValue, args: &[JsValue]) -> JsResult<JsValue> {
-    let val = arg(args, 0);
-    with_ctx_and_state(cx, this, |vm, state, ctx_id| {
-        let handle = extract_res_handle(vm, state, ResKind::Framebuffer, val);
-        let ctx = state.ctx_mut(ctx_id).unwrap();
-        if ctx.is_lost() { return Ok(JsValue::FALSE); }
-        let ok = handle
-            .filter(|(c, _)| *c == ctx_id)
-            .and_then(|(_, id)| ctx.framebuffers.get(&id))
-            .is_some_and(|f| !f.deleted);
-        Ok(JsValue::from_bool(ok))
+    crate::is_resource(cx, this, args, ResKind::Framebuffer, |ctx, id| {
+        ctx.framebuffers.get(&id).is_some_and(|f| !f.deleted && f.ever_bound)
     })
 }
 
 pub(crate) fn gl_bind_framebuffer(cx: &mut JsContext<'_>, this: JsValue, args: &[JsValue]) -> JsResult<JsValue> {
     let target = cx.to_uint32(arg(args, 0))?;
     let val = arg(args, 1);
-    with_ctx_and_state(cx, this, |vm, state, ctx_id| {
-        let handle = if val.is_nullish() {
-            None
-        } else {
-            match extract_res_handle(vm, state, ResKind::Framebuffer, val) {
-                Some((c, id)) if c == ctx_id => Some(id),
-                _ => {
-                    state.ctx_mut(ctx_id).unwrap().record_error(gl::INVALID_OPERATION);
-                    return Ok(JsValue::UNDEFINED);
-                }
-            }
-        };
-        let ctx = state.ctx_mut(ctx_id).unwrap();
-        if ctx.is_lost() { return Ok(JsValue::UNDEFINED); }
+    crate::with_binding(cx, this, ResKind::Framebuffer, val, |ctx, handle| {
+        fbo_for_target(ctx, target)?;
         if let Some(id) = handle {
-            if !ctx.framebuffers.get(&id).is_some_and(|f| !f.deleted) {
-                ctx.record_error(gl::INVALID_OPERATION);
-                return Ok(JsValue::UNDEFINED);
-            }
+            let f = ctx.framebuffers.get_mut(&id).filter(|f| !f.deleted).ok_or(gl::INVALID_OPERATION)?;
+            f.ever_bound = true;
         }
-        match target {
-            gl::FRAMEBUFFER => {
-                if ctx.draw_framebuffer != handle { ctx.flush_pending_pass(); }
-                ctx.draw_framebuffer = handle;
-                ctx.read_framebuffer = handle;
-            }
-            gl::DRAW_FRAMEBUFFER if ctx.is_webgl2 => {
-                if ctx.draw_framebuffer != handle { ctx.flush_pending_pass(); }
-                ctx.draw_framebuffer = handle;
-            }
-            gl::READ_FRAMEBUFFER if ctx.is_webgl2 => ctx.read_framebuffer = handle,
-            _ => ctx.record_error(gl::INVALID_ENUM),
+        if target != gl::READ_FRAMEBUFFER {
+            if ctx.draw_framebuffer != handle { ctx.flush_pending_pass(); }
+            ctx.draw_framebuffer = handle;
         }
-        Ok(JsValue::UNDEFINED)
+        if target != gl::DRAW_FRAMEBUFFER {
+            ctx.read_framebuffer = handle;
+        }
+        Ok(())
     })
 }
 
-fn fbo_for_target(ctx: &crate::state::WebGlContext, target: u32) -> Result<Option<u64>, u32> {
+pub(crate) fn fbo_for_target(ctx: &crate::state::WebGlContext, target: u32) -> Result<Option<u64>, u32> {
     match target {
         gl::FRAMEBUFFER | gl::DRAW_FRAMEBUFFER if target == gl::FRAMEBUFFER || ctx.is_webgl2 => Ok(ctx.draw_framebuffer),
         gl::READ_FRAMEBUFFER if ctx.is_webgl2 => Ok(ctx.read_framebuffer),
@@ -452,22 +351,15 @@ fn set_fbo_attachment(
     target: u32,
     attachment: u32,
     att: Option<FboAttachment>,
-) {
-    let fbo_id = match fbo_for_target(ctx, target) {
-        Ok(Some(id)) => id,
-        Ok(None) => { ctx.record_error(gl::INVALID_OPERATION); return; }
-        Err(c) => { ctx.record_error(c); return; }
-    };
+) -> Result<(), u32> {
+    let fbo_id = fbo_for_target(ctx, target)?.ok_or(gl::INVALID_OPERATION)?;
     ctx.flush_pending_pass();
     let max_c = if ctx.is_webgl2 || ctx.enabled_extensions.contains("WEBGL_draw_buffers") {
         MAX_COLOR_ATTACHMENTS
     } else {
         1
     };
-    let Some(fbo) = ctx.framebuffers.get_mut(&fbo_id) else {
-        ctx.record_error(gl::INVALID_OPERATION);
-        return;
-    };
+    let fbo = ctx.framebuffers.get_mut(&fbo_id).ok_or(gl::INVALID_OPERATION)?;
     if attachment >= gl::COLOR_ATTACHMENT0 && (attachment - gl::COLOR_ATTACHMENT0) < max_c as u32 {
         fbo.color[(attachment - gl::COLOR_ATTACHMENT0) as usize] = att;
     } else if attachment == gl::DEPTH_ATTACHMENT {
@@ -475,49 +367,41 @@ fn set_fbo_attachment(
     } else if attachment == gl::STENCIL_ATTACHMENT {
         fbo.stencil = att;
     } else if attachment == gl::DEPTH_STENCIL_ATTACHMENT {
-        fbo.depth_stencil = att;
+        if ctx.is_webgl2 {
+            fbo.depth = att;
+            fbo.stencil = att;
+            fbo.depth_stencil = None;
+        } else {
+            fbo.depth_stencil = att;
+        }
     } else {
-        ctx.record_error(gl::INVALID_ENUM);
+        return Err(gl::INVALID_ENUM);
     }
+    Ok(())
 }
 
 pub(crate) fn gl_framebuffer_texture_2d(cx: &mut JsContext<'_>, this: JsValue, args: &[JsValue]) -> JsResult<JsValue> {
-    let target = cx.to_uint32(arg(args, 0))?;
-    let attachment = cx.to_uint32(arg(args, 1))?;
-    let textarget = cx.to_uint32(arg(args, 2))?;
+    let [target, attachment, textarget] = components::<u32, 3>(cx, args, 0)?;
     let tex_val = arg(args, 3);
     let level = cx.to_int32(arg(args, 4))?;
-    with_ctx_and_state(cx, this, |vm, state, ctx_id| {
-        let handle = if tex_val.is_nullish() {
-            None
-        } else {
-            match extract_res_handle(vm, state, ResKind::Texture, tex_val) {
-                Some((c, id)) if c == ctx_id => Some(id),
-                _ => {
-                    state.ctx_mut(ctx_id).unwrap().record_error(gl::INVALID_OPERATION);
-                    return Ok(JsValue::UNDEFINED);
-                }
-            }
-        };
-        let ctx = state.ctx_mut(ctx_id).unwrap();
-        if ctx.is_lost() { return Ok(JsValue::UNDEFINED); }
-        if level < 0 || (!ctx.is_webgl2 && level != 0) {
-            ctx.record_error(gl::INVALID_VALUE);
-            return Ok(JsValue::UNDEFINED);
+    crate::with_binding(cx, this, ResKind::Texture, tex_val, |ctx, handle| {
+        let max_dim = ctx.limits.max_texture_dim_2d;
+        let mip_targets = ctx.is_webgl2 || ctx.enabled_extensions.contains("OES_fbo_render_mipmap");
+        if level < 0 || (!mip_targets && level != 0) || (handle.is_some() && level >= (32 - max_dim.leading_zeros()) as i32) {
+            return Err(gl::INVALID_VALUE);
         }
-        let layer = match textarget {
-            gl::TEXTURE_2D => 0,
-            gl::TEXTURE_CUBE_MAP_POSITIVE_X..=gl::TEXTURE_CUBE_MAP_NEGATIVE_Z => {
-                textarget - gl::TEXTURE_CUBE_MAP_POSITIVE_X
-            }
-            _ => {
-                ctx.record_error(gl::INVALID_ENUM);
-                return Ok(JsValue::UNDEFINED);
-            }
+        let (expected, layer) = if textarget == gl::TEXTURE_2D {
+            (gl::TEXTURE_2D, 0)
+        } else {
+            (gl::TEXTURE_CUBE_MAP, crate::texture_ops::cube_face_layer(textarget).ok_or(gl::INVALID_ENUM)?)
         };
+        if let Some(id) = handle {
+            if !ctx.textures.get(&id).is_some_and(|t| !t.deleted && t.target == Some(expected)) {
+                return Err(gl::INVALID_OPERATION);
+            }
+        }
         let att = handle.map(|tex_id| FboAttachment::Texture { tex_id, textarget, level: level as u32, layer });
-        set_fbo_attachment(ctx, target, attachment, att);
-        Ok(JsValue::UNDEFINED)
+        set_fbo_attachment(ctx, target, attachment, att)
     })
 }
 
@@ -526,37 +410,28 @@ pub(crate) fn gl_framebuffer_texture_layer(
     this: JsValue,
     args: &[JsValue],
 ) -> JsResult<JsValue> {
-    let target = cx.to_uint32(arg(args, 0))?;
-    let attachment = cx.to_uint32(arg(args, 1))?;
+    let [target, attachment] = components::<u32, 2>(cx, args, 0)?;
     let tex_val = arg(args, 2);
-    let level = cx.to_int32(arg(args, 3))?;
-    let layer = cx.to_int32(arg(args, 4))?;
-    with_ctx_and_state(cx, this, |vm, state, ctx_id| {
-        let handle = if tex_val.is_nullish() {
-            None
-        } else {
-            match extract_res_handle(vm, state, ResKind::Texture, tex_val) {
-                Some((c, id)) if c == ctx_id => Some(id),
-                _ => {
-                    state.ctx_mut(ctx_id).unwrap().record_error(gl::INVALID_OPERATION);
-                    return Ok(JsValue::UNDEFINED);
-                }
+    let [level, layer] = components::<i32, 2>(cx, args, 3)?;
+    crate::with_binding(cx, this, ResKind::Texture, tex_val, |ctx, handle| {
+        if level < 0 || layer < 0 { return Err(gl::INVALID_VALUE); }
+        let att = if let Some(tex_id) = handle {
+            let textarget = ctx.textures.get(&tex_id).filter(|t| !t.deleted)
+                .and_then(|t| t.target).ok_or(gl::INVALID_OPERATION)?;
+            let limits = &ctx.limits;
+            let (dimension, layers) = match textarget {
+                gl::TEXTURE_3D => (limits.max_texture_dim_3d, limits.max_texture_dim_3d),
+                gl::TEXTURE_2D_ARRAY => (limits.max_texture_dim_2d, limits.max_texture_array_layers),
+                _ => return Err(gl::INVALID_OPERATION),
+            };
+            if level >= (32 - dimension.leading_zeros()) as i32 || layer >= layers as i32 {
+                return Err(gl::INVALID_VALUE);
             }
+            Some(FboAttachment::Texture { tex_id, textarget, level: level as u32, layer: layer as u32 })
+        } else {
+            None
         };
-        let ctx = state.ctx_mut(ctx_id).unwrap();
-        if ctx.is_lost() { return Ok(JsValue::UNDEFINED); }
-        if level < 0 || layer < 0 {
-            ctx.record_error(gl::INVALID_VALUE);
-            return Ok(JsValue::UNDEFINED);
-        }
-        let att = handle.map(|tex_id| FboAttachment::Texture {
-            tex_id,
-            textarget: gl::TEXTURE_2D_ARRAY,
-            level: level as u32,
-            layer: layer as u32,
-        });
-        set_fbo_attachment(ctx, target, attachment, att);
-        Ok(JsValue::UNDEFINED)
+        set_fbo_attachment(ctx, target, attachment, att)
     })
 }
 
@@ -565,31 +440,17 @@ pub(crate) fn gl_framebuffer_renderbuffer(
     this: JsValue,
     args: &[JsValue],
 ) -> JsResult<JsValue> {
-    let target = cx.to_uint32(arg(args, 0))?;
-    let attachment = cx.to_uint32(arg(args, 1))?;
-    let rbo_target = cx.to_uint32(arg(args, 2))?;
+    let [target, attachment, rbo_target] = components::<u32, 3>(cx, args, 0)?;
     let rbo_val = arg(args, 3);
-    with_ctx_and_state(cx, this, |vm, state, ctx_id| {
-        let handle = if rbo_val.is_nullish() {
-            None
-        } else {
-            match extract_res_handle(vm, state, ResKind::Renderbuffer, rbo_val) {
-                Some((c, id)) if c == ctx_id => Some(id),
-                _ => {
-                    state.ctx_mut(ctx_id).unwrap().record_error(gl::INVALID_OPERATION);
-                    return Ok(JsValue::UNDEFINED);
-                }
+    crate::with_binding(cx, this, ResKind::Renderbuffer, rbo_val, |ctx, handle| {
+        if rbo_target != gl::RENDERBUFFER { return Err(gl::INVALID_ENUM); }
+        if let Some(id) = handle {
+            if !ctx.renderbuffers.get(&id).is_some_and(|r| !r.deleted && r.ever_bound) {
+                return Err(gl::INVALID_OPERATION);
             }
-        };
-        let ctx = state.ctx_mut(ctx_id).unwrap();
-        if ctx.is_lost() { return Ok(JsValue::UNDEFINED); }
-        if rbo_target != gl::RENDERBUFFER {
-            ctx.record_error(gl::INVALID_ENUM);
-            return Ok(JsValue::UNDEFINED);
         }
         let att = handle.map(|rbo_id| FboAttachment::Renderbuffer { rbo_id });
-        set_fbo_attachment(ctx, target, attachment, att);
-        Ok(JsValue::UNDEFINED)
+        set_fbo_attachment(ctx, target, attachment, att)
     })
 }
 
@@ -600,70 +461,12 @@ pub(crate) fn gl_check_framebuffer_status(
 ) -> JsResult<JsValue> {
     let target = cx.to_uint32(arg(args, 0))?;
     with_ctx_mut(cx, this, |_, ctx| {
-        if ctx.is_lost() { return Ok(JsValue::from_i32(0)); }
+        if ctx.is_lost() { return Ok(JsValue::from_i32(gl::FRAMEBUFFER_UNSUPPORTED as i32)); }
         let fbo_id = match fbo_for_target(ctx, target) {
             Ok(id) => id,
             Err(c) => { ctx.record_error(c); return Ok(JsValue::from_i32(0)); }
         };
         Ok(JsValue::from_i32(ctx.check_fbo_status(fbo_id) as i32))
-    })
-}
-
-pub(crate) fn gl_get_framebuffer_attachment_parameter(
-    cx: &mut JsContext<'_>,
-    this: JsValue,
-    args: &[JsValue],
-) -> JsResult<JsValue> {
-    let target = cx.to_uint32(arg(args, 0))?;
-    let attachment = cx.to_uint32(arg(args, 1))?;
-    let pname = cx.to_uint32(arg(args, 2))?;
-    with_ctx_mut(cx, this, |_, ctx| {
-        if ctx.is_lost() { return Ok(JsValue::NULL); }
-        let fbo_id = match fbo_for_target(ctx, target) {
-            Ok(Some(id)) => id,
-            Ok(None) => {
-                return Ok(match pname {
-                    gl::FRAMEBUFFER_ATTACHMENT_OBJECT_TYPE => JsValue::from_i32(gl::FRAMEBUFFER_DEFAULT as i32),
-                    gl::FRAMEBUFFER_ATTACHMENT_COLOR_ENCODING => JsValue::from_i32(gl::LINEAR as i32),
-                    gl::FRAMEBUFFER_ATTACHMENT_COMPONENT_TYPE => JsValue::from_i32(gl::UNSIGNED_NORMALIZED as i32),
-                    _ => JsValue::from_i32(8),
-                });
-            }
-            Err(c) => { ctx.record_error(c); return Ok(JsValue::NULL); }
-        };
-        let Some(fbo) = ctx.framebuffers.get(&fbo_id) else { return Ok(JsValue::NULL); };
-        let att = if attachment >= gl::COLOR_ATTACHMENT0 && (attachment - gl::COLOR_ATTACHMENT0) < MAX_COLOR_ATTACHMENTS as u32 {
-            fbo.color[(attachment - gl::COLOR_ATTACHMENT0) as usize]
-        } else if attachment == gl::DEPTH_ATTACHMENT { fbo.depth }
-        else if attachment == gl::STENCIL_ATTACHMENT { fbo.stencil }
-        else if attachment == gl::DEPTH_STENCIL_ATTACHMENT { fbo.depth_stencil }
-        else { ctx.record_error(gl::INVALID_ENUM); return Ok(JsValue::NULL); };
-
-        let Some(att) = att else {
-            return Ok(if pname == gl::FRAMEBUFFER_ATTACHMENT_OBJECT_TYPE {
-                JsValue::from_i32(gl::NONE as i32)
-            } else {
-                JsValue::NULL
-            });
-        };
-        match (att, pname) {
-            (FboAttachment::Texture { .. }, gl::FRAMEBUFFER_ATTACHMENT_OBJECT_TYPE) => Ok(JsValue::from_i32(gl::TEXTURE as i32)),
-            (FboAttachment::Renderbuffer { .. }, gl::FRAMEBUFFER_ATTACHMENT_OBJECT_TYPE) => Ok(JsValue::from_i32(gl::RENDERBUFFER as i32)),
-            (FboAttachment::Texture { tex_id, .. }, gl::FRAMEBUFFER_ATTACHMENT_OBJECT_NAME) => {
-                Ok(ctx.textures.get(&tex_id).and_then(|t| t.js_obj).map_or(JsValue::NULL, JsValue::from_obj))
-            }
-            (FboAttachment::Renderbuffer { rbo_id }, gl::FRAMEBUFFER_ATTACHMENT_OBJECT_NAME) => {
-                Ok(ctx.renderbuffers.get(&rbo_id).and_then(|r| r.js_obj).map_or(JsValue::NULL, JsValue::from_obj))
-            }
-            (FboAttachment::Texture { level, .. }, gl::FRAMEBUFFER_ATTACHMENT_TEXTURE_LEVEL) => Ok(JsValue::from_i32(level as i32)),
-            (FboAttachment::Texture { textarget, .. }, gl::FRAMEBUFFER_ATTACHMENT_TEXTURE_CUBE_MAP_FACE) => {
-                Ok(JsValue::from_i32(if textarget == gl::TEXTURE_2D { 0 } else { textarget as i32 }))
-            }
-            (FboAttachment::Texture { layer, .. }, gl::FRAMEBUFFER_ATTACHMENT_TEXTURE_LAYER) => Ok(JsValue::from_i32(layer as i32)),
-            (_, gl::FRAMEBUFFER_ATTACHMENT_COLOR_ENCODING) => Ok(JsValue::from_i32(gl::LINEAR as i32)),
-            (_, gl::FRAMEBUFFER_ATTACHMENT_COMPONENT_TYPE) => Ok(JsValue::from_i32(gl::UNSIGNED_NORMALIZED as i32)),
-            _ => { ctx.record_error(gl::INVALID_ENUM); Ok(JsValue::NULL) }
-        }
     })
 }
 
@@ -692,19 +495,27 @@ pub(crate) fn draw_buffers_for_ctx(
                 fbo.draw_buffers[i] = b;
             }
         }
-    } else if bufs.len() > 1 || (bufs.len() == 1 && bufs[0] != gl::NONE && bufs[0] != gl::BACK) {
+    } else if !matches!(bufs, [gl::NONE] | [gl::BACK]) {
         ctx.record_error(gl::INVALID_OPERATION);
+    } else {
+        ctx.flush_pending_pass();
+        ctx.default_draw_buffer = if bufs.first().copied() == Some(gl::BACK) { gl::BACK } else { gl::NONE };
     }
 }
 
-pub(crate) fn gl_draw_buffers(cx: &mut JsContext<'_>, this: JsValue, args: &[JsValue]) -> JsResult<JsValue> {
-    let arr = arg(args, 0);
-    let len = cx.length_of(arr)?;
-    let mut bufs = Vec::with_capacity(len);
+fn read_enum_seq(cx: &mut JsContext<'_>, val: JsValue) -> JsResult<Vec<u32>> {
+    let len = cx.length_of(val)?;
+    let mut out = Vec::with_capacity(len.min(64));
     for i in 0..len {
-        let v = cx.get_index(arr, i)?;
-        bufs.push(cx.to_uint32(v)?);
+        cx.vm.tick()?;
+        let v = cx.get_index(val, i)?;
+        out.push(cx.to_uint32(v)?);
     }
+    Ok(out)
+}
+
+pub(crate) fn gl_draw_buffers(cx: &mut JsContext<'_>, this: JsValue, args: &[JsValue]) -> JsResult<JsValue> {
+    let bufs = read_enum_seq(cx, arg(args, 0))?;
     with_ctx_mut(cx, this, |_, ctx| {
         draw_buffers_for_ctx(ctx, &bufs);
         Ok(JsValue::UNDEFINED)
@@ -713,107 +524,70 @@ pub(crate) fn gl_draw_buffers(cx: &mut JsContext<'_>, this: JsValue, args: &[JsV
 
 pub(crate) fn gl_read_buffer(cx: &mut JsContext<'_>, this: JsValue, args: &[JsValue]) -> JsResult<JsValue> {
     let src = cx.to_uint32(arg(args, 0))?;
-    with_ctx_mut(cx, this, |_, ctx| {
-        if ctx.is_lost() { return Ok(JsValue::UNDEFINED); }
+    update_ctx(cx, this, |ctx| {
         if let Some(fbo_id) = ctx.read_framebuffer {
+            if src == gl::BACK || (gl::COLOR_ATTACHMENT0 + MAX_COLOR_ATTACHMENTS as u32..=gl::COLOR_ATTACHMENT0 + 15).contains(&src) {
+                return ctx.record_error(gl::INVALID_OPERATION);
+            }
             if src != gl::NONE && !(gl::COLOR_ATTACHMENT0..gl::COLOR_ATTACHMENT0 + MAX_COLOR_ATTACHMENTS as u32).contains(&src) {
-                ctx.record_error(gl::INVALID_ENUM);
-                return Ok(JsValue::UNDEFINED);
+                return ctx.record_error(gl::INVALID_ENUM);
             }
             if let Some(fbo) = ctx.framebuffers.get_mut(&fbo_id) {
                 fbo.read_buffer = src;
             }
         } else if src != gl::NONE && src != gl::BACK {
             ctx.record_error(gl::INVALID_OPERATION);
+        } else {
+            ctx.default_read_buffer = src;
         }
-        Ok(JsValue::UNDEFINED)
     })
 }
 
 pub(crate) fn gl_blit_framebuffer(cx: &mut JsContext<'_>, this: JsValue, args: &[JsValue]) -> JsResult<JsValue> {
-    let sx0 = cx.to_int32(arg(args, 0))?;
-    let sy0 = cx.to_int32(arg(args, 1))?;
-    let sx1 = cx.to_int32(arg(args, 2))?;
-    let sy1 = cx.to_int32(arg(args, 3))?;
-    let dx0 = cx.to_int32(arg(args, 4))?;
-    let dy0 = cx.to_int32(arg(args, 5))?;
-    let dx1 = cx.to_int32(arg(args, 6))?;
-    let dy1 = cx.to_int32(arg(args, 7))?;
-    let mask = cx.to_uint32(arg(args, 8))?;
-    let filter = cx.to_uint32(arg(args, 9))?;
-    with_ctx_mut(cx, this, |_, ctx| {
-        if ctx.is_lost() { return Ok(JsValue::UNDEFINED); }
-        if !matches!(filter, gl::NEAREST | gl::LINEAR) {
-            ctx.record_error(gl::INVALID_ENUM);
-            return Ok(JsValue::UNDEFINED);
-        }
-        let valid_mask = gl::COLOR_BUFFER_BIT | gl::DEPTH_BUFFER_BIT | gl::STENCIL_BUFFER_BIT;
-        if (mask & !valid_mask) != 0 {
-            ctx.record_error(gl::INVALID_VALUE);
-            return Ok(JsValue::UNDEFINED);
-        }
-        if ctx.check_fbo_status(ctx.read_framebuffer) != gl::FRAMEBUFFER_COMPLETE
-            || ctx.check_fbo_status(ctx.draw_framebuffer) != gl::FRAMEBUFFER_COMPLETE
-        {
-            ctx.record_error(gl::INVALID_FRAMEBUFFER_OPERATION);
-            return Ok(JsValue::UNDEFINED);
-        }
-        let w = (dx1 - dx0).unsigned_abs().min((sx1 - sx0).unsigned_abs());
-        let h = (dy1 - dy0).unsigned_abs().min((sy1 - sy0).unsigned_abs());
-        if w == 0 || h == 0 || mask == 0 {
-            return Ok(JsValue::UNDEFINED);
-        }
-        ctx.flush_pending_pass();
-        let endpoint = |fbo_opt: Option<u64>, x: u32, y: u32| -> Option<GpuTextureCopyEndpoint> {
-            match fbo_opt {
-                None => Some(GpuTextureCopyEndpoint::Canvas(ctx.surface_id)),
-                Some(fid) => {
-                    let fbo = ctx.framebuffers.get(&fid)?;
-                    match fbo.color[0]? {
-                        FboAttachment::Texture { tex_id, level, layer, .. } => {
-                            Some(GpuTextureCopyEndpoint::Texture {
-                                texture: ctx.textures.get(&tex_id)?.gpu_id?,
-                                mip_level: level,
-                                origin: [x, y, layer],
-                                aspect: GpuTextureAspect::All,
-                            })
-                        }
-                        FboAttachment::Renderbuffer { rbo_id } => Some(GpuTextureCopyEndpoint::Texture {
-                            texture: ctx.renderbuffers.get(&rbo_id)?.gpu_id?,
-                            mip_level: 0,
-                            origin: [x, y, 0],
-                            aspect: GpuTextureAspect::All,
-                        }),
-                    }
-                }
-            }
-        };
-        if let (Some(src), Some(dst)) = (
-            endpoint(ctx.read_framebuffer, sx0.min(sx1).max(0) as u32, sy0.min(sy1).max(0) as u32),
-            endpoint(ctx.draw_framebuffer, dx0.min(dx1).max(0) as u32, dy0.min(dy1).max(0) as u32),
-        ) {
-            if ctx.draw_framebuffer.is_none() {
-                ctx.dirty = true;
-            }
-            if let Err(e) = ctx.device.copy_texture(GpuTextureCopyOp {
-                src,
-                dst,
-                extent: [w, h, 1],
-                linear_filter: filter == gl::LINEAR,
-            }) {
-                ctx.record_gpu_error(e);
-            }
-        }
+    let v = components::<i32, 8>(cx, args, 0)?;
+    let [mask, filter] = components::<u32, 2>(cx, args, 8)?;
+    with_active_ctx(cx, this, JsValue::UNDEFINED, |_, ctx| {
+        ctx.blit_framebuffer([v[0], v[1], v[2], v[3]], [v[4], v[5], v[6], v[7]], mask, filter)?;
         Ok(JsValue::UNDEFINED)
     })
 }
 
-pub(crate) fn gl_invalidate_framebuffer(cx: &mut JsContext<'_>, this: JsValue, args: &[JsValue]) -> JsResult<JsValue> {
-    let target = cx.to_uint32(arg(args, 0))?;
-    with_ctx_mut(cx, this, |_, ctx| {
-        if !ctx.is_lost() && fbo_for_target(ctx, target).is_err() {
-            ctx.record_error(gl::INVALID_ENUM);
+fn validate_invalidate_attachments(is_fbo: bool, atts: &[u32]) -> Result<(), u32> {
+    for &a in atts {
+        if is_fbo {
+            if (gl::COLOR_ATTACHMENT0..gl::COLOR_ATTACHMENT0 + MAX_COLOR_ATTACHMENTS as u32).contains(&a)
+                || matches!(a, gl::DEPTH_ATTACHMENT | gl::STENCIL_ATTACHMENT | gl::DEPTH_STENCIL_ATTACHMENT)
+            {
+                continue;
+            }
+            if (gl::COLOR_ATTACHMENT0..=gl::COLOR_ATTACHMENT0 + 15).contains(&a) {
+                return Err(gl::INVALID_OPERATION);
+            }
+            return Err(gl::INVALID_ENUM);
+        } else if !matches!(a, gl::COLOR | gl::DEPTH | gl::STENCIL) {
+            return Err(gl::INVALID_ENUM);
         }
-        Ok(JsValue::UNDEFINED)
+    }
+    Ok(())
+}
+
+pub(crate) fn gl_invalidate_framebuffer<const SUB: bool>(
+    cx: &mut JsContext<'_>, this: JsValue, args: &[JsValue],
+) -> JsResult<JsValue> {
+    let target = cx.to_uint32(arg(args, 0))?;
+    let atts = read_enum_seq(cx, arg(args, 1))?;
+    let invalid_size = if SUB {
+        let [width, height] = components::<i32, 2>(cx, args, 4)?;
+        width < 0 || height < 0
+    } else {
+        false
+    };
+    update_ctx(cx, this, |ctx| {
+        if invalid_size {
+            return ctx.record_error(gl::INVALID_VALUE);
+        }
+        let result = fbo_for_target(ctx, target)
+            .and_then(|id| validate_invalidate_attachments(id.is_some(), &atts));
+        if let Err(code) = result { ctx.record_error(code); }
     })
 }

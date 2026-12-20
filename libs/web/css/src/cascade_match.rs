@@ -1,12 +1,13 @@
 #![forbid(unsafe_code)]
 //! Candidate matching and rule ordering for a single element or pseudo-element.
+use crate::container::QueryContext;
 use crate::engine::{Origin, Rule, RuleSet, StyleEngine};
 use crate::media_cache::{matches_media, WorkerMedia};
 use crate::nth_cache::NthIndexCache;
 use crate::scoping::{ShadowStyleCtx, Stage};
 use crate::scratch::{Entry, StyleScratch};
 use crate::shorthand::Block;
-use crate::{AncestorBloom, ContainerScope, PseudoElemState, PseudoElement, SelectorElement, ViewportCtx};
+use crate::{AncestorBloom, PseudoElemState, PseudoElement, SelectorElement};
 use std::cmp::Reverse;
 
 /// What candidate matching did with one rule for one element.
@@ -65,12 +66,12 @@ impl StyleEngine {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn scoped_rules(&self, bucket: &[u32], pseudo: Option<PseudoElement>, vp: ViewportCtx,
-        containers: ContainerScope<'_>, media: &mut WorkerMedia, out: &mut Vec<u32>,
-        proximities: &mut Vec<(u32, u32)>, (state, aliases): (PseudoElemState, u32), nth: &mut NthIndexCache,
+    fn scoped_rules<E: SelectorElement>(&self, bucket: &[u32], pseudo: Option<PseudoElement>,
+        queries: QueryContext<'_, E>, media: &mut WorkerMedia, out: &mut Vec<u32>,
+        proximities: &mut Vec<(u32, u32)>, (state, aliases, highlight): (PseudoElemState, u64, &str), nth: &mut NthIndexCache,
         mut test: impl FnMut(&Rule, &mut NthIndexCache) -> Option<u32>) {
         if bucket.is_empty() { return; }
-        let bits = self.media.bits(vp, media);
+        let bits = self.media.bits(queries.viewport, media);
         let aliases = pseudo.map_or(0, |pe| crate::carousel_props::alias_mask(pe, aliases));
         proximities.clear();
         proximities.extend(bucket.iter().copied().filter_map(|i| {
@@ -78,8 +79,8 @@ impl StyleEngine {
             let pe_ok = r.selector.pseudo_element == pseudo
                 || r.selector.pseudo_element.is_some_and(|pe| pe.mask() & aliases != 0);
             if pe_ok && matches_media(bits, r.media)
-                && self.container_matches(r.container, containers)
-                && (pseudo.is_none() || r.selector.matches_post_pseudo_state(state)) { test(r, &mut *nth).map(|p| (i, p)) } else { None }
+                && self.container_matches(r.container, queries)
+                && (pseudo.is_none() || r.selector.matches_pseudo(state, highlight)) { test(r, &mut *nth).map(|p| (i, p)) } else { None }
         }));
         proximities.sort_unstable_by_key(|&(i, prox)| {
             let r = &self.rules.rules[i as usize];
@@ -104,13 +105,13 @@ impl StyleEngine {
     /// shared counters under one short lock (never held while a selector is matched).
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn collect_cascade<E: SelectorElement>(&self, el: E, pseudo: Option<PseudoElement>,
-        vp: ViewportCtx, inline: Option<&Block>, hints: Option<&RuleSet>, shadow: &ShadowStyleCtx<'_, E>,
-        containers: ContainerScope<'_>, bloom: Option<&AncestorBloom>, s: &mut StyleScratch) -> Option<u8> {
+        queries: QueryContext<'_, E>, inline: Option<&Block>, hints: Option<&RuleSet>, shadow: &ShadowStyleCtx<'_, E>,
+        bloom: Option<&AncestorBloom>, s: &mut StyleScratch) -> Option<u8> {
         let Some(shared) = &self.selector_profile else {
-            return self.collect_cascade_into(el, pseudo, vp, inline, hints, shadow, containers, bloom, s, ());
+            return self.collect_cascade_into(el, pseudo, queries, inline, hints, shadow, bloom, s, ());
         };
         let mut events: Vec<(u32, SelectorEvent)> = Vec::new();
-        let flags = self.collect_cascade_into(el, pseudo, vp, inline, hints, shadow, containers, bloom, s, &mut events);
+        let flags = self.collect_cascade_into(el, pseudo, queries, inline, hints, shadow, bloom, s, &mut events);
         let mut profile = shared.lock().unwrap_or_else(|e| e.into_inner());
         for (rule, event) in events {
             profile.record(rule, event);
@@ -121,11 +122,12 @@ impl StyleEngine {
     /// `collect_cascade`, reporting what happened to each candidate rule of this engine to `sink`.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn collect_cascade_into<E: SelectorElement>(&self, el: E, pseudo: Option<PseudoElement>,
-        vp: ViewportCtx, inline: Option<&Block>, hints: Option<&RuleSet>, shadow: &ShadowStyleCtx<'_, E>,
-        containers: ContainerScope<'_>, bloom: Option<&AncestorBloom>, s: &mut StyleScratch,
+        queries: QueryContext<'_, E>, inline: Option<&Block>, hints: Option<&RuleSet>, shadow: &ShadowStyleCtx<'_, E>,
+        bloom: Option<&AncestorBloom>, s: &mut StyleScratch,
         mut sink: impl SelectorSink) -> Option<u8> {
         self.rules.candidates(el, pseudo, s);
-        if pseudo.is_some() && s.candidates.is_empty() && shadow.host_engine.is_none() && shadow.slotted_engine.is_none() && shadow.parts.is_empty() {
+        if pseudo.is_some() && s.candidates.is_empty() && shadow.host_engine.is_none() && shadow.slotted_engine.is_none() && shadow.parts.is_empty()
+            && (self.rules.part_rules.is_empty() || el.attr("part").is_none()) {
             return None;
         }
         s.clear_for_element();
@@ -144,12 +146,15 @@ impl StyleEngine {
             lazy_bloom.insert(AncestorBloom::from_ancestors(el)).might_contain_hashes(hashes)
         };
         if !s.candidates.is_empty() {
-            let bits = self.media.bits(vp, &mut s.media);
+            let bits = self.media.bits(queries.viewport, &mut s.media);
             let state = s.pseudo_state;
+            let highlight = &s.highlight_name;
             let (rules, hot) = (&self.rules.rules, &self.rules.rules_hot);
             // A bucket proves a selector only for an ordinary element: a featureless shadow host
             // matches no type, ID or class, whatever its `class` attribute holds.
-            let bucket_proves = pseudo.is_none() && el.shadow_host_argument().is_none();
+            // A folded tag bucket cannot prove the case of a foreign element's name.
+            let bucket_proves = pseudo.is_none() && el.shadow_host_argument().is_none()
+                && el.namespace_uri() == Some("http://www.w3.org/1999/xhtml");
             for &i in &s.candidates {
                 // Only the 16-byte `RuleHot` is read unless a condition or a pseudo-element
                 // needs the rule, or the bucket does not prove the selector.
@@ -157,8 +162,8 @@ impl StyleEngine {
                 sink.count(i, SelectorEvent::Candidate);
                 if h.has_conditions() || pseudo.is_some() {
                     let r = &rules[i as usize];
-                    if !(matches_media(bits, r.media) && self.container_matches(r.container, containers)
-                        && (pseudo.is_none() || r.selector.matches_post_pseudo_state(state))) {
+                    if !(matches_media(bits, r.media) && self.container_matches(r.container, queries)
+                        && (pseudo.is_none() || r.selector.matches_pseudo(state, highlight))) {
                         continue;
                     }
                 }
@@ -178,6 +183,32 @@ impl StyleEngine {
                 }
             }
         }
+        // `:host::part()` (CSS Shadow Parts §3) styles the host tree's own parts: the same
+        // encapsulation context as that tree's other rules.
+        if !self.rules.part_rules.is_empty() {
+            if let Some(part) = el.attr("part") {
+                if let Some(host) = crate::selector_match::containing_host(el) {
+                    let names: Vec<String> = part.split_ascii_whitespace().map(str::to_owned).collect();
+                    let bits = self.media.bits(queries.viewport, &mut s.media);
+                    for &i in &self.rules.part_rules {
+                        let r = &self.rules.rules[i as usize];
+                        if r.selector.pseudo_element != pseudo || !r.selector.may_match_shadow_host(false)
+                            || !matches_media(bits, r.media) || !self.container_matches(r.container, queries)
+                            || (pseudo.is_some() && !r.selector.matches_pseudo(s.pseudo_state, &s.highlight_name)) {
+                            continue;
+                        }
+                        let nth = &mut s.nth_cache;
+                        let mut matches = |scope: Option<&crate::selector_match::ElementPath>| {
+                            r.selector.matches_part_in_scope_cached(host, &names, el, scope, Some(&mut *nth))
+                        };
+                        let prox = if r.scope == 0 { matches(None).then_some(u32::MAX) } else { self.scoped_proximity(r, host, matches) };
+                        if let Some(prox) = prox {
+                            s.matched_prox.push((i, prox));
+                        }
+                    }
+                }
+            }
+        }
         s.matched_prox.sort_unstable_by_key(|&(i, prox)| {
             let r = &self.rules.rules[i as usize];
             (r.origin, self.rank(r), r.selector.specificity, Reverse(prox), r.order)
@@ -194,23 +225,31 @@ impl StyleEngine {
             (!self.rules.rules[i as usize].block.important.is_empty()).then_some(i)
         }));
         if let Some((e, host)) = shadow.host_engine {
-            e.scoped_rules(&e.rules.host_rules, pseudo, vp, containers, &mut s.host_media, &mut s.host,
-                &mut s.matched_prox, (s.pseudo_state, s.pseudo_alias_mask), &mut s.nth_cache,
+            e.scoped_rules(&e.rules.host_rules, pseudo, queries, &mut s.host_media, &mut s.host,
+                &mut s.matched_prox, (s.pseudo_state, s.pseudo_alias_mask, &s.highlight_name), &mut s.nth_cache,
                 |r, nth| e.match_rule_scope(r, host, Some(nth)));
         }
         if let Some((e, slot)) = shadow.slotted_engine {
-            e.scoped_rules(&e.rules.slotted_rules, pseudo, vp, containers, &mut s.slot_media, &mut s.slotted,
-                &mut s.matched_prox, (s.pseudo_state, s.pseudo_alias_mask), &mut s.nth_cache,
+            e.scoped_rules(&e.rules.slotted_rules, pseudo, queries, &mut s.slot_media, &mut s.slotted,
+                &mut s.matched_prox, (s.pseudo_state, s.pseudo_alias_mask, &s.highlight_name), &mut s.nth_cache,
                 |r, nth| r.selector.matches_slotted_cached(el, slot, Some(nth)).then_some(u32::MAX));
         }
         s.part.resize_with(shadow.parts.len(), Vec::new);
         s.part_media.resize_with(shadow.parts.len(), Default::default);
         for (k, level) in shadow.parts.iter().enumerate() {
             let e = level.engine;
-            e.scoped_rules(&e.rules.part_rules, pseudo, vp, containers, &mut s.part_media[k], &mut s.part[k],
-                &mut s.matched_prox, (s.pseudo_state, s.pseudo_alias_mask), &mut s.nth_cache, |r, nth| {
+            if level.slotted {
+                e.scoped_rules(&e.rules.slotted_rules, pseudo, queries, &mut s.part_media[k], &mut s.part[k],
+                    &mut s.matched_prox, (s.pseudo_state, s.pseudo_alias_mask, &s.highlight_name), &mut s.nth_cache,
+                    |r, nth| r.selector.matches_slotted_cached(el, level.host, Some(nth)).then_some(u32::MAX));
+                continue;
+            }
+            e.scoped_rules(&e.rules.part_rules, pseudo, queries, &mut s.part_media[k], &mut s.part[k],
+                &mut s.matched_prox, (s.pseudo_state, s.pseudo_alias_mask, &s.highlight_name), &mut s.nth_cache, |r, nth| {
                     let mut matches = |scope: Option<&crate::selector_match::ElementPath>| {
                         r.selector.matches_part_in_scope_cached(level.host, &level.names, el, scope, Some(&mut *nth))
+                            || level.own.as_ref().is_some_and(|(host, names)| r.selector.may_match_shadow_host(false)
+                                && r.selector.matches_part_in_scope_cached(*host, names, el, scope, Some(&mut *nth)))
                     };
                     if r.scope == 0 { return matches(None).then_some(u32::MAX); }
                     e.scoped_proximity(r, level.host, matches)
@@ -239,6 +278,9 @@ impl StyleEngine {
             }
         }
         if let Some((e, _)) = shadow.host_engine { append_rules(&mut s.seq, &s.host, e, 2, false, &mut flags); }
+        for (k, level) in shadow.parts.iter().enumerate().rev().filter(|(_, level)| level.slotted) {
+            append_rules(&mut s.seq, &s.part[k], level.engine, PART_CONTEXT + k, false, &mut flags);
+        }
         if let Some((e, _)) = shadow.slotted_engine { append_rules(&mut s.seq, &s.slotted, e, 3, false, &mut flags); }
         if pseudo.is_none() && !self.pres_hints.is_empty() {
             self.pres_hints.candidates(el, None, s);
@@ -263,10 +305,10 @@ impl StyleEngine {
             flags |= block.flags;
             append_block(&mut s.seq, block, inline_stage);
         }
-        for (k, level) in shadow.parts.iter().enumerate() {
+        for (k, level) in shadow.parts.iter().enumerate().filter(|(_, level)| !level.slotted) {
             append_rules(&mut s.seq, &s.part[k], level.engine, PART_CONTEXT + k, false, &mut flags);
         }
-        for (k, level) in shadow.parts.iter().enumerate().rev() {
+        for (k, level) in shadow.parts.iter().enumerate().rev().filter(|(_, level)| !level.slotted) {
             level.engine.shadow_important(&mut s.part[k]);
             append_rules(&mut s.seq, &s.part[k], level.engine, PART_CONTEXT + k, true, &mut flags);
         }
@@ -275,6 +317,10 @@ impl StyleEngine {
         if let Some((e, _)) = shadow.slotted_engine {
             e.shadow_important(&mut s.slotted);
             append_rules(&mut s.seq, &s.slotted, e, 3, true, &mut flags);
+        }
+        for (k, level) in shadow.parts.iter().enumerate().filter(|(_, level)| level.slotted) {
+            level.engine.shadow_important(&mut s.part[k]);
+            append_rules(&mut s.seq, &s.part[k], level.engine, PART_CONTEXT + k, true, &mut flags);
         }
         if let Some((e, _)) = shadow.host_engine {
             e.shadow_important(&mut s.host);

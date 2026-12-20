@@ -53,16 +53,14 @@ fn build(engine: &StyleEngine, n: &N, parent: Option<&ComputedStyle>) -> LayoutI
         N::Img(id, css, w, h) => LayoutInputNode::Element {
             id: LayoutNodeId(*id),
             tag: "img".into(),
-            style: engine.compute_style(El("img"), parent, &parse_inline_style(css), vp),
+            style: engine.compute_style(El("img"), parent, &parse_inline_style(css), vp).into(),
             children: Vec::new(),
             table_span: TableSpan::ONE,
-            intrinsic_size: Some(Size::new(*w, *h)),
-            natural: None,
-            image: Some(ImageHandle(1)),
-            svg: None,
-            canvas: None,
-            video: None,
-            form: None,
+            replaced: makepad_web_layout::ReplacedInput {
+                intrinsic_size: Some(Size::new(*w, *h)),
+                content: Some(makepad_web_layout::PaintContent::Image(ImageHandle(1))),
+                ..Default::default()
+            },
             marker: None,
         },
     }
@@ -157,6 +155,21 @@ fn css2_clearance_empty_table_abspos_and_inline_relpos() {
     }).unwrap();
     assert_eq!(text_rect.x, 25.0);
     assert!(text_rect.y >= 15.0);
+}
+
+#[test]
+fn automatic_line_clamp_reads_the_stretched_grid_item_height() {
+    let clamped = |style| layout(&el(1, "display:grid;grid-template-rows:20px;width:200px", vec![
+        el(2, style, vec![el(3, "", vec![
+            el(4, "height:100%;font-size:10px;line-height:20px;white-space:pre", vec![text(5, "A\nB\nC")]),
+        ])]),
+    ]));
+    let stretched = clamped("line-clamp:auto;min-height:0");
+    let fixed = clamped("line-clamp:auto;min-height:0;height:20px");
+    assert_eq!(r(&stretched, 2).height, 20.);
+    let lines = |tree: &PaintableTree| tree.find(LayoutNodeId(4)).unwrap().lines.len();
+    assert_eq!(lines(&fixed), 1);
+    assert_eq!(lines(&stretched), lines(&fixed));
 }
 
 #[test]

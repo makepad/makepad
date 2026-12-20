@@ -25,7 +25,7 @@ use makepad_web_css::{
     StyleEngine, ViewportCtx,
 };
 use makepad_web_layout::{compute_layout, LayoutInputNode};
-use makepad_web_types::{BorderRadii, DisplayItem, ImageHandle, Rect, Size, TextMeasurer};
+use makepad_web_types::{BorderRadii, DisplayItem, DisplayList, ImageHandle, Rect, Size, TextMeasurer};
 
 /// The `href` prefix of a picture the page fetched and uploaded for an SVG element.
 const IMAGE_HANDLE_HREF: &str = "makepad-image-handle:";
@@ -172,7 +172,7 @@ impl Raster<'_> {
             return;
         }
         let (saved_clip, depth) = (self.clip.clone(), self.frames.len());
-        self.item(&DisplayItem::PushClip { rect, radii: BorderRadii::ZERO });
+        self.item(&DisplayList::default(), &DisplayItem::PushClip { rect, radii: BorderRadii::ZERO });
         if let Some(fb) = picture.filter(|fb| fb.width > 0 && fb.height > 0) {
             self.picture(fit(rect, fb.width as f32, fb.height as f32, par), Some(fb));
         } else if let Some((src, _)) = data {
@@ -228,10 +228,10 @@ impl Raster<'_> {
         let (saved_xf, saved_clip, depth) = (self.transform, self.clip.clone(), self.frames.len());
         self.transform = mul_affine(self.transform, [1.0, 0.0, 0.0, 1.0, rect.x, rect.y]);
         if clip {
-            self.item(&DisplayItem::PushClip { rect: Rect::new(0.0, 0.0, rect.width, rect.height), radii: BorderRadii::ZERO });
+            self.item(&list, &DisplayItem::PushClip { rect: Rect::new(0.0, 0.0, rect.width, rect.height), radii: BorderRadii::ZERO });
         }
         for item in &list.items {
-            self.item(item);
+            self.item(&list, item);
         }
         while self.frames.len() > depth {
             let kind = self.frames.last().map(Frame::kind).expect("an open frame");

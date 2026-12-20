@@ -171,6 +171,7 @@ fn push_pseudo(out: &mut String, pseudo: &PseudoClass) {
         P::Hover => ":hover",
         P::Active => ":active",
         P::Focus => ":focus",
+        P::FocusVisible => ":focus-visible",
         P::FocusWithin => ":focus-within",
         P::Checked => ":checked",
         P::Disabled => ":disabled",
@@ -181,23 +182,50 @@ fn push_pseudo(out: &mut String, pseudo: &PseudoClass) {
         P::Invalid => ":invalid",
         P::ReadOnly => ":read-only",
         P::ReadWrite => ":read-write",
-        P::Link => ":link",
-        P::Visited => ":visited",
+        P::Link | P::RelativeLink => ":link",
+        P::Visited | P::RelativeVisited => ":visited",
         P::AnyLink => ":any-link",
+        P::LinkTo(location) => {
+            out.push_str(":link-to(");
+            out.push_str(&location.css());
+            return out.push(')');
+        }
         P::Root => ":root",
         P::Scope => ":scope",
         P::Target => ":target",
         P::Modal => ":modal",
         P::PopoverOpen => ":popover-open",
+        P::Open => ":open",
         P::Empty => ":empty",
         P::Defined => ":defined",
+        P::AnimatedImage => ":animated-image",
+        P::Meter(crate::ua::MeterRegion::Optimum) => ":optimum",
+        P::Meter(crate::ua::MeterRegion::Suboptimum) => ":suboptimum",
+        P::Meter(crate::ua::MeterRegion::EvenLessGood) => ":even-less-good",
+        P::CustomState(name) => {
+            out.push_str(":state(");
+            out.push_str(&crate::css_escape(name));
+            return out.push(')');
+        }
         P::Fullscreen => ":fullscreen",
         P::TargetCurrent => ":target-current",
         P::TargetBefore => ":target-before",
         P::TargetAfter => ":target-after",
+        P::HighlightName(name) => {
+            out.push('(');
+            out.push_str(&crate::css_escape(name));
+            return out.push(')');
+        }
+        P::SearchCurrent(true) => ":current",
+        P::SearchCurrent(false) => ":not(:current)",
         P::Dir(crate::style::Direction::Ltr) => ":dir(ltr)",
         P::Dir(crate::style::Direction::Rtl) => ":dir(rtl)",
         // The parser keeps no name for a pseudo-class whose state the engine does not track.
+        P::PlaceholderShown => ":placeholder-shown",
+        P::Indeterminate => ":indeterminate",
+        P::Default => ":default",
+        P::InRange => ":in-range",
+        P::OutOfRange => ":out-of-range",
         P::Never => ":-untracked",
         P::Host(None) => ":host",
         P::NthChild { a, b, of } => return nth(out, ":nth-child(", *a, *b, of.as_ref()),
@@ -207,6 +235,13 @@ fn push_pseudo(out: &mut String, pseudo: &PseudoClass) {
         P::Not(l) => return list(out, ":not(", l),
         P::Is(l) => return list(out, ":is(", l),
         P::Where(l) => return list(out, ":where(", l),
+        P::HasSlotted(None) => ":has-slotted",
+        P::HasSlotted(Some(l)) => return list(out, ":has-slotted(", l),
+        P::HostContext(compound) => {
+            out.push_str(":host-context(");
+            push_compound(out, compound);
+            return out.push(')');
+        }
         P::Host(Some(compound)) => {
             out.push_str(":host(");
             push_compound(out, compound);
@@ -226,6 +261,11 @@ fn push_pseudo(out: &mut String, pseudo: &PseudoClass) {
             return out.push(')');
         }
         P::Lang(ranges) => return out.push_str(&format!(":lang({})", ranges.join(", "))),
+        P::Heading(levels) if levels.is_empty() => ":heading",
+        P::Heading(levels) => {
+            let levels: Vec<String> = levels.iter().map(i32::to_string).collect();
+            return out.push_str(&format!(":heading({})", levels.join(", ")));
+        }
     };
     out.push_str(plain);
 }
@@ -233,6 +273,8 @@ fn push_pseudo(out: &mut String, pseudo: &PseudoClass) {
 fn push_compound(out: &mut String, compound: &Compound) {
     for simple in &compound.simples {
         match simple {
+            // A default namespace's implied universal selector is not written.
+            SimpleSelector::Universal(NsPrefix::Named(_)) if compound.simples.len() > 1 => {}
             SimpleSelector::Universal(ns) => out.push_str(if *ns == NsPrefix::None { "|*" } else { "*" }),
             SimpleSelector::Type(ns, name) => {
                 if *ns == NsPrefix::None {
@@ -248,13 +290,14 @@ fn push_compound(out: &mut String, compound: &Compound) {
                 out.push('.');
                 out.push_str(class);
             }
-            SimpleSelector::Attr { ns, name, op, value, case } => {
-                out.push('[');
-                if *ns == NsPrefix::Any {
-                    out.push_str("*|");
-                }
-                out.push_str(name);
+            SimpleSelector::Attr { ns, name, authored, op, value, case } => {
                 let op = match op {
+                    AttrOp::ClassPrefix => {
+                        out.push('.');
+                        out.push_str(&crate::cssom::css_escape(value));
+                        out.push('*');
+                        continue;
+                    }
                     AttrOp::Exists => "",
                     AttrOp::Equals => "=",
                     AttrOp::Includes => "~=",
@@ -263,6 +306,11 @@ fn push_compound(out: &mut String, compound: &Compound) {
                     AttrOp::Suffix => "$=",
                     AttrOp::Substring => "*=",
                 };
+                out.push('[');
+                if *ns == NsPrefix::Any {
+                    out.push_str("*|");
+                }
+                out.push_str(authored.as_deref().unwrap_or(name));
                 if !op.is_empty() {
                     out.push_str(&format!("{op}\"{}\"", value.replace('\\', "\\\\").replace('"', "\\\"")));
                     out.push_str(match case {
@@ -362,6 +410,7 @@ fn push_condition(out: &mut String, condition: &Condition<MediaFeature>, nested:
         Condition::And(terms) => group(out, terms, " and "),
         Condition::Or(terms) => group(out, terms, " or "),
         Condition::Invalid => out.push_str("(invalid)"),
+        Condition::Unknown => out.push_str("(unknown)"),
     }
 }
 
@@ -436,6 +485,7 @@ impl StyleEngine {
         if let Some(slot) = self.sheet_sources.get_mut(ordinal + 1) {
             *slot = source;
         }
+        self.touch();
     }
 
     /// Author sheets added so far.
@@ -451,6 +501,7 @@ impl StyleEngine {
             (false, true) => self.selector_profile = None,
             _ => {}
         }
+        self.touch();
     }
 
     /// The counters gathered since the profiler was armed, or `None` when it is not.
@@ -472,8 +523,8 @@ impl StyleEngine {
     ) -> usize {
         let mut scratch = StyleScratch::new();
         match profile {
-            Some(profile) => self.collect_cascade_into(el, None, vp, None, hints, &shadow, containers, None, &mut scratch, profile),
-            None => self.collect_cascade_into(el, None, vp, None, hints, &shadow, containers, None, &mut scratch, ()),
+            Some(profile) => self.collect_cascade_into(el, None, containers.queries(vp, None, None), None, hints, &shadow, None, &mut scratch, profile),
+            None => self.collect_cascade_into(el, None, containers.queries(vp, None, None), None, hints, &shadow, None, &mut scratch, ()),
         };
         scratch.matched.len()
     }
@@ -507,7 +558,7 @@ impl StyleEngine {
         let inline_block = (!inline.is_empty()).then(|| prepare_block(inline));
         let mut scratch = StyleScratch::new();
         let collected =
-            self.collect_cascade_into(el, None, vp, inline_block.as_ref(), hints, &shadow, containers, None, &mut scratch, ());
+            self.collect_cascade_into(el, None, containers.queries(vp, None, None), inline_block.as_ref(), hints, &shadow, None, &mut scratch, ());
         if collected.is_none() {
             return (Vec::new(), Vec::new());
         }
@@ -646,10 +697,12 @@ mod tests {
     fn format_complex_selector_roundtrips_combinators_and_pseudos() {
         for text in [
             "div > .card + p:hover::before",
+            ".tag-*.item--*:has(> .child-*)",
             "ul li ~ li:nth-child(2n+1):not(.x, #y)",
             "a[href^=\"http\" i]:nth-last-child(-n+3 of .row)",
             ":is(h1, h2) > span:first-child::first-line",
             "section:has(> img, + p) *",
+            "nav:has(:is(:link, :visited, :any-link))",
             "input[type=\"checkbox\"]:checked:focus-within",
         ] {
             let parsed = parse_selector_str(text).unwrap();
@@ -657,6 +710,20 @@ mod tests {
             assert_eq!(formatted, text, "left-to-right source order");
             assert_eq!(parse_selector_str(&formatted).unwrap(), parsed, "formatted text parses back to the same selector: {text}");
         }
+    }
+
+    #[test]
+    fn class_prefix_requires_an_exact_dash_run_and_a_suffix() {
+        let tree: [Row; 3] = [("body", "", "", None), ("div", "", "x tag-one-two", Some(0)), ("p", "", "tag- tag--a", Some(0))];
+        let prefix = parse_selector_str(".tag-*").unwrap();
+        assert!(prefix.matches(El(&tree, 1)));
+        assert!(!prefix.matches(El(&tree, 2)));
+        assert!(parse_selector_str(".tag--*").unwrap().matches(El(&tree, 2)));
+        assert!(parse_selector_str("body:has(> .tag-*)").unwrap().matches(El(&tree, 0)));
+        assert!(!parse_selector_str(".TAG-*").unwrap().matches(El(&tree, 1)));
+        assert!(parse_selector_str(".tag*").is_err());
+        assert!(parse_selector_str(".tag-**").is_err());
+        assert_eq!(crate::cssom::serialize_selector("*.tag-*.active", false), ".tag-*.active");
     }
 
     #[test]

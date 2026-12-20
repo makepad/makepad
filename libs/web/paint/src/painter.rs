@@ -11,13 +11,13 @@ use crate::background::{
     backdrop, canvas_background, decor, inline_decor_sliced, inner_radii, inset_shadows, outline,
     outer_shadows, paint_background, radii, BgContext, LocalScroll,
 };
-use crate::background_clip::TextClipScope;
-use crate::stacking::{build_ops, Op};
+use crate::background_clip::{TextClipScope, TextMask};
+use crate::stacking::{build_ops_with, Op, StickyOps};
 use crate::text_paint::TextPainter;
 pub(crate) use crate::painter_box::{content, effective_scroll_offset, has_face, line_clamp_float_clip, overflow_clip};
 use makepad_web_css::{BorderCollapse, ComputedStyle, Display, Float, Position, VerticalAlign, Visibility};
 use makepad_web_layout::{CollapsedSeg, LineItem, PaintContent, PaintNode, PaintableTree};
-use makepad_web_types::{BorderRadii, BorderStyle, DisplayItem, DisplayList, EdgeSizes, Point, Rect, ScrollId, Size};
+use makepad_web_types::{BorderRadii, BorderStyle, Color, DisplayItem, DisplayList, EdgeSizes, Point, Rect, ScrollId, Size};
 use std::collections::HashMap;
 
 /// The scroll id of a box: its node id plus one (zero is the viewport).
@@ -34,7 +34,7 @@ pub(crate) fn visible(style: &ComputedStyle) -> bool {
 }
 
 pub(crate) fn emit_marker_image(n: &PaintNode, out: &mut Vec<DisplayItem>) {
-    let Some((picture, rect)) = n.marker_image else { return };
+    let Some((picture, rect)) = n.marker_image() else { return };
     if !visible(&n.style) || rect.width <= 0.0 || rect.height <= 0.0 { return; }
     match picture {
         makepad_web_types::PictureRef::Image(image) => {
@@ -47,8 +47,21 @@ pub(crate) fn emit_marker_image(n: &PaintNode, out: &mut Vec<DisplayItem>) {
     }
 }
 
-pub(crate) fn emit_column_rules(n: &PaintNode, out: &mut Vec<DisplayItem>) {
-    if !n.column_rules.is_empty() && visible(&n.style) { table_edges(&n.column_rules, out); }
+pub(crate) fn emit_column_rules(tree: &PaintableTree, i: usize, out: &mut Vec<DisplayItem>) {
+    let n = &tree.nodes[i];
+    if n.column_rules().is_empty() || !visible(&n.style) { return; }
+    // Decorations paint behind the children, in the same scrolling space.
+    let clip = crate::spatial::node_clips_overflow(i, n);
+    let scroll = clip && n.style.box_style.is_scroll_container();
+    if clip {
+        let (rect, radii) = overflow_clip(n);
+        out.push(crate::corner_shape::box_clip(n, rect, radii));
+    }
+    if scroll { out.push(DisplayItem::PushScroll { id: scroll_id(tree, i), offset: effective_scroll_offset(n) }); }
+    // Gap endpoints already account for junctions and insets in layout.
+    for rule in n.column_rules() { paint_edge(rule, rule.rect, out); }
+    if scroll { out.push(DisplayItem::PopScroll); }
+    if clip { out.push(DisplayItem::PopClip); }
 }
 
 pub(crate) fn first_line_styles(tree: &PaintableTree, mut block: usize) -> Option<(&ComputedStyle, &ComputedStyle)> {
@@ -78,7 +91,7 @@ pub(crate) fn first_line_bg_rect(tree: &PaintableTree, block: usize) -> Option<(
     let n = &tree.nodes[block];
     let line = n.lines.first()?;
     let (parent, fl) = first_line_styles(tree, block)?;
-    if !visible(&n.style) || (fl.box_style.background_color.a == 0 && !fl.box_style.has_background_image()) { return None; }
+    if !visible(&n.style) || (fl.box_style.paint.background_color.a == 0 && !fl.box_style.has_background_image()) { return None; }
     if line.items.iter().any(|it| matches!(it, LineItem::InlineBox { node, .. }
         if tree.nodes[*node].id.is_none() && tree.nodes[*node].style.as_ref() == fl)) { return None; }
     let rects = line.items.iter().map(|it| match it {
@@ -93,7 +106,7 @@ pub(crate) fn first_line_bg_rect(tree: &PaintableTree, block: usize) -> Option<(
 
     // A shifted descendant cannot supply the fictional inline box's baseline metrics.
     let all_inline_baseline = !line.items.iter().any(|it| matches!(it, LineItem::InlineBox { node, .. }
-        if tree.nodes[*node].style.box_style.vertical_align != VerticalAlign::Baseline));
+        if tree.nodes[*node].style.box_style.misc.vertical_align != VerticalAlign::Baseline));
     let font = &fl.inherited;
     let metrics = line.items.iter().find_map(|it| {
         let LineItem::Text(t) = it else { return None };
@@ -110,7 +123,7 @@ pub(crate) fn first_line_bg_rect(tree: &PaintableTree, block: usize) -> Option<(
     let em_h = (ascent + descent).max(0.0);
     let half = (font.line_height_px(em_h) - em_h) * 0.5;
     let baseline_top = line.baseline - ascent;
-    let y = match fl.box_style.vertical_align {
+    let y = match fl.box_style.misc.vertical_align {
         VerticalAlign::Top => line.rect.y + half,
         VerticalAlign::Bottom => line.rect.bottom() - em_h - half,
         VerticalAlign::Baseline => baseline_top,
@@ -140,7 +153,7 @@ pub(crate) fn first_line_gradient(tree: &PaintableTree, block: usize, style: &Co
     if color == parent.inherited.color || style.inherited.color != parent.inherited.color { return None; }
     let mut used = style.clone();
     std::sync::Arc::make_mut(&mut used.inherited).color = color;
-    for image in &mut used.box_style.background_images {
+    for image in &mut used.box_style.paint_mut().background_images {
         if let BackgroundImage::Gradient(g) = image {
             for stop in &mut g.stops {
                 if stop.color == parent.inherited.color { stop.color = color; }
@@ -218,28 +231,32 @@ pub(crate) fn table_edges(edges: &[CollapsedSeg], out: &mut Vec<DisplayItem>) {
             rect.y -= start;
             rect.height += start + end;
         }
-        if rect.width <= 0.0 || rect.height <= 0.0 { continue; }
-        if edge.style == BorderStyle::Solid {
-            out.push(DisplayItem::FillRect { rect, color: edge.color, radii: BorderRadii::ZERO });
+        paint_edge(edge, rect, out);
+    }
+}
+
+fn paint_edge(edge: &CollapsedSeg, rect: Rect, out: &mut Vec<DisplayItem>) {
+    if rect.width <= 0.0 || rect.height <= 0.0 { return; }
+    if edge.style == BorderStyle::Solid {
+        out.push(DisplayItem::FillRect { rect, color: edge.color, radii: BorderRadii::ZERO });
+    } else {
+        let mut widths = EdgeSizes::ZERO;
+        let mut styles = [BorderStyle::None; 4];
+        if edge.horizontal {
+            widths.top = rect.height;
+            styles[0] = edge.style;
         } else {
-            let mut widths = EdgeSizes::ZERO;
-            let mut styles = [BorderStyle::None; 4];
-            if edge.horizontal {
-                widths.top = rect.height;
-                styles[0] = edge.style;
-            } else {
-                widths.left = rect.width;
-                styles[3] = edge.style;
-            }
-            out.push(DisplayItem::Border { rect, widths, colors: [edge.color; 4], styles, radii: BorderRadii::ZERO });
+            widths.left = rect.width;
+            styles[3] = edge.style;
         }
+        out.push(DisplayItem::border(rect, widths, [edge.color; 4], styles, BorderRadii::ZERO));
     }
 }
 
 /// True when the root element's own graphical effects must also apply to the propagated canvas background.
 pub(crate) fn root_wraps_canvas(root: &PaintNode) -> bool {
     let bs = &root.style.box_style;
-    crate::software::svg_defs_bridge::has_clip(bs) || bs.mask().is_some() || bs.opacity < 1.0 || crate::software::svg_defs_bridge::has_filter(bs)
+    crate::software::svg_defs_bridge::has_clip(bs) || bs.mask().is_some() || bs.fx.opacity < 1.0 || crate::software::svg_defs_bridge::has_filter(bs)
 }
 
 /// The canvas rectangle covering the viewport, scrollable document and root border box.
@@ -271,14 +288,17 @@ pub(crate) fn table_cells(tree: &PaintableTree, i: usize, out: &mut Vec<usize>) 
     }
 }
 
-/// Computes `BgContext` (`fixed` viewport origin, `local` scroll geometry, and `text` clip scope) for box `i`.
-/// Fast-paths boxes with default attachment and clip to avoid O(depth) ancestor walks.
-pub(crate) fn bg_context<'t>(
-    tree: &'t PaintableTree,
+/// Computes `BgContext` (`fixed` viewport origin, `local` scroll geometry, and `text` clip mask) for box `i`.
+/// Fast-paths boxes with default attachment and clip to avoid O(depth) ancestor walks. The mask of
+/// `background-clip: text` is emitted into `mask`, the text and fonts of its runs into `texts`.
+pub(crate) fn bg_context<'m>(
+    tree: &PaintableTree,
     i: usize,
     inline_line: Option<(usize, usize)>,
     viewport: Size,
-) -> BgContext<'t> {
+    texts: &mut DisplayList,
+    mask: &'m mut Option<TextMask>,
+) -> BgContext<'m> {
     let n = &tree.nodes[i];
     let bs = &n.style.box_style;
     let Some(ext) = bs.ext.as_deref() else {
@@ -288,8 +308,8 @@ pub(crate) fn bg_context<'t>(
     let wants_fixed = attach.is_some_and(|raw| raw.contains("fixed")) && bs.has_background_image();
     let wants_local = inline_line.is_none()
         && attach.is_some_and(|raw| raw.contains("local"))
-        && (bs.background_color.a > 0 || bs.has_background_image());
-    let wants_text_clip = crate::background_clip::has_special_bg_clip(bs);
+        && (bs.paint.background_color.a > 0 || bs.has_background_image());
+    let wants_text_clip = crate::background_clip::has_text_bg_clip(bs);
     if !wants_fixed && !wants_local && !wants_text_clip {
         return BgContext::default();
     }
@@ -300,7 +320,7 @@ pub(crate) fn bg_context<'t>(
         while let Some(a) = cur {
             let abs_bs = &tree.nodes[a].style.box_style;
             let blocks = if a == 0 {
-                abs_bs.has_transform() || crate::software::svg_defs_bridge::has_backdrop_filter(abs_bs) || abs_bs.will_change(true)
+                abs_bs.establishes_root_cb()
             } else {
                 abs_bs.establishes_abs_cb()
             };
@@ -346,16 +366,32 @@ pub(crate) fn bg_context<'t>(
             padding_box: n.padding_box,
             padding_radii: inner_radii(&n.style, radii(&n.style, n.border_box)),
             overflow_rect: n.overflow_rect,
-            content_box: n.content_box,
+            content_box: n.content_rect(),
         })
     } else {
         None
     };
-    let text_clip = wants_text_clip.then(|| match inline_line {
-        Some((block, line)) => TextClipScope::Inline { tree, block, line, node: i },
-        None => TextClipScope::Block { tree, node: i },
-    });
-    BgContext { fixed_origin, local, text_clip }
+    if wants_text_clip {
+        let scope = match inline_line {
+            Some((block, line)) => TextClipScope::Inline { tree, block, line, node: i },
+            None => TextClipScope::Block { tree, node: i },
+        };
+        *mask = Some(crate::background_clip::text_mask_items(scope, texts));
+    }
+    let mask: &'m Option<TextMask> = mask;
+    BgContext { fixed_origin, local, text_mask: mask.as_ref() }
+}
+
+/// The colour a document's list clears to: white when the root's own background wraps the
+/// canvas, transparent under a blended canvas background, else the canvas background.
+pub(crate) fn list_background(tree: &PaintableTree) -> Color {
+    if tree.nodes.first().is_some_and(root_wraps_canvas) {
+        Color::WHITE
+    } else if tree.canvas_background_node.is_some_and(|i| crate::background::has_bg_blend(&tree.nodes[i].style.box_style)) {
+        Color::TRANSPARENT
+    } else {
+        tree.canvas_background
+    }
 }
 
 /// Builds the display list of the whole document, back to front, in
@@ -363,14 +399,37 @@ pub(crate) fn bg_context<'t>(
 ///
 /// Cost: one walk of the tree; nothing is culled.
 pub fn build_display_list(tree: &PaintableTree, viewport: Size) -> DisplayList {
+    let mut list = DisplayList::new(viewport, tree.content_size, list_background(tree));
     let mut isolate = Vec::new();
-    let mut list = build_display_list_at_depth(tree, viewport, 0, &mut isolate);
-    list.items = crate::frame_isolation::isolate_cross_origin(list.items, &isolate);
+    let items = build_items_at_depth(tree, viewport, 0, &mut isolate, &mut list);
+    list.items = crate::frame_isolation::isolate_cross_origin(items, &isolate);
     list
 }
 
-/// [`build_display_list`] for a document `depth` frames below the top-level one.
-pub(crate) fn build_display_list_at_depth(tree: &PaintableTree, viewport: Size, depth: u8, isolate: &mut Vec<std::ops::Range<usize>>) -> DisplayList {
+/// The items of [`build_display_list`] for a document `depth` frames below the top-level one.
+/// Their text and fonts go into `texts`, the list they end up in (its items are not touched),
+/// so a child frame's runs share its parent's tables.
+pub(crate) fn build_items_at_depth(tree: &PaintableTree, viewport: Size, depth: u8, isolate: &mut Vec<std::ops::Range<usize>>,
+    texts: &mut DisplayList) -> Vec<DisplayItem> {
+    let ops = build_ops_with(tree, StickyOps::Displaced);
+    build_items_observed(tree, viewport, depth, isolate, texts, &ops, &mut |_, _| true)
+}
+
+/// [`build_items_at_depth`], telling `observe` how many items are out before each op paints,
+/// and before the viewport's scrollbars (`None`), so a caller can cut the items by op.
+/// A false response skips a leaf that the caller retained from an earlier paint.
+pub(crate) fn build_items_observed(tree: &PaintableTree, viewport: Size, depth: u8, isolate: &mut Vec<std::ops::Range<usize>>,
+    texts: &mut DisplayList, ops: &[Op], observe: &mut impl FnMut(Option<Op>, usize) -> bool) -> Vec<DisplayItem> {
+    let mut items = paint_ops(tree, viewport, depth, isolate, texts, ops, observe);
+    observe(None, items.len());
+    crate::painter_box::scrollbars(tree, 0, viewport, &mut items);
+    items
+}
+
+/// Paint a complete sequence of ops. A retained scene can replay an
+/// independent run through the same painter without restacking the page.
+pub(crate) fn paint_ops(tree: &PaintableTree, viewport: Size, depth: u8, isolate: &mut Vec<std::ops::Range<usize>>,
+    texts: &mut DisplayList, ops: &[Op], observe: &mut impl FnMut(Option<Op>, usize) -> bool) -> Vec<DisplayItem> {
     let mut items = Vec::new();
     // The kind of each open `Push*`, to emit the matching pop.
     let mut open: Vec<DisplayItem> = Vec::new();
@@ -379,8 +438,8 @@ pub(crate) fn build_display_list_at_depth(tree: &PaintableTree, viewport: Size, 
     let mut text = TextPainter::default();
     let mut stitched = None;
     let root_wrapped = tree.nodes.first().is_some_and(root_wraps_canvas);
-    let background = if root_wrapped { makepad_web_types::Color::WHITE } else if tree.canvas_background_node.is_some_and(|i| crate::background::has_bg_blend(&tree.nodes[i].style.box_style)) { makepad_web_types::Color::TRANSPARENT } else { tree.canvas_background };
-    for op in build_ops(tree) {
+    for &op in ops {
+        if !observe(Some(op), items.len()) { continue; }
         match op {
             Op::PushRootScroll => {
                 items.push(DisplayItem::PushScroll { id: ScrollId(0), offset: tree.viewport_scroll });
@@ -406,17 +465,18 @@ pub(crate) fn build_display_list_at_depth(tree: &PaintableTree, viewport: Size, 
                 items.push(DisplayItem::PushScene3D);
                 open.push(DisplayItem::PopScene3D);
             }
+            Op::PushTransform(i) if crate::software::transform_3d::role(tree, i).plane => {
+                items.push(crate::software::transform_3d::begin_plane(tree, i));
+                open.push(DisplayItem::EndPlane3D);
+            }
             Op::PushTransform(i) => {
-                let (push, pop) = crate::software::transform_3d::plane_items(tree, i).unwrap_or_else(|| {
-                    let m = crate::effects::node_paint_transform(&tree.nodes[i]).expect("transform established by stacking");
-                    (DisplayItem::PushTransform(m), DisplayItem::PopTransform)
-                });
-                items.push(push);
-                open.push(pop);
+                let m = crate::effects::node_paint_transform(&tree.nodes[i]).expect("transform established by stacking");
+                items.push(DisplayItem::PushTransform(m));
+                open.push(DisplayItem::PopTransform);
             }
             Op::PushClip(i) => {
                 let (rect, radii) = overflow_clip(&tree.nodes[i]);
-                items.push(DisplayItem::PushClip { rect, radii });
+                items.push(crate::corner_shape::box_clip(&tree.nodes[i], rect, radii));
                 open.push(DisplayItem::PopClip);
             }
             Op::PushLineClampFloatClip(i) => {
@@ -429,7 +489,7 @@ pub(crate) fn build_display_list_at_depth(tree: &PaintableTree, viewport: Size, 
                 open.push(DisplayItem::PopScroll);
             }
             Op::PushOpacity(i) => {
-                items.push(DisplayItem::PushOpacity(tree.nodes[i].style.box_style.opacity.clamp(0.0, 1.0)));
+                items.push(DisplayItem::PushOpacity(tree.nodes[i].style.box_style.fx.opacity.clamp(0.0, 1.0)));
                 open.push(DisplayItem::PopOpacity);
             }
             Op::PushFilter(i) => {
@@ -488,7 +548,7 @@ pub(crate) fn build_display_list_at_depth(tree: &PaintableTree, viewport: Size, 
                 }
             }
             Op::PushBlend(i) => {
-                items.push(DisplayItem::PushGroup { blend: tree.nodes[i].style.box_style.mix_blend_mode, isolate: true });
+                items.push(DisplayItem::PushGroup { blend: tree.nodes[i].style.box_style.fx.mix_blend_mode, isolate: true });
                 open.push(DisplayItem::PopGroup);
             }
             Op::PushIsolate => {
@@ -508,6 +568,7 @@ pub(crate) fn build_display_list_at_depth(tree: &PaintableTree, viewport: Size, 
             }
             Op::Decor(i) => {
                 let n = &tree.nodes[i];
+                crate::subframe::emit_hit_region(tree, n, n.border_box, &mut items);
                 if i == 0 && root_wrapped {
                     if let Some(src) = tree.canvas_background_node {
                         let vp_origin = Rect::new(tree.viewport_scroll.x, tree.viewport_scroll.y, viewport.width, viewport.height);
@@ -518,7 +579,8 @@ pub(crate) fn build_display_list_at_depth(tree: &PaintableTree, viewport: Size, 
                 if matches!(&n.content, PaintContent::Form(kind) if has_face(&n.style.box_style, kind)) {
                     continue;
                 }
-                let ctx = bg_context(tree, i, None, viewport);
+                let mut mask = None;
+                let ctx = bg_context(tree, i, None, viewport, texts, &mut mask);
                 // CSS 2.1 §17.5.1: in the separated borders model, column/column-group and
                 // row/row-group backgrounds show only behind their cells (not across
                 // `border-spacing` gutters) and have no borders.
@@ -543,7 +605,7 @@ pub(crate) fn build_display_list_at_depth(tree: &PaintableTree, viewport: Size, 
                             outer_shadows(&n.style, n.border_box, outer, &mut items);
                             backdrop(&n.style.box_style, n.border_box, outer, &mut items);
                         }
-                        if n.style.box_style.background_color.a > 0 || n.style.box_style.has_background_image() {
+                        if n.style.box_style.paint.background_color.a > 0 || n.style.box_style.has_background_image() {
                             let mut cells = Vec::new();
                             if is_col {
                                 if let Some(table_node) = n.parent {
@@ -552,6 +614,8 @@ pub(crate) fn build_display_list_at_depth(tree: &PaintableTree, viewport: Size, 
                             } else {
                                 table_cells(tree, i, &mut cells);
                             }
+                            // A row or column parted by columns is positioned as one box.
+                            let area = (n.fragment_count > 1).then(|| stitched.get_or_insert_with(|| crate::background::stitched_boxes(tree)).get(&i).copied()).flatten();
                             for c in cells {
                                 let cell = &tree.nodes[c];
                                 if cell.border_box.width <= 0.0 || cell.border_box.height <= 0.0 {
@@ -575,7 +639,7 @@ pub(crate) fn build_display_list_at_depth(tree: &PaintableTree, viewport: Size, 
                                     (cell.border_box, radii(&cell.style, cell.border_box))
                                 };
                                 items.push(DisplayItem::PushClip { rect: clip_rect, radii: clip_radii });
-                                paint_background(&n.style, n.border_box, n.content_box, ctx, &mut items);
+                                paint_background(&n.style, area.unwrap_or(n.border_box), area.unwrap_or(n.content_rect()), ctx, &mut items);
                                 items.push(DisplayItem::PopClip);
                             }
                         }
@@ -587,30 +651,34 @@ pub(crate) fn build_display_list_at_depth(tree: &PaintableTree, viewport: Size, 
                 }
                 // The canvas already shows the background it took.
                 let skip_bg = tree.canvas_background_node == Some(i);
-                let virt = (n.fragment_count > 1).then(|| stitched.get_or_insert_with(|| crate::background::stitched_boxes(tree)).get(&i).copied()).flatten();
+                let virt = (n.fragment_count > 1 && !n.style.box_style.clones_decorations()).then(|| stitched.get_or_insert_with(|| crate::background::stitched_boxes(tree)).get(&i).copied()).flatten();
                 if let Some(virt) = virt {
                     crate::background::block_decor_sliced(n, virt, skip_bg, i == 0, ctx, &mut items);
                 } else {
-                    decor(&n.style, n.border_box, n.content_box, skip_bg, i == 0, ctx, &mut items);
+                    crate::background::node_decor(n, n.border_box, n.content_rect(), skip_bg, i == 0, ctx, &mut items);
                 }
-                emit_column_rules(n, &mut items);
-                first_line_background(tree, i, &mut items);
+                if !crate::skips_node_contents(n) {
+                    emit_column_rules(tree, i, &mut items);
+                    first_line_background(tree, i, &mut items);
+                }
             }
             Op::InlineDecor { block, line, item } => {
                 if let LineItem::InlineBox { node, rect } = &tree.nodes[block].lines[line].items[item] {
                     let n = &tree.nodes[*node];
-                    let ctx = bg_context(tree, *node, Some((block, line)), viewport);
+                    crate::subframe::emit_hit_region(tree, n, *rect, &mut items);
+                    let mut mask = None;
+                    let ctx = bg_context(tree, *node, Some((block, line)), viewport, texts, &mut mask);
                     let used = (line == 0).then(|| first_line_gradient(tree, block, &n.style)).flatten();
                     let style = used.as_ref().unwrap_or(&n.style);
                     // Use the inline's used border and padding insets on this fragment.
                     let border = n.border_box;
-                    let content = n.content_box;
+                    let content = n.content_rect();
                     let fragment_content = Rect::new(
                         rect.x + (content.x - border.x), rect.y + (content.y - border.y),
                         (rect.width - (border.width - content.width)).max(0.0),
                         (rect.height - (border.height - content.height)).max(0.0),
                     );
-                    if !n.style.box_style.box_shadow.is_empty() {
+                    if !n.style.box_style.paint.box_shadow.is_empty() && !n.style.box_style.clones_decorations() {
                         let mut frags: Vec<(usize, usize, Rect)> = Vec::new();
                         for (li, lb) in tree.nodes[block].lines.iter().enumerate() {
                             for (ii, it) in lb.items.iter().enumerate() {
@@ -644,26 +712,30 @@ pub(crate) fn build_display_list_at_depth(tree: &PaintableTree, viewport: Size, 
                 }
             }
             Op::Text { block, line, item } => {
-                text.line_text(tree, (block, line, item), &mut items);
+                if let LineItem::Text(t) = &tree.nodes[block].lines[line].items[item] {
+                    crate::subframe::emit_hit_region(tree, &tree.nodes[t.owner], t.rect, &mut items);
+                }
+                text.line_text(tree, (block, line, item), texts, &mut items);
             }
             Op::Marker(i) => {
                 emit_marker_image(&tree.nodes[i], &mut items);
-                if let Some(t) = &tree.nodes[i].marker {
-                    text.marker(tree, t, &mut items);
+                if let Some(t) = tree.nodes[i].marker() {
+                    text.marker(tree, t, texts, &mut items);
                 }
             }
             Op::Content(i) => {
-                content(&tree.nodes[i], &mut items);
-                crate::subframe::emit_node_subframe_mapped(tree, i, depth, &mut items, isolate);
+                content(&tree.nodes[i], texts, &mut items);
+                crate::subframe::emit_node_subframe_mapped(tree, i, depth, texts, &mut items, isolate);
             }
             Op::TableEdges(i) => {
                 let n = &tree.nodes[i];
-                if visible(&n.style) { table_edges(&n.collapsed_edges, &mut items); }
+                if visible(&n.style) { table_edges(n.collapsed_edges(), &mut items); }
             }
+            Op::Scrollbars(i) => crate::painter_box::scrollbars(tree, i, viewport, &mut items),
             Op::Outline { node, rect } => outline(&tree.nodes[node].style, rect, &mut items),
         }
     }
-    DisplayList { viewport, content_size: tree.content_size, background, items }
+    items
 }
 
 #[cfg(test)]
@@ -678,8 +750,7 @@ mod tests {
     fn overflow_clip_preserves_the_visible_axis() {
         let block = |id, size, overflow_x, background_color, children| {
             let (w, h) = size;
-            let bs = BoxStyle { display: Display::Block, width: LengthOrAuto::px(w),
-                height: LengthOrAuto::px(h), overflow_x, background_color, ..Default::default() };
+            let bs = BoxStyle { display: Display::Block, width: LengthOrAuto::px(w), height: LengthOrAuto::px(h), overflow_x, ..Default::default() }.with_paint(|g| g.background_color = background_color);
             LayoutInputNode::element(id, "div", ComputedStyle { box_style: bs, ..Default::default() }, children)
         };
         let child = block(3, (150., 200.), Overflow::Visible, Color::BLACK, vec![]);
@@ -691,6 +762,24 @@ mod tests {
         assert_eq!(fb.pixel(100, 199), Color::WHITE);
         assert_eq!(crate::hit_test(&tree, Point::new(99., 199.)).unwrap().node, LayoutNodeId(3));
         assert_eq!(crate::hit_test(&tree, Point::new(100., 199.)).unwrap().node, LayoutNodeId(1));
+    }
+
+    #[test]
+    fn gap_decorations_clip_to_their_scroll_container() {
+        let mut style = ComputedStyle::default().anonymous_block();
+        style.box_style.paint_mut().background_color = Color::WHITE;
+        let mut clip = ComputedStyle::default().anonymous_block();
+        clip.box_style.height = LengthOrAuto::px(10.);
+        clip.box_style.overflow_y = Overflow::Hidden;
+        let child = LayoutInputNode::element(2, "div", clip, vec![]);
+        let root = LayoutInputNode::element(1, "div", style, vec![child]);
+        let mut tree = compute_layout(&root, Size::new(20.,20.), &mut FixedTextMeasurer);
+        tree.nodes[1].edit_rare(|r| r.column_rules.push(CollapsedSeg {
+            rect: Rect::new(5.,0.,2.,20.), horizontal: false, style: BorderStyle::Solid, color: Color::BLACK,
+        }));
+        let fb = crate::rasterize_display_list(&build_display_list(&tree, tree.viewport), &Default::default());
+        assert_eq!(fb.pixel(5,9), Color::BLACK);
+        assert_eq!(fb.pixel(5,10), Color::WHITE);
     }
 
     #[test]
@@ -711,15 +800,14 @@ mod tests {
                    Rect::new(10.0, 50.0, 80.0, 20.0), "scale-down also shrinks larger objects");
         assert_eq!(fit_object(area, None, ObjectFit::Contain, &position), area, "no natural dimensions");
 
-        let style = BoxStyle {
-            display: Display::Block, width: LengthOrAuto::px(80.0), height: LengthOrAuto::px(80.0),
-            object_fit: ObjectFit::Cover, object_position: position, overflow_x: Overflow::Hidden,
-            padding: Edges { left: LengthPercentage::Px(4.0), ..Default::default() }, ..Default::default()
-        };
+        let style = BoxStyle { display: Display::Block, width: LengthOrAuto::px(80.0), height: LengthOrAuto::px(80.0), overflow_x: Overflow::Hidden, padding: Edges { left: LengthPercentage::Px(4.0), ..Default::default() }, ..Default::default() }.with_misc(|g| {
+            g.object_fit = ObjectFit::Cover;
+            g.object_position = position;
+        });
         let mut canvas = LayoutInputNode::element(2, "canvas", ComputedStyle { box_style: style, ..Default::default() }, vec![]);
-        if let LayoutInputNode::Element { intrinsic_size, canvas, .. } = &mut canvas {
-            *intrinsic_size = natural;
-            *canvas = Some(CanvasHandle(1));
+        if let LayoutInputNode::Element { replaced, .. } = &mut canvas {
+            replaced.intrinsic_size = natural;
+            replaced.content = Some(makepad_web_layout::PaintContent::Canvas(CanvasHandle(1)));
         }
         let root = LayoutInputNode::element(1, "div", ComputedStyle::default().anonymous_block(), vec![canvas]);
         let tree = compute_layout(&root, Size::new(100.0, 100.0), &mut FixedTextMeasurer);
@@ -736,17 +824,18 @@ mod tests {
 
     #[test]
     fn collapsed_table_edges_close_the_frame_above_cell_backgrounds() {
-        let bs = BoxStyle { display: Display::Block, width: LengthOrAuto::px(30.),
-            height: LengthOrAuto::px(30.), background_color: Color::WHITE, ..Default::default() };
+        let bs = BoxStyle { display: Display::Block, width: LengthOrAuto::px(30.), height: LengthOrAuto::px(30.), ..Default::default() }.with_paint(|g| g.background_color = Color::WHITE);
         let node = |id, children| LayoutInputNode::element(id, "div", ComputedStyle {
             box_style: bs.clone(), ..Default::default() }, children);
         let mut tree = compute_layout(&node(1, vec![node(2, vec![])]), Size::new(30., 30.), &mut FixedTextMeasurer);
-        for (horizontal, rect) in [(true, Rect::new(5., 0., 20., 10.)),
-            (true, Rect::new(5., 20., 20., 10.)), (false, Rect::new(0., 5., 10., 20.)),
-            (false, Rect::new(20., 5., 10., 20.))] {
-            tree.nodes[0].collapsed_edges.push(CollapsedSeg { horizontal, rect,
-                style: BorderStyle::Solid, color: Color::BLACK });
-        }
+        tree.nodes[0].edit_rare(|rare| {
+            for (horizontal, rect) in [(true, Rect::new(5., 0., 20., 10.)),
+                (true, Rect::new(5., 20., 20., 10.)), (false, Rect::new(0., 5., 10., 20.)),
+                (false, Rect::new(20., 5., 10., 20.))] {
+                rare.collapsed_edges.push(CollapsedSeg { horizontal, rect,
+                    style: BorderStyle::Solid, color: Color::BLACK });
+            }
+        });
         let render = |tree: &PaintableTree| crate::rasterize_display_list(
             &build_display_list(tree, tree.viewport), &Default::default());
         let fb = render(&tree);
@@ -758,13 +847,15 @@ mod tests {
         }
         // A fractional table origin takes different f32 addition paths in
         // horizontal and vertical strips, even for one rectangular cell.
-        for edge in &mut tree.nodes[0].collapsed_edges {
-            edge.rect.x += 0.12;
-            edge.rect.y += 0.12;
-        }
+        tree.nodes[0].edit_rare(|rare| {
+            for edge in &mut rare.collapsed_edges {
+                edge.rect.x += 0.12;
+                edge.rect.y += 0.12;
+            }
+        });
         let fractional = render(&tree);
         for (x,y) in [(1,1),(29,1),(1,29),(29,29)] { assert_eq!(fractional.pixel(x,y), Color::BLACK); }
-        tree.nodes[0].collapsed_edges[0].style = BorderStyle::Double;
+        tree.nodes[0].edit_rare(|rare| rare.collapsed_edges[0].style = BorderStyle::Double);
         let fb = render(&tree);
         assert_eq!((fb.pixel(15, 1), fb.pixel(15, 5), fb.pixel(15, 8)),
             (Color::BLACK, Color::WHITE, Color::BLACK));
@@ -776,9 +867,13 @@ mod tests {
             ComputedStyle { box_style: bs, ..Default::default() }, children);
         let bs = BoxStyle { display: Display::Block, width: LengthOrAuto::px(30.),
             height: LengthOrAuto::px(20.), ..Default::default() };
-        let child = block(4, BoxStyle { background_color: Color::WHITE, ..bs.clone() }, vec![]);
-        let outlined = block(3, BoxStyle { outline_width: 2., outline_offset: -2.,
-            outline_style: BorderStyle::Solid, outline_color: Color::BLACK, ..bs.clone() }, vec![child]);
+        let child = block(4, (bs.clone()).with_paint(|g| g.background_color = Color::WHITE), vec![]);
+        let outlined = block(3, (bs.clone()).with_paint(|g| {
+            g.outline_width = 2.;
+            g.outline_offset = -2.;
+            g.outline_style = BorderStyle::Solid;
+            g.outline_color = Color::BLACK;
+        }), vec![child]);
         let clip = block(2, BoxStyle { width: LengthOrAuto::px(15.), overflow_x: Overflow::Clip,
             ..bs.clone() }, vec![outlined]);
         let tree = compute_layout(&block(1, bs, vec![clip]), Size::new(40., 25.), &mut FixedTextMeasurer);
@@ -793,45 +888,43 @@ mod tests {
         let mut style = ComputedStyle::default();
         let bs = &mut style.box_style;
         bs.border_width = EdgeSizes::all(1.0);
-        bs.border_color = [Color::BLACK; 4];
-        bs.border_style = [BorderStyle::Solid; 4];
-        bs.border_radius[0] = LengthPercentage::Px(6.0);
-        bs.outline_width = 2.0;
-        bs.outline_style = BorderStyle::Dashed;
-        bs.outline_color = Color::WHITE;
-        bs.outline_offset = 3.0;
+        bs.paint_mut().border_color = [Color::BLACK; 4];
+        bs.paint_mut().border_style = [BorderStyle::Solid; 4];
+        bs.paint_mut().border_radius[0] = LengthPercentage::Px(6.0);
+        bs.paint_mut().outline_width = 2.0;
+        bs.paint_mut().outline_style = BorderStyle::Dashed;
+        bs.paint_mut().outline_color = Color::WHITE;
+        bs.paint_mut().outline_offset = 3.0;
         let rect = Rect::new(10.0, 10.0, 40.0, 20.0);
         let mut items = Vec::new();
         decor(&style, rect, rect, false, false, BgContext::default(), &mut items);
         outline(&style, rect, &mut items);
-        assert!(matches!(items[0], DisplayItem::Border { rect: border, .. } if border == rect));
-        assert_eq!(items[1], DisplayItem::Border {
-            rect: Rect::new(5.0, 5.0, 50.0, 30.0), widths: EdgeSizes::all(2.0), colors: [Color::WHITE; 4],
-            styles: [BorderStyle::Dashed; 4], radii: BorderRadii { tl: 11.0, ..BorderRadii::ZERO },
-        });
+        assert!(matches!(&items[0], DisplayItem::Border(border) if border.rect == rect));
+        assert_eq!(items[1], DisplayItem::border(Rect::new(5.0, 5.0, 50.0, 30.0), EdgeSizes::all(2.0), [Color::WHITE; 4],
+            [BorderStyle::Dashed; 4], BorderRadii { tl: 11.0, ..BorderRadii::ZERO }));
         items.clear();
         decor(&style, Rect::ZERO, Rect::ZERO, false, false, BgContext::default(), &mut items);
         outline(&style, Rect::ZERO, &mut items);
-        assert!(matches!(items.as_slice(), [DisplayItem::Border { rect, .. }] if *rect == Rect::new(-5.0, -5.0, 10.0, 10.0)),
+        assert!(matches!(items.as_slice(), [DisplayItem::Border(b)] if b.rect == Rect::new(-5.0, -5.0, 10.0, 10.0)),
                 "an empty border box can still have a visible outline");
 
-        style.box_style.outline_offset = -4.0;
+        style.box_style.paint_mut().outline_offset = -4.0;
         style.box_style.width = LengthOrAuto::px(40.0);
         style.box_style.height = LengthOrAuto::px(20.0);
         style.box_style.display = Display::Block;
         style.box_style.overflow_x = Overflow::Hidden;
         let mut button = LayoutInputNode::element(2, "button", style, vec![]);
-        if let LayoutInputNode::Element { form, .. } = &mut button {
-            *form = Some(FormControlKind::Button { label: String::new(), pressed: false });
+        if let LayoutInputNode::Element { replaced, .. } = &mut button {
+            replaced.content = Some(makepad_web_layout::PaintContent::Form(FormControlKind::Button { label: String::new(), pressed: false }.into()));
         }
         let root = LayoutInputNode::element(1, "div", ComputedStyle::default().anonymous_block(), vec![button]);
         let tree = compute_layout(&root, Size::new(100.0, 100.0), &mut FixedTextMeasurer);
         let border = tree.find(LayoutNodeId(2)).unwrap().border_box;
         let list = build_display_list(&tree, tree.viewport);
-        let face = list.items.iter().position(|item| matches!(item, DisplayItem::FormControl { .. })).unwrap();
-        assert!(matches!(list.items[face + 1], DisplayItem::Border { rect, radii, .. }
-            if rect == Rect::new(border.x + 2.0, border.y + 2.0, border.width - 4.0, border.height - 4.0)
-                && radii.tl == 4.0), "an inset outline is visible above the control's own border");
+        let face = list.items.iter().position(|item| matches!(item, DisplayItem::FormControl(_))).unwrap();
+        assert!(matches!(&list.items[face + 1], DisplayItem::Border(b)
+            if b.rect == Rect::new(border.x + 2.0, border.y + 2.0, border.width - 4.0, border.height - 4.0)
+                && b.radii.tl == 4.0), "an inset outline is visible above the control's own border");
         assert!(!list.items.iter().any(|item| matches!(item, DisplayItem::PushClip { .. })),
                 "a native control's own overflow cannot clip its decorations");
     }
@@ -842,8 +935,8 @@ mod tests {
         (style.box_style.display, style.box_style.width, style.box_style.height) = (Display::Block, LengthOrAuto::px(20.0), LengthOrAuto::px(20.0));
         edit(&mut style);
         let mut node = LayoutInputNode::element(2, "input", style, vec![]);
-        if let LayoutInputNode::Element { form, .. } = &mut node {
-            *form = Some(kind);
+        if let LayoutInputNode::Element { replaced, .. } = &mut node {
+            replaced.content = Some(makepad_web_layout::PaintContent::Form(kind.into()));
         }
         let root = LayoutInputNode::element(1, "div", ComputedStyle::default().anonymous_block(), vec![node]);
         let list = build_display_list(&compute_layout(&root, Size::new(20.0, 20.0), &mut FixedTextMeasurer), Size::new(20.0, 20.0));
@@ -853,50 +946,139 @@ mod tests {
 
     fn look(items: &[DisplayItem]) -> Option<(bool, Option<Color>, Color)> {
         items.iter().find_map(|item| match item {
-            DisplayItem::FormControl { face, accent, ink, .. } => Some((*face, *accent, *ink)),
+            DisplayItem::FormControl(control) => Some((control.face, control.accent, control.ink)),
             _ => None,
         })
+    }
+
+    #[test]
+    fn basic_text_field_uses_its_content_box_and_keeps_caret_state() {
+        let draw = |focused| control(FormControlKind::TextInput {
+            value: "Q".into(), focused, caret: 1, password: false, placeholder: String::new(),
+        }, |s| {
+            std::sync::Arc::make_mut(&mut s.inherited).font_size = 14.;
+            s.box_style.paint_mut().appearance_none = true;
+            s.box_style.ext.get_or_insert_with(Default::default).set_extra(makepad_web_css::PropId::Appearance, Some("base".into()));
+            s.box_style.padding.left = makepad_web_css::LengthPercentage::Px(4.);
+            s.box_style.padding.top = makepad_web_css::LengthPercentage::Px(2.);
+        }).0;
+        let items = draw(false);
+        assert!(items.iter().any(|i| matches!(i, DisplayItem::TextRun { pos, .. } if pos.x == 4. && pos.y == 5.)));
+        assert_eq!(look(&items), None);
+        assert_eq!(look(&draw(true)), Some((false, None, Color::BLACK)));
+    }
+
+    #[test]
+    fn button_labels_resume_at_the_inline_start_after_a_newline() {
+        let draw = |label: &str| control(FormControlKind::Button { label: label.to_owned(), pressed: false }, |s| {
+            std::sync::Arc::make_mut(&mut s.inherited).font_size = 6.;
+        }).1;
+        let one = draw("X");
+        let two = draw("X\nX");
+        assert_eq!(two.rgba, draw("X\r\nX").rgba);
+        assert!((10..17).any(|y| (3..8).any(|x| one.pixel(x, y) != two.pixel(x, y))));
+        for y in 0..10 {
+            for x in 0..20 { assert_eq!(one.pixel(x, y), two.pixel(x, y)); }
+        }
+    }
+
+    #[test]
+    fn slider_minimum_follows_inline_start_with_or_without_native_track() {
+        use makepad_web_css::{Direction, PropId};
+        let slider = |mode: &str, direction, none| {
+            let kind = FormControlKind::Range { value: 0., focused: false, active: true };
+            control(kind, |s| {
+                s.box_style.width = LengthOrAuto::px(12.);
+                s.box_style.paint_mut().appearance_none = none;
+                let inh = std::sync::Arc::make_mut(&mut s.inherited);
+                inh.direction = direction;
+                inh.accent_color = Some(Color::BLACK);
+                std::sync::Arc::make_mut(inh.ext.get_or_insert_with(Default::default))
+                    .set_extra(PropId::WritingMode, Some(mode.into()));
+            }).1
+        };
+        for none in [false, true] {
+            let top = slider("vertical-lr", Direction::Ltr, none);
+            let bottom = slider("vertical-lr", Direction::Rtl, none);
+            assert_eq!(top.pixel(6, 3), Color::BLACK);
+            assert_eq!(bottom.pixel(6, 3), Color::WHITE);
+            assert_eq!(top.rgba, slider("sideways-lr", Direction::Rtl, none).rgba);
+            assert_eq!(bottom.rgba, slider("sideways-lr", Direction::Ltr, none).rgba);
+        }
     }
 
     #[test]
     fn appearance_none_checkbox_is_a_plain_box() {
         let (green, red, edge) = (Color::rgb(0, 128, 0), Color::rgb(255, 0, 0), Color::rgb(118, 118, 118));
         let checked = FormControlKind::Checkbox { checked: true };
-        let (items, fb) = control(checked.clone(), |s| (s.box_style.appearance_none, s.box_style.background_color) = (true, green));
+        let (items, fb) = control(checked.clone(), |s| (s.box_style.paint_mut().appearance_none, s.box_style.paint_mut().background_color) = (true, green));
         assert_eq!(look(&items), None, "nothing of the native control is left");
         assert_eq!((fb.pixel(0, 0), fb.pixel(10, 10)), (green, green), "the box shows its background edge to edge");
-        let (items, fb) = control(checked, |s| s.box_style.background_color = green);
+        let (items, fb) = control(checked, |s| s.box_style.paint_mut().background_color = green);
         assert_eq!(look(&items), Some((true, None, Color::BLACK)));
         assert_eq!((fb.pixel(0, 0), fb.pixel(10, 10)), (edge, Color::rgb(0, 117, 255)), "the native face covers the box");
         // A text control without its face keeps its text, in the element's colour.
         let button = FormControlKind::Button { label: "ok".into(), pressed: false };
         let (items, fb) = control(button.clone(), |s| {
-            (s.box_style.appearance_none, s.box_style.background_color) = (true, green);
+            (s.box_style.paint_mut().appearance_none, s.box_style.paint_mut().background_color) = (true, green);
             std::sync::Arc::make_mut(&mut s.inherited).color = red;
         });
         assert_eq!(look(&items), Some((false, None, red)));
         assert_eq!(fb.pixel(0, 0), green, "the face is not drawn over the background");
-        let (items, _) = control(button.clone(), |s| s.box_style.author_face = true);
+        let (items, _) = control(button.clone(), |s| s.box_style.paint_mut().author_face = true);
         assert_eq!(look(&items).map(|l| l.0), Some(false), "an author background or border takes the face off a button");
-        let (items, _) = control(FormControlKind::Radio { checked: false }, |s| s.box_style.author_face = true);
+        let (items, _) = control(FormControlKind::Radio { checked: false }, |s| s.box_style.paint_mut().author_face = true);
         assert_eq!(look(&items).map(|l| l.0), Some(true), "but not off a radio button");
+    }
+
+    #[test]
+    fn menulist_button_preserves_the_css_face_and_label() {
+        let select = FormControlKind::Select { selected_label: "one".into() };
+        let (items, _) = control(select, |s| s.box_style.ext.get_or_insert_with(Default::default)
+            .set_extra(makepad_web_css::PropId::Appearance, Some("menulist-button".into())));
+        assert_eq!(look(&items), Some((false, None, Color::BLACK)));
+    }
+
+    #[test]
+    fn a_native_control_writes_its_label_in_the_element_colour() {
+        let inked = |color| {
+            let select = FormControlKind::Select { selected_label: "WW".into() };
+            let (_, fb) = control(select, |s| std::sync::Arc::make_mut(&mut s.inherited).color = color);
+            (1..19).any(|y| (1..19).any(|x| fb.pixel(x, y) != Color::WHITE))
+        };
+        assert!(inked(Color::BLACK) && !inked(Color::TRANSPARENT));
     }
 
     #[test]
     fn auto_outline_rings_a_control_without_its_face() {
         let ring = |s: &mut ComputedStyle| {
             let bs = &mut s.box_style;
-            (bs.outline_width, bs.outline_style, bs.outline_auto, bs.outline_color) = (2.0, BorderStyle::Solid, true, Color::rgb(0, 0, 255));
+            (bs.paint_mut().outline_width, bs.paint_mut().outline_style, bs.paint_mut().outline_auto, bs.paint_mut().outline_color) = (2.0, BorderStyle::Solid, true, Color::rgb(0, 0, 255));
         };
         let field = FormControlKind::TextInput { value: String::new(), placeholder: String::new(), password: false, focused: true, caret: 0 };
-        let ringed = |items: &[DisplayItem]| items.iter().any(|item| matches!(item, DisplayItem::Border { .. }));
+        let ringed = |items: &[DisplayItem]| items.iter().any(|item| matches!(item, DisplayItem::Border(_)));
         let (items, _) = control(field.clone(), ring);
         assert!(!ringed(&items), "a native face shows focus in the face itself");
-        let (items, fb) = control(field.clone(), |s| { ring(s); (s.box_style.author_face, s.box_style.outline_offset) = (true, -2.0); });
+        let (items, fb) = control(field.clone(), |s| { ring(s); (s.box_style.paint_mut().author_face, s.box_style.paint_mut().outline_offset) = (true, -2.0); });
         assert!(ringed(&items), "an author-styled field keeps a focus ring");
         assert_eq!((fb.pixel(0, 0), fb.pixel(10, 10)), (Color::rgb(0, 0, 255), Color::WHITE), "the ring is drawn, around the box");
-        let (items, _) = control(field, |s| { ring(s); s.box_style.outline_auto = false; });
+        let (items, _) = control(field, |s| { ring(s); s.box_style.paint_mut().outline_auto = false; });
         assert!(ringed(&items), "an author's own outline is drawn on a native control too");
+    }
+
+    #[test]
+    fn dark_checkable_faces_use_the_system_palette_and_author_accent() {
+        let accent = Color::rgb(20, 180, 90);
+        for checked in [true, false] {
+            for kind in [FormControlKind::Checkbox { checked }, FormControlKind::Radio { checked }] {
+                let (_, fb) = control(kind, |s| {
+                    let inherited = std::sync::Arc::make_mut(&mut s.inherited);
+                    inherited.color_scheme.dark = true;
+                    inherited.accent_color = Some(accent);
+                });
+                assert_eq!(fb.pixel(10, 10), if checked { accent } else { Color::rgb(30, 30, 30) });
+            }
+        }
     }
 
     #[test]

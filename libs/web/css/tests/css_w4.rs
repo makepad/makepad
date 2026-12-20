@@ -53,7 +53,7 @@ fn nested_selector_expansion_preserves_surrounding_rules() {
     engine.add_author_stylesheet(sheet);
     let style = engine.compute_style(Element::new("p"), None, &[], ViewportCtx::default());
     assert_eq!(style.inherited.color, Color::rgb(255, 0, 0));
-    assert_eq!(style.box_style.background_color, Color::rgb(0, 255, 0));
+    assert_eq!(style.box_style.paint.background_color, Color::rgb(0, 255, 0));
 }
 
 #[test]
@@ -131,18 +131,18 @@ fn container_chains_select_the_nearest_eligible_ancestor() {
             @container not (width) { --zero: yes }
         }");
     let CssRule::Container(outer) = &sheet.rules[0] else { panic!("top-level query") };
-    assert_eq!(outer.name.as_deref(), Some("Outer"));
+    assert_eq!(outer.name(), Some("Outer"));
     assert!(matches!(outer.rules[0], CssRule::Media(_)));
-    assert!(matches!(&sheet.rules[1], CssRule::Container(c) if c.name.as_deref() == Some("Rail") && c.rules.len() == 2));
+    assert!(matches!(&sheet.rules[1], CssRule::Container(c) if c.name() == Some("Rail") && c.rules.len() == 2));
 
     let mut engine = StyleEngine::new();
     engine.add_author_stylesheet(sheet);
     let vp = ViewportCtx::default();
     let el = Element::new("p");
     let entries = [
-        ContainerEntry { tree: None, names: vec!["Outer".into()], kind: ContainerType::Size, size: Some(Size::new(300.0, 200.0)) },
-        ContainerEntry { tree: None, names: vec!["Rail".into()], kind: ContainerType::InlineSize, size: Some(Size::new(200.0, 400.0)) },
-        ContainerEntry { tree: None, names: vec!["Rail".into()], kind: ContainerType::Normal, size: Some(Size::ZERO) },
+        ContainerEntry { tree: None, names: vec!["Outer".into()], kind: ContainerType::Size, size: Some(Size::new(300.0, 200.0)), ..Default::default() },
+        ContainerEntry { tree: None, names: vec!["Rail".into()], kind: ContainerType::InlineSize, size: Some(Size::new(200.0, 400.0)), ..Default::default() },
+        ContainerEntry { tree: None, names: vec!["Rail".into()], kind: ContainerType::Normal, size: Some(Size::ZERO), ..Default::default() },
     ];
     let compute = |ancestors| engine.compute_style_scoped_cq(
         el, None, &[], vp, None, ShadowStyleCtx::default(), ContainerScope { ancestors },
@@ -199,15 +199,15 @@ fn wave_four_computed_values_and_list_item_reset() {
         assert_eq!(serialize_computed_property(&style, None, None, Size::ZERO, name), expected, "{name}");
     }
     let short = engine.compute_style(Element::new("div"), None, &parse_inline_style("container: Box / size"), vp);
-    assert_eq!(short.box_style.container_names, ["Box"]);
-    assert_eq!(short.box_style.container_type, makepad_web_css::ContainerType::Size);
+    assert_eq!(short.box_style.fx.container_names, ["Box"]);
+    assert_eq!(short.box_style.fx.container_type, makepad_web_css::ContainerType::Size);
 
     for tag in ["ol", "ul", "menu"] {
         let list = engine.compute_style(Element::new(tag), None, &[], vp);
-        assert_eq!(list.box_style.counter_reset, [("list-item".into(), 0)], "{tag}");
+        assert_eq!(list.box_style.misc.counter_reset, [("list-item".into(), 0)], "{tag}");
     }
     let explicit = engine.compute_style(Element::new("ul"), None, &parse_inline_style("counter-reset: none"), vp);
-    assert!(explicit.box_style.counter_reset.is_empty());
+    assert!(explicit.box_style.misc.counter_reset.is_empty());
 }
 
 #[test]
@@ -231,8 +231,8 @@ fn radial_extents_pass_through_the_requested_side_or_corner() {
         .collect::<Vec<_>>().join(", ");
     let inline = parse_inline_style(&format!("background-image: {images}"));
     let style = StyleEngine::new().compute_style(Element::new("div"), None, &inline, ViewportCtx::default());
-    assert_eq!(style.box_style.background_images.len(), cases.len());
-    for (image, (extent, rx, ry)) in style.box_style.background_images.iter().zip(cases) {
+    assert_eq!(style.box_style.paint.background_images.len(), cases.len());
+    for (image, (extent, rx, ry)) in style.box_style.paint.background_images.iter().zip(cases) {
         let BackgroundImage::Gradient(g) = image else { panic!("{extent} must parse") };
         let GradientKind::Radial { center, radii } = g.resolve(Size::new(90.0, 120.0)).kind else { panic!("{extent}") };
         assert_eq!(center, Point::new(30.0, 40.0), "{extent}");
@@ -255,8 +255,42 @@ fn rebase_urls_rewrites_declaration_urls() {
     let expected = source.replace("a.png", "https://example.org/css/a.png")
         .replace("b.svg", "https://example.org/css/b.svg").replace("c.png", "https://example.org/css/c.png")
         .replace("m.png", "https://example.org/css/m.png");
-    assert_eq!(calls, ["a.png", "m.png", "b.svg", "unresolved", "c.png"]);
-    assert_eq!(sheet, parse_stylesheet(&expected));
+    assert_eq!(calls, ["a.png", "m.png", "b.svg", "unresolved", "c.png", "keep"]);
+    let mut expected = parse_stylesheet(&expected);
+    expected.rebase_urls(&mut |url| (url == "keep").then(|| format!("https://example.org/css/{url}")));
+    assert_eq!(sheet, expected);
+    let mut engine = StyleEngine::new();
+    engine.add_author_stylesheet(sheet);
+    assert_eq!(custom(&computed(&engine, "p", None, ""), "--custom"), "url(keep)");
+}
+
+#[test]
+fn typed_urls_use_the_winning_sheet_after_substitution() {
+    let mut engine = StyleEngine::new();
+    let mut main = parse_stylesheet(r#"
+        @property --init { syntax: '<url>'; initial-value: url(default.png) }
+        div { --plain: url(a.png); --direct: url("b.png"); --typed: var(--plain);
+              --linked: var(--alt); --list: var(--direct), var(--alt); }
+    "#);
+    main.rebase_urls(&mut |url| Some(format!("https://example.org/main/{url}")));
+    engine.add_author_stylesheet(main);
+    let mut alt = parse_stylesheet("@layer theme { div { --alt: url(a.png) } }");
+    alt.rebase_urls(&mut |url| Some(format!("https://example.org/alt/{url}")));
+    engine.add_author_stylesheet(alt);
+    for name in ["--direct", "--typed", "--linked", "--alt"] {
+        let rule = makepad_web_css::PropertyRule::new(name, "<url> | none", true, None).unwrap();
+        engine.register_property(rule).unwrap();
+    }
+    let div = computed(&engine, "div", None, "");
+    let child = computed(&engine, "span", Some(&div), "");
+    for style in [&div, &child] {
+        assert_eq!(custom(style, "--plain"), "url(a.png)");
+        assert_eq!(custom(style, "--init"), r#"url("https://example.org/main/default.png")"#);
+        assert_eq!(custom(style, "--direct"), r#"url("https://example.org/main/b.png")"#);
+        assert_eq!(custom(style, "--typed"), r#"url("https://example.org/main/a.png")"#);
+        assert_eq!(custom(style, "--linked"), r#"url("https://example.org/alt/a.png")"#);
+        assert_eq!(custom(style, "--list"), r#"url("https://example.org/main/b.png"), url("https://example.org/alt/a.png")"#);
+    }
 }
 
 fn computed(engine: &StyleEngine, tag: &'static str, parent: Option<&makepad_web_css::ComputedStyle>, inline: &str) -> makepad_web_css::ComputedStyle {
@@ -269,15 +303,28 @@ fn custom(style: &makepad_web_css::ComputedStyle, name: &str) -> String {
 }
 
 #[test]
+fn canvas_text_follows_the_document_root_scheme() {
+    let engine = StyleEngine::new();
+    let root = computed(&engine, "div", None, "color-scheme: dark");
+    assert_eq!(root.inherited.color, Color::WHITE);
+    let nested = computed(&engine, "html", Some(&root), "color-scheme: light");
+    assert_eq!(nested.inherited.color, Color::WHITE);
+}
+
+#[test]
 fn registered_properties_supply_initial_and_block_inheritance() {
     let mut engine = StyleEngine::new();
     engine.add_author_stylesheet(parse_stylesheet(
         "@property --own { syntax: '<length>'; inherits: false; initial-value: 5px }
          @property --down { syntax: '<color>'; inherits: true; initial-value: teal }
          @property --any { syntax: '*'; inherits: false }
-         @property --bad { syntax: '<length>'; inherits: false }
+         @property --bad { syntax: '<length>'; inherits: false; initial-value: red }
+         @property --no-init { syntax: '<length>'; inherits: false }
          div { width: var(--own); border-left-width: var(--bad, 7px); border-left-style: solid }"));
-    assert!(engine.registry().get("--bad").is_none(), "a typed rule without an initial value is dropped");
+    assert!(engine.registry().get("--bad").is_none(), "an invalid typed initial value drops its rule");
+    assert!(engine.registry().get("--no-init").unwrap().initial.is_none());
+    let unset = computed(&engine, "div", None, "--no-init: red; width: var(--no-init, 8px)");
+    assert_eq!(unset.box_style.width.resolve(0.0), Some(8.0), "an omitted initial value is guaranteed-invalid");
     let root = computed(&engine, "div", None, "--own: 20px; --down: red; --any: x y; --plain: 1");
     assert_eq!([custom(&root, "--own"), custom(&root, "--down"), custom(&root, "--any")], ["20px", "rgb(255, 0, 0)", "x y"]);
     let child = computed(&engine, "div", Some(&root), "");
@@ -329,14 +376,22 @@ fn env_substitutes_zero_insets_and_fallbacks() {
     assert_eq!(margin(2), Some(2.0), "names are case-sensitive");
     assert_eq!((b.width.resolve(0.0), b.height.resolve(0.0)), (Some(10.0), Some(0.0)), "through var() and nested fallbacks");
     assert_eq!(custom(&style, "--inset"), "0px");
-    for (value, ok) in [("env(safe-area-inset-top)", true), ("env(x, 1px)", true), ("env()", false), ("env(1)", false), ("env(a b)", false)] {
+    for (value, ok) in [("env(safe-area-inset-top)", true), ("env(x, 1px)", true), ("env()", false), ("env(1)", true), ("env(a b)", true),
+        ("env(a -1)", true), ("env(a {})", false), ("env({}, red)", false), ("env(a, {1px} 2px)", false)] {
         assert_eq!(makepad_web_css::validate_declaration("width", value).is_some(), ok, "{value}");
     }
+    for name in ["1", "a b", "a -1"] {
+        let s = computed(&engine, "div", None, &format!("width: 3px; width: env({name})"));
+        assert_eq!(s.box_style.width.resolve(0.0), None, "invalid at computed-value time: {name}");
+    }
+    let s = computed(&engine, "div", None,
+        "--edge: safe-area-inset-left; width: env(var(--edge), 7px); height: env(missing, {calc(2px + 3px)})");
+    assert_eq!((s.box_style.width.resolve(0.0), s.box_style.height.resolve(0.0)), (Some(0.0), Some(5.0)));
     // `color-scheme` picks the branch of `light-dark()`, and is inherited.
     let dark = computed(&engine, "div", None, "color-scheme: dark; color: light-dark(red, lime); background-color: light-dark(red, lime)");
-    assert_eq!((dark.inherited.color, dark.box_style.background_color), (Color::rgb(0, 255, 0), Color::rgb(0, 255, 0)));
+    assert_eq!((dark.inherited.color, dark.box_style.paint.background_color), (Color::rgb(0, 255, 0), Color::rgb(0, 255, 0)));
     let child = computed(&engine, "div", Some(&dark), "border-left-color: light-dark(red, lime); border-left-style: solid");
-    assert_eq!(child.box_style.border_color[3], Color::rgb(0, 255, 0));
+    assert_eq!(child.box_style.paint.border_color[3], Color::rgb(0, 255, 0));
     assert_eq!(custom(&child, "color-scheme"), "dark");
     let light = computed(&engine, "div", Some(&dark), "color-scheme: light; color: light-dark(red, lime)");
     assert_eq!(light.inherited.color, Color::rgb(255, 0, 0));
@@ -393,7 +448,7 @@ fn css2_content_quotes_counter_styles_and_clip_compute() {
     let text = |attrs: &[(&str, &str)], css: &str| {
         let el = Element { attrs, ..Element::new("q") };
         let style = engine.compute_style(el, None, &makepad_web_css::parse_inline_style(css), ViewportCtx::default());
-        match &style.box_style.content {
+        match &style.box_style.misc.content {
             Content::Text(s) => s.clone(),
             Content::Items(items) => CounterState::default().text(items),
             other => format!("{other:?}"),
@@ -405,6 +460,24 @@ fn css2_content_quotes_counter_styles_and_clip_compute() {
     assert_eq!(text(&[], "quotes: none; content: open-quote 'a' close-quote"), "a", "quotes: none shows no marks");
     assert_eq!([counter_text(3, ListStyleType::LowerGreek), counter_text(11, ListStyleType::Armenian), counter_text(12, ListStyleType::Georgian)],
         ["\u{3b3}", "\u{53a}\u{531}", "\u{10d8}\u{10d1}"], "additive and alphabetic CSS 2 counter styles");
+    assert_eq!(text(&[], "content: counter(c, none)"), "Normal", "none is not a counter style");
+    let marker = |css: &str, value: i32| {
+        let style = engine.compute_style(Element::new("li"), None, &makepad_web_css::parse_inline_style(css), ViewportCtx::default());
+        makepad_web_css::marker_text(value, style.inherited.list_style_type)
+    };
+    assert_eq!(marker("list-style-type: 'no. '", 3).as_deref(), Some("no. "), "a string is the whole marker");
+    assert_eq!(marker("list-style-type: symbols(numeric '0' '1')", 5).as_deref(), Some("101 "));
+    assert_eq!(marker("list-style-type: symbols('*' '+')", 3).as_deref(), Some("** "), "symbolic repeats on each pass");
+    assert_eq!(marker("list-style-type: disclosure-closed", 1).as_deref(), Some("\u{25B8}"));
+    assert_eq!(makepad_web_css::get_inline_property("list-style: none inside none", "list-style"), "inside none");
+    assert_eq!(makepad_web_css::get_inline_property("counter-reset: reversed(a) reversed(b) -1", "counter-reset"), "reversed(a) reversed(b) -1");
+    let mut reversed = CounterState::default();
+    reversed.enter(0, &computed(&engine, "ol", None, "counter-reset: reversed(list-item) 9"), false);
+    reversed.enter(1, &computed(&engine, "li", None, ""), true);
+    assert_eq!(reversed.value("list-item"), 8, "items of a reversed list count down");
+    let mut counters = CounterState::default();
+    counters.enter(0, &engine.compute_style(Element::new("div"), None, &makepad_web_css::parse_inline_style("counter-reset: c 2147483520; counter-increment: c 1000"), ViewportCtx::default()), false);
+    assert_eq!(counters.value("c"), 2147483520, "an increment that would overflow is ignored");
     let style = |css: &str| computed(&engine, "div", None, css);
     let clipped = style("position: absolute; clip: rect(1px, 20px, 30px, auto)");
     assert_eq!(clipped.box_style.legacy_clip(), Some([Some(1.0), Some(20.0), Some(30.0), None]));
@@ -412,6 +485,30 @@ fn css2_content_quotes_counter_styles_and_clip_compute() {
         "the old space separated form");
     assert_eq!(style("clip: rect(1px, 20px, 30px, 4px)").box_style.legacy_clip(), None, "clip applies to absolutely positioned boxes only");
     assert_eq!(style("position: fixed; clip: rect(1px, 2px)").box_style.legacy_clip(), None, "a malformed rect is dropped");
+}
+
+#[test]
+fn pseudo_selectors_face_metrics_and_border_sides() {
+    use makepad_web_css::{get_inline_property, validate_declaration};
+    for (css, property, want) in [
+        ("size-adjust: 110%", "size-adjust", "110%"),
+        ("ascent-override: normal", "ascent-override", "normal"),
+        ("size-adjust: -1%", "size-adjust", ""),
+        ("size-adjust: calc(3px)", "size-adjust", ""),
+        ("descent-override: 25%; descent-override: calc(3)", "descent-override", "25%"),
+        ("border-top: thin", "border-top-color", "currentcolor"),
+        ("border-left: 1px dotted red", "border-left-style", "dotted"),
+    ] {
+        assert_eq!(get_inline_property(css, property), want, "{css}");
+    }
+    assert!(validate_declaration("border", "hairline dotted green").is_some());
+    assert!(validate_declaration("font-family", "a, revert-rule").is_none());
+    for (selector, valid) in [
+        ("::part(a)::selection", true), ("::selection:hover", false), ("::target-text:hover", false),
+        ("::search-text:not(:current)", true), ("::search-text:current:hover", false), ("::before::marker", true), ("::file-selector-button:hover", true),
+    ] {
+        assert_eq!(makepad_web_css::eval_supports_str(&format!("selector({selector})")), valid, "{selector}");
+    }
 }
 
 #[test]
@@ -448,17 +545,34 @@ fn author_background_or_border_marks_a_control() {
     let engine = StyleEngine::new();
     let button = |css: &str| computed(&engine, "button", None, css);
     let plain = button("color: red; padding: 4px");
-    assert!(!plain.box_style.author_face, "the user agent's own border does not count");
+    assert!(!plain.box_style.paint.author_face, "the user agent's own border does not count");
     for css in ["background-color: red", "background: none", "border-left-style: dotted", "border: 0", "border-color: inherit"] {
-        assert!(button(css).box_style.author_face, "{css}");
+        assert!(button(css).box_style.paint.author_face, "{css}");
     }
-    assert!(!button("background-color: bogus; outline: 1px solid").box_style.author_face, "a dropped declaration wins nothing");
+    for css in ["background-attachment:scroll", "border-radius:0", "border-image-source:none",
+        "border-end-end-radius:0", "background-position:0% 0%", "border-image-repeat:stretch"] {
+        assert!(button(css).box_style.paint.author_face, "{css}");
+    }
+    assert!(!button("border-radius:4px; border-radius:revert; background:revert").box_style.paint.author_face);
+    assert!(!button("background-repeat:no-repeat").box_style.paint.author_face);
+    assert!(!button("background-color: bogus; outline: 1px solid").box_style.paint.author_face, "a dropped declaration wins nothing");
 
     let styled = button("appearance: none; accent-color: red; caret-color: lime; color: blue");
     let read = |style: &makepad_web_css::ComputedStyle| ["appearance", "accent-color", "caret-color"].map(|name| custom(style, name)).join(" | ");
     assert_eq!(read(&styled), "none | rgb(255, 0, 0) | rgb(0, 255, 0)");
     let child = computed(&engine, "span", Some(&styled), "-webkit-appearance: textfield");
-    assert_eq!(read(&child), "auto | rgb(255, 0, 0) | rgb(0, 255, 0)", "the colours inherit; a compatibility keyword is `auto`");
+    assert_eq!(read(&child), "textfield | rgb(255, 0, 0) | rgb(0, 255, 0)", "the colours inherit and the compatibility keyword computes as specified");
+    assert!(!child.box_style.paint.appearance_none, "the native face remains enabled");
     assert_eq!(read(&button("appearance: bogus; accent-color: 3px; color: blue")), "auto | auto | rgb(0, 0, 255)",
         "`caret-color: auto` resolves to the text colour");
+}
+
+#[test]
+fn an_inline_box_in_another_writing_mode_computes_to_inline_block() {
+    use makepad_web_css::Display;
+    let engine = StyleEngine::new();
+    let parent = computed(&engine, "div", None, "");
+    let display = |inline| computed(&engine, "span", Some(&parent), inline).box_style.display;
+    assert_eq!(display("writing-mode: vertical-rl"), Display::InlineBlock);
+    assert_eq!(display("writing-mode: horizontal-tb"), Display::Inline);
 }

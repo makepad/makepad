@@ -115,8 +115,7 @@ pub(super) fn install(vm: &mut Vm) {
     vm.define_value(proto, Atom::SYM_DISPOSE, JsValue::from_obj(dispose), PropFlags::HIDDEN);
     let helper = vm.alloc_object(Some(proto), ObjectKind::Ordinary);
     methods(vm, helper, &[("next", 0, helper_next), ("return", 0, helper_return)]);
-    let tag = vm.new_string("Iterator Helper");
-    vm.define_value(helper, Atom::SYM_TO_STRING_TAG, tag, PropFlags(PropFlags::CONFIGURABLE));
+    vm.define_tag(helper, "Iterator Helper");
     let wrap = vm.alloc_object(Some(proto), ObjectKind::Ordinary);
     methods(vm, wrap, &[("next", 0, wrap_next), ("return", 0, wrap_return)]);
     vm.realm.iterator_intrinsics = [helper, wrap, ctor];

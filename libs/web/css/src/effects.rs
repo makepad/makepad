@@ -10,7 +10,7 @@ use crate::style::{Edges, PropId};
 use crate::tokenizer::Token;
 use crate::values::{
     comp_function, comp_ident, parse_angle_ctx, parse_color, parse_length, parse_length_percentage,
-    split_commas, split_components, LengthCtx, LengthPercentage,
+    split_commas, components, split_components, LengthCtx, LengthPercentage,
 };
 use makepad_web_types::Color;
 
@@ -19,56 +19,52 @@ impl crate::ComputedStyle {
     /// take the regular sRGB path. A modern endpoint selects premultiplied Oklab.
     pub fn mix_modern_color(&mut self, id: PropId, a: &Self, b: &Self, progress: f32) -> bool {
         use crate::color_rcs::{parse_parsed_color, ParsedColor, SerialSpace};
-        let css = |s: &Self| match id {
-            PropId::Color => s.inherited.ext.as_ref().and_then(|e| e.color_css.as_deref()).map(str::to_owned),
-            _ => s.box_style.ext.as_ref().and_then(|e| e.computed_color(id)).map(str::to_owned),
-        };
-        let (left, right) = (css(a), css(b));
+        let (left, right) = (a.color_css(id), b.color_css(id));
         if left.is_none() && right.is_none() { return false; }
         let mix = |x: ParsedColor, y: ParsedColor| {
-            let mixed = crate::color_mix::mix_parsed_in_space(x, y, "oklab", None, f64::from(progress))?;
+            let mixed = crate::color_mix::InterpMethod::OKLAB.pair(x, y).sample(f64::from(progress));
             let mut ch = mixed.serial_ch;
             ch[0] = ch[0].clamp(0.0, 1.0);
             for (i, v) in ch.iter_mut().enumerate() {
                 if mixed.serial_missing[i] { *v = f64::NAN; }
             }
-            Some(ParsedColor::from_space(SerialSpace::Oklab, ch, mixed.value.alpha.clamp(0.0, 1.0), false))
+            ParsedColor::from_space(SerialSpace::Oklab, ch, mixed.value.alpha.clamp(0.0, 1.0), false)
         };
         let ctx = crate::ColorCtx { current: self.inherited.color, dark_mode: false };
         if id == PropId::BoxShadow {
-            let colors = |css: Option<String>| -> Vec<_> {
-                css.map(|s| split_commas(&crate::tokenize(&s)).iter()
+            let colors = |css: Option<&str>| -> Vec<_> {
+                css.map(|s| crate::values::comma_items(&crate::tokenize(s))
                     .map(|c| parse_parsed_color(crate::shorthand::trim(c), ctx)).collect()).unwrap_or_default()
             };
             let (left, right) = (colors(left), colors(right));
             let endpoint = |s: &Self, list: &[Option<ParsedColor>], i: usize| list.get(i).copied().flatten()
-                .unwrap_or_else(|| ParsedColor::from_legacy_rgba(s.box_style.box_shadow.get(i)
+                .unwrap_or_else(|| ParsedColor::from_legacy_rgba(s.box_style.paint.box_shadow.get(i)
                     .map_or(Color::TRANSPARENT, |v: &crate::BoxShadow| v.color)));
             let mut serial = Vec::new();
-            for (i, shadow) in self.box_style.box_shadow.iter_mut().enumerate() {
+            for (i, shadow) in self.box_style.paint_mut().box_shadow.iter_mut().enumerate() {
                 let (x, y) = (endpoint(a, &left, i), endpoint(b, &right, i));
-                let color = if x.is_legacy && y.is_legacy { ParsedColor::from_legacy_rgba(shadow.color) }
-                    else { let Some(c) = mix(x, y) else { return false }; c };
+                let color = if x.is_legacy && y.is_legacy { ParsedColor::from_legacy_rgba(shadow.color) } else { mix(x, y) };
                 shadow.color = color.rgba();
                 serial.push(color.serialize_computed());
             }
             self.box_style.ext.get_or_insert_with(Default::default).set_computed_color(id, Some(serial.join(", ")));
             return true;
         }
-        let value = |s: &Self, css: Option<String>| {
+        let value = |s: &Self, css: Option<&str>| {
             let fallback = match id {
                 PropId::Color => s.inherited.color,
-                PropId::BackgroundColor => s.box_style.background_color,
-                PropId::OutlineColor => s.box_style.outline_color,
-                PropId::TextDecorationColor => s.box_style.text_decoration_color.unwrap_or(s.inherited.color),
+                PropId::BackgroundColor => s.box_style.paint.background_color,
+                PropId::OutlineColor => s.box_style.paint.outline_color,
+                PropId::TextDecorationColor => s.box_style.paint.text_decoration_color.unwrap_or(s.inherited.color),
                 PropId::BorderTopColor | PropId::BorderRightColor | PropId::BorderBottomColor | PropId::BorderLeftColor =>
-                    s.box_style.border_color[id as usize - PropId::BorderTopColor as usize],
+                    s.box_style.paint.border_color[id as usize - PropId::BorderTopColor as usize],
                 _ => return None,
             };
-            Some(css.and_then(|v| parse_parsed_color(&crate::tokenize(&v), ctx))
+            Some(css.and_then(|v| parse_parsed_color(&crate::tokenize(v), ctx))
                 .unwrap_or_else(|| ParsedColor::from_legacy_rgba(fallback)))
         };
-        let Some(color) = value(a, left).zip(value(b, right)).and_then(|(x, y)| mix(x, y)) else { return false };
+        let Some((x, y)) = value(a, left).zip(value(b, right)) else { return false };
+        let color = mix(x, y);
         let rgba = color.rgba();
         if id == PropId::Color {
             let inherited = std::sync::Arc::make_mut(&mut self.inherited);
@@ -76,18 +72,19 @@ impl crate::ComputedStyle {
             std::sync::Arc::make_mut(inherited.ext.get_or_insert_with(Default::default)).color_css = Some(color.serialize_computed());
         } else {
             match id {
-                PropId::BackgroundColor => self.box_style.background_color = rgba,
-                PropId::OutlineColor => self.box_style.outline_color = rgba,
-                PropId::TextDecorationColor => self.box_style.text_decoration_color = Some(rgba),
+                PropId::BackgroundColor => self.box_style.paint_mut().background_color = rgba,
+                PropId::OutlineColor => {
+                    let paint = self.box_style.paint_mut();
+                    (paint.outline_color, paint.outline_color_current) = (rgba, false);
+                }
+                PropId::TextDecorationColor => self.box_style.paint_mut().text_decoration_color = Some(rgba),
                 _ => {
                     let i = id as usize - PropId::BorderTopColor as usize;
-                    self.box_style.border_color[i] = rgba;
-                    self.box_style.border_color_current &= !(1 << i);
+                    self.box_style.paint_mut().border_color[i] = rgba;
+                    self.box_style.paint_mut().border_color_current &= !(1 << i);
                 }
             }
-            let ext = self.box_style.ext.get_or_insert_with(Default::default);
-            ext.set_computed_color(id, Some(color.serialize_computed()));
-            ext.set_deferred_color(id, None);
+            self.box_style.set_color_metadata(id, Some(color.serialize_computed()), None);
         }
         true
     }
@@ -170,28 +167,10 @@ fn shape_radius(c: &[Token], ctx: &LengthCtx) -> Option<ShapeRadius> {
     if ident_in(c, &["farthest-side"]) {
         return Some(ShapeRadius::FarthestSide);
     }
-    if matches!(c, [Token::Dimension { value, .. } | Token::Percentage(value)] if *value < 0.0) {
+    if crate::values::negative_literal(c) {
         return None;
     }
-    let lp = parse_length_percentage(c, ctx)?;
-    let clamped = match lp {
-        LengthPercentage::Px(v) => LengthPercentage::Px(v.max(0.0)),
-        LengthPercentage::Percent(v) => LengthPercentage::Percent(v.max(0.0)),
-        other => other,
-    };
-    Some(ShapeRadius::Length(clamped))
-}
-
-/// One to four values in the `margin` order: all; vertical, horizontal;
-/// top, horizontal, bottom; top, right, bottom, left.
-fn four<T: Clone>(v: &[T]) -> Option<[T; 4]> {
-    Some(match v {
-        [a] => [a.clone(), a.clone(), a.clone(), a.clone()],
-        [a, b] => [a.clone(), b.clone(), a.clone(), b.clone()],
-        [a, b, c] => [a.clone(), b.clone(), c.clone(), b.clone()],
-        [a, b, c, d] => [a.clone(), b.clone(), c.clone(), d.clone()],
-        _ => return None,
-    })
+    Some(ShapeRadius::Length(parse_length_percentage(c, ctx)?.clamp_resolved()))
 }
 
 /// Parse circles and ellipses, retaining corner-based radii for consumers
@@ -202,6 +181,8 @@ fn radial_shape(name: &str, comps: &[&[Token]], ctx: &LengthCtx) -> Option<(Clip
     let radii = &comps[..at.unwrap_or(comps.len())];
     let max_radii = if ellipse { 2 } else { 1 };
     if radii.len() > max_radii { return None; }
+    // `ellipse()` takes both radii or neither.
+    if ellipse && radii.len() == 1 && !ident_in(radii[0], &["closest-corner", "farthest-corner"]) { return None; }
     let pos = match at {
         Some(i) => parse_position(&comps[i + 1..], ctx, false)?,
         None => BackgroundPosition { x: LengthPercentage::Percent(50.0), y: LengthPercentage::Percent(50.0) },
@@ -217,8 +198,10 @@ fn radial_shape(name: &str, comps: &[&[Token]], ctx: &LengthCtx) -> Option<(Clip
             });
         }
         if ellipse && parts.len() == 1 { parts.push("closest-side".into()); }
-        let pos = crate::cssom_serialize_fx::position(&pos);
-        return Some((ClipPath::None, Some(format!("{}({} at {pos})", name.to_ascii_lowercase(), parts.join(" ")))));
+        if at.is_some() {
+            parts.push(format!("at {}", crate::cssom_serialize_fx::position(&pos)));
+        }
+        return Some((ClipPath::None, Some(format!("{}({})", name.to_ascii_lowercase(), parts.join(" ")))));
     }
     let radius = |i| radii.get(i).map_or(Some(ShapeRadius::ClosestSide), |r: &&[Token]| shape_radius(r, ctx));
     let r = radius(0)?;
@@ -232,54 +215,80 @@ fn radial_shape(name: &str, comps: &[&[Token]], ctx: &LengthCtx) -> Option<(Clip
     Some((shape, css))
 }
 
-fn inset_ext(comps: &[&[Token]], ctx: &LengthCtx) -> Option<(ClipPath, Option<String>)> {
-    let round = comps.iter().position(|c| ident_in(c, &["round"]));
-    let (offsets, radii_toks) = match round {
-        Some(i) => (&comps[..i], Some(&comps[i + 1..])),
-        None => (comps, None),
+struct Inset {
+    edges: Edges<LengthPercentage>,
+    radii: [LengthPercentage; 4],
+    vertical: Option<[LengthPercentage; 4]>,
+}
+
+impl Inset {
+    fn parse(comps: &[&[Token]], ctx: &LengthCtx) -> Option<Self> {
+        let (radii, vertical, end) = parse_optional_round(comps, ctx)?;
+        let offsets = comps[..end].iter().map(|c| parse_length_percentage(c, ctx)).collect::<Option<Vec<_>>>()?;
+        let [top, right, bottom, left] = crate::shorthand::expand_quad(offsets)?;
+        Some(Self { edges: Edges { top, right, bottom, left }, radii, vertical })
+    }
+
+    fn computed(&self) -> String {
+        let offsets = crate::cssom_serialize::sides(std::array::from_fn(|s| crate::cssom_serialize_fx::coordinate(self.edges.side(s))));
+        match crate::clip_shape::format_round_computed(&self.radii, self.vertical.as_ref()) {
+            Some(round) => format!("inset({offsets} round {round})"),
+            None => format!("inset({offsets})"),
+        }
+    }
+
+    fn into_clip(self) -> (ClipPath, Option<String>) {
+        let css = self.vertical.is_some().then(|| self.computed());
+        (ClipPath::Inset { edges: self.edges, radii: self.radii }, css)
+    }
+}
+
+impl crate::BoxStyle {
+    /// Resolve a computed inset shape relative to its chosen shape box.
+    /// Percentages on the offsets use the original box, radii use the inset box.
+    pub fn shape_inset(&self, width: f32, height: f32) -> Option<([f32; 4], [[f32; 2]; 4])> {
+        let css = self.ext.as_ref()?.extra(PropId::ShapeOutside)?;
+        Self::inset_geometry(css, width, height)
+    }
+
+    /// Resolve a computed inset used for wrapping or a motion path.
+    pub fn inset_geometry(css: &str, width: f32, height: f32) -> Option<([f32; 4], [[f32; 2]; 4])> {
+        let tokens = crate::tokenize(css);
+        let parts = split_components(&tokens);
+        let (name, args) = comp_function(parts.first()?)?;
+        if name != "inset" { return None; }
+        let shape = Inset::parse(&split_components(args), &LengthCtx::default())?;
+        let edges = std::array::from_fn(|i| shape.edges.side(i).resolve(if i % 2 == 0 { height } else { width }));
+        let w = width - edges[1] - edges[3];
+        let h = height - edges[0] - edges[2];
+        if w <= 0.0 || h <= 0.0 { return Some((edges, [[0.0; 2]; 4])); }
+        let r = makepad_web_types::Rect::new(0.0, 0.0, w, h);
+        Some((edges, Self::resolve_radii(&shape.radii, shape.vertical.as_ref().unwrap_or(&shape.radii), r)))
+    }
+}
+
+/// Expand the shorthand independently at both endpoints before mixing sides and radii.
+pub(crate) fn mix_inset(a: &[Token], b: &[Token], p: f32) -> Option<String> {
+    let parse = |v| Inset::parse(&split_components(v), &LengthCtx::default());
+    let (a, b) = (parse(a)?, parse(b)?);
+    let edge = |i| crate::anim_lerp::length(a.edges.side(i), b.edges.side(i), p, false);
+    let edges = Edges { top: edge(0), right: edge(1), bottom: edge(2), left: edge(3) };
+    let radii = std::array::from_fn(|i| crate::anim_lerp::length(&a.radii[i], &b.radii[i], p, true));
+    let vertical = match (&a.vertical, &b.vertical) {
+        (None, None) => None,
+        (x, y) => Some(std::array::from_fn(|i| {
+            crate::anim_lerp::length(&x.as_ref().unwrap_or(&a.radii)[i], &y.as_ref().unwrap_or(&b.radii)[i], p, true)
+        })),
     };
-    let lps = |list: &[&[Token]]| list.iter().map(|c| parse_length_percentage(c, ctx)).collect::<Option<Vec<_>>>();
-    let [top, right, bottom, left] = four(&lps(offsets)?)?;
-    let (radii, v_radii) = match radii_toks {
-        Some(rt) => crate::clip_shape::parse_round_radii(rt, ctx)?,
-        None => (Default::default(), None),
-    };
-    let edges = Edges { top, right, bottom, left };
-    let css = v_radii.as_ref().and_then(|vr| {
-        let r_str = crate::clip_shape::format_round_computed(&radii, Some(vr))?;
-        let off_s = crate::cssom_serialize::sides(std::array::from_fn(|s| crate::cssom_serialize::lp_computed(edges.side(s))));
-        Some(format!("inset({off_s} round {r_str})"))
-    });
-    Some((ClipPath::Inset { edges, radii }, css))
+    Some(Inset { edges, radii, vertical }.computed())
 }
 
 fn sub_from_100_pct(a: &LengthPercentage, b: Option<&LengthPercentage>) -> LengthPercentage {
-    let split = |lp: &LengthPercentage| -> Option<(f32, f32)> {
-        match lp {
-            LengthPercentage::Px(px) => Some((*px, 0.0)),
-            LengthPercentage::Percent(p) => Some((0.0, *p)),
-            LengthPercentage::Calc(n) => match &**n {
-                crate::values::CalcNode::Value { px, percent } => Some((*px, *percent)),
-                _ => None,
-            },
-        }
-    };
-    if let Some((ax, ap)) = split(a) {
-        let (bx, bp) = match b {
-            Some(bv) => match split(bv) {
-                Some(pair) => pair,
-                None => return LengthPercentage::Percent(0.0),
-            },
-            None => (0.0, 0.0),
-        };
-        let px = -(ax + bx);
-        let pct = 100.0 - ap - bp;
-        if px == 0.0 {
-            return LengthPercentage::Percent(pct);
-        }
-        return LengthPercentage::Calc(std::sync::Arc::new(crate::values::CalcNode::Value { px, percent: pct }));
+    match a.remaining_parts(b.unwrap_or(&LengthPercentage::ZERO)) {
+        None => LengthPercentage::Percent(0.0),
+        Some((px, percent)) if px == 0.0 => LengthPercentage::Percent(percent),
+        Some((px, percent)) => LengthPercentage::Calc(std::sync::Arc::new(crate::values::CalcNode::Value { px, percent })),
     }
-    LengthPercentage::Percent(0.0)
 }
 
 fn parse_optional_round(comps: &[&[Token]], ctx: &LengthCtx) -> Option<([LengthPercentage; 4], Option<[LengthPercentage; 4]>, usize)> {
@@ -292,149 +301,82 @@ fn parse_optional_round(comps: &[&[Token]], ctx: &LengthCtx) -> Option<([LengthP
 fn xywh_ext(comps: &[&[Token]], ctx: &LengthCtx) -> Option<(ClipPath, Option<String>)> {
     let (radii, v_radii, end) = parse_optional_round(comps, ctx)?;
     let [x, y, w, h] = comps[..end] else { return None };
-    if matches!(w, [Token::Dimension { value, .. } | Token::Percentage(value)] if *value < 0.0)
-        || matches!(h, [Token::Dimension { value, .. } | Token::Percentage(value)] if *value < 0.0)
-    {
+    if crate::values::negative_literal(w) || crate::values::negative_literal(h) {
         return None;
     }
     let x = parse_length_percentage(x, ctx)?;
     let y = parse_length_percentage(y, ctx)?;
-    let w = parse_length_percentage(w, ctx)?;
-    let h = parse_length_percentage(h, ctx)?;
-    let clamp_nn = |lp: LengthPercentage| match lp {
-        LengthPercentage::Px(v) => LengthPercentage::Px(v.max(0.0)),
-        LengthPercentage::Percent(v) => LengthPercentage::Percent(v.max(0.0)),
-        other => other,
-    };
-    let (w, h) = (clamp_nn(w), clamp_nn(h));
+    let w = parse_length_percentage(w, ctx)?.clamp_resolved();
+    let h = parse_length_percentage(h, ctx)?.clamp_resolved();
     let right = sub_from_100_pct(&x, Some(&w));
     let bottom = sub_from_100_pct(&y, Some(&h));
     let edges = Edges { top: y, right, bottom, left: x };
-    let css = v_radii.as_ref().and_then(|vr| {
-        let r_str = crate::clip_shape::format_round_computed(&radii, Some(vr))?;
-        let off_s = crate::cssom_serialize::sides(std::array::from_fn(|s| crate::cssom_serialize::lp_computed(edges.side(s))));
-        Some(format!("inset({off_s} round {r_str})"))
-    });
-    Some((ClipPath::Inset { edges, radii }, css))
+    Some(Inset { edges, radii, vertical: v_radii }.into_clip())
 }
 
 fn rect_shape_ext(comps: &[&[Token]], ctx: &LengthCtx) -> Option<(ClipPath, Option<String>)> {
     let (radii, v_radii, end) = parse_optional_round(comps, ctx)?;
-    let [t, r, b, l] = comps[..end] else { return None };
-    let edge = |c: &[Token]| {
-        if ident_in(c, &["auto"]) { Some(None) } else { parse_length_percentage(c, ctx).map(Some) }
+    let [top, right, bottom, left] = comps[..end] else { return None };
+    let edge = |c: &[Token], far: bool| {
+        if ident_in(c, &["auto"]) { return Some(LengthPercentage::Percent(0.0)); }
+        let length = parse_length_percentage(c, ctx)?;
+        Some(if far { sub_from_100_pct(&length, None) } else { length })
     };
-    let top = edge(t)?.unwrap_or(LengthPercentage::Percent(0.0));
-    let right = match edge(r)? {
-        Some(v) => sub_from_100_pct(&v, None),
-        None => LengthPercentage::Percent(0.0),
+    let edges = Edges {
+        top: edge(top, false)?,
+        right: edge(right, true)?,
+        bottom: edge(bottom, true)?,
+        left: edge(left, false)?,
     };
-    let bottom = match edge(b)? {
-        Some(v) => sub_from_100_pct(&v, None),
-        None => LengthPercentage::Percent(0.0),
-    };
-    let left = edge(l)?.unwrap_or(LengthPercentage::Percent(0.0));
-    let edges = Edges { top, right, bottom, left };
-    let css = v_radii.as_ref().and_then(|vr| {
-        let r_str = crate::clip_shape::format_round_computed(&radii, Some(vr))?;
-        let off_s = crate::cssom_serialize::sides(std::array::from_fn(|s| crate::cssom_serialize::lp_computed(edges.side(s))));
-        Some(format!("inset({off_s} round {r_str})"))
-    });
-    Some((ClipPath::Inset { edges, radii }, css))
+    Some(Inset { edges, radii, vertical: v_radii }.into_clip())
 }
 
 fn polygon_ext(args: &[Token], ctx: &LengthCtx) -> Option<(ClipPath, Option<String>)> {
-    let mut parts = split_commas(args);
-    let head = split_components(parts[0]);
-    let mut even_odd = false;
-    let mut round_lp: Option<LengthPercentage> = None;
-    let mut consumed_head = false;
-    match head.as_slice() {
-        [w] if ident_in(w, &["nonzero", "evenodd"]) => {
-            even_odd = ident_in(w, &["evenodd"]);
-            consumed_head = true;
-        }
-        [kw_r, len] if ident_in(kw_r, &["round"]) => {
-            if matches!(len, [Token::Dimension { value, .. }] if *value < 0.0) {
-                return None;
-            }
-            round_lp = Some(LengthPercentage::Px(parse_length(len, ctx)?.max(0.0)));
-            consumed_head = true;
-        }
-        [w, kw_r, len] if ident_in(w, &["nonzero", "evenodd"]) && ident_in(kw_r, &["round"]) => {
-            if matches!(len, [Token::Dimension { value, .. }] if *value < 0.0) {
-                return None;
-            }
-            even_odd = ident_in(w, &["evenodd"]);
-            round_lp = Some(LengthPercentage::Px(parse_length(len, ctx)?.max(0.0)));
-            consumed_head = true;
-        }
-        _ => {}
-    }
-    if consumed_head {
-        parts.remove(0);
-    }
+    let (even_odd, radius, parts) = crate::clip_shape::polygon_parts(args);
+    let round_lp = if let Some(len) = radius {
+        if matches!(len, [Token::Dimension { value, .. }] if *value < 0.0) { return None; }
+        let px = parse_length(len, ctx)?.max(0.0);
+        (px != 0.0).then_some(LengthPercentage::Px(px))
+    } else { None };
+    if parts.is_empty() { return None; }
     let mut points = Vec::with_capacity(parts.len());
     for p in parts {
-        let [x, y] = split_components(p)[..] else { return None };
+        let (x, y) = crate::clip_shape::polygon_point(p)?;
         points.push((parse_length_percentage(x, ctx)?, parse_length_percentage(y, ctx)?));
     }
-    if points.is_empty() {
-        return None;
-    }
-    let css = round_lp.and_then(|r| {
-        if r == LengthPercentage::Px(0.0) || r == LengthPercentage::Percent(0.0) {
-            return None;
-        }
+    let css = round_lp.map(|r| {
         let rule = if even_odd { "evenodd " } else { "" };
         let pts = points
             .iter()
             .map(|(x, y)| format!("{} {}", crate::cssom_serialize::lp_computed(x), crate::cssom_serialize::lp_computed(y)))
             .collect::<Vec<_>>()
             .join(", ");
-        Some(format!("polygon({rule}round {}, {pts})", crate::cssom_serialize::lp_computed(&r)))
+        format!("polygon({rule}round {}, {pts})", crate::cssom_serialize::lp_computed(&r))
     });
     Some((ClipPath::Polygon { even_odd, points }, css))
 }
 
 /// `none | <clip-source> | [ <basic-shape> || <geometry-box> ]`.
 pub(crate) fn parse_clip_path_ext(v: &[Token], ctx: &LengthCtx) -> Option<(ClipPath, Option<String>)> {
-    if ident_in(v, &["none"]) {
-        return Some((ClipPath::None, None));
-    }
-    let comps = split_components(v);
-    if let [one] = comps.as_slice() {
-        if let Some(u) = crate::bg_parse::url_value(one) {
-            let quoted = crate::tokenizer::serialize(&[Token::String(u.to_owned())]);
-            return Some((ClipPath::None, Some(format!("url({quoted})"))));
-        }
-        if let Some(gb) = crate::clip_shape::geometry_box_kw(one) {
-            return Some((ClipPath::None, Some(gb.to_owned())));
-        }
-    }
-    let (shape, gbox) = match comps.as_slice() {
-        [s] => (*s, None),
-        [s, b] if crate::clip_shape::geometry_box_kw(b).is_some() => (*s, crate::clip_shape::geometry_box_kw(b)),
-        [b, s] if crate::clip_shape::geometry_box_kw(b).is_some() => (*s, crate::clip_shape::geometry_box_kw(b)),
-        _ => return None,
+    use crate::clip_shape::ClipSource;
+    let (name, args, reference_box) = match crate::clip_shape::clip_source(v)? {
+        ClipSource::None => return Some((ClipPath::None, None)),
+        ClipSource::Reference(css) => return Some((ClipPath::None, Some(css))),
+        ClipSource::Shape { name, args, reference_box } => (name, args, reference_box),
     };
-    let (name, args) = comp_function(shape)?;
-    let inner = split_components(args);
     let (cp, mut css) = match name.to_ascii_lowercase().as_str() {
-        "inset" => inset_ext(&inner, ctx)?,
-        "xywh" => xywh_ext(&inner, ctx)?,
-        "rect" => rect_shape_ext(&inner, ctx)?,
-        "circle" | "ellipse" => radial_shape(name, &inner, ctx)?,
+        "inset" => Inset::parse(&split_components(args), ctx)?.into_clip(),
+        "xywh" => xywh_ext(&split_components(args), ctx)?,
+        "rect" => rect_shape_ext(&split_components(args), ctx)?,
+        "circle" | "ellipse" => radial_shape(name, &split_components(args), ctx)?,
         "polygon" => polygon_ext(args, ctx)?,
-        "path" => (ClipPath::None, Some(crate::clip_shape::parse_path_fn(args)?)),
+        "path" => (ClipPath::None, Some(crate::clip_shape::parse_path_fn(args, false)?)),
         "shape" => (ClipPath::None, Some(crate::clip_shape::parse_shape_fn(args, ctx, true)?)),
         _ => return None,
     };
-    if let Some(gb) = gbox {
-        if gb != "border-box" {
-            let base = css.unwrap_or_else(|| crate::cssom_serialize_fx::clip_path(&cp));
-            css = Some(format!("{base} {gb}"));
-        }
+    if let Some(gb) = reference_box {
+        let base = css.unwrap_or_else(|| crate::cssom_serialize_fx::clip_path(&cp));
+        css = Some(format!("{base} {gb}"));
     }
     Some((cp, css))
 }
@@ -476,11 +418,12 @@ pub(crate) fn parse_filters_ext(v: &[Token], ctx: &LengthCtx, current: Color) ->
         return Some((Vec::new(), None));
     }
     let mut out = Vec::new();
-    let mut parts: Vec<String> = Vec::new();
-    let mut has_url = false;
-    for c in split_components(v) {
+    // Keep a CSS string only when a URL cannot be represented by the
+    // typed filter list. Ordinary filters need no serialization here.
+    let mut css: Option<Vec<String>> = None;
+    for c in components(v) {
         if let Some(request) = crate::url_mod::parse_url_request(c) {
-            has_url = true;
+            let parts = css.get_or_insert_with(|| out.iter().map(crate::cssom_serialize::format_filter).collect());
             parts.push(request.css());
             continue;
         }
@@ -511,10 +454,10 @@ pub(crate) fn parse_filters_ext(v: &[Token], ctx: &LengthCtx, current: Color) ->
             "drop-shadow" => drop_shadow(&args, ctx, current)?,
             _ => return None,
         };
-        parts.push(crate::cssom_serialize::format_filter(&f));
+        if let Some(parts) = &mut css { parts.push(crate::cssom_serialize::format_filter(&f)); }
         out.push(f);
     }
-    (!parts.is_empty()).then(|| (out, has_url.then(|| parts.join(" "))))
+    (!out.is_empty() || css.is_some()).then(|| (out, css.map(|parts| parts.join(" "))))
 }
 
 impl Builder<'_> {
@@ -523,7 +466,7 @@ impl Builder<'_> {
         match id {
             PropId::ClipPath => {
                 let Some((c, css)) = parse_clip_path_ext(v, &ctx) else { return false };
-                self.bx.clip_path = c;
+                self.bx.fx_mut().clip_path = c;
                 if css.is_some() || self.bx.ext.is_some() {
                     self.bx.ext.get_or_insert_with(Default::default).set_extra(PropId::ClipPath, css);
                 }
@@ -533,14 +476,14 @@ impl Builder<'_> {
                 let has_ds = v.iter().any(|t| matches!(t, Token::Function(n) if n.eq_ignore_ascii_case("drop-shadow")));
                 let defer = has_ds && (crate::color_rcs::contains_currentcolor(v) || f.iter().any(|x| matches!(x, Filter::DropShadow { .. })));
                 if id == PropId::Filter {
-                    self.bx.filter = f;
+                    self.bx.fx_mut().filter = f;
                     if css.is_some() || defer || self.bx.ext.is_some() {
                         let ext = self.bx.ext.get_or_insert_with(Default::default);
                         ext.filter_css = css;
                         ext.set_deferred_color(id, defer.then(|| std::sync::Arc::from(v)));
                     }
                 } else {
-                    self.bx.backdrop_filter = f;
+                    self.bx.fx_mut().backdrop_filter = f;
                     if css.is_some() || defer || self.bx.ext.is_some() {
                         let ext = self.bx.ext.get_or_insert_with(Default::default);
                         ext.backdrop_filter_css = css;
@@ -550,7 +493,7 @@ impl Builder<'_> {
             }
             PropId::MixBlendMode => {
                 let Some(mode) = parse_blend_mode(v) else { return false };
-                self.bx.mix_blend_mode = mode;
+                self.bx.fx_mut().mix_blend_mode = mode;
             }
             _ => return false,
         }
@@ -560,7 +503,7 @@ impl Builder<'_> {
     pub(crate) fn copy_effects(&mut self, id: PropId, sb: &crate::style::BoxStyle, inherit: bool) {
         match id {
             PropId::ClipPath => {
-                self.bx.clip_path = sb.clip_path.clone();
+                self.bx.fx_mut().clip_path = sb.fx.clip_path.clone();
                 let css = sb.ext.as_ref().and_then(|e| e.extra(PropId::ClipPath)).map(str::to_owned);
                 if css.is_some() || self.bx.ext.is_some() {
                     self.bx.ext.get_or_insert_with(Default::default).set_extra(PropId::ClipPath, css);
@@ -575,7 +518,7 @@ impl Builder<'_> {
                     }
                 }
                 if id == PropId::Filter {
-                    self.bx.filter = sb.filter.clone();
+                    self.bx.fx_mut().filter = sb.fx.filter.clone();
                     let css = sb.ext.as_ref().and_then(|e| e.filter_css.clone());
                     if css.is_some() || self.bx.ext.is_some() {
                         let ext = self.bx.ext.get_or_insert_with(Default::default);
@@ -583,7 +526,7 @@ impl Builder<'_> {
                         ext.set_deferred_color(id, None);
                     }
                 } else {
-                    self.bx.backdrop_filter = sb.backdrop_filter.clone();
+                    self.bx.fx_mut().backdrop_filter = sb.fx.backdrop_filter.clone();
                     let css = sb.ext.as_ref().and_then(|e| e.backdrop_filter_css.clone());
                     if css.is_some() || self.bx.ext.is_some() {
                         let ext = self.bx.ext.get_or_insert_with(Default::default);
@@ -600,6 +543,6 @@ impl Builder<'_> {
 /// True for a custom identifier that is no CSS-wide keyword and none of `reserved`.
 pub(crate) fn custom_ident<'a>(c: &'a [Token], reserved: &[&str]) -> Option<&'a str> {
     let word = comp_ident(c)?;
-    let taken = ["initial", "inherit", "unset", "revert", "revert-layer", "default"];
-    (!taken.iter().chain(reserved).any(|k| word.eq_ignore_ascii_case(k))).then_some(word)
+    (!crate::shorthand::is_css_wide(word) && !word.eq_ignore_ascii_case("default")
+        && !reserved.iter().any(|k| word.eq_ignore_ascii_case(k))).then_some(word)
 }

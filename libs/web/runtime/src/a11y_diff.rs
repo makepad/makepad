@@ -6,7 +6,7 @@ use crate::a11y::json_escape;
 use crate::session::PageSession;
 use makepad_web_types::{
     AiSecurityNotice, Point, Rect, TextMeasurer, WebA11yDiff, WebA11yFilter, WebA11yNode,
-    WebA11yNodeDelta, WebA11yRemoved, WebA11yRole, WebA11ySnapshot, WebA11yStates, WebA11yToggle,
+    WebA11yNodeDelta, WebA11yOptionSummary, WebA11yRemoved, WebA11yRole, WebA11ySnapshot, WebA11yStates, WebA11yToggle,
 };
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
@@ -477,7 +477,7 @@ pub fn format_snapshot_compact(snap: &WebA11ySnapshot) -> String {
     out
 }
 
-pub(crate) fn format_node_line(node: &WebA11yNode, out: &mut String) {
+pub fn format_node_line(node: &WebA11yNode, out: &mut String) {
     for _ in 0..node.depth.min(24) { out.push_str("  "); }
     if let Some(r) = node.ref_id { let _ = write!(out, "{} ", r.format_tag()); }
     out.push('[');
@@ -546,7 +546,7 @@ pub(crate) fn format_notices_json(notices: &[AiSecurityNotice], out: &mut String
     }
 }
 
-pub(crate) fn format_node_json(n: &WebA11yNode, out: &mut String) {
+pub fn format_node_json(n: &WebA11yNode, out: &mut String) {
     let val = if n.states.contains(WebA11yStates::PROTECTED) && !n.value.is_empty() { "••••" } else { &n.value };
     let _ = write!(
         out,
@@ -560,5 +560,18 @@ pub(crate) fn format_node_json(n: &WebA11yNode, out: &mut String) {
     if !n.href.is_empty() { let _ = write!(out, ",\"href\":{}", json_escape(&n.href)); }
     if !n.placeholder.is_empty() { let _ = write!(out, ",\"placeholder\":{}", json_escape(&n.placeholder)); }
     if !n.description.is_empty() { let _ = write!(out, ",\"description\":{}", json_escape(&n.description)); }
+    if !n.options.is_empty() {
+        out.push_str(",\"options\":[");
+        for (i, option) in n.options.iter().enumerate() {
+            if i > 0 { out.push(','); }
+            format_option_json(option, out);
+        }
+        out.push(']');
+    }
     out.push('}');
+}
+
+pub(crate) fn format_option_json(option: &WebA11yOptionSummary, out: &mut String) {
+    let _ = write!(out, "{{\"value\":{},\"label\":{},\"selected\":{},\"disabled\":{}}}",
+        json_escape(&option.value), json_escape(&option.label), option.selected, option.disabled);
 }

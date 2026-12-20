@@ -28,9 +28,7 @@ fn eval(p: &mut PageSession,source: &str) -> String {
     let (ok,v)=evaluate(p,source);assert!(ok,"{source} threw {v}");v
 }
 fn text(p: &PageSession) -> String {
-    p.display_list().unwrap().items.iter().filter_map(|i| match i {
-        DisplayItem::TextRun {text,..}=>Some(text.as_str()),_=>None,
-    }).collect()
+    p.display_list().unwrap().text_runs().map(|run|run.text).collect()
 }
 fn rect(p: &mut PageSession,id: &str) -> Rect {
     let js=format!("(()=>{{let r=document.getElementById('{id}').getBoundingClientRect();return [r.x,r.y,r.width,r.height].join(',')}})()");
@@ -147,7 +145,7 @@ fn m1_fixforwards_concurrent_css_media_hints_and_mouseleave() {
     let mut p=tab();server.go(&mut p,"/");idle(&mut p);
     let order=server.state.0.lock().unwrap().finished.clone();
     assert!(order.iter().position(|v|v=="/fast.css").unwrap()<order.iter().position(|v|v=="/slow.css").unwrap());
-    assert!(p.display_list().unwrap().items.iter().any(|i|matches!(i,DisplayItem::TextRun{text,color,..} if text=="Color" && color.b==255 && color.r==0)));
+    assert!(p.display_list().unwrap().text_runs().any(|run|run.text=="Color" && run.color.b==255 && run.color.r==0));
     for (w,expected) in [(800.,200.),(400.,123.),(800.,200.)] {
         input(&mut p,WebInputEvent::Resize{width:w,height:600.,dpi:1.});assert_eq!(rect(&mut p,"m").width,expected);
     }
@@ -183,6 +181,25 @@ window.onload=()=>console.log(document.readyState)</script><script src=/blk.js><
         outer.textContent = "order.push(document.currentScript.id);let inner=document.createElement('script');inner.textContent='order.push(2)';document.body.appendChild(inner);order.push(document.currentScript.id)";
         document.body.appendChild(outer); order.push('returned'); order.join(',')"#),"dynamic,2,dynamic,returned");
     assert_eq!(eval(&mut p,"document.currentScript === null"),"true");
+}
+
+#[test]
+fn attribute_reads_preserve_case_namespaces_and_coercion_order() {
+    let mut p=tab();load(&mut p,"<body><main data-x=''></main>");
+    assert_eq!(eval(&mut p,r#"
+        let el = document.querySelector('main'), calls = 0;
+        let key = {toString() { calls++; el.setAttribute('DATA-X', 'ok'); return 'data-x' }};
+        let svg = document.createElementNS('http://www.w3.org/2000/svg', 'linearGradient');
+        svg.setAttributeNS('urn:test', 'p:aB', 'v');
+        let result = [el.tagName, el.localName, el.nodeType, el.hasAttribute('DATA-X'),
+            el.getAttribute('data-x') === '', el.hasAttribute(key), calls, el.getAttribute('DATA-X'),
+            svg.tagName, svg.hasAttribute('p:ab'), svg.getAttribute('p:aB')];
+        el.removeAttribute('DATA-X');
+        result.push(el.getAttribute('data-x') === null, el.hasAttribute('data-x'));
+        try { el.hasAttribute({toString() { throw 7 }}) } catch(e) { result.push(e) }
+        try { el.getAttribute() } catch(e) { result.push(e.name) }
+        result.join('|')
+    "#),"MAIN|main|1|true|true|true|1|ok|linearGradient|false|v|true|false|7|TypeError");
 }
 
 #[test]
@@ -257,6 +274,10 @@ fn timers_intervals_and_promise_microtask_ordering() {
     p.advance_time(Duration::from_millis(51), false, &mut FixedTextMeasurer);
     assert_eq!(eval(&mut p, "saved.timeRemaining()"), "0");
     assert_eq!(p.next_wakeup(), None);
+    eval(&mut p, "seq=[];var ch=new MessageChannel(),n=0;ch.port1.onmessage=()=>{seq.push('m'+n);if(++n<3)ch.port2.postMessage(0)};
+        requestIdleCallback(()=>seq.push('idle'));ch.port2.postMessage(0)");
+    for _ in 0..4 { p.poll(&mut FixedTextMeasurer); }
+    assert_eq!(eval(&mut p, "seq.join()"), "m0,m1,m2,idle", "an idle period waits for the queued messages");
 }
 
 #[test]
@@ -273,13 +294,14 @@ fn detached_wrapper_identity_and_gc_cycle_reclamation() {
 
 #[test]
 fn hostile_infinite_loop_memory_bomb_and_tab_recovery() {
+    // An empty page holds 2.2 MB of interfaces and their shapes.
     let mut p=PageSession::new(Size::new(800.,600.),RuntimeConfig{script_ops_budget:5000,turn_ops_budget:1000,
-        max_js_heap_bytes:2*1024*1024,max_microtasks_per_turn:12,..Default::default()});
+        max_js_heap_bytes:3*1024*1024,max_microtasks_per_turn:12,..Default::default()});
     load(&mut p,"<body>First");
     let start=Instant::now();
     let events=cmd(&mut p,PageCommand::EvalJs{id:1,source:"while(true){}".into()});
     assert!(start.elapsed()<Duration::from_millis(200));
-    assert!(events.iter().any(|e| matches!(e,RuntimeEvent::Page(PageEvent::Console{level:3,message}) if message=="Script aborted: execution budget exceeded")));
+    assert!(events.iter().any(|e| matches!(e,RuntimeEvent::Page(PageEvent::Console{level:3,message}) if message=="Script aborted: execution budget exceeded (5000 operations in one turn)")));
     assert!(p.stats().js_errors>=1);assert_eq!(eval(&mut p,"1+2"),"3");
     assert!(!evaluate(&mut p,"(()=>{let a=[];while(true)a.push(new Array(100000).fill(1))})()").0);
     eval(&mut p,"setInterval(()=>{while(true){}},0);0");p.poll(&mut FixedTextMeasurer);assert_eq!(p.next_wakeup(),None);

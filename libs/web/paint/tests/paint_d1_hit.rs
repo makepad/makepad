@@ -7,13 +7,7 @@ use makepad_web_types::{FixedTextMeasurer, Point, Size};
 
 #[test]
 fn hit_test_skips_box_outside_rounded_border_corner() {
-    let style = BoxStyle {
-        display: Display::Block,
-        width: LengthOrAuto::px(200.0),
-        height: LengthOrAuto::px(200.0),
-        border_radius: std::array::from_fn(|_| LengthPercentage::Px(100.0)),
-        ..Default::default()
-    };
+    let style = BoxStyle { display: Display::Block, width: LengthOrAuto::px(200.0), height: LengthOrAuto::px(200.0), ..Default::default() }.with_paint(|g| g.border_radius = std::array::from_fn(|_| LengthPercentage::Px(100.0)));
     let child = LayoutInputNode::element(2, "div", ComputedStyle { box_style: style, ..Default::default() }, vec![]);
     let parent = LayoutInputNode::element(1, "div", ComputedStyle::default().anonymous_block(), vec![child]);
     let tree = compute_layout(&parent, Size::new(220.0, 220.0), &mut FixedTextMeasurer);

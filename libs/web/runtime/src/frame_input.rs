@@ -9,16 +9,17 @@
 
 use crate::events_js::EventInit;
 use crate::js_host::with_host;
-use crate::scroll::ScrollPort;
+use crate::pseudo_element_js::PseudoKind;
+use crate::scroll::{ScrollChain, UserScrolls};
 use crate::session::{console, Events, PageSession};
 use crate::tree_build::carousel::CarouselTarget;
-use crate::tree_build::{dom_node, layout_id};
+use crate::tree_build::{dom_node, layout_id, PSEUDO_ID_BASE};
 use makepad_js::JsValue;
-use makepad_web_css::Overflow;
 use makepad_web_dom::{Dom, NodeId};
+use makepad_web_layout::transform_3d::{mul4, IDENTITY4};
 use makepad_web_layout::{LayoutNodeId, PaintableTree};
 use makepad_web_net::Url;
-use makepad_web_paint::hit_test;
+use makepad_web_paint::{hit_test, WheelDelta};
 use makepad_web_types::{CursorKind, Point};
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -33,16 +34,6 @@ pub(crate) fn sequential_tab_index(dom: &Dom, n: NodeId) -> Option<i32> {
     (index >= 0 && !crate::dom_adapter::is_disabled(dom, n)).then_some(index)
 }
 
-/// What a wheel tick over a frame scrolled.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum WheelScrollResult {
-    None,
-    /// A frame's document (`port: None`) or a box in it: its events stay in that frame.
-    Frame { iframe: NodeId, port: ScrollPort },
-    /// A port of the top-level document, whose `scroll` the caller sends.
-    Top(ScrollPort),
-}
-
 pub(crate) struct DeepHit {
     /// `None` = top-level document, `Some(iframe_el)` = innermost active iframe hit.
     pub frame: Option<NodeId>,
@@ -52,6 +43,8 @@ pub(crate) struct DeepHit {
     /// Point in the hit frame's viewport coordinates.
     pub frame_point: Point,
     pub cursor: CursorKind,
+    /// The pseudo-element of `node` the point is on.
+    pub pseudo: Option<PseudoKind>,
 }
 
 /// The browsing context a link or a form submission goes to.
@@ -68,31 +61,6 @@ fn element_in(dom: &Dom, owners: &HashMap<LayoutNodeId, NodeId>, layout: LayoutN
         node = dom.parent(node).or_else(|| dom.shadow_host(node))?;
     }
     Some(node)
-}
-
-fn is_frame_element(dom: &Dom, n: NodeId) -> bool {
-    dom.element_data(n).is_some_and(|e| e.is_html("iframe") || e.is_html("frame"))
-}
-
-/// Scrolls the innermost box at or above `from` in `tree` that can move that way, else the
-/// frame's viewport. Returns the port that moved (`Some(None)`: the frame's viewport).
-fn scroll_tree(tree: &mut PaintableTree, from: Option<LayoutNodeId>, dx: f32, dy: f32) -> Option<ScrollPort> {
-    let scrolls = |o: Overflow| matches!(o, Overflow::Auto | Overflow::Scroll);
-    let moves = |delta: f32, offset: f32, max: f32| (delta > 0.0 && offset < max) || (delta < 0.0 && offset > 0.0);
-    let mut at = from.and_then(|id| tree.index_of(id));
-    while let Some(index) = at.filter(|&i| i != 0) {
-        let node = &tree.nodes[index];
-        let (offset, max) = (node.scroll_offset, node.max_scroll());
-        let across = scrolls(node.style.box_style.overflow_x) && moves(dx, offset.x, max.x);
-        let down = scrolls(node.style.box_style.overflow_y) && moves(dy, offset.y, max.y);
-        if let Some(id) = node.id.filter(|_| across || down) {
-            let to = Point::new(offset.x + if across { dx } else { 0.0 }, offset.y + if down { dy } else { 0.0 });
-            return tree.set_scroll_offset(id, to).is_some_and(|clamped| clamped != offset).then_some(Some(id));
-        }
-        at = node.parent;
-    }
-    let from = tree.viewport_scroll;
-    (tree.set_viewport_scroll(Point::new(from.x + dx, from.y + dy)) != from).then_some(None)
 }
 
 impl PageSession {
@@ -138,17 +106,26 @@ impl PageSession {
     /// Hit-tests top-level `paint_tree`, descending recursively into `subframes` whenever the
     /// hit lands inside an active `<iframe>`'s `content_box`.
     pub(crate) fn deep_hit_test(&mut self, viewport_point: Point) -> Option<DeepHit> {
+        if let Some(hit) = self.host.vt_hit(self.host.page.doc, viewport_point).filter(|hit| !hit.is_some_and(|n| self.host.frames.by_iframe.contains_key(&n))) {
+            return hit.map(|node| DeepHit { frame: None, doc: self.host.page.doc, node, layout_id: layout_id(node), frame_point: viewport_point, cursor: CursorKind::Default, pseudo: None });
+        }
+        if !self.host.media.modal_dialogs.is_empty() {
+            let under = self.host.hit_test_fast(viewport_point).and_then(|h| self.element_from_layout(h.node));
+            if let Some(out) = self.backdrop_hit(None, self.host.page.doc, under, viewport_point) { return Some(out); }
+        }
         let mut hit = self.host.hit_test_fast(viewport_point)?;
         if let Some(marker) = hit.text_node.filter(|id| self.host.input.carousel.hit_map.contains_key(id)) {
             hit.node = marker;
         }
         let node = self.element_from_layout(hit.node)?;
-        let mut out = DeepHit { frame: None, doc: self.host.page.doc, node, layout_id: hit.node, frame_point: viewport_point, cursor: hit.cursor };
+        let node = crate::elem_image_map::retarget(&self.host, &self.host.paint_tree, node, viewport_point);
+        let mut out = DeepHit { frame: None, doc: self.host.page.doc, node, layout_id: hit.node, frame_point: viewport_point, cursor: hit.cursor,
+            pseudo: self.host.pseudo_under(None, node, &hit) };
         let mut current: Option<Arc<PaintableTree>> = None;
         for _ in 0..crate::frames::MAX_IFRAME_DEPTH {
             let iframe = out.node;
             let dom = &self.host.page.dom;
-            if !is_frame_element(dom, iframe) { break; }
+            if !dom.element_data(iframe).is_some_and(crate::frames::is_frame_el) { break; }
             let Some(frame) = self.host.frames.by_iframe.get(&iframe).filter(|f| f.active) else { break };
             let holder: &PaintableTree = current.as_deref().unwrap_or(&self.host.paint_tree);
             let (Some(child), Some(boxed)) = (holder.subframes.get(&layout_id(iframe)).cloned(), holder.find(layout_id(iframe))) else { break };
@@ -156,38 +133,73 @@ impl PageSession {
             let local = Point::new(hit.point.x - cb.x, hit.point.y - cb.y);
             // On the iframe's border or padding the iframe element itself is the target.
             if local.x < 0.0 || local.y < 0.0 || local.x >= cb.width || local.y >= cb.height { break; }
+            if let Some(node) = self.host.vt_hit(frame.doc, local).and_then(|hit| hit.or_else(|| dom.document_element(frame.doc))) {
+                return Some(DeepHit { frame: Some(iframe), doc: frame.doc, node, layout_id: layout_id(node), frame_point: local, cursor: CursorKind::Default, pseudo: None });
+            }
             let inner = hit_test(&child, local);
             let target = inner.and_then(|h| element_in(dom, &frame.render.owners, h.node))
                 .or_else(|| dom.document_element(frame.doc));
+            if let Some(over) = self.backdrop_hit(Some(iframe), frame.doc, target, local) { return Some(over); }
             let Some(target) = target else { break };
+            let target = crate::elem_image_map::retarget(&self.host, &child, target, local);
             out = DeepHit {
                 frame: Some(iframe), doc: frame.doc, node: target,
                 layout_id: inner.map_or(layout_id(target), |h| h.node), frame_point: local,
                 cursor: inner.map_or(CursorKind::Default, |h| h.cursor),
+                pseudo: inner.and_then(|h| self.host.pseudo_under(Some(iframe), target, &h)),
             };
             let Some(inner) = inner else { break };
             hit = inner;
             current = Some(child);
         }
+        if let Some(drawn) = crate::svg_geometry::element_at(&mut self.host, out.node, out.frame_point) {
+            out.cursor = crate::svg_geometry::cursor(&self.host, drawn);
+            out.node = drawn;
+        }
         Some(out)
     }
 
-    /// Scrolls the innermost scrollable box in `hit.frame` (or that iframe's viewport),
-    /// chaining up to parent frames and top-level viewport when at scroll bounds.
-    pub(crate) fn wheel_in_frame(&mut self, hit: &DeepHit, dx: f32, dy: f32) -> WheelScrollResult {
-        let (mut frame, mut from) = (hit.frame, Some(hit.layout_id));
-        for _ in 0..=crate::frames::MAX_IFRAME_DEPTH {
-            let Some(iframe) = frame else {
-                return self.wheel(from, dx, dy).map_or(WheelScrollResult::None, WheelScrollResult::Top);
-            };
-            if let Some(Some(port)) = self.host.with_frame_tree_mut(iframe, |tree| scroll_tree(tree, from, dx, dy)) {
-                self.restore = None;
-                return WheelScrollResult::Frame { iframe, port };
-            }
-            from = Some(layout_id(iframe));
+    /// A hit on the `::backdrop` over `under` in the document `doc` of `frame`, while a modal
+    /// dialog is open there. What lies beneath scrolls, so it is a hit on the root's box.
+    fn backdrop_hit(&self, frame: Option<NodeId>, doc: NodeId, under: Option<NodeId>, frame_point: Point) -> Option<DeepHit> {
+        let node = self.host.modal_over(doc, under)?;
+        let root = self.host.page.dom.document_element(doc)?;
+        Some(DeepHit { frame, doc, node, layout_id: layout_id(root), frame_point, cursor: CursorKind::Default, pseudo: Some(PseudoKind::Backdrop) })
+    }
+
+    /// Place the whole wheel before notifying listeners. Even one coalesced
+    /// delta can fill several ports and continue into an enclosing document.
+    pub(crate) fn wheel(&mut self, hit: Option<&DeepHit>, point: Point, delta: Point, events: &mut Events) -> bool {
+        let mut frame = hit.and_then(|h| h.frame);
+        let mut from = hit.map(|h| h.layout_id);
+        // Keep the wheel in the top viewport's axes through every frame.
+        // Capture their placements before any of the scrolls move them.
+        let mut frames = Vec::new();
+        while let Some(iframe) = frame {
+            let Some(place) = crate::cssom_extra::geometry::frame_to_parent(&self.host, iframe) else { return false };
+            frames.push((iframe, place));
             frame = self.parent_frame(iframe);
         }
-        WheelScrollResult::None
+        let mut outer = IDENTITY4;
+        for (_, place) in frames.iter_mut().rev() {
+            *place = mul4(&outer, place);
+            outer = *place;
+        }
+        let mut wheel = WheelDelta::new(delta);
+        let mut scrolls = UserScrolls::default();
+        for (frame, space) in frames.iter().map(|(id, m)| (Some(*id), m)).chain([(None, &IDENTITY4)]) {
+            self.host.in_document(frame, |h| {
+                let mut chain = ScrollChain::new(h, from);
+                while let Some((port, to)) = chain.next(&h.paint_tree, &mut wheel, Some((point, space))) {
+                    scrolls.apply(h, frame, port, to);
+                }
+            });
+            if frame.is_none() || scrolls.moved() { self.restore = None; }
+            let Some(iframe) = frame.filter(|_| wheel.remaining() != Point::ZERO) else { break };
+            from = Some(layout_id(iframe));
+        }
+        self.host.input.wheel_remainder = wheel.remaining();
+        scrolls.notify(self, events)
     }
 
     /// Where a link or form in `node`'s document goes for target name `target` (the
@@ -202,15 +214,10 @@ impl PageSession {
         let here = |f: Option<NodeId>| f.map_or(NavTarget::Top, NavTarget::Frame);
         match name.to_ascii_lowercase().as_str() {
             "" | "_self" => here(own),
-            "_top" => NavTarget::Top,
-            "_parent" => here(own.and_then(|f| self.parent_frame(f))),
+            "_top" => here(crate::frame_proxy::top_context_of(&self.host, own)),
+            "_parent" => here(crate::frame_proxy::parent_context_of(&self.host, own)),
             "_blank" => NavTarget::NewTab,
-            _ => self.host.frames.by_iframe.iter()
-                .filter(|(_, f)| f.active)
-                .map(|(&i, _)| i)
-                .filter(|&i| dom.get_attr(i, "name") == Some(name) && self.host.is_in_active_doc(i))
-                .min_by_key(|i| i.0.get())
-                .map_or(NavTarget::NewTab, NavTarget::Frame),
+            _ => crate::frames_nav::named_window(&self.host, own, name).map_or(NavTarget::NewTab, NavTarget::Frame),
         }
     }
 
@@ -239,7 +246,14 @@ impl PageSession {
     pub(crate) fn follow(&mut self, target: NavTarget, url: Url, noreferrer: bool, events: &mut Events) {
         match target {
             NavTarget::Top => self.navigate(url, false, events),
-            NavTarget::Frame(iframe) => self.navigate_iframe_url(iframe, url, events),
+            NavTarget::Frame(iframe) => {
+                // A link the user follows adds an entry, loading document or not.
+                if self.host.has_user_activation() { self.host.frames.joint.pushing.insert(iframe); }
+                let stays = url.scheme() == "javascript" || url.fragment().is_some()
+                    && self.host.frames.by_iframe.get(&iframe).is_some_and(|f| f.url.eq_excluding_fragment(&url));
+                if !stays { self.ask_before_unload(iframe, events); }
+                self.navigate_iframe_url(iframe, url, events)
+            }
             NavTarget::NewTab => self.open_in_new_tab(url, noreferrer, events),
         }
     }
@@ -249,6 +263,8 @@ impl PageSession {
         let raw = url.to_string();
         let code = crate::session::percent_decoded(raw.split_once(':').map_or("", |(_, c)| c));
         let frame = self.node_frame(node);
+        let doc = self.host.owner_document(node);
+        let Some(code) = self.allowed_navigation_code(doc, Some(node), code) else { return self.report_violations(events) };
         self.set_fuel(self.config.script_ops_budget);
         let Some(js) = &mut self.js else { return console(events, "scripts are disabled on this page".into()) };
         let result = match frame {
@@ -287,8 +303,14 @@ impl PageSession {
             if carousel.is_some_and(|c| c.contains_key(&n)) { scrollers.push((n, i)); }
             if nav.is_some_and(|(node, _)| node == n) { nav_order = Some(i); }
             let index = sequential_tab_index(dom, n)?;
-            tree.index_of(layout_id(n)).map(|_| (index, i, 1, n, None))
+            tree.index_of(layout_id(n)).filter(|&b| !crate::content_visibility::in_skipped(tree, b, false)).map(|_| (index, i, 1, n, None))
         }).collect();
+        // A box the user can scroll is a stop when nothing inside it is one.
+        let boxes = tree.nodes.iter().filter(|b| b.style.box_style.is_scroll_container() && b.fragment_index == 0).filter_map(|b| dom_node(b.id.filter(|id| id.0 < PSEUDO_ID_BASE)?, &self.host.owners));
+        let boxes: Vec<NodeId> = boxes.filter(|&n| !carousel.is_some_and(|c| c.contains_key(&n)) && self.host.is_user_scroller(n) && !order.iter().any(|s| dom.is_shadow_including_ancestor(n, s.3))).collect();
+        if !boxes.is_empty() {
+            order.extend(dom.descendants(doc).enumerate().filter(|(_, n)| boxes.contains(n)).map(|(i, n)| (0, i, 1, n, None)));
+        }
         for (scroller, start) in scrollers {
             let end = start + dom.descendants(scroller).count();
             order.extend(self.carousel_tab_stops(scroller, start, end).into_iter().map(|(i, side, t)| (0, i, side, scroller, Some(t))));

@@ -10,7 +10,7 @@ pub(crate) fn eval_calc_size(
     measure_basis: impl Fn(&CalcSizeBasis) -> Option<f32>,
 ) -> Option<f32> {
     let calc = bs.calc_size_expression(id)?;
-    let inset = if bs.box_sizing == BoxSizing::BorderBox { pb } else { 0.0 };
+    let inset = if bs.limits.box_sizing == BoxSizing::BorderBox { pb } else { 0.0 };
     let value = calc.resolve(cb, &|basis| measure_basis(basis).map(|size| size + inset))?;
     Some((value - inset).max(0.0))
 }
@@ -46,14 +46,14 @@ pub(crate) fn definite_calc_sizes(
     if !has[0] && !has[1] { return [None; 2]; }
     let resolve = |i: usize, opposite| calc_size_with_ratio(bs, ids[i], cb[i], pb, opposite, ratio, |_| None);
     let initial: [Option<f32>; 2] = std::array::from_fn(|i| if has[i] { resolve(i, None) } else { None });
-    let props = [(&bs.width, &bs.min_width, &bs.max_width), (&bs.height, &bs.min_height, &bs.max_height)];
+    let props = [(&bs.width, &bs.limits.min_width, &bs.limits.max_width), (&bs.height, &bs.limits.min_height, &bs.limits.max_height)];
     std::array::from_fn(|i| {
         if !has[i] || initial[i].is_some() { return initial[i]; }
         let j = 1 - i;
         let (size, min, max) = props[j];
-        let (lo, hi) = crate::sizing::min_max(min, max, cb[j], pb[j], bs.box_sizing);
+        let (lo, hi) = crate::sizing::min_max(min, max, cb[j], pb[j], bs.limits.box_sizing);
         let opposite = forced[j].or_else(|| {
-            let value = if has[j] { initial[j] } else { crate::sizing::content_size(size, cb[j], pb[j], bs.box_sizing) };
+            let value = if has[j] { initial[j] } else { crate::sizing::content_size(size, cb[j], pb[j], bs.limits.box_sizing) };
             value.map(|v| crate::sizing::clamp(v, lo, hi))
         })?;
         resolve(i, Some(opposite))
@@ -86,7 +86,7 @@ pub(crate) fn calc_with_intrinsics(
 pub(crate) fn calc_flex_height(b: &crate::box_tree::BoxNode<'_>, basis: f32) -> Option<f32> {
     let bs = &b.style.box_style;
     bs.ext.as_deref()?.extra(PropId::Height)?;
-    let pb = if bs.box_sizing == BoxSizing::BorderBox {
+    let pb = if bs.limits.box_sizing == BoxSizing::BorderBox {
         let edges = crate::bfc::box_edges(&b.style, 0.0);
         edges.border.vertical() + bs.padding.top.resolve_opt(None)? + bs.padding.bottom.resolve_opt(None)?
     } else { 0.0 };
@@ -117,7 +117,7 @@ mod tests {
             let mut item = block();
             let bs = &mut item.box_style;
             let ratio = if width { 0.5 } else { 2.0 };
-            bs.aspect_ratio = AspectRatio { auto: false, ratio: Some((ratio, 1.0)) };
+            bs.limits_mut().aspect_ratio = AspectRatio { auto: false, ratio: Some((ratio, 1.0)) };
             if width { bs.height = LengthOrAuto::px(100.); } else { bs.width = LengthOrAuto::px(100.); }
             let expr = if preferred { "calc-size(auto, size + 50px)" } else { "calc-size(auto, size - 50px)" };
             assert!(bs.set_calc_size(id, &tokenize(expr), &Default::default()));
@@ -153,8 +153,8 @@ mod tests {
         }
         let mut item = block();
         let bs = &mut item.box_style;
-        bs.box_sizing = BoxSizing::BorderBox;
-        bs.aspect_ratio = AspectRatio { auto: false, ratio: Some((2., 1.)) };
+        bs.limits_mut().box_sizing = BoxSizing::BorderBox;
+        bs.limits_mut().aspect_ratio = AspectRatio { auto: false, ratio: Some((2., 1.)) };
         bs.height = LengthOrAuto::px(55.);
         assert!(bs.set_calc_size(PropId::Width, &tokenize("calc-size(auto, size + 5px)"), &Default::default()));
         assert_eq!(super::definite_calc_sizes(bs, [None; 2], [10., 5.], [None; 2], Some(2.)), [Some(105.), None]);
@@ -168,8 +168,8 @@ mod tests {
             assert!(style.box_style.set_calc_size(PropId::Width,
                 &tokenize("calc-size(40px, size + 10px)"), &Default::default()));
             let mut image = LayoutInputNode::element(1, "img", style, vec![]);
-            if let LayoutInputNode::Element { intrinsic_size, .. } = &mut image {
-                *intrinsic_size = Some(Size::new(20., 10.));
+            if let LayoutInputNode::Element { replaced, .. } = &mut image {
+                replaced.intrinsic_size = Some(Size::new(20., 10.));
             }
             let tree = compute_layout(&LayoutInputNode::element(0, "div", parent, vec![image]),
                 Size::new(300., 200.), &mut FixedTextMeasurer);
@@ -187,13 +187,13 @@ mod tests {
         let mut item = block();
         let bs = &mut item.box_style;
         bs.height = LengthOrAuto::px(20.0);
-        bs.aspect_ratio = AspectRatio { auto: false, ratio: Some((2.0, 1.0)) };
+        bs.limits_mut().aspect_ratio = AspectRatio { auto: false, ratio: Some((2.0, 1.0)) };
         assert!(bs.set_calc_size(PropId::FlexBasis, &tokenize("calc-size(auto, size + 5px)"), &Default::default()));
         let mut abs = block();
         let bs = &mut abs.box_style;
         bs.position = Position::Absolute;
-        bs.inset.left = LengthOrAuto::px(20.0);
-        bs.inset.right = LengthOrAuto::px(40.0);
+        bs.pos_mut().inset.left = LengthOrAuto::px(20.0);
+        bs.pos_mut().inset.right = LengthOrAuto::px(40.0);
         assert!(bs.set_calc_size(PropId::MaxWidth, &tokenize("calc-size(stretch, size / 2)"), &Default::default()));
         let root = LayoutInputNode::element(0, "div", root, vec![
             LayoutInputNode::element(1, "div", item, vec![]), LayoutInputNode::element(2, "div", abs, vec![]),
@@ -213,10 +213,10 @@ mod tests {
             let mut item = block();
             let bs = &mut item.box_style;
             bs.position = Position::Absolute;
-            bs.box_sizing = sizing;
-            bs.inset.left = LengthOrAuto::px(10.0);
-            bs.inset.right = LengthOrAuto::px(40.0);
-            bs.inset.bottom = LengthOrAuto::px(25.0);
+            bs.limits_mut().box_sizing = sizing;
+            bs.pos_mut().inset.left = LengthOrAuto::px(10.0);
+            bs.pos_mut().inset.right = LengthOrAuto::px(40.0);
+            bs.pos_mut().inset.bottom = LengthOrAuto::px(25.0);
             bs.margin.bottom = LengthOrAuto::px(5.0);
             bs.padding.left = LengthPercentage::Px(4.0);
             bs.padding.top = LengthPercentage::Px(6.0);

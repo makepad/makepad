@@ -17,12 +17,18 @@ edition = "2021"
 license = "MIT OR Apache-2.0"
 default-run = "makepad-app-browser"
 
+[lib]
+name = "browser_quarantine"
+path = "src/downloads/quarantine.rs"
+
 [[bin]]
 name = "makepad-app-browser"
 path = "src/main.rs"
 
 [features]
-default = ["tweaker", "web-3d", "audio", "rtc"]
+web-ai = ["dep:makepad-web-ai-host", "makepad-web-ai-host/speech", "makepad-web-ai-host/llm",
+    "makepad-web-ai-host/coreml", "makepad-web-ai-host/metal", "makepad-web-ai-host/vulkan", "makepad-web-ai-host/cuda"]
+default = ["tweaker", "web-3d", "audio", "rtc", "jit"]
 # WebGL and WebGPU for pages in the native engine. Each site still starts with 3D off until the
 # person allows it (the omnibox's 3D pill); without the feature no 3D code is built.
 web-3d = ["makepad-web-runtime/web-3d", "dep:makepad-web-gpu-core"]
@@ -33,16 +39,24 @@ audio = ["makepad-web-runtime/audio"]
 # before its first capture and gets RTCPeerConnection with its grant; without the feature none of
 # it is built.
 rtc = ["makepad-web-runtime/rtc", "dep:makepad-web-rtc", "dep:makepad-call"]
+# Relax native execution of hot WebAssembly and JavaScript in the native engine (64-bit Arm and x86
+# only). Off until the person turns on the JIT switch in Settings; without the feature it is locked off.
+jit = ["makepad-web-runtime/jit"]
 # The design overlay (Shift+F10 with the dev overlays on). On for development
 # builds; the Runner's releases build without it (--no-default-features).
 tweaker = ["dep:makepad-widgets-tweaker", "makepad-widgets/data", "makepad-widgets/dock", "makepad-widgets/fab"]
 
 [dependencies]
+makepad-web-ai-host = { path = "../../libs/web/ai_host", optional = true }
+makepad-file-preview = { path = "../../libs/file_preview" }
 makepad-widgets = { path = "../../widgets", default-features = false }
 makepad-widgets-tweaker = { path = "../../widgets/families/tweaker", optional = true }
 makepad-browser-view = { path = "../../libs/browser_view" }
 # The pure-Rust engine: the page session and the widget that shows it.
 makepad-web-media-host = { path = "../../libs/web/media_host" }
+makepad-web-webauthn = { path = "../../libs/web/webauthn" }
+makepad-web-agent = { path = "../../libs/web/agent" }
+makepad-web-net = { path = "../../libs/web/net" }
 makepad-web-renderer = { path = "../../libs/web/renderer" }
 makepad-web-runtime = { path = "../../libs/web/runtime", default-features = false, features = ["wasm"] }
 # The layout's text fragments, which find in page searches (`PageSession::paint_tree`).
@@ -55,6 +69,16 @@ makepad-ai-services = { path = "../../libs/ai/services" }
 makepad-strict-json = { path = "../../libs/strict_json" }
 # The window manager's vocabulary: the bar's title, the polite close.
 makepad-wm-api = { path = "../../libs/wm_api" }
+# Cmd/Ctrl+P (src/print.rs): the PDF writer, the metrics of the embedded faces, the printed date.
+makepad-pdf-write = { path = "../../libs/pdf_write" }
+ttf-parser = { path = "../../libs/ttf-parser" }
+makepad-civil-time = { path = "../../libs/civil_time" }
+# Cmd/Ctrl+P: the shared Print sheet.
+makepad-print-ui = { path = "../../libs/print_ui" }
+
+[dev-dependencies]
+makepad-pdf-parse = { path = "../../libs/pdf_parse" }
+makepad-web-paint = { path = "../../libs/web/paint" }
 
 [lints.rust]
 unexpected_cfgs = { level = "warn", check-cfg = ['cfg(makepad_os)'] }

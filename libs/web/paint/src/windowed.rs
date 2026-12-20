@@ -8,11 +8,11 @@
 
 use crate::background::{canvas_background, outline};
 use crate::effects::{
-    box_clip_item, filter_ops, is_singular_3d_transform, node_paint_transform,
+    box_clip_item, is_singular_3d_transform, node_paint_transform,
     sticky_scroll_dep, sticky_offset, transform_reference_box,
 };
 use crate::painter::{
-    canvas_rect, effective_scroll_offset, has_face, line_clamp_float_clip, overflow_clip,
+    canvas_rect, effective_scroll_offset, has_face, line_clamp_float_clip, list_background, overflow_clip,
     root_wraps_canvas, scroll_id,
 };
 use crate::spatial::{
@@ -24,12 +24,14 @@ use crate::stacking::{
     is_viewport_fixed, line_clamp_float_owner,
 };
 use crate::text_paint::TextPainter;
-use crate::windowed_shift::ScrollShiftPlan;
+use crate::windowed_shift::{LayerProperty, scroll_layer, ScrollShiftPlan};
 use makepad_web_layout::{clamp_sticky_offset, PaintContent, PaintableTree, StickyInsets, StickyScrollDep};
 use makepad_web_types::{
     BlendMode, BorderRadii, DisplayItem, DisplayList, FilterOp, Point, Rect, ScrollId, Size,
 };
 use std::cell::RefCell;
+use makepad_web_types::display_list::{CompositorAnimTrack, CompositorValue};
+use makepad_web_css::{ComputedStyle, PropId};
 
 /// The `PushTransform` of one root-viewport `position: sticky` box in a windowed list, with
 /// everything needed to re-clamp it after a scroll without touching the `PaintableTree`.
@@ -58,14 +60,87 @@ impl StickyTransformSlot {
     }
 }
 
+#[derive(Clone, Copy, Default)]
+struct AnimatedScopes {
+    transform: bool,
+    opacity: bool,
+    clip: bool,
+    filter: bool,
+}
+
 /// Paint buffers kept allocated across windowed paints: the open-state stack, mask sources
-/// and queued outlines, plus the last list's length to size the next one.
-#[derive(Default)]
+/// and queued outlines, plus the last list's sizes to size the next one.
 pub struct WindowPaintScratch {
     open: Vec<DisplayItem>,
     masks: Vec<Vec<DisplayItem>>,
     outlines: Vec<(usize, Rect)>,
+    /// Spare ancestor-chain buffers, one per level of hoisted nesting.
+    chains: Vec<Vec<usize>>,
     items_hint: usize,
+    compositor: bool,
+    animated: std::collections::HashMap<u32, AnimatedScopes>,
+    /// The last list's font count and text bytes, to size the next one's tables.
+    fonts_hint: usize,
+    text_hint: usize,
+}
+
+impl Default for WindowPaintScratch {
+    fn default() -> Self {
+        Self {
+            open: Vec::new(), masks: Vec::new(), outlines: Vec::new(), chains: Vec::new(),
+            items_hint: 0, compositor: true, animated: Default::default(), fonts_hint: 0, text_hint: 0,
+        }
+    }
+}
+
+impl WindowPaintScratch {
+    /// Keep a scope even at the identity keyframe. The shape of the list must
+    /// be independent of which instant was sampled by the site.
+    pub fn set_animation_tracks(&mut self, tracks: &[CompositorAnimTrack]) {
+        self.animated.clear();
+        for track in tracks {
+            let Some(key) = track.keyframes.first() else { continue };
+            let flags = self.animated.entry(track.node).or_default();
+            match key.value {
+                CompositorValue::Transform(_) => flags.transform = true,
+                CompositorValue::Opacity(_) => flags.opacity = true,
+                CompositorValue::ClipPath(..) => flags.clip = true,
+                CompositorValue::Filter(_) => flags.filter = true,
+            }
+        }
+    }
+
+    /// Resolve keyframes with the reference boxes and color matrices of
+    /// ordinary paint. Unsupported geometry stays with the site sampler.
+    pub fn animation_value(node: &makepad_web_layout::PaintNode, style: &ComputedStyle, property: PropId) -> Option<CompositorValue> {
+        let bs = &style.box_style;
+        Some(match property {
+            PropId::Opacity => CompositorValue::Opacity(bs.fx.opacity.clamp(0., 1.)),
+            PropId::Transform => {
+                if bs.fx.transform.iter().any(|op| !matches!(op, makepad_web_css::TransformOp::Translate(..)
+                    | makepad_web_css::TransformOp::Scale(..))) { return None; }
+                let m = if bs.fx.transform.is_empty() { [1., 0., 0., 1., 0., 0.] }
+                    else { makepad_web_css::resolve_transform_matrix(&bs.fx.transform, &bs.fx.transform_origin, transform_reference_box(node))? };
+                CompositorValue::Transform(m)
+            }
+            PropId::ClipPath => {
+                let DisplayItem::PushClip { rect, radii } = box_clip_item(bs, node.border_box)? else { return None };
+                CompositorValue::ClipPath(rect, radii)
+            }
+            PropId::Filter => {
+                let ops = crate::effects::filter_ops(&bs.fx.filter);
+                let [op @ (FilterOp::Blur(_) | FilterOp::ColorMatrix(_))] = ops.as_slice() else { return None };
+                CompositorValue::Filter(*op)
+            }
+            _ => return None,
+        })
+    }
+
+    /// Record stable property slots and include overscan inside each scrollport.
+    /// Hosts forwarding just the legacy root shift plan need neither extra cost.
+    pub fn set_compositor_layers(&mut self, enabled: bool) {
+        self.compositor = enabled;
+    }
 }
 
 thread_local! {
@@ -83,19 +158,31 @@ pub struct WindowedDisplayList {
     pub has_nonroot_sticky_in_window: bool,
     /// True if any `background-attachment: fixed` element intersected the window (or canvas).
     pub has_fixed_bg_in_window: bool,
-    /// True if any viewport-fixed box sat under non-root ancestor clips.
+    /// Set for full-list fallbacks, whose fixed boxes have no planned transforms. A windowed
+    /// list leaves it false also for fixed boxes under ancestor clips: each clip is emitted at
+    /// the same coordinates at every root scroll, so a shift paints what a rebuild would.
     pub has_clipped_fixed: bool,
     /// Indices in `list.items` of `DisplayItem::PushTransform` emitted for viewport-fixed boxes.
     pub fixed_transform_indices: Vec<usize>,
     /// The `PushTransform` of every root-viewport sticky box in the window.
     pub sticky_transform_slots: Vec<StickyTransformSlot>,
+    /// Each non-inline opacity scope, ordered by paint node for animation updates.
+    opacity_slots: Vec<(usize, usize)>,
+    viewport_scrollbars: bool,
 }
 
 impl WindowedDisplayList {
+    /// The one `PushOpacity` for this box, when it has a single retained scope.
+    pub fn opacity_slot(&self, node: usize) -> Option<usize> {
+        let at = self.opacity_slots.partition_point(|&(n, _)| n < node);
+        let &(n, item) = self.opacity_slots.get(at)?;
+        (n == node && self.opacity_slots.get(at + 1).is_none_or(|&(next, _)| next != node)).then_some(item)
+    }
+
     /// True when scrolling to `new_scroll` stays inside the overscan window and requires
     /// neither a non-root sticky re-clamp nor fixed-background re-tiling.
     pub fn can_shift_scroll(&self, viewport: Size, new_scroll: Point) -> bool {
-        if self.has_nonroot_sticky_in_window || self.has_fixed_bg_in_window || self.has_clipped_fixed {
+        if self.viewport_scrollbars || self.has_nonroot_sticky_in_window || self.has_fixed_bg_in_window || self.has_clipped_fixed {
             return false;
         }
         if self.list.viewport != viewport {
@@ -125,22 +212,25 @@ impl WindowedDisplayList {
     }
 
     /// Whether a compositor may move this list's root scroll by itself anywhere inside
-    /// `window_rect`: no non-root sticky box, fixed background or clipped fixed box needs the
-    /// page, and the list opens with the root `PushScroll` the patch moves.
+    /// `window_rect`: no non-root sticky box or fixed background needs the page, the list is
+    /// no full-list fallback, and the list opens with the root `PushScroll` the patch moves.
     pub fn can_compositor_shift(&self) -> bool {
-        !self.has_nonroot_sticky_in_window
+        !self.viewport_scrollbars && !self.has_nonroot_sticky_in_window
             && !self.has_fixed_bg_in_window
             && !self.has_clipped_fixed
             && matches!(self.list.items.first(), Some(DisplayItem::PushScroll { id: ScrollId(0), .. }))
     }
 }
 
-pub(crate) fn filter_cull_expand(b: Bounds, ops: &[FilterOp]) -> Bounds {
+pub(crate) fn filter_cull_expand(b: Bounds, item: &DisplayItem) -> Bounds {
     if b.is_empty() {
         return b;
     }
+    // URL graphs can bring distant input into the clip. Only the renderer has
+    // the referenced primitives, so keep this filter's source subtree intact.
+    let DisplayItem::PushFilter(filter) = item else { return Bounds::UNBOUNDED };
     let (mut pad_x, mut pad_y) = (0.0f32, 0.0f32);
-    for op in ops {
+    for op in &filter.ops {
         match op {
             FilterOp::ColorMatrix(_) => {}
             FilterOp::Blur(sigma) => {
@@ -170,12 +260,19 @@ pub(crate) struct WindowPainter<'t> {
     pub(crate) open: Vec<DisplayItem>,
     pub(crate) masks: Vec<Vec<DisplayItem>>,
     pub(crate) outlines: Vec<(usize, Rect)>,
+    chains: Vec<Vec<usize>>,
     pub(crate) text: TextPainter<'t>,
+    /// The list being built: its fonts and text arena take every run's (its items are `items`).
+    pub(crate) texts: DisplayList,
     pub(crate) has_nonroot_sticky_in_window: bool,
     pub(crate) has_fixed_bg_in_window: bool,
     pub(crate) has_clipped_fixed: bool,
     pub(crate) fixed_transform_indices: Vec<usize>,
     pub(crate) sticky_transform_slots: Vec<StickyTransformSlot>,
+    opacity_slots: Vec<(usize, usize)>,
+    pub(crate) compositor: bool,
+    animated: &'t std::collections::HashMap<u32, AnimatedScopes>,
+    layer_slots: Vec<makepad_web_types::display_list::CompositorLayerSlot>,
 }
 
 /// Lengths of a `WindowPainter`'s output stacks, to roll back a subtree that emitted nothing.
@@ -185,6 +282,8 @@ pub(crate) struct Mark {
     open: usize,
     fixed: usize,
     sticky: usize,
+    opacity: usize,
+    layers: usize,
     isolate: usize,
 }
 
@@ -195,6 +294,8 @@ impl<'t> WindowPainter<'t> {
             open: self.open.len(),
             fixed: self.fixed_transform_indices.len(),
             sticky: self.sticky_transform_slots.len(),
+            opacity: self.opacity_slots.len(),
+            layers: self.layer_slots.len(),
             isolate: self.isolate.len(),
         }
     }
@@ -205,6 +306,16 @@ impl<'t> WindowPainter<'t> {
         self.open.truncate(m.open);
         self.fixed_transform_indices.truncate(m.fixed);
         self.sticky_transform_slots.truncate(m.sticky);
+        self.opacity_slots.truncate(m.opacity);
+        self.layer_slots.truncate(m.layers);
+    }
+
+    pub(crate) fn promote(&mut self, i: usize, item: usize, property: LayerProperty) {
+        if self.compositor {
+            if let Some(node) = self.tree.nodes[i].id {
+                self.layer_slots.push(makepad_web_types::display_list::CompositorLayerSlot { node: node.0, item, property });
+            }
+        }
     }
 
     /// Opens the sticky shift of `u` and returns how many states it pushed and the cull in
@@ -284,12 +395,18 @@ impl<'t> WindowPainter<'t> {
         }
         let (rect, radii) = overflow_clip(n);
         let mut inner_cull = cull.intersect(Bounds::from_rect(rect));
-        self.push_state(DisplayItem::PushClip { rect, radii }, DisplayItem::PopClip);
-        let max = n.max_scroll();
+        self.push_state(crate::corner_shape::box_clip(n, rect, radii), DisplayItem::PopClip);
         let scroll = effective_scroll_offset(n);
-        if n.style.box_style.is_scroll_container()
-            && (max.x > 0.0 || max.y > 0.0 || scroll.x != 0.0 || scroll.y != 0.0)
-        {
+        if crate::windowed_shift::needs_scroll_state(n, scroll) {
+            if self.compositor && n.id.is_some() && !inner_cull.is_empty() {
+                if let Some(port) = scroll_layer(n, self.overscan) {
+                    self.promote(i, self.items.len(), LayerProperty::Scroll(port));
+                    inner_cull.x0 += port.covered_min.x - scroll.x;
+                    inner_cull.y0 += port.covered_min.y - scroll.y;
+                    inner_cull.x1 += port.covered_max.x - scroll.x;
+                    inner_cull.y1 += port.covered_max.y - scroll.y;
+                }
+            }
             self.push_state(DisplayItem::PushScroll { id: scroll_id(self.tree, i), offset: scroll }, DisplayItem::PopScroll);
             if !inner_cull.is_empty() {
                 inner_cull = Bounds {
@@ -304,7 +421,7 @@ impl<'t> WindowPainter<'t> {
         (1, inner_cull)
     }
 
-    pub(crate) fn clipped(&mut self, c: usize, cull: Bounds, f: impl FnOnce(&mut Self, Bounds)) {
+    pub(crate) fn clipped(&mut self, c: usize, cull: Bounds, decor: bool, f: impl FnOnce(&mut Self, Bounds)) {
         let mark = self.mark();
         let (pushed, inner_cull) = self.push_clip(c, cull);
         if pushed > 0 && inner_cull.is_empty() && (self.index.flags[c] & FLAG_FIXED_SUBTREE) == 0 {
@@ -317,7 +434,7 @@ impl<'t> WindowPainter<'t> {
         if pushed > 0 {
             self.flush_outlines(frame, inner_cull);
         }
-        if self.items.len() == inner_items {
+        if self.items.len() == inner_items && !(decor && pushed == 2) {
             self.rollback(mark);
         } else {
             self.pop_states(pushed);
@@ -326,9 +443,10 @@ impl<'t> WindowPainter<'t> {
 
     pub(crate) fn queue_outline(&mut self, node: usize, rect: Rect) {
         let n = &self.tree.nodes[node];
-        let in_face = n.style.box_style.outline_auto
+        let in_face = n.style.box_style.paint.outline_auto
             && matches!(&n.content, PaintContent::Form(kind) if has_face(&n.style.box_style, kind));
-        if !in_face && crate::background::has_outline(&n.style) {
+        let scrollbar = node != 0 && n.style.box_style.is_scroll_container() && crate::painter_box::styled_scrollbar(n);
+        if scrollbar || !in_face && crate::background::has_outline(&n.style) {
             self.outlines.push((node, rect));
         }
     }
@@ -336,8 +454,11 @@ impl<'t> WindowPainter<'t> {
     pub(crate) fn flush_outlines(&mut self, frame: usize, cull: Bounds) {
         for (node, rect) in self.outlines.drain(frame..) {
             let bs = &self.tree.nodes[node].style.box_style;
-            let outset = (bs.outline_offset + bs.outline_width).max(0.0) + 1.0;
+            let outset = (bs.paint.outline_offset + bs.paint.outline_width).max(0.0) + 1.0;
             if !Bounds::from_rect(rect).expand(outset).intersect(cull).is_empty() {
+                if node != 0 && bs.is_scroll_container() {
+                    crate::painter_box::scrollbars(self.tree, node, self.viewport, &mut self.items);
+                }
                 outline(&self.tree.nodes[node].style, rect, &mut self.items);
             }
         }
@@ -368,9 +489,9 @@ impl<'t> WindowPainter<'t> {
                 return;
             }
             s.emit_decor(c, cull);
-            s.clipped(c, cull, |s, ic| s.block_decor(c, ic));
+            s.clipped(c, cull, true, |s, ic| s.block_decor(c, ic));
         });
-        if !self.tree.nodes[i].collapsed_edges.is_empty() {
+        if !self.tree.nodes[i].collapsed_edges().is_empty() {
             self.emit_table_edges(i, cull);
         }
     }
@@ -387,26 +508,33 @@ impl<'t> WindowPainter<'t> {
                 return;
             }
             if is_float(s.tree, c) {
+                let group = s.mark();
+                let (pushed, cull) = s.push_enclosing_inline_effects(i, c, cull);
+                let start = s.items.len();
                 if let Some(lc) = line_clamp_float_owner(s.tree, c) {
                     let clip_r = line_clamp_float_clip(&s.tree.nodes[lc]);
                     let ic = cull.intersect(Bounds::from_rect(clip_r));
-                    if ic.is_empty() && (s.index.flags[c] & FLAG_FIXED_SUBTREE) == 0 {
-                        return;
-                    }
-                    let mark = s.mark();
-                    s.push_state(DisplayItem::PushClip { rect: clip_r, radii: BorderRadii::ZERO }, DisplayItem::PopClip);
-                    let inner_i = s.items.len();
-                    s.paint(c, false, &[], ic);
-                    if s.items.len() == inner_i {
-                        s.rollback(mark);
-                    } else {
-                        s.pop_states(1);
+                    if !ic.is_empty() || (s.index.flags[c] & FLAG_FIXED_SUBTREE) != 0 {
+                        let mark = s.mark();
+                        s.push_state(DisplayItem::PushClip { rect: clip_r, radii: BorderRadii::ZERO }, DisplayItem::PopClip);
+                        let inner_i = s.items.len();
+                        s.paint(c, false, &[], ic);
+                        if s.items.len() == inner_i {
+                            s.rollback(mark);
+                        } else {
+                            s.pop_states(1);
+                        }
                     }
                 } else {
                     s.paint(c, false, &[], cull);
                 }
+                if s.items.len() == start {
+                    s.rollback(group);
+                } else {
+                    s.pop_states(pushed);
+                }
             } else if !has_lines {
-                s.clipped(c, cull, |s, ic| s.floats(c, ic));
+                s.clipped(c, cull, false, |s, ic| s.floats(c, ic));
             }
         });
     }
@@ -448,7 +576,8 @@ impl<'t> WindowPainter<'t> {
     }
 
     pub(crate) fn paint_hoisted(&mut self, root: usize, c: usize, shared_clip: bool, root_extra_clips: &[usize], cull: Bounds) {
-        let mut chain = Vec::new();
+        let mut chain = self.chains.pop().unwrap_or_default();
+        chain.clear();
         let mut child = c;
         let mut reached_root = false;
         while let Some(a) = self.tree.nodes[child].parent {
@@ -459,7 +588,7 @@ impl<'t> WindowPainter<'t> {
                 }
                 break;
             }
-            if self.tree.nodes[child].stacking_parent == Some(root) {
+            if self.tree.nodes[child].stacking_parent() == Some(root) {
                 break;
             }
             chain.push(a);
@@ -471,14 +600,17 @@ impl<'t> WindowPainter<'t> {
         let real = is_context(self.tree, c);
         if real && self.index.reparented.contains_key(&c) && !chain.is_empty() {
             self.paint(c, real, &chain, cull);
-            return;
+        } else {
+            self.paint_clipped_hoisted(root, c, real, &chain, cull);
         }
+        self.chains.push(chain);
+    }
+
+    /// Paints hoisted box `c` inside the clips of `chain`, its ancestors below `root`.
+    fn paint_clipped_hoisted(&mut self, root: usize, c: usize, real: bool, chain: &[usize], cull: Bounds) {
         let mark = self.mark();
-        let (pushed, mut ic) = self.push_ancestor_clips(root, &chain, cull);
-        if pushed > 0 && (self.index.flags[c] & FLAG_FIXED_SUBTREE) != 0 {
-            self.has_clipped_fixed = true;
-        }
-        let lc_clip = self.enclosing_line_clamp_float(c, root, &chain);
+        let (pushed, mut ic) = self.push_ancestor_clips(root, chain, cull);
+        let lc_clip = self.enclosing_line_clamp_float(c, root, chain);
         if let Some(lc) = lc_clip {
             let r = line_clamp_float_clip(&self.tree.nodes[lc]);
             ic = ic.intersect(Bounds::from_rect(r));
@@ -538,7 +670,10 @@ impl<'t> WindowPainter<'t> {
     pub(crate) fn paint(&mut self, i: usize, real: bool, extra_clips: &[usize], mut cull: Bounds) {
         let n = &self.tree.nodes[i];
         let bs = &n.style.box_style;
-        if (bs.backface_hidden && bs.backface_culled(transform_reference_box(n))) || is_singular_3d_transform(n) {
+        let role = self.index.plane_role(i);
+        if (!role.plane && bs.fx.backface_hidden && bs.backface_culled(transform_reference_box(n))) || is_singular_3d_transform(n)
+            || crate::anchor_scroll::hidden(self.tree, i)
+        {
             return;
         }
         let mark = self.mark();
@@ -548,9 +683,7 @@ impl<'t> WindowPainter<'t> {
 
         if i != 0 && is_viewport_fixed(self.tree, i) {
             let s = self.tree.viewport_scroll;
-            if !extra_clips.is_empty() {
-                self.has_clipped_fixed = true;
-            }
+            self.promote(i, self.items.len(), LayerProperty::Fixed);
             self.fixed_transform_indices.push(self.items.len());
             self.push_state(DisplayItem::PushTransform([1.0, 0.0, 0.0, 1.0, s.x, s.y]), DisplayItem::PopTransform);
             pushed += 1;
@@ -561,21 +694,40 @@ impl<'t> WindowPainter<'t> {
                 self.viewport.height + self.overscan.height * 2.0,
             ));
         }
-        if (self.index.flags[i] & FLAG_STICKY) != 0 {
+        // An anchored box follows inner scrollers, which only a rebuild of the list sees.
+        let anchored = crate::anchor_scroll::is_anchored(n);
+        self.has_nonroot_sticky_in_window |= anchored;
+        if anchored || (self.index.flags[i] & FLAG_STICKY) != 0 {
             let (p, c) = self.push_sticky(i, cull);
+            if p != 0 { self.promote(i, self.items.len() - 1, LayerProperty::Sticky); }
             pushed += p;
             cull = c;
         }
-        if let Some(m) = node_paint_transform(n) {
+        if role.scene_root {
+            self.push_state(DisplayItem::PushScene3D, DisplayItem::PopScene3D);
+            pushed += 1;
+        }
+        let animation = n.id.and_then(|id| self.animated.get(&id.0)).copied().unwrap_or_default();
+        if role.plane {
+            self.promote(i, self.items.len(), LayerProperty::Surface);
+            self.push_state(crate::software::transform_3d::begin_plane(self.tree, i), DisplayItem::EndPlane3D);
+            // The outer BVH tests the projected scene. Keep all its planes
+            // together for splitting and depth sorting in scene coordinates.
+            cull = Bounds::UNBOUNDED;
+            pushed += 1;
+        } else if let Some(m) = node_paint_transform(n).or_else(||
+            (self.compositor && (animation.transform || bs.will_change_any(&["transform", "translate", "scale", "rotate"]))).then_some([1., 0., 0., 1., 0., 0.]))
+        {
+            self.promote(i, self.items.len(), LayerProperty::Transform);
             self.push_state(DisplayItem::PushTransform(m), DisplayItem::PopTransform);
             cull = match makepad_web_css::invert_affine(m) {
-                Some(inv) => cull.map_affine(inv),
-                None => Bounds::UNBOUNDED,
+                Some(inv) if !animation.transform => cull.map_affine(inv),
+                _ => Bounds::UNBOUNDED,
             };
             pushed += 1;
         }
-        let has_blend = bs.mix_blend_mode != BlendMode::Normal;
-        let has_opacity = bs.opacity < 1.0;
+        let has_blend = bs.fx.mix_blend_mode != BlendMode::Normal;
+        let has_opacity = bs.fx.opacity < 1.0;
         let has_mask = bs.mask().is_some();
         let has_clip = crate::software::svg_defs_bridge::has_clip(bs);
         let has_filter = crate::software::svg_defs_bridge::has_filter(bs);
@@ -586,14 +738,17 @@ impl<'t> WindowPainter<'t> {
             pushed += 1;
         }
         if has_blend {
-            self.push_state(DisplayItem::PushGroup { blend: bs.mix_blend_mode, isolate: true }, DisplayItem::PopGroup);
+            self.push_state(DisplayItem::PushGroup { blend: bs.fx.mix_blend_mode, isolate: true }, DisplayItem::PopGroup);
             pushed += 1;
         }
-        if has_opacity {
-            self.push_state(DisplayItem::PushOpacity(bs.opacity.clamp(0.0, 1.0)), DisplayItem::PopOpacity);
+        if has_opacity || self.compositor && (animation.opacity || bs.will_change_any(&["opacity"])) {
+            self.promote(i, self.items.len(), LayerProperty::Opacity);
+            self.opacity_slots.push((i, self.items.len()));
+            self.push_state(DisplayItem::PushOpacity(bs.fx.opacity.clamp(0.0, 1.0)), DisplayItem::PopOpacity);
             pushed += 1;
         }
         if has_mask {
+            self.promote(i, self.items.len(), LayerProperty::Effect);
             let mask = bs.mask().expect("mask");
             if let Some(item) = crate::software::svg_defs_bridge::mask_item(n, mask) {
                 self.push_state(item, DisplayItem::PopMask);
@@ -609,22 +764,28 @@ impl<'t> WindowPainter<'t> {
         }
         if has_clip {
             if let Some(clip) = crate::software::svg_defs_bridge::clip_item(self.tree, i, n.border_box) {
-                if let DisplayItem::PushClip { rect, .. } = &clip {
-                    cull = cull.intersect(Bounds::from_rect(*rect));
+                if !animation.clip {
+                    if let DisplayItem::PushClip { rect, .. } = &clip {
+                        cull = cull.intersect(Bounds::from_rect(*rect));
+                    }
                 }
+                self.promote(i, self.items.len(), LayerProperty::ClipPath);
                 self.push_state(clip, DisplayItem::PopClip);
                 pushed += 1;
             }
         }
         if has_filter {
-            cull = filter_cull_expand(cull, &filter_ops(&bs.filter));
-            self.push_state(crate::software::svg_defs_bridge::filter_item(n, n.border_box), DisplayItem::PopFilter);
+            self.promote(i, self.items.len(), LayerProperty::Filter);
+            let item = crate::software::svg_defs_bridge::filter_item(n, n.border_box);
+            cull = if animation.filter { Bounds::UNBOUNDED } else { filter_cull_expand(cull, &item) };
+            self.push_state(item, DisplayItem::PopFilter);
             pushed += 1;
         }
         let entry = if real { self.index.stacking.get(&i) } else { None };
         let need_isolate = backdrop_root_isolate
             || (i != 0 && !has_blend && entry.is_some_and(|e| e.hoisted_blends));
         if need_isolate {
+            self.promote(i, self.items.len(), LayerProperty::Effect);
             self.push_state(DisplayItem::PushGroup { blend: BlendMode::Normal, isolate: true }, DisplayItem::PopGroup);
             pushed += 1;
         }
@@ -635,7 +796,7 @@ impl<'t> WindowPainter<'t> {
         if !decor_cull.is_empty() || i == 0 {
             self.emit_decor(i, decor_cull);
         }
-        if bs.skips_contents() && n.content != PaintContent::Inline {
+        if crate::skips_node_contents(n) {
             self.queue_outline(i, n.border_box);
             self.flush_outlines(frame, decor_cull);
             self.pop_states(decor_clip);
@@ -728,26 +889,23 @@ pub fn build_display_list_windowed_with_scratch(
         list,
         window_rect,
         has_nonroot_sticky_in_window: all,
+        viewport_scrollbars: false,
         has_fixed_bg_in_window: all,
         has_clipped_fixed: all,
         fixed_transform_indices: Vec::new(),
         sticky_transform_slots: Vec::new(),
+        opacity_slots: Vec::new(),
     };
     if tree.nodes.is_empty() {
-        let list = DisplayList { viewport, content_size: tree.content_size, background: tree.canvas_background, items: Vec::new() };
-        return fallback(list, false);
+        return fallback(DisplayList::new(viewport, tree.content_size, tree.canvas_background), false);
     }
-    if index.node_count != tree.nodes.len() || index.has_3d || viewport.width <= 0.0 || viewport.height <= 0.0 {
+    if index.node_count != tree.nodes.len() || viewport.width <= 0.0 || viewport.height <= 0.0 {
         return fallback(crate::build_display_list(tree, viewport), true);
     }
     let root_wrapped = root_wraps_canvas(&tree.nodes[0]);
-    let background = if root_wrapped {
-        makepad_web_types::Color::WHITE
-    } else if tree.canvas_background_node.is_some_and(|i| crate::background::has_bg_blend(&tree.nodes[i].style.box_style)) {
-        makepad_web_types::Color::TRANSPARENT
-    } else {
-        tree.canvas_background
-    };
+    let mut texts = DisplayList::new(viewport, tree.content_size, list_background(tree));
+    texts.fonts.reserve(scratch.fonts_hint);
+    texts.text_arena.reserve(scratch.text_hint);
     let mut has_fixed_bg_in_window = false;
     let mut wp = WindowPainter {
         tree,
@@ -755,18 +913,24 @@ pub fn build_display_list_windowed_with_scratch(
         viewport,
         overscan,
         root_wrapped,
+        compositor: scratch.compositor,
+        animated: &scratch.animated,
         stitched: None,
         items: Vec::with_capacity(scratch.items_hint.max(256)),
         isolate: Vec::new(),
         open: std::mem::take(&mut scratch.open),
         masks: std::mem::take(&mut scratch.masks),
         outlines: std::mem::take(&mut scratch.outlines),
+        chains: std::mem::take(&mut scratch.chains),
         text: TextPainter::default(),
+        texts,
         has_nonroot_sticky_in_window: false,
         has_fixed_bg_in_window: false,
         has_clipped_fixed: false,
         fixed_transform_indices: Vec::new(),
         sticky_transform_slots: Vec::new(),
+        opacity_slots: Vec::new(),
+        layer_slots: Vec::new(),
     };
     wp.open.clear();
     wp.masks.clear();
@@ -781,6 +945,9 @@ pub fn build_display_list_windowed_with_scratch(
     }
     wp.paint(0, true, &[], Bounds::from_rect(window_rect));
     wp.pop_states(1);
+    let end = wp.items.len();
+    crate::painter_box::scrollbars(tree, 0, viewport, &mut wp.items);
+    let viewport_scrollbars = wp.items.len() != end;
     if !wp.isolate.is_empty() {
         let old_len = wp.items.len();
         wp.items = crate::frame_isolation::isolate_cross_origin(wp.items, &wp.isolate);
@@ -788,23 +955,33 @@ pub fn build_display_list_windowed_with_scratch(
         if wp.items.len() != old_len {
             wp.fixed_transform_indices.clear();
             wp.sticky_transform_slots.clear();
+            wp.opacity_slots.clear();
+            wp.layer_slots.clear();
             wp.has_nonroot_sticky_in_window = true;
             wp.has_fixed_bg_in_window = true;
             wp.has_clipped_fixed = true;
         }
     }
     scratch.items_hint = wp.items.len();
+    (scratch.fonts_hint, scratch.text_hint) = (wp.texts.fonts.len(), wp.texts.text_arena.len());
+    let mut list = wp.texts;
+    list.items = wp.items;
+    list.layer_slots = wp.layer_slots;
     scratch.open = std::mem::take(&mut wp.open);
     scratch.masks = std::mem::take(&mut wp.masks);
     scratch.outlines = std::mem::take(&mut wp.outlines);
+    scratch.chains = std::mem::take(&mut wp.chains);
+    wp.opacity_slots.sort_unstable_by_key(|&(node, _)| node);
     WindowedDisplayList {
-        list: DisplayList { viewport, content_size: tree.content_size, background, items: wp.items },
+        list,
         window_rect,
         has_nonroot_sticky_in_window: wp.has_nonroot_sticky_in_window,
+        viewport_scrollbars,
         has_fixed_bg_in_window: has_fixed_bg_in_window || wp.has_fixed_bg_in_window,
         has_clipped_fixed: wp.has_clipped_fixed,
         fixed_transform_indices: wp.fixed_transform_indices,
         sticky_transform_slots: wp.sticky_transform_slots,
+        opacity_slots: wp.opacity_slots,
     }
 }
 

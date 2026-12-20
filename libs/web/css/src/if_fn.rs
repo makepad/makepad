@@ -3,102 +3,73 @@
 //! detection, and `attr()`-taint propagation).
 #![forbid(unsafe_code)]
 
-use crate::attr::{contains_subst, untag, SubstCtx, Tagged};
+use crate::attr::{contains_subst, Lookup, SubstCtx, Tagged};
 use crate::calc::{parse_calc, CalcUnit, CalcVal};
 use crate::color::ColorCtx;
 use crate::color_rcs::parse_parsed_color;
-use crate::media::{parse_feature_condition, parse_media_query_list};
+use crate::media::{parse_feature_condition, parse_media_query_list, MediaCmp, StyleRange};
 use crate::registered::{Multiplier, Registry, Syntax, SyntaxType};
 use crate::shorthand::trim;
 use crate::style::{CustomProperties, ViewportCtx};
-use crate::tokenizer::{block_end, serialize, Token};
-use crate::values::{comp_ident, split_components, valid_free_form, LengthCtx};
-use makepad_web_types::Color;
-use std::sync::Arc;
+use crate::tokenizer::{block_end, find_top_level, serialize, split_top_level, Token};
+use crate::values::{comp_ident, only_component, valid_free_form, LengthCtx};
+use std::borrow::Cow;
 
 /// Ambient context for evaluating `if()` conditions (`media()`, `style()`, `supports()`).
 #[derive(Clone, Copy)]
 pub(crate) struct IfEnv<'a> {
     pub viewport: ViewportCtx,
-    pub color_dark_mode: bool,
+    /// Conditional rules inside a custom function use its caller's containers.
+    pub container: Option<&'a dyn Fn(&crate::parser::ContainerRule) -> bool>,
+    pub color: ColorCtx,
     pub registry: &'a Registry,
+    /// Within a function, nested references start in its definition's tree.
+    pub function_scope: Option<crate::function::FunctionScope<'a>>,
     pub parent_custom: &'a CustomProperties,
     pub parent_taint: &'a [String],
     pub length_ctx: LengthCtx,
 }
 
-/// Splits `args` at top-level `;` tokens into branches, dropping an empty trailing segment.
-fn split_branches(args: &[Token]) -> Vec<&[Token]> {
-    let mut out = Vec::new();
-    let mut start = 0;
-    let mut i = 0;
-    while i < args.len() {
-        match args[i] {
-            Token::LeftParen | Token::LeftBracket | Token::LeftBrace | Token::Function(_) => {
-                i = block_end(args, i) + 1;
-            }
-            Token::Semicolon => {
-                out.push(&args[start..i]);
-                i += 1;
-                start = i;
-            }
-            _ => i += 1,
+impl<'a> IfEnv<'a> {
+    pub(crate) fn for_rule(mut self, context: usize, registry: &'a Registry) -> Self {
+        if matches!(context, 2 | 3) {
+            self.function_scope = Some(crate::function::FunctionScope {
+                local: &registry.functions, parent: Some(&self.registry.functions),
+            });
         }
+        self.registry = registry;
+        self
     }
-    if start < args.len() && !trim(&args[start..]).is_empty() {
-        out.push(&args[start..]);
-    }
-    out
 }
 
 /// Splits one branch into `(condition, value)` at the first top-level `:`.
 fn split_branch_colon(branch: &[Token]) -> Option<(&[Token], &[Token])> {
-    let mut i = 0;
-    while i < branch.len() {
-        match branch[i] {
-            Token::LeftParen | Token::LeftBracket | Token::LeftBrace | Token::Function(_) => {
-                i = block_end(branch, i) + 1;
-            }
-            Token::Colon => return Some((trim(&branch[..i]), &branch[i + 1..])),
-            _ => i += 1,
-        }
-    }
-    None
+    let colon = find_top_level(branch, 0, |t| *t == Token::Colon);
+    Some((trim(&branch[..colon]), branch.get(colon + 1..)?))
 }
 
-fn has_top_level_bang(tokens: &[Token]) -> bool {
-    let mut i = 0;
-    while i < tokens.len() {
-        match tokens[i] {
-            Token::LeftParen | Token::LeftBracket | Token::LeftBrace | Token::Function(_) => {
-                i = block_end(tokens, i) + 1;
-            }
-            Token::Delim('!') => return true,
-            _ => i += 1,
+/// Parse all branches before evaluating any of them. Only a trailing branch can be empty.
+fn branches(args: &[Token], require_closed: bool) -> Option<Vec<(&[Token], &[Token])>> {
+    let mut parts = split_top_level(args, Token::Semicolon).peekable();
+    let mut branches = Vec::new();
+    while let Some(branch) = parts.next() {
+        if trim(branch).is_empty() && parts.peek().is_none() {
+            break;
         }
+        let (cond, val) = split_branch_colon(branch)?;
+        if cond.is_empty() || find_top_level(cond, 0, |t| *t == Token::Delim('!')) < cond.len()
+            || !valid_free_form(val, true, require_closed) {
+            return None;
+        }
+        branches.push((cond, val));
     }
-    false
+    (!branches.is_empty()).then_some(branches)
 }
 
 /// Validates `if(...)` syntax at parse time (CSS Values 5 §5.1).
 pub(crate) fn valid_if_args(args: &[Token], require_closed: bool) -> bool {
-    let branches = split_branches(args);
-    if branches.is_empty() {
-        return false;
-    }
-    for b in branches {
-        let Some((cond, val)) = split_branch_colon(b) else { return false };
-        if cond.is_empty() || has_top_level_bang(cond) || has_top_level_bang(val) {
-            return false;
-        }
-        if !valid_if_cond_syntax(cond, require_closed) {
-            return false;
-        }
-        if !valid_free_form(val, true, require_closed) {
-            return false;
-        }
-    }
-    true
+    let Some(branches) = branches(args, require_closed) else { return false };
+    branches.iter().all(|(cond, _)| valid_if_cond_syntax(cond, require_closed))
 }
 
 fn valid_if_cond_syntax(cond: &[Token], require_closed: bool) -> bool {
@@ -155,7 +126,7 @@ fn trim_leading_ws(mut t: &[Token]) -> &[Token] {
 fn sub_top_level_cond<F: Fn(&str) -> Option<String>>(
     sctx: &mut SubstCtx<'_, F>,
     cond: &[Token],
-    get_var: &mut dyn FnMut(&str) -> Option<(Arc<Vec<Token>>, Option<Arc<Vec<bool>>>)>,
+    get_var: &mut Lookup<'_>,
     depth: usize,
 ) -> Option<(Vec<Token>, bool)> {
     let mut out = Vec::with_capacity(cond.len());
@@ -196,25 +167,14 @@ fn sub_top_level_cond<F: Fn(&str) -> Option<String>>(
 pub(crate) fn eval_if<F: Fn(&str) -> Option<String>>(
     sctx: &mut SubstCtx<'_, F>,
     args: &[Token],
-    get_var: &mut dyn FnMut(&str) -> Option<(Arc<Vec<Token>>, Option<Arc<Vec<bool>>>)>,
+    get_var: &mut Lookup<'_>,
     depth: usize,
 ) -> Option<Vec<Tagged>> {
-    let branches = split_branches(args);
-    if branches.is_empty() {
-        return None;
-    }
-    let mut parsed_branches = Vec::with_capacity(branches.len());
-    for b in branches {
-        let (cond, val) = split_branch_colon(b)?;
-        if cond.is_empty() || has_top_level_bang(cond) || has_top_level_bang(val) || !valid_free_form(val, true, false) {
-            return None;
-        }
-        parsed_branches.push((cond, val));
-    }
+    let parsed_branches = branches(args, false)?;
     let mut any_cond_tainted = false;
     for (cond, val) in parsed_branches {
         let cond_owned;
-        let cond_eval = if cond.iter().any(|t| matches!(t, Token::Function(f) if f.eq_ignore_ascii_case("var") || f.eq_ignore_ascii_case("attr") || f.eq_ignore_ascii_case("env") || f.eq_ignore_ascii_case("if"))) {
+        let cond_eval = if cond.iter().any(|t| matches!(t, Token::Function(f) if f.eq_ignore_ascii_case("var") || f.eq_ignore_ascii_case("attr") || f.eq_ignore_ascii_case("env") || f.eq_ignore_ascii_case("if") || f.starts_with("--"))) {
             match sub_top_level_cond(sctx, cond, get_var, depth) {
                 Some((v, t)) => {
                     any_cond_tainted |= t;
@@ -258,7 +218,7 @@ pub(crate) fn eval_if<F: Fn(&str) -> Option<String>>(
 fn eval_if_cond<F: Fn(&str) -> Option<String>>(
     sctx: &mut SubstCtx<'_, F>,
     cond: &[Token],
-    get_var: &mut dyn FnMut(&str) -> Option<(Arc<Vec<Token>>, Option<Arc<Vec<bool>>>)>,
+    get_var: &mut Lookup<'_>,
     depth: usize,
 ) -> (bool, bool) {
     let Some(items) = parse_bool_items(trim(cond), false) else { return (false, false) };
@@ -340,7 +300,7 @@ fn eval_bool_expr(
 fn eval_style_query<F: Fn(&str) -> Option<String>>(
     sctx: &mut SubstCtx<'_, F>,
     tokens: &[Token],
-    get_var: &mut dyn FnMut(&str) -> Option<(Arc<Vec<Token>>, Option<Arc<Vec<bool>>>)>,
+    get_var: &mut Lookup<'_>,
     depth: usize,
 ) -> (bool, bool) {
     let t = trim(tokens);
@@ -374,18 +334,39 @@ fn eval_style_query<F: Fn(&str) -> Option<String>>(
             let resolved = get_var(name);
             let Some((val, taint)) = resolved else { return (false, false) };
             let tainted = taint.as_deref().is_some_and(|v| v.iter().any(|&b| b));
-            let non_empty = !trim(&val).is_empty();
-            return (non_empty, tainted);
+            // An empty token stream is a valid value. A registered property
+            // can also have a non-empty initial value.
+            let initial = sctx.if_env.is_some_and(|env| env.registry.get(name)
+                .and_then(|rule| rule.initial.as_deref())
+                .is_some_and(|init| compare_prop_values(name, trim(&val), trim(init), env)));
+            return (!initial, tainted);
         }
     }
     (false, false)
+}
+
+/// Borrow literal style operands. Substitution owns the resulting tokens
+/// and propagates attribute taint even when a comparison fails.
+fn style_value<'a, F: Fn(&str) -> Option<String>>(
+    sctx: &mut SubstCtx<'_, F>,
+    tokens: &'a [Token],
+    get_var: &mut Lookup<'_>,
+    depth: usize,
+    tainted: &mut bool,
+) -> Option<Cow<'a, [Token]>> {
+    if !contains_subst(tokens) { return Some(Cow::Borrowed(tokens)); }
+    let tagged = sctx.substitute(tokens, get_var, depth + 1)?;
+    Some(Cow::Owned(tagged.into_iter().map(|(token, taint)| {
+        *tainted |= taint;
+        token
+    }).collect()))
 }
 
 fn eval_style_decl<F: Fn(&str) -> Option<String>>(
     sctx: &mut SubstCtx<'_, F>,
     lhs: &[Token],
     rhs: &[Token],
-    get_var: &mut dyn FnMut(&str) -> Option<(Arc<Vec<Token>>, Option<Arc<Vec<bool>>>)>,
+    get_var: &mut Lookup<'_>,
     depth: usize,
 ) -> (bool, bool) {
     let [Token::Ident(prop)] = lhs else { return (false, false) };
@@ -398,25 +379,16 @@ fn eval_style_decl<F: Fn(&str) -> Option<String>>(
         .and_then(|(_, t)| t.as_deref())
         .is_some_and(|v| v.iter().any(|&b| b));
 
-    // Substitute `var()`/`attr()`/`if()` in RHS.
-    let rhs_sub = if contains_subst(rhs) {
-        match sctx.substitute(rhs, get_var, depth + 1) {
-            Some(tagged) => {
-                if tagged.iter().any(|(_, b)| *b) {
-                    tainted = true;
-                }
-                untag(&tagged)
-            }
-            None => return (false, tainted),
-        }
-    } else {
-        rhs.to_vec()
-    };
+    let Some(rhs_sub) = style_value(sctx, rhs, get_var, depth, &mut tainted) else { return (false, tainted) };
     let rhs_t = trim(&rhs_sub);
 
     // Handle CSS-wide keywords on RHS (`initial`, `inherit`, `unset`).
     if let Some(word) = comp_ident(rhs_t) {
         let lower = word.to_ascii_lowercase();
+        if let Some(meant) = crate::function::local_keyword(prop, word) {
+            let lhs = resolved.as_ref().map(|(v, _)| serialize(trim(v)).trim().to_owned());
+            return (lhs == meant.map(|v| serialize(trim(&v)).trim().to_owned()), tainted);
+        }
         if let Some(env) = sctx.if_env {
             let reg = env.registry.get(prop);
             let initial_val = reg.and_then(|r| r.initial.as_ref());
@@ -427,18 +399,14 @@ fn eval_style_decl<F: Fn(&str) -> Option<String>>(
                 (Some(x), Some(y)) => compare_prop_values(prop, x, y, env),
                 _ => false,
             };
-            match lower.as_str() {
-                "initial" => return (eq_opt(lhs_toks, initial_val.map(|v| trim(v))), tainted),
-                "inherit" => {
-                    let target = parent_val.or(initial_val).map(|v| trim(v));
-                    return (eq_opt(lhs_toks, target), tainted);
-                }
-                "unset" => {
-                    let inherits = reg.map_or(true, |r| r.inherits);
-                    let target = if inherits { parent_val.or(initial_val) } else { initial_val }.map(|v| trim(v));
-                    return (eq_opt(lhs_toks, target), tainted);
-                }
-                _ => {}
+            let target = match lower.as_str() {
+                "initial" => Some(initial_val),
+                "unset" if reg.is_some_and(|r| !r.inherits) => Some(initial_val),
+                "inherit" | "unset" => Some(parent_val.or(initial_val)),
+                _ => None,
+            };
+            if let Some(target) = target {
+                return (eq_opt(lhs_toks, target.map(|v| trim(v))), tainted);
             }
         }
     }
@@ -453,8 +421,10 @@ fn eval_style_decl<F: Fn(&str) -> Option<String>>(
 }
 
 fn compare_prop_values(prop: &str, lhs: &[Token], rhs: &[Token], env: IfEnv<'_>) -> bool {
-    if let Some(rule) = env.registry.get(prop) {
-        if let Some(eq) = compare_by_syntax(&rule.syntax, lhs, rhs, env) {
+    // A function's parameter or local shadows a registration of its name.
+    let local = crate::function::local_syntax(prop);
+    if let Some(syntax) = local.as_ref().or_else(|| env.registry.get(prop).map(|r| &r.syntax)) {
+        if let Some(eq) = compare_by_syntax(syntax, lhs, rhs, env) {
             return eq;
         }
     }
@@ -464,21 +434,19 @@ fn compare_prop_values(prop: &str, lhs: &[Token], rhs: &[Token], env: IfEnv<'_>)
 fn compare_by_syntax(syn: &Syntax, lhs: &[Token], rhs: &[Token], env: IfEnv<'_>) -> Option<bool> {
     let Syntax::Typed(alts) = syn else { return None };
     let ctx = &env.length_ctx;
+    let near = |parse: fn(&[Token], &LengthCtx) -> Option<f32>, tolerance: f32| {
+        parse(lhs, ctx).zip(parse(rhs, ctx)).map(|(a, b)| (a - b).abs() < tolerance)
+    };
     for (ty, mult) in alts {
         if *mult != Multiplier::One {
             continue;
         }
         let res = match ty {
-            SyntaxType::Length => {
-                crate::values::parse_length(lhs, ctx)
-                    .zip(crate::values::parse_length(rhs, ctx))
-                    .map(|(a, b)| (a - b).abs() < 1e-4)
-            }
-            SyntaxType::Number => {
-                crate::values::parse_number(lhs, ctx)
-                    .zip(crate::values::parse_number(rhs, ctx))
-                    .map(|(a, b)| (a - b).abs() < 1e-5)
-            }
+            SyntaxType::Length => near(crate::values::parse_length, 1e-4),
+            SyntaxType::Number => near(crate::values::parse_number, 1e-5),
+            SyntaxType::Angle => near(crate::values::parse_angle_ctx, 1e-4),
+            SyntaxType::Time => near(crate::calc::parse_time, 1e-5),
+            SyntaxType::Resolution => near(crate::calc::parse_resolution, 1e-4),
             SyntaxType::Integer => {
                 crate::calc::parse_integer(lhs, ctx)
                     .zip(crate::calc::parse_integer(rhs, ctx))
@@ -489,26 +457,14 @@ fn compare_by_syntax(syn: &Syntax, lhs: &[Token], rhs: &[Token], env: IfEnv<'_>)
                     .zip(crate::values::parse_length_percentage(rhs, ctx))
                     .map(|(a, b)| a == b)
             }
-            SyntaxType::Angle => {
-                crate::values::parse_angle_ctx(lhs, ctx)
-                    .zip(crate::values::parse_angle_ctx(rhs, ctx))
-                    .map(|(a, b)| (a - b).abs() < 1e-4)
-            }
-            SyntaxType::Time => {
-                crate::calc::parse_time(lhs, ctx)
-                    .zip(crate::calc::parse_time(rhs, ctx))
-                    .map(|(a, b)| (a - b).abs() < 1e-5)
-            }
-            SyntaxType::Resolution => {
-                crate::calc::parse_resolution(lhs, ctx)
-                    .zip(crate::calc::parse_resolution(rhs, ctx))
-                    .map(|(a, b)| (a - b).abs() < 1e-4)
-            }
             SyntaxType::Color => {
-                let cc = ColorCtx { current: Color::BLACK, dark_mode: env.viewport.dark_mode };
-                parse_parsed_color(lhs, cc)
-                    .zip(parse_parsed_color(rhs, cc))
-                    .map(|(a, b)| a.serialize_computed() == b.serialize_computed())
+                // CSS Color 4 §12 compares powerless components as missing.
+                let comparable = |tokens: &[Token]| {
+                    let mut color = parse_parsed_color(tokens, env.color)?;
+                    if color.value.powerless_polar_hue() { color.serial_missing[2] = true; }
+                    Some(color.serialize_computed())
+                };
+                comparable(lhs).zip(comparable(rhs)).map(|(a, b)| a == b)
             }
             SyntaxType::String => match (lhs, rhs) {
                 ([Token::String(a)], [Token::String(b)]) => Some(a == b),
@@ -527,105 +483,46 @@ fn compare_by_syntax(syn: &Syntax, lhs: &[Token], rhs: &[Token], env: IfEnv<'_>)
     None
 }
 
-#[derive(Clone, Copy)]
-enum CmpOp { Eq, Lt, Le, Gt, Ge }
-
 fn try_eval_range<F: Fn(&str) -> Option<String>>(
     sctx: &mut SubstCtx<'_, F>,
     t: &[Token],
-    get_var: &mut dyn FnMut(&str) -> Option<(Arc<Vec<Token>>, Option<Arc<Vec<bool>>>)>,
+    get_var: &mut Lookup<'_>,
     depth: usize,
 ) -> Option<(bool, bool)> {
-    // Split top-level tokens into operands separated by `<`, `<=`, `>`, `>=`, `=`.
-    let mut operands: Vec<&[Token]> = Vec::new();
-    let mut ops: Vec<CmpOp> = Vec::new();
-    let mut start = 0;
-    let mut i = 0;
-    while i < t.len() {
-        match t[i] {
-            Token::LeftParen | Token::LeftBracket | Token::LeftBrace | Token::Function(_) => {
-                i = block_end(t, i) + 1;
-            }
-            Token::Delim(c @ ('<' | '>' | '=')) => {
-                operands.push(trim(&t[start..i]));
-                let (op, step) = match (c, t.get(i + 1)) {
-                    ('<', Some(Token::Delim('='))) => (CmpOp::Le, 2),
-                    ('>', Some(Token::Delim('='))) => (CmpOp::Ge, 2),
-                    ('<', _) => (CmpOp::Lt, 1),
-                    ('>', _) => (CmpOp::Gt, 1),
-                    _ => (CmpOp::Eq, 1),
-                };
-                ops.push(op);
-                i += step;
-                start = i;
-            }
-            _ => i += 1,
-        }
-    }
-    if ops.is_empty() {
-        return None;
-    }
-    operands.push(trim(&t[start..]));
-    if operands.iter().any(|o| o.is_empty()) {
-        return Some((false, false));
-    }
+    let range = StyleRange::parse(t)?;
     let ctx = sctx.if_env.map_or_else(LengthCtx::default, |e| e.length_ctx);
     let mut tainted = false;
-    let mut vals: Vec<(f32, CalcUnit)> = Vec::with_capacity(operands.len());
-    for op in operands {
-        // Each `random()` in a condition gets its own caching name within the property.
-        let early = crate::random_fn::named_early(op);
-        let op: &[Token] = &early;
-        let resolved: Vec<Token> = if let [Token::Ident(name)] = op {
-            if name.starts_with("--") {
-                let Some((v, tnt)) = get_var(name) else { return Some((false, tainted)) };
-                if tnt.as_deref().is_some_and(|x| x.iter().any(|&b| b)) {
-                    tainted = true;
-                }
-                (*v).clone()
-            } else {
-                op.to_vec()
-            }
-        } else if contains_subst(op) {
-            let Some(tagged) = sctx.substitute(op, get_var, depth + 1) else { return Some((false, tainted)) };
-            if tagged.iter().any(|(_, b)| *b) {
-                tainted = true;
-            }
-            untag(&tagged)
-        } else {
-            op.to_vec()
-        };
-        let Some(v) = eval_range_operand(trim(&resolved), &ctx) else { return Some((false, tainted)) };
-        vals.push(v);
-    }
+    let mut evaluate = |operand: &[Token]| {
+        // Each random() in a condition gets its own caching name within the property.
+        let op = crate::random_fn::named_early(operand);
+        if let Some(name) = comp_ident(&op).filter(|n| n.starts_with("--")) {
+            let (value, taint) = get_var(name)?;
+            tainted |= taint.as_deref().is_some_and(|bits| bits.iter().any(|&b| b));
+            return eval_range_operand(&value, &ctx);
+        }
+        let value = style_value(sctx, &op, get_var, depth, &mut tainted)?;
+        eval_range_operand(&value, &ctx)
+    };
+    let Some(mut left) = evaluate(range.first) else { return Some((false, tainted)) };
     let mut ok = true;
-    for (idx, op) in ops.iter().enumerate() {
-        let ((a, ua), (b, ub)) = (vals[idx], vals[idx + 1]);
+    for (cmp, operand) in range.rest {
+        // Even a failed comparison must visit the remaining dependencies.
+        let Some(right) = evaluate(operand) else { return Some((false, tainted)) };
+        let ((a, ua), (b, ub)) = (left, right);
         let units_match = ua == ub
             || (ua == CalcUnit::Number && a == 0.0 && ub == CalcUnit::Length)
             || (ub == CalcUnit::Number && b == 0.0 && ua == CalcUnit::Length);
-        if !units_match || a.is_nan() || b.is_nan() {
-            ok = false;
-            break;
-        }
-        let pass = match op {
-            CmpOp::Eq => (a - b).abs() <= 1e-4,
-            CmpOp::Lt => a < b,
-            CmpOp::Le => a <= b,
-            CmpOp::Gt => a > b,
-            CmpOp::Ge => a >= b,
+        ok &= units_match && match cmp {
+            MediaCmp::Eq => (a - b).abs() <= 1e-4,
+            _ => crate::media::compare(a, cmp, b),
         };
-        if !pass {
-            ok = false;
-            break;
-        }
+        left = right;
     }
     Some((ok, tainted))
 }
 
 fn eval_range_operand(t: &[Token], ctx: &LengthCtx) -> Option<(f32, CalcUnit)> {
-    let comps = split_components(t);
-    let [c] = comps.as_slice() else { return None };
+    let c = only_component(t)?;
     match c {
         [Token::Number { value, .. }] => Some((*value, CalcUnit::Number)),
         [Token::Percentage(p)] => Some((*p, CalcUnit::Percent)),

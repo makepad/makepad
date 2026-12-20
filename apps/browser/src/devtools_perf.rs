@@ -267,10 +267,10 @@ pub struct PerformancePane {
 }
 
 impl PerformancePane {
-    pub fn refresh(&mut self, cx: &mut Cx, w: &WebView) -> Option<()> {
-        let doc = w.devtools_dom_snapshot(0)?.doc_id;
-        let rolling = w.devtools_perf_rolling()?;
-        let key = (w.active_id()?, doc, rolling.revision);
+    pub fn refresh(&mut self, cx: &mut Cx, w: &mut WebView) -> Option<()> {
+        let (id, document) = w.shown_document()?;
+        let rolling = w.devtools_perf_rolling(cx)?;
+        let key = (id, document, rolling.revision);
         let recording = rolling.recording;
         let same_recording =
             self.trace.is_some() && !recording && self.revision.is_some_and(|r| (r.0, r.1) == (key.0, key.1));
@@ -361,20 +361,21 @@ impl PerformancePane {
     }
     pub fn actions(&mut self, cx: &mut Cx, a: &Actions, w: &mut WebView, clear: bool) -> Option<()> {
         if self.view.button(cx, ids!(record)).clicked(a) {
-            let id = w.active_id()?;
-            self.recording_documents.insert(id, w.devtools_dom_snapshot(0)?.doc_id);
+            let (id, document) = w.shown_document()?;
+            self.recording_documents.insert(id, document);
             self.frames_from_end = 0;
-            w.devtools_start_perf_recording(cx)?;
+            w.devtools_start_perf_recording(cx);
             self.trace = None;
             self.selected = None;
             self.revision = None;
         }
         if self.view.button(cx, ids!(stop)).clicked(a) {
-            self.trace = Some(w.devtools_stop_perf_recording(cx)?);
+            w.devtools_stop_perf_recording(cx);
+            self.trace = None;
             self.revision = None;
         }
         if clear {
-            w.devtools_edit(cx, makepad_web_runtime::SiteQuery::PerfClear)?;
+            w.devtools_clear_perf(cx);
             self.trace = None;
             self.selected = None;
             self.revision = None;
@@ -526,7 +527,7 @@ mod tests {
         let id = app
             .with_webview(&mut cx, |cx, w| {
                 w.native =
-                    Some(crate::native_backend::NativeBackend::new_with_profile_dir(w.widget_uid(), false, None));
+                    Some(crate::native_backend::NativeBackend::new(w.widget_uid(), false, Default::default()));
                 let id = w.new_tab(cx, "about:blank", true);
                 w.native.as_mut().unwrap().command(
                     cx,
@@ -537,7 +538,7 @@ mod tests {
                         html: "<section><p id='slow'>Slow</p></section>".into(),
                     },
                 );
-                w.devtools_dom_snapshot(32).unwrap().nodes.iter().find(|n| n.id_attr == "slow").unwrap().node_id
+                w.devtools_dom_snapshot(cx, 32).unwrap().nodes.iter().find(|n| n.id_attr == "slow").unwrap().node_id
             })
             .unwrap();
         app.set_devtools(&mut cx, Some(crate::devtools::DevToolsTab::Performance));

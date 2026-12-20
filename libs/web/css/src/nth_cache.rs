@@ -81,17 +81,21 @@ pub(crate) struct NthIndexCache {
     next_failed: usize,
 }
 
-fn lower(name: &str) -> Cow<'_, str> {
-    if name.bytes().any(|b| b.is_ascii_uppercase()) { Cow::Owned(name.to_ascii_lowercase()) } else { Cow::Borrowed(name) }
+pub(crate) fn same_type<E: SelectorElement>(x: E, y: E) -> bool {
+    x.local_name().eq_ignore_ascii_case(y.local_name()) && x.namespace_uri() == y.namespace_uri()
 }
 
-pub(crate) fn same_type<E: SelectorElement>(x: E, y: E) -> bool {
-    x.local_name().eq_ignore_ascii_case(y.local_name())
+/// The key of `el`'s type in a table: its lowercase name, behind its namespace unless HTML.
+fn type_key<E: SelectorElement>(el: &E) -> Cow<'_, str> {
+    match el.namespace_uri() {
+        Some("http://www.w3.org/1999/xhtml") => crate::values::lowercase(el.local_name()),
+        ns => format!("{} {}", ns.unwrap_or_default(), crate::values::lowercase(el.local_name())).into(),
+    }
 }
 
 /// 1-based position among the siblings `keep` accepts, counted from the start (`forward`) or
 /// the end. O(siblings).
-pub(crate) fn sibling_index<E: SelectorElement>(el: E, forward: bool, keep: &dyn Fn(E) -> bool) -> i32 {
+pub fn sibling_index<E: SelectorElement>(el: E, forward: bool, keep: impl Fn(E) -> bool) -> i32 {
     let step = |e: E| if forward { e.prev_element_sibling() } else { e.next_element_sibling() };
     let mut index = 1;
     let mut cur = step(el);
@@ -149,7 +153,7 @@ impl SiblingTable {
         while let Some(s) = cur {
             let Some(k) = in_list(s) else { return false };
             child += 1;
-            let name = lower(s.local_name());
+            let name = type_key(&s);
             let ty = match self.types.get(name.as_ref()) {
                 Some(&ty) => ty,
                 None => {
@@ -181,7 +185,7 @@ impl SiblingTable {
     /// `el`'s position, or `None` when the table does not hold it under its own tag.
     fn position<E: SelectorElement>(&self, el: E, key: u64, kind: NthKind) -> Option<i32> {
         let pos = self.by_key.get(&key)?;
-        if self.types.get(lower(el.local_name()).as_ref()) != Some(&pos.ty) {
+        if self.types.get(type_key(&el).as_ref()) != Some(&pos.ty) {
             return None;
         }
         let index = match kind {
@@ -216,8 +220,8 @@ impl NthIndexCache {
             }
         }
         match kind {
-            NthKind::Child | NthKind::LastChild => sibling_index(el, kind == NthKind::Child, &|_| true),
-            NthKind::OfType | NthKind::LastOfType => sibling_index(el, kind == NthKind::OfType, &|s| same_type(s, el)),
+            NthKind::Child | NthKind::LastChild => sibling_index(el, kind == NthKind::Child, |_| true),
+            NthKind::OfType | NthKind::LastOfType => sibling_index(el, kind == NthKind::OfType, |s| same_type(s, el)),
         }
     }
 

@@ -2,20 +2,23 @@
 use super::{methods, MethodDef};
 use crate::atom::Atom;
 use crate::error::{JsException, JsResult};
-use crate::object::{ArrayIterData, IterKind, ObjectKind, PropFlags};
+use crate::object::{ArrayIterData, IterKind, ObjectKind, PropFlags, SlotValue};
 use crate::value::{JsValue, ObjId};
 use crate::vm::{JsContext, Vm};
 
 pub(super) fn install(vm: &mut Vm) {
     let identity = vm.new_native_fn("[Symbol.iterator]", 0, |_, this, _| Ok(this), false);
     vm.define_value(vm.realm.iterator_proto, Atom::SYM_ITERATOR, JsValue::from_obj(identity), PropFlags::HIDDEN);
-    let values = vm.new_native_fn("values", 0, values, false);
+    let values = vm.new_native_fn("values", 0, |cx, this, _| array_iter(cx, this, IterKind::Values), false);
     vm.realm.array_values = values;
     let key = vm.atoms.intern("values");
     vm.define_value(vm.realm.array_proto, key, JsValue::from_obj(values), PropFlags::HIDDEN);
     vm.define_value(vm.realm.array_proto, Atom::SYM_ITERATOR, JsValue::from_obj(values), PropFlags::HIDDEN);
     let proto = vm.realm.array_proto;
-    methods(vm, proto, &[("keys", 0, keys), ("entries", 0, entries)]);
+    methods(vm, proto, &[
+        ("keys", 0, |cx, this, _| array_iter(cx, this, IterKind::Keys)),
+        ("entries", 0, |cx, this, _| array_iter(cx, this, IterKind::Entries)),
+    ]);
     let chars = vm.new_native_fn("[Symbol.iterator]", 0, string_iter, false);
     vm.define_value(vm.realm.string_proto, Atom::SYM_ITERATOR, JsValue::from_obj(chars), PropFlags::HIDDEN);
     let protos: [(ObjId, &str, MethodDef); 2] = [
@@ -24,8 +27,7 @@ pub(super) fn install(vm: &mut Vm) {
     ];
     for (proto, name, next) in protos {
         methods(vm, proto, &[next]);
-        let name = vm.new_string(name);
-        vm.define_value(proto, Atom::SYM_TO_STRING_TAG, name, PropFlags(PropFlags::CONFIGURABLE));
+        vm.define_tag(proto, name);
     }
     super::iterator_helpers::install(vm);
 }
@@ -38,22 +40,8 @@ pub(crate) fn result(vm: &mut Vm, value: JsValue, done: bool) -> JsValue {
 }
 
 fn array_iter(cx: &mut JsContext<'_>, this: JsValue, kind: IterKind) -> JsResult<JsValue> {
-    let target = Some(cx.to_object(this)?);
-    let proto = cx.vm.realm.array_iter_proto;
-    let iter = ObjectKind::ArrayIterator(Box::new(ArrayIterData { target, index: 0, kind }));
-    Ok(JsValue::from_obj(cx.vm.alloc_object(Some(proto), iter)))
-}
-
-fn values(cx: &mut JsContext<'_>, this: JsValue, _: &[JsValue]) -> JsResult<JsValue> {
-    array_iter(cx, this, IterKind::Values)
-}
-
-fn keys(cx: &mut JsContext<'_>, this: JsValue, _: &[JsValue]) -> JsResult<JsValue> {
-    array_iter(cx, this, IterKind::Keys)
-}
-
-fn entries(cx: &mut JsContext<'_>, this: JsValue, _: &[JsValue]) -> JsResult<JsValue> {
-    array_iter(cx, this, IterKind::Entries)
+    let target = cx.to_object(this)?;
+    Ok(cx.vm.new_array_iterator(target, kind))
 }
 
 fn array_next(cx: &mut JsContext<'_>, this: JsValue, _: &[JsValue]) -> JsResult<JsValue> {
@@ -134,24 +122,90 @@ pub(crate) struct IteratorRecord {
 impl IteratorRecord {
     /// Returns a record rooted until the caller restores its native root mark.
     pub fn from_method(cx: &mut JsContext<'_>, value: JsValue, method: JsValue) -> JsResult<Self> {
-        let object = cx.call(method, value, &[])?;
+        // A borrowed values method also works on array-like objects. Keep
+        // the iterator itself observable to a replaced next or return.
+        let object = match cx.vm.plain_values(value, method) {
+            Some(iter) => iter,
+            None => cx.call(method, value, &[])?,
+        };
         if !object.is_object() { return Err(cx.vm.type_error("Iterator method must return an object")); }
         cx.root(object);
         let next = cx.get_v(object, Atom::NEXT)?;
         Ok(Self { object, next: cx.root(next) })
     }
 
+    // Consuming a built-in array iterator internally never exposes the
+    // {value, done} object. Check the saved method and the live array each
+    // time. A hole can run a prototype getter, so leave it to the full call.
+    fn dense_array_step(self, vm: &mut Vm) -> Option<Option<JsValue>> {
+        let next = self.next.as_obj()?;
+        let ObjectKind::NativeFn { func, .. } = vm.heap.obj(next).kind else { return None };
+        if !std::ptr::fn_addr_eq(vm.natives[func.0 as usize], array_next as crate::vm::NativeCallback)
+            || vm.fn_realm(next) != vm.current_realm
+            || vm.native_depth >= crate::vm::MAX_NATIVE_DEPTH || vm.native_stack_remaining() == 0
+        { return None; }
+        let iter = self.object.as_obj()?;
+        let ObjectKind::ArrayIterator(data) = &vm.heap.obj(iter).kind else { return None };
+        if data.kind != IterKind::Values { return None; }
+        let array = vm.heap.array(data.target?)?;
+        let value = if data.index >= array.len as usize {
+            None
+        } else {
+            Some(array.elements.get(data.index).copied().filter(|v| !v.is_hole())?)
+        };
+        let ObjectKind::ArrayIterator(data) = &mut vm.heap.obj_mut(iter).kind else { unreachable!() };
+        if value.is_some() { data.index += 1; } else { data.target = None; }
+        vm.arm_pending_safepoint();
+        Some(value)
+    }
+
     pub fn step(self, cx: &mut JsContext<'_>) -> JsResult<Option<JsValue>> {
         cx.vm.tick()?;
+        if let Some(value) = self.dense_array_step(cx.vm) { return Ok(value); }
         let item = cx.call(self.next, self.object, &[])?;
         if !item.is_object() { return Err(cx.vm.type_error("Iterator result must be an object")); }
-        let mark = cx.root_mark();
-        cx.root(item);
-        let read = cx.get_v(item, Atom::DONE).and_then(|done| {
+        cx.with_temp_roots(|cx| {
+            cx.root(item);
+            let done = cx.get_v(item, Atom::DONE)?;
             if cx.vm.truthy(done) { Ok(None) } else { cx.get_v(item, Atom::VALUE).map(Some) }
-        });
-        cx.root_reset(mark);
-        read
+        })
+    }
+}
+
+impl Vm {
+    fn new_array_iterator(&mut self, target: ObjId, kind: IterKind) -> JsValue {
+        let data = ArrayIterData { target: Some(target), index: 0, kind };
+        JsValue::from_obj(self.alloc_object(Some(self.realm.array_iter_proto), ObjectKind::ArrayIterator(Box::new(data))))
+    }
+
+    fn plain_values(&mut self, value: JsValue, method: JsValue) -> Option<JsValue> {
+        if method != JsValue::from_obj(self.realm.array_values)
+            || self.native_depth >= crate::vm::MAX_NATIVE_DEPTH || self.native_stack_remaining() == 0
+        { return None; }
+        let iter = self.new_array_iterator(value.as_obj()?, IterKind::Values);
+        self.arm_pending_safepoint();
+        Some(iter)
+    }
+
+    /// Only read data properties on the direct intrinsic prototypes. A
+    /// modified next is captured once, and return sees the real iterator.
+    pub fn plain_array_iterator(&mut self, source: JsValue) -> Option<(JsValue, JsValue)> {
+        let array = self.heap.obj(source.as_obj()?);
+        if !matches!(array.kind, ObjectKind::Array(_)) || array.proto() != Some(self.realm.array_proto)
+            || self.heap.shapes.get(array.shape()).find(Atom::SYM_ITERATOR).is_some()
+        { return None; }
+        let (SlotValue::Data(method), _) = self.get_own(self.realm.array_proto, Atom::SYM_ITERATOR)? else { return None };
+        let (SlotValue::Data(next), _) = self.get_own(self.realm.array_iter_proto, Atom::NEXT)? else { return None };
+        Some((self.plain_values(source, method)?, next))
+    }
+
+    /// A native loop can step the same saved iterator as the interpreter.
+    /// No tick or iterator mutation is committed on a miss.
+    pub fn jit_iterator_next(&mut self, object: JsValue, next: JsValue, fuel: &mut u64) -> Option<Option<JsValue>> {
+        if *fuel == 0 || self.atoms.unbilled_bytes != 0 || self.tick_heap_exceeded() { return None; }
+        let value = IteratorRecord { object, next }.dense_array_step(self)?;
+        *fuel -= 1;
+        Some(value)
     }
 }
 
@@ -167,19 +221,36 @@ pub(crate) fn close(cx: &mut JsContext<'_>, iter: JsValue, throwing: bool) -> Js
     }
 }
 
+impl JsContext<'_> {
+    /// Every value `value[Symbol.iterator]()` yields (WebIDL "creating a
+    /// sequence from an iterable"), or `None` when `value` is not an object
+    /// with that method. The values stay rooted until the calling native
+    /// returns.
+    pub fn iterable_to_list(&mut self, value: JsValue) -> JsResult<Option<Vec<JsValue>>> {
+        if !value.is_object() { return Ok(None); }
+        let method = self.get_v(value, Atom::SYM_ITERATOR)?;
+        if method.is_nullish() { return Ok(None); }
+        let iter = IteratorRecord::from_method(self, value, method)?;
+        let mut list = Vec::new();
+        while let Some(item) = iter.step(self)? {
+            list.push(self.root(item));
+        }
+        Ok(Some(list))
+    }
+}
+
 pub(crate) fn consume(
     cx: &mut JsContext<'_>, value: JsValue, method: JsValue,
     mut visit: impl FnMut(&mut JsContext<'_>, JsValue, usize) -> JsResult<()>,
 ) -> JsResult<()> {
-    let mark = cx.root_mark();
-    let consumed = (|| {
+    cx.with_temp_roots(|cx| {
         let iter = IteratorRecord::from_method(cx, value, method)?;
         let mut i = 0;
         while let Some(value) = iter.step(cx)? {
-            let value_mark = cx.root_mark();
-            cx.root(value);
-            let visited = visit(cx, value, i);
-            cx.root_reset(value_mark);
+            let visited = cx.with_temp_roots(|cx| {
+                cx.root(value);
+                visit(cx, value, i)
+            });
             if let Err(JsException::Thrown(error)) = visited {
                 cx.root(error);
                 close(cx, iter.object, true)?;
@@ -188,7 +259,5 @@ pub(crate) fn consume(
             i += 1;
         }
         Ok(())
-    })();
-    cx.root_reset(mark);
-    consumed
+    })
 }

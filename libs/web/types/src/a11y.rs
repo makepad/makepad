@@ -374,6 +374,20 @@ pub struct WebA11ySnapshot {
     pub security_notices: Vec<AiSecurityNotice>,
 }
 
+/// Which part of a page the operating system's assistive technology gets at once. What the
+/// viewport shows, the focus and `around` are always in it, with their ancestors, whatever
+/// `max_nodes` says; the rest of the room goes to their neighbours in document order.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct WebA11yWindow {
+    /// The `stable_key` of the node to centre on; `None` follows the viewport.
+    pub around: Option<u64>,
+    pub max_nodes: usize,
+}
+
+impl Default for WebA11yWindow {
+    fn default() -> Self { Self { around: None, max_nodes: 4096 } }
+}
+
 /// Incremental semantic diff between `base_snapshot_id` and `snapshot_id`.
 #[derive(Clone, Debug, PartialEq)]
 pub struct WebA11yNodeDelta {
@@ -411,12 +425,15 @@ pub struct WebA11yDiff {
     pub full_snapshot: Option<WebA11ySnapshot>,
 }
 
-/// How an AI action targets a DOM element.
+/// How an action targets a DOM element.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum AiLocator {
     Ref { ref_id: WebA11yRef, snapshot_id: Option<u64> },
     Css { selector: String, nth: usize },
     Aria { role: Option<WebA11yRole>, name: Option<String>, name_contains: Option<String>, nth: usize },
+    /// A node of an OS snapshot, good while the DOM is the one it was taken of. Only the host
+    /// makes one, for assistive technology; it is never granted to an AI.
+    Part { stable_key: u64, doc_id: u64, dom_generation: u64 },
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -439,6 +456,53 @@ pub enum AiBrowserAction {
     ScrollBy { target: Option<AiLocator>, dx: f32, dy: f32 },
 }
 
+impl AiBrowserAction {
+    /// The element the action names; `None` acts on the focus or the viewport.
+    pub fn locator(&self) -> Option<&AiLocator> {
+        match self {
+            Self::Click { target, .. } | Self::DoubleClick { target } | Self::Hover { target } | Self::Focus { target }
+            | Self::ClearAndFill { target, .. } | Self::SelectOption { target, .. } | Self::SetChecked { target, .. }
+            | Self::SetRangeValue { target, .. } | Self::ScrollIntoView { target, .. } => Some(target),
+            Self::TypeText { target, .. } | Self::PressKey { target, .. } | Self::ScrollBy { target, .. } => target.as_ref(),
+        }
+    }
+}
+
+/// The tab an action was authorized in: the profile's context and the tab's own placement.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AiGrantScope {
+    pub context_id: u128,
+    pub tab_id: u64,
+}
+
+/// The control an action was authorized for, as it was then.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AiGrantTarget {
+    /// The document node of the frame the control is in.
+    pub frame_id: u32,
+    pub node: u32,
+    pub node_gen: u32,
+    pub role: WebA11yRole,
+    pub name: String,
+    /// Where a link, a submit button or the option to pick leads: an address, or the option.
+    pub leads_to: String,
+    /// A password field.
+    pub protected: bool,
+}
+
+/// One authorized action, bound to the tab, the document and the control the host showed the
+/// person. The page resolves the action's locator again right before it acts, and anything but
+/// the same control in the same document at the same address is refused.
+#[derive(Clone, Debug, PartialEq)]
+pub struct AiActionGrant {
+    pub scope: AiGrantScope,
+    pub doc_incarnation: u64,
+    pub url: String,
+    pub action: AiBrowserAction,
+    /// `None` for an action on the viewport.
+    pub target: Option<AiGrantTarget>,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum AiActionError {
     StaleElementRef { ref_id: String, reason: String, snapshot_generation: u64, current_generation: u64 },
@@ -452,6 +516,8 @@ pub enum AiActionError {
     PermissionRequiresHuman { kind: AiPermissionKind, origin: String },
     NavigationDisallowed { url: String, reason: String },
     UnsupportedEngine { detail: String },
+    /// The action would reach something other than what was authorized.
+    NotAuthorized { detail: String },
 }
 
 impl fmt::Display for AiActionError {
@@ -472,6 +538,7 @@ impl fmt::Display for AiActionError {
             Self::PermissionRequiresHuman { kind, origin } => write!(f, "permission '{kind}' for {origin} requires human interaction"),
             Self::NavigationDisallowed { url, reason } => write!(f, "navigation disallowed for {url}: {reason}"),
             Self::UnsupportedEngine { detail } => write!(f, "unsupported engine: {detail}"),
+            Self::NotAuthorized { detail } => write!(f, "action not authorized: {detail}"),
         }
     }
 }

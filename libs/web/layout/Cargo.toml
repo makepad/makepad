@@ -6,5 +6,7 @@ description = "Pure-Rust CSS BFC, IFC, Flexbox, Table, Grid, and positioned layo
 license = "MIT OR Apache-2.0"
 
 [dependencies]
+makepad-svg = { path = "../../svg" }
 makepad-web-types = { path = "../types" }
 makepad-web-css = { path = "../css" }
+unicode-properties = { path = "../../unicode/unicode-properties" }

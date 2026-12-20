@@ -201,6 +201,7 @@ pub(crate) fn is_forced_break_char(c: char) -> bool {
 /// Indic vowel signs/viramas, variation selectors, Fitzpatrick skin-tone modifiers,
 /// keycap enclosing mark, emoji tag characters).
 pub(crate) fn is_grapheme_extend(c: char) -> bool {
+    if c < '\u{300}' { return false; }
     if crate::text_transform::is_combining_mark(c) {
         return true;
     }
@@ -274,7 +275,15 @@ pub(crate) fn grapheme_indices(text: &str) -> impl Iterator<Item = (usize, &str)
 
 /// Next UTF-8 byte boundary after one UAX #29 Extended Grapheme Cluster starting at `start`.
 pub(crate) fn next_grapheme_end(text: &str, start: usize) -> usize {
-    let mut it = text[start..].char_indices().peekable();
+    let tail = &text[start..];
+    // CR-LF is the only ASCII pair that joins. A non-ASCII successor
+    // may still extend an ASCII base (e.g. a combining accent or keycap).
+    if let [a, b, ..] = tail.as_bytes() {
+        if a.is_ascii() && b.is_ascii() {
+            return start + if *a == b'\r' && *b == b'\n' { 2 } else { 1 };
+        }
+    }
+    let mut it = tail.char_indices().peekable();
     let Some((_, first)) = it.next() else { return text.len() };
     let mut end = start + first.len_utf8();
     // UAX #29 GB3 (CR × LF) and GB4 ((Control | CR | LF) ÷).
@@ -289,6 +298,8 @@ pub(crate) fn next_grapheme_end(text: &str, start: usize) -> usize {
     }
     let mut prev = first;
     let in_ext_pict = is_extended_pictographic(first);
+    // GB9c: a consonant, a virama and a consonant form one conjunct cluster.
+    let (mut consonant, mut linked) = (is_indic_consonant(first), false);
     if is_regional_indicator(first) {
         if let Some(&(rel, ch)) = it.peek() {
             if is_regional_indicator(ch) {
@@ -312,16 +323,35 @@ pub(crate) fn next_grapheme_end(text: &str, start: usize) -> usize {
         } else if (is_hangul_lvt(prev) || is_hangul_t(prev)) && is_hangul_t(ch) {
             true
         } else {
-            false
+            linked && is_indic_consonant(ch)
         };
         if !join {
             break;
+        }
+        if consonant && matches!(ch, '\u{94D}' | '\u{9CD}' | '\u{ACD}' | '\u{B4D}' | '\u{C4D}' | '\u{D4D}') {
+            linked = true;
+        } else if is_indic_consonant(ch) {
+            (consonant, linked) = (true, false);
         }
         end = start + rel + ch.len_utf8();
         prev = ch;
         it.next();
     }
     end
+}
+
+/// `Indic_Conjunct_Break=Consonant`: Devanagari, Bengali, Gujarati, Oriya,
+/// Telugu and Malayalam consonants.
+fn is_indic_consonant(c: char) -> bool {
+    matches!(
+        c as u32,
+        0x0915..=0x0939 | 0x0958..=0x095F | 0x0978..=0x097F
+            | 0x0995..=0x09A8 | 0x09AA..=0x09B0 | 0x09B2 | 0x09B6..=0x09B9 | 0x09DC..=0x09DD | 0x09DF | 0x09F0..=0x09F1
+            | 0x0A95..=0x0AA8 | 0x0AAA..=0x0AB0 | 0x0AB2..=0x0AB3 | 0x0AB5..=0x0AB9 | 0x0AF9
+            | 0x0B15..=0x0B28 | 0x0B2A..=0x0B30 | 0x0B32..=0x0B33 | 0x0B35..=0x0B39 | 0x0B5C..=0x0B5D | 0x0B5F | 0x0B71
+            | 0x0C15..=0x0C28 | 0x0C2A..=0x0C39 | 0x0C58..=0x0C5A
+            | 0x0D15..=0x0D3A
+    )
 }
 
 /// OP, PR and the opening quotation marks.
@@ -404,6 +434,12 @@ pub(crate) fn break_class_opts(ch: char, sa_fallback: bool) -> BreakClass {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn graphemes_at_ascii_boundaries() {
+        let clusters: Vec<_> = grapheme_indices("ab\r\ne\u{300}1\u{fe0f}\u{20e3}x").map(|(_, s)| s).collect();
+        assert_eq!(clusters, ["a", "b", "\r\n", "e\u{300}", "1\u{fe0f}\u{20e3}", "x"]);
+    }
 
     #[test]
     fn classes_give_the_uax14_breaks_between_two_characters() {

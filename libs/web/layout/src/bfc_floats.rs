@@ -4,9 +4,10 @@
 //! bottom, collapsing adjoining vertical margins and resolving clearance against the
 //! floats of the block formatting context (CSS 2.1 §8.3.1, §9.5).
 
+use crate::align_util::BlockJustify;
 use crate::bfc::{
-    beside_floats, box_edges, independent_box, layout_box_in_bfc, place_inline_float, Constraint, Ctx, FloatContext,
-    Inner, WidthMode, EPS,
+    beside_floats, box_edges, clamp, independent_box, layout_box_in_bfc, min_max, place_inline_float, Constraint, Ctx,
+    FloatContext, Inner, WidthMode, EPS,
 };
 use crate::box_tree::{BoxKind, BoxNode};
 use crate::paintable::{AbsPending, Collapse};
@@ -15,40 +16,81 @@ use makepad_web_types::Point;
 
 /// Lays out the block-level children of a block container, top to bottom,
 /// collapsing adjoining vertical margins.
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn layout_block_children_in_bfc<'a>(
-    ctx: &mut Ctx,
-    b: &'a BoxNode<'a>,
-    content_w: f32,
-    definite_h: Option<f32>,
-    collapse_top: bool,
-    include_bottom_margin: bool,
-    mt_base: (f32, Collapse, usize),
-    floats: &mut FloatContext,
-    origin: Point,
-    parent_is_bfc: bool,
-) -> Inner<'a> {
-    layout_children(ctx, b, &b.children, crate::margin_trim::block_trim(b), content_w, definite_h,
-        collapse_top, include_bottom_margin, mt_base, floats, origin, parent_is_bfc)
-}
-
 /// A column row contains the in-flow siblings between consecutive spanners.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn layout_children<'a>(
     ctx: &mut Ctx, b: &'a BoxNode<'a>, children: &'a [BoxNode<'a>], trim: crate::margin_trim::BlockTrim,
-    content_w: f32, definite_h: Option<f32>, collapse_top: bool, include_bottom_margin: bool,
+    content_w: f32, definite_h: Option<f32>, percent_quirk: Option<f32>, collapse_top: bool, include_bottom_margin: bool,
     mt_base: (f32, Collapse, usize), floats: &mut FloatContext, origin: Point, parent_is_bfc: bool,
 ) -> Inner<'a> {
-    let mut inner = Inner::empty();
-    let mut y = 0.0f32;
-    // The margins waiting between the content placed so far and what follows.
-    let mut pending = Collapse::default();
-    let mut pending_has_clearance = false;
-    // Nothing is placed yet: what comes still adjoins the top edge.
-    let mut at_top = true;
-    // Index of first float placed while adjoining the current margin group (`at_top` or between collapsed siblings).
-    let mut group_float_start = mt_base.2;
-    for child in children {
+    let mut flow = Flow {
+        b, children, trim, content_w, definite_h, percent_quirk, collapse_top, include_bottom_margin, mt_base,
+        origin, parent_is_bfc, inner: Inner::empty(), y: 0., pending: Collapse::default(),
+        pending_has_clearance: false, at_top: true, group_float_start: mt_base.2,
+    };
+    let mut stack = Vec::new();
+    let mut outer_floats = Vec::new();
+    let mut returned = None;
+    loop {
+        match advance(ctx, flow, floats, returned) {
+            Advance::Descend(parent, block) => {
+                if block.independent { outer_floats.push(std::mem::take(floats)); }
+                flow = Flow {
+                    b: block.b, children: &block.b.children, trim: crate::margin_trim::block_trim(block.b),
+                    content_w: block.content_w, definite_h: block.child_cb_h, percent_quirk: block.percent_quirk,
+                    collapse_top: block.collapse_top, include_bottom_margin: block.include_bottom_margin,
+                    mt_base: block.block_mt_base, origin: block.bfc_origin, parent_is_bfc: block.independent,
+                    inner: Inner::empty(), y: 0., pending: Collapse::default(), pending_has_clearance: false,
+                    at_top: true, group_float_start: block.block_mt_base.2,
+                };
+                stack.push((parent, block));
+                returned = None;
+            }
+            Advance::Done(inner) => {
+                let Some((parent, block)) = stack.pop() else { return inner };
+                let independent = block.independent;
+                returned = Some(crate::bfc::resume_box(ctx, block, floats, inner));
+                if independent { *floats = outer_floats.pop().unwrap(); }
+                flow = parent;
+            }
+        }
+    }
+}
+
+struct Flow<'a> {
+    b: &'a BoxNode<'a>,
+    children: &'a [BoxNode<'a>],
+    trim: crate::margin_trim::BlockTrim,
+    content_w: f32,
+    definite_h: Option<f32>,
+    percent_quirk: Option<f32>,
+    collapse_top: bool,
+    include_bottom_margin: bool,
+    mt_base: (f32, Collapse, usize),
+    origin: Point,
+    parent_is_bfc: bool,
+    inner: Inner<'a>,
+    y: f32,
+    /// Margins between the content placed so far and what follows.
+    pending: Collapse,
+    pending_has_clearance: bool,
+    /// Everything so far still adjoins the top edge.
+    at_top: bool,
+    /// First float placed while adjoining the current margin group.
+    group_float_start: usize,
+}
+
+enum Advance<'a> {
+    Descend(Flow<'a>, crate::bfc::Block<'a>),
+    Done(Inner<'a>),
+}
+
+fn advance<'a>(ctx: &mut Ctx, flow: Flow<'a>, floats: &mut FloatContext,
+    mut returned: Option<crate::paintable::Frag<'a>>) -> Advance<'a> {
+    let Flow { b, children, trim, content_w, definite_h, percent_quirk, collapse_top, include_bottom_margin,
+        mt_base, origin, parent_is_bfc, mut inner, mut y, mut pending, mut pending_has_clearance, mut at_top,
+        mut group_float_start } = flow;
+    for (index, child) in children.iter().enumerate() {
         if child.is_out_of_flow() {
             let rtl = b.style.inherited.direction == Direction::Rtl;
             let sy = y + pending.value();
@@ -83,7 +125,9 @@ pub(crate) fn layout_children<'a>(
         }
         child.stretch_adjoin.set(crate::sizing_l4::adjoin_bits(collapse_top, include_bottom_margin));
         let clr = child.style.box_style.clear;
-        let raw_clear_bfc = floats.clear_y(clr);
+        // A resumed child started with an empty shelf. Its own floats
+        // participate in subsequent siblings, never in its own clearance.
+        let raw_clear_bfc = if returned.is_some() { f32::NEG_INFINITY } else { floats.clear_y(clr) };
         let raw_edge = box_edges(&child.style, content_w);
         let edge = crate::margin_trim::trim_edge(raw_edge, trim, at_top);
         let mut top_margin = if at_top && collapse_top { 0.0 } else { pending.join(Collapse::of(edge.margin.top)).value() };
@@ -110,8 +154,26 @@ pub(crate) fn layout_children<'a>(
             f32::NEG_INFINITY
         };
         let mut top = (y + top_margin).max(clear_y);
+        let justify = crate::align_util::block_justify_self(child, b);
+        let width = match justify {
+            BlockJustify::Align(..) => WidthMode::FitContent,
+            // An explicit `stretch` fills the line with an orthogonal flow too.
+            BlockJustify::Stretch if child.style.inherited.writing_mode().is_vertical()
+                && child.style.box_style.width.is_auto() && !edge.auto[1] && !edge.auto[3]
+                && !matches!(child.kind, BoxKind::Replaced(_) | BoxKind::Table) => {
+                let (cs, pb) = (&child.style.box_style, edge.pb_width());
+                let (lo, hi) = min_max(&cs.limits.min_width, &cs.limits.max_width, Some(content_w), pb, cs.limits.box_sizing);
+                WidthMode::Forced(clamp(content_w - edge.margin.horizontal() - pb, lo, hi) + pb)
+            }
+            _ => WidthMode::Stretch,
+        };
+        let cb_height = definite_h.or_else(|| percent_quirk.filter(|_| {
+            let style = &child.style.box_style;
+            child.height_quirk || style.height.has_percent()
+                || style.limits.min_height.has_percent() || style.limits.max_height.has_percent()
+        }));
         let c = Constraint {
-            cb_width: content_w, cb_height: definite_h, width: WidthMode::Stretch,
+            cb_width: content_w, cb_height, width,
             forced_height: None, independent: false,
         };
         let (x, mut f) = if (independent_box(child) || matches!(child.kind, BoxKind::Replaced(_))) && !floats.shelves.is_empty() {
@@ -130,8 +192,30 @@ pub(crate) fn layout_children<'a>(
                 && edge.border.top == 0.0 && edge.padding.top == 0.0;
             let adjoining = check_child_mt && !(at_top && collapse_top);
             let recheck_clear = check_child_mt && at_top && collapse_top && raw_clear_bfc.is_finite();
-            let previous = ((adjoining || recheck_clear) && !floats.shelves.is_empty()).then(|| floats.clone());
-            let mut frag = layout_box_in_bfc(ctx, child, &c, floats, at, edge, false, false, child_mt_base);
+            let previous = (returned.is_none() && (adjoining || recheck_clear)
+                && (!floats.shelves.is_empty() || !floats.exclusions.is_empty())).then(|| floats.clone());
+            let mut frag = if let Some(frag) = returned.take() {
+                frag
+            } else if !child.children.is_empty() && matches!(child.kind, BoxKind::Block)
+                && !child.inline_content && !child.style.inherited.writing_mode().is_vertical()
+                && child.worklet.is_none() && child.marker.is_none() && !child.has_exclusions
+                && !child.style.box_style.ext.as_ref().is_some_and(|e| e.marker_picture.is_some())
+                && floats.shelves.is_empty() && floats.exclusions.is_empty()
+            {
+                match crate::bfc::start_box(ctx, child, &c, floats, at, edge, Default::default(), child_mt_base, true) {
+                    crate::bfc::Step::Ready(frag) => frag,
+                    crate::bfc::Step::Descend(block) => {
+                        let parent = Flow {
+                            b, children: &children[index..], trim, content_w, definite_h, percent_quirk, collapse_top,
+                            include_bottom_margin, mt_base, origin, parent_is_bfc, inner, y, pending,
+                            pending_has_clearance, at_top, group_float_start,
+                        };
+                        return Advance::Descend(parent, block);
+                    }
+                }
+            } else {
+                layout_box_in_bfc(ctx, child, &c, floats, at, edge, false, false, child_mt_base)
+            };
             if adjoining || recheck_clear {
                 let adjoining_float_bottom = if at_top && collapse_top {
                     floats.clear_y_from(clr, group_float_start)
@@ -170,12 +254,22 @@ pub(crate) fn layout_children<'a>(
                 }
             }
             let free = content_w - frag.size.width - edge.margin.horizontal();
-            if b.style.inherited.direction == Direction::Rtl && !(free > 0.0 && (edge.auto[1] || edge.auto[3])) {
+            if let BlockJustify::Align(factor, safe) = justify {
+                frag.margin.left = edge.margin.left + crate::align_util::block_justify_offset(free, edge.auto[3], edge.auto[1], factor, safe);
+                frag.margin.right = content_w - frag.size.width - frag.margin.left;
+            } else if b.style.inherited.direction == Direction::Rtl && !(free > 0.0 && (edge.auto[1] || edge.auto[3])) {
                 frag.margin.left = content_w - frag.size.width - edge.margin.right;
                 frag.margin.right = edge.margin.right;
             }
             (frag.margin.left, frag)
         };
+        if let Some((start, end)) = child.style.box_style.block_step_margins(f.size.height, f.margin.top, f.margin.bottom) {
+            f.margin.top = start;
+            f.margin.bottom = end;
+            f.mt = Collapse::of(start);
+            f.mb = Collapse::of(end);
+            f.collapse_through = false;
+        }
         crate::margin_trim::trim_frag(&mut f, trim, at_top, raw_edge.margin.top);
         // Clearance (CSS 2.1 §9.5.2) separates the child's margins from
         // what comes before; if it collapses through itself, its margins still
@@ -236,7 +330,8 @@ pub(crate) fn layout_children<'a>(
         if inner.first_baseline.is_none() {
             inner.first_baseline = f.first_baseline.map(|v| v + y);
         }
-        if f.style.box_style.is_scroll_container() && matches!(child.kind, BoxKind::Block | BoxKind::Fieldset) {
+        let bs = &f.style.box_style;
+        if bs.is_scroll_container() && !bs.has_layout_containment() && matches!(child.kind, BoxKind::Block | BoxKind::Fieldset) {
             inner.last_baseline = Some(y + f.size.height + f.margin.bottom);
         } else if let Some(v) = f.last_baseline {
             inner.last_baseline = Some(v + y);
@@ -260,5 +355,5 @@ pub(crate) fn layout_children<'a>(
     inner.mb_has_clearance = false;
     inner.height = y.max(0.0);
     inner.collapse_through = at_top;
-    inner
+    Advance::Done(inner)
 }

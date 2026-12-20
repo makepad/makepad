@@ -6,7 +6,7 @@ use super::{
     crypto::{initial_keys, PacketKeys},
     invalid,
     params::TransportParams,
-    recovery::{Recovery, MTU},
+    recovery::Recovery,
     streams::Streams,
     tls::Tls,
     wire::{self, Frame, Header, Kind},
@@ -14,8 +14,61 @@ use super::{
 };
 use std::collections::VecDeque;
 
+/// Chromium's datagram size until path MTU discovery, which this client does not do.
+const CHROMIUM_DATAGRAM: usize = 1250;
+
+/// A random number below `n`.
+fn below(n: usize) -> Result<usize> {
+    let mut draw = [0; 4];
+    makepad_network::os_random(&mut draw)?;
+    Ok(u32::from_ne_bytes(draw) as usize % n)
+}
+
+/// Chromium's layout of its first ClientHello, at offset zero, over two datagrams: the ends of
+/// the message in one and its middle in the other, cut up, mixed with PINGs and out of order.
+fn scatter(message: &[u8]) -> Result<Vec<Frame>> {
+    let half = message.len().div_ceil(2);
+    let head = 64 + below(32)?;
+    let tail = message.len() - (half - head);
+    let mut frames = Vec::new();
+    for parts in [&[(0, head), (tail, message.len())][..], &[(head, tail)]] {
+        let start = frames.len();
+        for &(from, to) in parts {
+            let mut cuts = vec![from, to];
+            for _ in 0..2 + below(3)? { cuts.push(from + below(to - from)?); }
+            cuts.sort_unstable();
+            cuts.dedup();
+            frames.extend(cuts.windows(2).map(|cut| {
+                Frame::Crypto { offset: cut[0] as u64, data: message[cut[0]..cut[1]].to_vec() }
+            }));
+        }
+        for _ in 0..3 + below(8)? { frames.push(Frame::Ping); }
+        for i in (start + 1..frames.len()).rev() { frames.swap(i, start + below(i - start + 1)?); }
+    }
+    Ok(frames)
+}
+
+/// Pads `plain` to `size` bytes between its frames, which end at `ends`.
+fn spread_padding(plain: &[u8], ends: &[usize], size: usize) -> Result<Vec<u8>> {
+    let room = size - plain.len();
+    let mut cuts = [0, below(room + 1)?, below(room + 1)?, room];
+    cuts.sort_unstable();
+    let mut runs = vec![0; ends.len() + 1];
+    for cut in cuts.windows(2) { runs[below(ends.len() + 1)?] += cut[1] - cut[0]; }
+    let mut out = vec![0; runs[0]];
+    let mut start = 0;
+    for (&end, run) in ends.iter().zip(&runs[1..]) {
+        out.extend_from_slice(&plain[start..end]);
+        out.resize(out.len() + run, 0);
+        start = end;
+    }
+    Ok(out)
+}
+
 pub struct Connection {
     server: bool,
+    /// A client that has the shape of Chromium's on the wire.
+    chromium: bool,
     original: Vec<u8>,
     local_id: Vec<u8>,
     ids: super::ids::Ids,
@@ -53,10 +106,14 @@ impl Connection {
 
     pub fn client(cfg: TlsClientConfig, params: TransportParams) -> Result<Self> {
         let mut odcid = vec![0; 8];
-        let mut scid = vec![0; 8];
         makepad_network::os_random(&mut odcid)?;
-        makepad_network::os_random(&mut scid)?;
-        let tls = Tls::client(cfg, params.encode(&scid, None, None)?)?;
+        let mut scid = Vec::new();
+        if cfg.hello_profile != makepad_os_net::tls13::TlsHelloProfile::Chromium {
+            scid.resize(8, 0);
+            makepad_network::os_random(&mut scid)?;
+        }
+        let encoded = params.encode_client(&scid, cfg.hello_profile)?;
+        let tls = Tls::client(cfg, encoded)?;
         Ok(Self::new(false, odcid.clone(), scid, odcid, params, tls))
     }
     /// Accept an Initial datagram on a new path. Its payload is processed by receive.
@@ -90,7 +147,7 @@ impl Connection {
         let mut scid = vec![0; 8];
         makepad_network::os_random(&mut scid)?;
         let tls =
-            Tls::server(cfg, params.encode(&scid, Some(original.unwrap_or(h.dcid)), original.map(|_| h.dcid))?)?;
+            Tls::server(cfg, params.encode_server(&scid, original.unwrap_or(h.dcid), original.map(|_| h.dcid))?)?;
         let mut c = Self::new(true, h.dcid.to_vec(), scid, h.scid.to_vec(), params, tls);
         if let Some(id) = original {
             c.original = id.to_vec();
@@ -110,8 +167,10 @@ impl Connection {
         let (c, s) = initial_keys(&original);
         let mut spaces: [Space; 3] = Default::default();
         spaces[0].keys = Some(if server { (s, c) } else { (c, s) });
+        let chromium = tls.chromium();
         let mut conn = Self {
             server,
+            chromium,
             original,
             ids: super::ids::Ids::new(local_id.clone(), remote_id),
             retry_id: None,
@@ -123,7 +182,7 @@ impl Connection {
             spaces,
             tls,
             streams: Streams::new(server, p),
-            recovery: Default::default(),
+            recovery: if chromium { Recovery::new(CHROMIUM_DATAGRAM, 1) } else { Recovery::default() },
             events: Default::default(),
             datagrams: Default::default(),
             confirmed: false,
@@ -150,10 +209,19 @@ impl Connection {
             self.spaces[i].keys = Some((tx, rx));
         }
         for (i, msg) in self.tls.writes.drain(..) {
-            if !self.server && i == 0 && !self.server_id_known {
+            let first = !self.server && i == 0 && !self.server_id_known;
+            if first {
                 self.client_hello.extend(&msg);
             }
             let s = &mut self.spaces[i];
+            // Beyond this each half might not fit its datagram, and the plain chunks do.
+            if self.chromium && first && (1024..2300).contains(&msg.len()) {
+                if let Ok(frames) = scatter(&msg) {
+                    s.pending.extend(frames);
+                    s.tx_offset += msg.len() as u64;
+                    continue;
+                }
+            }
             let chunk = if !self.server && i == 0 { self.initial_chunk } else { 1024 };
             for data in msg.chunks(chunk) {
                 s.pending.push_back(Frame::Crypto { offset: s.tx_offset, data: data.to_vec() });
@@ -168,6 +236,12 @@ impl Connection {
     }
     pub fn recovery(&self) -> &Recovery {
         &self.recovery
+    }
+    /// After exhausting transmit, wait for input, application work or this deadline.
+    pub(crate) fn next_deadline(&self, now: u64) -> Option<u64> {
+        let pending = self.spaces.iter().any(|s| s.keys.is_some() && !s.pending.is_empty())
+            || self.connected() && (!self.datagrams.is_empty() || self.streams.has_pending());
+        self.recovery.next_deadline(now, pending)
     }
     pub fn is_server(&self) -> bool {
         self.server
@@ -239,7 +313,7 @@ impl Connection {
         let mut len = Vec::new();
         wire::put(&mut len, data.len() as u64)?;
         let n = 1 + len.len() + data.len();
-        if n as u64 > self.streams.peer.datagram_size || n + 1 + self.ids.current_peer.len() + 4 + 16 > MTU {
+        if n as u64 > self.streams.peer.datagram_size || n + 1 + self.ids.current_peer.len() + 4 + 16 > self.recovery.datagram {
             return Err(invalid("datagram exceeds peer or path limit"));
         }
         self.datagrams.push_back(data.to_vec());
@@ -425,8 +499,9 @@ impl Connection {
         Ok(())
     }
     fn initial_chunk_for(&self, dcid: &[u8], token: &[u8]) -> Result<usize> {
-        let header = wire::header(Kind::Initial, dcid, &self.local_id, token, 0, 4, MTU, false)?;
-        MTU.checked_sub(header.len() + 16 + 17)
+        let mtu = self.recovery.datagram;
+        let header = wire::header(Kind::Initial, dcid, &self.local_id, token, 0, 4, mtu, false)?;
+        mtu.checked_sub(header.len() + 16 + 17)
             .filter(|n| *n > 0)
             .map(|n| n.min(1024))
             .ok_or_else(|| invalid("Retry token does not fit an Initial"))
@@ -461,6 +536,9 @@ impl Connection {
     }
     pub fn issue_connection_id(&mut self) -> Result<()> {
         self.ready()?;
+        if self.local_id.is_empty() {
+            return Err(invalid("cannot issue a connection ID on a zero-length CID path"));
+        }
         let f = self.ids.issue(self.streams.peer.active_cid_limit, self.local_id.len())?;
         self.spaces[2].pending.push_back(f);
         Ok(())
@@ -468,13 +546,13 @@ impl Connection {
     /// Queue an application CONNECTION_CLOSE for the next transmit call.
     pub fn close(&mut self, code: u64, reason: &[u8]) -> Result<()> {
         self.ready()?;
-        if reason.len() > MTU {
+        if reason.len() > self.recovery.datagram {
             return Err(invalid("close reason too long"));
         }
         let f = Frame::Close { code, frame: None, reason: reason.to_vec() };
         let mut bytes = Vec::new();
         f.encode(&mut bytes)?;
-        if bytes.len() + 1 + self.ids.current_peer.len() + 4 + 16 > MTU {
+        if bytes.len() + 1 + self.ids.current_peer.len() + 4 + 16 > self.recovery.datagram {
             return Err(invalid("close reason too long"));
         }
         self.close_frame = Some((2, f));
@@ -544,12 +622,20 @@ impl Connection {
                 }
             }
             Stream { id, offset, fin, data } => {
-                if let Some(e) = self.streams.receive(id, offset, &data, fin, None)? {
-                    self.events.push_back(e);
+                if let Some(e) = self.streams.receive(id, offset, data, fin, None)? {
+                    // A read batch can include many packets for the same
+                    // byte stream. Join only adjacent, still undelivered data.
+                    match (self.events.back_mut(), e) {
+                        (Some(Event::Stream { id: last, data: buf, fin: done }), Event::Stream { id, data, fin }) if *last == id => {
+                            buf.extend(data);
+                            *done = fin;
+                        }
+                        (_, event) => self.events.push_back(event),
+                    }
                 }
             }
             ResetStream { id, code, size } => {
-                if let Some(e) = self.streams.receive(id, size, &[], true, Some(code))? {
+                if let Some(e) = self.streams.receive(id, size, Vec::new(), true, Some(code))? {
                     self.events.push_back(e);
                 }
             }
@@ -615,34 +701,30 @@ impl Connection {
         }
         Ok(())
     }
+    // MTU accounting and final encoding use the same packet space and connection IDs.
+    fn tx_header(&self, space: usize, pn: u64, pn_len: usize, sealed_len: usize, phase: bool) -> Result<Vec<u8>> {
+        let kind = [Kind::Initial, Kind::Handshake, Kind::OneRtt][space];
+        let token = if space == 0 && !self.server { self.retry_token.as_slice() } else { &[] };
+        wire::header(kind, &self.ids.current_peer, &self.local_id, token, pn, pn_len, sealed_len, phase)
+    }
+
     /// Emit one UDP datagram. Call repeatedly until None, then on input or timer ticks.
     pub fn transmit(&mut self, now: u64) -> Result<Option<Vec<u8>>> {
+        let mtu = self.recovery.datagram;
         if (self.closed && self.close_frame.is_none())
-            || !self.validated && self.transmitted.saturating_add(MTU as u64) > self.received.saturating_mul(3)
+            || !self.validated && self.transmitted.saturating_add(mtu as u64) > self.received.saturating_mul(3)
         {
             return Ok(None);
         }
         if let Some((i, close)) = self.close_frame.take() {
-            let kind = [Kind::Initial, Kind::Handshake, Kind::OneRtt][i];
             let pn = self.recovery.number(i);
-            let token = if i == 0 && !self.server { self.retry_token.as_slice() } else { &[] };
             let mut plain = Vec::new();
             close.encode(&mut plain)?;
             if i == 0 && !self.server {
-                let len =
-                    wire::header(kind, &self.ids.current_peer, &self.local_id, token, pn, 4, MTU, false)?.len();
-                plain.resize(MTU - len - 16, 0);
+                let len = self.tx_header(i, pn, 4, mtu, false)?.len();
+                plain.resize(mtu - len - 16, 0);
             }
-            let h = wire::header(
-                kind,
-                &self.ids.current_peer,
-                &self.local_id,
-                token,
-                pn,
-                4,
-                plain.len() + 16,
-                self.tx_phase,
-            )?;
+            let h = self.tx_header(i, pn, 4, plain.len() + 16, self.tx_phase)?;
             return self.spaces[i].keys.as_ref().unwrap().0.seal(h, pn, &plain).map(Some);
         }
         // At this path MTU, 2^23 packets/key is conservative for AES-GCM.
@@ -665,17 +747,18 @@ impl Connection {
                 continue;
             }
             let can = self.recovery.available(now) || self.probe == Some(i);
-            let kind = [Kind::Initial, Kind::Handshake, Kind::OneRtt][i];
             let pn = self.recovery.number(i);
-            let token = if i == 0 && !self.server { self.retry_token.as_slice() } else { &[] };
-            let header_len =
-                wire::header(kind, &self.ids.current_peer, &self.local_id, token, pn, 4, MTU, false)?.len();
-            let budget = MTU - header_len - 16;
+            // One byte tells the first packet numbers apart (RFC 9000 §17.1), as Chromium has it.
+            let pn_len = if self.chromium && i == 0 && pn < 128 { 1 } else { 4 };
+            let header_len = self.tx_header(i, pn, pn_len, mtu, false)?.len();
+            let budget = mtu - header_len - 16;
             let mut frames = Vec::new();
             let mut plain = Vec::new();
+            let mut ends = Vec::new();
             if self.spaces[i].ack && !self.spaces[i].received.is_empty() {
                 let ack = self.spaces[i].acknowledgment();
                 ack.encode(&mut plain)?;
+                ends.push(plain.len());
                 self.spaces[i].ack = false;
             }
             if can {
@@ -691,6 +774,7 @@ impl Connection {
                         plain.truncate(n);
                         break;
                     }
+                    ends.push(plain.len());
                     frames.push(pending.pop_front().unwrap());
                 }
                 if i == 2 && self.connected() && frames.is_empty() && plain.is_empty() {
@@ -713,19 +797,12 @@ impl Connection {
             }
             let pad = i == 0 && (!self.server || !frames.is_empty())
                 || frames.iter().any(|f| matches!(f, Frame::PathResponse(_) | Frame::PathChallenge(_)));
-            if pad {
+            if pad && self.chromium && frames.iter().any(|f| matches!(f, Frame::Crypto { .. })) {
+                plain = spread_padding(&plain, &ends, budget)?;
+            } else if pad {
                 plain.resize(budget, 0);
             }
-            let header = wire::header(
-                kind,
-                &self.ids.current_peer,
-                &self.local_id,
-                token,
-                pn,
-                4,
-                plain.len() + 16,
-                self.tx_phase,
-            )?;
+            let header = self.tx_header(i, pn, pn_len, plain.len() + 16, self.tx_phase)?;
             let packet = self.spaces[i].keys.as_ref().unwrap().0.seal(header, pn, &plain)?;
             let tracked = pad || !frames.is_empty();
             self.recovery.sent(i, now, packet.len(), frames, tracked);
@@ -748,15 +825,38 @@ mod tests {
     use makepad_os_net::crypto::{build_p256_x509_cert, p256_key_from_secret, sha256};
 
     #[test]
+    fn only_adjacent_unread_bytes_share_a_stream_event() -> Result<()> {
+        let config = TlsClientConfig::pinned(Some("localhost".into()), [1; 32]);
+        let mut c = Connection::client(config, TransportParams::browser())?;
+        let part = |id, offset, data: &[u8], fin| Frame::Stream { id, offset, data: data.to_vec(), fin };
+        c.frame(2, 0, &[], part(3, 0, b"a", false))?;
+        c.frame(2, 0, &[], part(3, 1, b"b", false))?;
+        c.frame(2, 0, &[], part(7, 0, b"x", false))?;
+        c.frame(2, 0, &[], part(3, 3, b"d", true))?;
+        c.frame(2, 0, &[], part(3, 1, b"bc", false))?;
+        assert_eq!(c.next_event(), Some(Event::Stream { id: 3, data: b"ab".to_vec(), fin: false }));
+        assert_eq!(c.next_event(), Some(Event::Stream { id: 7, data: b"x".to_vec(), fin: false }));
+        assert_eq!(c.next_event(), Some(Event::Stream { id: 3, data: b"cd".to_vec(), fin: true }));
+        assert_eq!(c.next_event(), None);
+        c.frame(2, 1, &[], part(7, 1, b"y", false))?;
+        c.frame(2, 1, &[], part(7, 2, b"", true))?;
+        assert_eq!(c.next_event(), Some(Event::Stream { id: 7, data: b"y".to_vec(), fin: true }));
+        assert_eq!(c.next_event(), None);
+        Ok(())
+    }
+
+    #[test]
     fn quic_tls_psk_resumption_round_trip() -> Result<()> {
         let key = p256_key_from_secret(&[7; 32]).unwrap();
         let cert = build_p256_x509_cert(&key, "localhost", None);
         let client_cfg = TlsClientConfig::pinned(Some("localhost".into()), sha256(&cert));
         let server_cfg = TlsServerConfig { key_x963: key, cert_der: cert };
-        let (mut client_ticket, mut server_ticket) = (None, None);
+        let tickets = std::sync::Arc::default();
+        let mut server_ticket = None;
         for resumed in [false, true] {
             let mut cfg = client_cfg.clone();
-            cfg.resumption_ticket = client_ticket.take();
+            let (store, cache_key) = crate::tls_stream::session("localhost", 443, &mut cfg, &tickets, true).unwrap();
+            assert_eq!(cfg.resumption_ticket.is_some(), resumed);
             let mut client = Connection::client(cfg, TransportParams::browser())?;
             let initial = client.transmit(0)?.unwrap();
             let mut server = Connection::accept(&initial, server_cfg.clone(), TransportParams::browser())?;
@@ -777,6 +877,7 @@ mod tests {
             if !resumed {
                 server_ticket = Some(server.tls.issue_test_ticket()?);
                 server.sync_tls();
+                let mut client_ticket = None;
                 while client_ticket.is_none() {
                     transfer(&mut client, &mut server)?;
                     client_ticket = client.take_session_tickets().pop();
@@ -784,6 +885,10 @@ mod tests {
                 let ticket = client_ticket.as_ref().unwrap();
                 assert_eq!(ticket.alpn.as_deref(), Some(b"h3".as_slice()));
                 assert_eq!(ticket.psk, server_ticket.as_ref().unwrap().psk);
+                store.put(cache_key, client_ticket.unwrap());
+                let mut tcp = client_cfg.clone();
+                crate::tls_stream::session("localhost", 443, &mut tcp, &tickets, false).unwrap();
+                assert!(tcp.resumption_ticket.is_none(), "TCP must not consume the QUIC ticket");
             } else {
                 let id = client.open_stream(false)?;
                 client.send_stream(id, b"ping", true)?;
@@ -793,6 +898,55 @@ mod tests {
                 while !client.events.iter().any(|e| matches!(e, Event::Stream { .. })) { transfer(&mut client, &mut server)?; }
                 assert!(client.events.contains(&Event::Stream { id, data: b"pong".to_vec(), fin: true }));
             }
+        }
+        Ok(())
+    }
+
+    /// Chrome 158: two 1250-byte Initials at once, numbered from one, with the ClientHello in
+    /// pieces between PINGs and padding. Losing one costs a probe, not one per piece.
+    #[test]
+    fn chromium_scatters_its_hello_over_two_datagrams() -> Result<()> {
+        let key = p256_key_from_secret(&[7; 32]).unwrap();
+        let cert = build_p256_x509_cert(&key, "localhost", None);
+        let profile = makepad_os_net::tls13::TlsHelloProfile::Chromium;
+        for lost in [None, Some(0), Some(1)] {
+            let mut cfg = TlsClientConfig::pinned(Some("localhost".into()), sha256(&cert));
+            cfg.hello_profile = profile;
+            let mut client = Connection::client(cfg, TransportParams::browser_for_profile(profile))?;
+            let mut flight = Vec::new();
+            while let Some(packet) = client.transmit(0)? { flight.push(packet); }
+            assert_eq!(flight.iter().map(Vec::len).collect::<Vec<_>>(), [1250, 1250]);
+            let mut offsets = Vec::new();
+            let mut pings = 0;
+            for (i, packet) in flight.iter().enumerate() {
+                let h = Header::parse(packet, 0)?;
+                assert_eq!((h.dcid.len(), h.scid.len()), (8, 0));
+                let (pn, first, plain) = initial_keys(h.dcid).0.open(packet, h.pn_offset, 0)?;
+                assert_eq!((pn, first & 3), (i as u64 + 1, 0));
+                let mut rest = plain.as_slice();
+                while !rest.is_empty() {
+                    match Frame::decode(&mut rest)? {
+                        Frame::Crypto { offset, .. } => offsets.push(offset),
+                        Frame::Ping => pings += 1,
+                        f => assert_eq!(f, Frame::Padding),
+                    }
+                }
+            }
+            assert!(pings >= 6);
+            assert!(offsets.len() >= 4 && !offsets.is_sorted());
+
+            if let Some(i) = lost { flight.remove(i); }
+            let server_cfg = TlsServerConfig { cert_der: cert.clone(), key_x963: key };
+            let mut server = Connection::accept(&flight[0], server_cfg, TransportParams::browser())?;
+            for packet in &flight { server.receive(1, packet)?; }
+            let mut done = None;
+            for now in 2..4000 {
+                while let Some(p) = server.transmit(now)? { client.receive(now, &p)?; }
+                while let Some(p) = client.transmit(now)? { server.receive(now, &p)?; }
+                if client.connected() && server.connected() { done = Some(now); break; }
+            }
+            let done = done.expect("handshake completes");
+            assert!(if lost.is_none() { done < 50 } else { done < 1500 }, "{lost:?} took {done} ms");
         }
         Ok(())
     }

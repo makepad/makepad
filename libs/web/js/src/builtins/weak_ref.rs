@@ -6,9 +6,8 @@
 
 use super::collections::can_be_held_weakly;
 use super::{arg, constructor, methods};
-use crate::atom::Atom;
 use crate::error::{JsException, JsResult};
-use crate::object::{ObjectKind, PropFlags};
+use crate::object::ObjectKind;
 use crate::value::{JsValue, ObjId};
 use crate::vm::{JsContext, Vm};
 use std::collections::VecDeque;
@@ -43,8 +42,7 @@ pub(super) fn install(vm: &mut Vm) {
         let proto = vm.new_object();
         vm.realm.weak_protos[i] = proto;
         constructor(vm, name, 1, f, proto);
-        let tag = vm.new_string(name);
-        vm.define_value(proto, Atom::SYM_TO_STRING_TAG, tag, PropFlags(PropFlags::CONFIGURABLE));
+        vm.define_tag(proto, name);
     }
     methods(vm, vm.realm.weak_protos[WEAK_REF], &[("deref", 0, deref)]);
     methods(vm, vm.realm.weak_protos[REGISTRY], &[("register", 2, register), ("unregister", 1, unregister)]);

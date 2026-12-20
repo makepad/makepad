@@ -14,28 +14,34 @@
 //! bare-metal MakepadOS hardware decoders (NVIDIA NVDEC Block-Linear VRAM surfaces and
 //! Rockchip RK3399 RKVDEC DMA32 NV12 surfaces with optional VOPL `WIN0` scanout overlay).
 
+pub mod ai_taps;
 pub mod audio_dec;
 pub mod audio_mixer;
+pub mod feeder;
+pub mod reorder;
 pub mod session;
+pub mod sink;
+pub mod stream_playback;
 #[cfg(test)]
 mod tests;
 
 use crate::audio_mixer::BrowserAudioMixer;
-use crate::session::HostDecoderSession;
+use crate::session::{HostDecoderSession, WorkerOptions};
 use makepad_platform::{Cx, CxMediaApi};
 use makepad_video::{AudioStreamDecoder, StreamVideoCodec, VideoStreamDecoder};
+use makepad_web_audio::nodes_source::AudioBufferHost;
 use makepad_web_types::media::{
     AudioOutputHandle, AudioRenderSource, CodecCapability, FrameLease, FrameRelease, MediaCodecSupport, MediaDecodeBackend,
     MediaDecodeError, MediaDecoderSession, VideoColorSpace, VideoFrameBacking, VideoFrameSurface,
-    VideoHandle, VideoPixelLayout,
+    VideoHandle, VideoOrientation, VideoPixelLayout,
 };
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 
 /// Native hardware surface family exported across [`VideoFrameBacking::GpuHandle`].
 ///
-/// Mirrors the MakepadOS zero-copy decode seam so future NVDEC (`os/makepad_os/nv`) and
-/// Rockchip RK3399 RKVDEC (`os/makepad_os/drivers/rk3399_vdec`) decoders plug into
+/// Mirrors the MakepadOS zero-copy decode seam so future NVDEC (`os/platforms/x86_64/nv`) and
+/// Rockchip RK3399 RKVDEC decoders plug into
 /// `MediaDecodeBackend` without touching `libs/web/**`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum NativeSurfaceKind {
@@ -60,7 +66,7 @@ pub enum NativeSurfaceKind {
 pub struct NativeHwFrameLease<F: FnOnce(u64, u64) + Send + Sync> {
     slot_token: u64,
     last_gpu_read_fence: AtomicU64,
-    on_release: std::sync::Mutex<Option<F>>,
+    on_release: Option<F>,
 }
 
 impl<F: FnOnce(u64, u64) + Send + Sync> NativeHwFrameLease<F> {
@@ -68,7 +74,7 @@ impl<F: FnOnce(u64, u64) + Send + Sync> NativeHwFrameLease<F> {
         Self {
             slot_token,
             last_gpu_read_fence: AtomicU64::new(0),
-            on_release: std::sync::Mutex::new(Some(on_release)),
+            on_release: Some(on_release),
         }
     }
 
@@ -86,10 +92,8 @@ impl<F: FnOnce(u64, u64) + Send + Sync> FrameRelease for NativeHwFrameLease<F> {
 impl<F: FnOnce(u64, u64) + Send + Sync> Drop for NativeHwFrameLease<F> {
     fn drop(&mut self) {
         let fence = self.last_gpu_read_fence.load(Ordering::Acquire);
-        if let Ok(mut guard) = self.on_release.lock() {
-            if let Some(cb) = guard.take() {
-                cb(self.slot_token, fence);
-            }
+        if let Some(cb) = self.on_release.take() {
+            cb(self.slot_token, fence);
         }
     }
 }
@@ -129,6 +133,7 @@ pub fn make_native_gpu_surface(
         duration_ns,
         width,
         height,
+        orientation: VideoOrientation::default(),
         layout,
         color,
         backing: VideoFrameBacking::GpuHandle {
@@ -150,32 +155,21 @@ pub struct HostMediaOptions {
 
 /// Probe host codec capabilities once (may initialize platform media libraries; call off UI thread).
 pub fn probe_capabilities() -> MediaCodecSupport {
-    let h264_ok = VideoStreamDecoder::decodes(StreamVideoCodec::H264);
-    let hevc_ok = VideoStreamDecoder::decodes(StreamVideoCodec::Hevc);
-    let vp9_ok = VideoStreamDecoder::decodes(StreamVideoCodec::Vp9);
-    let av1_ok = VideoStreamDecoder::decodes(StreamVideoCodec::Av1);
-    let hw_default = cfg!(any(target_vendor = "apple", target_os = "android"));
-    let probe_hw = |codec: StreamVideoCodec, ok: bool| -> bool {
-        if !ok {
-            return false;
+    let cap = |codec| {
+        let supported = VideoStreamDecoder::decodes(codec);
+        CodecCapability {
+            supported,
+            hardware: supported && VideoStreamDecoder::decodes_hardware(codec),
+            max_width: if supported { 4096 } else { 0 },
+            max_height: if supported { 2160 } else { 0 },
+            ten_bit: supported && VideoStreamDecoder::decodes_p010(codec),
         }
-        VideoStreamDecoder::new(codec)
-            .ok()
-            .and_then(|d| d.hardware())
-            .unwrap_or(hw_default)
-    };
-    let cap = |codec: StreamVideoCodec, ok: bool, ten_bit: bool| CodecCapability {
-        supported: ok,
-        hardware: probe_hw(codec, ok),
-        max_width: if ok { 4096 } else { 0 },
-        max_height: if ok { 2160 } else { 0 },
-        ten_bit: ok && ten_bit,
     };
     MediaCodecSupport {
-        h264: cap(StreamVideoCodec::H264, h264_ok, false),
-        hevc: cap(StreamVideoCodec::Hevc, hevc_ok, cfg!(target_vendor = "apple")),
-        vp9: cap(StreamVideoCodec::Vp9, vp9_ok, false),
-        av1: cap(StreamVideoCodec::Av1, av1_ok, false),
+        h264: cap(StreamVideoCodec::H264),
+        hevc: cap(StreamVideoCodec::Hevc),
+        vp9: cap(StreamVideoCodec::Vp9),
+        av1: cap(StreamVideoCodec::Av1),
         aac: AudioStreamDecoder::decodes_aac(),
         // 100% pure-Rust decoders compiled into every target including MakepadOS:
         opus: true,
@@ -189,7 +183,7 @@ pub fn probe_capabilities() -> MediaCodecSupport {
 pub struct HostMediaBackend {
     mixer: Arc<BrowserAudioMixer>,
     capabilities: OnceLock<MediaCodecSupport>,
-    options: HostMediaOptions,
+    options: WorkerOptions,
 }
 
 impl Default for HostMediaBackend {
@@ -204,21 +198,28 @@ impl HostMediaBackend {
     }
 
     pub fn with_options(options: HostMediaOptions) -> Self {
+        AudioBufferHost::install(|| AudioBufferHost {
+            physical_memory_bytes: makepad_platform::system_info::physical_memory_bytes(),
+            aac_decoder: |max| Box::new(audio_dec::WebAudioAacDecoder::new(max)),
+        });
         Self {
             mixer: Arc::new(BrowserAudioMixer::new()),
             capabilities: OnceLock::new(),
-            options,
+            options: options.into(),
         }
     }
 
+    /// Hands 10-bit pictures to composition as zero-copy P010 GPU surfaces, for a compositor
+    /// whose importer samples R16/RG16 planes. Without it they are read back to NV12.
+    pub fn with_zero_copy_p010(mut self) -> Self {
+        self.options.zero_copy_p010 = true;
+        self
+    }
+
     pub fn with_capabilities(caps: MediaCodecSupport, options: HostMediaOptions) -> Self {
-        let cell = OnceLock::new();
-        let _ = cell.set(caps);
-        Self {
-            mixer: Arc::new(BrowserAudioMixer::new()),
-            capabilities: cell,
-            options,
-        }
+        let host = Self::with_options(options);
+        let _ = host.capabilities.set(caps);
+        host
     }
 
     /// Access the shared lock-free realtime audio mixer (used by host audio output and tests).

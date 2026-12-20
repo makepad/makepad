@@ -1,10 +1,12 @@
 #![forbid(unsafe_code)]
 use crate::charset;
+use crate::csp::Inline;
+use crate::documents::XmlStep;
 use crate::page::StyleBlocked;
 use crate::modules_js::DeferItem;
 use crate::fetch_worker::{DecodedPayload,ResourceKind};
-use crate::js_host::{with_host,HostAction,WebHost};
-use crate::session::{Events,PageSession};
+use crate::js_host::{host_parts, with_host,HostAction,WebHost};
+use crate::session::{Events,Markup,PageSession};
 use makepad_js::error::JsResult;
 use makepad_js::{ErrorKind,JsContext,JsException,JsValue};
 use makepad_web_dom::{Dom,HtmlParser,NodeId,ParseStep};
@@ -16,7 +18,10 @@ impl ReadyState {
     pub fn as_str(self) -> &'static str { match self { Self::Loading=>"loading",Self::Interactive=>"interactive",Self::Complete=>"complete" } }
 }
 
-const MAX_DYNAMIC_SCRIPTS_PER_TURN: usize = 64;
+/// Only a guard against scripts that insert scripts without end: pages insert hundreds at once.
+const MAX_DYNAMIC_SCRIPTS_PER_TURN: usize = 1 << 16;
+/// Writes nested deeper than this fail, as they do in other browsers.
+const MAX_WRITE_DEPTH: u8 = 20;
 
 pub(crate) fn is_classic_script(dom: &Dom, n: NodeId) -> bool {
     classic(dom, n)
@@ -41,17 +46,21 @@ fn classic(dom: &Dom,n: NodeId) -> bool {
                 ty.trim_matches(|c| matches!(c, ' ' | '\t' | '\r' | '\n' | '\x0c'))),
         };
     }
-    if let (Some(target),Some(event)) = (dom.get_attr(n,"for"),dom.get_attr(n,"event")) {
+    classic_attributes(|name| dom.get_attr(n, name))
+}
+
+pub(crate) fn classic_attributes<'a>(attr: impl Fn(&str) -> Option<&'a str>) -> bool {
+    if let (Some(target),Some(event)) = (attr("for"),attr("event")) {
         let space = |c:char|matches!(c,' '|'\t'|'\n'|'\r'|'\x0c');
         let event=event.trim_matches(space);
         if !target.trim_matches(space).eq_ignore_ascii_case("window") ||
             !(event.eq_ignore_ascii_case("onload") || event.eq_ignore_ascii_case("onload()")) { return false; }
     }
-    if let Some(ty) = dom.get_attr(n,"type") {
+    if let Some(ty) = attr("type") {
         return ty.is_empty() || crate::modules_js::javascript_mime(
             ty.trim_matches(|c| matches!(c, ' ' | '\t' | '\r' | '\n' | '\x0c')));
     }
-    dom.get_attr(n,"language").filter(|s| !s.is_empty()).is_none_or(|language|
+    attr("language").filter(|s| !s.is_empty()).is_none_or(|language|
         !language.bytes().any(|b| b.is_ascii_whitespace())
             && crate::modules_js::javascript_mime(&format!("text/{language}")))
 }
@@ -72,7 +81,11 @@ pub(crate) struct ScriptOptions {
 #[derive(Clone,Copy,PartialEq)]
 enum ScriptKind { Classic, Module, ImportMap, Inert }
 
-const XLINK_NS: &str = "http://www.w3.org/1999/xlink";
+pub(crate) struct ExternalScript {
+    source: String,
+    url: String,
+    permit: Option<Box<crate::script_cache::Permit>>,
+}
 
 pub(crate) fn is_script_el(e: &makepad_web_dom::ElementData) -> bool {
     e.is_html("script") || (e.ns == makepad_web_dom::Namespace::Svg && e.tag == "script")
@@ -80,7 +93,7 @@ pub(crate) fn is_script_el(e: &makepad_web_dom::ElementData) -> bool {
 
 fn script_src(h: &WebHost, n: NodeId) -> Option<String> {
     if h.page.dom.element_data(n).is_some_and(|e| e.ns == makepad_web_dom::Namespace::Svg && e.tag == "script") {
-        h.get_attr_ns(n, None, "href").or_else(|| h.get_attr_ns(n, Some(XLINK_NS), "href"))
+        h.svg_href(n).map(str::to_owned)
     } else {
         h.page.dom.get_attr(n, "src").map(str::to_owned)
     }
@@ -119,8 +132,7 @@ pub(crate) fn script_connected(h: &mut WebHost, n: NodeId) {
 fn eval_nested(cx: &mut JsContext, source: &str, filename: &str) -> JsResult<()> {
     let vm = &mut *cx.vm;
     let name = vm.heap.alloc_string(filename.into());
-    let compiled = makepad_js::parser::parse_script(source,&mut vm.atoms)
-        .and_then(|(ast,root)| makepad_js::compiler::compile_script(&ast,root,&vm.atoms,&mut vm.heap,name));
+    let compiled = vm.compile_script(source, name);
     let value = match compiled {
         Ok(func) => {
             let _ = with_host(cx, |vm, h| {
@@ -154,18 +166,22 @@ pub(crate) fn run_connected_scripts(cx: &mut JsContext) -> JsResult<()> {
         Ok((list,pins))
     })?;
     let result = scripts.into_iter().try_for_each(|n| {
-        let is_iframe = with_host(cx, |vm, h| {
+        let (is_iframe, needs_ensure) = with_host(cx, |_, h| {
             if h.page.dom.element_data(n).is_some_and(|e| e.is_html("iframe") || e.is_html("frame")) {
                 h.frames.pending_setup.remove(&n);
-                if h.is_in_active_doc(n) {
-                    crate::frames::ensure_frame(vm, h, n)?;
-                }
-                return Ok(true);
+                return Ok((true, h.is_in_active_doc(n)));
             }
-            Ok(false)
+            Ok((false, false))
         })?;
-        if is_iframe { return Ok(()); }
-        let job = with_host(cx,|_,h| {
+        if is_iframe {
+            if needs_ensure {
+                crate::frames::ensure_frame(cx, n)?;
+            }
+            return Ok(());
+        }
+        let text = with_host(cx, |_, h| Ok(h.is_in_active_doc(n).then(|| child_text_content(&h.page.dom, n))))?;
+        let Some(code) = text.and_then(|text| crate::trusted_types_js::connected_script_code(cx, n, text)) else { return Ok(()) };
+        let job = with_host(cx,|vm,h| {
             if !h.is_in_active_doc(n) { return Ok(None); }
             h.inline_script_count += 1;
             if h.inline_script_count > MAX_DYNAMIC_SCRIPTS_PER_TURN {
@@ -174,22 +190,23 @@ pub(crate) fn run_connected_scripts(cx: &mut JsContext) -> JsResult<()> {
                 }
                 return Ok(None);
             }
+            let doc = h.owner_document(n);
+            if !h.csp_allows_inline(Some(vm), doc, Some(n), Inline::Script, &code) { return Ok(None); }
             let old = h.current_script;
             if let Some((_, old_n)) = old { h.pinned_nodes.push(old_n); }
-            let doc = h.owner_document(n);
             let frame = h.frames.frame_of_doc(doc);
             h.current_script = (h.page.dom.subtree_root(n) == doc).then_some((doc, n));
             let url = h.document_url(doc).to_string();
-            Ok(Some((child_text_content(&h.page.dom, n), url, old, frame)))
+            let outer_base = h.enter_classic_script(doc, None);
+            Ok(Some((code, url, old, frame, doc, outer_base)))
         })?;
-        let Some((source, url, old, frame)) = job else { return Ok(()) };
-        if frame.is_some() { let _ = crate::frames::wrap_frame_globals(cx, None); }
+        let Some((source, url, old, frame, doc, outer_base)) = job else { return Ok(()) };
         let prev_frame = with_host(cx, |vm, h| Ok(crate::frames::switch_frame(vm, h, frame)))?;
         let result = eval_nested(cx, &source, &url);
-        if let Some(f) = frame { let _ = crate::frames::wrap_frame_globals(cx, Some(f)); }
         let _ = with_host(cx, |vm, h| {
             crate::frames::switch_frame(vm, h, prev_frame);
             h.current_script = old;
+            h.leave_classic_script(doc, outer_base);
             if old.is_some() { h.pinned_nodes.pop(); }
             Ok(())
         });
@@ -211,12 +228,38 @@ fn open_document_parser(vm: &mut makepad_js::vm::Vm, h: &mut WebHost, doc: NodeI
     if h.documents.xml.contains(&doc) {
         return Err(h.dom_exception(vm, "InvalidStateError", "Cannot open an XML document"));
     }
+    let entry = crate::frame_proxy::context_doc(h, crate::frame_proxy::entry_context(vm, h)).unwrap_or(h.page.doc);
+    // A document no window shows has the origin of the scripts that can reach it.
+    if h.is_active_doc(doc) && !h.document_origin(entry).same_origin(&h.document_origin(doc)) {
+        return Err(h.dom_exception(vm, "SecurityError", "Cannot open a document of another origin"));
+    }
+    let frame = h.frames.frame_of_doc(doc);
+    let parsing = match frame {
+        Some(f) => h.frames.by_iframe.get(&f).is_some_and(|f| f.parser.is_some()),
+        None => doc == h.page.doc && h.page.parser.is_some(),
+    };
+    // A script of the parser opens nothing, nor does anyone while the document is unloading.
+    let nested = parsing && (h.current_script.is_some_and(|(d, _)| d == doc) || h.frames.insertion_point_doc == Some(doc));
+    if nested || h.frames.terminating.contains(&doc) { return Ok(()); }
+    h.webmcp_open(doc);
+    if let Some(f) = frame { crate::frames::frame_opened(h, f); }
+    if doc == h.page.doc && parsing {
+        // document.open() takes the parser away from the network. A later
+        // chunk must never append to the replacement document.
+        h.page.parser = None;
+        h.actions.push(HostAction::WindowStop(None));
+    }
+    let window = frame.map(Some).or_else(|| (doc == h.page.doc).then_some(None));
+    h.events.erase_document(&mut h.page.dom, doc, window);
     let children: Vec<NodeId> = h.page.dom.children(doc).collect();
     for c in children {
         crate::dom_bindings::detach(h, c);
     }
     if doc != h.page.doc {
-        let entry_url = h.page.url.clone();
+        // A document opened by another takes its address, up to the fragment.
+        let mut entry_url = h.document_url(entry);
+        if entry != doc && entry_url.fragment().is_some() { entry_url.set_hash(""); }
+        let origin = h.document_origin(doc);
         h.documents.urls.insert(doc, entry_url.clone());
         if let Some(iframe) = h.frames.frame_of_doc(doc) {
             if let Some(st) = h.frames.by_iframe.get_mut(&iframe) {
@@ -229,11 +272,21 @@ fn open_document_parser(vm: &mut makepad_js::vm::Vm, h: &mut WebHost, doc: NodeI
                 st.ready_state = ReadyState::Loading;
             }
         }
+        // The address of a blank document reads as its parent's origin, which need not be this one's.
+        if !h.document_origin(doc).same_origin(&origin) { h.documents.given_origins.insert(doc, origin); }
     }
     let mut p = HtmlParser::new(doc);
     p.set_max_nodes(Some(h.config.max_dom_nodes));
     p.set_scripting(h.config.enable_js && h.scripts_allowed(doc));
+    p.enable_processing_instructions();
     h.documents.open_parsers.insert(doc, p);
+    let written = &mut h.modules.classic.open_write_bytes;
+    written.insert(doc, 0);
+    // Detached documents can be collected without a close.
+    if written.len() > h.documents.open_parsers.len() {
+        written.retain(|d, _| h.documents.open_parsers.contains_key(d));
+    }
+    h.documents.written_deferred.remove(&doc);
     h.dirty.hints = true;
     h.dirty.style = true;
     h.dirty.layout = true;
@@ -247,7 +300,10 @@ fn drain_open_parser(cx: &mut JsContext, doc: NodeId) -> JsResult<()> {
             if let Some(f) = frame { crate::frames::latch_responsive_meta(h, f); }
             let Some(p) = h.documents.open_parsers.get_mut(&doc) else { return Ok(None); };
             let step = p.step(&mut h.page.dom);
-            if p.node_limit_exceeded() {
+            let instructions = p.take_processing_instructions();
+            let over = p.node_limit_exceeded();
+            crate::dom_extra_js::note_instructions(h, instructions);
+            if over {
                 h.truncated();
                 return Err(vm.range_error("DOM node limit exceeded"));
             }
@@ -275,20 +331,25 @@ fn drain_open_parser(cx: &mut JsContext, doc: NodeId) -> JsResult<()> {
                 return Ok(Some((None, None)));
             }
             if script_src(h, n).is_some() {
-                h.actions.push(HostAction::RunDynamicScript(ScriptOptions::new(h, n, false)));
+                let options = ScriptOptions::new(h, n, false);
+                if options.defer && !h.page.dom.has_attr(n, "async") {
+                    h.documents.written_deferred.entry(doc).or_default().push(options);
+                } else {
+                    h.actions.push(HostAction::RunDynamicScript(options));
+                }
                 return Ok(Some((None, None)));
             }
+            let code = child_text_content(&h.page.dom, n);
+            if !h.csp_allows_inline(Some(vm), doc, Some(n), Inline::Script, &code) { return Ok(Some((None, None))); }
             let prev = h.current_script.replace((doc, n));
             if let Some((_, p)) = prev { h.pinned_nodes.push(p); }
             let url = h.document_url(doc).to_string();
-            Ok(Some((Some((child_text_content(&h.page.dom, n), url)), prev)))
+            Ok(Some((Some((code, url)), prev)))
         })?;
         let Some((source, prev)) = job else { break; };
         let evaluated = if let Some((code, url)) = source {
-            if frame.is_some() { let _ = crate::frames::wrap_frame_globals(cx, None); }
             let prev_frame = with_host(cx, |vm, h| Ok(crate::frames::switch_frame(vm, h, frame)))?;
             let value = eval_nested(cx, &code, &url);
-            if let Some(f) = frame { let _ = crate::frames::wrap_frame_globals(cx, Some(f)); }
             let _ = with_host(cx, |vm, h| {
                 crate::frames::switch_frame(vm, h, prev_frame);
                 h.current_script = prev;
@@ -308,11 +369,10 @@ fn drain_open_parser(cx: &mut JsContext, doc: NodeId) -> JsResult<()> {
 }
 
 pub(crate) fn document_open(cx: &mut JsContext, t: JsValue, _: &[JsValue]) -> JsResult<JsValue> {
-    with_host(cx, |vm, h| {
-        let doc = h.document_receiver(vm, t)?;
-        open_document_parser(vm, h, doc)?;
-        Ok(t)
-    })
+    let (vm, h) = host_parts(cx)?;
+    let doc = h.document_receiver(vm, t)?;
+    open_document_parser(vm, h, doc)?;
+    Ok(t)
 }
 
 pub(crate) fn document_close(cx: &mut JsContext, t: JsValue, _: &[JsValue]) -> JsResult<JsValue> {
@@ -332,6 +392,9 @@ pub(crate) fn document_close(cx: &mut JsContext, t: JsValue, _: &[JsValue]) -> J
     drain_open_parser(cx, doc)?;
     let frame_info = with_host(cx, |vm, h| {
         h.documents.open_parsers.remove(&doc);
+        h.modules.classic.open_write_bytes.remove(&doc);
+        let deferred = h.documents.written_deferred.remove(&doc).unwrap_or_default();
+        h.actions.extend(deferred.into_iter().map(HostAction::RunDynamicScript));
         crate::events_js::parser_handlers_for(h, doc);
         let iframe = h.frames.frame_of_doc(doc);
         if let Some(f) = iframe {
@@ -368,14 +431,26 @@ pub(crate) fn document_write(cx: &mut JsContext, t: JsValue, a: &[JsValue]) -> J
     write_impl(cx, t, a, false)
 }
 
-fn write_impl(cx: &mut JsContext, t: JsValue, a: &[JsValue], newline: bool) -> JsResult<JsValue> {
-    let mut html = String::new();
-    for &v in a {
-        let s = crate::trusted_types_js::verify_html(cx, v, "Document write")?;
-        if html.len().saturating_add(s.len()) > 1024*1024 { return Err(cx.vm.range_error("document.write limit exceeded")); }
-        html.push_str(&s);
+/// Counts `bytes` written into a document that is being parsed. The parser keeps them, and the nodes
+/// they make, outside the JS heap.
+fn note_write(vm: &mut makepad_js::vm::Vm, h: &mut WebHost, open_doc: Option<NodeId>, bytes: usize) -> JsResult<()> {
+    let total = match open_doc {
+        Some(doc) => h.modules.classic.open_write_bytes.entry(doc).or_default(),
+        None => &mut h.page.doc_write_bytes,
+    };
+    let written = total.saturating_add(bytes);
+    if h.page.doc_write_depth >= MAX_WRITE_DEPTH || !h.config.queue_holds(written) {
+        return Err(vm.range_error("document.write limit exceeded"));
     }
+    *total = written;
+    Ok(())
+}
+
+fn write_impl(cx: &mut JsContext, t: JsValue, a: &[JsValue], newline: bool) -> JsResult<JsValue> {
+    let sink = if newline { "Document writeln" } else { "Document write" };
+    let mut html = crate::trusted_types_js::verify_html_list(cx, a, sink)?;
     if newline { html.push('\n'); }
+    crate::dom_bindings::maybe_reap_dom(cx, crate::dom_bindings::markup_nodes(&html))?;
     enum WriteMode { None, ActiveTopParser, ActiveFrameParser(NodeId, NodeId), OpenDoc(NodeId) }
     let mode = with_host(cx, |vm, h| {
         let doc = h.document_receiver(vm, t)?;
@@ -386,10 +461,7 @@ fn write_impl(cx: &mut JsContext, t: JsValue, a: &[JsValue], newline: bool) -> J
         if doc == h.page.doc && h.page.parser.is_some()
             && (h.current_script.is_some_and(|(d, _)| d == doc) || h.frames.insertion_point_doc == Some(doc))
         {
-            if h.page.doc_write_depth >= 20 || h.page.doc_write_bytes.saturating_add(html.len()) > 1024*1024 {
-                return Err(vm.range_error("document.write limit exceeded"));
-            }
-            h.page.doc_write_bytes += html.len();
+            note_write(vm, h, None, html.len())?;
             if let Some(blk) = h.page.blocking_script {
                 h.page.pending_writes.entry(blk).or_default().push_str(&html);
                 return Ok(WriteMode::None);
@@ -404,10 +476,7 @@ fn write_impl(cx: &mut JsContext, t: JsValue, a: &[JsValue], newline: bool) -> J
         if let Some(iframe) = h.frames.frame_of_doc(doc) {
             let has_ip = h.current_script.is_some_and(|(d, _)| d == doc) || h.frames.insertion_point_doc == Some(doc);
             if has_ip && h.frames.by_iframe.get(&iframe).is_some_and(|f| f.parser.is_some()) {
-                if h.page.doc_write_depth >= 20 || h.page.doc_write_bytes.saturating_add(html.len()) > 1024*1024 {
-                    return Err(vm.range_error("document.write limit exceeded"));
-                }
-                h.page.doc_write_bytes += html.len();
+                note_write(vm, h, None, html.len())?;
                 if let Some(f) = h.frames.by_iframe.get_mut(&iframe) {
                     if let Some(p) = f.parser.as_mut() { p.insert_at_cursor(&html); }
                     if f.blocking_script.is_some() { return Ok(WriteMode::None); }
@@ -419,7 +488,9 @@ fn write_impl(cx: &mut JsContext, t: JsValue, a: &[JsValue], newline: bool) -> J
         if !h.documents.open_parsers.contains_key(&doc) {
             if doc == h.page.doc { return Ok(WriteMode::None); }
             open_document_parser(vm, h, doc)?;
+            if !h.documents.open_parsers.contains_key(&doc) { return Ok(WriteMode::None); }
         }
+        note_write(vm, h, Some(doc), html.len())?;
         if let Some(p) = h.documents.open_parsers.get_mut(&doc) {
             p.feed(&html);
         }
@@ -452,17 +523,17 @@ fn write_impl(cx: &mut JsContext, t: JsValue, a: &[JsValue], newline: bool) -> J
                             h.actions.push(HostAction::RunDynamicScript(ScriptOptions::new(h, n, true)));
                             return Ok(Some((None, None)));
                         }
+                        let code = child_text_content(&h.page.dom, n);
+                        if !h.csp_allows_inline(Some(vm), doc, Some(n), Inline::Script, &code) { return Ok(Some((None, None))); }
                         let prev = h.current_script.replace((doc, n));
                         if let Some((_, p)) = prev { h.pinned_nodes.push(p); }
                         let url = h.document_url(doc).to_string();
-                        Ok(Some((Some((child_text_content(&h.page.dom, n), url)), prev)))
+                        Ok(Some((Some((code, url)), prev)))
                     })?;
                     let Some((source, prev)) = job else { break };
                     let evaluated = if let Some((code, url)) = source {
-                        let _ = crate::frames::wrap_frame_globals(cx, None);
                         let prev_f = with_host(cx, |vm, h| Ok(crate::frames::switch_frame(vm, h, Some(iframe))))?;
                         let v = eval_nested(cx, &code, &url);
-                        let _ = crate::frames::wrap_frame_globals(cx, Some(iframe));
                         let _ = with_host(cx, |vm, h| {
                             crate::frames::switch_frame(vm, h, prev_f);
                             h.current_script = prev;
@@ -489,7 +560,10 @@ fn write_impl(cx: &mut JsContext, t: JsValue, a: &[JsValue], newline: bool) -> J
             let job=with_host(cx,|vm,h| {
                 let Some(p)=h.page.parser.as_mut() else {return Ok(None)};
                 let step=p.step_inserted(&mut h.page.dom);
-                if p.node_limit_exceeded() {
+                let instructions=p.take_processing_instructions();
+                let over=p.node_limit_exceeded();
+                crate::dom_extra_js::note_instructions(h,instructions);
+                if over {
                     h.truncated();
                     return Err(vm.range_error("DOM node limit exceeded"));
                 }
@@ -504,6 +578,8 @@ fn write_impl(cx: &mut JsContext, t: JsValue, a: &[JsValue], newline: bool) -> J
                 h.reconcile_dom();
                 let ty = h.page.dom.get_attr(n,"type").unwrap_or("").trim();
                 if ty.eq_ignore_ascii_case("importmap") {
+                    let (doc, text) = (h.page.doc, child_text_content(&h.page.dom, n));
+                    if !h.csp_allows_inline(Some(vm), doc, Some(n), Inline::Script, &text) { return Ok(Some((n,None,None,false))); }
                     // Merged now, so an import later in this script turn sees it.
                     match h.modules.parse_import_map_node(&h.page.dom,&h.page.base,n) {
                         Ok(warnings) => for msg in warnings { h.console(2,msg); },
@@ -527,9 +603,11 @@ fn write_impl(cx: &mut JsContext, t: JsValue, a: &[JsValue], newline: bool) -> J
                     return Ok(Some((n,None,None,blocks)));
                 }
                 let doc = h.page.doc;
+                let code = child_text_content(&h.page.dom, n);
+                if !h.csp_allows_inline(Some(vm), doc, Some(n), Inline::Script, &code) { return Ok(Some((n,None,None,false))); }
                 let prev=h.current_script.replace((doc, n));
                 if let Some((_, p)) = prev { h.pinned_nodes.push(p); }
-                Ok(Some((n,Some(child_text_content(&h.page.dom, n)),prev,false)))
+                Ok(Some((n,Some(code),prev,false)))
             })?;
             let Some((_,source,prev,blocks))=job else {break};
             if blocks { break; }
@@ -551,30 +629,168 @@ fn write_impl(cx: &mut JsContext, t: JsValue, a: &[JsValue], newline: bool) -> J
     result
 }
 
+#[test]
+fn open_document_write_budget_follows_each_parser() {
+    use makepad_web_net::MockTransport;
+    use makepad_web_types::Size;
+
+    let mut page = PageSession::with_transport(Size::new(400., 300.), Default::default(), MockTransport::default());
+    // Keep the VM's normal heap and give each host parser eight input bytes.
+    page.host.config.max_js_heap_bytes = 8 * 8;
+    let result = page.js.as_mut().unwrap().eval_with_host("
+        const other = document.implementation.createHTMLDocument('');
+        const limited = f => {
+            try { f(); return false; }
+            catch (e) { return e instanceof RangeError && e.message === 'document.write limit exceeded'; }
+        };
+        document.open();
+        const large = limited(() => document.write('123456789'));
+        document.write('1234');
+        other.open();
+        other.write('abcdefgh');
+        other.close();
+        document.write('éé');
+        const full = limited(() => document.writeln(''));
+        document.open();
+        document.write('abcdefgh');
+        document.close();
+        large && full && document.body.textContent === 'abcdefgh'
+    ", "test", &mut page.host);
+    assert_eq!(result, Ok(JsValue::TRUE));
+    assert!(page.host.modules.classic.open_write_bytes.is_empty());
+}
+
 impl PageSession {
-    pub(crate) fn start_parser(&mut self,html: &str,events: &mut Events) {
-        let mut p=HtmlParser::new(self.host.page.doc);
-        p.set_max_nodes(Some(self.config.max_dom_nodes));
-        p.set_scripting(self.config.enable_js);
-        p.feed(html); p.set_eof();
-        self.host.page.parser=Some(p);
+    pub(crate) fn start_parser(&mut self, markup: Markup<'_>, scan: bool) {
+        let doc = self.host.page.doc;
+        let mut parser = HtmlParser::new(doc);
+        parser.set_max_nodes(Some(self.config.max_dom_nodes));
+        parser.set_scripting(self.config.enable_js);
+        parser.enable_processing_instructions();
+        // An XML page uses the parser only as a loading marker. Its own
+        // parser builds the tree and queues scripts.
+        let xml = self.host.documents.xml.contains(&doc);
+        if scan && !xml && self.config.loads_subresources() { parser.enable_preload_scanner(); }
+        self.host.page.parser = Some(parser);
+        match markup {
+            Markup::Complete(html) if xml => self.parse_xml_page(html),
+            Markup::Complete(html) => self.push_html(html.as_bytes(), true),
+            Markup::FirstChunk(bytes) => self.push_html(bytes, false),
+        }
+    }
+
+    fn push_html(&mut self, bytes: &[u8], eof: bool) {
+        let Some(parser) = self.host.page.parser.as_mut() else { return };
+        let timed = self.host.sub.devtools.start();
+        if !bytes.is_empty() { parser.push_bytes(bytes); }
+        if eof { parser.finish(); }
+        let hints = parser.take_preloads();
+        self.host.sub.devtools.lap(timed, |p| &mut p.html_parse_us);
+        if !hints.is_empty() { self.scan_preloads(hints); }
+    }
+
+    pub(crate) fn feed_parser(&mut self, bytes: &[u8], eof: bool, events: &mut Events) {
+        self.push_html(bytes, eof);
         self.resume_parser(events);
     }
 
-    fn resume_parser(&mut self,events: &mut Events) {
+    /// Reads an XHTML page with the XML parser and takes the tree apart again,
+    /// so that the page receives it node by node and each script runs with
+    /// only what precedes it. A parse error keeps what was read before it and
+    /// reports it in a `parsererror` element.
+    fn parse_xml_page(&mut self,source: &str) {
+        let doc=self.host.page.doc;
+        let source=crate::documents::xml_resolve_entities(source);
+        let dom=&mut self.host.page.dom;
+        let parsed=dom.create_document();
+        if let Err(message)=crate::dom_extra_js::parse_xml(dom,&mut self.host.documents,parsed,&source,self.config.max_dom_nodes) {
+            let parent=dom.document_element(parsed).unwrap_or(parsed);
+            let error=dom.create_element(makepad_web_dom::Namespace::Html,"parsererror");
+            let text=dom.create_text(&message);
+            let _=dom.append_child(error,text);
+            let _=dom.append_child(parent,error);
+            self.host.console(3,format!("XML parsing error: {message}"));
+        }
+        let dom=&mut self.host.page.dom;
+        // `(parent, node, whether the node's children are done)`, next last.
+        let mut open: Vec<(NodeId,NodeId,bool)>=dom.children(parsed).map(|n|(doc,n,false)).collect();
+        open.reverse();
+        for &(_,n,_) in &open { dom.detach(n); }
+        dom.free_subtree(parsed);
+        while let Some((parent,node,done))=open.pop() {
+            if done { self.host.documents.parser_steps.push_back(XmlStep::Run(node)); continue; }
+            self.host.documents.parser_steps.push_back(XmlStep::Insert(parent,node));
+            if dom.element_data(node).is_some_and(is_script_el) {
+                dom.set_script_flags(node,true,false);
+                open.push((parent,node,true));
+            }
+            let children: Vec<NodeId>=dom.children(node).collect();
+            if children.is_empty() { continue; }
+            // A script may remove an element the parser still appends to.
+            self.host.pinned_nodes.insert(self.host.documents.parser_pins,node);
+            self.host.documents.parser_pins+=1;
+            for &child in children.iter().rev() {
+                dom.detach(child);
+                open.push((node,child,false));
+            }
+        }
+    }
+
+    /// The next step of an XML page: insert up to its next complete script.
+    fn next_xml_step(&mut self) -> ParseStep {
+        let doc=self.host.page.doc;
+        while let Some(step)=self.host.documents.parser_steps.pop_front() {
+            match step {
+                XmlStep::Insert(parent,node)=>{ let _=self.host.page.dom.append_child(parent,node); }
+                XmlStep::Run(n)=>if self.host.page.dom.is_connected(doc,n) { return ParseStep::ExecuteScript(n); }
+            }
+        }
+        let pins=std::mem::take(&mut self.host.documents.parser_pins);
+        self.host.pinned_nodes.drain(..pins);
+        ParseStep::Done
+    }
+
+    // A sheet is classified on its first registration. An input boundary
+    // can expose it to normal page reconciliation before the next script.
+    fn reconcile_parser(&mut self) {
+        self.host.page.parser_sheet_turn = true;
+        self.host.reconcile_dom();
+        self.host.page.parser_sheet_turn = false;
+    }
+
+    pub(crate) fn resume_parser(&mut self,events: &mut Events) {
+        if self.streaming_document.is_some_and(|stream| stream.encoding.is_none()) { return; }
         let doc = self.document;
+        let doc_node = self.host.page.doc;
         while self.document == doc && self.host.page.parser_blocked_on.is_none() && self.host.page.style_blocked.is_none() {
-            let timed = self.host.sub.devtools.start();
-            let page=&mut self.host.page;
-            let Some(p)=page.parser.as_mut() else {return};
-            let step=p.step(&mut page.dom);
-            if p.node_limit_exceeded() {self.host.truncated();}
-            self.host.sub.devtools.lap(timed, |p| &mut p.html_parse_us);
+            let step=if self.host.documents.xml.contains(&doc_node) {
+                if self.host.page.parser.is_none() { return; }
+                self.next_xml_step()
+            } else {
+                let timed = self.host.sub.devtools.start();
+                let page=&mut self.host.page;
+                let Some(p)=page.parser.as_mut() else {return};
+                let step=p.step(&mut page.dom);
+                let instructions=p.take_processing_instructions();
+                let over=p.node_limit_exceeded();
+                crate::dom_extra_js::note_instructions(&mut self.host,instructions);
+                if over {self.host.truncated();}
+                self.host.sub.devtools.lap(timed, |p| &mut p.html_parse_us);
+                step
+            };
             crate::events_js::parser_handlers(&mut self.host);
             match step {
-                ParseStep::NeedInput=>break,
+                ParseStep::NeedInput=>{
+                    self.reconcile_parser();
+                    self.parser_caught_up();
+                    break;
+                }
                 ParseStep::Done=>{
                     self.host.page.parser=None;
+                    // A sheet after the last script still blocks the deferred ones.
+                    if !self.host.page.defer_queue.is_empty() {
+                        self.reconcile_parser();
+                    }
                     self.host.reap_detached_dom();
                     self.host.ready_state=ReadyState::Interactive;
                     self.host.page.timing.interactive(self.host.clock.now());
@@ -582,6 +798,7 @@ impl PageSession {
                     if self.document != doc || self.pending.is_some() { return; }
                     self.after_turn(events);
                     if self.document != doc { return; }
+                    self.worker.finish_scanner();
                     self.drain_defer(events);
                     break;
                 }
@@ -589,24 +806,47 @@ impl PageSession {
                     if self.config.enable_js && self.host.page.dom.element_data(n).is_some_and(|e| !e.already_started) {
                         let options = ScriptOptions::new(&self.host,n,true);
                         let empty_inline = options.src.is_none() && child_text_content(&self.host.page.dom, n).is_empty();
-                        if empty_inline || options.kind == ScriptKind::Inert {
+                        if !empty_inline && options.kind != ScriptKind::Inert && self.host.owner_document(n) != doc_node {
+                            // Moved to another document before preparation: it never runs.
+                            self.host.page.dom.set_script_flags(n, true, true);
+                        } else if empty_inline || options.kind == ScriptKind::Inert {
                             // HTML prepare-a-script: empty inline or inert script bails before setting already-started,
                             // and parser document is cleared so later text/type/src edits can still run it.
+                            // The text the parser gave it needs no default policy then.
+                            self.host.settle_meta_policies(doc_node);
+                            if !empty_inline && self.host.csp(doc_node).is_some() {
+                                let text = child_text_content(&self.host.page.dom, n);
+                                self.host.frames.reporting.script_texts.insert(n, text);
+                            }
                             self.host.page.dom.set_script_flags(n, false, false);
                         } else {
                             self.host.page.dom.set_script_flags(n,true,true);
-                            self.host.page.parser_sheet_turn = true;
-                            self.host.reconcile_dom();
-                            self.host.page.parser_sheet_turn = false;
+                            self.reconcile_parser();
+                            // An `<iframe srcdoc>` loads in a task of its own, after an inline script
+                            // that follows it: that one may still listen for its `load`. The windows
+                            // of all frames are there by then, in the order the frames came.
+                            let inline = options.src.is_none();
+                            let opening: Vec<NodeId> = self.host.actions.iter()
+                                .filter_map(|a| match a { HostAction::FrameNavigate(f) if inline => Some(*f), _ => None }).collect();
+                            let waiting: Vec<NodeId> = opening.iter().copied().filter(|&f| self.host.page.dom.has_attr(f, "srcdoc")).collect();
+                            if !waiting.is_empty() { for f in opening { self.ensure_frame_for_navigation(f); } }
+                            let (frames, now): (Vec<_>, _) = std::mem::take(&mut self.host.actions).into_iter()
+                                .partition(|a| matches!(a, HostAction::FrameNavigate(f) if waiting.contains(f)));
+                            self.host.actions = now;
                             self.after_turn(events);
                             if self.document != doc { return; }
                             self.microtasks(events);
                             if self.document != doc { return; }
-                            if options.kind == ScriptKind::Classic && options.src.is_none() && self.script_blocking_sheet_pending() {
+                            self.host.actions.extend(frames);
+                            // An inline script is judged as it is here, though it may have to wait for a style sheet.
+                            let allowed = options.kind != ScriptKind::Classic || !inline || self.allows_inline_script(n);
+                            if allowed && options.kind == ScriptKind::Classic && inline && self.script_blocking_sheet_pending() {
+                                self.after_turn(events);
+                                if self.document != doc { return; }
                                 self.host.page.style_blocked = Some(StyleBlocked::Inline(n));
                                 break;
                             }
-                            self.prepare_script(options,events);
+                            if !inline { self.prepare_allowed_script(options,events); } else if allowed { self.prepare_script(options,events); }
                             if self.host.page.blocking_script == Some(n) {
                                 self.host.page.parser_sheet_script = self.host.page.parser_blocked_on;
                             }
@@ -646,10 +886,12 @@ impl PageSession {
             let code=child_text_content(&page.dom, n);
             self.run_script(n,&code,None,events);return;
         };
+        if self.pending.is_some() { return; }
         let owner = self.host.owner_document(n);
         let base = self.host.document_base(owner);
         let url = Url::parse_with_base(src, &base);
         let id=self.handle();
+        self.host.modules.classic.prepared_in.insert(id, owner);
         if let Some(integrity) = self.host.page.dom.get_attr(n, "integrity").filter(|s| !s.trim().is_empty()) {
             self.host.page.script_integrity.insert(id, integrity.to_owned());
         }
@@ -660,7 +902,10 @@ impl PageSession {
         else if !parser {self.host.page.ordered_scripts.push_back(DeferItem::Classic { script_id: id, node: n });}
         else if defer {self.host.page.defer_queue.push_back(DeferItem::Classic { script_id: id, node: n });}
         else {self.host.page.parser_blocked_on=Some(id);self.host.page.blocking_script=Some(n);}
-        let loaded=url.is_ok_and(|url| self.fetch_subresource_for(owner,ResourceKind::Script {script_id:id},url,RequestMode::NoCors,cors,events));
+        if url.is_ok() {
+            self.worker.set_element_referrer(crate::fetch_worker::ResourceOverrideKey::Script(id), self.host.page.dom.get_attr(n, "referrerpolicy"));
+        }
+        let loaded=url.is_ok_and(|url| self.fetch_subresource_for(owner,ResourceKind::Script {script_id:id},url,cors,events));
         if !loaded {
             self.host.page.script_sources.insert(id,Err("Could not load script".into()));
             if self.host.page.parser_blocked_on==Some(id) {
@@ -681,14 +926,15 @@ impl PageSession {
         let frame = self.host.frames.frame_of_doc(owner_doc);
         let doc_url = self.host.document_url(owner_doc).to_string();
         let url = source_url.map(str::to_owned).unwrap_or(doc_url);
+        crate::modules_js::install_import_hook(js);
+        let outer_base = self.host.enter_classic_script(owner_doc, source_url);
         self.stats.scripts_executed+=1;
         let timed = self.host.sub.devtools.start_js();
+        let diag = makepad_web_net::diag::diag_enabled().then(|| (std::time::Instant::now(), js.parse_stats()));
         let result = if let Some(f) = frame {
             js.with_context(Some(&mut self.host), |cx| {
-                let _ = crate::frames::wrap_frame_globals(cx, None);
                 let prev = with_host(cx, |vm, h| Ok(crate::frames::switch_frame(vm, h, Some(f))))?;
                 let r = eval_nested(cx, source, &url);
-                let _ = crate::frames::wrap_frame_globals(cx, Some(f));
                 let _ = with_host(cx, |vm, h| {
                     crate::frames::switch_frame(vm, h, prev);
                     Ok(())
@@ -698,10 +944,20 @@ impl PageSession {
         } else {
             js.eval_with_host(source,&url,&mut self.host).map(|_| ())
         };
+        if let Some((started, before)) = diag {
+            let ns = started.elapsed().as_nanos();
+            let s = js.parse_stats().since(before);
+            makepad_web_net::diag::emit(format_args!(
+                "DIAG_SCRIPT bytes={} ns={ns} parse_ns={} compile_ns={} lazy_compile_ns={} lazy_compiles={} lazy_reparsed_bytes={} stubs_made={} funcs_compiled={} gc_ns={} ops={} cache_hits={} cache_hydrate_ns={} url={}",
+                source.len(), s.parse_ns, s.compile_ns, s.lazy_compile_ns, s.lazy_compiles, s.lazy_reparsed_bytes,
+                s.stubs_made, s.funcs_compiled, s.gc_ns, js.last_ops_used(), s.cache_hits, s.cache_hydrate_ns, makepad_web_net::diag::sanitize_url_str(&url)
+            ));
+        }
         self.record_ops();
         self.host.sub.devtools.end_js(timed, |p| &mut p.js_exec_us);
         if let Err(e)=result {self.report_script_error(e, &url, 1, 1);}
         self.host.current_script=old;
+        self.host.leave_classic_script(owner_doc, outer_base);
         if old.is_some() { self.host.pinned_nodes.pop(); }
         self.microtasks(events);
         self.after_turn(events);

@@ -212,7 +212,7 @@ fn google_homepage_textarea_search_form_submission() {
     assert_eq!(tab.eval("[navigator.plugins.length, navigator.plugins[4].name, navigator.plugins.namedItem('PDF Viewer').filename, \
         navigator.mimeTypes.length, navigator.mimeTypes.namedItem('text/pdf').enabledPlugin.name, navigator.mimeTypes.item(9), \
         navigator.connection === undefined, navigator.deviceMemory === undefined, window.opener].join('|')"),
-        "5|WebKit built-in PDF|internal-pdf-viewer|2|PDF Viewer||true|true|", "the Safari navigator a search page probes");
+        "5|WebKit built-in PDF|internal-pdf-viewer|2|PDF Viewer||false|false|", "the Chrome navigator a search page probes");
     assert_eq!(tab.eval("var t = performance.timing; [t.navigationStart > 0, t.navigationStart <= t.domLoading, \
         t.domLoading <= t.domInteractive, t.domInteractive <= t.domContentLoadedEventEnd, t.domContentLoadedEventEnd <= t.loadEventEnd, \
         t.redirectStart, JSON.parse(JSON.stringify(t)).loadEventEnd === t.loadEventEnd].join()"),

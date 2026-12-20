@@ -19,6 +19,7 @@ use crate::writing_mode::WritingMode;
 /// nobody hovers, focuses or targets: `::before:hover` does not match it.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct PseudoElemState {
+    pub search_current: bool,
     pub target_current: bool,
     pub target_before: bool,
     pub target_after: bool,
@@ -171,9 +172,9 @@ impl PseudoElement {
 
 /// The `PseudoElement::mask` bits of the rules that cascade into `pe` besides
 /// its own: `::scroll-button(*)` for any directional scroll button, plus the
-/// `aliases` bits computed from the originating style (`u32::MAX`: every
+/// `aliases` bits computed from the originating style (`u64::MAX`: every
 /// scroll button). 0 for other pseudo-elements.
-pub(crate) fn alias_mask(pe: PseudoElement, aliases: u32) -> u32 {
+pub(crate) fn alias_mask(pe: PseudoElement, aliases: u64) -> u64 {
     if !pe.is_scroll_button() {
         return 0;
     }
@@ -193,8 +194,11 @@ const SCROLL_BUTTONS: [PseudoElement; 9] = [
 /// and `:where()` whatever their arguments may.
 pub(crate) fn post_pseudo_allowed(pe: PseudoElement, pc: &PseudoClass) -> bool {
     use PseudoClass as C;
+    if matches!(pe, PseudoElement::ViewTransition | PseudoElement::ViewTransitionPart) {
+        return pe == PseudoElement::ViewTransitionPart && matches!(pc, C::OnlyChild);
+    }
     match pc {
-        C::Hover | C::Active | C::Focus | C::FocusWithin => true,
+        C::Hover | C::Active | C::Focus | C::FocusVisible | C::FocusWithin => true,
         C::Disabled | C::Enabled => pe.is_scroll_button(),
         C::TargetCurrent | C::TargetBefore | C::TargetAfter => {
             matches!(pe, PseudoElement::ScrollMarker | PseudoElement::ColumnScrollMarker)
@@ -218,10 +222,11 @@ fn state_matches(pc: &PseudoClass, st: PseudoElemState) -> bool {
     match pc {
         C::Hover => st.hover,
         C::Active => st.active,
-        C::Focus => st.focus,
+        C::Focus | C::FocusVisible => st.focus,
         C::FocusWithin => st.focus_within || st.focus,
         C::Disabled => st.disabled,
         C::Enabled => !st.disabled,
+        C::SearchCurrent(current) => st.search_current == *current,
         C::TargetCurrent => st.target_current,
         C::TargetBefore => st.target_before,
         C::TargetAfter => st.target_after,
@@ -242,7 +247,14 @@ impl ComplexSelector {
 
     /// True when every pseudo-class after the pseudo-element holds in `state`.
     pub fn matches_post_pseudo_state(&self, state: PseudoElemState) -> bool {
-        self.post_pseudo_classes().all(|p| state_matches(p, state))
+        self.matches_pseudo(state, "")
+    }
+
+    pub(crate) fn matches_pseudo(&self, state: PseudoElemState, highlight: &str) -> bool {
+        self.post_pseudo_classes().all(|p| match p {
+            PseudoClass::HighlightName(name) => name == highlight,
+            _ => state_matches(p, state),
+        })
     }
 
     /// True when the selector has pseudo-classes after its pseudo-element.
@@ -269,12 +281,19 @@ mod tests {
             ("::scroll-button(inline-end)", PseudoElement::ScrollButtonInlineEnd),
             ("::column", PseudoElement::Column),
             ("::column::scroll-marker", PseudoElement::ColumnScrollMarker),
+            (":root::view-transition", PseudoElement::ViewTransition),
+            ("::view-transition-group(*)", PseudoElement::ViewTransitionPart),
+            ("::view-transition-old(\\*.a.b):only-child", PseudoElement::ViewTransitionPart),
+            ("div ::view-transition-new(.a)", PseudoElement::ViewTransitionPart),
         ] {
             assert_eq!(sel(s).map(|c| c.pseudo_element), Ok(Some(pe)), "{s}");
         }
         for bad in ["::scroll-button", "::scroll-button()", "::scroll-button('up')", "::scroll-button(up, down)",
             "::scroll-button(north)", "::scroll-button(5051)", "::scroll-marker:checked", "::before:disabled",
-            "::scroll-button(up):target-current", "::column::before", "::scroll-marker::column"] {
+            "::scroll-button(up):target-current", "::column::before", "::scroll-marker::column",
+            "::view-transition(*)", "::view-transition:only-child", "::view-transition-group", "::view-transition-group()",
+            "::view-transition-old(default)", "::view-transition-new(a b)", "::view-transition-new(*. a)",
+            "::view-transition-new(*.*)", "::view-transition-group(x):hover", "::view-transition-group(x).a"] {
             assert!(sel(bad).is_err(), "{bad} must be invalid");
         }
         assert_eq!(spec("::scroll-marker:target-current"), Specificity(0, 1, 1));
@@ -288,6 +307,14 @@ mod tests {
         let not = sel("::scroll-marker:not(:target-current)").unwrap();
         assert!(not.matches_post_pseudo_state(PseudoElemState::default()));
         assert!(!not.matches_post_pseudo_state(PseudoElemState { target_current: true, ..Default::default() }));
+        for (selector, current) in [("::search-text:current", true), ("::search-text:not(:current)", false)] {
+            let search = sel(selector).unwrap();
+            assert_eq!(spec(selector), Specificity(0, 1, 1));
+            for search_current in [true, false] {
+                assert_eq!(search.matches_post_pseudo_state(PseudoElemState { search_current, ..Default::default() }),
+                    current == search_current);
+            }
+        }
         let hover = sel("p::before:hover").unwrap();
         assert!(!hover.matches_post_pseudo_state(PseudoElemState::default()), "::before:hover needs hover state");
         assert!(sel("p::before").unwrap().matches_post_pseudo_state(PseudoElemState::default()));

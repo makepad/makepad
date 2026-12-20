@@ -6,19 +6,12 @@ use super::iso::*;
 use super::options::*;
 use super::parse::*;
 use super::rounding::*;
-use super::{alloc_temporal, alloc_temporal_default, define_temporal_type, get_temporal, value_of_throw, TemporalObj, PROTO_INSTANT, PROTO_DURATION, PROTO_ZONED_DATE_TIME};
+use super::{get_temporal, require_instant, value_of_throw, TemporalKind, TemporalObj};
 use crate::bigint::JsBigInt;
 use crate::error::JsResult;
 use crate::object::ObjectKind;
 use crate::value::{JsValue, ObjId};
 use crate::vm::{JsContext, Vm};
-
-fn require_instant(cx: &mut JsContext<'_>, this: JsValue) -> JsResult<i128> {
-    match get_temporal(cx.vm, this) {
-        Some(TemporalObj::Instant(ns)) => Ok(*ns),
-        _ => Err(cx.vm.type_error("Incompatible Temporal.Instant receiver")),
-    }
-}
 
 pub(crate) fn to_temporal_instant(cx: &mut JsContext<'_>, v: JsValue) -> JsResult<i128> {
     if let Some(t) = get_temporal(cx.vm, v) {
@@ -37,17 +30,14 @@ pub(crate) fn to_temporal_instant(cx: &mut JsContext<'_>, v: JsValue) -> JsResul
 }
 
 fn ctor(cx: &mut JsContext<'_>, _: JsValue, args: &[JsValue]) -> JsResult<JsValue> {
-    let nt = cx.vm.native_new_target;
-    if nt.is_undefined() {
-        return Err(cx.vm.type_error("Temporal.Instant requires 'new'"));
-    }
+    let nt = TemporalKind::Instant.new_target(cx)?;
     let ns = to_epoch_ns(cx, arg(args, 0))?;
-    alloc_temporal(cx, PROTO_INSTANT, nt, TemporalObj::Instant(ns))
+    TemporalObj::Instant(ns).construct(cx, nt)
 }
 
 fn from(cx: &mut JsContext<'_>, _: JsValue, args: &[JsValue]) -> JsResult<JsValue> {
     let ns = to_temporal_instant(cx, arg(args, 0))?;
-    Ok(alloc_temporal_default(cx.vm, PROTO_INSTANT, TemporalObj::Instant(ns)))
+    Ok(TemporalObj::Instant(ns).alloc(cx.vm))
 }
 
 fn from_epoch_ms(cx: &mut JsContext<'_>, _: JsValue, args: &[JsValue]) -> JsResult<JsValue> {
@@ -59,22 +49,18 @@ fn from_epoch_ms(cx: &mut JsContext<'_>, _: JsValue, args: &[JsValue]) -> JsResu
     if !instant_within_limits(ns) {
         return Err(cx.vm.range_error("Instant out of range"));
     }
-    Ok(alloc_temporal_default(cx.vm, PROTO_INSTANT, TemporalObj::Instant(ns)))
+    Ok(TemporalObj::Instant(ns).alloc(cx.vm))
 }
 
 fn from_epoch_ns(cx: &mut JsContext<'_>, _: JsValue, args: &[JsValue]) -> JsResult<JsValue> {
     let ns = to_epoch_ns(cx, arg(args, 0))?;
-    Ok(alloc_temporal_default(cx.vm, PROTO_INSTANT, TemporalObj::Instant(ns)))
+    Ok(TemporalObj::Instant(ns).alloc(cx.vm))
 }
 
 fn compare(cx: &mut JsContext<'_>, _: JsValue, args: &[JsValue]) -> JsResult<JsValue> {
     let a = to_temporal_instant(cx, arg(args, 0))?;
     let b = to_temporal_instant(cx, arg(args, 1))?;
-    Ok(JsValue::from_i32(match a.cmp(&b) {
-        std::cmp::Ordering::Less => -1,
-        std::cmp::Ordering::Equal => 0,
-        std::cmp::Ordering::Greater => 1,
-    }))
+    Ok(JsValue::from_i32(a.cmp(&b) as i32))
 }
 
 fn get_epoch_ms(cx: &mut JsContext<'_>, this: JsValue, _: &[JsValue]) -> JsResult<JsValue> {
@@ -91,7 +77,7 @@ fn get_epoch_ns(cx: &mut JsContext<'_>, this: JsValue, _: &[JsValue]) -> JsResul
 fn add_sub(cx: &mut JsContext<'_>, this: JsValue, args: &[JsValue], sign: i128) -> JsResult<JsValue> {
     let ns = require_instant(cx, this)?;
     let dur = super::duration::to_temporal_duration(cx, arg(args, 0))?;
-    if dur.years != 0.0 || dur.months != 0.0 || dur.weeks != 0.0 || dur.days != 0.0 {
+    if dur.has_calendar_units() || dur.days != 0.0 {
         return Err(cx.vm.range_error("Cannot add calendar or day units to Temporal.Instant"));
     }
     let delta = dur.time_ns_exact().ok_or_else(|| cx.vm.range_error("Duration out of range"))?;
@@ -99,7 +85,7 @@ fn add_sub(cx: &mut JsContext<'_>, this: JsValue, args: &[JsValue], sign: i128) 
     if !instant_within_limits(out) {
         return Err(cx.vm.range_error("Instant out of range"));
     }
-    Ok(alloc_temporal_default(cx.vm, PROTO_INSTANT, TemporalObj::Instant(out)))
+    Ok(TemporalObj::Instant(out).alloc(cx.vm))
 }
 
 fn diff(cx: &mut JsContext<'_>, this: JsValue, args: &[JsValue], is_since: bool) -> JsResult<JsValue> {
@@ -114,43 +100,14 @@ fn diff(cx: &mut JsContext<'_>, this: JsValue, args: &[JsValue], is_since: bool)
     if is_since {
         dur = dur.negated();
     }
-    Ok(alloc_temporal_default(cx.vm, PROTO_DURATION, TemporalObj::Duration(dur)))
+    Ok(TemporalObj::Duration(dur).alloc(cx.vm))
 }
 
 fn round(cx: &mut JsContext<'_>, this: JsValue, args: &[JsValue]) -> JsResult<JsValue> {
     let ns = require_instant(cx, this)?;
-    let arg0 = arg(args, 0);
-    let (opts, unit_direct) = if arg0.is_string() {
-        (None, Some(arg0))
-    } else if arg0.is_object() {
-        (Some(arg0), None)
-    } else {
-        return Err(cx.vm.type_error("round requires a unit string or options object"));
-    };
-    let inc = get_rounding_increment_option(cx, opts)?;
-    let mode = get_rounding_mode_option(cx, opts, RoundingMode::HalfExpand)?;
-    let su = if let Some(sv) = unit_direct {
-        let s = cx.to_string(sv)?;
-        let u = Unit::parse(&s).ok_or_else(|| cx.vm.range_error("Invalid smallestUnit"))?;
-        if u.is_date() {
-            return Err(cx.vm.range_error("Invalid smallestUnit for Instant.round"));
-        }
-        u
-    } else {
-        get_unit_option(cx, opts, "smallestUnit", UnitGroup::Time, false, true)?.unwrap()
-    };
-    let max_inc: u64 = match su {
-        Unit::Hour => 24,
-        Unit::Minute => 1440,
-        Unit::Second => 86_400,
-        Unit::Millisecond => 86_400_000,
-        Unit::Microsecond => 86_400_000_000,
-        Unit::Nanosecond => 86_400_000_000_000,
-        _ => return Err(cx.vm.range_error("Invalid unit")),
-    };
-    validate_rounding_increment(cx, inc, max_inc, true)?;
+    let (su, inc, mode) = RoundTarget::Instant.settings(cx, arg(args, 0))?;
     let r = round_instant(ns, su, inc as i128, mode).map_err(|e| cx.vm.range_error(e))?;
-    Ok(alloc_temporal_default(cx.vm, PROTO_INSTANT, TemporalObj::Instant(r)))
+    Ok(TemporalObj::Instant(r).alloc(cx.vm))
 }
 
 fn equals(cx: &mut JsContext<'_>, this: JsValue, args: &[JsValue]) -> JsResult<JsValue> {
@@ -190,7 +147,7 @@ fn to_string_m(cx: &mut JsContext<'_>, this: JsValue, args: &[JsValue]) -> JsRes
         }
         None => None,
     };
-    let (prec, _) = resolve_to_string_precision(cx, digits, su, true)?;
+    let prec = resolve_to_string_precision(cx, digits, su, true)?;
     let s = format_instant_str(ns, tz, prec, mode);
     Ok(cx.vm.new_string(&s))
 }
@@ -204,7 +161,7 @@ fn to_json(cx: &mut JsContext<'_>, this: JsValue, _: &[JsValue]) -> JsResult<JsV
 fn to_zoned_dt_iso(cx: &mut JsContext<'_>, this: JsValue, args: &[JsValue]) -> JsResult<JsValue> {
     let ns = require_instant(cx, this)?;
     let tz = to_timezone_id(cx, arg(args, 0))?;
-    Ok(alloc_temporal_default(cx.vm, PROTO_ZONED_DATE_TIME, TemporalObj::ZonedDateTime { epoch_ns: ns, tz, cal: CalendarId::Iso8601 }))
+    Ok(TemporalObj::ZonedDateTime { epoch_ns: ns, tz, cal: CalendarId::Iso8601 }.alloc(cx.vm))
 }
 
 fn date_to_temporal_instant(cx: &mut JsContext<'_>, this: JsValue, _: &[JsValue]) -> JsResult<JsValue> {
@@ -219,18 +176,15 @@ fn date_to_temporal_instant(cx: &mut JsContext<'_>, this: JsValue, _: &[JsValue]
     if !instant_within_limits(ns) {
         return Err(cx.vm.range_error("Instant out of range"));
     }
-    Ok(alloc_temporal_default(cx.vm, PROTO_INSTANT, TemporalObj::Instant(ns)))
+    Ok(TemporalObj::Instant(ns).alloc(cx.vm))
 }
 
 pub(super) fn install(vm: &mut Vm, ns: ObjId) {
-    define_temporal_type(
+    TemporalKind::Instant.define(
         vm,
         ns,
-        PROTO_INSTANT,
-        "Instant",
         1,
         ctor,
-        "Temporal.Instant",
         &[
             ("from", 1, from),
             ("fromEpochMilliseconds", 1, from_epoch_ms),
@@ -245,10 +199,7 @@ pub(super) fn install(vm: &mut Vm, ns: ObjId) {
             ("round", 1, round),
             ("equals", 1, equals),
             ("toString", 0, to_string_m),
-            ("toLocaleString", 0, |cx, t, args| {
-                let ns = require_instant(cx, t)?;
-                crate::builtins::intl::datetime::temporal_to_locale_string(cx, &TemporalObj::Instant(ns), args)
-            }),
+            ("toLocaleString", 0, |cx, t, args| TemporalKind::Instant.to_locale_string(cx, t, args)),
             ("toJSON", 0, to_json),
             ("valueOf", 0, value_of_throw),
             ("toZonedDateTimeISO", 1, to_zoned_dt_iso),

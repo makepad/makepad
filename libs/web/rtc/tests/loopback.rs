@@ -1,12 +1,15 @@
 //! Headless WebRTC loopback integration tests, resource-limit / RAII teardown tests,
 //! and hostile corrupt-packet zero-panic security regression suite.
 
+mod common;
+
 use makepad_web_rtc::{
+    rtp_capabilities,
     yuv::{make_cpu_nv12_surface, synthetic_nv12},
     DataChannelId, DataChannelInit, DataChannelPayload, DataChannelState, LiveAudioTrackSource,
-    LiveVideoTrackSource, MediaStreamTrack, PeerConnectionState, RtcConfiguration, RtcEngine,
+    LiveVideoTrackSource, MediaStream, MediaStreamTrack, PeerConnectionState, RtcConfiguration, RtcEngine,
     RtcError, RtcEvent, RtcPeerConnection, RtcStatEntry, SdpType, SessionDescription,
-    SignalingState, TrackCapabilities, TrackId,
+    SignalingState, ToneChange, TrackCapabilities, TrackId, TrackKind, TrackReadyState, TransceiverDirection,
 };
 use makepad_web_types::{
     media::{VideoFrameBacking, VideoPixelLayout},
@@ -139,15 +142,15 @@ fn rtc_loopback_datachannel_and_buffered_amount_low() {
     assert_eq!(a.data_channel_state(dc_a), Some(DataChannelState::Open), "dc_a open");
     let dc_b = dc_b.expect("peer B received DataChannelOpened('chat')");
 
-    // Set bufferedAmountLowThreshold and send 100 strings + one 64 KiB binary blob!
+    // Send 100 strings and a maximum-sized binary message.
     a.set_data_channel_buffered_amount_low_threshold(dc_a, 4096);
     for i in 0..100u32 {
         a.send_data_channel(dc_a, DataChannelPayload::Text(format!("msg-{i:03}")))
             .expect("send text");
     }
-    let big_bin: Vec<u8> = (0..65_536usize).map(|i| ((i * 31 + 7) & 0xff) as u8).collect();
+    let big_bin: Vec<u8> = (0..262_144usize).map(|i| ((i * 31 + 7) & 0xff) as u8).collect();
     a.send_data_channel(dc_a, DataChannelPayload::Binary(big_bin.clone()))
-        .expect("send 64 KiB binary");
+        .expect("send 256 KiB binary");
     assert!(
         a.data_channel_buffered_amount(dc_a) > 4096,
         "bufferedAmount must reflect queued bytes synchronously after send()"
@@ -202,7 +205,7 @@ fn rtc_loopback_datachannel_and_buffered_amount_low() {
     for (i, s) in got_strings.iter().enumerate() {
         assert_eq!(s, &format!("msg-{i:03}"), "exact ordering preserved");
     }
-    assert_eq!(got_binary.as_deref(), Some(big_bin.as_slice()), "64 KiB binary intact");
+    assert_eq!(got_binary.as_deref(), Some(big_bin.as_slice()), "256 KiB binary intact");
     assert!(got_low, "bufferedAmountLow event fired as drain completed");
     assert!(got_from_b, "reverse direction B->A delivered");
     assert_eq!(a.data_channel_buffered_amount(dc_a), 0);
@@ -345,6 +348,7 @@ fn goertzel_power(samples: &[f32], freq_hz: f64, sample_rate: f64) -> f64 {
 
 #[test]
 fn rtc_loopback_audio_opus_and_video_h264() {
+    let video = common::sends_h264();
     let policy = RtcPolicyConfig::for_loopback_tests();
     let mut a =
         RtcPeerConnection::new("http://localhost:8080", RtcConfiguration::default(), policy.clone(), true)
@@ -383,7 +387,7 @@ fn rtc_loopback_audio_opus_and_video_h264() {
         ),
     ));
 
-    a.add_track(Arc::clone(&local_audio), vec!["local-stream".into()])
+    let microphone = a.add_track(Arc::clone(&local_audio), vec!["local-stream".into()])
         .expect("add audio");
     a.add_track(Arc::clone(&local_video), vec!["local-stream".into()])
         .expect("add video");
@@ -429,6 +433,7 @@ fn rtc_loopback_audio_opus_and_video_h264() {
                                 bytes.iter().take(160 * 120).any(|&y| y > 24)
                             }
                             VideoFrameBacking::GpuHandle { handle, .. } => *handle != 0,
+                            VideoFrameBacking::HostRef(_) => false,
                         };
                         assert!(non_zero_luma, "decoded video frame must have non-zero luma");
                         decoded_video_frames += 1;
@@ -444,12 +449,13 @@ fn rtc_loopback_audio_opus_and_video_h264() {
                 for c in chunks {
                     assert_eq!(c.sample_rate, 48_000);
                     decoded_audio_chunks += 1;
-                    decoded_pcm.extend_from_slice(&c.samples);
+                    assert_eq!(c.channels, 2, "Opus is stereo whatever its sender had");
+                    decoded_pcm.extend(c.samples.iter().step_by(2));
                 }
             }
         }
 
-        if decoded_video_frames >= 3 && decoded_audio_chunks >= 5 {
+        if (decoded_video_frames >= 3 || !video) && decoded_audio_chunks >= 5 {
             break;
         }
         thread::sleep(Duration::from_millis(10));
@@ -457,10 +463,11 @@ fn rtc_loopback_audio_opus_and_video_h264() {
 
     assert!(remote_video_id.is_some(), "Peer B received remote video track");
     assert!(remote_audio_id.is_some(), "Peer B received remote audio track");
-    assert!(
-        decoded_video_frames >= 3,
-        "expected >= 3 decoded H.264 frames, got {decoded_video_frames}"
-    );
+    if video {
+        assert!(decoded_video_frames >= 3, "expected >= 3 decoded H.264 frames, got {decoded_video_frames}");
+    } else {
+        assert_eq!(decoded_video_frames, 0, "no H.264 encoder here, so no picture is sent");
+    }
     assert!(
         decoded_audio_chunks >= 5,
         "expected >= 5 decoded Opus 48 kHz chunks, got {decoded_audio_chunks}"
@@ -486,6 +493,33 @@ fn rtc_loopback_audio_opus_and_video_h264() {
     });
     assert!(sent_ok, "Peer A getStats() must report non-zero outbound packets/bytes");
     assert!(recv_ok, "Peer B getStats() must report non-zero inbound packets/bytes");
+
+    // The same stream goes on as G.711, and with key presses in its place.
+    let mut parameters = a.sender_parameters(microphone).unwrap();
+    parameters.encodings[0].codec = rtp_capabilities(TrackKind::Audio).codecs.into_iter().find(|c| c.mime_type == "audio/PCMU");
+    a.set_sender_parameters(microphone, parameters).unwrap();
+    assert_eq!(a.insert_dtmf(microphone, "1e", 40, 30), Err(RtcError::InvalidCharacterError("'E' is not a tone".into())));
+    assert_eq!(a.insert_dtmf(microphone, "7,b", 10, 0), Ok(true));
+    assert_eq!(a.insert_dtmf(microphone, "a,", 10, 0), Ok(false), "a step is due already");
+    assert_eq!(a.play_tone(microphone), Some(ToneChange { tone: "A".into(), next_in_ms: Some(70) }));
+    assert_eq!(a.tone_buffer(microphone), ",");
+    let track = remote_audio_id.and_then(|id| b.track_by_id(id)).unwrap();
+    let heard = track.audio_source().unwrap();
+    let mut pcm = Vec::new();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while pcm.len() < 4_800 && Instant::now() < deadline {
+        let mut chunks = Vec::new();
+        heard.drain_chunks(&mut chunks);
+        pcm.extend(chunks.into_iter().filter(|c| c.channels == 1).flat_map(|c| c.samples));
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(track.settings().channel_count, Some(1));
+    let (p440, p1200) = (goertzel_power(&pcm[960..], 440.0, 48_000.0), goertzel_power(&pcm[960..], 1200.0, 48_000.0));
+    assert!(p440 > 1.0 && p440 > p1200 * 10.0, "G.711 carries the tone: {p440} and {p1200}");
+    assert_eq!(a.play_tone(microphone), Some(ToneChange { tone: ",".into(), next_in_ms: Some(2_000) }));
+    assert_eq!(a.play_tone(microphone), Some(ToneChange { tone: String::new(), next_in_ms: None }));
+    a.replace_track(microphone, None).unwrap();
+    assert!(!a.can_insert_dtmf(microphone) && a.play_tone(microphone).is_none());
 
     a.close();
     b.close();
@@ -569,7 +603,15 @@ fn rtc_resource_limits_and_teardown() {
             Err(RtcError::QuotaExceededError(_))
         ));
         drop(stream);
-        // Engine still holds tracks until drop; dropping engine MUST invoke stop() on both handles!
+        // The page let go of its last tracks: the devices close, whatever the engine still does.
+        assert!(video_stopped.load(Ordering::Acquire) && audio_stopped.load(Ordering::Acquire));
+        assert_eq!(engine.active_capture_state(), ActiveCaptureState::default());
+
+        video_stopped.store(false, Ordering::Release);
+        audio_stopped.store(false, Ordering::Release);
+        let stream = engine.open_local_capture(Some(Default::default()), Some(Default::default()), Arc::new(|| {})).unwrap();
+        drop(engine);
+        assert!(stream.tracks().iter().all(|t| t.ready_state() == TrackReadyState::Ended));
     }
     assert!(
         video_stopped.load(Ordering::Acquire),
@@ -579,6 +621,97 @@ fn rtc_resource_limits_and_teardown() {
         audio_stopped.load(Ordering::Acquire),
         "dropping RtcEngine must immediately call AudioCaptureHandle::stop()"
     );
+}
+
+#[test]
+fn cloned_track_keeps_indicator_active_until_last_clone_stops() {
+    let stopped = || Arc::new(AtomicBool::new(false));
+    let host = Arc::new(MockHost { video_stopped: stopped(), audio_stopped: stopped(), last_state: Mutex::default() });
+    let engine = || RtcEngine::new("https://app.example".into(), RtcPolicyConfig::default(),
+        MediaDevicePolicy::AllowAllForTests, Some(host.clone()));
+    let open = |engine: &mut RtcEngine| {
+        host.video_stopped.store(false, Ordering::Release);
+        host.audio_stopped.store(false, Ordering::Release);
+        engine.open_local_capture(Some(Default::default()), Some(Default::default()), Arc::new(|| {})).unwrap()
+    };
+    // The video and audio tracks the indicator counts, and whether it agrees with the devices.
+    let shown = |engine: &RtcEngine| {
+        let state = engine.active_capture_state();
+        assert_eq!((state.camera_active, state.mic_active),
+            (!host.video_stopped.load(Ordering::Acquire), !host.audio_stopped.load(Ordering::Acquire)));
+        (state.active_video_tracks, state.active_audio_tracks)
+    };
+    let cloned = |stream: &MediaStream| {
+        let clones = [0, 1].map(|i| stream.tracks()[i].clone_track());
+        for (original, copy) in stream.tracks().iter().zip(&clones) {
+            assert_ne!(original.id_string(), copy.id_string());
+            original.set_enabled(false);
+            assert!(copy.enabled());
+        }
+        stream.tracks().iter().for_each(|t| t.stop());
+        assert!(stream.tracks().iter().all(|t| t.ready_state() == TrackReadyState::Ended));
+        for track in stream.tracks() {
+            let ended = track.clone_track();
+            assert!(!ended.enabled());
+            assert_eq!(ended.ready_state(), TrackReadyState::Ended);
+            assert_eq!(ended.source().live_tracks(), 1);
+        }
+        clones
+    };
+    // What the device delivers now, through any track of it.
+    let frame = |track: &MediaStreamTrack| track.video_source().unwrap().poll_capture();
+    let sound = |track: &MediaStreamTrack| {
+        let mut chunks = Vec::new();
+        track.audio_source().unwrap().drain_chunks(&mut chunks);
+        chunks.len()
+    };
+
+    let mut page = engine();
+    let stream = open(&mut page);
+    assert_eq!(shown(&page), (1, 1));
+    let before = frame(&stream.tracks()[0]);
+    let [video, audio] = cloned(&stream);
+    assert_eq!(shown(&page), (1, 1), "the originals stopped, the clones record on");
+    drop(stream);
+    assert_eq!(shown(&page), (1, 1));
+    assert!(before.is_some() && frame(&video) > before, "new pictures arrive");
+    assert!(sound(&audio) > 0, "new sound arrives");
+    let third = video.clone_track();
+    assert_eq!(shown(&page), (2, 1));
+    audio.stop();
+    assert_eq!((shown(&page), sound(&audio)), ((2, 0), 0));
+    video.stop();
+    assert_eq!(shown(&page), (1, 0));
+    drop(third);
+    assert_eq!((shown(&page), frame(&video)), ((0, 0), None));
+
+    // Each opening is a capture of its own, under the permission it was opened with.
+    let stream = open(&mut page);
+    let [old, audio] = cloned(&stream);
+    let first: Vec<_> = page.captures().collect();
+    assert_eq!(first.iter().map(|c| (c.permission, c.kind, c.live_tracks)).collect::<Vec<_>>(),
+        [(MediaDeviceKind::VideoInput, TrackKind::Video, 1), (MediaDeviceKind::AudioInput, TrackKind::Audio, 1)]);
+    // Revoking one kind leaves the other's clone recording, shown, and in reach of the next revoke.
+    page.revoke_capture(true, false);
+    assert_eq!((shown(&page), frame(&old)), ((0, 1), None));
+    assert!(sound(&audio) > 0);
+    assert!(host.last_state.lock().unwrap().mic_active);
+    page.revoke_capture(false, true);
+    assert_eq!((shown(&page), sound(&audio)), ((0, 0), 0));
+    assert_eq!(*host.last_state.lock().unwrap(), ActiveCaptureState::default());
+    let _stream = open(&mut page);
+    drop((old, audio));
+    assert_eq!(shown(&page), (1, 1), "the end of a revoked capture's tracks is not this one's");
+    assert!(page.captures().all(|c| first.iter().all(|f| f.incarnation != c.incarnation)));
+
+    // A navigation ends the clones too.
+    let mut page = engine();
+    let clones = cloned(&open(&mut page));
+    assert_eq!(shown(&page), (1, 1));
+    page.shutdown_all();
+    assert_eq!((shown(&page), frame(&clones[0]), sound(&clones[1])), ((0, 0), None, 0));
+    assert!(clones.iter().all(|t| t.ready_state() == TrackReadyState::Ended));
+    assert_eq!(*host.last_state.lock().unwrap(), ActiveCaptureState::default());
 }
 
 #[test]
@@ -612,7 +745,7 @@ fn rtc_corrupt_sdp_stun_dtls_sctp_never_panics() {
         while let Some(p) = s_dtls.transmit() { let _ = c_dtls.receive(&p, step * 10); }
     }
     let keys: SrtpKeys = c_dtls.srtp_keys().unwrap();
-    let mut mux = RtpMux::new(&keys).unwrap();
+    let mut mux = RtpMux::new(&keys, "me").unwrap();
     let mut sctp_init = Sctp::initiator_webrtc(5000, 5000, [1; 8], 0);
     let mut sctp_resp = Sctp::responder_webrtc(5000, [2; 32], 0);
 
@@ -713,4 +846,32 @@ fn rtc_corrupt_sdp_stun_dtls_sctp_never_panics() {
         })
         .is_err());
     pc.close();
+}
+
+#[test]
+fn rtc_sender_without_a_track_is_silent_at_once() {
+    let peer = || RtcPeerConnection::new("http://localhost:8080", RtcConfiguration::default(), RtcPolicyConfig::for_loopback_tests(), true).unwrap();
+    let (mut a, mut b, mut ev_a, mut ev_b) = (peer(), peer(), Vec::new(), Vec::new());
+    let capture = MockAudioCapture { sample_cursor: AtomicU32::new(0), stopped: Arc::new(AtomicBool::new(false)) };
+    let source = LiveAudioTrackSource::new_capture(Box::new(capture), "mic0".into(), "grp0".into(), TrackCapabilities::default());
+    a.add_track(Arc::new(MediaStreamTrack::new_audio("MockMic".into(), source)), vec!["s".into()]).unwrap();
+    negotiate(&mut a, &mut b);
+    let heard = Arc::clone(&b.transceivers()[0].receiver.track);
+    let deadline = Instant::now() + Duration::from_secs(8);
+    while heard.muted() {
+        assert!(Instant::now() < deadline, "the microphone is not heard");
+        pump_pair(&mut a, &mut b, &mut ev_a, &mut ev_b);
+        thread::sleep(Duration::from_millis(1));
+    }
+    let (id, sender) = (a.transceivers()[0].id, a.transceivers()[0].sender.id);
+    a.replace_track(sender, None).unwrap();
+    for direction in [TransceiverDirection::Inactive, TransceiverDirection::SendRecv] {
+        a.set_transceiver_direction(id, direction).unwrap();
+        negotiate(&mut a, &mut b);
+        assert!(heard.muted());
+    }
+    for _ in 0..50 {
+        thread::sleep(Duration::from_millis(1));
+        assert!(heard.muted(), "nothing is sent, so nothing can arrive");
+    }
 }

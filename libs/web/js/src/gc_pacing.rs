@@ -8,6 +8,10 @@
 //! Arenas past 64 Ki slots grow by a quarter instead of doubling, so one
 //! slot over a power of two costs a quarter more memory, not twice as much.
 //!
+//! While minor collections run (`gc_gen.rs`), a collection comes a
+//! nursery after the last one, never past the trigger above: the heap peaks
+//! where it would with full collections alone.
+//!
 //! Marking stays atomic: see `collect` in `gc.rs` for why an incremental
 //! mark is not sound against this crate's embedders.
 
@@ -51,10 +55,13 @@ impl GcHeap {
 
     /// At a boundary between host turns (no frame running), whether to
     /// collect now rather than at a safepoint inside the next turn: a
-    /// collection is due, or half its headroom is spent.
+    /// collection is due, or half its headroom is spent. A yes makes the
+    /// collection that follows a paced one, so it may be minor (`gc_gen.rs`).
     pub(crate) fn wants_boundary_collection(&self) -> bool {
         let headroom = self.next_gc_threshold.saturating_sub(self.live_after_gc);
-        self.gc_needed || self.allocated_since_gc() >= (headroom / 2).max(MIN_BOUNDARY_BYTES)
+        let due = self.gc_needed || self.allocated_since_gc() >= (headroom / 2).max(MIN_BOUNDARY_BYTES);
+        self.marks.gen.boundary_due.set(due);
+        due
     }
 }
 

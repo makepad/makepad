@@ -15,6 +15,7 @@ pub(crate) struct FontInfo {
     pub(crate) font_id: u32,
     pub(crate) autospace: autospace::AutoSpaceFlags,
     pub(crate) hang: crate::text_hang::Hang,
+    pub(crate) trim: crate::text_hang::SpacingTrim,
     pub(crate) ascent: f32,
     pub(crate) descent: f32,
     /// Ascent and descent with the half-leading of the line height added.
@@ -26,10 +27,13 @@ pub(crate) fn font_info(ctx: &mut Ctx, style: &ComputedStyle) -> FontInfo {
     let font_id = ctx.fonts.intern_style(style);
     let font = ctx.fonts.arc(font_id);
     let m = ctx.measurer.font_metrics(&font);
-    let line = style.inherited.line_height_px(m.line_height);
-    let half = (line - (m.ascent + m.descent)) / 2.0;
+    let strut = style.inherited.ext.as_ref().and_then(|e| e.font_metrics.as_ref())
+        .map_or(m, |metrics| metrics.apply(font.size_px, m));
+    let line = style.inherited.line_height_px(strut.line_height);
+    let half = (line - (strut.ascent + strut.descent)) / 2.0;
     FontInfo { font, font_id, autospace: autospace::parse_text_autospace(&style.box_style, &style.inherited),
-        hang: crate::text_hang::Hang::from_style(style), ascent: m.ascent, descent: m.descent, above: m.ascent + half, below: m.descent + half }
+        trim: crate::text_hang::SpacingTrim::from_style(style),
+        hang: crate::text_hang::Hang::from_style(style), ascent: m.ascent, descent: m.descent, above: strut.ascent + half, below: strut.descent + half }
 }
 
 impl SegBuilder {
@@ -47,30 +51,17 @@ impl SegBuilder {
         }
     }
 
-    /// Only relax keep-all for paragraphs without an ordinary internal wrap
-    /// opportunity. Otherwise even a narrow measure retains the word boundaries.
-    pub(crate) fn resolve_keep_all_breaks(&mut self) {
-        if self.keep_all_breaks.is_empty() { return; }
-        let mut start = 0;
-        let mut candidates = self.keep_all_breaks.iter().copied().peekable();
-        for paragraph in self.out.segs.split_mut(|s| s.kind == SegKind::Break) {
-            let end = start + paragraph.len();
-            let last = paragraph.iter().rposition(|s| matches!(s.kind, SegKind::Word | SegKind::Atomic));
-            let allow = last.is_some_and(|last| !paragraph[..last].iter().any(|s| s.break_after)
-                && !paragraph[..=last].iter().any(|s| s.break_before));
-            while let Some(i) = candidates.next_if(|&i| i < end) {
-                if allow { paragraph[i - start].keep_all_fallback_after = true; }
-            }
-            start = end + 1;
-        }
-    }
-
-    /// Keep a cursive run in the same face with its connections intact.
-    pub(crate) fn untracked_font(&mut self, ctx: &mut Ctx, source: usize) -> usize {
+    /// A variant run keeps the line strut of its source font.
+    pub(crate) fn variant_font(&mut self, ctx: &mut Ctx, source: usize, small_caps: bool) -> usize {
         let mut info = self.out.fonts[source].clone();
         let f = &info.font;
-        info.font_id = ctx.fonts.intern_parts(&f.families, f.size_px, f.weight, f.italic, 0.0, f.word_spacing);
+        let (size, tracking) = if small_caps { (f.size_px * 0.8, f.letter_spacing) } else { (f.size_px, 0.0) };
+        info.font_id = ctx.fonts.intern_parts(&f.families, size, f.weight, f.italic, tracking, f.word_spacing);
         info.font = ctx.fonts.arc(info.font_id);
+        if small_caps {
+            let metrics = ctx.measurer.font_metrics(&info.font);
+            (info.ascent, info.descent) = (metrics.ascent, metrics.descent);
+        }
         let id = self.out.fonts.len();
         self.out.fonts.push(info);
         id
@@ -89,7 +80,11 @@ impl SegBuilder {
             return;
         };
         let end = self.out.buf.len();
-        let width = ctx.measurer.measure_width(&self.out.fonts[font].font, &self.out.buf[start..end]);
+        let (font_spec, text) = (&self.out.fonts[font].font, &self.out.buf[start..end]);
+        let width = match self.combine {
+            Some(combine) => crate::text_combine::measure(&mut *ctx.measurer, font_spec, text, combine),
+            None => ctx.measurer.measure_width(font_spec, text),
+        };
         self.line_x += width;
         self.out.segs.push(Seg {
             after_first_line: self.after_first_line,
@@ -102,7 +97,6 @@ impl SegBuilder {
             break_before: false,
             break_after,
             ov_break_depth: 0,
-            keep_all_fallback_after: false,
             overflow_min_break_after: false,
             preserved: false,
             hang_uncond: false,
@@ -116,6 +110,8 @@ impl SegBuilder {
             intrinsic_hang: 0.0,
             autospace_before: 0.0,
             autospace_barrier_after: false,
+            trimmed: false,
+            trim_at_wrap: None,
         });
     }
 
@@ -201,7 +197,6 @@ impl SegBuilder {
             break_before: false,
             break_after: wraps,
             ov_break_depth: 0,
-            keep_all_fallback_after: false,
             overflow_min_break_after: false,
             preserved,
             hang_uncond: false,
@@ -215,6 +210,8 @@ impl SegBuilder {
             intrinsic_hang: 0.0,
             autospace_before: 0.0,
             autospace_barrier_after: false,
+            trimmed: false,
+            trim_at_wrap: None,
         });
     }
 
@@ -247,7 +244,6 @@ impl SegBuilder {
             break_before: false,
             break_after: wraps,
             ov_break_depth: 0,
-            keep_all_fallback_after: false,
             overflow_min_break_after: false,
             preserved,
             hang_uncond: false,
@@ -261,6 +257,8 @@ impl SegBuilder {
             intrinsic_hang: 0.0,
             autospace_before: 0.0,
             autospace_barrier_after: false,
+            trimmed: false,
+            trim_at_wrap: None,
         });
     }
 }

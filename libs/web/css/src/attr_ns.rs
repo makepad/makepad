@@ -7,23 +7,46 @@ use crate::registered::{matches_syntax, parse_syntax, Syntax, SyntaxType};
 use crate::shorthand::trim;
 use crate::tokenizer::{block_end, Token};
 use crate::values::{
-    comp_ident, split_components, valid_declaration_value, valid_free_form, valid_var_args, LengthCtx,
+    comp_ident, valid_declaration_value, valid_free_form, valid_var_args, LengthCtx, RelativeUnit,
 };
 use std::collections::HashMap;
 use std::sync::Arc;
 
-/// True when `tokens` contains a `var(...)`, `env(...)`, `attr(...)`, `if(...)`,
-/// `inherit(...)`, or `ident(...)` function that requires computed-value substitution.
+/// Functions substituted at computed-value time. Custom functions keep the caller's spelling.
+#[derive(Clone, Copy)]
+pub(crate) enum Substitution {
+    Var,
+    Env,
+    Attr,
+    If,
+    Inherit,
+    Ident,
+    RandomItem,
+    Custom,
+}
+
+pub(crate) const SUBSTITUTIONS: &[(&str, Substitution)] = &[
+    ("var", Substitution::Var),
+    ("env", Substitution::Env),
+    ("attr", Substitution::Attr),
+    ("if", Substitution::If),
+    ("inherit", Substitution::Inherit),
+    ("ident", Substitution::Ident),
+    ("random-item", Substitution::RandomItem),
+];
+
+impl Substitution {
+    pub(crate) fn named(name: &str) -> Option<Self> {
+        if name.starts_with("--") {
+            return Some(Self::Custom);
+        }
+        SUBSTITUTIONS.iter().find(|(key, _)| name.eq_ignore_ascii_case(key)).map(|&(_, kind)| kind)
+    }
+}
+
+/// True when `tokens` contains a function that requires computed-value substitution.
 pub(crate) fn contains_subst(tokens: &[Token]) -> bool {
-    tokens.iter().any(|t| {
-        matches!(t, Token::Function(n) if n.eq_ignore_ascii_case("var")
-            || n.eq_ignore_ascii_case("env")
-            || n.eq_ignore_ascii_case("attr")
-            || n.eq_ignore_ascii_case("if")
-            || n.eq_ignore_ascii_case("inherit")
-            || n.eq_ignore_ascii_case("ident")
-            || n.eq_ignore_ascii_case("random-item"))
-    })
+    tokens.iter().any(|t| matches!(t, Token::Function(n) if Substitution::named(n).is_some()))
 }
 
 #[derive(Clone, Debug)]
@@ -48,14 +71,8 @@ pub(crate) enum AttrSyntax {
     Union(Vec<AttrSyntax>),
 }
 
-pub(crate) const VALID_UNITS: &[&str] = &[
+const NON_RELATIVE_ATTR_UNITS: &[&str] = &[
     "px", "in", "cm", "mm", "q", "pt", "pc",
-    "em", "ex", "cap", "ch", "ic", "rem", "rex", "rcap", "rch", "ric", "lh", "rlh",
-    "vw", "vh", "vi", "vb", "vmin", "vmax",
-    "svw", "svh", "svi", "svb", "svmin", "svmax",
-    "lvw", "lvh", "lvi", "lvb", "lvmin", "lvmax",
-    "dvw", "dvh", "dvi", "dvb", "dvmin", "dvmax",
-    "cqw", "cqh", "cqi", "cqb", "cqmin", "cqmax",
     "deg", "rad", "grad", "turn",
     "s", "ms", "hz", "khz",
     "dpi", "dpcm", "dppx", "x", "fr",
@@ -101,9 +118,9 @@ pub(crate) fn matches_attr_syntax(syn: &AttrSyntax, tokens: &[Token]) -> bool {
     let v = trim(tokens);
     match syn {
         AttrSyntax::Universal => valid_declaration_value(v, false),
-        AttrSyntax::Ident => matches!(split_components(v).as_slice(), [one] if comp_ident(one).is_some()),
-        AttrSyntax::Frequency => matches!(split_components(v).as_slice(),
-            [[Token::Dimension { unit, .. }]] if unit.eq_ignore_ascii_case("hz") || unit.eq_ignore_ascii_case("khz")),
+        AttrSyntax::Ident => comp_ident(v).is_some(),
+        AttrSyntax::Frequency => matches!(v, [Token::Dimension { unit, .. }]
+            if unit.eq_ignore_ascii_case("hz") || unit.eq_ignore_ascii_case("khz")),
         AttrSyntax::Union(alts) => alts.iter().any(|a| matches_attr_syntax(a, v)),
         AttrSyntax::Reg(s) => {
             if matches_syntax(s, v) {
@@ -112,7 +129,7 @@ pub(crate) fn matches_attr_syntax(syn: &AttrSyntax, tokens: &[Token]) -> bool {
             // Also accept calc() for <time>, <resolution>, <percentage>.
             let ctx = LengthCtx::default();
             if let Syntax::Typed(alts) = s {
-                if let [one] = split_components(v).as_slice() {
+                if let Some(one) = crate::values::only_component(v) {
                     return alts.iter().any(|(t, _)| match t {
                         SyntaxType::Time => parse_time(one, &ctx).is_some(),
                         SyntaxType::Resolution => parse_resolution(one, &ctx).is_some(),
@@ -148,6 +165,15 @@ pub(crate) fn split_attr_args(args: &[Token], require_closed: bool) -> Option<(&
     Some((args, None))
 }
 
+/// Validate even an unused fallback before resolving any dependencies.
+pub(crate) fn checked_args(args: &[Token]) -> Option<(&[Token], Option<&[Token]>)> {
+    let (head, fallback) = split_attr_args(args, false)?;
+    if fallback.is_some_and(|fb| !valid_free_form(fb, true, false)) {
+        return None;
+    }
+    Some((head, fallback.map(trim).map(crate::values::unwrap_braces)))
+}
+
 /// Parses `<attr-name> [<attr-type>]?` (the head before any `,`).
 pub(crate) fn parse_attr_head(head: &[Token]) -> Option<(String, AttrType)> {
     let head = trim(head);
@@ -160,7 +186,7 @@ pub(crate) fn parse_attr_head(head: &[Token]) -> Option<(String, AttrType)> {
         i += 1;
     }
     let Token::Ident(raw_name) = head.get(i)? else { return None };
-    let attr_name = raw_name.to_ascii_lowercase();
+    let attr_name = raw_name.clone();
     i += 1;
     let rest = trim(&head[i..]);
     if rest.is_empty() {
@@ -172,7 +198,7 @@ pub(crate) fn parse_attr_head(head: &[Token]) -> Option<(String, AttrType)> {
         [Token::Delim('%')] => AttrType::Percent,
         [Token::Ident(u)] => {
             let lu = u.to_ascii_lowercase();
-            if VALID_UNITS.contains(&lu.as_str()) {
+            if NON_RELATIVE_ATTR_UNITS.contains(&lu.as_str()) || RelativeUnit::parse(&lu).is_some() {
                 AttrType::Unit(lu)
             } else {
                 return None;
@@ -192,61 +218,44 @@ pub(crate) fn parse_attr_head(head: &[Token]) -> Option<(String, AttrType)> {
     Some((attr_name, ty))
 }
 
-/// Validates all `var(...)` and `attr(...)` calls in a non-custom property at parse time.
+/// Validates substitution calls in a non-custom property at parse time.
 pub(crate) fn valid_subst_calls(tokens: &[Token], require_closed: bool) -> bool {
+    let valid_part = |part: &[Token], allow_empty| {
+        valid_free_form(part, allow_empty, require_closed) && valid_subst_calls(part, require_closed)
+    };
     let mut i = 0;
     while i < tokens.len() {
-        if let Token::Function(name) = &tokens[i] {
-            let end = block_end(tokens, i);
-            if require_closed && end >= tokens.len() {
-                return false;
-            }
-            let args = &tokens[i + 1..end.min(tokens.len())];
-            if name.eq_ignore_ascii_case("var") || name.eq_ignore_ascii_case("inherit") {
-                if !valid_var_args(args, require_closed) {
-                    return false;
-                }
-            } else if name.eq_ignore_ascii_case("ident") {
-                if trim(args).is_empty() || crate::values::components(args).any(|c| c == [Token::Comma])
-                    || !valid_free_form(args, false, require_closed) || !valid_subst_calls(args, require_closed) {
-                    return false;
-                }
-            } else if name.eq_ignore_ascii_case("attr") {
-                let Some((head, fb)) = split_attr_args(args, require_closed) else { return false };
-                if !valid_free_form(head, false, require_closed) {
-                    return false;
-                }
-                if let Some(fb) = fb {
-                    if !valid_free_form(fb, true, require_closed) {
-                        return false;
-                    }
-                    if !valid_subst_calls(fb, require_closed) {
-                        return false;
-                    }
-                }
-                if !valid_subst_calls(head, require_closed) {
-                    return false;
-                }
-            } else if name.eq_ignore_ascii_case("if") {
-                if !crate::if_fn::valid_if_args(args, require_closed) {
-                    return false;
-                }
-            } else if name.eq_ignore_ascii_case("random-item") {
-                let Some((key, items)) = crate::random_fn::split_item_args(args) else { return false };
-                if !valid_free_form(key, false, require_closed) || !valid_subst_calls(key, require_closed)
-                    || !crate::values::split_commas(args)[1..].iter()
-                        .all(|i| valid_free_form(i, true, require_closed) && valid_subst_calls(i, require_closed))
-                {
-                    return false;
-                }
-                debug_assert!(!items.is_empty());
-            } else if !valid_subst_calls(args, require_closed) {
-                return false;
-            }
-            i = (end + 1).min(tokens.len());
+        let Token::Function(name) = &tokens[i] else {
+            i += 1;
             continue;
+        };
+        let end = block_end(tokens, i);
+        if require_closed && end >= tokens.len() {
+            return false;
         }
-        i += 1;
+        let args = &tokens[i + 1..end];
+        use Substitution as S;
+        let valid = match S::named(name) {
+            Some(S::Var | S::Env | S::Inherit) => valid_var_args(args, require_closed),
+            Some(S::Ident) => !trim(args).is_empty()
+                && !crate::values::components(args).any(|c| c == [Token::Comma])
+                && valid_part(args, false),
+            Some(S::Attr) => {
+                let Some((head, fallback)) = split_attr_args(args, require_closed) else { return false };
+                valid_part(head, false) && fallback.is_none_or(|fb| valid_part(fb, true))
+            }
+            Some(S::If) => crate::if_fn::valid_if_args(args, require_closed),
+            Some(S::RandomItem) => {
+                let Some((key, items)) = crate::random_fn::split_item_args(args) else { return false };
+                valid_part(key, false) && items.iter().all(|item| valid_part(item, true))
+            }
+            Some(S::Custom) => crate::function::valid_call_args(args, require_closed),
+            None => valid_subst_calls(args, require_closed),
+        };
+        if !valid {
+            return false;
+        }
+        i = end + 1;
     }
     true
 }
@@ -254,15 +263,16 @@ pub(crate) fn valid_subst_calls(tokens: &[Token], require_closed: bool) -> bool 
 pub(crate) type Tagged = (Token, bool);
 pub(crate) type TaintMap = HashMap<String, Arc<Vec<bool>>>;
 
-pub(crate) fn untag(v: &[Tagged]) -> Vec<Token> {
-    v.iter().map(|(t, _)| t.clone()).collect()
+/// Consume the temporary tags, retaining whether the whole result needs taint.
+pub(crate) fn untag(tokens: Vec<Tagged>) -> (Vec<Token>, bool) {
+    let tainted = tokens.iter().any(|(_, t)| *t);
+    (tokens.into_iter().map(|(t, _)| t).collect(), tainted)
 }
 
-pub(crate) fn tag_slice(toks: &[Token], taint: Option<&[bool]>) -> Vec<Tagged> {
-    toks.iter()
-        .enumerate()
-        .map(|(i, t)| (t.clone(), taint.and_then(|v| v.get(i).copied()).unwrap_or(false)))
-        .collect()
+pub(crate) fn tag_slice(tokens: &[Token], all: bool, taint: Option<&[bool]>) -> Vec<Tagged> {
+    tokens.iter().enumerate().map(|(i, token)| {
+        (token.clone(), all || taint.is_some_and(|v| v.get(i) == Some(&true)))
+    }).collect()
 }
 
 /// Rejects any `attr()`-tainted token inside `url(...)`, `src(...)`, or a direct
@@ -279,7 +289,7 @@ pub(crate) fn check_attr_taint(tokens: &[Tagged]) -> bool {
                 Token::Url(_) if *tainted => return false,
                 _ if in_image_set && *tainted => return false,
                 Token::Function(name) => {
-                    let close = block_end_tagged(tokens, i);
+                    let close = crate::tokenizer::block_end_by(tokens, i, |(t, _)| t);
                     let inner = &tokens[i + 1..close.min(tokens.len())];
                     let is_url_fn = name.eq_ignore_ascii_case("url")
                         || name.eq_ignore_ascii_case("src")
@@ -302,9 +312,4 @@ pub(crate) fn check_attr_taint(tokens: &[Tagged]) -> bool {
         true
     }
     walk(tokens, false, false)
-}
-
-pub(crate) fn block_end_tagged(tokens: &[Tagged], open: usize) -> usize {
-    let raw: Vec<Token> = tokens.iter().map(|(t, _)| t.clone()).collect();
-    block_end(&raw, open)
 }

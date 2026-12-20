@@ -7,7 +7,7 @@ use crate::ifc::{LineEnd, Lines, PieceKind};
 use crate::inline_segs::{font_info, SegBuilder, SegKind, Segs};
 use makepad_web_css::{ComputedStyle, PropId};
 use makepad_web_types::{Color, TextDecoration};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 pub(crate) fn effective_first_line_style(block: &BoxNode<'_>) -> Option<Arc<ComputedStyle>> {
@@ -72,6 +72,9 @@ fn inherit_from_line(base: &ComputedStyle, origin: &ComputedStyle, fl: &Computed
 pub(crate) struct Styles {
     pub(crate) pseudo: Arc<ComputedStyle>,
     inherited: HashMap<*const ComputedStyle, ComputedStyle>,
+    /// The inline styles whose colour comes from the line: no element from theirs up to the
+    /// block declares one.
+    line_color: HashSet<*const ComputedStyle>,
 }
 
 impl Styles {
@@ -81,14 +84,30 @@ impl Styles {
             Arc::as_ptr(&block.style),
             apply_first_line_override(&block.style, &pseudo),
         );
+        let mut line_color = HashSet::from([Arc::as_ptr(&block.style)]);
+        let mut open = Vec::new();
         for item in &block.inline {
             if let InlineItem::Text { style, .. } | InlineItem::Open { style, .. } = item {
                 inherited
                     .entry(Arc::as_ptr(style))
                     .or_insert_with(|| inherit_from_line(style, &block.style, &pseudo));
             }
+            match item {
+                InlineItem::Open { style, .. } => {
+                    let takes = open.last().copied().unwrap_or(true) && style.box_style.inherits_color;
+                    open.push(takes);
+                    if takes {
+                        line_color.insert(Arc::as_ptr(style));
+                    }
+                }
+                InlineItem::Text { style, .. } if open.last().copied().unwrap_or(true) => {
+                    line_color.insert(Arc::as_ptr(style));
+                }
+                InlineItem::Close => { open.pop(); }
+                _ => {}
+            }
         }
-        Self { pseudo, inherited }
+        Self { pseudo, inherited, line_color }
     }
 
     pub(crate) fn get(&self, style: &Arc<ComputedStyle>) -> &ComputedStyle {
@@ -180,26 +199,33 @@ impl Lines<'_, '_> {
             return (style.inherited.color, decoration);
         };
         let fl = &styles.pseudo;
-        let color = if style.inherited.color == self.b.style.inherited.color {
+        let inherits = styles.line_color.contains(&(style as *const ComputedStyle));
+        let mut color = if inherits && style.inherited.color == self.b.style.inherited.color {
             fl.inherited.color
         } else {
             style.inherited.color
         };
         let bs = &fl.box_style;
-        let line = bs.text_decoration_line;
+        let line = bs.paint.text_decoration_line;
         if !line.is_none() {
             if !(decoration.underline || decoration.overline || decoration.line_through) {
-                decoration.color = bs.text_decoration_color.unwrap_or(fl.inherited.color);
-                decoration.style = bs.text_decoration_style;
+                decoration.color = bs.paint.text_decoration_color.unwrap_or(fl.inherited.color);
+                decoration.style = bs.paint.text_decoration_style;
                 decoration.thickness = bs
+                    .paint
                     .text_decoration_thickness
                     .as_ref()
                     .map(|t| t.resolve(fl.inherited.font_size));
-                decoration.underline_offset = bs.text_underline_offset;
+                decoration.underline_offset = bs.paint.text_underline_offset;
             }
             decoration.underline |= line.underline;
             decoration.overline |= line.overline;
             decoration.line_through |= line.line_through;
+        }
+        let fade = |c: Color| Color { a: (f32::from(c.a) * bs.fx.opacity.clamp(0.0, 1.0)).round() as u8, ..c };
+        if bs.fx.opacity < 1.0 {
+            color = fade(color);
+            decoration.color = fade(decoration.color);
         }
         (color, decoration)
     }

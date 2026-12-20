@@ -1,12 +1,13 @@
 //! Bookmarks: the omnibox star toggles the page (filled and tinted while bookmarked; Cmd/Ctrl+D
 //! too), the ⋮ menu lists the newest ones and opens a page with all of them. They are kept in the
-//! profile's `bookmarks.json` (newest first), written whenever they change; hidden (automated)
+//! profile's `bookmarks.json` (newest first), staged whenever they change; hidden (automated)
 //! runs keep them in memory only.
 #![forbid(unsafe_code)]
 
 use makepad_strict_json::{obj, s, Value};
 use makepad_widgets::*;
-use std::path::PathBuf;
+use crate::persist::ProfileFile;
+use std::sync::Arc;
 
 script_mod! {
     use mod.prelude.widgets_internal.*
@@ -52,13 +53,13 @@ impl Bookmark {
 pub struct Bookmarks {
     list: Vec<Bookmark>,
     /// Where they are kept; `None` keeps them in memory only.
-    path: Option<PathBuf>,
+    file: Option<Arc<ProfileFile>>,
 }
 
 impl Bookmarks {
-    /// The bookmarks in `path`; a missing or unreadable file is an empty list.
-    pub fn load(path: Option<PathBuf>) -> Self {
-        let text = path.as_ref().and_then(|p| std::fs::read(p).ok()).unwrap_or_default();
+    /// The bookmarks in `file`; a missing or unreadable file is an empty list.
+    pub(crate) fn load(file: Option<Arc<ProfileFile>>) -> Self {
+        let text = file.as_ref().and_then(|f| std::fs::read(f.path()).ok()).unwrap_or_default();
         let mut list = Vec::new();
         if let Ok(json) = makepad_strict_json::parse(&text) {
             for entry in json.get("bookmarks").and_then(|a| a.as_arr()).unwrap_or(&[]) {
@@ -68,12 +69,7 @@ impl Bookmarks {
                 }
             }
         }
-        Self { list, path }
-    }
-
-    /// The bookmarks of the browser profile (`bookmarks.json` beside its cookies).
-    pub fn profile() -> Self {
-        Self::load(crate::native_backend::default_profile_dir().map(|dir| dir.join("bookmarks.json")))
+        Self { list, file }
     }
 
     pub fn list(&self) -> &[Bookmark] {
@@ -99,20 +95,17 @@ impl Bookmarks {
         !had
     }
 
-    pub fn to_json(&self) -> String {
-        let rows = self.list.iter().map(|b| obj(vec![("url", s(b.url.clone())), ("title", s(b.title.clone()))])).collect();
+    fn to_json(list: &[Bookmark]) -> String {
+        let rows = list.iter().map(|b| obj(vec![("url", s(b.url.clone())), ("title", s(b.title.clone()))])).collect();
         let mut out = String::new();
         obj(vec![("bookmarks", Value::Arr(rows))]).write_into(&mut out);
         out
     }
 
     fn save(&self) {
-        let Some(path) = &self.path else { return };
-        let _ = path.parent().map(std::fs::create_dir_all);
-        let tmp = path.with_extension("json.tmp");
-        if std::fs::write(&tmp, self.to_json()).and_then(|_| std::fs::rename(&tmp, path)).is_err() {
-            log!("browser: the bookmarks could not be saved");
-        }
+        let Some(file) = &self.file else { return };
+        let list = self.list.clone();
+        file.stage(move || Self::to_json(&list));
     }
 
     /// Every bookmark on one page, in the theme's colours, as a `data:` URL.
@@ -275,29 +268,30 @@ mod tests {
 
     #[test]
     fn bookmarks_save_load_roundtrip() {
-        let dir = std::env::temp_dir().join(format!("browser-bookmarks-{}", std::process::id()));
-        let path = dir.join("bookmarks.json");
-        let _ = std::fs::remove_file(&path);
-        let mut marks = Bookmarks::load(Some(path.clone()));
+        let on_disk = crate::persist::TestProfile::new("bookmarks");
+        let load = |profile: &crate::persist::ProfileWriter| Bookmarks::load(profile.file("bookmarks.json"));
+        let profile = on_disk.start();
+        let mut marks = load(&profile);
         assert!(marks.list().is_empty(), "a new profile has no bookmarks");
         assert!(marks.toggle("https://a.test/", "A \"quoted\" <title>"), "the star bookmarks the page");
         assert!(marks.toggle("https://b.test/x", ""));
         assert!(!marks.toggle("", "nothing"), "an empty address is never bookmarked");
         assert!(marks.contains("https://a.test/") && !marks.contains(""));
 
-        let reloaded = Bookmarks::load(Some(path.clone()));
+        profile.finish();
+        let profile = on_disk.start();
+        let mut reloaded = load(&profile);
         assert_eq!(reloaded.list(), marks.list(), "what is saved comes back, newest first");
         assert_eq!(reloaded.list()[0].label(), "https://b.test/x", "a page without a title shows its address");
         assert_eq!(reloaded.list()[1].title, "A \"quoted\" <title>");
 
-        assert!(!marks.toggle("https://a.test/", "A"), "the star again removes it");
-        assert_eq!(Bookmarks::load(Some(path.clone())).list().len(), 1, "the removal reaches the disk");
-
         let page = reloaded.page_url("#202124", "#e8eaed");
         assert!(page.starts_with("data:text/html") && page.contains("%26lt%3Btitle%26gt%3B"), "titles are escaped on the page");
-        std::fs::write(&path, b"{not json").unwrap();
-        assert!(Bookmarks::load(Some(path.clone())).list().is_empty(), "a broken file is an empty list");
+        assert!(!reloaded.toggle("https://a.test/", "A"), "the star again removes it");
+        profile.finish();
+        assert_eq!(load(&on_disk.start()).list().len(), 1, "the removal reaches the disk");
+        std::fs::write(on_disk.dir.join("bookmarks.json"), b"{not json").unwrap();
+        assert!(load(&on_disk.start()).list().is_empty(), "a broken file is an empty list");
         assert!(Bookmarks::default().toggle("https://m.test/", "m"), "memory-only bookmarks still toggle");
-        let _ = std::fs::remove_dir_all(&dir);
     }
 }

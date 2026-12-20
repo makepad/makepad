@@ -9,9 +9,65 @@ use makepad_widgets::*;
 use std::collections::HashMap;
 use std::hash::BuildHasher;
 
+#[path = "omnibox_security.rs"]
+pub(crate) mod security;
+
+/// The input remains the focus and action target. Filter paste before it
+/// enters undo history, and format programmatic addresses before painting.
+#[derive(Script, ScriptHook, Widget)]
+pub struct AddressField {
+    #[source] source: ScriptObjectRef,
+    #[deref] view: View,
+    #[rust] shown: security::Address,
+}
+
+impl Widget for AddressField {
+    fn handle_event(&mut self, cx: &mut Cx, event: &Event, scope: &mut Scope) {
+        let filtered;
+        let event = match event {
+            Event::TextInput(input) if input.was_paste => {
+                let mut input = input.clone();
+                input.input = security::paste(&input.input);
+                if let Some(state) = &mut input.full_state_sync {
+                    state.text = security::paste(&state.text);
+                }
+                filtered = Event::TextInput(input);
+                &filtered
+            }
+            Event::TextRangeReplace(input) => {
+                let mut input = input.clone();
+                input.text = security::paste(&input.text);
+                filtered = Event::TextRangeReplace(input);
+                &filtered
+            }
+            _ => event,
+        };
+        self.view.handle_event(cx, event, scope);
+    }
+
+    fn draw_walk(&mut self, cx: &mut Cx2d, scope: &mut Scope, walk: Walk) -> DrawStep {
+        let input = self.view.text_input(cx, ids!(omnibox));
+        let warning = self.view.label(cx, ids!(address_warning));
+        let focused = !input.area().is_empty() && cx.has_key_focus(input.area());
+        if !focused {
+            let text = input.text();
+            if text != self.shown.text {
+                self.shown = security::display(&text);
+                if self.shown.text != text { input.set_text(cx, &self.shown.text); }
+                warning.set_text(cx, self.shown.warning);
+            }
+        }
+        let visible = !focused && !self.shown.warning.is_empty();
+        if warning.visible() != visible { warning.set_visible(cx, visible); }
+        self.view.draw_walk(cx, scope, walk)
+    }
+}
+
 script_mod! {
     use mod.prelude.widgets_internal.*
     use mod.widgets.*
+
+    mod.widgets.AddressField = set_type_default() do #(AddressField::register_widget(vm)){}
 
     // Circular Chrome toolbar icon button (30x30 with smooth hover/press disc).
     let MpToolButton = ButtonFlatterIcon{
@@ -188,6 +244,7 @@ script_mod! {
         menu_history := MpMenuItem{text: "History"}
         menu_clear_history := MpMenuItem{text: "Clear browsing history" visible: false}
         menu_downloads := MpMenuItem{text: "Downloads"}
+        menu_print := MpMenuItem{text: "Print to PDF"}
         menu_toggle_3d := MpMenuItem{text: "3D graphics" visible: false}
         menu_toggle_audio := MpMenuItem{text: "WebAudio" visible: false}
         menu_mute_tab := MpMenuItem{text: "Mute tab" visible: false}
@@ -315,47 +372,55 @@ script_mod! {
                     }
                 }
             }
-            omnibox := TextInputFlat{
-                width: Fill
-                height: 32
-                empty_text: "Search Google or type a URL"
-                // The line box is 16.8pt for this font size; text reads as
-                // centred by its x-height, not its full ink box, so 1pt
-                // less on top puts the x-height middle on the field's
-                // middle, level with the badge chip and the star.
-                padding: Inset{left: 2 right: 4 top: 6.6 bottom: 8.6}
-                margin: Inset{left: 0 right: 0 top: 0 bottom: 0}
-                draw_bg +: {
-                    border_radius: 0.0
-                    border_size: 0.0
-                    color: #00000000
-                    color_hover: #00000000
-                    color_focus: #00000000
-                    color_down: #00000000
-                    color_empty: #00000000
-                    border_color: #00000000
-                    border_color_hover: #00000000
-                    border_color_focus: #00000000
-                    border_color_down: #00000000
-                    border_color_empty: #00000000
+            address_field := mod.widgets.AddressField{
+                width: Fill height: 32 flow: Right
+                address_warning := Label{
+                    visible: false width: Fit height: 32 align: Align{y: 0.5}
+                    padding: Inset{left: 3 right: 5}
+                    draw_text +: {color: mod.browser_theme.omnibox_text text_style: theme.font_regular{font_size: 10.0}}
                 }
-                draw_selection +: {
-                    color: mod.browser_theme.omnibox_selection
-                    color_hover: mod.browser_theme.omnibox_selection
-                    color_focus: mod.browser_theme.omnibox_selection
-                    color_down: mod.browser_theme.omnibox_selection
-                }
-                draw_cursor +: {
-                    color: mod.browser_theme.omnibox_cursor
-                }
-                draw_text +: {
-                    color: mod.browser_theme.omnibox_text
-                    color_hover: mod.browser_theme.omnibox_text
-                    color_focus: mod.browser_theme.omnibox_text
-                    color_empty: mod.browser_theme.omnibox_placeholder
-                    color_empty_hover: mod.browser_theme.omnibox_placeholder
-                    text_style: theme.font_regular{
-                        font_size: 10.5
+                omnibox := TextInputFlat{
+                    width: Fill
+                    height: 32
+                    empty_text: "Search Google or type a URL"
+                    // The line box is 16.8pt for this font size; text reads as
+                    // centred by its x-height, not its full ink box, so 1pt
+                    // less on top puts the x-height middle on the field's
+                    // middle, level with the badge chip and the star.
+                    padding: Inset{left: 2 right: 4 top: 6.6 bottom: 8.6}
+                    margin: Inset{left: 0 right: 0 top: 0 bottom: 0}
+                    draw_bg +: {
+                        border_radius: 0.0
+                        border_size: 0.0
+                        color: #00000000
+                        color_hover: #00000000
+                        color_focus: #00000000
+                        color_down: #00000000
+                        color_empty: #00000000
+                        border_color: #00000000
+                        border_color_hover: #00000000
+                        border_color_focus: #00000000
+                        border_color_down: #00000000
+                        border_color_empty: #00000000
+                    }
+                    draw_selection +: {
+                        color: mod.browser_theme.omnibox_selection
+                        color_hover: mod.browser_theme.omnibox_selection
+                        color_focus: mod.browser_theme.omnibox_selection
+                        color_down: mod.browser_theme.omnibox_selection
+                    }
+                    draw_cursor +: {
+                        color: mod.browser_theme.omnibox_cursor
+                    }
+                    draw_text +: {
+                        color: mod.browser_theme.omnibox_text
+                        color_hover: mod.browser_theme.omnibox_text
+                        color_focus: mod.browser_theme.omnibox_text
+                        color_empty: mod.browser_theme.omnibox_placeholder
+                        color_empty_hover: mod.browser_theme.omnibox_placeholder
+                        text_style: theme.font_regular{
+                            font_size: 10.5
+                        }
                     }
                 }
             }
@@ -383,9 +448,41 @@ script_mod! {
 
         View{width: 6 height: Fit}
 
-        toolbar_downloads := ButtonFlatter{
-            text: "Downloads" height: 28 align: Align{y: 0.5}
-            draw_text +: {color: mod.browser_theme.tab_text text_style: theme.font_regular{font_size: 9.5}}
+        toolbar_downloads := MpToolButton{
+            a11y_name: "Downloads"
+            draw_bg +: {
+                ink: uniform(mod.browser_theme.toolbar_icon)
+                accent: uniform(mod.browser_theme.omnibox_ring)
+                sweep: instance(0.0)
+                turn: instance(0.0)
+                bounce: instance(0.0)
+                opened: instance(0.0)
+                pixel: fn() {
+                    let sdf = Sdf2d.viewport(self.pos * self.rect_size)
+                    let c = self.rect_size * 0.5
+                    sdf.circle(c.x, c.y, 14.5)
+                    sdf.fill(mix(mix(self.color, self.color_hover, max(self.opened, self.hover)), self.color_down, self.down))
+                    let busy = step(0.001, self.sweep)
+                    if self.sweep > 0.0 {
+                        sdf.circle(c.x, c.y, 11.5)
+                        sdf.stroke(vec4(self.accent.rgb, 0.24), 1.0)
+                        let start = PI + self.turn * 2.0 * PI
+                        sdf.arc_round_caps(c.x, c.y, 11.5, start, start + self.sweep * 2.0 * PI, 2.0)
+                        sdf.fill(self.accent)
+                    }
+                    let color = mix(self.ink, self.accent, max(self.opened, busy))
+                    let y = c.y + self.bounce
+                    sdf.move_to(c.x, y - 6.0)
+                    sdf.line_to(c.x, y + 2.5)
+                    sdf.move_to(c.x - 3.8, y - 1.0)
+                    sdf.line_to(c.x, y + 2.8)
+                    sdf.line_to(c.x + 3.8, y - 1.0)
+                    sdf.move_to(c.x - 5.5, y + 6.0)
+                    sdf.line_to(c.x + 5.5, y + 6.0)
+                    sdf.stroke(color, 0.9)
+                    return sdf.result
+                }
+            }
         }
         menu_btn := MpToolButton{
             draw_icon.svg: crate_resource("self:resources/icons/menu.svg")
@@ -417,7 +514,7 @@ impl crate::App {
     }
 
     fn show_hover_label(&mut self, cx: &mut Cx, hovered: Option<&str>) {
-        let hover = hovered.map(crate::native_chrome_ux::hover_label).unwrap_or_default();
+        let hover = hovered.map(|url| crate::native_chrome_ux::hover_label(&security::status(url))).unwrap_or_default();
         if hover != self.last_hover_label {
             self.ui.view(cx, ids!(hover_pill)).set_visible(cx, !hover.is_empty());
             self.ui.label(cx, ids!(hover_url)).set_text(cx, &hover);
@@ -437,8 +534,10 @@ impl crate::App {
         self.show_hover_label(cx, info.hovered_url.as_deref());
         let left = if let Some(status) = &info.site_status {
             status.clone()
+        } else if !self.print_status.is_empty() {
+            self.print_status.to_string()
         } else if info.loading {
-            format!("Loading {}", self.shown_url.chars().take(300).collect::<String>()).trim_end().to_owned()
+            format!("Loading {}", security::status(&self.shown_url).chars().take(300).collect::<String>()).trim_end().to_owned()
         } else { String::new() };
         let right = match info.stats {
             Some(stats) => format!(

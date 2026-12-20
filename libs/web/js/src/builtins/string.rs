@@ -4,8 +4,7 @@
 //! An ASCII string is indexed directly; anything else is transcoded for the
 //! duration of the call.
 
-use super::intl::collator::Collator;
-use super::regexp::{get_method, is_regexp, regexp_create, require_global};
+use super::regexp::{get_method, is_regexp, regexp_create, require_global, try_dispatch};
 use super::{arg, constructor, methods, relative_index};
 use crate::atom::Atom;
 use crate::error::JsResult;
@@ -40,36 +39,43 @@ pub(super) fn install(vm: &mut Vm) {
             ("slice", 2, slice),
             ("substring", 2, substring),
             ("substr", 2, substr),
-            ("toUpperCase", 0, to_upper_case),
-            ("toLowerCase", 0, to_lower_case),
+            ("toUpperCase", 0, to_case::<true>),
+            ("toLowerCase", 0, to_case::<false>),
             ("toLocaleUpperCase", 0, to_locale_case::<true>),
             ("toLocaleLowerCase", 0, to_locale_case::<false>),
-            ("trim", 0, trim),
-            ("trimStart", 0, trim_start),
-            ("trimEnd", 0, trim_end),
+            ("trim", 0, trim_ends::<true, true>),
+            ("trimStart", 0, trim_ends::<true, false>),
+            ("trimEnd", 0, trim_ends::<false, true>),
             ("isWellFormed", 0, is_well_formed),
             ("toWellFormed", 0, to_well_formed),
             ("normalize", 0, super::normalize::normalize),
-            ("match", 1, match_pattern),
-            ("matchAll", 1, match_all),
-            ("search", 1, search),
+            ("match", 1, match_string),
+            ("matchAll", 1, |cx, this, args| match_or_search(cx, this, args, Atom::SYM_MATCH_ALL)),
+            ("search", 1, |cx, this, args| match_or_search(cx, this, args, Atom::SYM_SEARCH)),
             ("split", 2, split),
             ("concat", 1, concat),
             ("repeat", 1, repeat),
-            ("padStart", 1, pad_start),
-            ("padEnd", 1, pad_end),
-            ("replace", 2, replace),
-            ("replaceAll", 2, replace_all),
+            ("padStart", 1, |cx, this, args| pad(cx, this, args, true)),
+            ("padEnd", 1, |cx, this, args| pad(cx, this, args, false)),
+            ("replace", 2, |cx, this, args| replace_impl(cx, this, args, false)),
+            ("replaceAll", 2, |cx, this, args| replace_impl(cx, this, args, true)),
             ("localeCompare", 1, locale_compare),
+            // Annex B HTML methods (§B.2.2.2). The single argument fills the named attribute.
+            ("anchor", 1, |cx, this, args| html(cx, this, args, "a", "name")),
+            ("big", 0, |cx, this, args| html(cx, this, args, "big", "")),
+            ("blink", 0, |cx, this, args| html(cx, this, args, "blink", "")),
+            ("bold", 0, |cx, this, args| html(cx, this, args, "b", "")),
+            ("fixed", 0, |cx, this, args| html(cx, this, args, "tt", "")),
+            ("fontcolor", 1, |cx, this, args| html(cx, this, args, "font", "color")),
+            ("fontsize", 1, |cx, this, args| html(cx, this, args, "font", "size")),
+            ("italics", 0, |cx, this, args| html(cx, this, args, "i", "")),
+            ("link", 1, |cx, this, args| html(cx, this, args, "a", "href")),
+            ("small", 0, |cx, this, args| html(cx, this, args, "small", "")),
+            ("strike", 0, |cx, this, args| html(cx, this, args, "strike", "")),
+            ("sub", 0, |cx, this, args| html(cx, this, args, "sub", "")),
+            ("sup", 0, |cx, this, args| html(cx, this, args, "sup", "")),
         ],
     );
-    let html: [crate::vm::NativeCallback; 13] = [
-        html::<0>, html::<1>, html::<2>, html::<3>, html::<4>, html::<5>, html::<6>, html::<7>, html::<8>, html::<9>,
-        html::<10>, html::<11>, html::<12>,
-    ];
-    for ((name, _, attribute), f) in HTML.into_iter().zip(html) {
-        methods(vm, proto, &[(name, u16::from(!attribute.is_empty()), f)]);
-    }
     // Annex B: the same function objects under their old names.
     for (alias, name) in [("trimLeft", "trimStart"), ("trimRight", "trimEnd")] {
         let key = vm.atoms.intern(name);
@@ -88,18 +94,13 @@ fn raw(cx: &mut JsContext<'_>, _: JsValue, args: &[JsValue]) -> JsResult<JsValue
     let mut out = Utf16Builder::new();
     for i in 0..len {
         cx.vm.tick()?;
-        let v = cx.get_index(raw,i)?;
-        let part = cx.to_str_id(v)?;
-        let extra = cx.vm.js_str(part).utf16_len().saturating_mul(2);
-        cx.vm.check_alloc(out.approx_bytes().saturating_add(extra))?;
-        out.push_js_str(cx.vm.js_str(part));
-        if i+1 < len {
-            if let Some(&v) = args.get(i+1) {
-                let value = cx.to_str_id(v)?;
-                let extra = cx.vm.js_str(value).utf16_len().saturating_mul(2);
-                cx.vm.check_alloc(out.approx_bytes().saturating_add(extra))?;
-                out.push_js_str(cx.vm.js_str(value));
-            }
+        let text = cx.get_index(raw, i)?;
+        let substitution = if i + 1 < len { args.get(i + 1).copied() } else { None };
+        for value in std::iter::once(text).chain(substitution) {
+            let part = cx.to_str_id(value)?;
+            let extra = cx.vm.js_str(part).utf16_len().saturating_mul(2);
+            cx.vm.check_alloc(out.approx_bytes().saturating_add(extra))?;
+            out.push_js_str(cx.vm.js_str(part));
         }
     }
     Ok(out.finish_value(cx.vm))
@@ -135,7 +136,13 @@ fn from_code_point(cx: &mut JsContext<'_>, _: JsValue, args: &[JsValue]) -> JsRe
     Ok(cx.vm.new_string_utf16(&units))
 }
 
-fn from_char_code(cx: &mut JsContext<'_>, _this: JsValue, args: &[JsValue]) -> JsResult<JsValue> {
+pub(super) fn from_ascii_code(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> Option<JsValue> {
+    let &[code] = args else { return None };
+    let code = u8::try_from(code.as_int()?).ok().filter(u8::is_ascii)?;
+    Some(vm.ascii_char_val(code))
+}
+
+pub(super) fn from_char_code(cx: &mut JsContext<'_>, _this: JsValue, args: &[JsValue]) -> JsResult<JsValue> {
     if args.is_empty() {
         return Ok(JsValue::from_str_id(cx.vm.empty_str));
     }
@@ -161,18 +168,9 @@ fn from_char_code(cx: &mut JsContext<'_>, _this: JsValue, args: &[JsValue]) -> J
     Ok(cx.vm.new_string_utf16(&units))
 }
 
-/// The Annex B HTML methods (§B.2.2.2): the name, the tag, and the
-/// attribute that the argument fills.
-const HTML: [(&str, &str, &str); 13] = [
-    ("anchor", "a", "name"), ("big", "big", ""), ("blink", "blink", ""), ("bold", "b", ""), ("fixed", "tt", ""),
-    ("fontcolor", "font", "color"), ("fontsize", "font", "size"), ("italics", "i", ""), ("link", "a", "href"),
-    ("small", "small", ""), ("strike", "strike", ""), ("sub", "sub", ""), ("sup", "sup", ""),
-];
-
 /// `CreateHTML(this, tag, attribute, value)`: the string inside the tag.
 /// Only `"` is escaped, and only in the attribute.
-fn html<const I: usize>(cx: &mut JsContext<'_>, this: JsValue, args: &[JsValue]) -> JsResult<JsValue> {
-    let (_, tag, attribute) = HTML[I];
+fn html(cx: &mut JsContext<'_>, this: JsValue, args: &[JsValue], tag: &str, attribute: &str) -> JsResult<JsValue> {
     let text = this_str(cx, this)?;
     let mut out = format!("<{tag}");
     if !attribute.is_empty() {
@@ -192,15 +190,23 @@ fn this_str(cx: &mut JsContext<'_>, this: JsValue) -> JsResult<Rc<str>> {
     cx.to_string(this)
 }
 
-/// `ToString(RequireObjectCoercible(this))` preserving lone surrogates; rooted
-/// for the native call.
+/// The caller keeps a native receiver and arguments live. A conversion
+/// can make a new string that must survive later calls into script.
+#[inline]
+fn argument_str_id(cx: &mut JsContext<'_>, v: JsValue) -> JsResult<StrId> {
+    if let Some(id) = v.as_str_id() { return Ok(id); }
+    let id = cx.to_str_id(v)?;
+    cx.root(JsValue::from_str_id(id));
+    Ok(id)
+}
+
+/// `ToString(RequireObjectCoercible(this))` preserving lone surrogates.
+#[inline]
 fn this_str_id(cx: &mut JsContext<'_>, this: JsValue) -> JsResult<StrId> {
     if this.is_nullish() {
         return Err(cx.vm.type_error("String.prototype method called on null or undefined"));
     }
-    let id = cx.to_str_id(this)?;
-    cx.root(JsValue::from_str_id(id));
-    Ok(id)
+    argument_str_id(cx, this)
 }
 
 fn value_of(cx: &mut JsContext<'_>, this: JsValue, _args: &[JsValue]) -> JsResult<JsValue> {
@@ -217,10 +223,6 @@ fn value_of(cx: &mut JsContext<'_>, this: JsValue, _args: &[JsValue]) -> JsResul
     Err(cx.vm.type_error("Receiver is not a string"))
 }
 
-fn unit_len(s: &str) -> usize {
-    crate::object::utf16_len(s)
-}
-
 /// The substring of UTF-16 units `start..end` of `id`, preserving surrogates.
 fn sub_id(vm: &mut Vm, id: StrId, start: usize, end: usize) -> JsValue {
     if start >= end { return JsValue::from_str_id(vm.empty_str); }
@@ -229,7 +231,9 @@ fn sub_id(vm: &mut Vm, id: StrId, start: usize, end: usize) -> JsValue {
         let end = end.min(u16_len);
         if start >= end { return JsValue::from_str_id(vm.empty_str); }
         if start == 0 && end == u16_len { return JsValue::from_str_id(id); }
-        if let Some((b0, b1)) = crate::js_string::slice_utf8_bounds(vm.heap.str(id), is_ascii, start, end) {
+        let (first, last) = if is_ascii { (Ok(start), Ok(end)) }
+            else { (vm.heap.unit_to_byte(id, start), vm.heap.unit_to_byte(id, end)) };
+        if let (Ok(b0), Ok(b1)) = (first, last) {
             let text = vm.heap.str_buf(id);
             let slice = &text[b0..b1];
             if slice.len() == 1 && slice.as_bytes()[0] < 128 { return vm.ascii_char_val(slice.as_bytes()[0]); }
@@ -237,9 +241,15 @@ fn sub_id(vm: &mut Vm, id: StrId, start: usize, end: usize) -> JsValue {
             let len = len_u32(end - start);
             return JsValue::from_str_id(vm.heap.alloc_str_meta(slice, len, ascii));
         }
+        // An end inside a surrogate pair takes one half of its 4-byte char.
+        let b0 = first.unwrap_or_else(|next| next - 4);
+        let (Ok(b1) | Err(b1)) = last;
+        let units: Vec<u16> = vm.heap.str(id)[b0..b1].encode_utf16().skip(first.is_err().into()).take(end - start).collect();
+        return vm.new_string_utf16(&units);
     }
-    let u = vm.js_str(id).slice_utf16(start, end);
-    vm.new_string_utf16(&u)
+    let units = &vm.heap.ill_formed[&id.0];
+    let units = units[start..end.min(units.len()).max(start)].to_vec();
+    vm.new_string_utf16(&units)
 }
 
 /// The first occurrence of `needle` in `hay` at or after unit `from`.
@@ -250,25 +260,42 @@ fn find(hay: &[u16], needle: &[u16], from: usize) -> Option<usize> {
 }
 
 fn position(cx: &mut JsContext<'_>, v: JsValue, len: usize) -> JsResult<usize> {
+    if let Some(i) = v.as_int() { return Ok((i.max(0) as usize).min(len)); }
+    if v.is_undefined() { return Ok(0); }
     Ok(cx.to_integer(v)?.clamp(0.0, len as f64) as usize)
 }
 
-fn char_at(cx: &mut JsContext<'_>, this: JsValue, args: &[JsValue]) -> JsResult<JsValue> {
+/// The character of the ASCII string `this` at the index `args` holds.
+fn ascii_at(vm: &Vm, this: JsValue, args: &[JsValue]) -> Option<u8> {
+    let (id, &[index]) = (this.as_str_id()?, args) else { return None };
+    if vm.heap.is_ill_formed(id) || !vm.heap.str_entry(id).is_ascii() { return None; }
+    vm.heap.str_bytes(id).get(usize::try_from(index.as_int()?).ok()?).copied()
+}
+
+pub(super) fn ascii_char_at(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> Option<JsValue> {
+    ascii_at(vm, this, args).map(|c| vm.ascii_char_val(c))
+}
+
+pub(super) fn ascii_code_at(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> Option<JsValue> {
+    ascii_at(vm, this, args).map(|c| JsValue::from_i32(c.into()))
+}
+
+pub(super) fn char_at(cx: &mut JsContext<'_>, this: JsValue, args: &[JsValue]) -> JsResult<JsValue> {
     let id = this_str_id(cx, this)?;
     let i = cx.to_integer(arg(args, 0))?;
     if i < 0.0 { return Ok(JsValue::from_str_id(cx.vm.empty_str)); }
     Ok(cx.vm.string_char_at(id, i as usize).unwrap_or_else(|| JsValue::from_str_id(cx.vm.empty_str)))
 }
 
-fn char_code_at(cx: &mut JsContext<'_>, this: JsValue, args: &[JsValue]) -> JsResult<JsValue> {
+pub(super) fn char_code_at(cx: &mut JsContext<'_>, this: JsValue, args: &[JsValue]) -> JsResult<JsValue> {
     let id = this_str_id(cx, this)?;
     let i = cx.to_integer(arg(args, 0))?;
     if i < 0.0 { return Ok(JsValue::NAN); }
     let idx = i as usize;
     let unit = if !cx.vm.heap.is_ill_formed(id) && cx.vm.heap.str_entry(id).is_ascii() {
-        cx.vm.heap.str(id).as_bytes().get(idx).map(|&b| b as u16)
+        cx.vm.heap.str_bytes(id).get(idx).map(|&b| b as u16)
     } else {
-        cx.vm.js_str(id).code_unit_at(idx)
+        cx.vm.heap.code_unit_at(id, idx)
     };
     Ok(unit.map_or(JsValue::NAN, |u| JsValue::from_i32(u as i32)))
 }
@@ -277,7 +304,7 @@ fn code_point_at(cx: &mut JsContext<'_>, this: JsValue, args: &[JsValue]) -> JsR
     let id = this_str_id(cx, this)?;
     let i = cx.to_integer(arg(args, 0))?;
     if i < 0.0 { return Ok(JsValue::UNDEFINED); }
-    Ok(cx.vm.js_str(id).code_point_at(i as usize).map_or(JsValue::UNDEFINED, |cp| JsValue::number(cp as f64)))
+    Ok(cx.vm.heap.code_point_at(id, i as usize).map_or(JsValue::UNDEFINED, |cp| JsValue::number(cp as f64)))
 }
 
 fn at(cx: &mut JsContext<'_>, this: JsValue, args: &[JsValue]) -> JsResult<JsValue> {
@@ -294,21 +321,57 @@ fn search_ids(cx: &mut JsContext<'_>, this: JsValue, args: &[JsValue], reject_re
     if reject_re && is_regexp(cx, arg(args, 0))? {
         return Err(cx.vm.type_error("Search string cannot be a RegExp"));
     }
-    let needle_id = cx.to_str_id(arg(args, 0))?;
-    cx.root(JsValue::from_str_id(needle_id));
+    let needle_id = argument_str_id(cx, arg(args, 0))?;
     let hay_len = cx.vm.heap.str_entry(id).utf16_len();
     Ok((id, needle_id, hay_len))
 }
 
-fn index_of(cx: &mut JsContext<'_>, this: JsValue, args: &[JsValue]) -> JsResult<JsValue> {
-    let (id, needle_id, hay_len) = search_ids(cx, this, args, false)?;
-    let from = position(cx, arg(args, 1), hay_len)?;
-    let found = if !cx.vm.heap.is_ill_formed(id) && !cx.vm.heap.is_ill_formed(needle_id) {
-        let (ha, na) = (cx.vm.heap.str_entry(id).is_ascii(), cx.vm.heap.str_entry(needle_id).is_ascii());
-        crate::js_string::find_utf8(cx.vm.heap.str(id), ha, cx.vm.heap.str(needle_id), na, from, hay_len)
+/// Search for one surrogate in well-formed UTF-8. Repeated searches
+/// advance through the unit index instead of transcoding the full text.
+fn find_surrogate(heap: &mut crate::gc::GcHeap, id: StrId, needle: u16, from: usize, backwards: bool) -> Option<usize> {
+    if backwards {
+        let end = from.saturating_add(1).min(heap.str_entry(id).utf16_len());
+        let bound = heap.unit_to_byte(id, end);
+        let (Ok(byte) | Err(byte)) = bound;
+        let reverse = heap.str(id)[..byte].chars().rev().flat_map(|c| {
+            let mut units = [0; 2];
+            let len = c.encode_utf16(&mut units).len();
+            units.into_iter().take(len).rev()
+        });
+        // If the end cuts a pair, skip its low half on the way back.
+        reverse.skip(usize::from(bound.is_err())).position(|u| u == needle).map(|i| end - 1 - i)
     } else {
-        find(&cx.vm.js_str(id).to_utf16(), &cx.vm.js_str(needle_id).to_utf16(), from)
-    };
+        let bound = heap.unit_to_byte(id, from);
+        let start = bound.unwrap_or_else(|next| next - 4);
+        // Likewise, start at the low half if the high one precedes `from`.
+        heap.str(id)[start..].encode_utf16().skip(usize::from(bound.is_err())).position(|u| u == needle).map(|i| from + i)
+    }
+}
+
+fn find_forward(cx: &mut JsContext<'_>, this: JsValue, args: &[JsValue], reject_re: bool) -> JsResult<Option<usize>> {
+    let (id, needle_id, hay_len) = search_ids(cx, this, args, reject_re)?;
+    let from = position(cx, arg(args, 1), hay_len)?;
+    let heap = &mut cx.vm.heap;
+    if heap.str_entry(id).is_ascii() {
+        let needle = heap.str_entry(needle_id);
+        if !needle.is_ascii() || needle.byte_len() > hay_len - from { return Ok(None); }
+        if needle.byte_len() == 0 { return Ok(Some(from)); }
+        if needle.byte_len() <= 8 {
+            let hay = &heap.str_bytes(id)[from..];
+            return Ok(crate::regexp::scan::find_short(hay, heap.str_bytes(needle_id), false).map(|i| from + i));
+        }
+    }
+    if heap.is_ill_formed(id) || heap.is_ill_formed(needle_id) {
+        if !heap.is_ill_formed(id) {
+            if let &[u] = &*heap.ill_formed[&needle_id.0] { return Ok(find_surrogate(heap, id, u, from, false)); }
+        }
+        return Ok(find(&heap.js_str(id).to_utf16(), &heap.js_str(needle_id).to_utf16(), from));
+    }
+    Ok(heap.find_str(id, needle_id, from))
+}
+
+fn index_of(cx: &mut JsContext<'_>, this: JsValue, args: &[JsValue]) -> JsResult<JsValue> {
+    let found = find_forward(cx, this, args, false)?;
     Ok(found.map_or(JsValue::from_i32(-1), |i| JsValue::number(i as f64)))
 }
 
@@ -317,8 +380,10 @@ fn last_index_of(cx: &mut JsContext<'_>, this: JsValue, args: &[JsValue]) -> JsR
     let n = cx.to_number(arg(args, 1))?;
     let from = if n.is_nan() { hay_len } else { n.clamp(0.0, hay_len as f64) as usize };
     let found = if !cx.vm.heap.is_ill_formed(id) && !cx.vm.heap.is_ill_formed(needle_id) {
-        let (ha, na, nlen) = (cx.vm.heap.str_entry(id).is_ascii(), cx.vm.heap.str_entry(needle_id).is_ascii(), cx.vm.heap.str_entry(needle_id).utf16_len());
-        crate::js_string::rfind_utf8(cx.vm.heap.str(id), ha, cx.vm.heap.str(needle_id), na, from, hay_len, nlen)
+        cx.vm.heap.rfind_str(id, needle_id, from)
+    } else if !cx.vm.heap.is_ill_formed(id) && cx.vm.heap.str_entry(needle_id).utf16_len() == 1 {
+        let u = cx.vm.heap.ill_formed[&needle_id.0][0];
+        find_surrogate(&mut cx.vm.heap, id, u, from, true)
     } else {
         let (hay, needle) = (cx.vm.js_str(id).to_utf16(), cx.vm.js_str(needle_id).to_utf16());
         if needle.len() > hay.len() { None } else {
@@ -329,36 +394,55 @@ fn last_index_of(cx: &mut JsContext<'_>, this: JsValue, args: &[JsValue]) -> JsR
     Ok(found.map_or(JsValue::from_i32(-1), |i| JsValue::number(i as f64)))
 }
 
-fn includes(cx: &mut JsContext<'_>, this: JsValue, args: &[JsValue]) -> JsResult<JsValue> {
-    let (id, needle_id, hay_len) = search_ids(cx, this, args, true)?;
-    let from = position(cx, arg(args, 1), hay_len)?;
-    let hit = if !cx.vm.heap.is_ill_formed(id) && !cx.vm.heap.is_ill_formed(needle_id) {
-        let (ha, na) = (cx.vm.heap.str_entry(id).is_ascii(), cx.vm.heap.str_entry(needle_id).is_ascii());
-        crate::js_string::find_utf8(cx.vm.heap.str(id), ha, cx.vm.heap.str(needle_id), na, from, hay_len).is_some()
-    } else {
-        find(&cx.vm.js_str(id).to_utf16(), &cx.vm.js_str(needle_id).to_utf16(), from).is_some()
-    };
-    Ok(JsValue::from_bool(hit))
+pub(super) fn includes(cx: &mut JsContext<'_>, this: JsValue, args: &[JsValue]) -> JsResult<JsValue> {
+    Ok(JsValue::from_bool(find_forward(cx, this, args, true)?.is_some()))
 }
 
-fn starts_with(cx: &mut JsContext<'_>, this: JsValue, args: &[JsValue]) -> JsResult<JsValue> {
+pub(super) fn plain_includes(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> Option<JsValue> {
+    let &[search] = args else { return None };
+    let (text, part) = (this.as_str_id()?, search.as_str_id()?);
+    if vm.heap.is_ill_formed(text) || vm.heap.is_ill_formed(part) { return None; }
+    Some(JsValue::from_bool(vm.heap.str(text).contains(vm.heap.str(part))))
+}
+
+/// With no offset and well-formed strings, byte and UTF-16 boundaries
+/// agree. Other inputs need the normal conversion and RegExp checks.
+pub(super) fn string_boundary<const END: bool>(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> Option<JsValue> {
+    let &[search] = args else { return None };
+    let (text, part) = (this.as_str_id()?, search.as_str_id()?);
+    if vm.heap.is_ill_formed(text) || vm.heap.is_ill_formed(part) { return None; }
+    let (text, part) = (vm.heap.str_bytes(text), vm.heap.str_bytes(part));
+    Some(JsValue::from_bool(if END { text.ends_with(part) } else { text.starts_with(part) }))
+}
+
+pub(super) fn starts_with(cx: &mut JsContext<'_>, this: JsValue, args: &[JsValue]) -> JsResult<JsValue> {
     let (id, needle_id, hay_len) = search_ids(cx, this, args, true)?;
     let from = position(cx, arg(args, 1), hay_len)?;
-    let hit = if !cx.vm.heap.is_ill_formed(id) && !cx.vm.heap.is_ill_formed(needle_id) {
-        let (ha, na) = (cx.vm.heap.str_entry(id).is_ascii(), cx.vm.heap.str_entry(needle_id).is_ascii());
-        crate::js_string::starts_with_utf8(cx.vm.heap.str(id), ha, cx.vm.heap.str(needle_id), na, from)
+    let hit = if cx.vm.heap.str_entry(needle_id).is_empty() { true }
+    else if cx.vm.heap.str_entry(id).is_ascii() {
+        cx.vm.heap.str_bytes(id)[from..].starts_with(cx.vm.heap.str_bytes(needle_id))
+    } else if !cx.vm.heap.is_ill_formed(id) && !cx.vm.heap.is_ill_formed(needle_id) {
+        cx.vm.heap.starts_with_at(id, needle_id, from)
+    } else if cx.vm.heap.str_entry(needle_id).utf16_len() == 1 {
+        let needle = cx.vm.heap.code_unit_at(needle_id, 0);
+        cx.vm.heap.code_unit_at(id, from) == needle
     } else {
         cx.vm.js_str(id).to_utf16()[from..].starts_with(&cx.vm.js_str(needle_id).to_utf16())
     };
     Ok(JsValue::from_bool(hit))
 }
 
-fn ends_with(cx: &mut JsContext<'_>, this: JsValue, args: &[JsValue]) -> JsResult<JsValue> {
+pub(super) fn ends_with(cx: &mut JsContext<'_>, this: JsValue, args: &[JsValue]) -> JsResult<JsValue> {
     let (id, needle_id, hay_len) = search_ids(cx, this, args, true)?;
     let end = if arg(args, 1).is_undefined() { hay_len } else { position(cx, arg(args, 1), hay_len)? };
-    let hit = if !cx.vm.heap.is_ill_formed(id) && !cx.vm.heap.is_ill_formed(needle_id) {
-        let (ha, na) = (cx.vm.heap.str_entry(id).is_ascii(), cx.vm.heap.str_entry(needle_id).is_ascii());
-        crate::js_string::ends_with_utf8(cx.vm.heap.str(id), ha, cx.vm.heap.str(needle_id), na, end)
+    let hit = if cx.vm.heap.str_entry(needle_id).is_empty() { true }
+    else if cx.vm.heap.str_entry(id).is_ascii() {
+        cx.vm.heap.str_bytes(id)[..end].ends_with(cx.vm.heap.str_bytes(needle_id))
+    } else if !cx.vm.heap.is_ill_formed(id) && !cx.vm.heap.is_ill_formed(needle_id) {
+        cx.vm.heap.ends_with_at(id, needle_id, end)
+    } else if cx.vm.heap.str_entry(needle_id).utf16_len() == 1 {
+        let needle = cx.vm.heap.code_unit_at(needle_id, 0);
+        end.checked_sub(1).and_then(|i| cx.vm.heap.code_unit_at(id, i)) == needle
     } else {
         cx.vm.js_str(id).to_utf16()[..end].ends_with(&cx.vm.js_str(needle_id).to_utf16())
     };
@@ -368,9 +452,8 @@ fn ends_with(cx: &mut JsContext<'_>, this: JsValue, args: &[JsValue]) -> JsResul
 fn slice(cx: &mut JsContext<'_>, this: JsValue, args: &[JsValue]) -> JsResult<JsValue> {
     let id = this_str_id(cx, this)?;
     let len = cx.vm.heap.str_entry(id).utf16_len();
-    let start = relative_index(cx, arg(args, 0), len, 0)?;
-    let end = relative_index(cx, arg(args, 1), len, len)?;
-    Ok(sub_id(cx.vm, id, start, end))
+    let range = super::slice_range(cx, args, len)?;
+    Ok(sub_id(cx.vm, id, range.start, range.end))
 }
 
 fn substring(cx: &mut JsContext<'_>, this: JsValue, args: &[JsValue]) -> JsResult<JsValue> {
@@ -389,29 +472,29 @@ fn substr(cx: &mut JsContext<'_>, this: JsValue, args: &[JsValue]) -> JsResult<J
     Ok(sub_id(cx.vm, id, start, start + count))
 }
 
-fn ascii_case<const UPPER: bool>(cx: &mut JsContext<'_>, this: JsValue) -> JsResult<JsValue> {
+pub(super) fn ascii_case<const UPPER: bool>(vm: &mut Vm, this: JsValue, _: &[JsValue]) -> Option<JsValue> {
+    let id = this.as_str_id()?;
+    if vm.heap.is_ill_formed(id) || !vm.heap.str_entry(id).is_ascii() { return None; }
+    let s = vm.str_of(id);
+    let unchanged = if UPPER { !s.bytes().any(|b| b.is_ascii_lowercase()) } else { !s.bytes().any(|b| b.is_ascii_uppercase()) };
+    if unchanged { return Some(this); }
+    let out = if UPPER { s.to_ascii_uppercase() } else { s.to_ascii_lowercase() };
+    Some(JsValue::from_str_id(vm.heap.alloc_str_meta(&out, len_u32(out.len()), true)))
+}
+
+pub(super) fn to_case<const UPPER: bool>(cx: &mut JsContext<'_>, this: JsValue, _: &[JsValue]) -> JsResult<JsValue> {
     let id = this_str_id(cx, this)?;
-    if !cx.vm.heap.is_ill_formed(id) && cx.vm.heap.str_entry(id).is_ascii() {
-        let s = cx.vm.str_of(id);
-        let unchanged = if UPPER { !s.bytes().any(|b| b.is_ascii_lowercase()) } else { !s.bytes().any(|b| b.is_ascii_uppercase()) };
-        if unchanged { return Ok(JsValue::from_str_id(id)); }
-        let out = if UPPER { s.to_ascii_uppercase() } else { s.to_ascii_lowercase() };
-        let len = len_u32(out.len());
-        return Ok(JsValue::from_str_id(cx.vm.heap.alloc_str_meta(&out, len, true)));
-    }
+    if let Some(value) = ascii_case::<UPPER>(cx.vm, JsValue::from_str_id(id), &[]) { return Ok(value); }
     let out = if UPPER { cx.vm.str_of(id).to_uppercase() } else { cx.vm.str_of(id).to_lowercase() };
     Ok(cx.vm.new_string(&out))
 }
-
-fn to_upper_case(cx: &mut JsContext<'_>, this: JsValue, _args: &[JsValue]) -> JsResult<JsValue> { ascii_case::<true>(cx, this) }
-fn to_lower_case(cx: &mut JsContext<'_>, this: JsValue, _args: &[JsValue]) -> JsResult<JsValue> { ascii_case::<false>(cx, this) }
 
 /// `toLocaleUpperCase(locales)` and `toLocaleLowerCase(locales)`: ECMA-402 locale-aware
 /// SpecialCasing (`tr`/`az` dotted/dotless I, `lt` Lithuanian combining dot above).
 fn to_locale_case<const UPPER: bool>(cx: &mut JsContext<'_>, this: JsValue, args: &[JsValue]) -> JsResult<JsValue> {
     let s = this_str(cx, this)?;
     let requested = super::intl::locale_list(cx, arg(args, 0))?;
-    let res = super::intl::locale_tag::resolve_locale(&requested, &[]);
+    let res = super::intl::locale_tag::resolve_locale(cx.vm.default_locale, &requested, &[]);
     let lang = res.data_locale.split('-').next().unwrap_or("en");
     let out = if matches!(lang, "tr" | "az") {
         locale_case_turkic::<UPPER>(&s)
@@ -561,13 +644,18 @@ fn trim_utf16(units: &[u16], start: bool, end: bool) -> &[u16] {
     &units[lo..hi]
 }
 
-fn trim(cx: &mut JsContext<'_>, this: JsValue, _args: &[JsValue]) -> JsResult<JsValue> {
+/// `trim`, `trimStart` and `trimEnd`; a string with nothing to trim is itself.
+fn trim_ends<const START: bool, const END: bool>(cx: &mut JsContext<'_>, this: JsValue, _: &[JsValue]) -> JsResult<JsValue> {
     let id = this_str_id(cx, this)?;
     if let Some(u) = cx.vm.heap.ill_formed.get(&id.0).cloned() {
-        return Ok(cx.vm.new_string_utf16(trim_utf16(&u, true, true)));
+        return Ok(cx.vm.new_string_utf16(trim_utf16(&u, START, END)));
     }
     let s = cx.vm.heap.str_buf(id);
-    Ok(cx.vm.new_string(s.trim_matches(is_js_whitespace)))
+    let mut part: &str = &s;
+    if START { part = part.trim_start_matches(is_js_whitespace); }
+    if END { part = part.trim_end_matches(is_js_whitespace); }
+    if part.len() == s.len() { return Ok(JsValue::from_str_id(id)); }
+    Ok(cx.vm.new_string(part))
 }
 
 fn is_well_formed(cx: &mut JsContext<'_>, this: JsValue, _args: &[JsValue]) -> JsResult<JsValue> {
@@ -585,34 +673,20 @@ fn to_well_formed(cx: &mut JsContext<'_>, this: JsValue, _args: &[JsValue]) -> J
     }
 }
 
-fn trim_start(cx: &mut JsContext<'_>, this: JsValue, _args: &[JsValue]) -> JsResult<JsValue> {
-    let id = this_str_id(cx, this)?;
-    if let Some(u) = cx.vm.heap.ill_formed.get(&id.0).cloned() {
-        return Ok(cx.vm.new_string_utf16(trim_utf16(&u, true, false)));
-    }
-    let s = cx.vm.heap.str_buf(id);
-    Ok(cx.vm.new_string(s.trim_start_matches(is_js_whitespace)))
-}
-
-fn trim_end(cx: &mut JsContext<'_>, this: JsValue, _args: &[JsValue]) -> JsResult<JsValue> {
-    let id = this_str_id(cx, this)?;
-    if let Some(u) = cx.vm.heap.ill_formed.get(&id.0).cloned() {
-        return Ok(cx.vm.new_string_utf16(trim_utf16(&u, false, true)));
-    }
-    let s = cx.vm.heap.str_buf(id);
-    Ok(cx.vm.new_string(s.trim_end_matches(is_js_whitespace)))
-}
-
 fn dispatch(cx: &mut JsContext, this: JsValue, args: &[JsValue], key: Atom, global: bool) -> JsResult<Option<JsValue>> {
     if this.is_nullish() { return Err(cx.vm.type_error("String method called on null or undefined")); }
     let pattern = arg(args,0);
     // Only an object can carry the method: a primitive's prototype is not asked.
     if !pattern.is_object() { return Ok(None); }
+    if let Some(result) = try_dispatch(cx,this,pattern,arg(args,1),key,global)? { return Ok(Some(result)); }
     if global { require_global(cx,pattern)?; }
     let Some(f) = get_method(cx,pattern,key)? else { return Ok(None) };
     let arguments = [this,arg(args,1)];
     let count = if key == Atom::SYM_REPLACE || key == Atom::SYM_SPLIT { 2 } else { 1 };
     Ok(Some(cx.call(f,pattern,&arguments[..count])?))
+}
+pub(super) fn match_string(cx: &mut JsContext, this: JsValue, args: &[JsValue]) -> JsResult<JsValue> {
+    match_or_search(cx, this, args, Atom::SYM_MATCH)
 }
 fn match_or_search(cx: &mut JsContext, this: JsValue, args: &[JsValue], key: Atom) -> JsResult<JsValue> {
     let global = key == Atom::SYM_MATCH_ALL;
@@ -626,14 +700,9 @@ fn match_or_search(cx: &mut JsContext, this: JsValue, args: &[JsValue], key: Ato
     let method = cx.get_v(rx,key)?;
     cx.call(method,rx,&[s])
 }
-fn match_pattern(cx: &mut JsContext, t: JsValue, a: &[JsValue]) -> JsResult<JsValue> { match_or_search(cx,t,a,Atom::SYM_MATCH) }
-fn match_all(cx: &mut JsContext, t: JsValue, a: &[JsValue]) -> JsResult<JsValue> { match_or_search(cx,t,a,Atom::SYM_MATCH_ALL) }
-fn search(cx: &mut JsContext, t: JsValue, a: &[JsValue]) -> JsResult<JsValue> { match_or_search(cx,t,a,Atom::SYM_SEARCH) }
-
 fn split(cx: &mut JsContext<'_>, this: JsValue, args: &[JsValue]) -> JsResult<JsValue> {
     if let Some(r) = dispatch(cx,this,args,Atom::SYM_SPLIT,false)? { return Ok(r); }
-    let id = cx.to_str_id(this)?;
-    cx.root(JsValue::from_str_id(id));
+    let id = argument_str_id(cx, this)?;
     let limit = arg(args, 1);
     let limit = if limit.is_undefined() { u32::MAX } else { cx.to_uint32(limit)? } as usize;
     let sep = arg(args, 0);
@@ -641,8 +710,7 @@ fn split(cx: &mut JsContext<'_>, this: JsValue, args: &[JsValue]) -> JsResult<Js
     if sep.is_undefined() {
         if limit != 0 { values.push(JsValue::from_str_id(id)); }
     } else {
-        let sep_id = cx.to_str_id(sep)?;
-        cx.root(JsValue::from_str_id(sep_id));
+        let sep_id = argument_str_id(cx, sep)?;
         if cx.vm.heap.str_entry(sep_id).is_empty() {
             if !cx.vm.heap.is_ill_formed(id) && cx.vm.heap.str_entry(id).is_ascii() {
                 let s = cx.vm.heap.str_buf(id);
@@ -662,9 +730,10 @@ fn split(cx: &mut JsContext<'_>, this: JsValue, args: &[JsValue]) -> JsResult<Js
         } else if !cx.vm.heap.is_ill_formed(id) && !cx.vm.heap.is_ill_formed(sep_id) {
             let s = cx.vm.heap.str_buf(id);
             let sep = cx.vm.heap.str_buf(sep_id);
-            for part in s.split(&*sep).take(limit) {
-                cx.vm.tick()?;
-                values.push(cx.vm.new_string(part));
+            let ascii = cx.vm.heap.str_entry(id).is_ascii();
+            match sep.as_bytes() {
+                &[b] => split_parts(cx.vm, id, s.len(), ascii, s.split(b as char).take(limit), &mut values)?,
+                _ => split_parts(cx.vm, id, s.len(), ascii, s.split(&*sep).take(limit), &mut values)?,
             }
         } else {
             let hay = cx.vm.js_str(id).to_utf16().into_owned();
@@ -688,8 +757,33 @@ fn split(cx: &mut JsContext<'_>, this: JsValue, args: &[JsValue]) -> JsResult<Js
     Ok(JsValue::from_obj(cx.vm.new_array(values)))
 }
 
+/// The parts of a split of `id`, `whole` bytes long, as string values.
+fn split_parts<'a>(
+    vm: &mut Vm,
+    id: StrId,
+    whole: usize,
+    ascii: bool,
+    parts: impl Iterator<Item = &'a str>,
+    values: &mut Vec<JsValue>,
+) -> JsResult<()> {
+    for part in parts {
+        vm.tick()?;
+        values.push(match part.len() {
+            n if n == whole => JsValue::from_str_id(id),
+            n if ascii && n > 1 => JsValue::from_str_id(vm.heap.alloc_str_meta(part, len_u32(n), true)),
+            _ => vm.new_string(part),
+        });
+    }
+    Ok(())
+}
+
 fn concat(cx: &mut JsContext<'_>, this: JsValue, args: &[JsValue]) -> JsResult<JsValue> {
     let id = this_str_id(cx, this)?;
+    // Two strings join as `+` does: a long result is a rope, not a copy.
+    if let &[a] = args {
+        let piece = cx.to_str_id(a)?;
+        return cx.vm.concat_str_ids(id, piece);
+    }
     let mut out = Utf16Builder::new();
     out.push_js_str(cx.vm.js_str(id));
     for &a in args {
@@ -712,13 +806,13 @@ fn repeat(cx: &mut JsContext<'_>, this: JsValue, args: &[JsValue]) -> JsResult<J
     }
     if let Some(u) = cx.vm.heap.ill_formed.get(&id.0).cloned() {
         let count = n as usize;
-        cx.vm.check_string_len((n * (u.len() * 2) as f64).min(usize::MAX as f64) as usize)?;
+        cx.reserve_string((n * (u.len() * 2) as f64).min(usize::MAX as f64) as usize)?;
         let mut out = Vec::with_capacity(u.len().saturating_mul(count));
         for _ in 0..count { out.extend_from_slice(&u); }
         return Ok(cx.vm.new_string_utf16(&out));
     }
     let s = cx.vm.heap.str_buf(id);
-    cx.vm.check_string_len((n * s.len() as f64).min(usize::MAX as f64) as usize)?;
+    cx.reserve_string((n * s.len() as f64).min(usize::MAX as f64) as usize)?;
     Ok(cx.vm.new_string(&s.repeat(n as usize)))
 }
 
@@ -736,7 +830,7 @@ fn pad(cx: &mut JsContext<'_>, this: JsValue, args: &[JsValue], at_start: bool) 
         return Ok(JsValue::from_str_id(id));
     }
     // A UTF-16 unit is at most three UTF-8 bytes.
-    cx.vm.check_string_len((target * 3.0).min(usize::MAX as f64) as usize)?;
+    cx.reserve_string((target * 3.0).min(usize::MAX as f64) as usize)?;
     let fill_units = cx.vm.js_str(filler).to_utf16().into_owned();
     let pad_len = target as usize - len;
     let mut units = Vec::with_capacity(target as usize);
@@ -748,14 +842,6 @@ fn pad(cx: &mut JsContext<'_>, this: JsValue, args: &[JsValue], at_start: bool) 
         units.extend(fill_units.iter().copied().cycle().take(pad_len));
     }
     Ok(cx.vm.new_string_utf16(&units))
-}
-
-fn pad_start(cx: &mut JsContext<'_>, this: JsValue, args: &[JsValue]) -> JsResult<JsValue> {
-    pad(cx, this, args, true)
-}
-
-fn pad_end(cx: &mut JsContext<'_>, this: JsValue, args: &[JsValue]) -> JsResult<JsValue> {
-    pad(cx, this, args, false)
 }
 
 /// Expands the GetSubstitution forms available to string patterns.
@@ -789,75 +875,62 @@ fn substitution(vm: &mut Vm, out: &mut String, mut text: &str, before: &str, mat
 /// string (with `$&` and `$$`) or a function.
 fn replace_impl(cx: &mut JsContext<'_>, this: JsValue, args: &[JsValue], all: bool) -> JsResult<JsValue> {
     if let Some(r) = dispatch(cx,this,args,Atom::SYM_REPLACE,all)? { return Ok(r); }
-    let s = cx.to_string(this)?;
-    let pattern = cx.to_string(arg(args, 0))?;
+    let id = this_str_id(cx, this)?;
+    let pattern_id = argument_str_id(cx, arg(args, 0))?;
     let replacement = arg(args, 1);
-    let template = if cx.vm.is_callable(replacement) { None } else { Some(cx.to_string(replacement)?) };
+    let template = if cx.vm.is_callable(replacement) {
+        None
+    } else {
+        let t = argument_str_id(cx, replacement)?;
+        Some(cx.vm.heap.str_buf(t))
+    };
+    let ascii = cx.vm.heap.str_entry(id).is_ascii();
+    // Read each text once: an inline string is checked as UTF-8 per read.
+    let (s, pattern) = (cx.vm.heap.str_buf(id), cx.vm.heap.str_buf(pattern_id));
+    let (s, pattern): (&str, &str) = (&s, &pattern);
+    // Matches do not overlap; an empty pattern matches between all characters.
+    let mut matches = s.match_indices(pattern).map(|(start, _)| start).peekable();
+    if matches.peek().is_none() { return Ok(JsValue::from_str_id(id)); }
     let mut out = String::new();
-    let mut rest: &str = &s;
-    let mut offset = 0usize;
-    loop {
-        let Some(at) = rest.find(&*pattern) else { break };
+    // Bytes of `s` already replaced or copied into `out`.
+    let mut done = 0;
+    let (mut previous_byte, mut previous_unit) = (0, 0);
+    for start in matches {
         cx.vm.tick()?;
-        cx.vm.check_string_len(out.len() + at)?;
-        out.push_str(&rest[..at]);
+        cx.vm.check_string_len(out.len() + (start - done))?;
+        out.push_str(&s[done..start]);
+        done = start + pattern.len();
         match &template {
-            Some(t) => substitution(cx.vm, &mut out, t, &s[..offset + at], &pattern, &rest[at + pattern.len()..])?,
+            Some(t) => substitution(cx.vm, &mut out, t, &s[..start], pattern, &s[done..])?,
             None => {
-                let position = unit_len(&s[..offset + at]);
+                // Matches arrive in order. Count each UTF-16 unit once,
+                // even when a callback replaces every character.
+                let position = if ascii { start } else {
+                    previous_unit += crate::object::utf16_len(&s[previous_byte..start]);
+                    previous_byte = start;
+                    previous_unit
+                };
                 let mark = cx.root_mark();
-                let matched = cx.vm.new_string_rc(pattern.clone());
-                cx.root(matched);
-                let subject = if this.is_string() { this } else { cx.vm.new_string_rc(s.clone()) };
-                let r = cx.call(replacement, JsValue::UNDEFINED, &[matched, JsValue::number(position as f64), subject])?;
-                let piece = cx.to_string(r)?;
+                let call_args = [JsValue::from_str_id(pattern_id), JsValue::number(position as f64), JsValue::from_str_id(id)];
+                let r = cx.call(replacement, JsValue::UNDEFINED, &call_args)?;
+                let piece = cx.to_str_id(r)?;
+                let piece = cx.vm.heap.str_buf(piece);
                 cx.vm.check_string_len(out.len().saturating_add(piece.len()))?;
                 out.push_str(&piece);
                 cx.root_reset(mark);
             }
         }
-        let step = at + pattern.len();
-        if pattern.is_empty() {
-            // An empty pattern matches between every character.
-            match rest[at..].chars().next() {
-                Some(c) => {
-                    out.push(c);
-                    offset += at + c.len_utf8();
-                    rest = &rest[at + c.len_utf8()..];
-                    if !all {
-                        break;
-                    }
-                    continue;
-                }
-                None => {
-                    rest = "";
-                    break;
-                }
-            }
-        }
-        offset += step;
-        rest = &rest[step..];
-        if !all {
-            break;
-        }
+        if !all { break; }
     }
+    let rest = &s[done..];
     cx.vm.check_string_len(out.len().saturating_add(rest.len()))?;
     out.push_str(rest);
     Ok(cx.vm.new_string(&out))
 }
 
-fn replace(cx: &mut JsContext<'_>, this: JsValue, args: &[JsValue]) -> JsResult<JsValue> {
-    replace_impl(cx, this, args, false)
-}
-
-fn replace_all(cx: &mut JsContext<'_>, this: JsValue, args: &[JsValue]) -> JsResult<JsValue> {
-    replace_impl(cx, this, args, true)
-}
-
 fn locale_compare(cx: &mut JsContext<'_>, this: JsValue, args: &[JsValue]) -> JsResult<JsValue> {
     let a = this_str(cx, this)?;
     let b = cx.to_string(arg(args, 0))?;
-    // One argument: the default collator, with nothing allocated.
-    let collator = if args.len() > 1 { super::intl::collator::collator_for(cx, &args[1..])? } else { Collator::default_collator() };
+    let collator = super::intl::collator::collator_for(cx, args.get(1..).unwrap_or_default())?;
     Ok(JsValue::from_i32(collator.compare(&a, &b) as i32))
 }

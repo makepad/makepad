@@ -415,3 +415,65 @@ fn w9_html5_parser_foster_foreign_chunked_and_serializer_matrix() {
     assert!(without_script.contains("<noscript>&lt;p&gt;&amp;amp;&lt;/p&gt;</noscript>"));
     assert!(!without_script.contains("shadowrootmode"));
 }
+
+/// Parses `markup` in small chunks, so markers and templates straddle them.
+fn parsed_body(markup: &str) -> (Dom, NodeId) {
+    let (mut dom, doc) = Dom::new_document();
+    let mut parser = HtmlParser::new(doc);
+    for chunk in markup.as_bytes().chunks(3) {
+        parser.feed(std::str::from_utf8(chunk).unwrap());
+        while matches!(parser.step(&mut dom), ParseStep::ExecuteScript(_)) {}
+    }
+    parser.set_eof();
+    while parser.step(&mut dom) != ParseStep::Done {}
+    let body = find_first_element(&dom, doc, Namespace::Html, "body").unwrap();
+    (dom, body)
+}
+
+#[test]
+fn template_for_patches_the_marked_place() {
+    let cases = [
+        ("<?start name=\"a\">Old<?end> rest", "<template for=a>New</template>", "New rest"),
+        ("<?start name=\"a\">Old", "<template for=a></template>", ""),
+        ("x <?marker name=\"a\"> y", "<template for=a><span>z</template>", "x <span>z</span> y"),
+        // Ranges nest; the name on an `end` is ignored.
+        ("<?start name=\"a\">1<?start name=\"b\">2<?end name=\"a\">3<?end>", "<template for=b>X</template>",
+            "<?start name=\"a\"?>1X3<?end ?>"),
+        // A patch may leave the next patch's marker behind.
+        ("<?marker name=\"a\">!", "<template for=a>1<?marker name=\"a\"></template><template for=a>2</template>", "12!"),
+        // Misnested content is fostered inside the target.
+        ("<?marker name=\"a\">", "<template for=a><table><b>f</b></table></template>", "<b>f</b><table></table>"),
+    ];
+    for (place, patch, expected) in cases {
+        let (dom, body) = parsed_body(&format!("<div>{place}</div>{patch}"));
+        assert_eq!(dom.serialize_children(body), format!("<div>{expected}</div>"), "{place} {patch}");
+    }
+    // Without a matching marker, or for one in SVG, the template stays.
+    for markup in [
+        "<div><?marker name=\"b\"></div><template for=a>x</template>",
+        "<svg><?marker name=\"a\"></svg><template for=a>x</template>",
+    ] {
+        let (dom, body) = parsed_body(markup);
+        assert!(dom.serialize_children(body).ends_with("<template for=\"a\">x</template>"), "{markup}");
+    }
+}
+
+#[test]
+fn template_for_scripts_run_and_fragments_keep_to_themselves() {
+    let (mut dom, doc) = Dom::new_document();
+    let mut parser = HtmlParser::new(doc);
+    parser.feed("<p><?marker name=\"a\"></p><template for=a><script>s</script></template>");
+    parser.set_eof();
+    assert!(matches!(parser.step(&mut dom), ParseStep::ExecuteScript(_)), "a patched-in script runs");
+    while parser.step(&mut dom) != ParseStep::Done {}
+
+    let fragment = HtmlParser::parse_fragment(
+        &mut dom, "div", Namespace::Html, "<?marker name=\"a\"><template for=a>in</template>",
+    );
+    assert_eq!(dom.serialize_children(fragment), "in");
+    // The fragment cannot reach a marker outside itself.
+    let marker = HtmlParser::parse_fragment(&mut dom, "div", Namespace::Html, "<?marker name=\"c\">");
+    let other = HtmlParser::parse_fragment(&mut dom, "div", Namespace::Html, "<template for=c>x</template>");
+    assert_eq!(dom.serialize_children(marker), "<?marker name=\"c\"?>");
+    assert_eq!(dom.serialize_children(other), "<template for=\"c\">x</template>");
+}

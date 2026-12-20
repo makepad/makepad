@@ -580,6 +580,8 @@ pub(crate) fn block_ellipsize_tabbed(
         decoration: Default::default(),
         logical_idx: u32::MAX,
         rtl_visual: false,
+        combined: false,
+        trimmed: false,
     }));
 
     // CSS Overflow 4 §5.2: if the clamped line (including the block ellipsis) still

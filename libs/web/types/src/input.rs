@@ -13,6 +13,37 @@ pub enum CursorKind {
     Crosshair,
 }
 
+/// Maximum gap between wheels at a stationary pointer that share an event target.
+pub const WHEEL_TRANSACTION_MS: f64 = 500.0;
+
+/// What can be summed before discovering the wheel's target.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WheelCoalescing {
+    /// The two axes clamp independently.
+    Axes,
+    /// A projection can turn a change of heading into a reversal.
+    Parallel,
+    /// Clamping one local axis can reverse the remainder sent to an
+    /// ancestor even for identical screen deltas. Keep each step.
+    Separate,
+}
+
+impl WheelCoalescing {
+    pub fn can_sum(self, a: crate::Point, b: crate::Point) -> bool {
+        // Products of two f32s fit exactly in f64.
+        let (x, y, u, v) = (a.x as f64, a.y as f64, b.x as f64, b.y as f64);
+        self != Self::Separate && x * u >= 0. && y * v >= 0. && (self == Self::Axes || x * v == y * u)
+    }
+}
+
+/// Where `at + want` lands inside `min..=max`, and the part of `want` that did not fit.
+pub fn advance_scroll_axis(at: f32, want: f32, min: f32, max: f32) -> (f32, f32) {
+    let target = at + want;
+    let to = target.clamp(min, max);
+    let rest = if to == at { want } else if to == target { 0.0 } else { target - to };
+    (to, rest)
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum WebInputEvent {
     MouseMove {

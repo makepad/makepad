@@ -6,13 +6,13 @@ use makepad_web_css::{AlignSelf, JustifySelf, TransformOp};
 fn placed(position: Position, width: f32, height: f32, left: f32, top: f32) -> ComputedStyle {
     let mut s = sized(width,height);
     s.box_style.position = position;
-    s.box_style.inset.left = LengthOrAuto::px(left);
-    s.box_style.inset.top = LengthOrAuto::px(top);
+    s.box_style.pos_mut().inset.left = LengthOrAuto::px(left);
+    s.box_style.pos_mut().inset.top = LengthOrAuto::px(top);
     s
 }
 
 fn transformed(s: &mut ComputedStyle) {
-    s.box_style.transform.push(TransformOp::Translate(LengthPercentage::ZERO, LengthPercentage::ZERO));
+    s.box_style.fx_mut().transform.push(TransformOp::Translate(LengthPercentage::ZERO, LengthPercentage::ZERO));
 }
 
 #[test]
@@ -25,7 +25,7 @@ fn ib_split_wrapper_tree_order_precedes_later_abspos_sibling() {
             let mut contents = block();
             contents.box_style.display = Display::Contents;
             let mut translucent = ComputedStyle::default();
-            translucent.box_style.opacity = 0.5;
+            translucent.box_style.fx_mut().opacity = 0.5;
             LayoutInputNode::element(6, "span", translucent, vec![
                 LayoutInputNode::text(7, "b"), element(8, contents, vec![child]),
             ])
@@ -59,14 +59,14 @@ fn ib_split_wrapper_tree_order_precedes_later_abspos_sibling() {
 #[test]
 fn ib_split_wrapper_keeps_escaping_descendant_in_its_stacking_context() {
     let mut inline = ComputedStyle::default();
-    inline.box_style.opacity = 0.5;
+    inline.box_style.fx_mut().opacity = 0.5;
     let abs = placed(Position::Absolute, 10., 10., 0., 0.);
     let child = element(3, sized(30., 20.), vec![element(4, abs, vec![])]);
     let span = LayoutInputNode::element(1, "span", inline, vec![LayoutInputNode::text(2, "a"), child]);
     let tree = layout(&element(0, block(), vec![span]));
     let wrapper = tree.find(LayoutNodeId(3)).unwrap().parent.unwrap();
     assert!(tree.nodes[wrapper].is_ib_wrapper());
-    assert_eq!(tree.find(LayoutNodeId(4)).unwrap().stacking_parent, Some(wrapper));
+    assert_eq!(tree.find(LayoutNodeId(4)).unwrap().stacking_parent(), Some(wrapper));
 }
 
 fn nest(rel: ComputedStyle, fixed: ComputedStyle) -> LayoutInputNode {
@@ -83,8 +83,8 @@ fn multicol_inner_rel_abs_nested_fixed_escapes_to_viewport_and_outer_cb() {
         if transform {
             transformed(&mut outer);
             outer.box_style.position = Position::Relative;
-            outer.box_style.inset.left = LengthOrAuto::px(35.);
-            outer.box_style.inset.top = LengthOrAuto::px(25.);
+            outer.box_style.pos_mut().inset.left = LengthOrAuto::px(35.);
+            outer.box_style.pos_mut().inset.top = LengthOrAuto::px(25.);
             outer.box_style.display = Display::FlowRoot;
         }
         let rel = placed(Position::Relative,30.,20.,0.,0.);
@@ -114,7 +114,7 @@ fn multicol_inner_rel_abs_nested_top_layer_escapes_to_icb() {
     transformed(&mut rel);
     let mut top = sized(20.,10.);
     top.box_style.position = Position::Fixed;
-    top.box_style.justify_self = JustifySelf::Center;
+    top.box_style.grid_mut().justify_self = JustifySelf::Center;
     top.box_style.align_self = AlignSelf::Center;
     extra(&mut top,PropId::Overlay,"auto");
     let tree = layout(&element(0,block(),vec![element(2,m,vec![nest(rel,top)])]));
@@ -144,7 +144,7 @@ fn multicol_position_relative_not_double_offset() {
         s.box_style.display = Display::Inline;
         let mut a = block();
         a.box_style.position = Position::Absolute;
-        a.box_style.inset = makepad_web_css::Edges { left: LengthOrAuto::px(0.), right: LengthOrAuto::px(0.), top: LengthOrAuto::px(0.), bottom: LengthOrAuto::px(0.) };
+        a.box_style.pos_mut().inset = makepad_web_css::Edges { left: LengthOrAuto::px(0.), right: LengthOrAuto::px(0.), top: LengthOrAuto::px(0.), bottom: LengthOrAuto::px(0.) };
         let kids = vec![LayoutInputNode::text(2,"A"),LayoutInputNode::element(3,"br",ComputedStyle::default(),vec![]),
             LayoutInputNode::text(4,"A"),element(5,a,vec![])];
         layout(&element(0,columns(100.,Some(20.),0.),vec![element(1,s,kids)]))
@@ -152,7 +152,7 @@ fn multicol_position_relative_not_double_offset() {
     let (a,b) = (inline(0.,0.),inline(5.,3.));
     let rects = |t: &PaintableTree| t.nodes.iter().filter(|n| n.id == Some(LayoutNodeId(5))).map(|n| n.border_box).collect::<Vec<_>>();
     let lines: Vec<_> = a.nodes.iter().flat_map(|node| node.lines.iter().map(|line| line.rect)).collect();
-    let columns = a.root().unwrap().column_boxes.clone();
+    let columns = a.root().unwrap().column_boxes();
     let (a,b) = (rects(&a),rects(&b));
     assert_eq!(a.len(),2, "lines {lines:?}, columns {columns:?}, abspos {a:?}");
     for (x,y) in a.iter().zip(b) { assert_eq!(y,Rect::new(x.x+5.,x.y+3.,x.width,x.height)); }
@@ -165,7 +165,7 @@ fn multicol_escaping_abspos_static_pos_in_column_two_not_clobbered() {
         root.box_style.position = Position::Relative;
         let mut a = sized(10.,5.);
         a.box_style.position = Position::Absolute;
-        a.box_style.orig_display_inline = inline;
+        a.box_style.pos_mut().orig_display_inline = inline;
         let tree = layout(&element(0,root,vec![element(1,sized(10.,60.),vec![]),element(2,a,vec![])]));
         assert_eq!(tree.border_box(LayoutNodeId(2)),Some(Rect::new(120.,0.,10.,5.)),"inline={inline}");
     }
@@ -179,8 +179,8 @@ fn multicol_orthogonal_abspos_sizing_and_flex_order_inline_cb_rel_offset() {
     a.box_style.padding.left = LengthPercentage::Percent(10.);
     let mut b = block();
     b.box_style.position = Position::Absolute;
-    b.box_style.inset = makepad_web_css::Edges { left: LengthOrAuto::px(0.), right: LengthOrAuto::px(0.), top: LengthOrAuto::px(0.), bottom: LengthOrAuto::px(0.) };
-    b.box_style.justify_self = JustifySelf::Start;
+    b.box_style.pos_mut().inset = makepad_web_css::Edges { left: LengthOrAuto::px(0.), right: LengthOrAuto::px(0.), top: LengthOrAuto::px(0.), bottom: LengthOrAuto::px(0.) };
+    b.box_style.grid_mut().justify_self = JustifySelf::Start;
     b.box_style.align_self = AlignSelf::Stretch;
     let tree = layout(&element(0,columns(400.,Some(100.),0.),vec![element(1,r,vec![
         element(2,a,vec![]),element(3,b,vec![element(4,sized(15.,10.),vec![])])])]));
@@ -192,7 +192,7 @@ fn multicol_orthogonal_abspos_sizing_and_flex_order_inline_cb_rel_offset() {
         let mut flex = block();
         flex.box_style.display = Display::Flex;
         let mut item = block();
-        item.box_style.order = order;
+        item.box_style.pos_mut().order = order;
         element(id,flex,vec![element(id+1,item,vec![element(id+2,placed(Position::Absolute,w,h,0.,0.),vec![])])])
     };
     let mut span = placed(Position::Relative,0.,0.,5.,3.);
@@ -212,7 +212,7 @@ fn inline_cb_uses_enclosing_block_direction_and_skips_zero_extent_br_tail() {
     std::sync::Arc::make_mut(&mut cb.inherited).direction = makepad_web_css::Direction::Rtl;
     let mut abs = block();
     abs.box_style.position = Position::Absolute;
-    abs.box_style.inset = makepad_web_css::Edges {
+    abs.box_style.pos_mut().inset = makepad_web_css::Edges {
         left: LengthOrAuto::px(0.), right: LengthOrAuto::px(0.),
         top: LengthOrAuto::px(0.), bottom: LengthOrAuto::px(0.),
     };

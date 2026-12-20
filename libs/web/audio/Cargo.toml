@@ -6,6 +6,7 @@ description = "Pure-Rust W3C Web Audio API DSP, graph, decoder, and offline/real
 license = "MIT OR Apache-2.0"
 
 [dependencies]
+makepad-lock-free = { path = "../../lock_free" }
 makepad-audio-decode = { path = "../../audio_decode" }
 makepad-opus = { path = "../../opus" }
 makepad-mp4-index = { path = "../../mp4_index" }

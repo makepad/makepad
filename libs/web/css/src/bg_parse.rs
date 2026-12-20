@@ -82,29 +82,13 @@ pub(crate) fn is_image(c: &[Token]) -> bool {
     }
 }
 
-pub(crate) fn url_value(c: &[Token]) -> Option<&str> {
-    match c {
-        [Token::Url(url)] => Some(url),
-        _ => {
-            let (name, args) = comp_function(c)?;
-            if !(name.eq_ignore_ascii_case("url") || name.eq_ignore_ascii_case("src")) {
-                return None;
-            }
-            // A quoted URL may carry request modifiers (CSS Values 5 §4.5.4).
-            let [Token::String(url), modifiers @ ..] = crate::shorthand::trim(args) else { return None };
-            crate::url_mod::parse_url_modifiers(modifiers)?;
-            Some(url)
-        }
-    }
-}
-
 /// One `<image>` or `none`.
 pub(crate) fn parse_image(c: &[Token], ctx: &LengthCtx, cc: ColorCtx) -> Option<BackgroundImage> {
     parse_image_inner(c, ctx, cc, true, true)
 }
 
 pub(crate) fn parse_image_inner(c: &[Token], ctx: &LengthCtx, cc: ColorCtx, allow_none: bool, allow_set: bool) -> Option<BackgroundImage> {
-    if let Some(url) = url_value(c) {
+    if let Some(url) = crate::url_mod::url_value(c) {
         return Some(BackgroundImage::Url(url.to_owned()));
     }
     if let Some((name, args)) = comp_function(c) {
@@ -124,30 +108,27 @@ pub(crate) fn parse_image_inner(c: &[Token], ctx: &LengthCtx, cc: ColorCtx, allo
                 [Token::String(url)] => BackgroundImage::Url(url.clone()),
                 other => parse_image_inner(other, ctx, cc, false, allow_set)?,
             };
-            return Some(if img == BackgroundImage::None { transparent_image() } else { img });
+            return Some(if img == BackgroundImage::None { solid_image(Color::TRANSPARENT) } else { img });
         }
         if lower == "light-dark" {
             let parts = split_commas(args);
             let [light, dark] = parts.as_slice() else { return None };
-            let lc = split_components(light);
-            let dc = split_components(dark);
-            let ([l], [d]) = (lc.as_slice(), dc.as_slice()) else { return None };
-            let li = parse_image_inner(l, ctx, cc, true, allow_set)?;
-            let di = parse_image_inner(d, ctx, cc, true, allow_set)?;
+            let li = parse_image_inner(only_component(light)?, ctx, cc, true, allow_set)?;
+            let di = parse_image_inner(only_component(dark)?, ctx, cc, true, allow_set)?;
             let chosen = if cc.dark_mode { di } else { li };
-            return Some(if chosen == BackgroundImage::None { transparent_image() } else { chosen });
+            return Some(if chosen == BackgroundImage::None { solid_image(Color::TRANSPARENT) } else { chosen });
         }
         return parse_gradient(name, args, ctx, cc).map(BackgroundImage::Gradient);
     }
     (allow_none && ident_in(c, &["none"])).then_some(BackgroundImage::None)
 }
 
-/// A one-stop transparent image: what a `none` inside an image function paints.
-fn transparent_image() -> BackgroundImage {
+/// A solid color is a one-stop image. An inner `none` paints transparent.
+pub(crate) fn solid_image(color: Color) -> BackgroundImage {
     BackgroundImage::Gradient(Gradient {
         shape: crate::gradient::GradientShape::Linear { angle_deg: 180.0 },
         repeating: false,
-        stops: vec![crate::gradient::GradientStopSpec { color: Color::TRANSPARENT, pos: None, hint: None }],
+        stops: vec![crate::gradient::GradientStopSpec { color, pos: None, hint: None }],
     })
 }
 
@@ -159,8 +140,7 @@ pub(crate) fn filter_image_parts<'a>(args: &'a [Token], ctx: &LengthCtx, current
 {
     let parts = split_commas(args);
     let [image, list] = parts.as_slice() else { return None };
-    let comps = split_components(image);
-    let [inner] = comps.as_slice() else { return None };
+    let inner = only_component(image)?;
     let list = crate::shorthand::trim(list);
     if ident_in(list, &["none"]) {
         return None;
@@ -229,34 +209,21 @@ fn parse_image_set(args: &[Token], ctx: &LengthCtx, cc: ColorCtx) -> Option<Back
 
 /// CSS Images 4 §2.4 `image(<image-tags>? [<image-src>#, <color>? | <color>])`.
 fn parse_image_fn(args: &[Token], ctx: &LengthCtx, cc: ColorCtx, allow_set: bool) -> Option<BackgroundImage> {
-    let parts = split_commas(args);
-    let mut selected: Option<BackgroundImage> = None;
-    for (idx, part) in parts.iter().enumerate() {
-        let comps = split_components(part);
-        let last = idx + 1 == parts.len();
-        match comps.as_slice() {
-            [one] if last && parse_color_ctx(one, cc).is_some() => {
-                let c = parse_color_ctx(one, cc)?;
-                if selected.is_none() {
-                    selected = Some(BackgroundImage::Gradient(Gradient {
-                        shape: crate::gradient::GradientShape::Linear { angle_deg: 180.0 },
-                        repeating: false,
-                        stops: vec![crate::gradient::GradientStopSpec { color: c, pos: None, hint: None }],
-                    }));
-                }
+    let mut parts = comma_items(args).peekable();
+    let mut selected = None;
+    while let Some(part) = parts.next() {
+        let one = only_component(part)?;
+        if parts.peek().is_none() {
+            if let Some(color) = parse_color_ctx(one, cc) {
+                return Some(selected.unwrap_or_else(|| solid_image(color)));
             }
-            [[Token::String(s)]] => {
-                if selected.is_none() {
-                    selected = Some(BackgroundImage::Url(s.clone()));
-                }
-            }
-            [one] => {
-                let img = parse_image_inner(one, ctx, cc, false, allow_set)?;
-                if selected.is_none() {
-                    selected = Some(img);
-                }
-            }
-            _ => return None,
+        }
+        if let [Token::String(s)] = one {
+            selected.get_or_insert_with(|| BackgroundImage::Url(s.clone()));
+        } else {
+            // Validate every alternative, even when the first one was usable.
+            let image = parse_image_inner(one, ctx, cc, false, allow_set)?;
+            selected.get_or_insert(image);
         }
     }
     selected
@@ -264,7 +231,7 @@ fn parse_image_fn(args: &[Token], ctx: &LengthCtx, cc: ColorCtx, allow_set: bool
 
 /// A comma-separated list where each item is parsed by `item` from its components.
 pub(crate) fn layer_list<T>(v: &[Token], mut item: impl FnMut(&[&[Token]]) -> Option<T>) -> Option<Vec<T>> {
-    split_commas(v).into_iter().map(|layer| item(&split_components(layer))).collect()
+    comma_items(v).map(|layer| item(&split_components(layer))).collect()
 }
 
 pub(crate) fn parse_background_images(v: &[Token], ctx: &LengthCtx, cc: ColorCtx) -> Option<Vec<BackgroundImage>> {
@@ -276,7 +243,7 @@ pub(crate) fn parse_background_layers(v: &[Token], ctx: &LengthCtx, cc: ColorCtx
 {
     let mut blends: Option<Vec<Option<crate::CrossFade>>> = None;
     let mut images = Vec::new();
-    for layer in split_commas(v) {
+    for layer in comma_items(v) {
         let value = crate::shorthand::single(crate::shorthand::trim(layer))?;
         if let Some((_, args)) = comp_function(value).filter(|(name, _)| name.eq_ignore_ascii_case("cross-fade")) {
             let blend = crate::gradient_serialize::parse_cross_fade(args, ctx, cc, true, 0)?;
@@ -295,19 +262,11 @@ fn size_value(c: &[Token], ctx: &LengthCtx) -> Option<LengthOrAuto> {
     if ident_in(c, &["auto"]) {
         return Some(LengthOrAuto::Auto);
     }
-    if matches!(c, [Token::Dimension { value, .. } | Token::Percentage(value)] if *value < 0.0) {
+    if crate::values::negative_literal(c) {
         return None;
     }
     let lp = parse_length_percentage(c, ctx)?;
-    let clamped = match lp {
-        LengthPercentage::Px(v) => LengthPercentage::Px(v.max(0.0)),
-        LengthPercentage::Percent(v) => LengthPercentage::Percent(v.max(0.0)),
-        LengthPercentage::Calc(n) => LengthPercentage::Calc(Arc::new(CalcNode::Max(vec![
-            (*n).clone(),
-            CalcNode::Value { px: 0.0, percent: 0.0 },
-        ]))),
-    };
-    Some(LengthOrAuto::Length(clamped))
+    Some(LengthOrAuto::Length(crate::cascade::non_negative(lp)))
 }
 
 fn background_size(c: &[&[Token]], ctx: &LengthCtx) -> Option<BackgroundSize> {
@@ -347,7 +306,7 @@ enum Kw {
 
 /// The writing mode and direction `x-start`/`y-start` resolve against.
 pub(crate) type Flow = (crate::WritingMode, Direction);
-const LTR: Flow = (crate::WritingMode::HorizontalTb, Direction::Ltr);
+pub(crate) const LTR: Flow = (crate::WritingMode::HorizontalTb, Direction::Ltr);
 
 /// A position keyword; `x-*`/`y-*` follow the flow axis that runs along x or y (Values 5 §9.1):
 /// the block axis of a vertical mode (right first for `*-rl`), otherwise the inline axis.
@@ -370,139 +329,102 @@ pub(crate) fn parse_position(c: &[&[Token]], ctx: &LengthCtx, three: bool) -> Op
 }
 
 pub(crate) fn parse_position_dir(c: &[&[Token]], ctx: &LengthCtx, three: bool, flow: Flow) -> Option<BackgroundPosition> {
-    use LengthPercentage as L;
-    let at = |k: Kw, off: Option<L>| -> L {
-        match (k, off) {
-            (Kw::Left | Kw::Top, o) => o.unwrap_or(L::Percent(0.0)),
-            (Kw::Right | Kw::Bottom, Some(o)) => from_end(o),
-            (Kw::Right | Kw::Bottom, None) => L::Percent(100.0),
-            (Kw::Center, _) => L::Percent(50.0),
-        }
-    };
-    let horizontal = |k: Kw| matches!(k, Kw::Left | Kw::Right);
-    let vertical = |k: Kw| matches!(k, Kw::Top | Kw::Bottom);
-    let lp = |t: &[Token]| parse_length_percentage(t, ctx);
-    let (x, y) = match c {
-        [a] => match pos_kw(a, flow) {
-            Some(k) if vertical(k) => (L::Percent(50.0), at(k, None)),
-            Some(k) => (at(k, None), L::Percent(50.0)),
-            None => (lp(a)?, L::Percent(50.0)),
-        },
-        [a, b] => match (pos_kw(a, flow), pos_kw(b, flow)) {
-            (Some(ka), Some(kb)) => {
-                if horizontal(ka) && horizontal(kb) || vertical(ka) && vertical(kb) {
-                    return None;
-                }
-                if vertical(ka) || horizontal(kb) {
-                    (at(kb, None), at(ka, None))
-                } else {
-                    (at(ka, None), at(kb, None))
-                }
-            }
-            (Some(ka), None) if !vertical(ka) => (at(ka, None), lp(b)?),
-            (None, Some(kb)) if !horizontal(kb) => (lp(a)?, at(kb, None)),
-            (None, None) => (lp(a)?, lp(b)?),
-            _ => return None,
-        },
-        _ if c.len() == 4 || (three && c.len() == 3) => {
-            // Keyword groups, each with an optional offset (not after `center`).
-            let mut groups: Vec<(Kw, Option<L>)> = Vec::new();
-            let mut i = 0;
-            while i < c.len() {
-                let k = pos_kw(c[i], flow)?;
-                let off = match c.get(i + 1) {
-                    Some(t) if pos_kw(t, flow).is_none() => Some(lp(t)?),
-                    _ => None,
-                };
-                if k == Kw::Center && off.is_some() {
-                    return None;
-                }
-                i += 1 + usize::from(off.is_some());
-                groups.push((k, off));
-            }
-            let [(ka, oa), (kb, ob)] = <[_; 2]>::try_from(groups).ok()?;
-            if horizontal(ka) && horizontal(kb) || vertical(ka) && vertical(kb) || ka == Kw::Center && kb == Kw::Center {
-                return None;
-            }
-            if vertical(ka) || horizontal(kb) {
-                (at(kb, ob), at(ka, oa))
-            } else {
-                (at(ka, oa), at(kb, ob))
-            }
-        }
-        _ => return None,
-    };
-    Some(BackgroundPosition { x, y })
+    let [x, y] = position_axes(c, three, flow)?;
+    Some(BackgroundPosition { x: x.resolve(ctx, false)?, y: y.resolve(ctx, true)? })
 }
 
-/// One `background-position-x` (`is_y` false) or `-y` layer (Backgrounds 4 §2.6):
-/// `center | [left | right | x-start | x-end] <length-percentage>? | <length-percentage>`,
-/// with `top | bottom | y-start | y-end` on the vertical axis.
-pub(crate) fn parse_bg_pos_axis(c: &[&[Token]], ctx: &LengthCtx, is_y: bool) -> Option<LengthPercentage> {
-    use LengthPercentage as L;
-    // 0: the start edge, 1: the end edge, 2: `center`.
-    let names: [(&str, u8); 5] = if is_y {
-        [("top", 0), ("y-start", 0), ("bottom", 1), ("y-end", 1), ("center", 2)]
-    } else {
-        [("left", 0), ("x-start", 0), ("right", 1), ("x-end", 1), ("center", 2)]
-    };
-    let lp = |t: &[Token]| parse_length_percentage(t, ctx);
-    match c {
-        [a] => match kw(a, &names) {
-            Some(0) => Some(L::Percent(0.0)),
-            Some(1) => Some(L::Percent(100.0)),
-            Some(_) => Some(L::Percent(50.0)),
-            None => lp(a),
-        },
-        [a, b] => match kw(a, &names)? {
-            0 => lp(b),
-            1 => Some(from_end(lp(b)?)),
+/// One authored position axis. An empty axis denotes the implicit center.
+/// Keeping the original tokens lets CSSOM retain logical keywords and units.
+pub(crate) struct PositionAxis<'a> {
+    pub(crate) components: &'a [&'a [Token]],
+    keyword: Option<Kw>,
+}
+
+impl<'a> PositionAxis<'a> {
+    fn new(components: &'a [&'a [Token]], flow: Flow) -> Option<Self> {
+        let keyword = match components {
+            [] => Some(Kw::Center),
+            [first, ..] if comp_ident(first).is_some() => Some(pos_kw(first, flow)?),
             _ => None,
-        },
-        _ => None,
+        };
+        Some(Self { components, keyword })
+    }
+
+    fn horizontal(&self) -> bool {
+        matches!(self.keyword, Some(Kw::Left | Kw::Right))
+    }
+
+    fn vertical(&self) -> bool {
+        matches!(self.keyword, Some(Kw::Top | Kw::Bottom))
+    }
+
+    fn resolve(&self, ctx: &LengthCtx, is_y: bool) -> Option<LengthPercentage> {
+        use LengthPercentage as L;
+        if (is_y && self.horizontal()) || (!is_y && self.vertical()) {
+            return None;
+        }
+        match (self.keyword, self.components) {
+            (Some(Kw::Center), [] | [_]) => Some(L::Percent(50.0)),
+            (Some(Kw::Left | Kw::Top), [_]) => Some(L::Percent(0.0)),
+            (Some(Kw::Right | Kw::Bottom), [_]) => Some(L::Percent(100.0)),
+            (Some(Kw::Right | Kw::Bottom), [_, offset]) => Some(from_end(parse_length_percentage(offset, ctx)?)),
+            (Some(Kw::Left | Kw::Top), [_, offset]) | (None, [offset]) => parse_length_percentage(offset, ctx),
+            _ => None,
+        }
     }
 }
 
-pub(crate) fn parse_background_axis(v: &[Token], ctx: &LengthCtx, is_y: bool) -> Option<Vec<LengthPercentage>> {
-    layer_list(v, |c| parse_bg_pos_axis(c, ctx, is_y))
+/// Group a position into horizontal and vertical axes. Only two keywords
+/// can swap order. With three or four components each group starts at an edge.
+pub(crate) fn position_axes<'a>(
+    c: &'a [&'a [Token]],
+    three: bool,
+    flow: Flow,
+) -> Option<[PositionAxis<'a>; 2]> {
+    let split = match c.len() {
+        1 | 2 => 1,
+        3 | 4 if three || c.len() == 4 => if pos_kw(c[1], flow).is_some() { 1 } else { 2 },
+        _ => return None,
+    };
+    let a = PositionAxis::new(&c[..split], flow)?;
+    let b = PositionAxis::new(&c[split..], flow)?;
+    if a.keyword.is_some() && b.keyword.is_some() {
+        if a.vertical() || b.horizontal() {
+            return Some([b, a]);
+        }
+    } else if c.len() > 2 {
+        return None;
+    }
+    Some([a, b])
 }
 
-/// Splits one valid `<bg-position>` layer into its `background-position-x` and `-y` parts:
-/// `top 10px right` is `right` and `top 10px`; a lone keyword or offset centres the other axis.
-fn split_position_axes(c: &[&[Token]]) -> Option<(Vec<Token>, Vec<Token>)> {
-    parse_position(c, &LengthCtx::default(), true)?;
-    let vertical = |t: &[Token]| matches!(pos_kw(t, LTR), Some(Kw::Top | Kw::Bottom));
-    let horizontal = |t: &[Token]| matches!(pos_kw(t, LTR), Some(Kw::Left | Kw::Right));
-    let is_kw = |t: &[Token]| pos_kw(t, LTR).is_some();
-    Some(match c {
-        [a] if vertical(a) => (ident_tok("center"), a.to_vec()),
-        [a] => (a.to_vec(), ident_tok("center")),
-        [a, b] if is_kw(a) && is_kw(b) && (vertical(a) || horizontal(b)) => (b.to_vec(), a.to_vec()),
-        [a, b] => (a.to_vec(), b.to_vec()),
-        _ => {
-            // Three or four values: two keyword groups, each with an optional offset.
-            let mut groups: Vec<Vec<&[Token]>> = Vec::new();
-            for &t in c {
-                if is_kw(t) { groups.push(vec![t]); } else { groups.last_mut()?.push(t); }
-            }
-            let [ga, gb] = <[_; 2]>::try_from(groups).ok()?;
-            let (gx, gy) = if vertical(ga[0]) || horizontal(gb[0]) { (gb, ga) } else { (ga, gb) };
-            (join(&gx), join(&gy))
-        }
+/// A background-position-x or -y list has no implicit center.
+pub(crate) fn parse_background_axis(v: &[Token], ctx: &LengthCtx, is_y: bool) -> Option<Vec<LengthPercentage>> {
+    layer_list(v, |c| {
+        c.first()?;
+        PositionAxis::new(c, LTR)?.resolve(ctx, is_y)
     })
 }
 
 /// A `<bg-position>#` list as its `background-position-x` and `-y` lists.
 fn split_position_list(value: &[Token]) -> Option<(Vec<Token>, Vec<Token>)> {
     let (mut xs, mut ys) = (Vec::new(), Vec::new());
-    for (i, layer) in split_commas(value).into_iter().enumerate() {
-        let (x, y) = split_position_axes(&split_components(layer))?;
-        if i > 0 {
-            xs.extend([Token::Comma, Token::Whitespace]);
-            ys.extend([Token::Comma, Token::Whitespace]);
+    for (i, layer) in comma_items(value).enumerate() {
+        let components = split_components(layer);
+        let [x, y] = position_axes(&components, true, LTR)?;
+        for (axis, is_y, out) in [(x, false, &mut xs), (y, true, &mut ys)] {
+            axis.resolve(&LengthCtx::default(), is_y)?;
+            if i > 0 {
+                out.extend([Token::Comma, Token::Whitespace]);
+            }
+            if axis.components.is_empty() {
+                out.push(Token::Ident("center".into()));
+            }
+            for (j, c) in axis.components.iter().enumerate() {
+                if j > 0 { out.push(Token::Whitespace); }
+                out.extend_from_slice(c);
+            }
         }
-        xs.extend(x);
-        ys.extend(y);
     }
     Some((xs, ys))
 }
@@ -550,53 +472,21 @@ pub(crate) fn parse_background_boxes(v: &[Token]) -> Option<Vec<BackgroundClip>>
     })
 }
 
-fn join(comps: &[&[Token]]) -> Vec<Token> {
-    let mut out = Vec::new();
-    for (i, c) in comps.iter().enumerate() {
-        if i > 0 {
-            out.push(Token::Whitespace);
-        }
-        out.extend(c.iter().cloned());
-    }
-    out
-}
-
 fn is_position_part(c: &[Token]) -> bool {
     pos_kw(c, LTR).is_some() || parse_length_percentage(c, &LengthCtx::default()).is_some()
 }
 
-/// The `background` shorthand: comma-separated layers of
-/// `<image> || <position> [/ <size>]? || <repeat> || <attachment> || <box>{1,2}`,
-/// plus a colour in the final layer. Resets all seven longhands together.
-pub(crate) fn expand_background(value: &[Token], out: &mut Vec<Longhand>) -> bool {
-    expand_layers(value, false, out)
-}
-
-/// The `mask` shorthand (CSS Masking 1 §6.9): the layers of `background` without a colour or an
-/// attachment, each also taking `no-clip`, a compositing operator and a masking mode. One box
-/// sets the origin and the clip.
-pub(crate) fn expand_mask(value: &[Token], out: &mut Vec<Longhand>) -> bool {
-    expand_layers(value, true, out)
-}
-
-fn expand_layers(value: &[Token], mask: bool, out: &mut Vec<Longhand>) -> bool {
-    let mut longhands = Vec::new();
-    let ok = shorthand_layers(value, mask, &mut longhands).is_some();
-    if ok {
-        out.extend(longhands);
-    }
-    ok
-}
-
-fn shorthand_layers(value: &[Token], mask: bool, out: &mut Vec<Longhand>) -> Option<()> {
+/// Background layers have an attachment and allow a color on the last layer.
+/// Masks take no color or attachment, add mode and composite, and reset mask-border.
+/// Validate the full shorthand before appending any longhands.
+pub(crate) fn expand_layers(value: &[Token], mask: bool, out: &mut Vec<Longhand>) -> Option<()> {
     use crate::mask::{coord_box, mask_composite, mask_mode};
     let ctx = LengthCtx::default();
     let cc = ColorCtx { current: Color::BLACK, dark_mode: false };
-    let layers = split_commas(value);
-    let n = layers.len();
+    let mut layers = comma_items(value).enumerate().peekable();
     let mut lists: [Vec<Token>; 9] = Default::default();
     let mut color: Option<Vec<Token>> = None;
-    for (li, layer) in layers.iter().enumerate() {
+    while let Some((li, layer)) = layers.next() {
         let comps = split_components(layer);
         if comps.is_empty() {
             return None;
@@ -625,39 +515,23 @@ fn shorthand_layers(value: &[Token], mask: bool, out: &mut Vec<Longhand>) -> Opt
                 while j < comps.len() && j - i < 4 && is_position_part(comps[j]) {
                     j += 1;
                 }
-                let mut parsed = None;
-                let mut end = j;
-                while end > i {
-                    if parse_position(&comps[i..end], &ctx, true).is_some() {
-                        parsed = Some(end);
-                        break;
-                    }
-                    end -= 1;
-                }
-                let end = parsed?;
-                pos = Some(join(&comps[i..end]));
+                let end = (i + 1..=j).rev().find(|&end| parse_position(&comps[i..end], &ctx, true).is_some())?;
+                pos = Some(comps[i..end].join(&Token::Whitespace));
                 i = end;
                 if comps.get(i) == Some(&&[Token::Delim('/')][..]) {
                     let mut k = i + 1;
                     while k < comps.len() && k - i <= 2 && (ident_in(comps[k], &["auto", "cover", "contain"]) || parse_length_percentage(comps[k], &ctx).is_some()) {
                         k += 1;
                     }
-                    let mut found = None;
-                    for e in (i + 2..=k).rev() {
-                        if background_size(&comps[i + 1..e], &ctx).is_some() {
-                            found = Some(e);
-                            break;
-                        }
-                    }
-                    let e = found?;
-                    size = Some(join(&comps[i + 1..e]));
+                    let e = (i + 2..=k).rev().find(|&e| background_size(&comps[i + 1..e], &ctx).is_some())?;
+                    size = Some(comps[i + 1..e].join(&Token::Whitespace));
                     i = e;
                 }
             } else if repeat.is_none() && (repeat_axis(c).is_some() || ident_in(c, &["repeat-x", "repeat-y"])) {
                 let two = comps.get(i + 1).is_some_and(|d| repeat_axis(d).is_some()) && repeat_axis(c).is_some();
                 let e = i + 1 + usize::from(two);
                 background_repeat(&comps[i..e])?;
-                repeat = Some(join(&comps[i..e]));
+                repeat = Some(comps[i..e].join(&Token::Whitespace));
                 i = e;
             } else if !mask && attachment.is_none() && ident_in(c, &["scroll", "fixed", "local"]) {
                 attachment = Some(c.to_vec());
@@ -679,7 +553,7 @@ fn shorthand_layers(value: &[Token], mask: bool, out: &mut Vec<Longhand>) -> Opt
             } else if mask && mode.is_none() && mask_mode(c).is_some() {
                 mode = Some(c.to_vec());
                 i += 1;
-            } else if !mask && li + 1 == n && color.is_none() && parse_color_ctx(c, cc).is_some() {
+            } else if !mask && layers.peek().is_none() && color.is_none() && parse_color_ctx(c, cc).is_some() {
                 color = Some(if ident_in(c, &["currentcolor"]) { ident_tok("currentcolor") } else { c.to_vec() });
                 i += 1;
             } else {
@@ -708,7 +582,7 @@ fn shorthand_layers(value: &[Token], mask: bool, out: &mut Vec<Longhand>) -> Opt
         };
         let parts = [
             image.unwrap_or_else(|| ident_tok("none")),
-            pos.unwrap_or_else(|| join(&[&[Token::Percentage(0.0)], &[Token::Percentage(0.0)]])),
+            pos.unwrap_or_else(|| vec![Token::Percentage(0.0), Token::Whitespace, Token::Percentage(0.0)]),
             size.unwrap_or_else(|| ident_tok("auto")),
             repeat.unwrap_or_else(|| ident_tok("repeat")),
             origin,
@@ -734,8 +608,8 @@ fn shorthand_layers(value: &[Token], mask: bool, out: &mut Vec<Longhand>) -> Opt
         let initial = crate::mask_border::LONGHANDS.iter().zip(crate::mask_border::INITIAL);
         out.extend(initial.map(|(id, v)| (*id, crate::tokenizer::tokenize(v))));
     } else {
-        out.push((P::BackgroundColor, color.unwrap_or_else(|| ident_tok("transparent"))));
         let (pos_x, pos_y) = split_position_list(&positions)?;
+        out.push((P::BackgroundColor, color.unwrap_or_else(|| ident_tok("transparent"))));
         out.extend([(P::BackgroundImage, images), (P::BackgroundPositionX, pos_x), (P::BackgroundPositionY, pos_y), (P::BackgroundSize, sizes),
             (P::BackgroundRepeat, repeats), (P::BackgroundAttachment, attachments), (P::BackgroundOrigin, origins), (P::BackgroundClip, clips)]);
     }
@@ -748,12 +622,12 @@ pub(crate) fn parse_box_shadow(v: &[Token], ctx: &LengthCtx, cc: ColorCtx) -> Op
         return Some(Vec::new());
     }
     let mut out = Vec::new();
-    for layer in split_commas(v) {
+    for layer in comma_items(v) {
         let mut lengths = Vec::new();
         let mut lengths_done = false;
         let mut color = None;
         let mut inset = false;
-        for c in split_components(layer) {
+        for c in components(layer) {
             if ident_in(c, &["inset"]) && !inset {
                 if !lengths.is_empty() {
                     lengths_done = true;
@@ -788,4 +662,32 @@ pub(crate) fn parse_box_shadow(v: &[Token], ctx: &LengthCtx, cc: ColorCtx) -> Op
         });
     }
     Some(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tokenizer::{serialize, tokenize};
+
+    #[test]
+    fn position_axes_keep_keywords_offsets_and_flow() {
+        let ctx = LengthCtx::default();
+        let tokens = tokenize("top 5px right, y-end x-start, bottom, 40%");
+        let (xs, ys) = split_position_list(&tokens).unwrap();
+        assert_eq!(serialize(&xs), "right, x-start, center, 40%");
+        assert_eq!(serialize(&ys), "top 5px, y-end, bottom, center");
+        let tokens = tokenize("Y-End 5px X-Start");
+        let c = split_components(&tokens);
+        assert!(parse_position(&c, &ctx, false).is_none());
+        let rtl = (crate::WritingMode::HorizontalTb, Direction::Rtl);
+        let pos = parse_position_dir(&c, &ctx, true, rtl).unwrap();
+        assert_eq!(pos.x, LengthPercentage::Percent(100.0));
+        assert_eq!(pos.y.resolve(50.0), 45.0);
+        assert_eq!(crate::cssom_specified::ser_position(&c, true).unwrap(), "x-start y-end 5px");
+        for bad in ["", "top 5px", "10% x-end", "left right", "top center 2px", "right 1px 5px"] {
+            let value = tokenize(bad);
+            assert!(parse_position(&split_components(&value), &ctx, true).is_none(), "{bad}");
+            assert!(split_position_list(&value).is_none(), "{bad}");
+        }
+    }
 }

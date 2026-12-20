@@ -104,10 +104,7 @@ impl Tab {
     fn texts(&mut self) -> String {
         self.idle();
         let list = self.page.display_list().unwrap();
-        let runs: Vec<&str> = list.items.iter().filter_map(|i| match i {
-            DisplayItem::TextRun { text, .. } => Some(text.trim()),
-            _ => None,
-        }).filter(|t| !t.is_empty()).collect();
+        let runs: Vec<&str> = list.text_runs().map(|run| run.text.trim()).filter(|t| !t.is_empty()).collect();
         runs.join("|")
     }
     fn svgs(&mut self) -> usize {
@@ -260,7 +257,7 @@ fn modern_dom_parent_child_conveniences_and_insert_adjacent() {
     assert_eq!(t.eval("[document.createElement('p').insertAdjacentElement('afterend',li('z')),$('t').toggleAttribute('hidden'),$('t').hasAttribute('hidden'),\
         $('t').toggleAttribute('hidden'),$('t').toggleAttribute('data-x',true),$('t').toggleAttribute('data-x',true),$('t').toggleAttribute('data-y',false)].join()"), ",true,true,false,true,true,false");
     assert_eq!(t.eval("var at=$('t').attributes;[$('t').getAttributeNames().join(' '),$('t').hasAttributes(),document.createElement('p').hasAttributes(),at.length,at[1].name+'='+at[1].value].join()"), "id data-x,true,false,2,data-x=");
-    assert_eq!(t.eval("String($('t').scrollIntoView())"), "undefined");
+    assert_eq!(t.eval("String($('t').scrollIntoView())"), "[object Promise]", "scroll methods answer a promise");
     assert_eq!(t.texts(), "1|•|2|3|1|2|T|3|4");
     t.clean();
 }
@@ -310,7 +307,8 @@ fn dynamic_css_style_declaration_proxy_all_properties() {
     t.eval("s.width='';s.cssFloat='';0");
     assert_eq!(t.width("b"), "784", "back to the body's content width");
     assert_eq!(t.eval("s.cssText='height: 30px; color: red';[s.height,s.borderRadius,s.length,b.getBoundingClientRect().height].join()"), "30px,,2,30");
-    assert_eq!(t.eval("var c=getComputedStyle(b);[c.length,c.item(0),typeof c.color].join()"), "0,,string");
+    assert_eq!(t.eval("var c=getComputedStyle(b);[c.length>300,c.item(0),c[0]===c.item(0),typeof c.color].join()"), "true,accent-color,true,string",
+        "a computed declaration lists every longhand");
     t.clean();
 }
 
@@ -383,7 +381,7 @@ fn shadow_dom_scoped_styles_host_slotted_and_adopted_stylesheets() {
     t.until("ne.length===3");
     assert_eq!(t.eval("ne[2]"), "async:NotAllowedError", "replace on a <style> sheet rejects");
     assert_eq!(t.eval("var im=new CSSStyleSheet();im.replaceSync('@import url(x.css); .a{color:red}');[im.cssRules.length,im.cssRules[0].cssText].join('|')"),
-        "1|.a { color: rgb(255, 0, 0); }", "a constructed sheet drops @import from cssRules too");
+        "1|.a { color: red; }", "a constructed sheet drops @import from cssRules too");
     assert_eq!(t.eval("var held=own.cssRules,n=held.length;own.insertRule('.z{}',n);var grown=[held===own.cssRules,held.length===n+1,held[n].cssText];\
         own.deleteRule(n);grown.concat(held.length===n,held[n]).join('|')"), "true|true|.z { }|true|", "a held cssRules follows insertRule and deleteRule");
     assert_eq!(t.eval("var h4=document.body.appendChild(document.createElement('div')),r4=h4.attachShadow({mode:'open'});\
@@ -605,4 +603,72 @@ fn detached_shadow_adopted_sheet_cycle_collects() {
     t.page.collect_garbage();
     assert_eq!(t.eval("var r=document.getElementById('h').shadowRoot;[r.adoptedStyleSheets.length,getComputedStyle(r.getElementById('q')).color].join()"),
         "1,rgb(0, 128, 0)");
+}
+
+#[test]
+fn moving_a_custom_element_reuses_its_wrappers_during_reactions() {
+    let mut t = Site::default().page("<section><x-item><form></form>text</x-item></section><aside><i></i></aside>");
+    assert_eq!(t.eval(r#"(() => {
+        const from = document.querySelector('section'), to = document.querySelector('aside');
+        const item = from.firstChild, form = item.firstChild, log = [];
+        class Item extends HTMLElement {
+            connectedCallback() { log.push(this === item && this instanceof Item && this.lastElementChild === form); }
+            disconnectedCallback() { log.push(this === item && this.parentNode === to && to.contains(form)); }
+        }
+        customElements.define('x-item', Item);
+        const observer = new MutationObserver(() => {});
+        observer.observe(document.body, {subtree:true, childList:true});
+        to.insertBefore(item, to.firstChild);
+        const [removal, insertion] = observer.takeRecords();
+        return [...log, removal.removedNodes[0] === item, insertion.addedNodes[0] === item,
+            to.firstChild.nextSibling.previousSibling === item, item.tagName, from.contains(item)].join();
+    })()"#), "true,true,true,true,true,true,X-ITEM,false");
+    t.clean();
+}
+
+#[test]
+fn custom_element_nested_cereactions_and_per_element_queue() {
+    let mut t = Site::default().page("<div id='host'></div><template id='tpl'><x-leaf></x-leaf></template>");
+    assert_eq!(
+        t.eval(r#"(() => {
+            const log = [];
+            class XLeaf extends HTMLElement {
+                constructor() { super(); log.push('leaf:ctor'); }
+                connectedCallback() { log.push('leaf:conn:' + this.childElementCount); const s = document.createElement('span'); this.appendChild(s); }
+                disconnectedCallback() { log.push('leaf:disc'); this.innerText = ''; }
+            }
+            class XMid extends HTMLElement {
+                connectedCallback() { log.push('mid:conn'); }
+                disconnectedCallback() { log.push('mid:disc'); }
+            }
+            class XOuter extends HTMLElement {
+                connectedCallback() {
+                    log.push('outer:conn:start');
+                    const mid = this.querySelector('x-mid');
+                    if (mid) {
+                        mid.remove();
+                        this.appendChild(mid);
+                    }
+                    log.push('outer:conn:end');
+                }
+            }
+            customElements.define('x-leaf', XLeaf);
+            customElements.define('x-mid', XMid);
+            customElements.define('x-outer', XOuter);
+            // Cloning inert template contents must not prematurely upgrade.
+            const inertClone = document.getElementById('tpl').content.cloneNode(true);
+            const upgradedInInert = inertClone.firstElementChild instanceof XLeaf;
+            // Inserting outer -> outer.connectedCallback detaches & re-inserts mid -> leaf must end with 1 child, not 2.
+            const outer = document.createElement('x-outer');
+            const mid = document.createElement('x-mid');
+            const leaf = document.createElement('x-leaf');
+            mid.appendChild(leaf);
+            outer.appendChild(mid);
+            log.length = 0;
+            document.getElementById('host').appendChild(outer);
+            return [upgradedInInert, leaf.childElementCount, log.join(',')].join('|');
+        })()"#),
+        "false|1|outer:conn:start,mid:conn,mid:disc,leaf:conn:0,leaf:disc,mid:conn,leaf:conn:0,outer:conn:end"
+    );
+    t.clean();
 }

@@ -83,7 +83,7 @@ fn nocors_redirect_chain_opacity_and_svg_scripts() {
         "GET",
         &Url::parse("https://page.test/same-redir").unwrap(),
         RawHttpResponse {
-            status: 302,
+            status: 302, status_text: None,
             headers: vec![("location".into(), "https://page.test/final.txt".into())],
             body: Vec::new(),
         },
@@ -92,7 +92,7 @@ fn nocors_redirect_chain_opacity_and_svg_scripts() {
         "GET",
         &Url::parse("https://page.test/cross-bounce").unwrap(),
         RawHttpResponse {
-            status: 302,
+            status: 302, status_text: None,
             headers: vec![("location".into(), "https://other.test/back".into())],
             body: Vec::new(),
         },
@@ -101,7 +101,7 @@ fn nocors_redirect_chain_opacity_and_svg_scripts() {
         "GET",
         &Url::parse("https://other.test/back").unwrap(),
         RawHttpResponse {
-            status: 302,
+            status: 302, status_text: None,
             headers: vec![("location".into(), "https://page.test/final.txt".into())],
             body: Vec::new(),
         },
@@ -110,7 +110,7 @@ fn nocors_redirect_chain_opacity_and_svg_scripts() {
         "GET",
         &Url::parse("https://page.test/final.txt").unwrap(),
         RawHttpResponse {
-            status: 200,
+            status: 200, status_text: None,
             headers: vec![("content-type".into(), "text/plain".into())],
             body: b"secret-body".to_vec(),
         },
@@ -119,7 +119,7 @@ fn nocors_redirect_chain_opacity_and_svg_scripts() {
         "GET",
         &Url::parse("https://page.test/svg-ext.js").unwrap(),
         RawHttpResponse {
-            status: 200,
+            status: 200, status_text: None,
             headers: vec![("content-type".into(), "text/javascript".into())],
             body: b"window.svgLog.push('ext');".to_vec(),
         },
@@ -128,7 +128,7 @@ fn nocors_redirect_chain_opacity_and_svg_scripts() {
         "GET",
         &Url::parse("https://page.test/svg-xlink.js").unwrap(),
         RawHttpResponse {
-            status: 200,
+            status: 200, status_text: None,
             headers: vec![("content-type".into(), "text/javascript".into())],
             body: b"window.svgLog.push('xlink');".to_vec(),
         },
@@ -211,7 +211,7 @@ fn media_image_draw_image_style_link_load_option_and_dialog() {
         "GET",
         &Url::parse("https://page.test/dot.png").unwrap(),
         RawHttpResponse {
-            status: 200,
+            status: 200, status_text: None,
             headers: vec![("content-type".into(), "image/png".into())],
             body: PNG_4X4.to_vec(),
         },
@@ -220,7 +220,7 @@ fn media_image_draw_image_style_link_load_option_and_dialog() {
         "GET",
         &Url::parse("https://page.test/ext.css").unwrap(),
         RawHttpResponse {
-            status: 200,
+            status: 200, status_text: None,
             headers: vec![("content-type".into(), "text/css".into())],
             body: b"#probe { color: rgb(1, 2, 3); }".to_vec(),
         },
@@ -229,7 +229,7 @@ fn media_image_draw_image_style_link_load_option_and_dialog() {
         "GET",
         &Url::parse("https://page.test/imported.css").unwrap(),
         RawHttpResponse {
-            status: 200,
+            status: 200, status_text: None,
             headers: vec![("content-type".into(), "text/css".into())],
             body: b"#probe { opacity: 0.5; }".to_vec(),
         },

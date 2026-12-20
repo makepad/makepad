@@ -113,10 +113,17 @@ pub fn trap_matches(kind: &TrapKind, message: &str) -> bool {
         MemoryOutOfBounds => &["out of bounds memory access"],
         TableOutOfBounds => &["out of bounds table access"],
         UndefinedElement => &["undefined element"],
+        NullFunction => &["null function reference"],
+        NullReference => &["null reference"],
+        NullArray => &["null array reference"],
+        NullStruct => &["null structure reference"],
+        NullI31 => &["null i31 reference"],
+        ArrayOutOfBounds => &["out of bounds array access"],
+        CastFailure => &["cast failure"],
         UninitializedElement => &["uninitialized element"],
         IndirectCallTypeMismatch => &["indirect call type mismatch"],
         CallStackExhausted => &["call stack exhausted"],
-        BudgetExceeded | HostException => &[],
+        UncaughtException | BudgetExceeded | HostException => &[],
     };
     accepted.iter().any(|a| message.starts_with(a))
 }
@@ -201,9 +208,12 @@ impl Runner {
             let g = store.new_global(GlobalType { value: value.ty(), mutable: false }, value).expect("spectest global");
             spectest.insert(name.to_string(), ExternVal::Global(g));
         }
-        let table = TableType { element: ValType::FuncRef, limits: Limits { min: 10, max: Some(20) } };
-        let t = store.new_table(table, Val::FuncRef(None)).expect("spectest table");
-        spectest.insert("table".into(), ExternVal::Table(t));
+        for (name, addr) in [("table", ValType::I32), ("table64", ValType::I64)] {
+            let limits = crate::AddressLimits { addr, min: 10, max: Some(20) };
+            let table = TableType { element: ValType::FuncRef, limits };
+            let t = store.new_table(table, Val::FuncRef(None)).expect("spectest table");
+            spectest.insert(name.into(), ExternVal::Table(t));
+        }
         let m = store.new_memory(Limits { min: 1, max: Some(2) }).expect("spectest memory");
         spectest.insert("memory".into(), ExternVal::Memory(m));
         Self { store, spectest, registered: HashMap::new(), instances: HashMap::new(), definitions: HashMap::new(),
@@ -247,26 +257,28 @@ impl Runner {
         }
     }
 
-    /// An import's value; an error when it comes from a registered module that is unavailable.
-    fn lookup_import(&self, module: &str, name: &str) -> Result<Option<ExternVal>, (Status, String)> {
-        if module == "spectest" { return Ok(self.spectest.get(name).copied()); }
+    fn registered_module(&self, module: &str) -> Result<Option<&crate::WasmInstance>, InstError> {
         match self.registered.get(module) {
             None => Ok(None),
-            Some(Inst::Ready(id)) => Ok(self.store.instances.get(*id).and_then(|i| i.export(name))),
-            Some(Inst::Broken(status, reason)) => Err((*status, format!("import from unavailable module: {reason}"))),
+            Some(Inst::Ready(id)) => Ok(self.store.instances.get(*id)),
+            Some(Inst::Broken(status, reason)) => Err(InstError::Upstream(*status, format!("import from unavailable module: {reason}"))),
         }
     }
 
     fn instantiate(&mut self, module: Arc<CompiledModule>) -> Result<usize, InstError> {
         let mut imports = vec![];
+        let mut tags = vec![];
         for imp in module.imports() {
-            match self.lookup_import(&imp.module, &imp.name) {
-                Ok(Some(ext)) => imports.push(ext),
-                Ok(None) => return Err(InstError::Link(format!("unknown import {}.{}", imp.module, imp.name))),
-                Err((status, reason)) => return Err(InstError::Upstream(status, reason)),
+            if matches!(imp.ty, crate::ExternType::Tag) {
+                let tag = self.registered_module(&imp.module)?.and_then(|i| i.export_tag(&imp.name));
+                tags.push(tag.ok_or_else(|| InstError::Link(format!("unknown import {}.{}", imp.module, imp.name)))?);
+                continue;
             }
+            let ext = if imp.module == "spectest" { self.spectest.get(&imp.name).copied() }
+                else { self.registered_module(&imp.module)?.and_then(|i| i.export(&imp.name)) };
+            imports.push(ext.ok_or_else(|| InstError::Link(format!("unknown import {}.{}", imp.module, imp.name)))?);
         }
-        let id = self.store.link(module, &imports).map_err(|e| match e {
+        let id = self.store.link_with_tags(module, &imports, tags).map_err(|e| match e {
             WasmError::LinkError("import count" | "incompatible import") => InstError::Link(e.to_string()),
             e => InstError::Resource(e.to_string()),
         })?;
@@ -360,7 +372,7 @@ impl Runner {
         self.registered.insert(name, inst);
     }
 
-    fn action(&mut self, s: &Sexpr) -> Result<Vec<Val>, ActErr> {
+    fn action(&mut self, s: &Sexpr) -> Result<(Vec<Val>, ExternVal), ActErr> {
         let fail = |reason: &str, detail: String| ActErr::Status(Status::Fail, reason.to_string(), detail);
         let Some(list) = s.list() else { return Err(fail("runner: malformed action", s.describe())) };
         let head = s.head().unwrap_or("");
@@ -382,9 +394,10 @@ impl Runner {
         let export = self.store.instances[id].export(&name);
         match head {
             "invoke" => {
+                let Some(ExternVal::Func(f)) = export else { return Err(fail("missing function export", name)) };
                 let mut args = vec![];
                 for a in &list[i + 1..] {
-                    match values::parse_arg(a) {
+                    match values::typed_arg(a, &mut self.store, f, args.len()) {
                         Ok(v) => args.push(v),
                         Err(e) if e.starts_with("unsupported") => {
                             return Err(ActErr::Status(Status::Unsupported, "unsupported argument form".into(), e));
@@ -392,11 +405,10 @@ impl Runner {
                         Err(e) => return Err(fail("runner: bad argument literal", e)),
                     }
                 }
-                let Some(ExternVal::Func(f)) = export else { return Err(fail("missing function export", name)) };
-                self.call(f, &args).map_err(ActErr::Wasm)
+                self.call(f, &args).map(|v| (v, ExternVal::Func(f))).map_err(ActErr::Wasm)
             }
             "get" => match export {
-                Some(ExternVal::Global(g)) => Ok(vec![self.store.globals[g].value]),
+                Some(ExternVal::Global(g)) => Ok((vec![self.store.globals[g].value], ExternVal::Global(g))),
                 _ => Err(fail("missing global export", name)),
             },
             other => Err(fail("runner: unknown action", other.to_string())),
@@ -422,8 +434,16 @@ impl Runner {
             }
         };
         match self.action(&items[1]) {
-            Ok(vals) => {
-                if vals.len() == expects.len() && expects.iter().zip(&vals).all(|(e, v)| values::matches(e, v)) {
+            Ok((vals, export)) => {
+                let types = match export {
+                    ExternVal::Func(f) => self.store.wasm_body(f).map(|(owner, index, _)| {
+                        self.store.instances[owner].module.defined_signature(index).results.as_slice()
+                    }).unwrap_or_default(),
+                    ExternVal::Global(g) => std::slice::from_ref(&self.store.globals[g].value_type),
+                    _ => unreachable!(),
+                };
+                if vals.len() == expects.len() && expects.iter().zip(&vals).enumerate()
+                    .all(|(i, (e, v))| values::matches_typed(e, v, types.get(i).copied(), Some(&self.store))) {
                     self.record(line, "assert_return", Status::Pass, "", "", &[]);
                 } else {
                     let got: Vec<String> = vals.iter().map(values::show_val).collect();
@@ -439,7 +459,7 @@ impl Runner {
     fn assert_trap_action(&mut self, items: &[Sexpr], line: u32, kind: &'static str) {
         let message = items.last().and_then(Sexpr::string).map(|s| String::from_utf8_lossy(s).into_owned()).unwrap_or_default();
         match self.action(&items[1]) {
-            Ok(vals) => {
+            Ok((vals, _)) => {
                 let got: Vec<String> = vals.iter().map(values::show_val).collect();
                 self.record(line, kind, Status::Fail, "returned instead of trapping", format!("got [{}], expected trap {message:?}", got.join(" ")), &[]);
             }
@@ -535,7 +555,12 @@ impl Runner {
             "assert_invalid" | "assert_malformed" | "assert_unlinkable" | "assert_uninstantiable" => {
                 self.assert_module(head, items, line, kind);
             }
-            "assert_exception" => self.record(line, kind, Status::Unsupported, "engine has no exception handling", "", &[]),
+            "assert_exception" => match self.action(&items[1]) {
+                Err(ActErr::Wasm(WasmError::Trap(TrapKind::UncaughtException))) =>
+                    self.record(line, kind, Status::Pass, "", "", &[]),
+                Err(e) => self.record_act_err(line, kind, e),
+                Ok(_) => self.record(line, kind, Status::Fail, "returned instead of throwing", "", &[]),
+            },
             other => self.record(line, kind, Status::Unsupported, format!("unsupported directive {other}"), "", &[]),
         }
     }

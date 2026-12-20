@@ -71,23 +71,39 @@ pub(crate) fn element_key<E: SelectorElement>(el: E) -> u64 {
     h
 }
 
-thread_local! {
-    /// The property whose value is being substituted, the last `random-item()`
-    /// index within it, and the last `ua-early-` index of a `random()` evaluated
-    /// during substitution (inside `ident()` or a typed `attr()`).
-    static PROP_SCOPE: RefCell<Option<(String, u32, u32)>> = const { RefCell::new(None) };
+#[derive(Default)]
+struct Property {
+    name: String,
+    items: u32,
+    early: u32,
+    calls: u32,
 }
 
-/// Names the property an arbitrary-substitution pass runs for, so
-/// `random-item(auto | property-scoped | property-index-scoped, …)` gets its
-/// `ua-` caching name. Restores the previous scope on drop.
-pub(crate) struct PropScope(Option<(String, u32, u32)>);
+thread_local! {
+    static PROP_SCOPE: RefCell<Option<Property>> = const { RefCell::new(None) };
+}
+
+/// Names the property during arbitrary substitution and numbers its
+/// random-item(), early random() and custom function calls independently.
+pub(crate) struct PropScope(Option<Property>);
+
+/// A typed custom function evaluates against a hypothetical element for
+/// this invocation. Keep it stable across recomputations of the declaration.
+pub(crate) fn invocation_key() -> u64 {
+    let element = crate::values::unit_extras().random_element.unwrap_or(0);
+    PROP_SCOPE.with(|s| {
+        let mut scope = s.borrow_mut();
+        let Some(prop) = scope.as_mut() else { return element };
+        prop.calls += 1;
+        splitmix64(hash_str(element, &prop.name) ^ u64::from(prop.calls))
+    })
+}
 
 impl PropScope {
     pub(crate) fn enter(name: &str) -> Self {
-        let lower = name.to_ascii_lowercase();
+        let lower = crate::values::lowercase(name);
         let name = if name.starts_with("--") { name } else { crate::prop_id::canonical_property(&lower) };
-        Self(PROP_SCOPE.with(|s| s.replace(Some((name.to_owned(), 0, 0)))))
+        Self(PROP_SCOPE.with(|s| s.replace(Some(Property { name: name.to_owned(), ..Default::default() }))))
     }
 }
 
@@ -95,7 +111,7 @@ impl PropScope {
 /// evaluate a `random()` or `random-item()` that needs the property's name.
 pub(crate) fn scope_for(name: &str, tokens: &[Token]) -> Option<PropScope> {
     tokens.iter().any(|t| matches!(t, Token::Function(f)
-        if ["random-item", "random", "ident", "attr", "if"].iter().any(|k| f.eq_ignore_ascii_case(k))))
+        if f.starts_with("--") || ["random-item", "random", "ident", "attr", "if"].iter().any(|k| f.eq_ignore_ascii_case(k))))
         .then(|| PropScope::enter(name))
 }
 
@@ -104,15 +120,19 @@ pub(crate) fn scope_for(name: &str, tokens: &[Token]) -> Option<PropScope> {
 /// whole property.
 pub(crate) fn canonicalize_early(tokens: &mut Vec<Token>) {
     PROP_SCOPE.with(|s| {
-        if let Some((prop, _, early)) = s.borrow_mut().as_mut() {
+        if let Some(Property { name: prop, early, .. }) = s.borrow_mut().as_mut() {
             canonicalize_random_from(&format!("early-{prop}"), tokens, early);
         }
     });
 }
 
+pub(crate) fn contains_random(tokens: &[Token]) -> bool {
+    tokens.iter().any(|t| matches!(t, Token::Function(f) if f.eq_ignore_ascii_case("random")))
+}
+
 /// `tokens` with their `random()`s named early, borrowed unchanged when there is none.
 pub(crate) fn named_early(tokens: &[Token]) -> std::borrow::Cow<'_, [Token]> {
-    if !tokens.iter().any(|t| matches!(t, Token::Function(f) if f.eq_ignore_ascii_case("random"))) {
+    if !contains_random(tokens) {
         return std::borrow::Cow::Borrowed(tokens);
     }
     let mut owned = tokens.to_vec();
@@ -264,7 +284,7 @@ pub(crate) fn take_sharing(t: &[Token], fn_at: usize, pos: &mut usize) -> Option
     if !leads_with_sharing(args) {
         return Some(RandomSharing::omitted());
     }
-    let comma = crate::values::split_commas(args).first().map(|s| s.len())?;
+    let comma = crate::values::split_var_args(args).0.len();
     if comma >= args.len() {
         return None;
     }
@@ -318,14 +338,14 @@ fn canonical_words(s: &RandomSharing, prop: &str, index: &mut u32) -> Option<Vec
 /// `random(element-scoped ua-width-1, 0px, 1px)`. Shorthands are named before
 /// they expand, so their longhands share a key.
 pub(crate) fn canonicalize_random(prop: &str, tokens: &mut Vec<Token>) {
-    let lower = prop.to_ascii_lowercase();
+    let lower = crate::values::lowercase(prop);
     // Aliases (`-webkit-animation-delay`) cache under the property they alias.
     let prop = if prop.starts_with("--") { prop } else { crate::prop_id::canonical_property(&lower) };
     canonicalize_random_from(prop, tokens, &mut 0);
 }
 
 fn canonicalize_random_from(prop: &str, tokens: &mut Vec<Token>, index: &mut u32) {
-    if !tokens.iter().any(|t| matches!(t, Token::Function(f) if f.eq_ignore_ascii_case("random"))) {
+    if !contains_random(tokens) {
         return;
     }
     let mut i = 0;
@@ -334,9 +354,7 @@ fn canonicalize_random_from(prop: &str, tokens: &mut Vec<Token>, index: &mut u32
             i += 1;
             continue;
         };
-        if crate::attr::contains_subst(std::slice::from_ref(&tokens[i]))
-            || name.eq_ignore_ascii_case("random-item")
-        {
+        if crate::attr::Substitution::named(name).is_some() {
             i = block_end(tokens, i) + 1;
             continue;
         }
@@ -347,7 +365,7 @@ fn canonicalize_random_from(prop: &str, tokens: &mut Vec<Token>, index: &mut u32
         let end = block_end(tokens, i).min(tokens.len());
         let args = &tokens[i + 1..end];
         let (sharing, key_len) = if leads_with_sharing(args) {
-            let Some(len) = crate::values::split_commas(args).first().map(|s| s.len()) else { break };
+            let len = crate::values::split_var_args(args).0.len();
             match (len < args.len()).then(|| parse_sharing(&args[..len])).flatten() {
                 Some(s) => (s, len + 1),
                 None => {
@@ -376,15 +394,13 @@ fn canonicalize_random_from(prop: &str, tokens: &mut Vec<Token>, index: &mut u32
     }
 }
 
-/// `random-item( <random-key>, [ <declaration-value>? ]# )` arguments: the key
-/// tokens and the items, each without its `{}` wrapper.
+/// `random-item( <random-key>, [ <declaration-value>? ]# )` before unwrapping any braces.
 pub(crate) fn split_item_args(args: &[Token]) -> Option<(&[Token], Vec<&[Token]>)> {
-    let parts = crate::values::split_commas(args);
-    let (key, items) = parts.split_first()?;
-    if items.is_empty() || trim(key).is_empty() {
+    let (key, items) = crate::values::split_var_args(args);
+    if trim(key).is_empty() {
         return None;
     }
-    Some((key, items.iter().map(|i| crate::values::unwrap_braces(trim(i))).collect()))
+    Some((key, crate::values::split_commas(items?)))
 }
 
 /// Picks the `random-item()` index for `key` (already substituted) among `count` items.
@@ -392,7 +408,7 @@ pub(crate) fn pick_item(key: &[Token], count: usize, args: &[Token], element: Op
     let sharing = parse_sharing(key)?;
     let ua = PROP_SCOPE.with(|s| {
         let mut s = s.borrow_mut();
-        let (prop, next, _) = s.as_mut()?;
+        let Property { name: prop, items: next, .. } = s.as_mut()?;
         Some(match sharing.scope {
             RandomScope::Auto | RandomScope::PropertyIndex => {
                 *next += 1;
@@ -414,6 +430,26 @@ mod tests {
         let mut t = tokenize(css);
         canonicalize_random(prop, &mut t);
         serialize(&t)
+    }
+
+    #[test]
+    fn percentages_keep_the_draw_until_the_basis_is_known() {
+        let value = |css: &str| crate::calc::parse_length_percentage(&tokenize(css), &Default::default()).unwrap();
+        let pct = value("random(fixed 0.25, 10%, 50%)");
+        assert_eq!(crate::cssom_serialize::lp_computed(&pct), "random(fixed 0.25, 10%, 50%)");
+        assert_eq!(pct.resolve(200.), 40.);
+        assert_eq!(pct.resolve(-200.), -20.);
+        let mixed = value("random(fixed 0.5, 10px, 50%, 10px)");
+        assert_eq!(mixed.resolve(120.), 40.);
+        assert_eq!(mixed.resolve(10.), 10.);
+        use crate::ua::tests::{read, El};
+        let mut engine = crate::StyleEngine::new();
+        engine.add_author_stylesheet(crate::parse_stylesheet(
+            "@property --ratio { syntax: '<percentage>'; inherits: false; initial-value: 0%; }"));
+        let style = engine.compute_style(El("div"), None, &crate::parse_inline_style(
+            "--ratio: random(fixed 0.25, 10%, 50%); border-image-slice: random(fixed 0.5, 10%, 50%)"), Default::default());
+        assert_eq!(read(&style, "--ratio"), "20%");
+        assert_eq!(read(&style, "border-image-slice"), "30%");
     }
 
     #[test]

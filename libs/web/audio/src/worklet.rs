@@ -1,9 +1,9 @@
 //! Render-thread boundary for user-defined Web Audio processors.
 
+use crate::param::CurveSink;
 use crate::{
     AudioBus, AudioError, AudioParamState, AutomationRate, MAX_CHANNELS, RENDER_QUANTUM_FRAMES,
 };
-use std::sync::Arc;
 
 /// One call per render quantum, with planar channel slices grouped by port.
 /// An input with no actively processing connection has no channels. Output channels start at zero.
@@ -11,6 +11,10 @@ use std::sync::Arc;
 /// active source flag: false stops the calls once no input is actively processing either.
 pub trait WorkletProcessorBridge: Send {
     fn set_current_frame(&mut self, _frame: u64) {}
+
+    fn live_pipeline(&mut self) -> Option<&mut crate::worklet_pipeline::LiveBridge> {
+        None
+    }
 
     fn has_pending_output(&self) -> bool {
         false
@@ -44,8 +48,10 @@ pub struct WorkletParameter {
 struct Parameter {
     name: String,
     state: AudioParamState,
-    values: [f32; RENDER_QUANTUM_FRAMES],
+    /// One quantum of values.
+    values: Vec<f32>,
     len: usize,
+    source: Option<(usize, u8)>,
 }
 
 pub struct WorkletNodeState {
@@ -55,6 +61,76 @@ pub struct WorkletNodeState {
     pub(crate) active: bool,
     parameters: Vec<Parameter>,
     processor: Option<Box<dyn WorkletProcessorBridge>>,
+    // The rank is unique within this worker and graph quantum.
+    position: Option<(std::thread::ThreadId, u64, usize)>,
+    /// Present when a quantum spans several render blocks.
+    reblock: Option<Box<Reblock>>,
+}
+
+/// Collects a quantum of input over its blocks and plays a quantum of output the same way. The
+/// processor runs at the start of each quantum, so inputs reach it one quantum late.
+struct Reblock {
+    inputs: Vec<Planes>,
+    input_active: Vec<bool>,
+    /// At the quantum boundary, consume these sums before collecting the next block.
+    modulation: Vec<(bool, Vec<f32>)>,
+    outputs: Vec<Planes>,
+}
+
+/// A port's sample planes for one quantum.
+struct Planes {
+    width: usize,
+    data: Vec<Vec<f32>>,
+}
+
+impl Planes {
+    /// Storage for the most channels the port can have: none is added while rendering.
+    fn new(capacity: usize, frames: usize) -> Self {
+        Self { width: 0, data: (0..capacity).map(|_| vec![0.0; frames]).collect() }
+    }
+
+    /// Change the active width, zeroing planes that become active.
+    fn widen(&mut self, width: usize) {
+        for plane in self.data.iter_mut().take(width).skip(self.width) {
+            plane.fill(0.0);
+        }
+        self.width = width;
+    }
+}
+
+trait Port {
+    fn width(&self) -> usize;
+    fn plane(&self, index: usize) -> &[f32];
+    fn planes_mut(&mut self) -> impl Iterator<Item = &mut [f32]>;
+}
+
+impl Port for AudioBus {
+    fn width(&self) -> usize {
+        self.channels()
+    }
+
+    fn plane(&self, index: usize) -> &[f32] {
+        self.channel(index)
+    }
+
+    fn planes_mut(&mut self) -> impl Iterator<Item = &mut [f32]> {
+        let frames = self.frames();
+        self.active_planes_mut().iter_mut().map(move |plane| &mut plane[..frames])
+    }
+}
+
+impl Port for Planes {
+    fn width(&self) -> usize {
+        self.width
+    }
+
+    fn plane(&self, index: usize) -> &[f32] {
+        &self.data[index]
+    }
+
+    fn planes_mut(&mut self) -> impl Iterator<Item = &mut [f32]> {
+        self.data.iter_mut().take(self.width).map(Vec::as_mut_slice)
+    }
 }
 
 impl WorkletNodeState {
@@ -64,6 +140,7 @@ impl WorkletNodeState {
         parameters: Vec<WorkletParameter>,
         processor: Box<dyn WorkletProcessorBridge>,
         max_events: usize,
+        quantum: usize,
     ) -> Result<Self, AudioError> {
         // The graph and JS connection API address ports and parameters by u8.
         if (number_of_inputs == 0 && output_channels.is_empty())
@@ -107,27 +184,57 @@ impl WorkletNodeState {
                     "invalid worklet parameter descriptor".into(),
                 ));
             }
-            states.push(Parameter {
-                name,
-                state: AudioParamState::new(
-                    default_value,
-                    min_value,
-                    max_value,
-                    automation_rate,
-                    false,
-                    max_events,
-                ),
-                values: [0.0; RENDER_QUANTUM_FRAMES],
-                len: RENDER_QUANTUM_FRAMES,
-            });
+            let mut state = AudioParamState::new(
+                default_value,
+                min_value,
+                max_value,
+                automation_rate,
+                false,
+                max_events,
+            );
+            state.set_quantum(quantum);
+            states.push(Parameter { name, state, values: vec![0.0; quantum], len: quantum, source: None });
         }
+        let reblock = (quantum > RENDER_QUANTUM_FRAMES).then(|| {
+            let capacity = |channels: usize| if channels == 0 { MAX_CHANNELS } else { channels };
+            Box::new(Reblock {
+                inputs: (0..number_of_inputs).map(|_| Planes::new(MAX_CHANNELS, quantum)).collect(),
+                input_active: vec![false; number_of_inputs],
+                modulation: states.iter().map(|_| (false, vec![0.0; quantum])).collect(),
+                outputs: output_channels.iter().map(|&n| Planes::new(capacity(n), quantum)).collect(),
+            })
+        });
         Ok(Self {
             number_of_inputs,
             output_channels,
             active: true,
             parameters: states,
             processor: Some(processor),
+            position: None,
+            reblock,
         })
+    }
+
+    pub(crate) fn begin_block(&mut self, frame: u64, rank: usize) {
+        if self.reblock.is_some() { return; }
+        if let Some(pipe) = self.processor.as_mut().and_then(|p| p.live_pipeline()) {
+            self.position = Some((pipe.begin_block(rank), frame, rank));
+            for param in &mut self.parameters {
+                param.source = None;
+            }
+        }
+    }
+
+    // Only a single direct edge bypasses the mixer. Fan-in, offline processors and
+    // multi-block render quanta retain their normal speaker mix on the graph.
+    pub(crate) fn param_input(&mut self, index: usize, first: bool, source: &crate::NodeKind, port: u8) {
+        let Some((worker, frame, rank)) = self.position else { return };
+        self.parameters[index].source = match source {
+            crate::NodeKind::Worklet(w) if first => w.position.and_then(|(thread, at, order)| {
+                (worker == thread && frame == at && order < rank).then_some((order, port))
+            }),
+            _ => None,
+        };
     }
 
     pub(crate) fn finish_offline(&mut self) {
@@ -147,7 +254,7 @@ impl WorkletNodeState {
         self.parameters.get_mut(index).map(|p| &mut p.state)
     }
 
-    /// Render one quantum; answers whether the node is actively processing in it: its processor
+    /// Render one block; answers whether the node is actively processing in it: its processor
     /// still exists and either its active source flag is set or one of its inputs is active.
     pub(crate) fn process(
         &mut self,
@@ -158,15 +265,22 @@ impl WorkletNodeState {
         outputs: &mut [AudioBus],
         has_modulation: &[bool],
         modulation: &[[f32; RENDER_QUANTUM_FRAMES]],
-        retire_curve: &mut impl FnMut(Arc<[f32]>),
+        retire_curve: &mut impl CurveSink,
     ) -> bool {
-        let Some(processor) = self.processor.as_mut() else {
+        if self.processor.is_none() {
             for (bus, &width) in outputs.iter_mut().zip(&self.output_channels) {
                 bus.silence(if width == 0 { inputs[0].channels() } else { width });
             }
             return false;
-        };
+        }
+        if let Some(mut reblock) = self.reblock.take() {
+            let active = self.process_reblocked(&mut reblock, frame, sample_rate, inputs, input_active, outputs, has_modulation, modulation, retire_curve);
+            self.reblock = Some(reblock);
+            return active;
+        }
+        let Some(processor) = self.processor.as_mut() else { return false };
         let any_input = input_active.iter().any(|&a| a);
+        let frames = outputs.first().map_or_else(|| inputs.first().map_or(RENDER_QUANTUM_FRAMES, AudioBus::frames), AudioBus::frames);
         for (port, (bus, &width)) in outputs.iter_mut().zip(&self.output_channels).enumerate() {
             let w = if width == 0 {
                 inputs[0].channels().max(processor.due_output_channels(port))
@@ -183,28 +297,138 @@ impl WorkletNodeState {
             return false;
         }
         for (index, param) in self.parameters.iter_mut().enumerate() {
+            if let Some((rank, port)) = param.source {
+                if let Some(pipe) = processor.live_pipeline() {
+                    pipe.route(index, rank, port, &param.state);
+                    param.len = param.state.intrinsic_quantum(
+                        frame, sample_rate, &mut param.values[..frames], retire_curve,
+                    );
+                    continue;
+                }
+            }
             let constant = param.state.compute_quantum(
                 frame,
                 sample_rate,
-                has_modulation[index].then_some(&modulation[index]),
-                &mut param.values,
+                has_modulation[index].then(|| &modulation[index][..frames]),
+                &mut param.values[..frames],
                 retire_curve,
             );
-            param.len = if constant { 1 } else { RENDER_QUANTUM_FRAMES };
+            param.len = if constant { 1 } else { frames };
         }
-        processor.set_current_frame(frame);
-        self.active = with_slots(self.parameters.len(), |params: &mut [(&str, &[f32])]| {
-            for (slot, param) in params.iter_mut().zip(&self.parameters) {
-                *slot = (&param.name, &param.values[..param.len]);
-            }
-            with_inputs(inputs, input_active, |input_views| {
-                with_outputs(outputs, |output_views| {
-                    processor.process(input_views, output_views, params)
-                })
-            })
-        });
+        self.active = call_processor(
+            processor.as_mut(), frame, &self.parameters, inputs, input_active, outputs,
+        );
         true
     }
+
+    #[allow(clippy::too_many_arguments)]
+    fn process_reblocked(
+        &mut self,
+        reblock: &mut Reblock,
+        frame: u64,
+        sample_rate: f32,
+        inputs: &[AudioBus],
+        input_active: &[bool],
+        outputs: &mut [AudioBus],
+        has_modulation: &[bool],
+        modulation: &[[f32; RENDER_QUANTUM_FRAMES]],
+        retire_curve: &mut impl CurveSink,
+    ) -> bool {
+        let Some(processor) = self.processor.as_mut() else { return false };
+        let quantum = self.parameters.first().map_or_else(
+            || reblock.inputs.first().or(reblock.outputs.first()).map_or(1, |p| p.data[0].len()),
+            |p| p.values.len(),
+        );
+        let offset = (frame % quantum as u64) as usize;
+        let start = frame - offset as u64;
+        if offset == 0 {
+            for (port, (planes, &width)) in reblock.outputs.iter_mut().zip(&self.output_channels).enumerate() {
+                let w = if width == 0 {
+                    reblock.inputs[0].width.max(1).max(processor.due_output_channels(port))
+                } else {
+                    width
+                };
+                planes.width = 0;
+                planes.widen(w);
+            }
+            let Reblock { inputs, input_active, modulation: previous, outputs } = reblock;
+            if self.active || input_active.iter().any(|&a| a) {
+                for (index, param) in self.parameters.iter_mut().enumerate() {
+                    let (modulated, values) = &previous[index];
+                    let constant = param.state.compute_quantum(
+                        start,
+                        sample_rate,
+                        modulated.then_some(&values[..]),
+                        &mut param.values,
+                        retire_curve,
+                    );
+                    param.len = if constant { 1 } else { quantum };
+                }
+                self.active = call_processor(
+                    processor.as_mut(), start, &self.parameters, inputs, input_active, outputs,
+                );
+            } else if processor.has_pending_output() {
+                processor.set_current_frame(start);
+                with_outputs(outputs, |output_views| processor.collect_pending(output_views));
+            }
+            reblock.input_active.fill(false);
+            for planes in &mut reblock.inputs {
+                planes.width = 0;
+            }
+            for (modulated, values) in previous {
+                *modulated = false;
+                values.fill(0.0);
+            }
+        }
+        for (bus, planes) in outputs.iter_mut().zip(&reblock.outputs) {
+            bus.silence(planes.width);
+            let frames = bus.frames();
+            for (c, plane) in planes.data.iter().take(planes.width).enumerate() {
+                bus.channel_mut(c).copy_from_slice(&plane[offset..offset + frames]);
+            }
+        }
+        for ((planes, was_active), (bus, &active)) in
+            reblock.inputs.iter_mut().zip(&mut reblock.input_active).zip(inputs.iter().zip(input_active))
+        {
+            if !active {
+                continue;
+            }
+            *was_active = true;
+            if bus.channels() > planes.width {
+                planes.widen(bus.channels());
+            }
+            for (c, plane) in planes.data.iter_mut().take(bus.channels()).enumerate() {
+                plane[offset..offset + bus.frames()].copy_from_slice(bus.channel(c));
+            }
+        }
+        for (index, (modulated, values)) in reblock.modulation.iter_mut().enumerate() {
+            if has_modulation[index] {
+                *modulated = true;
+                let frames = inputs.first().or(outputs.first()).map_or(RENDER_QUANTUM_FRAMES, AudioBus::frames);
+                values[offset..offset + frames].copy_from_slice(&modulation[index][..frames]);
+            }
+        }
+        self.active || input_active.iter().any(|&a| a)
+    }
+}
+
+fn call_processor<P: Port>(
+    processor: &mut dyn WorkletProcessorBridge,
+    frame: u64,
+    parameters: &[Parameter],
+    inputs: &[P],
+    input_active: &[bool],
+    outputs: &mut [P],
+) -> bool {
+    processor.set_current_frame(frame);
+    with_slots(parameters.len(), |params: &mut [(&str, &[f32])]| {
+        for (slot, param) in params.iter_mut().zip(parameters) {
+            *slot = (&param.name, &param.values[..param.len]);
+        }
+        with_inputs(inputs, input_active, |input_views| {
+            with_outputs(outputs, |output_views| processor.process(input_views, output_views, params))
+        })
+    })
 }
 
 // Borrowed slices cannot live in the node across callbacks. Allocate their descriptors
@@ -230,24 +454,24 @@ fn with_slots<T: Default>(count: usize, visit: impl FnOnce(&mut [T]) -> bool) ->
     }
 }
 
-fn with_inputs(
-    inputs: &[AudioBus],
+fn with_inputs<P: Port>(
+    inputs: &[P],
     input_active: &[bool],
     visit: impl FnOnce(&[&[&[f32]]]) -> bool,
 ) -> bool {
     let widths = inputs
         .iter()
         .zip(input_active)
-        .map(|(bus, &active)| if active { bus.channels() } else { 0 });
+        .map(|(port, &active)| if active { port.width() } else { 0 });
     let count = widths.clone().sum();
     with_slots(count, |channels: &mut [&[f32]]| {
         with_slots(inputs.len(), |ports: &mut [&[&[f32]]]| {
             let mut remaining = channels;
-            for ((port, bus), width) in ports.iter_mut().zip(inputs).zip(widths) {
+            for ((port, input), width) in ports.iter_mut().zip(inputs).zip(widths) {
                 let (planes, rest) = remaining.split_at_mut(width);
                 remaining = rest;
                 for (index, slot) in planes.iter_mut().enumerate() {
-                    *slot = bus.channel(index);
+                    *slot = input.plane(index);
                 }
                 *port = planes;
             }
@@ -256,18 +480,18 @@ fn with_inputs(
     })
 }
 
-fn with_outputs(
-    outputs: &mut [AudioBus],
+fn with_outputs<P: Port>(
+    outputs: &mut [P],
     visit: impl FnOnce(&mut [&mut [&mut [f32]]]) -> bool,
 ) -> bool {
-    let count = outputs.iter().map(AudioBus::channels).sum();
+    let count = outputs.iter().map(Port::width).sum();
     with_slots(count, |channels: &mut [&mut [f32]]| {
         with_slots(outputs.len(), |ports: &mut [&mut [&mut [f32]]]| {
             let mut remaining = channels;
-            for (port, bus) in ports.iter_mut().zip(outputs) {
-                let (planes, rest) = remaining.split_at_mut(bus.channels());
+            for (port, output) in ports.iter_mut().zip(outputs) {
+                let (planes, rest) = remaining.split_at_mut(output.width());
                 remaining = rest;
-                for (slot, plane) in planes.iter_mut().zip(bus.active_planes_mut()) {
+                for (slot, plane) in planes.iter_mut().zip(output.planes_mut()) {
                     *slot = plane;
                 }
                 *port = planes;
@@ -283,6 +507,44 @@ mod tests {
     use crate::{
         AudioGraph, AudioLimits, EdgeTarget, GraphEdge, NodeId, NodeKind, NodeSpec, ParamIndex,
     };
+
+    #[test]
+    fn multi_block_worklet_consumes_the_previous_quantum_of_modulation_once() {
+        struct Echo;
+        impl WorkletProcessorBridge for Echo {
+            fn process(
+                &mut self,
+                _: &[&[&[f32]]],
+                outputs: &mut [&mut [&mut [f32]]],
+                params: &[(&str, &[f32])],
+            ) -> bool {
+                match params[0].1 {
+                    [value] => outputs[0][0].fill(*value),
+                    values => outputs[0][0].copy_from_slice(values),
+                }
+                true
+            }
+        }
+
+        let param = WorkletParameter {
+            name: "value".into(), default_value: 0.0, min_value: 0.0, max_value: 1.0,
+            automation_rate: AutomationRate::ARate,
+        };
+        let mut node = WorkletNodeState::new(0, vec![1], vec![param], Box::new(Echo), 8, 192).unwrap();
+        let mut outputs = [AudioBus::new(1, 1)];
+        for (frame, input, expected) in [
+            (0, 0.25, 0.0), (128, 0.5, 0.0),
+            (192, 0.0, 0.25), (320, 0.0, 0.5),
+            (384, 0.0, 0.0), (512, 0.0, 0.0),
+        ] {
+            outputs[0].set_frames(if frame % 192 == 0 { 128 } else { 64 });
+            node.process(
+                frame, 48_000.0, &[], &[], &mut outputs, &[frame < 192],
+                &[[input; RENDER_QUANTUM_FRAMES]], &mut drop,
+            );
+            assert!(outputs[0].channel(0).iter().all(|&sample| sample == expected));
+        }
+    }
 
     struct ModulatedGain {
         frame: u64,

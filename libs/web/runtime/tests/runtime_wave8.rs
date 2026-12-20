@@ -152,6 +152,25 @@ fn structured_button_lays_out_children_and_grid() {
 }
 
 #[test]
+fn inline_icons_in_buttons_have_boxes_and_leave_the_button_clickable() {
+    let html = r#"<!doctype html><style>
+        button { display: block; width: 40px; height: 40px; border: 0; padding: 0 }
+        svg { width: 24px; height: 24px; padding: 8px; pointer-events: none }
+    </style>
+    <button id="play"><svg id="icon" viewBox="0 0 16 16"><path d="M3 2L14 8L3 14Z"/></svg></button>
+    <button><span><svg id="nested" viewBox="0 0 16 16"><rect width="8" height="8"/></svg></span></button>"#;
+    let mut page = session_at("https://example.test/", html);
+    for id in ["icon", "nested"] {
+        assert_eq!(eval(&mut page, &format!(
+            "var r = document.getElementById('{id}').getBoundingClientRect(); r.width + ',' + r.height"
+        )), "40,40");
+    }
+    assert_eq!(eval(&mut page,
+        "var p = play.getBoundingClientRect(); document.elementFromPoint(p.x + 20, p.y + 20).id"
+    ), "play");
+}
+
+#[test]
 fn dom_events_touch_gamepad_offset_xy_and_coarsened_timestamps() {
     let html = r#"<!doctype html>
     <body style="margin:0">
@@ -246,9 +265,10 @@ fn typing_and_caret_moves_avoid_full_relayout_and_suppress_duplicate_frames() {
     assert_eq!(measurer.count(), 0, "typing must not trigger full-document relayout");
     let list = last_frame(&last_events).expect("frame after typing");
     let found = list.items.iter().find_map(|item| match item {
-        DisplayItem::FormControl { kind: FormControlKind::TextInput { value, caret, focused, .. }, .. } => {
-            Some((value.clone(), *caret, *focused))
-        }
+        DisplayItem::FormControl(c) => match &c.kind {
+            FormControlKind::TextInput { value, caret, focused, .. } => Some((value.clone(), *caret, *focused)),
+            _ => None,
+        },
         _ => None,
     });
     assert_eq!(found, Some(("hello".to_string(), 5, true)));

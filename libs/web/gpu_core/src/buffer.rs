@@ -294,12 +294,12 @@ pub fn map_buffer_kind(usage: GpuBufferUsage) -> u16 {
 /// Whether this buffer retains a zero-initialized CPU shadow for O(1) index validation,
 /// VAO repacking, indirect validation, or fast non-storage reads.
 pub fn needs_cpu_shadow(usage: GpuBufferUsage) -> bool {
+    let gpu_written = usage.contains(GpuBufferUsage::STORAGE) || usage.contains(GpuBufferUsage::QUERY_RESOLVE);
     usage.contains(GpuBufferUsage::INDEX)
         || usage.contains(GpuBufferUsage::VERTEX)
         || usage.contains(GpuBufferUsage::UNIFORM)
         || usage.contains(GpuBufferUsage::INDIRECT)
-        || (usage.contains(GpuBufferUsage::MAP_READ) && !usage.contains(GpuBufferUsage::STORAGE))
-        || (usage.contains(GpuBufferUsage::COPY_SRC) && !usage.contains(GpuBufferUsage::STORAGE))
+        || (!gpu_written && (usage.contains(GpuBufferUsage::MAP_READ) || usage.contains(GpuBufferUsage::COPY_SRC)))
 }
 
 /// Live buffer state tracked per `HalGpuDevice`.
@@ -709,7 +709,7 @@ impl HeadlessBufferStore {
             .get(&id)
             .and_then(|b| off.checked_add(n).and_then(|end| b.get(off..end)))
         else {
-            return Err(GpuError::Validation("HAL buffer readback failed (headless)".into()));
+            return Err(GpuError::Validation("buffer readback failed (headless)".into()));
         };
         Ok(slice.to_vec())
     }

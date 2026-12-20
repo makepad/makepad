@@ -6,12 +6,12 @@
 
 use crate::calc::{parse_angle, parse_calc, CalcUnit, CalcVal};
 use crate::color::{
-    color_args, hsl_to_srgb, hwb_to_srgb, named_color_ctx, parse_hex,
-    ColorArg, ColorCtx, ColorValue, Space,
+    channel_tokens, color_args, color_function, hsl_to_srgb, hwb_to_srgb, named_color_ctx, parse_hex,
+    Channel, ColorArg, ColorCtx, ColorValue, Space,
 };
-pub(crate) use crate::color_mix::{mix_parsed_in_space, parse_color_mix, polar_arc_gt_180};
+use crate::color_mix::parse_color_mix;
 use crate::tokenizer::Token;
-use crate::values::{comp_function, comp_ident, split_commas, split_components, LengthCtx};
+use crate::values::{comp_function, comp_ident, components, only_component, split_commas, split_components, LengthCtx};
 use makepad_web_types::Color;
 
 type Channels = [f64; 3];
@@ -235,13 +235,7 @@ impl ParsedColor {
     /// CSS Color 4 §15 computed-value serialization.
     pub(crate) fn serialize_computed(self) -> String {
         if self.is_legacy {
-            let c = self.rgba();
-            let a = if self.value.alpha.is_nan() { 0.0 } else { self.value.alpha.clamp(0.0, 1.0) };
-            let a_u8 = (a * 255.0).round() as u8;
-            if a_u8 == 255 {
-                return format!("rgb({}, {}, {})", c.r, c.g, c.b);
-            }
-            return format!("rgba({}, {}, {}, {})", c.r, c.g, c.b, fmt_alpha_u8(a_u8));
+            return crate::cssom_serialize::color(self.rgba());
         }
         let ch_str = |i: usize| {
             if self.serial_missing[i] {
@@ -281,28 +275,9 @@ impl ParsedColor {
     }
 }
 
-fn fmt_alpha_u8(a: u8) -> String {
-    if a == 0 {
-        return "0".to_owned();
-    }
-    let f = f64::from(a) / 255.0;
-    let r2 = (f * 100.0).round() / 100.0;
-    if (r2 * 255.0).round() as u8 == a {
-        fmt_c4(r2)
-    } else {
-        fmt_c4((f * 1000.0).round() / 1000.0)
-    }
-}
-
 pub(crate) fn fmt_c4(v: f64) -> String {
-    if v.is_nan() {
-        return "NaN".to_owned();
-    }
-    if v == f64::INFINITY {
-        return "infinity".to_owned();
-    }
-    if v == f64::NEG_INFINITY {
-        return "-infinity".to_owned();
+    if !v.is_finite() {
+        return crate::cssom_specified::fmt_f64(v);
     }
     if v.abs() < 1e-10 {
         return "0".to_owned();
@@ -378,10 +353,7 @@ pub(crate) fn parse_full(
                 "light-dark" if depth < MAX_DEPTH => {
                     let parts = split_commas(args);
                     let [first, second] = parts.as_slice() else { return None };
-                    let one = |p| match split_components(p).as_slice() {
-                        [tok] => parse_full(tok, ctx, current_origin, depth + 1),
-                        _ => None,
-                    };
+                    let one = |p| parse_full(only_component(p)?, ctx, current_origin, depth + 1);
                     let (light, dark) = (one(first)?, one(second)?);
                     Some(if ctx.dark_mode { dark } else { light })
                 }
@@ -392,14 +364,14 @@ pub(crate) fn parse_full(
                 "light-dark" | "color-layers" | "color-mix" | "contrast-color" | "alpha" => None,
                 _ => {
                     // Check for Relative Color Syntax: `<fn>(from <origin> ...)`
-                    let comps = split_components(args);
-                    if comps.first().is_some_and(|w| comp_ident(w).is_some_and(|s| s.eq_ignore_ascii_case("from"))) {
+                    let name = color_function(&lname);
+                    if components(args).next().is_some_and(|c| crate::shorthand::ident_in(c, &["from"])) {
                         if depth >= MAX_DEPTH {
                             return None;
                         }
-                        return parse_relative_color(&lname, &comps, ctx, current_origin, depth + 1);
+                        return parse_relative_color(name, &split_components(args), ctx, current_origin, depth + 1);
                     }
-                    parse_absolute_full(&lname, args)
+                    parse_absolute_full(name, args)
                 }
             }
         }
@@ -408,14 +380,16 @@ pub(crate) fn parse_full(
 }
 
 fn parse_contrast_color(args: &[Token], ctx: ColorCtx, current_origin: Option<ParsedColor>, depth: usize) -> Option<ParsedColor> {
-    let comps = split_components(args);
-    let [one] = comps.as_slice() else { return None };
-    let origin = parse_full(one, ctx, current_origin, depth)?;
+    let origin = parse_full(only_component(args)?, ctx, current_origin, depth)?;
+    Some(ParsedColor::from_legacy_rgba(contrast_color(origin)))
+}
+
+pub(crate) fn contrast_color(origin: ParsedColor) -> Color {
     let lin = origin.value.coordinates(Space::Linear).map(|x| x.clamp(0.0, 1.0));
     let y = 0.2126 * lin[0] + 0.7152 * lin[1] + 0.0722 * lin[2];
     let vs_white = 1.05 / (y + 0.05);
     let vs_black = (y + 0.05) / 0.05;
-    Some(ParsedColor::from_legacy_rgba(if vs_white >= vs_black { Color::WHITE } else { Color::BLACK }))
+    if vs_white >= vs_black { Color::WHITE } else { Color::BLACK }
 }
 
 fn parse_alpha_color(args: &[Token], ctx: ColorCtx, current_origin: Option<ParsedColor>, depth: usize) -> Option<ParsedColor> {
@@ -427,7 +401,7 @@ fn parse_alpha_color(args: &[Token], ctx: ColorCtx, current_origin: Option<Parse
     let origin = parse_full(origin_tok, ctx, current_origin, depth)?;
     let new_alpha = match &comps[2..] {
         [slash, alpha_tok] if matches!(*slash, [Token::Delim('/')]) => {
-            let v = eval_rcs_channel(alpha_tok, &[("alpha", origin.value.alpha)], 1.0, false)?;
+            let v = eval_rcs_channel(alpha_tok, &[("alpha", origin.value.alpha)], Channel::Bounded(1.0))?;
             if v.is_nan() { f64::NAN } else { v.clamp(0.0, 1.0) }
         }
         _ => return None,
@@ -461,61 +435,48 @@ fn parse_absolute_full(name: &str, args: &[Token]) -> Option<ParsedColor> {
         let vals = ch.map(|v| v.scaled(1.0));
         return Some(ParsedColor::from_space(space, vals, alpha, false));
     }
-    let [x, y, z] = ch;
     match name {
-        "rgb" | "rgba" => {
+        "rgb" => {
             let vals = ch.map(|v| {
                 if v == ColorArg::None { f64::NAN } else { (v.scaled(255.0) / 255.0).clamp(0.0, 1.0) }
             });
             let space = if has_none { SerialSpace::Srgb } else { SerialSpace::LegacySrgb };
             Some(ParsedColor::from_space(space, vals, alpha, !has_none))
         }
-        "hsl" | "hsla" => {
-            // CSS Color 4 §7: saturation clamped at >= 0, lightness unclamped; non-finite hue -> 0.
-            let h = if x == ColorArg::None { f64::NAN } else if x.value().is_finite() { x.value().rem_euclid(360.0) } else { 0.0 };
-            let s = if y == ColorArg::None { f64::NAN } else { (y.value() / 100.0).max(0.0) };
-            let l = if z == ColorArg::None { f64::NAN } else { z.value() / 100.0 };
-            let val = ColorValue::new(Space::Hsl, [h, s, l], alpha);
-            if has_none {
-                Some(ParsedColor::from_space(SerialSpace::Hsl, [h, s, l], alpha, false))
-            } else {
-                let srgb = hsl_to_srgb([h, s, l]);
-                Some(ParsedColor { value: val, serial_space: SerialSpace::LegacySrgb, serial_ch: srgb, serial_missing: [false; 3], is_legacy: true })
-            }
-        }
-        "hwb" => {
-            let h = if x == ColorArg::None { f64::NAN } else if x.value().is_finite() { x.value().rem_euclid(360.0) } else { 0.0 };
-            let w = if y == ColorArg::None { f64::NAN } else { y.value() / 100.0 };
-            let b = if z == ColorArg::None { f64::NAN } else { z.value() / 100.0 };
-            let val = ColorValue::new(Space::Hwb, [h, w, b], alpha);
-            if has_none {
-                Some(ParsedColor::from_space(SerialSpace::Hwb, [h, w, b], alpha, false))
-            } else {
-                let srgb = hwb_to_srgb([h, w, b]);
-                Some(ParsedColor { value: val, serial_space: SerialSpace::LegacySrgb, serial_ch: srgb, serial_missing: [false; 3], is_legacy: true })
-            }
-        }
+        "hsl" | "hwb" => Some(hue_color(name, ch.map(ColorArg::value), alpha, true)),
         "lab" | "lch" | "oklab" | "oklch" => {
-            let ok = matches!(name, "oklab" | "oklch");
-            let max_l = if ok { 1.0 } else { 100.0 };
-            let l = if x == ColorArg::None { f64::NAN } else { x.scaled(max_l).clamp(0.0, max_l) };
-            let vals = if matches!(name, "lch" | "oklch") {
-                let c = if y == ColorArg::None { f64::NAN } else { y.scaled(if ok { 0.4 } else { 150.0 }).max(0.0) };
-                let h = if z == ColorArg::None { f64::NAN } else if z.value().is_finite() { z.value().rem_euclid(360.0) } else { 0.0 };
-                [l, c, h]
-            } else {
-                let mag = if ok { 0.4 } else { 125.0 };
-                [l, y.scaled(mag), z.scaled(mag)]
-            };
-            let space = match name {
-                "lab" => SerialSpace::Lab,
-                "lch" => SerialSpace::Lch,
-                "oklab" => SerialSpace::Oklab,
-                _ => SerialSpace::Oklch,
-            };
-            Some(ParsedColor::from_space(space, vals, alpha, false))
+            let specs = Channel::for_function(name)?;
+            let vals = std::array::from_fn(|i| {
+                let base = specs[i].percentage_base().unwrap_or(1.0);
+                specs[i].normalize(ch[i].scaled(base))
+            });
+            Some(ParsedColor::from_space(SerialSpace::from_mix_space(name)?, vals, alpha, false))
         }
         _ => None,
+    }
+}
+
+/// HSL and HWB keep missing channels. Complete colors serialize in sRGB,
+/// retaining legacy syntax and the original interpolation space for absolute colors.
+fn hue_color(name: &str, [h, a, b]: Channels, alpha: f64, absolute: bool) -> ParsedColor {
+    let hsl = name == "hsl";
+    let a = if hsl && !a.is_nan() { (a / 100.0).max(0.0) } else { a / 100.0 };
+    let channels = [Channel::Hue.normalize(h), a, b / 100.0];
+    if alpha.is_nan() || channels.iter().any(|v| v.is_nan()) {
+        let space = if hsl { SerialSpace::Hsl } else { SerialSpace::Hwb };
+        return ParsedColor::from_space(space, channels, alpha, false);
+    }
+    let srgb = if hsl { hsl_to_srgb(channels) } else { hwb_to_srgb(channels) };
+    if !absolute {
+        return ParsedColor::from_space(SerialSpace::Srgb, srgb, alpha, false);
+    }
+    let core = if hsl { Space::Hsl } else { Space::Hwb };
+    ParsedColor {
+        value: ColorValue::new(core, channels, alpha),
+        serial_space: SerialSpace::LegacySrgb,
+        serial_ch: srgb,
+        serial_missing: [false; 3],
+        is_legacy: true,
     }
 }
 
@@ -524,8 +485,7 @@ fn parse_absolute_full(name: &str, args: &[Token]) -> Option<ParsedColor> {
 fn eval_rcs_channel(
     comp: &[Token],
     env: &[(&str, f64)],
-    pct_scale: f64,
-    allow_angle: bool,
+    spec: Channel,
 ) -> Option<f64> {
     // Bare `none` or bare channel keyword (preserves missing `none` from origin!).
     if let Some(id) = comp_ident(comp) {
@@ -541,8 +501,8 @@ fn eval_rcs_channel(
     }
     match comp {
         [Token::Number { value, .. }] => return Some(f64::from(*value)),
-        [Token::Percentage(p)] if !allow_angle => return Some(f64::from(*p) * pct_scale / 100.0),
-        [Token::Dimension { .. }] if allow_angle => return parse_angle(comp).map(f64::from),
+        [Token::Percentage(p)] => return Some(f64::from(*p) * spec.percentage_base()? / 100.0),
+        [Token::Dimension { .. }] if matches!(spec, Channel::Hue) => return parse_angle(comp).map(f64::from),
         [Token::Function(_), ..] => {}
         _ => return None,
     }
@@ -560,8 +520,8 @@ fn eval_rcs_channel(
     }
     match parse_calc(&sub, &LengthCtx::default())? {
         CalcVal::Lin { val, unit: CalcUnit::Number, pct_used: false, .. } => Some(f64::from(val)),
-        CalcVal::Lin { pct, unit: CalcUnit::Percent, .. } if !allow_angle => Some(f64::from(pct) * pct_scale / 100.0),
-        CalcVal::Lin { val, unit: CalcUnit::Angle, pct_used: false, .. } if allow_angle => Some(f64::from(val)),
+        CalcVal::Lin { pct, unit: CalcUnit::Percent, .. } => Some(f64::from(pct) * spec.percentage_base()? / 100.0),
+        CalcVal::Lin { val, unit: CalcUnit::Angle, pct_used: false, .. } if matches!(spec, Channel::Hue) => Some(f64::from(val)),
         _ => None,
     }
 }
@@ -581,112 +541,47 @@ fn parse_relative_color(
     } else {
         (None, &comps[2..])
     };
-    let (c0, c1, c2, alpha_tok) = match rest {
-        [a, b, c] => (*a, *b, *c, None),
-        [a, b, c, slash, al] if matches!(*slash, [Token::Delim('/')]) => (*a, *b, *c, Some(*al)),
-        _ => return None,
-    };
-    let orig_a = origin.value.alpha;
-    let opt_alpha = |env: &[(&str, f64)]| -> Option<f64> {
-        match alpha_tok {
-            None => Some(orig_a),
-            Some(tok) => {
-                let v = eval_rcs_channel(tok, env, 1.0, false)?;
-                Some(if v.is_nan() { f64::NAN } else { v.clamp(0.0, 1.0) })
-            }
-        }
-    };
-
-    if let Some(space) = target_profile {
-        let mut ch = if origin.serial_space == space {
-            origin.serial_ch
+    let (tokens, alpha_token) = channel_tokens(rest, false)?;
+    let specs = Channel::for_function(name)?;
+    let (keys, values) = if let Some(space) = target_profile {
+        let values = if origin.serial_space == space {
+            std::array::from_fn(|i| if origin.serial_missing[i] { f64::NAN } else { origin.serial_ch[i] })
         } else {
             space.coords_of(origin.value)
         };
-        if origin.serial_space == space {
-            for i in 0..3 {
-                if origin.serial_missing[i] { ch[i] = f64::NAN; }
-            }
-        }
         let keys = if space.is_xyz() { ["x", "y", "z"] } else { ["r", "g", "b"] };
-        let env = [(keys[0], ch[0]), (keys[1], ch[1]), (keys[2], ch[2]), ("alpha", orig_a)];
-        let out_ch = [
-            eval_rcs_channel(c0, &env, 1.0, false)?,
-            eval_rcs_channel(c1, &env, 1.0, false)?,
-            eval_rcs_channel(c2, &env, 1.0, false)?,
-        ];
-        return Some(ParsedColor::from_space(space, out_ch, opt_alpha(&env)?, false));
+        (keys, values)
+    } else {
+        let space = if name == "rgb" { Space::Srgb } else { Space::parse(name)? };
+        let [x, y, z] = origin.value.for_mix(space);
+        match name {
+            "rgb" => (["r", "g", "b"], [x * 255.0, y * 255.0, z * 255.0]),
+            "hsl" => (["h", "s", "l"], [x, y * 100.0, z * 100.0]),
+            "hwb" => (["h", "w", "b"], [x, y * 100.0, z * 100.0]),
+            "lab" | "oklab" => (["l", "a", "b"], [x, y, z]),
+            "lch" | "oklch" => (["l", "c", "h"], [x, y, z]),
+            _ => return None,
+        }
+    };
+    let env = [
+        (keys[0], values[0]), (keys[1], values[1]), (keys[2], values[2]), ("alpha", origin.value.alpha),
+    ];
+    let mut channels = [0.0; 3];
+    for i in 0..3 {
+        channels[i] = eval_rcs_channel(tokens[i], &env, specs[i])?;
     }
-
+    let alpha = match alpha_token {
+        None => origin.value.alpha,
+        Some(tok) => eval_rcs_channel(tok, &env, Channel::Bounded(1.0))?.clamp(0.0, 1.0),
+    };
     match name {
-        "rgb" | "rgba" => {
-            let rgb = origin.value.for_mix(Space::Srgb);
-            let env = [("r", rgb[0] * 255.0), ("g", rgb[1] * 255.0), ("b", rgb[2] * 255.0), ("alpha", orig_a)];
-            let out_ch = [
-                eval_rcs_channel(c0, &env, 255.0, false)? / 255.0,
-                eval_rcs_channel(c1, &env, 255.0, false)? / 255.0,
-                eval_rcs_channel(c2, &env, 255.0, false)? / 255.0,
-            ];
-            Some(ParsedColor::from_space(SerialSpace::Srgb, out_ch, opt_alpha(&env)?, false))
+        "color" => Some(ParsedColor::from_space(target_profile?, channels, alpha, false)),
+        // Relative RGB can lie outside the sRGB gamut.
+        "rgb" => Some(ParsedColor::from_space(SerialSpace::Srgb, channels.map(|v| v / 255.0), alpha, false)),
+        "hsl" | "hwb" => Some(hue_color(name, channels, alpha, false)),
+        _ => {
+            let vals = std::array::from_fn(|i| specs[i].normalize(channels[i]));
+            Some(ParsedColor::from_space(SerialSpace::from_mix_space(name)?, vals, alpha, false))
         }
-        "hsl" | "hsla" => {
-            let [h0, s0, l0] = origin.value.for_mix(Space::Hsl);
-            let env = [("h", h0), ("s", s0 * 100.0), ("l", l0 * 100.0), ("alpha", orig_a)];
-            let h = eval_rcs_channel(c0, &env, 1.0, true)?;
-            let s = eval_rcs_channel(c1, &env, 100.0, false)?;
-            let l = eval_rcs_channel(c2, &env, 100.0, false)?;
-            let alpha = opt_alpha(&env)?;
-            let h_out = if h.is_nan() { f64::NAN } else if h.is_finite() { h.rem_euclid(360.0) } else { 0.0 };
-            let s_out = if s.is_nan() { f64::NAN } else { (s / 100.0).max(0.0) };
-            let l_out = if l.is_nan() { f64::NAN } else { l / 100.0 };
-            if h_out.is_nan() || s_out.is_nan() || l_out.is_nan() || alpha.is_nan() {
-                return Some(ParsedColor::from_space(SerialSpace::Hsl, [h_out, s_out, l_out], alpha, false));
-            }
-            let srgb = hsl_to_srgb([h_out, s_out, l_out]);
-            Some(ParsedColor::from_space(SerialSpace::Srgb, srgb, alpha, false))
-        }
-        "hwb" => {
-            let [h0, w0, b0] = origin.value.for_mix(Space::Hwb);
-            let env = [("h", h0), ("w", w0 * 100.0), ("b", b0 * 100.0), ("alpha", orig_a)];
-            let h = eval_rcs_channel(c0, &env, 1.0, true)?;
-            let w = eval_rcs_channel(c1, &env, 100.0, false)?;
-            let b = eval_rcs_channel(c2, &env, 100.0, false)?;
-            let alpha = opt_alpha(&env)?;
-            let h_out = if h.is_nan() { f64::NAN } else if h.is_finite() { h.rem_euclid(360.0) } else { 0.0 };
-            let w_out = if w.is_nan() { f64::NAN } else { w / 100.0 };
-            let b_out = if b.is_nan() { f64::NAN } else { b / 100.0 };
-            if h_out.is_nan() || w_out.is_nan() || b_out.is_nan() || alpha.is_nan() {
-                return Some(ParsedColor::from_space(SerialSpace::Hwb, [h_out, w_out, b_out], alpha, false));
-            }
-            let srgb = hwb_to_srgb([h_out, w_out, b_out]);
-            Some(ParsedColor::from_space(SerialSpace::Srgb, srgb, alpha, false))
-        }
-        "lab" | "oklab" => {
-            let ok = name == "oklab";
-            let sp = if ok { SerialSpace::Oklab } else { SerialSpace::Lab };
-            let ch = origin.value.for_mix(if ok { Space::Oklab } else { Space::Lab });
-            let (max_l, mag) = if ok { (1.0, 0.4) } else { (100.0, 125.0) };
-            let env = [("l", ch[0]), ("a", ch[1]), ("b", ch[2]), ("alpha", orig_a)];
-            let l = eval_rcs_channel(c0, &env, max_l, false)?;
-            let a = eval_rcs_channel(c1, &env, mag, false)?;
-            let b = eval_rcs_channel(c2, &env, mag, false)?;
-            let l = if l.is_nan() { f64::NAN } else { l.clamp(0.0, max_l) };
-            Some(ParsedColor::from_space(sp, [l, a, b], opt_alpha(&env)?, false))
-        }
-        "lch" | "oklch" => {
-            let ok = name == "oklch";
-            let sp = if ok { SerialSpace::Oklch } else { SerialSpace::Lch };
-            let ch = origin.value.for_mix(if ok { Space::Oklch } else { Space::Lch });
-            let (max_l, max_c) = if ok { (1.0, 0.4) } else { (100.0, 150.0) };
-            let env = [("l", ch[0]), ("c", ch[1]), ("h", ch[2]), ("alpha", orig_a)];
-            let l = eval_rcs_channel(c0, &env, max_l, false)?;
-            let c = eval_rcs_channel(c1, &env, max_c, false)?;
-            let h = eval_rcs_channel(c2, &env, 1.0, true)?;
-            let l = if l.is_nan() { f64::NAN } else { l.clamp(0.0, max_l) };
-            let c = if c.is_nan() { f64::NAN } else { c.max(0.0) };
-            let h = if h.is_nan() { f64::NAN } else if h.is_finite() { h.rem_euclid(360.0) } else { 0.0 };
-            Some(ParsedColor::from_space(sp, [l, c, h], opt_alpha(&env)?, false))
-        }
-        _ => None,
     }
 }

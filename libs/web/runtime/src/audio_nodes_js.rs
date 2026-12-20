@@ -3,15 +3,17 @@
 //! `disconnect`, channel configuration and each node's own attributes and methods.
 
 use crate::audio_host::{
-    audio, audio_err, attach_media_element, extra, new_target, node_id, set_extra, Mirror, NodeRec, Owner,
+    audio, audio_err, attach_media_element, extra, new_target, node_id, set_extra, set_slot, slot, slot_attributes, Mirror, NodeRec,
+    Owner,
 };
 use crate::audio_param_js::{
-    descs, f32_view, f32s, idl_num, idl_seq, new_f32_array, new_param, restricted, set_param_value, write_typed, ParamTarget,
+    descs, f32_view, f32s, idl_seq, new_f32_array, new_param, set_param_value, write_typed, ParamTarget,
 };
-use crate::events_js::idl;
-use crate::js_host::{accessor, arg, field, method, own, with_host, HostClass, WebHost};
+use crate::events_js::event_handlers;
+use crate::js_host::{accessor, arg, idl_num, method, restricted, host_parts, with_host, HostClass, WebHost};
 use crate::messaging_js::{define_interface, illegal};
 use makepad_js::error::JsResult;
+use makepad_js::object::TypedArrayKind;
 use makepad_js::vm::Vm;
 use makepad_js::{JsContext, JsValue, ObjId};
 use makepad_web_audio::{
@@ -24,7 +26,7 @@ use std::sync::Arc;
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum Kind {
     Destination, Gain, Oscillator, BufferSource, Constant, Biquad, Iir, Delay, StereoPanner, Panner, Compressor,
-    WaveShaper, Convolver, Splitter, Merger, Analyser, ElementSource, StreamSource, StreamDestination,
+    WaveShaper, Convolver, Splitter, Merger, Analyser, ElementSource, StreamSource, TrackSource, StreamDestination, ScriptProcessor,
 }
 
 impl Kind {
@@ -37,6 +39,7 @@ impl Kind {
             Kind::WaveShaper => "WaveShaperNode", Kind::Convolver => "ConvolverNode", Kind::Splitter => "ChannelSplitterNode",
             Kind::Merger => "ChannelMergerNode", Kind::Analyser => "AnalyserNode", Kind::ElementSource => "MediaElementAudioSourceNode",
             Kind::StreamSource => "MediaStreamAudioSourceNode", Kind::StreamDestination => "MediaStreamAudioDestinationNode",
+            Kind::TrackSource => "MediaStreamTrackAudioSourceNode", Kind::ScriptProcessor => "ScriptProcessorNode",
         }
     }
     /// The attributes a constructor's options object may set, in the order they apply.
@@ -113,13 +116,13 @@ pub(crate) fn wrap_node(vm: &mut Vm, h: &mut WebHost, ctx: u64, kind: Kind, id: 
     let (ctx_obj, sr) = { let c = &h.sub.audio.ctxs[&ctx]; (c.obj, c.sample_rate) };
     let (tid, obj) = new_target(vm, h, proto, Owner::Node);
     vm.temp_roots.push(JsValue::from_obj(obj));
-    field(vm, obj, "context", JsValue::from_obj(ctx_obj));
-    field(vm, obj, "numberOfInputs", JsValue::number(io.0 as f64));
-    field(vm, obj, "numberOfOutputs", JsValue::number(io.1 as f64));
+    set_slot(vm, h, obj, "context", JsValue::from_obj(ctx_obj));
+    set_slot(vm, h, obj, "numberOfInputs", JsValue::number(io.0 as f64));
+    set_slot(vm, h, obj, "numberOfOutputs", JsValue::number(io.1 as f64));
     let mut params = Vec::new();
     for (i, d) in descs(kind, sr, max_delay).into_iter().enumerate() {
         let p = new_param(vm, h, ctx, ParamTarget::Node(id, ParamIndex(i as u8)), d);
-        field(vm, obj, d.name, p);
+        set_slot(vm, h, obj, d.name, p);
         params.push(crate::messaging_js::dyn_id(vm, p, h.sub.audio.classes.unwrap().param).unwrap_or(0));
     }
     vm.temp_roots.pop();
@@ -131,6 +134,12 @@ pub(crate) fn wrap_node(vm: &mut Vm, h: &mut WebHost, ctx: u64, kind: Kind, id: 
         channels, io: (io.0 as u8, io.1 as u8), worklet_instance: None, m,
     });
     obj
+}
+
+/// The source node reading a WebAudio track's audio, or `None` for any other id.
+fn track_spec(h: &WebHost, id: u64) -> Option<NodeSpec> {
+    let t = h.sub.audio.tracks.get(&id)?;
+    Some(NodeSpec::MediaStreamSource { ring: t.ring.clone(), enabled: t.enabled.clone(), muted: t.muted.clone(), ended: t.ended.clone() })
 }
 
 /// `ctx.createX(...)` and `new XNode(ctx, options)`.
@@ -157,11 +166,12 @@ pub(crate) fn create_node(cx: &mut JsContext, ctx: JsValue, kind: Kind, opts: Js
     let source = match kind {
         Kind::ElementSource => cx.get_named(opts, "mediaElement")?,
         Kind::StreamSource => cx.get_named(opts, "mediaStream")?,
+        Kind::TrackSource => cx.get_named(opts, "mediaStreamTrack")?,
         _ => JsValue::UNDEFINED,
     };
     let mark = cx.root_mark();
     let obj = with_host(cx, |vm, h| {
-        let proto = proto.unwrap_or(h.protos[kind.name()]);
+        let proto = proto.unwrap_or_else(|| h.proto(vm, kind.name()));
         let sr = h.sub.audio.ctxs[&cid].sample_rate;
         let mut m = Mirror::default();
         let mut extra_v = JsValue::UNDEFINED;
@@ -195,16 +205,33 @@ pub(crate) fn create_node(cx: &mut JsContext, ctx: JsValue, kind: Kind, opts: Js
                 attach_media_element(h, el)
             }
             Kind::StreamSource => {
-                let flags = h.try_id(vm, source, HostClass::EventTargetObj).and_then(|sid| {
-                    let s = h.sub.audio.streams.get(&sid)?;
-                    let t = h.sub.audio.tracks.get(s.tracks.first()?)?;
-                    Some((s.ring.clone()?, t.enabled.clone(), t.muted.clone(), t.ended.clone()))
-                });
-                let Some((ring, enabled, muted, ended)) = flags else {
+                let stream = h.try_id(vm, source, HostClass::EventTargetObj);
+                let known = stream.is_some_and(|id| h.sub.audio.streams.contains_key(&id));
+                // A captured (RTC) stream is a `MediaStream` too, with no WebAudio track to play.
+                #[cfg(feature = "rtc")]
+                let known = known || stream.is_some_and(|id| h.sub.rtc.streams.contains_key(&id));
+                if !known { return Err(vm.type_error("mediaStream must be a MediaStream")); }
+                // The stream's first audio track in the order of the tracks' ids.
+                let tracks = stream.and_then(|id| h.sub.audio.streams.get(&id)).map(|s| &s.tracks);
+                #[cfg(feature = "rtc")]
+                let tracks = tracks.or_else(|| stream.and_then(|id| h.sub.rtc.streams.get(&id)).map(|s| &s.tracks));
+                let track = tracks.into_iter().flatten().filter_map(|&t| h.sub.audio.tracks.get(&t).map(|r| (&r.id, t))).min().map(|(_, t)| t);
+                let Some(spec) = track.and_then(|id| track_spec(h, id)) else {
                     return Err(h.dom_exception(vm, "InvalidStateError", "the MediaStream has no audio track"));
                 };
                 extra_v = source;
-                NodeSpec::MediaStreamSource { ring, enabled, muted, ended }
+                spec
+            }
+            Kind::TrackSource => {
+                let track = h.try_id(vm, source, HostClass::EventTargetObj);
+                let spec = track.and_then(|id| track_spec(h, id));
+                #[cfg(feature = "rtc")]
+                if spec.is_none() && track.is_some_and(|id| h.sub.rtc.tracks.contains_key(&id)) {
+                    return Err(h.dom_exception(vm, "InvalidStateError", "the track carries no WebAudio audio"));
+                }
+                let spec = spec.ok_or_else(|| vm.type_error("mediaStreamTrack must be a MediaStreamTrack"))?;
+                extra_v = source;
+                spec
             }
             Kind::StreamDestination => {
                 let ring = Arc::new(AudioSampleRing::new(2, 32_768, sr as u32));
@@ -212,6 +239,7 @@ pub(crate) fn create_node(cx: &mut JsContext, ctx: JsValue, kind: Kind, opts: Js
                 NodeSpec::MediaStreamDestination { ring }
             }
             Kind::Destination => unreachable!("made with its context"),
+            Kind::ScriptProcessor => unreachable!("made by createScriptProcessor"),
         };
         vm.temp_roots.push(extra_v);
         let (scratch_id, limits) = (h.fresh_id(), h.config.audio_limits);
@@ -231,7 +259,7 @@ pub(crate) fn create_node(cx: &mut JsContext, ctx: JsValue, kind: Kind, opts: Js
             }
         };
         let io = match kind {
-            Kind::Oscillator | Kind::BufferSource | Kind::Constant | Kind::ElementSource | Kind::StreamSource => (0, 1),
+            Kind::Oscillator | Kind::BufferSource | Kind::Constant | Kind::ElementSource | Kind::StreamSource | Kind::TrackSource => (0, 1),
             Kind::StreamDestination => (1, 0),
             Kind::Splitter => (1, ports as usize),
             Kind::Merger => (ports as usize, 1),
@@ -241,7 +269,7 @@ pub(crate) fn create_node(cx: &mut JsContext, ctx: JsValue, kind: Kind, opts: Js
         vm.temp_roots.pop();
         set_extra(vm, obj, extra_v);
         let name = match kind { Kind::ElementSource => "mediaElement", Kind::StreamSource => "mediaStream", Kind::StreamDestination => "stream", _ => "" };
-        if !name.is_empty() { field(vm, obj, name, extra_v); }
+        if !name.is_empty() { set_slot(vm, h, obj, name, extra_v); }
         Ok(obj)
     })?;
     let node = JsValue::from_obj(obj);
@@ -318,32 +346,36 @@ fn connect(cx: &mut JsContext, t: JsValue, a: &[JsValue]) -> JsResult<JsValue> {
     let id = this_node(cx, t)?;
     let dest = arg(a, 0);
     let output = cx.to_uint32(arg(a, 1))?;
-    let is_node_dest = with_host(cx, |vm, h| Ok(node_id(vm, h, dest).is_some()))?;
+    let is_node_dest = with_host(cx, |vm, h| {
+        let node = node_id(vm, h, dest).is_some();
+        let param = h.sub.audio.classes.and_then(|c| crate::messaging_js::dyn_id(vm, dest, c.param)).is_some();
+        if !node && !param { return Err(vm.type_error("connect() needs an AudioNode or AudioParam")); }
+        Ok(node)
+    })?;
     let input = if is_node_dest { cx.to_uint32(arg(a, 2))? } else { 0 };
-    with_host(cx, |vm, h| {
-        let (ctx, nid, n_out) = { let n = &h.sub.audio.nodes[&id]; (n.ctx, n.id, u32::from(n.io.1)) };
-        if output >= n_out { return Err(h.dom_exception(vm, "IndexSizeError", "output index out of range")); }
-        let (target, ret) = if let Some(did) = node_id(vm, h, dest) {
-            let (d_ctx, d_id, n_in) = { let d = &h.sub.audio.nodes[&did]; (d.ctx, d.id, u32::from(d.io.0)) };
-            if d_ctx != ctx { return Err(h.dom_exception(vm, "InvalidAccessError", "nodes belong to different contexts")); }
-            if input >= n_in { return Err(h.dom_exception(vm, "IndexSizeError", "input index out of range")); }
-            (EdgeTarget::NodeInput { node: d_id, input: input as u8 }, dest)
-        } else if let Some(p) = h.sub.audio.classes.and_then(|c| crate::messaging_js::dyn_id(vm, dest, c.param)).and_then(|p| h.sub.audio.params.get(&p)) {
-            if p.ctx != ctx { return Err(h.dom_exception(vm, "InvalidAccessError", "the AudioParam belongs to another context")); }
-            match p.target {
-                ParamTarget::Node(node, param) => (EdgeTarget::Param { node, param }, JsValue::UNDEFINED),
-                ParamTarget::Listener(_) => return Err(h.dom_exception(vm, "NotSupportedError", "AudioListener params take no connections")),
-            }
-        } else {
-            return Err(vm.type_error("connect() needs an AudioNode or AudioParam"));
-        };
-        let edge = GraphEdge { src_node: nid, src_output: output as u8, target };
-        if h.sub.audio.nodes[&id].edges.contains(&edge) { return Ok(ret); }
-        let res = audio(h).ctxs.get_mut(&ctx).map_or(Ok(()), |c| if c.closed() { Ok(()) } else { c.connect(edge) });
-        res.map_err(|e| audio_err(vm, h, e))?;
-        audio(h).nodes.get_mut(&id).unwrap().edges.push(edge);
-        Ok(ret)
-    })
+    let (vm, h) = host_parts(cx)?;
+    let (ctx, nid, n_out) = { let n = &h.sub.audio.nodes[&id]; (n.ctx, n.id, u32::from(n.io.1)) };
+    if output >= n_out { return Err(h.dom_exception(vm, "IndexSizeError", "output index out of range")); }
+    let (target, ret) = if let Some(did) = node_id(vm, h, dest) {
+        let (d_ctx, d_id, n_in) = { let d = &h.sub.audio.nodes[&did]; (d.ctx, d.id, u32::from(d.io.0)) };
+        if d_ctx != ctx { return Err(h.dom_exception(vm, "InvalidAccessError", "nodes belong to different contexts")); }
+        if input >= n_in { return Err(h.dom_exception(vm, "IndexSizeError", "input index out of range")); }
+        (EdgeTarget::NodeInput { node: d_id, input: input as u8 }, dest)
+    } else if let Some(p) = h.sub.audio.classes.and_then(|c| crate::messaging_js::dyn_id(vm, dest, c.param)).and_then(|p| h.sub.audio.params.get(&p)) {
+        if p.ctx != ctx { return Err(h.dom_exception(vm, "InvalidAccessError", "the AudioParam belongs to another context")); }
+        match p.target {
+            ParamTarget::Node(node, param) => (EdgeTarget::Param { node, param }, JsValue::UNDEFINED),
+            ParamTarget::Listener(i) => (EdgeTarget::Listener { param: ParamIndex(i) }, JsValue::UNDEFINED),
+        }
+    } else {
+        return Err(vm.type_error("the AudioParam belongs to no context"));
+    };
+    let edge = GraphEdge { src_node: nid, src_output: output as u8, target };
+    if h.sub.audio.nodes[&id].edges.contains(&edge) { return Ok(ret); }
+    let res = audio(h).ctxs.get_mut(&ctx).map_or(Ok(()), |c| if c.closed() { Ok(()) } else { c.connect(edge) });
+    res.map_err(|e| audio_err(vm, h, e))?;
+    audio(h).nodes.get_mut(&id).unwrap().edges.push(edge);
+    Ok(ret)
 }
 
 fn disconnect(cx: &mut JsContext, t: JsValue, a: &[JsValue]) -> JsResult<JsValue> {
@@ -351,41 +383,43 @@ fn disconnect(cx: &mut JsContext, t: JsValue, a: &[JsValue]) -> JsResult<JsValue
     let first = arg(a, 0);
     let (out, inp) = (if a.len() > 1 { Some(cx.to_uint32(a[1])?) } else { None }, if a.len() > 2 { Some(cx.to_uint32(a[2])?) } else { None });
     let out_only = if first.is_number() { Some(cx.to_uint32(first)?) } else { None };
-    with_host(cx, |vm, h| {
-        let (ctx, n_out) = { let n = &h.sub.audio.nodes[&id]; (n.ctx, u32::from(n.io.1)) };
-        // Index errors come before "no such connection" (W3C AudioNode.disconnect()).
-        if out_only.or(out).is_some_and(|o| o >= n_out) {
-            return Err(h.dom_exception(vm, "IndexSizeError", "output index out of range"));
+    let (vm, h) = host_parts(cx)?;
+    let (ctx, n_out) = { let n = &h.sub.audio.nodes[&id]; (n.ctx, u32::from(n.io.1)) };
+    // Index errors come before "no such connection" (W3C AudioNode.disconnect()).
+    if out_only.or(out).is_some_and(|o| o >= n_out) {
+        return Err(h.dom_exception(vm, "IndexSizeError", "output index out of range"));
+    }
+    let dest = if first.is_undefined() || out_only.is_some() { None } else if let Some(d) = node_id(vm, h, first) {
+        let (d_ctx, d_id, n_in) = { let d = &h.sub.audio.nodes[&d]; (d.ctx, d.id, u32::from(d.io.0)) };
+        if d_ctx != ctx { return Err(h.dom_exception(vm, "InvalidAccessError", "nodes belong to different contexts")); }
+        if inp.is_some_and(|i| i >= n_in) {
+            return Err(h.dom_exception(vm, "IndexSizeError", "input index out of range"));
         }
-        let dest = if first.is_undefined() || out_only.is_some() { None } else if let Some(d) = node_id(vm, h, first) {
-            let (d_ctx, d_id, n_in) = { let d = &h.sub.audio.nodes[&d]; (d.ctx, d.id, u32::from(d.io.0)) };
-            if d_ctx != ctx { return Err(h.dom_exception(vm, "InvalidAccessError", "nodes belong to different contexts")); }
-            if inp.is_some_and(|i| i >= n_in) {
-                return Err(h.dom_exception(vm, "IndexSizeError", "input index out of range"));
-            }
-            Some(Err(d_id))
-        } else if let Some(p) = h.sub.audio.classes.and_then(|c| crate::messaging_js::dyn_id(vm, first, c.param)).and_then(|p| h.sub.audio.params.get(&p)) {
-            if p.ctx != ctx { return Err(h.dom_exception(vm, "InvalidAccessError", "the AudioParam belongs to another context")); }
-            match p.target { ParamTarget::Node(n, i) => Some(Ok((n, i))), ParamTarget::Listener(_) => return Ok(JsValue::UNDEFINED) }
-        } else { return Err(vm.type_error("disconnect() takes an AudioNode, an AudioParam or an output index")) };
-        let n = &h.sub.audio.nodes[&id];
-        let (gone, kept): (Vec<GraphEdge>, Vec<GraphEdge>) = n.edges.iter().partition(|e| {
-            let o = out_only.or(out).is_none_or(|o| u32::from(e.src_output) == o);
-            o && match (dest, e.target) {
-                (None, _) => true,
-                (Some(Err(d)), EdgeTarget::NodeInput { node, input }) => node == d && inp.is_none_or(|i| i == u32::from(input)),
-                (Some(Ok((pn, pi))), EdgeTarget::Param { node, param }) => node == pn && param == pi,
-                _ => false,
-            }
-        });
-        // Only a named destination must have been connected; disconnect(output) may find nothing.
-        if dest.is_some() && gone.is_empty() {
-            return Err(h.dom_exception(vm, "InvalidAccessError", "no such connection"));
+        Some(Err(d_id))
+    } else if let Some(p) = h.sub.audio.classes.and_then(|c| crate::messaging_js::dyn_id(vm, first, c.param)).and_then(|p| h.sub.audio.params.get(&p)) {
+        if p.ctx != ctx { return Err(h.dom_exception(vm, "InvalidAccessError", "the AudioParam belongs to another context")); }
+        Some(Ok(match p.target {
+            ParamTarget::Node(node, param) => EdgeTarget::Param { node, param },
+            ParamTarget::Listener(i) => EdgeTarget::Listener { param: ParamIndex(i) },
+        }))
+    } else { return Err(vm.type_error("disconnect() takes an AudioNode, an AudioParam or an output index")) };
+    let n = &h.sub.audio.nodes[&id];
+    let (gone, kept): (Vec<GraphEdge>, Vec<GraphEdge>) = n.edges.iter().partition(|e| {
+        let o = out_only.or(out).is_none_or(|o| u32::from(e.src_output) == o);
+        o && match (dest, e.target) {
+            (None, _) => true,
+            (Some(Err(d)), EdgeTarget::NodeInput { node, input }) => node == d && inp.is_none_or(|i| i == u32::from(input)),
+            (Some(Ok(param)), target) => target == param,
+            _ => false,
         }
-        if let Some(c) = audio(h).ctxs.get_mut(&ctx).filter(|c| !c.closed()) { for e in &gone { c.disconnect(*e); } }
-        audio(h).nodes.get_mut(&id).unwrap().edges = kept;
-        Ok(JsValue::UNDEFINED)
-    })
+    });
+    // Only a named destination must have been connected; disconnect(output) may find nothing.
+    if dest.is_some() && gone.is_empty() {
+        return Err(h.dom_exception(vm, "InvalidAccessError", "no such connection"));
+    }
+    if let Some(c) = audio(h).ctxs.get_mut(&ctx).filter(|c| !c.closed()) { for e in &gone { c.disconnect(*e); } }
+    audio(h).nodes.get_mut(&id).unwrap().edges = kept;
+    Ok(JsValue::UNDEFINED)
 }
 
 /// `maxChannelCount` of a context's destination: the offline context's channel count, else stereo.
@@ -405,6 +439,8 @@ fn set_channels(cx: &mut JsContext, t: JsValue, count: Option<u32>, mode: Option
             Kind::Merger | Kind::Splitter if count_changes || mode.is_some_and(|m| m != cur.1)
                 || (kind == Kind::Splitter && interp.is_some_and(|i| i != cur.2)) =>
                 Some(("InvalidStateError", "this node's channel configuration is fixed")),
+            Kind::ScriptProcessor if count_changes || mode.is_some_and(|m| m != cur.1) =>
+                Some(("NotSupportedError", "a ScriptProcessorNode's channel count and mode are fixed")),
             Kind::Destination => match count {
                 Some(0) => Some(("NotSupportedError", "channelCount must be at least 1")),
                 Some(_) if count_changes && h.sub.audio.ctxs.get(&ctx).is_some_and(|c| c.is_offline()) =>
@@ -457,29 +493,28 @@ fn start(cx: &mut JsContext, t: JsValue, a: &[JsValue]) -> JsResult<JsValue> {
     };
     let when = num(cx, 0, "when")?.unwrap_or(0.0);
     let (offset, duration) = if buffer_source { (num(cx, 1, "offset")?, num(cx, 2, "duration")?) } else { (None, None) };
-    with_host(cx, |vm, h| {
-        let n = &h.sub.audio.nodes[&id];
-        if n.started { return Err(h.dom_exception(vm, "InvalidStateError", "a source node starts only once")); }
-        for (v, what) in [(Some(when), "when"), (offset, "offset"), (duration, "duration")] {
-            if v.is_some_and(|v| v < 0.0) { return Err(vm.range_error(&format!("start() {what} must not be negative"))); }
+    let (vm, h) = host_parts(cx)?;
+    let n = &h.sub.audio.nodes[&id];
+    if n.started { return Err(h.dom_exception(vm, "InvalidStateError", "a source node starts only once")); }
+    for (v, what) in [(Some(when), "when"), (offset, "offset"), (duration, "duration")] {
+        if v.is_some_and(|v| v < 0.0) { return Err(vm.range_error(&format!("start() {what} must not be negative"))); }
+    }
+    let mut ends_at = None;
+    if n.kind == Kind::BufferSource {
+        // The samples go to the engine now, once: whatever script wrote into the buffer's
+        // channels after `.buffer = buf` plays.
+        let (buf, rate, ctx) = (extra(vm, n.obj), n.params.first().and_then(|p| h.sub.audio.params.get(p)).map_or(1.0, |p| p.value), n.ctx);
+        let data = crate::audio_js::snapshot(vm, h, buf);
+        if let Some(d) = &data {
+            let left = duration.unwrap_or(d.duration() - offset.unwrap_or(0.0)).max(0.0);
+            ends_at = Some(when.max(ctx_time(h, ctx)) + left / f64::from(rate.abs()).max(0.01));
         }
-        let mut ends_at = None;
-        if n.kind == Kind::BufferSource {
-            // The samples go to the engine now, once: whatever script wrote into the buffer's
-            // channels after `.buffer = buf` plays.
-            let (buf, rate, ctx) = (extra(vm, n.obj), n.params.first().and_then(|p| h.sub.audio.params.get(p)).map_or(1.0, |p| p.value), n.ctx);
-            let data = crate::audio_js::snapshot(vm, h, buf);
-            if let Some(d) = &data {
-                let left = duration.unwrap_or(d.duration() - offset.unwrap_or(0.0)).max(0.0);
-                ends_at = Some(when.max(ctx_time(h, ctx)) + left / f64::from(rate.abs()).max(0.01));
-            }
-            node_send(vm, h, id, |node| GraphCommand::SetBufferSourceBuffer { node, buffer: data })?;
-        }
-        node_send(vm, h, id, |node| GraphCommand::SourceStart { node, when, offset, duration })?;
-        let n = audio(h).nodes.get_mut(&id).unwrap();
-        (n.started, n.ends_at) = (true, ends_at);
-        Ok(JsValue::UNDEFINED)
-    })
+        node_send(vm, h, id, |node| GraphCommand::SetBufferSourceBuffer { node, buffer: data })?;
+    }
+    node_send(vm, h, id, |node| GraphCommand::SourceStart { node, when, offset, duration })?;
+    let n = audio(h).nodes.get_mut(&id).unwrap();
+    (n.started, n.ends_at) = (true, ends_at);
+    Ok(JsValue::UNDEFINED)
 }
 
 fn set_periodic_wave(cx: &mut JsContext, t: JsValue, wave: JsValue) -> JsResult<JsValue> {
@@ -502,23 +537,22 @@ fn typed_len(vm: &Vm, v: JsValue) -> usize {
 fn frequency_response(cx: &mut JsContext, t: JsValue, a: &[JsValue]) -> JsResult<JsValue> {
     let id = this_node(cx, t)?;
     let freqs = f32s(cx, arg(a, 0))?;
-    with_host(cx, |vm, h| {
-        let (fl, ml, pl) = (freqs.len(), typed_len(vm, arg(a, 1)), typed_len(vm, arg(a, 2)));
-        if f32_view(vm, arg(a, 1)).is_none() || f32_view(vm, arg(a, 2)).is_none() { return Err(vm.type_error("responses must be Float32Arrays")); }
-        if fl != ml || fl != pl { return Err(h.dom_exception(vm, "InvalidAccessError", "the three arrays must have the same length")); }
-        let (mut mag, mut phase) = (vec![0.0f32; fl], vec![0.0f32; fl]);
-        let n = &h.sub.audio.nodes[&id];
-        let sr = h.sub.audio.ctxs.get(&n.ctx).map_or(48_000.0, |c| c.sample_rate);
-        if let Some(iir) = &n.m.iir {
-            iir.get_frequency_response(&freqs, &mut mag, &mut phase).map_err(|e| audio_err(vm, h, e))?;
-        } else {
-            let v = |i: usize| n.params.get(i).and_then(|p| h.sub.audio.params.get(p)).map_or(0.0, |p| p.value as f64);
-            BiquadFilterState::frequency_response_for(n.m.filter, v(0), v(1), v(2), v(3), sr as f64, &freqs, &mut mag, &mut phase);
-        }
-        write_typed(vm, arg(a, 1), &mag, &[]);
-        write_typed(vm, arg(a, 2), &phase, &[]);
-        Ok(JsValue::UNDEFINED)
-    })
+    let (vm, h) = host_parts(cx)?;
+    let (fl, ml, pl) = (freqs.len(), typed_len(vm, arg(a, 1)), typed_len(vm, arg(a, 2)));
+    if f32_view(vm, arg(a, 1)).is_none() || f32_view(vm, arg(a, 2)).is_none() { return Err(vm.type_error("responses must be Float32Arrays")); }
+    if fl != ml || fl != pl { return Err(h.dom_exception(vm, "InvalidAccessError", "the three arrays must have the same length")); }
+    let (mut mag, mut phase) = (vec![0.0f32; fl], vec![0.0f32; fl]);
+    let n = &h.sub.audio.nodes[&id];
+    let sr = h.sub.audio.ctxs.get(&n.ctx).map_or(48_000.0, |c| c.sample_rate);
+    if let Some(iir) = &n.m.iir {
+        iir.get_frequency_response(&freqs, &mut mag, &mut phase).map_err(|e| audio_err(vm, h, e))?;
+    } else {
+        let v = |i: usize| n.params.get(i).and_then(|p| h.sub.audio.params.get(p)).map_or(0.0, |p| p.value as f64);
+        BiquadFilterState::frequency_response_for(n.m.filter, v(0), v(1), v(2), v(3), sr as f64, &freqs, &mut mag, &mut phase);
+    }
+    write_typed(vm, arg(a, 1), &mag, &[]);
+    write_typed(vm, arg(a, 2), &phase, &[]);
+    Ok(JsValue::UNDEFINED)
 }
 
 fn panner_get(cx: &mut JsContext, t: JsValue, f: fn(&PannerConfig) -> f64) -> JsResult<JsValue> {
@@ -547,15 +581,14 @@ macro_rules! panner_attr {
 fn set_three(cx: &mut JsContext, t: JsValue, a: &[JsValue], first: usize) -> JsResult<JsValue> {
     let id = this_node(cx, t)?;
     let vals = [idl_num(cx, arg(a, 0), true, "x")?, idl_num(cx, arg(a, 1), true, "y")?, idl_num(cx, arg(a, 2), true, "z")?];
-    with_host(cx, |vm, h| {
-        let obj = h.sub.audio.nodes[&id].obj;
-        let names = ["positionX", "positionY", "positionZ", "orientationX", "orientationY", "orientationZ"];
-        for (i, v) in vals.into_iter().enumerate() {
-            let p = own(vm, obj, names[first + i]);
-            set_param_value(vm, h, p, v)?;
-        }
-        Ok(JsValue::UNDEFINED)
-    })
+    let (vm, h) = host_parts(cx)?;
+    let obj = h.sub.audio.nodes[&id].obj;
+    let names = ["positionX", "positionY", "positionZ", "orientationX", "orientationY", "orientationZ"];
+    for (i, v) in vals.into_iter().enumerate() {
+        let p = slot(vm, h, JsValue::from_obj(obj), names[first + i])?;
+        set_param_value(vm, h, p, v)?;
+    }
+    Ok(JsValue::UNDEFINED)
 }
 
 fn analyser<R>(cx: &mut JsContext, t: JsValue, f: impl FnOnce(&mut Vm, &mut AnalyserState) -> Result<R, AudioError>) -> JsResult<R> {
@@ -564,6 +597,16 @@ fn analyser<R>(cx: &mut JsContext, t: JsValue, f: impl FnOnce(&mut Vm, &mut Anal
         let st = n.m.analyser.as_mut().ok_or_else(|| vm.type_error("Illegal invocation"))?;
         f(vm, st).map_err(|e| audio_err(vm, h, e))
     })
+}
+
+/// One of the analyser's `get*Data(array)` methods: the argument must be an array of `kind`.
+fn analyser_data(cx: &mut JsContext, t: JsValue, a: &[JsValue], kind: TypedArrayKind,
+    f: impl FnOnce(&mut Vm, &mut AnalyserState) -> Result<JsValue, AudioError>) -> JsResult<JsValue> {
+    this_node(cx, t)?;
+    if arg(a, 0).as_obj().and_then(|o| cx.vm.typed_array_info(o)).is_none_or(|view| view.kind != kind) {
+        return Err(cx.vm.type_error("the argument must be a typed array of the method's element type"));
+    }
+    analyser(cx, t, f)
 }
 
 fn buffer_setter(cx: &mut JsContext, t: JsValue, v: JsValue, convolver: bool) -> JsResult<JsValue> {
@@ -608,6 +651,7 @@ fn get_extra(cx: &mut JsContext, t: JsValue, _: &[JsValue]) -> JsResult<JsValue>
 
 pub(crate) fn install(vm: &mut Vm, h: &mut WebHost) {
     let node = define_interface(vm, h, "AudioNode", "EventTarget", illegal);
+    slot_attributes!(vm, node, "context" "numberOfInputs" "numberOfOutputs");
     method(vm, node, "connect", 1, connect);
     method(vm, node, "disconnect", 0, disconnect);
     accessor(vm, node, "channelCount", Some(|cx, t, _| with_node(cx, t, |_, h, id| Ok(JsValue::number(h.sub.audio.nodes[&id].channels.0 as f64)))),
@@ -616,6 +660,7 @@ pub(crate) fn install(vm: &mut Vm, h: &mut WebHost) {
         let m = with_node(cx, t, |_, h, id| Ok(h.sub.audio.nodes[&id].channels.1))?;
         str_v(cx, m.as_str())
     }), Some(|cx, t, a| {
+        this_node(cx, t)?;
         let m = match &*cx.to_string(arg(a, 0))? { "max" => ChannelCountMode::Max, "clamped-max" => ChannelCountMode::ClampedMax, "explicit" => ChannelCountMode::Explicit, _ => return Ok(JsValue::UNDEFINED) };
         set_channels(cx, t, None, Some(m), None)
     }));
@@ -623,6 +668,7 @@ pub(crate) fn install(vm: &mut Vm, h: &mut WebHost) {
         let i = with_node(cx, t, |_, h, id| Ok(h.sub.audio.nodes[&id].channels.2))?;
         str_v(cx, i.as_str())
     }), Some(|cx, t, a| {
+        this_node(cx, t)?;
         let i = match &*cx.to_string(arg(a, 0))? { "speakers" => ChannelInterpretation::Speakers, "discrete" => ChannelInterpretation::Discrete, _ => return Ok(JsValue::UNDEFINED) };
         set_channels(cx, t, None, None, Some(i))
     }));
@@ -647,13 +693,14 @@ pub(crate) fn install(vm: &mut Vm, h: &mut WebHost) {
             Ok(JsValue::UNDEFINED)
         })
     });
-    accessor(vm, sched, "onended", Some(|cx, t, _| idl(cx, t, "ended", None)), Some(|cx, t, a| idl(cx, t, "ended", Some(arg(a, 0)))));
+    event_handlers!(vm, sched; "ended");
 
     for (kind, parent) in [(Kind::Gain, "AudioNode"), (Kind::Oscillator, "AudioScheduledSourceNode"), (Kind::BufferSource, "AudioScheduledSourceNode"),
         (Kind::Constant, "AudioScheduledSourceNode"), (Kind::Biquad, "AudioNode"), (Kind::Iir, "AudioNode"), (Kind::Delay, "AudioNode"),
         (Kind::StereoPanner, "AudioNode"), (Kind::Panner, "AudioNode"), (Kind::Compressor, "AudioNode"), (Kind::WaveShaper, "AudioNode"),
         (Kind::Convolver, "AudioNode"), (Kind::Splitter, "AudioNode"), (Kind::Merger, "AudioNode"), (Kind::Analyser, "AudioNode"),
-        (Kind::ElementSource, "AudioNode"), (Kind::StreamSource, "AudioNode"), (Kind::StreamDestination, "AudioNode")] {
+        (Kind::ElementSource, "AudioNode"), (Kind::StreamSource, "AudioNode"), (Kind::TrackSource, "AudioNode"),
+        (Kind::StreamDestination, "AudioNode")] {
         let ctor: makepad_js::vm::NativeCallback = match kind {
             Kind::Gain => |cx, _, a| construct(cx, a, Kind::Gain), Kind::Oscillator => |cx, _, a| construct(cx, a, Kind::Oscillator),
             Kind::BufferSource => |cx, _, a| construct(cx, a, Kind::BufferSource), Kind::Constant => |cx, _, a| construct(cx, a, Kind::Constant),
@@ -663,10 +710,14 @@ pub(crate) fn install(vm: &mut Vm, h: &mut WebHost) {
             Kind::WaveShaper => |cx, _, a| construct(cx, a, Kind::WaveShaper), Kind::Convolver => |cx, _, a| construct(cx, a, Kind::Convolver),
             Kind::Splitter => |cx, _, a| construct(cx, a, Kind::Splitter), Kind::Merger => |cx, _, a| construct(cx, a, Kind::Merger),
             Kind::Analyser => |cx, _, a| construct(cx, a, Kind::Analyser), Kind::ElementSource => |cx, _, a| construct(cx, a, Kind::ElementSource),
-            Kind::StreamSource => |cx, _, a| construct(cx, a, Kind::StreamSource), _ => |cx, _, a| construct(cx, a, Kind::StreamDestination),
+            Kind::StreamSource => |cx, _, a| construct(cx, a, Kind::StreamSource),
+            Kind::TrackSource => |cx, _, a| construct(cx, a, Kind::TrackSource), _ => |cx, _, a| construct(cx, a, Kind::StreamDestination),
         };
         define_interface(vm, h, kind.name(), parent, ctor);
     }
+    slot_attributes!(vm, h.bootstrap_root_proto("MediaElementAudioSourceNode"), "mediaElement");
+    slot_attributes!(vm, h.bootstrap_root_proto("MediaStreamAudioSourceNode"), "mediaStream");
+    slot_attributes!(vm, h.bootstrap_root_proto("MediaStreamAudioDestinationNode"), "stream");
     install_node_attrs(vm, h);
 }
 
@@ -677,9 +728,10 @@ fn construct(cx: &mut JsContext, a: &[JsValue], kind: Kind) -> JsResult<JsValue>
 }
 
 fn install_node_attrs(vm: &mut Vm, h: &mut WebHost) {
-    let p = h.protos["OscillatorNode"];
+    let p = h.bootstrap_root_proto("OscillatorNode");
     accessor(vm, p, "type", Some(|cx, t, _| { let o = with_node(cx, t, |_, h, id| Ok(h.sub.audio.nodes[&id].m.osc_type))?; str_v(cx, o.as_str()) }),
         Some(|cx, t, a| {
+            this_node(cx, t)?;
             let ty = match &*cx.to_string(arg(a, 0))? {
                 "sine" => OscillatorType::Sine, "square" => OscillatorType::Square, "sawtooth" => OscillatorType::Sawtooth,
                 "triangle" => OscillatorType::Triangle, "custom" => OscillatorType::Custom, _ => return Ok(JsValue::UNDEFINED),
@@ -693,7 +745,8 @@ fn install_node_attrs(vm: &mut Vm, h: &mut WebHost) {
         }));
     method(vm, p, "setPeriodicWave", 1, |cx, t, a| set_periodic_wave(cx, t, arg(a, 0)));
 
-    let p = h.protos["AudioBufferSourceNode"];
+    let p = h.bootstrap_root_proto("AudioBufferSourceNode");
+    method(vm, p, "start", 0, start);
     accessor(vm, p, "buffer", Some(get_extra), Some(|cx, t, a| buffer_setter(cx, t, arg(a, 0), false)));
     fn set_loop(cx: &mut JsContext, t: JsValue, f: impl FnOnce(&mut (bool, f64, f64))) -> JsResult<JsValue> {
         with_node(cx, t, |vm, h, id| {
@@ -711,9 +764,10 @@ fn install_node_attrs(vm: &mut Vm, h: &mut WebHost) {
     accessor(vm, p, "loopEnd", Some(|cx, t, _| with_node(cx, t, |_, h, id| Ok(JsValue::number(h.sub.audio.nodes[&id].m.looping.2)))),
         Some(|cx, t, a| { let v = idl_num(cx, arg(a, 0), false, "loopEnd")?; set_loop(cx, t, |l| l.2 = v) }));
 
-    let p = h.protos["BiquadFilterNode"];
+    let p = h.bootstrap_root_proto("BiquadFilterNode");
     accessor(vm, p, "type", Some(|cx, t, _| { let f = with_node(cx, t, |_, h, id| Ok(h.sub.audio.nodes[&id].m.filter))?; str_v(cx, f.as_str()) }),
         Some(|cx, t, a| {
+            this_node(cx, t)?;
             let s = cx.to_string(arg(a, 0))?;
             let all = [BiquadFilterType::Lowpass, BiquadFilterType::Highpass, BiquadFilterType::Bandpass, BiquadFilterType::Lowshelf,
                 BiquadFilterType::Highshelf, BiquadFilterType::Peaking, BiquadFilterType::Notch, BiquadFilterType::Allpass];
@@ -725,9 +779,9 @@ fn install_node_attrs(vm: &mut Vm, h: &mut WebHost) {
             })
         }));
     method(vm, p, "getFrequencyResponse", 3, frequency_response);
-    method(vm, h.protos["IIRFilterNode"], "getFrequencyResponse", 3, frequency_response);
+    method(vm, h.bootstrap_root_proto("IIRFilterNode"), "getFrequencyResponse", 3, frequency_response);
 
-    let p = h.protos["PannerNode"];
+    let p = h.bootstrap_root_proto("PannerNode");
     panner_attr!(vm, p, "refDistance", ref_distance);
     panner_attr!(vm, p, "maxDistance", max_distance);
     panner_attr!(vm, p, "rolloffFactor", rolloff_factor);
@@ -751,7 +805,7 @@ fn install_node_attrs(vm: &mut Vm, h: &mut WebHost) {
     method(vm, p, "setPosition", 3, |cx, t, a| set_three(cx, t, a, 0));
     method(vm, p, "setOrientation", 3, |cx, t, a| set_three(cx, t, a, 3));
 
-    accessor(vm, h.protos["DynamicsCompressorNode"], "reduction", Some(|cx, t, _| with_node(cx, t, |_, h, id| {
+    accessor(vm, h.bootstrap_root_proto("DynamicsCompressorNode"), "reduction", Some(|cx, t, _| with_node(cx, t, |_, h, id| {
         let n = &h.sub.audio.nodes[&id];
         let (ctx, nid) = (n.ctx, n.id);
         let r = audio(h).ctxs.get_mut(&ctx).and_then(|c| c.offline_graph()).and_then(|g| match g.node_mut(nid).map(|n| &n.kind) {
@@ -761,7 +815,7 @@ fn install_node_attrs(vm: &mut Vm, h: &mut WebHost) {
         Ok(JsValue::number(f64::from(r.unwrap_or(0.0))))
     })), None);
 
-    let p = h.protos["WaveShaperNode"];
+    let p = h.bootstrap_root_proto("WaveShaperNode");
     accessor(vm, p, "curve", Some(get_extra), Some(|cx, t, a| {
         let v = arg(a, 0);
         let curve = if v.is_null() || v.is_undefined() { None } else {
@@ -782,6 +836,7 @@ fn install_node_attrs(vm: &mut Vm, h: &mut WebHost) {
     }));
     accessor(vm, p, "oversample", Some(|cx, t, _| { let o = with_node(cx, t, |_, h, id| Ok(h.sub.audio.nodes[&id].m.oversample))?; str_v(cx, o.as_str()) }),
         Some(|cx, t, a| {
+            this_node(cx, t)?;
             let o = match &*cx.to_string(arg(a, 0))? { "none" => OverSampleType::None, "2x" => OverSampleType::TwoX, "4x" => OverSampleType::FourX, _ => return Ok(JsValue::UNDEFINED) };
             with_node(cx, t, |vm, h, id| {
                 node_send(vm, h, id, |node| GraphCommand::SetWaveShaperOversample { node, oversample: o })?;
@@ -790,12 +845,12 @@ fn install_node_attrs(vm: &mut Vm, h: &mut WebHost) {
             })
         }));
 
-    let p = h.protos["ConvolverNode"];
+    let p = h.bootstrap_root_proto("ConvolverNode");
     accessor(vm, p, "buffer", Some(get_extra), Some(|cx, t, a| buffer_setter(cx, t, arg(a, 0), true)));
     accessor(vm, p, "normalize", Some(|cx, t, _| with_node(cx, t, |_, h, id| Ok(JsValue::from_bool(h.sub.audio.nodes[&id].m.normalize)))),
         Some(|cx, t, a| { let on = cx.vm.truthy(arg(a, 0)); with_node(cx, t, |_, h, id| { audio(h).nodes.get_mut(&id).unwrap().m.normalize = on; Ok(JsValue::UNDEFINED) }) }));
 
-    let p = h.protos["AnalyserNode"];
+    let p = h.bootstrap_root_proto("AnalyserNode");
     accessor(vm, p, "fftSize", Some(|cx, t, _| analyser(cx, t, |_, s| Ok(JsValue::number(s.fft_size() as f64)))),
         Some(|cx, t, a| { let v = cx.to_uint32(arg(a, 0))?; analyser(cx, t, |_, s| s.set_fft_size(v as usize).map(|_| JsValue::UNDEFINED)) }));
     accessor(vm, p, "frequencyBinCount", Some(|cx, t, _| analyser(cx, t, |_, s| Ok(JsValue::number(s.frequency_bin_count() as f64)))), None);
@@ -805,25 +860,25 @@ fn install_node_attrs(vm: &mut Vm, h: &mut WebHost) {
         Some(|cx, t, a| { let v = cx.to_number(arg(a, 0))?; analyser(cx, t, |_, s| s.set_max_decibels(v).map(|_| JsValue::UNDEFINED)) }));
     accessor(vm, p, "smoothingTimeConstant", Some(|cx, t, _| analyser(cx, t, |_, s| Ok(JsValue::number(s.smoothing_time_constant())))),
         Some(|cx, t, a| { let v = cx.to_number(arg(a, 0))?; analyser(cx, t, |_, s| s.set_smoothing_time_constant(v).map(|_| JsValue::UNDEFINED)) }));
-    method(vm, p, "getFloatTimeDomainData", 1, |cx, t, a| analyser(cx, t, |vm, s| {
+    method(vm, p, "getFloatTimeDomainData", 1, |cx, t, a| analyser_data(cx, t, a, TypedArrayKind::Float32, |vm, s| {
         let mut out = vec![0.0f32; typed_len(vm, arg(a, 0)).min(s.fft_size())];
         s.get_float_time_domain_data(&mut out);
         write_typed(vm, arg(a, 0), &out, &[]);
         Ok(JsValue::UNDEFINED)
     }));
-    method(vm, p, "getFloatFrequencyData", 1, |cx, t, a| analyser(cx, t, |vm, s| {
+    method(vm, p, "getFloatFrequencyData", 1, |cx, t, a| analyser_data(cx, t, a, TypedArrayKind::Float32, |vm, s| {
         let mut out = vec![0.0f32; typed_len(vm, arg(a, 0)).min(s.frequency_bin_count())];
         s.get_float_frequency_data(&mut out);
         write_typed(vm, arg(a, 0), &out, &[]);
         Ok(JsValue::UNDEFINED)
     }));
-    method(vm, p, "getByteTimeDomainData", 1, |cx, t, a| analyser(cx, t, |vm, s| {
+    method(vm, p, "getByteTimeDomainData", 1, |cx, t, a| analyser_data(cx, t, a, TypedArrayKind::Uint8, |vm, s| {
         let mut out = vec![0u8; typed_len(vm, arg(a, 0)).min(s.fft_size())];
         s.get_byte_time_domain_data(&mut out);
         write_typed(vm, arg(a, 0), &[], &out);
         Ok(JsValue::UNDEFINED)
     }));
-    method(vm, p, "getByteFrequencyData", 1, |cx, t, a| analyser(cx, t, |vm, s| {
+    method(vm, p, "getByteFrequencyData", 1, |cx, t, a| analyser_data(cx, t, a, TypedArrayKind::Uint8, |vm, s| {
         let mut out = vec![0u8; typed_len(vm, arg(a, 0)).min(s.frequency_bin_count())];
         s.get_byte_frequency_data(&mut out);
         write_typed(vm, arg(a, 0), &[], &out);

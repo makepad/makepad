@@ -16,16 +16,19 @@
 
 mod snapshot_diff;
 
+use crate::interaction::TrackedPseudo;
 use crate::shadow_js::DocumentShadow;
 use crate::tree_build::Sheets;
-use makepad_web_css::selector::{AttrCase, AttrOp, Combinator, Compound, PseudoClass, RelativeSelector, SimpleSelector};
-use makepad_web_css::{ComplexSelector, CssRule, SelectorList, Stylesheet};
+use makepad_web_css::selector::{AttrCase, AttrOp, Combinator, Compound, NsPrefix, PseudoClass, RelativeSelector, SimpleSelector};
+use makepad_web_css::{ComplexSelector, CssRule, SelectorList, StyleEngine, Stylesheet};
 use makepad_web_dom::{Dom, ElementData, NodeId};
+use std::borrow::Cow;
 use std::collections::HashSet;
 
-pub(crate) use snapshot_diff::{push_unique, snapshot_changes, snapshots_worth_diffing, SelectorDeps, SnapshotChanges};
+pub(crate) use crate::session::push_unique;
+pub(crate) use snapshot_diff::{snapshot_changes, DepKeys, SelectorDeps, SnapshotChanges};
 #[cfg(test)]
-use snapshot_diff::{is_style_inert_attr, past_full_restyle_ratio, DepKeys, Reach, SNAPSHOT_FULL_RESTYLE_RATIO_DEN, SNAPSHOT_FULL_RESTYLE_RATIO_NUM};
+use snapshot_diff::{is_style_inert_attr, Reach};
 
 /// An attribute a selector tests: its lowercased name and, for `[name=value]`,
 /// the value and whether it compares case-sensitively.
@@ -33,6 +36,16 @@ use snapshot_diff::{is_style_inert_attr, past_full_restyle_ratio, DepKeys, Reach
 pub(crate) struct AttrKey {
     pub name: String,
     pub eq: Option<(String, bool)>,
+}
+
+impl AttrKey {
+    fn matches(&self, name: &str, value: &str) -> bool {
+        name.eq_ignore_ascii_case(&self.name) && match &self.eq {
+            None => true,
+            Some((v, true)) => value == v,
+            Some((v, false)) => value.eq_ignore_ascii_case(v),
+        }
+    }
 }
 
 /// The static keys of a set of compounds; an element matching none of them
@@ -60,7 +73,8 @@ fn plain_key(simples: &[SimpleSelector]) -> Option<Key> {
     find(|s| if let SimpleSelector::Id(id) = s { Some(Key::Id(id.clone())) } else { None })
         .or_else(|| find(|s| if let SimpleSelector::Class(c) = s { Some(Key::Class(c.clone())) } else { None }))
         .or_else(|| find(|s| match s {
-            SimpleSelector::Attr { name, op, value, case, .. } => {
+            // A qualified selector can read a different spelling via a namespace binding.
+            SimpleSelector::Attr { ns: NsPrefix::None, name, op, value, case, .. } => {
                 let sensitive = matches!(case, AttrCase::Sensitive);
                 let value = if sensitive { value.clone() } else { value.to_ascii_lowercase() };
                 let eq = matches!(op, AttrOp::Equals).then_some((value, sensitive));
@@ -117,6 +131,12 @@ impl KeySet {
         }
     }
 
+    /// Keys elements that have the attribute `name`, whatever its value.
+    pub(crate) fn insert_attr_presence(&mut self, name: &str) {
+        let key = AttrKey { name: name.to_string(), eq: None };
+        if self.attr_dedup.insert(key.clone()) { self.attrs.push(key); }
+    }
+
     /// Whether `e` can match one of the compounds: O(1) per key kind.
     pub(crate) fn matches(&self, e: &ElementData) -> bool {
         if self.match_all {
@@ -135,25 +155,8 @@ impl KeySet {
         if !self.classes.is_empty() && e.classes.iter().any(|c| self.classes.contains(c)) {
             return true;
         }
-        self.attrs.iter().any(|k| {
-            e.attrs.iter().any(|a| {
-                a.name.eq_ignore_ascii_case(&k.name)
-                    && match &k.eq {
-                        None => true,
-                        Some((v, true)) => a.value == *v,
-                        Some((v, false)) => a.value.eq_ignore_ascii_case(v),
-                    }
-            })
-        })
+        self.attrs.iter().any(|k| e.attrs.iter().any(|a| k.matches(&a.name, &a.value)))
     }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum TrackedPseudo {
-    Hover,
-    Active,
-    Focus,
-    FocusWithin,
 }
 
 fn pseudo_matches_kind(p: &PseudoClass, kind: TrackedPseudo) -> bool {
@@ -161,7 +164,7 @@ fn pseudo_matches_kind(p: &PseudoClass, kind: TrackedPseudo) -> bool {
         (p, kind),
         (PseudoClass::Hover, TrackedPseudo::Hover)
             | (PseudoClass::Active, TrackedPseudo::Active)
-            | (PseudoClass::Focus, TrackedPseudo::Focus)
+            | (PseudoClass::Focus | PseudoClass::FocusVisible, TrackedPseudo::Focus)
             | (PseudoClass::FocusWithin, TrackedPseudo::FocusWithin)
     )
 }
@@ -174,7 +177,7 @@ fn pseudo_has_kind(p: &PseudoClass, kind: TrackedPseudo) -> bool {
         PseudoClass::Not(list) | PseudoClass::Is(list) | PseudoClass::Where(list) => list_has_kind(list, kind),
         PseudoClass::NthChild { of: Some(list), .. } | PseudoClass::NthLastChild { of: Some(list), .. } => list_has_kind(list, kind),
         PseudoClass::Has(rels) => rels.iter().any(|r| complex_has_kind(&r.selector, kind)),
-        PseudoClass::Host(Some(comp)) => compound_has_kind(comp, kind),
+        PseudoClass::Host(Some(comp)) | PseudoClass::HostContext(comp) => compound_has_kind(comp, kind),
         _ => false,
     }
 }
@@ -191,7 +194,7 @@ fn complex_has_kind(sel: &ComplexSelector, kind: TrackedPseudo) -> bool {
         ))
 }
 
-const TRACKED: [TrackedPseudo; 4] = [TrackedPseudo::Hover, TrackedPseudo::Active, TrackedPseudo::Focus, TrackedPseudo::FocusWithin];
+pub(crate) const TRACKED: [TrackedPseudo; 4] = [TrackedPseudo::Hover, TrackedPseudo::Active, TrackedPseudo::Focus, TrackedPseudo::FocusWithin];
 
 fn list_has_kind(list: &SelectorList, kind: TrackedPseudo) -> bool {
     list.selectors.iter().any(|s| complex_has_kind(s, kind))
@@ -208,8 +211,7 @@ pub(crate) enum HoverImpact {
 }
 
 /// Calls `f` on every selector of the document's sheets and adopted sheets,
-/// and `scope` on every `@scope` prelude. Shadow-tree sheets are not scanned:
-/// the patch paths reject elements inside shadow trees.
+/// and `scope` on every `@scope` prelude. Shadow-tree sheets are not among them.
 fn each_selector(sheets: &Sheets, shadow: &DocumentShadow, f: &mut dyn FnMut(&ComplexSelector), scope: &mut dyn FnMut(&CssRule)) {
     fn rules(list: &[CssRule], f: &mut dyn FnMut(&ComplexSelector), scope: &mut dyn FnMut(&CssRule)) {
         for rule in list {
@@ -240,7 +242,7 @@ fn each_selector(sheets: &Sheets, shadow: &DocumentShadow, f: &mut dyn FnMut(&Co
         slot(sheets, root, f, scope);
     }
     for &(_, id) in &shadow.document_adopted {
-        if let Some(sheet) = shadow.sheets.get(&id) {
+        if let Some(sheet) = shadow.active_sheet(id) {
             let sheet: &Stylesheet = &sheet.parsed;
             rules(&sheet.rules, f, scope);
         }
@@ -282,7 +284,7 @@ fn any_shadow_selector(shadow: &DocumentShadow, pred: &mut dyn FnMut(&ComplexSel
     }
     for adopted in shadow.shadow_adopted.values() {
         for &(_, id) in adopted {
-            if let Some(sheet) = shadow.sheets.get(&id) {
+            if let Some(sheet) = shadow.active_sheet(id) {
                 if rules(&sheet.parsed.rules, pred) {
                     return true;
                 }
@@ -313,7 +315,7 @@ fn outer_compound_reads_nonlocal(comp: &Compound) -> bool {
             PseudoClass::Is(l) | PseudoClass::Where(l) | PseudoClass::Not(l) => {
                 l.selectors.iter().any(complex_nonlocal)
             }
-            PseudoClass::Host(Some(c)) => outer_compound_reads_nonlocal(c),
+            PseudoClass::Host(Some(c)) | PseudoClass::HostContext(c) => outer_compound_reads_nonlocal(c),
             _ => false,
         },
         _ => false,
@@ -326,7 +328,7 @@ fn outer_compound_reads_nonlocal(comp: &Compound) -> bool {
 fn shadow_selector_reads_outer_dom(sel: &ComplexSelector) -> bool {
     fn simple_reads(s: &SimpleSelector) -> bool {
         match s {
-            SimpleSelector::Pseudo(PseudoClass::Has(_)) => true,
+            SimpleSelector::Pseudo(PseudoClass::Has(_) | PseudoClass::HostContext(_)) => true,
             SimpleSelector::Pseudo(PseudoClass::Host(Some(c))) => outer_compound_reads_nonlocal(c),
             SimpleSelector::Pseudo(PseudoClass::Is(l) | PseudoClass::Where(l) | PseudoClass::Not(l)) => {
                 l.selectors.iter().any(shadow_selector_reads_outer_dom)
@@ -339,6 +341,33 @@ fn shadow_selector_reads_outer_dom(sel: &ComplexSelector) -> bool {
     }
     sel.compounds.iter().any(|c| c.simples.iter().any(simple_reads))
         || sel.slotted.as_ref().is_some_and(outer_compound_reads_nonlocal)
+}
+
+/// Calls `f` on every compound a shadow tree's selector matches against elements of outer trees:
+/// the arguments of `:host()`, `:host-context()` and `::slotted()`.
+fn each_outer_compound(sel: &ComplexSelector, f: &mut dyn FnMut(&Compound)) {
+    sel.slotted.iter().for_each(&mut *f);
+    for s in sel.compounds.iter().flat_map(|c| &c.simples) {
+        match s {
+            SimpleSelector::Pseudo(PseudoClass::Host(Some(c)) | PseudoClass::HostContext(c)) => f(c),
+            SimpleSelector::Pseudo(PseudoClass::Is(l) | PseudoClass::Where(l) | PseudoClass::Not(l)) => {
+                l.selectors.iter().for_each(|inner| each_outer_compound(inner, f));
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Whether one compound holds both `:host` and `:has()`: its anchor is the host, and what it
+/// looks for is in the shadow tree.
+fn anchors_has_at_host(sel: &ComplexSelector) -> bool {
+    fn holds(c: &Compound, kind: fn(&PseudoClass) -> bool) -> bool {
+        c.simples.iter().any(|s| matches!(s, SimpleSelector::Pseudo(p) if kind(p) || matches!(p,
+            PseudoClass::Is(l) | PseudoClass::Where(l) | PseudoClass::Not(l)
+                if l.selectors.iter().flat_map(|s| &s.compounds).any(|c| holds(c, kind)))))
+    }
+    sel.compounds.iter().any(|c| holds(c, |p| matches!(p, PseudoClass::Host(_) | PseudoClass::HostContext(_)))
+        && holds(c, |p| matches!(p, PseudoClass::Has(_))))
 }
 
 fn has_host_or_slotted(sel: &ComplexSelector) -> bool {
@@ -373,30 +402,32 @@ pub(crate) struct HoverFilter {
     pub(crate) has_nonlocal_hover: bool,
 }
 
-/// All interactive pseudo-state invalidation filters built in one pass over the document's sheets.
+/// All interactive pseudo-state invalidation filters, one of each per [`TrackedPseudo`], built in
+/// one pass over the sheets of the document and of the shadow trees.
 #[derive(Default)]
 pub(crate) struct PseudoFilters {
-    pub(crate) hover: HoverFilter,
-    pub(crate) active: HoverFilter,
-    pub(crate) focus: HoverFilter,
-    pub(crate) focus_within: HoverFilter,
+    /// By what selectors read of the elements of their own tree.
+    pub(crate) own_tree: [HoverFilter; 4],
     /// Single-compound `::part()` hosts whose own pseudo-state matters.
     pub(crate) part_host_keys: [KeySet; 4],
-    /// Part-state, complex or unkeyable `::part()` rules, per tracked pseudo.
+    /// Part-state, complex or unkeyable `::part()` rules.
     pub(crate) part_nonlocal: [bool; 4],
-    /// A shadow selector with a tracked pseudo reads nonlocal state.
-    pub(crate) has_shadow_nonlocal_pseudo: bool,
-    /// A shadow selector with a tracked pseudo refers to a host or slotted element.
-    pub(crate) has_shadow_host_or_slotted_pseudo: bool,
+    /// A shadow tree's selector reads the state beyond its host and what is slotted in it.
+    pub(crate) shadow_nonlocal: [bool; 4],
+    /// A shadow tree's selector reads the state of its host or of a slotted element.
+    pub(crate) shadow_outer: [bool; 4],
 }
 
 impl PseudoFilters {
     pub(crate) fn build(sheets: &Sheets, shadow: &DocumentShadow) -> Self {
         let mut filters = Self::default();
-        // Built-in UA stylesheet (`css/src/ua.rs:90`): `input, select, textarea, button:focus-visible`
-        // (parsed as `PseudoClass::Focus`). Always include those tags so UA focus rings are never skipped.
-        for tag in ["input", "select", "textarea", "button"] {
-            filters.focus.self_keys.tags.insert(tag.to_string());
+        // The built-in UA stylesheet's focus ring (`:focus-visible` on controls, links, `[tabindex]`
+        // and `[contenteditable]`) is not among `sheets`: key every element it can reach.
+        for tag in ["input", "select", "textarea", "button", "a", "area", "summary"] {
+            filters.own_tree[TrackedPseudo::Focus as usize].self_keys.tags.insert(tag.to_string());
+        }
+        for name in ["tabindex", "contenteditable"] {
+            filters.own_tree[TrackedPseudo::Focus as usize].self_keys.insert_attr_presence(name);
         }
         let mut scope_nonlocal = [false; 4];
         let mut scope = |rule: &CssRule| {
@@ -408,42 +439,44 @@ impl PseudoFilters {
             }
         };
         each_selector(sheets, shadow, &mut |sel| {
-            for kind in TRACKED {
-                if !complex_has_kind(sel, kind) { continue; }
-                if let Some(part) = &sel.part {
-                    let i = kind as usize;
-                    if sel.compounds.len() != 1 || outer_compound_reads_nonlocal(&sel.compounds[0])
-                        || part.state.iter().any(|s| matches!(s, SimpleSelector::Pseudo(p) if pseudo_has_kind(p, kind)))
-                    {
-                        filters.part_nonlocal[i] = true;
-                    } else {
-                        filters.part_host_keys[i].insert_compound(&sel.compounds[0]);
-                        filters.part_nonlocal[i] |= filters.part_host_keys[i].match_all;
-                    }
-                    continue;
-                }
-                let filter = match kind {
-                    TrackedPseudo::Hover => &mut filters.hover,
-                    TrackedPseudo::Active => &mut filters.active,
-                    TrackedPseudo::Focus => &mut filters.focus,
-                    TrackedPseudo::FocusWithin => &mut filters.focus_within,
-                };
-                filter.scan_complex(sel, kind, &[], None);
-            }
+            TRACKED.into_iter().filter(|&kind| complex_has_kind(sel, kind)).for_each(|kind| filters.scan(sel, kind));
         }, &mut scope);
-        filters.hover.has_nonlocal_hover |= scope_nonlocal[0];
-        filters.active.has_nonlocal_hover |= scope_nonlocal[1];
-        filters.focus.has_nonlocal_hover |= scope_nonlocal[2];
-        filters.focus_within.has_nonlocal_hover |= scope_nonlocal[3];
+        for (filter, nonlocal) in filters.own_tree.iter_mut().zip(scope_nonlocal) { filter.has_nonlocal_hover |= nonlocal; }
+        let scoped = shadow.shadow_engines.values().any(StyleEngine::has_scopes);
         any_shadow_selector(shadow, &mut |sel| {
-            if TRACKED.into_iter().any(|kind| complex_has_kind(sel, kind)) {
-                filters.has_shadow_nonlocal_pseudo |= shadow_selector_reads_outer_dom(sel);
-                filters.has_shadow_host_or_slotted_pseudo |= has_host_or_slotted(sel);
+            for kind in TRACKED.into_iter().filter(|&kind| complex_has_kind(sel, kind)) {
+                filters.shadow_nonlocal[kind as usize] |= scoped || shadow_selector_reads_outer_dom(sel);
+                filters.shadow_outer[kind as usize] |= has_host_or_slotted(sel);
+                filters.scan(&without_outer_compounds(sel), kind);
             }
             false // Visit every selector, including those in later adopted sheets.
         });
         filters
     }
+
+    fn scan(&mut self, sel: &ComplexSelector, kind: TrackedPseudo) {
+        let i = kind as usize;
+        let Some(part) = &sel.part else { return self.own_tree[i].scan_complex(sel, kind, &[], None) };
+        if sel.compounds.len() != 1 || outer_compound_reads_nonlocal(&sel.compounds[0])
+            || part.state.iter().any(|s| matches!(s, SimpleSelector::Pseudo(p) if pseudo_has_kind(p, kind)))
+        {
+            self.part_nonlocal[i] = true;
+        } else {
+            self.part_host_keys[i].insert_compound(&sel.compounds[0]);
+            self.part_nonlocal[i] |= self.part_host_keys[i].match_all;
+        }
+    }
+}
+
+/// `sel` less what it asks of the elements of outer trees in the arguments of `:host()` and
+/// `::slotted()`.
+fn without_outer_compounds(sel: &ComplexSelector) -> ComplexSelector {
+    let mut sel = sel.clone();
+    sel.slotted = None;
+    for s in sel.compounds.iter_mut().flat_map(|c| &mut c.simples) {
+        if let SimpleSelector::Pseudo(p @ (PseudoClass::Host(_) | PseudoClass::HostContext(_))) = s { *p = PseudoClass::Host(None); }
+    }
+    sel
 }
 
 impl HoverFilter {
@@ -663,14 +696,137 @@ fn contains_sibling(sel: &ComplexSelector) -> bool {
     })
 }
 
+/// Where text can determine directionality, as in `dom_adapter::auto_direction`.
+enum DirectionBoundary {
+    Automatic,
+    Isolated,
+    Inherited,
+}
+
+fn direction_boundary(e: &ElementData) -> DirectionBoundary {
+    let dir = e.attr("dir").unwrap_or("");
+    if dir.eq_ignore_ascii_case("ltr") || dir.eq_ignore_ascii_case("rtl") {
+        DirectionBoundary::Isolated
+    } else if e.is_html("bdi") || dir.eq_ignore_ascii_case("auto") {
+        DirectionBoundary::Automatic
+    } else if matches!(e.tag.as_str(), "script" | "style" | "textarea") {
+        DirectionBoundary::Isolated
+    } else {
+        DirectionBoundary::Inherited
+    }
+}
+
+/// A child-list edit can affect descendants of a child with unchanged
+/// inherited style. Simple sibling and positional tests have to match at
+/// the changed list. A nested selector may instead match further down.
+#[derive(Default)]
+pub(crate) struct StructuralReach {
+    boundary: KeySet,
+    nested: KeySet,
+}
+
+impl StructuralReach {
+    // :is(), :where() and :not() test the same element. A single compound
+    // in each arm keeps its positional tests there, even under negation.
+    // A combinator in an arm can instead test an ancestor of that element.
+    fn reaches_outside(c: &Compound) -> bool {
+        c.simples.iter().any(|s| match s {
+            SimpleSelector::Pseudo(PseudoClass::Is(l) | PseudoClass::Where(l) | PseudoClass::Not(l)) =>
+                l.selectors.iter().any(|branch| match branch.compounds.as_slice() {
+                    [inner] => Self::reaches_outside(inner),
+                    _ => true,
+                }),
+            SimpleSelector::Pseudo(PseudoClass::Has(rels)) =>
+                rels.iter().any(|r| !safe_has_relative_selector(&r.selector)),
+            _ => false,
+        })
+    }
+
+    // Compounds are subject first. For ".x + .y b" or ".y:last-child b"
+    // it is the .y child whose descendants can change independently of it.
+    fn add(&mut self, sel: &ComplexSelector) -> bool {
+        let Some(subject) = sel.compounds.first() else { return false };
+        let through_host = sel.part.is_some() || sel.slotted.is_some();
+        let mut below = through_host;
+        let mut reads = false;
+        for (i, c) in sel.compounds.iter().enumerate() {
+            if i != 0 {
+                let rhs = &sel.compounds[i - 1];
+                match rhs.combinator {
+                    Combinator::Child | Combinator::Descendant => below = true,
+                    Combinator::NextSibling | Combinator::SubsequentSibling if below => {
+                        reads = true;
+                        self.boundary.insert_compound(rhs);
+                    }
+                    _ => {}
+                }
+            }
+            for simple in &c.simples {
+                if let SimpleSelector::Pseudo(PseudoClass::Is(l) | PseudoClass::Where(l) | PseudoClass::Not(l)) = simple {
+                    // A nested selector's subject is the current compound.
+                    for branch in &l.selectors {
+                        if self.add(branch) {
+                            reads = true;
+                            self.nested.insert_compound(subject);
+                        }
+                    }
+                }
+            }
+            if !below || !outer_compound_reads_nonlocal(c) { continue; }
+            reads = true;
+            if !compound_keys(&c.simples, &mut Vec::new()) {
+                // Even an unkeyed anchor must have a matching subject.
+                self.nested.insert_compound(subject);
+            } else if compound_reads_implicit(c) || Self::reaches_outside(c) {
+                self.nested.insert_compound(c);
+            } else {
+                // A positional test reads its immediate siblings. An anchor
+                // inside a clean child cannot see outside that child. A
+                // changed anchor above the list is a separate restyle root.
+                self.boundary.insert_compound(c);
+            }
+        }
+        if through_host && reads { self.nested.match_all = true; }
+        reads
+    }
+
+    pub(crate) fn crosses(&self, dom: &Dom, parent: NodeId) -> bool {
+        let Some(e) = dom.element_data(parent) else { return true };
+        // Only the first legend exempts its controls from disabledness.
+        // Its own style can stay unchanged as another legend takes its place.
+        if e.is_html("fieldset") && e.attr("disabled").is_some() { return true; }
+        // CSS direction can be overridden while :dir() still follows the first strong character.
+        if matches!(direction_boundary(e), DirectionBoundary::Automatic) { return true; }
+        if self.boundary.is_empty() && self.nested.is_empty() { return false; }
+        if self.nested.match_all || self.boundary.matches(e) || e.shadow_root.is_some() || e.is_html("slot")
+            || dom.quirks_mode(dom.composed_root(parent)) == makepad_web_dom::QuirksMode::Quirks {
+            return true;
+        }
+        if dom.children(parent).any(|n| dom.dirty_bits(n) == 0
+            && dom.element_data(n).is_some_and(|e| self.boundary.matches(e))) {
+            return true;
+        }
+        !self.nested.is_empty() && std::iter::once(parent).chain(dom.ancestors(parent)).chain(dom.descendants(parent))
+            .any(|n| dom.element_data(n).is_some_and(|e| e.shadow_root.is_some() || e.is_html("slot") || self.nested.matches(e)))
+    }
+}
+
 /// Which elements an attribute or class change restyles: the changed element's
 /// subtree, siblings a sibling rule reaches, and outer `:has(...)` anchors
 /// keyed by static selector keys.
 #[derive(Default)]
 pub(crate) struct AttrInvalidator {
-    /// True if any rule uses `@scope`, `:nth-child(... of ...)`, an unkeyable/complex `:has(...)`,
-    /// or `::slotted(:has(...))`.
+    /// True if any rule uses `@scope`, `:nth-child(... of ...)`, an unsafe/nested `:has(...)`,
+    /// an unkeyed sibling-RHS `:has(...)`, `::slotted(:has(...))`, or form peer state.
     pub(crate) has_nonlocal_selectors: bool,
+    /// Rechecking direct children alone cannot prove their descendants unchanged.
+    pub(crate) structural_descendants: StructuralReach,
+    /// True if any safe `:has(...)` has an unkeyable anchor (with no keyed ancestor).
+    /// Only mutations touching `deps.unkeyed_has_inner` (or structure/pseudo) fall back to full restyle.
+    pub(crate) has_unkeyed_has: bool,
+    /// Required first children in unkeyed `:has(> key ...)` branches. An unrestricted
+    /// branch disables the filter for the whole sheet set.
+    unkeyed_has_children: KeySet,
     /// RHS (affected sibling) keys of `Combinator::NextSibling` (`+`).
     pub(crate) next_sibling_target_keys: KeySet,
     /// RHS (affected sibling) keys of `Combinator::SubsequentSibling` (`~`), and of
@@ -684,22 +840,88 @@ pub(crate) struct AttrInvalidator {
     pub(crate) has_prev_sibling_keys: KeySet,
     /// True if any rule uses `:valid` or `:invalid` (which inspect descendants of `<form>`/`<fieldset>`).
     pub(crate) has_valid_invalid: bool,
-    /// True if any shadow tree stylesheet contains `:has(...)` (e.g. `:host(:has(.x))`).
-    pub(crate) shadow_has_selector: bool,
     /// Every key the selectors read, for diffing element snapshots.
     pub(crate) deps: SelectorDeps,
+}
+
+/// These tests can read attributes beyond the names recorded in DepKeys,
+/// including namespace bindings and the state of a radio group elsewhere.
+fn reads_implicit_attributes(sel: &ComplexSelector) -> bool {
+    sel.slotted.is_some() || sel.part.is_some() || sel.pseudo_element.is_some()
+        || sel.compounds.iter().any(compound_reads_implicit)
+}
+
+fn compound_reads_implicit(c: &Compound) -> bool {
+    fn implicit(s: &SimpleSelector) -> bool {
+        if let SimpleSelector::Attr { ns, .. } = s { return !matches!(ns, NsPrefix::None); }
+        let (SimpleSelector::Pseudo(p) | SimpleSelector::PostPseudo(p)) = s else { return false };
+        match p {
+            PseudoClass::Is(l) | PseudoClass::Where(l) | PseudoClass::Not(l)
+            | PseudoClass::NthChild { of: Some(l), .. } | PseudoClass::NthLastChild { of: Some(l), .. } => {
+                l.selectors.iter().any(reads_implicit_attributes)
+            }
+            PseudoClass::Has(rels) => rels.iter().any(|r| reads_implicit_attributes(&r.selector)),
+            // Structural-only pseudos depend on DOM tree topology (already Reach::ALL on structural edits).
+            PseudoClass::Root
+            | PseudoClass::FirstChild
+            | PseudoClass::LastChild
+            | PseudoClass::OnlyChild
+            | PseudoClass::FirstOfType
+            | PseudoClass::LastOfType
+            | PseudoClass::OnlyOfType
+            | PseudoClass::Empty
+            | PseudoClass::NthChild { of: None, .. }
+            | PseudoClass::NthLastChild { of: None, .. }
+            | PseudoClass::NthOfType { .. }
+            | PseudoClass::NthLastOfType { .. } => false,
+            _ => true,
+        }
+    }
+    c.simples.iter().any(implicit)
 }
 
 impl AttrInvalidator {
     pub(crate) fn build(sheets: &Sheets, shadow: &DocumentShadow) -> Self {
         let mut inv = Self::default();
+        let mut unkeyed_has_inner = DepKeys::default();
+        let mut unkeyed_has_implicit = false;
         let mut has_scope = false;
-        each_selector(sheets, shadow, &mut |sel| inv.scan_complex(sel, None, false, None), &mut |_| has_scope = true);
-        inv.has_nonlocal_selectors |= has_scope;
-        if !shadow.shadow_engines.is_empty() || !shadow.shadow_adopted.is_empty() {
-            inv.shadow_has_selector = any_shadow_selector(shadow, &mut shadow_selector_reads_outer_dom);
+        let mut nonlocal_state = false;
+        let mut deps = SelectorDeps::build(sheets, shadow);
+        let mut scan = |sel: &ComplexSelector, unbounded: bool| {
+            inv.structural_descendants.add(sel);
+            if inv.scan_complex(sel, None, false, None, &mut unkeyed_has_inner, &mut unkeyed_has_implicit) || unbounded {
+                inv.has_nonlocal_selectors = true;
+                deps.nonlocal.add_complex(sel);
+                nonlocal_state |= unbounded || reads_implicit_attributes(sel);
+            }
+        };
+        each_selector(sheets, shadow, &mut |sel| scan(sel, false), &mut |_| has_scope = true);
+        // A tree's rules reach its own elements, its host's parts and slotted children, which all
+        // render inside the host: the keys of every tree's selectors are one set with the
+        // document's, and an outer element a selector names is keyed by what it says of it.
+        for engine in shadow.shadow_engines.values() {
+            let scoped = engine.has_scopes();
+            has_scope |= scoped;
+            engine.any_author_selector(|sel| {
+                scan(sel, scoped || anchors_has_at_host(sel));
+                each_outer_compound(sel, &mut |c| scan(&ComplexSelector {
+                    compounds: vec![c.clone()], pseudo_element: None, slotted: None, part: None, specificity: sel.specificity,
+                }, false));
+                false
+            });
         }
-        inv.deps = SelectorDeps::build(sheets, shadow);
+        // A removed subtree can have held the checked radio of a group
+        // or a form's first submit button. Only its parent is still known.
+        inv.has_nonlocal_selectors |= has_scope || deps.form_peers;
+        inv.deps = deps;
+        inv.deps.nonlocal_attr_keys_complete = inv.has_nonlocal_selectors && !has_scope && !nonlocal_state;
+        inv.deps.has_unkeyed_has = inv.has_unkeyed_has;
+        inv.deps.unkeyed_has_inner = unkeyed_has_inner;
+        inv.deps.unkeyed_has_implicit = unkeyed_has_implicit;
+        // A state or namespace dependency may originate outside the keyed
+        // branch. Keep it through the ancestor filter for the full cascade.
+        inv.unkeyed_has_children.match_all |= unkeyed_has_implicit;
         inv
     }
 
@@ -709,11 +931,14 @@ impl AttrInvalidator {
         outer: Option<(&[SimpleSelector], bool)>,
         has_outer_left_of_sibling: bool,
         outer_ancestor_key: Option<&[SimpleSelector]>,
-    ) {
+        unkeyed_has_inner: &mut DepKeys,
+        unkeyed_has_implicit: &mut bool,
+    ) -> bool {
+        let mut nonlocal = false;
         let n = sel.compounds.len();
         if has_outer_left_of_sibling && n > 1 && contains_sibling(sel) {
             // A sibling hop inside the LHS of another sibling hop can escape both subtrees.
-            self.has_nonlocal_selectors = true;
+            nonlocal = true;
         }
         for (j, comp) in sel.compounds.iter().enumerate() {
             // `sel.compounds` is stored right-to-left: `comp.combinator` joins `comp` to its
@@ -730,27 +955,26 @@ impl AttrInvalidator {
                 .map(|k| sel.compounds[k].simples.as_slice())
                 .find(|simples| compound_keys(simples, &mut Vec::new()))
                 .or_else(|| if j == 0 { outer_ancestor_key } else { None });
-            let mut own_simples: Vec<SimpleSelector> = Vec::new();
-            match outer.filter(|_| j == 0) {
-                Some((outer_simples, true)) => own_simples.extend(outer_simples.iter().cloned()),
-                Some((outer_simples, false)) => {
-                    own_simples.extend(outer_simples.iter().cloned());
-                    own_simples.extend(comp.simples.iter().cloned());
+            // Only a positive nested subject combines its keys with the outer ones.
+            let own_simples = match outer.filter(|_| j == 0) {
+                Some((outer_simples, true)) => Cow::Borrowed(outer_simples),
+                Some((outer_simples, false)) if !outer_simples.is_empty() => {
+                    Cow::Owned([outer_simples, comp.simples.as_slice()].concat())
                 }
-                None => own_simples.extend(comp.simples.iter().cloned()),
-            }
+                _ => Cow::Borrowed(comp.simples.as_slice()),
+            };
             for s in &comp.simples {
                 let SimpleSelector::Pseudo(p) = s else { continue };
                 match p {
                     PseudoClass::NthChild { of: Some(_), .. } | PseudoClass::NthLastChild { of: Some(_), .. } => {
-                        self.has_nonlocal_selectors = true;
+                        nonlocal = true;
                     }
                     PseudoClass::Valid | PseudoClass::Invalid => {
                         self.has_valid_invalid = true;
                     }
                     PseudoClass::Has(rels) => {
                         if rels.iter().any(|r| !safe_has_relative_selector(&r.selector)) {
-                            self.has_nonlocal_selectors = true;
+                            nonlocal = true;
                         } else {
                             // compound_keys only extracts positive keys. If the anchor is
                             // unkeyed, a strict ancestor covers it and its siblings together.
@@ -761,14 +985,29 @@ impl AttrInvalidator {
                                     continue;
                                 }
                             }
-                            for r in rels {
-                                let keys = match r.leading {
-                                    Combinator::NextSibling | Combinator::SubsequentSibling => &mut self.has_prev_sibling_keys,
-                                    Combinator::Child if keyed && only_direct_child(r) => &mut self.has_parent_keys,
-                                    Combinator::Child | Combinator::Descendant => &mut self.has_ancestor_keys,
-                                };
-                                keys.insert_simples(&own_simples);
-                                self.has_nonlocal_selectors |= keys.match_all;
+                            if keyed {
+                                for r in rels {
+                                    let keys = match r.leading {
+                                        Combinator::NextSibling | Combinator::SubsequentSibling => &mut self.has_prev_sibling_keys,
+                                        Combinator::Child if only_direct_child(r) => &mut self.has_parent_keys,
+                                        Combinator::Child | Combinator::Descendant => &mut self.has_ancestor_keys,
+                                    };
+                                    keys.insert_simples(&own_simples);
+                                }
+                            } else if right_sibling || outer.is_some_and(|(_, neg)| neg) {
+                                nonlocal = true;
+                            } else {
+                                self.has_unkeyed_has = true;
+                                for r in rels {
+                                    match r.selector.compounds.last() {
+                                        Some(first) if r.leading == Combinator::Child && !contains_sibling(&r.selector) => {
+                                            self.unkeyed_has_children.insert_compound(first);
+                                        }
+                                        _ => self.unkeyed_has_children.match_all = true,
+                                    }
+                                    unkeyed_has_inner.add_complex(&r.selector);
+                                    *unkeyed_has_implicit |= reads_implicit_attributes(&r.selector);
+                                }
                             }
                         }
                     }
@@ -779,11 +1018,13 @@ impl AttrInvalidator {
                             .cloned().collect();
                         let ancestor = ancestor_key();
                         for inner in &list.selectors {
-                            self.scan_complex(
+                            nonlocal |= self.scan_complex(
                                 inner,
                                 Some((&pass, negated)),
                                 has_outer_left_of_sibling || left_of_sibling,
                                 ancestor,
+                                unkeyed_has_inner,
+                                unkeyed_has_implicit,
                             );
                         }
                     }
@@ -811,9 +1052,10 @@ impl AttrInvalidator {
                         | PseudoClass::NthLastChild { of: Some(_), .. }
                 )
             )) {
-                self.has_nonlocal_selectors = true;
+                nonlocal = true;
             }
         }
+        nonlocal
     }
 }
 

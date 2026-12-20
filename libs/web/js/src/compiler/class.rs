@@ -2,30 +2,30 @@ use super::*;
 
 impl Compiler<'_> {
     pub(super) fn private_key(&mut self, name: Atom) -> CResult<()> {
-        match self.chain.resolve_static(name) {
-            Resolved::Local { slot, .. } => self.emit(Op::GetLocal(slot)),
-            Resolved::Upvalue { index, .. } => self.emit(Op::GetUpvalueRaw(index)),
-            _ => return self.err(format!("Private member {} is not declared", self.atoms.to_rc(name))),
+        match self.resolve_static(name)? {
+            Resolved::Local { slot, .. } => self.emit(VOp::GetLocal(slot)),
+            Resolved::Upvalue { index, .. } => self.emit(VOp::GetUpvalueRaw(index)),
+            _ => return self.err("Internal error: missing private binding"),
         };
         Ok(())
     }
 
-    pub(super) fn element_op(&self, key: ExprId, store: bool) -> Op {
+    pub(super) fn element_op(&self, key: ExprId, store: bool) -> VOp {
         match (self.ast.expr(key), store) {
-            (Expr::PrivateKey(_), true) => Op::SetPrivate,
-            (Expr::PrivateKey(_), false) => Op::GetPrivate,
-            (_, true) => Op::SetElem,
-            (_, false) => Op::GetElem,
+            (Expr::PrivateKey(_), true) => VOp::SetPrivate,
+            (Expr::PrivateKey(_), false) => VOp::GetPrivate,
+            (_, true) => VOp::SetElem,
+            (_, false) => VOp::GetElem,
         }
     }
 
     pub(super) fn class_init(&mut self, init: &ClassInit) -> CResult<()> {
-        self.compile_this();
+        self.compile_this()?;
         match *init {
             ClassInit::Brand(key) => {
                 self.private_key(key)?;
-                self.emit(Op::PushUndefined);
-                self.emit(Op::DefinePrivate);
+                self.emit(VOp::PushUndefined);
+                self.emit(VOp::DefinePrivate);
             }
             ClassInit::Field { key, computed, private, value, init_fn } => {
                 if private {
@@ -33,7 +33,7 @@ impl Compiler<'_> {
                 } else if let Some(binding) = computed {
                     self.load_ident(binding)?;
                 } else {
-                    self.emit(Op::PushKey(key));
+                    self.emit(VOp::PushKey(key));
                 }
                 let mut named = false;
                 if let Some(e) = value {
@@ -48,24 +48,24 @@ impl Compiler<'_> {
                         self.expr_named(e, key)?;
                     }
                 } else {
-                    self.emit(Op::PushUndefined);
+                    self.emit(VOp::PushUndefined);
                 }
                 if let Some(inits) = init_fn {
-                    self.compile_this();
+                    self.compile_this()?;
                     self.load_ident(inits)?;
-                    self.emit(Op::RunDecorInitializers);
+                    self.emit(VOp::RunDecorInitializers);
                 }
-                self.emit(if private { Op::DefinePrivate } else { Op::DefineField(named) });
+                self.emit(if private { VOp::DefinePrivate } else { VOp::DefineField(named) });
             }
             ClassInit::Method { key, saved, kind } => {
                 self.private_key(key)?;
                 self.load_ident(saved)?;
-                self.emit(Op::DefinePrivateAccessor(member_kind(kind)));
+                self.emit(VOp::DefinePrivateAccessor(member_kind(kind)));
             }
             ClassInit::Block(binding) => {
                 self.load_ident(binding)?;
-                self.emit(Op::Swap);
-                self.emit(Op::Call(0));
+                self.emit(VOp::Swap);
+                self.emit(VOp::Call(Some(0)));
             }
         }
         Ok(())
@@ -73,17 +73,35 @@ impl Compiler<'_> {
 
     pub(super) fn class(&mut self, id: ClassNodeId, name_hint: Option<Atom>) -> CResult<()> {
         let was_strict = self.f().strict;
-        let strict_start = self.f().ops.len() as u32;
+        let strict_start = self.ir_len();
         self.f().strict = true;
         let res = self.class_body(id, name_hint);
         self.f().strict = was_strict;
         if !was_strict {
-            let strict_end = self.f().ops.len() as u32;
+            let strict_end = self.ir_len();
             if strict_end > strict_start {
                 self.f().strict_ranges.push((strict_start, strict_end));
             }
         }
         res
+    }
+
+    fn declare_private_key(&mut self, name: Atom) -> CResult<()> {
+        let slot = self.declare(name, BindingKind::Const)?;
+        self.emit(VOp::NewPrivateKey(name));
+        self.save_local(slot);
+        self.chain.mark_initialized(name);
+        Ok(())
+    }
+
+    fn decorator_slots(&mut self, decorators: &[ExprId]) -> CResult<Vec<u16>> {
+        let mut slots = Vec::with_capacity(decorators.len());
+        for &decorator in decorators {
+            self.expr(decorator)?;
+            let slot = self.save_temp()?;
+            slots.push(slot);
+        }
+        Ok(slots)
     }
 
     fn class_body(&mut self, id: ClassNodeId, name_hint: Option<Atom>) -> CResult<()> {
@@ -92,26 +110,17 @@ impl Compiler<'_> {
         self.push_scope();
         let extra_inits = if has_decs {
             let slot = self.temp()?;
-            self.emit(Op::NewArray(0));
-            self.emit(Op::SetLocal(slot));
-            self.emit(Op::Pop);
+            self.emit(VOp::NewArray(0));
+            self.save_local(slot);
             Some(slot)
         } else {
             None
         };
-        let mut cls_dec_slots = Vec::with_capacity(node.decorators.len());
-        for &d in &node.decorators {
-            self.expr(d)?;
-            let slot = self.temp()?;
-            self.emit(Op::SetLocal(slot));
-            self.emit(Op::Pop);
-            cls_dec_slots.push(slot);
-        }
+        let cls_dec_slots = self.decorator_slots(&node.decorators)?;
         let inner = if let Some(name) = node.name {
             let slot = self.declare(name, BindingKind::Const)?;
-            self.emit(Op::PushHole);
-            self.emit(Op::SetLocal(slot));
-            self.emit(Op::Pop);
+            self.emit(VOp::PushHole);
+            self.save_local(slot);
             Some((name, slot))
         } else {
             None
@@ -120,58 +129,33 @@ impl Compiler<'_> {
             self.expr(sup)?;
         }
         for name in node.brands.into_iter().flatten() {
-            let slot = self.declare(name, BindingKind::Const)?;
-            self.emit(Op::NewPrivateKey(name));
-            self.emit(Op::SetLocal(slot));
-            self.emit(Op::Pop);
-            self.chain.mark_initialized(name);
+            self.declare_private_key(name)?;
         }
         for m in &node.members {
             if m.private && self.chain.declared_here(m.key).is_none() {
-                let slot = self.declare(m.key, BindingKind::Const)?;
-                self.emit(Op::NewPrivateKey(m.key));
-                self.emit(Op::SetLocal(slot));
-                self.emit(Op::Pop);
-                self.chain.mark_initialized(m.key);
+                self.declare_private_key(m.key)?;
             }
             if let Some(storage) = m.storage {
-                let slot = self.declare(storage, BindingKind::Const)?;
-                self.emit(Op::NewPrivateKey(storage));
-                self.emit(Op::SetLocal(slot));
-                self.emit(Op::Pop);
-                self.chain.mark_initialized(storage);
+                self.declare_private_key(storage)?;
             }
-            if let Some(key) = m.saved {
-                self.declare(key, BindingKind::Const)?;
-            }
-            if let Some(key) = m.saved_set {
-                self.declare(key, BindingKind::Const)?;
-            }
-            if let Some(key) = m.init_fn {
+            for key in [m.saved, m.saved_set, m.init_fn].into_iter().flatten() {
                 self.declare(key, BindingKind::Const)?;
             }
         }
         let name = node.name.or(name_hint);
         self.closure(node.ctor, name)?;
-        self.emit(Op::MakeClass(name.unwrap_or(Atom::EMPTY), node.superclass.is_some()));
+        self.emit(VOp::MakeClass(node.superclass.is_some()));
         for m in &node.members {
-            let mut m_dec_slots = Vec::with_capacity(m.decorators.len());
-            for &d in &m.decorators {
-                self.expr(d)?;
-                let slot = self.temp()?;
-                self.emit(Op::SetLocal(slot));
-                self.emit(Op::Pop);
-                m_dec_slots.push(slot);
-            }
+            let m_dec_slots = self.decorator_slots(&m.decorators)?;
             if m.is_static {
-                self.emit(Op::Swap);
+                self.emit(VOp::Swap);
             }
             let comp_slot = if let Some(k) = m.computed {
                 self.expr(k)?;
-                self.emit(Op::ToPropertyKey);
+                self.emit(VOp::ToPropertyKey);
                 if m.kind == MemberKind::Accessor || !m_dec_slots.is_empty() {
                     let s = self.temp()?;
-                    self.emit(Op::SetLocal(s));
+                    self.emit(VOp::SetLocal(s));
                     Some(s)
                 } else {
                     None
@@ -179,134 +163,93 @@ impl Compiler<'_> {
             } else {
                 None
             };
-            let push_dec_name = |c: &mut Self| {
-                if let Some(s) = comp_slot {
-                    c.emit(Op::GetLocal(s));
-                } else {
-                    c.emit(Op::PushKey(m.key));
+            let decorate = |c: &mut Self, kind: u8, inits: u16| {
+                let flags = kind | (u8::from(m.is_static) << 3) | (u8::from(m.private) << 4);
+                for &slot in m_dec_slots.iter().rev() {
+                    c.emit(VOp::GetLocal(slot));
+                    c.emit(match comp_slot {
+                        Some(s) => VOp::GetLocal(s),
+                        None => VOp::PushKey(m.key),
+                    });
+                    c.emit(VOp::GetLocal(inits));
+                    c.emit(VOp::ApplyDecorator(flags));
                 }
-            };
-            let dec_bits = |kind_code: u8| -> u8 {
-                kind_code | (u8::from(m.is_static) << 3) | (u8::from(m.private) << 4)
             };
             if m.kind == MemberKind::Accessor {
                 let getter = m.func.unwrap();
                 let setter = m.setter.unwrap();
                 if comp_slot.is_some() {
-                    self.emit(Op::Pop);
+                    self.emit(VOp::Pop);
                 }
-                if !m_dec_slots.is_empty() {
+                let decorated = if m_dec_slots.is_empty() {
+                    None
+                } else {
                     let inits_arr = self.temp()?;
-                    self.emit(Op::NewArray(0));
-                    self.emit(Op::SetLocal(inits_arr));
-                    self.emit(Op::Pop);
-                    self.emit(Op::NewObject);
+                    self.emit(VOp::NewArray(0));
+                    self.save_local(inits_arr);
+                    self.emit(VOp::NewObject);
                     self.closure(getter, None)?;
-                    self.emit_define_prop(Atom::GET, PropFlags::DEFAULT.0);
+                    self.emit_define_prop(Atom::GET);
                     self.closure(setter, None)?;
-                    self.emit_define_prop(Atom::SET, PropFlags::DEFAULT.0);
-                    for &slot in m_dec_slots.iter().rev() {
-                        self.emit(Op::GetLocal(slot));
-                        push_dec_name(self);
-                        self.emit(Op::GetLocal(inits_arr));
-                        self.emit(Op::ApplyDecorator(dec_bits(5)));
-                    }
-                    let res = self.temp()?;
-                    self.emit(Op::SetLocal(res));
-                    self.emit(Op::Pop);
+                    self.emit_define_prop(Atom::SET);
+                    decorate(self, 5, inits_arr);
+                    let res = self.save_temp()?;
                     if let Some(key) = m.init_fn {
-                        self.emit(Op::GetLocal(inits_arr));
+                        self.emit(VOp::GetLocal(inits_arr));
                         self.init_binding(key, VarKind::Const)?;
                     }
                     self.chain.free_temp(inits_arr);
-                    if let (Some(sg), Some(ss)) = (m.saved, m.saved_set) {
-                        self.emit(Op::GetLocal(res));
-                        self.emit(Op::GetProp(Atom::GET));
-                        self.emit(Op::SetHome);
-                        self.init_binding(sg, VarKind::Const)?;
-                        self.emit(Op::GetLocal(res));
-                        self.emit(Op::GetProp(Atom::SET));
-                        self.emit(Op::SetHome);
-                        self.init_binding(ss, VarKind::Const)?;
-                    } else if let Some(cs) = comp_slot {
-                        self.emit(Op::GetLocal(cs));
-                        self.emit(Op::GetLocal(res));
-                        self.emit(Op::GetProp(Atom::GET));
-                        self.emit(Op::DefineComputedMethod(1));
-                        self.emit(Op::GetLocal(cs));
-                        self.emit(Op::GetLocal(res));
-                        self.emit(Op::GetProp(Atom::SET));
-                        self.emit(Op::DefineComputedMethod(2));
-                    } else {
-                        self.emit(Op::GetLocal(res));
-                        self.emit(Op::GetProp(Atom::GET));
-                        self.emit(Op::DefineMethod(m.key, 1));
-                        self.emit(Op::GetLocal(res));
-                        self.emit(Op::GetProp(Atom::SET));
-                        self.emit(Op::DefineMethod(m.key, 2));
+                    Some(res)
+                };
+                let saved = m.saved.zip(m.saved_set);
+                for (field, method, kind) in [(Atom::GET, getter, 1), (Atom::SET, setter, 2)] {
+                    if let (None, Some(key)) = (saved, comp_slot) {
+                        self.emit(VOp::GetLocal(key));
                     }
+                    if let Some(res) = decorated {
+                        self.emit(VOp::GetLocal(res));
+                        self.emit(VOp::GetProp(field));
+                    } else {
+                        self.closure(method, None)?;
+                    }
+                    if let Some((get, set)) = saved {
+                        self.emit(VOp::SetHome);
+                        self.init_binding(if field == Atom::GET { get } else { set }, VarKind::Const)?;
+                    } else if comp_slot.is_some() {
+                        self.emit(VOp::DefineComputedMethod(kind));
+                    } else {
+                        self.emit(VOp::DefineMethod(m.key, kind));
+                    }
+                }
+                if let Some(res) = decorated {
                     self.chain.free_temp(res);
-                } else if let (Some(sg), Some(ss)) = (m.saved, m.saved_set) {
-                    self.closure(getter, None)?;
-                    self.emit(Op::SetHome);
-                    self.init_binding(sg, VarKind::Const)?;
-                    self.closure(setter, None)?;
-                    self.emit(Op::SetHome);
-                    self.init_binding(ss, VarKind::Const)?;
-                } else if let Some(cs) = comp_slot {
-                    self.emit(Op::GetLocal(cs));
-                    self.closure(getter, None)?;
-                    self.emit(Op::DefineComputedMethod(1));
-                    self.emit(Op::GetLocal(cs));
-                    self.closure(setter, None)?;
-                    self.emit(Op::DefineComputedMethod(2));
-                } else {
-                    self.closure(getter, None)?;
-                    self.emit(Op::DefineMethod(m.key, 1));
-                    self.closure(setter, None)?;
-                    self.emit(Op::DefineMethod(m.key, 2));
                 }
             } else if let Some(f) = m.func {
                 self.closure(f, None)?;
+                let kind = member_kind(m.kind);
                 if !m_dec_slots.is_empty() {
-                    let kind_code = match m.kind {
-                        MemberKind::Get => 2,
-                        MemberKind::Set => 3,
-                        _ => 1,
-                    };
-                    for &slot in m_dec_slots.iter().rev() {
-                        self.emit(Op::GetLocal(slot));
-                        push_dec_name(self);
-                        self.emit(Op::GetLocal(extra_inits.unwrap()));
-                        self.emit(Op::ApplyDecorator(dec_bits(kind_code)));
-                    }
-                }
-                if m.saved.is_some() {
-                    self.emit(Op::SetHome);
-                } else if m.computed.is_some() {
-                    self.emit(Op::DefineComputedMethod(member_kind(m.kind)));
-                } else {
-                    self.emit(Op::DefineMethod(m.key, member_kind(m.kind)));
+                    // Method, getter and setter follow the class in decorator kind order.
+                    decorate(self, kind + 1, extra_inits.unwrap());
                 }
                 if let Some(key) = m.saved {
+                    self.emit(VOp::SetHome);
                     self.init_binding(key, VarKind::Const)?;
+                } else if m.computed.is_some() {
+                    self.emit(VOp::DefineComputedMethod(kind));
+                } else {
+                    self.emit(VOp::DefineMethod(m.key, kind));
                 }
             } else {
                 if let Some(key) = m.saved {
                     self.init_binding(key, VarKind::Const)?;
                 }
                 if !m_dec_slots.is_empty() {
-                    self.emit(Op::NewArray(0));
-                    for &slot in m_dec_slots.iter().rev() {
-                        self.emit(Op::GetLocal(slot));
-                        push_dec_name(self);
-                        self.emit(Op::GetLocal(extra_inits.unwrap()));
-                        self.emit(Op::ApplyDecorator(dec_bits(4)));
-                    }
+                    self.emit(VOp::NewArray(0));
+                    decorate(self, 4, extra_inits.unwrap());
                     if let Some(key) = m.init_fn {
                         self.init_binding(key, VarKind::Const)?;
                     } else {
-                        self.emit(Op::Pop);
+                        self.emit(VOp::Pop);
                     }
                 }
             }
@@ -317,44 +260,44 @@ impl Compiler<'_> {
                 self.chain.free_temp(s);
             }
             if m.is_static {
-                self.emit(Op::Swap);
+                self.emit(VOp::Swap);
             }
         }
         if let Some(f) = node.initializers[0] {
             self.closure(f, None)?;
-            self.emit(Op::SetHome);
-            self.emit(Op::AttachFieldInit);
+            self.emit(VOp::SetHome);
+            self.emit(VOp::AttachFieldInit);
         }
-        self.emit(Op::Pop);
+        self.emit(VOp::Pop);
         if !cls_dec_slots.is_empty() {
             for &slot in cls_dec_slots.iter().rev() {
-                self.emit(Op::GetLocal(slot));
+                self.emit(VOp::GetLocal(slot));
                 if let Some(n) = name {
-                    self.emit(Op::PushKey(n));
+                    self.emit(VOp::PushKey(n));
                 } else {
-                    self.emit(Op::PushUndefined);
+                    self.emit(VOp::PushUndefined);
                 }
-                self.emit(Op::GetLocal(extra_inits.unwrap()));
-                self.emit(Op::ApplyDecorator(0));
+                self.emit(VOp::GetLocal(extra_inits.unwrap()));
+                self.emit(VOp::ApplyDecorator(0));
             }
         }
         if let Some((name, slot)) = inner {
-            self.emit(Op::SetLocal(slot));
+            self.emit(VOp::SetLocal(slot));
             self.chain.mark_initialized(name);
         }
         if let Some(f) = node.initializers[1] {
             self.closure(f, None)?;
-            self.emit(Op::SetHome);
-            self.emit(Op::Swap);
-            self.emit(Op::Call(0));
+            self.emit(VOp::SetHome);
+            self.emit(VOp::Swap);
+            self.emit(VOp::Call(Some(0)));
         }
         if let Some(inits) = extra_inits {
-            self.emit(Op::Dup);
-            self.emit(Op::PushUndefined);
-            self.emit(Op::Swap);
-            self.emit(Op::GetLocal(inits));
-            self.emit(Op::RunDecorInitializers);
-            self.emit(Op::Pop);
+            self.emit(VOp::Dup);
+            self.emit(VOp::PushUndefined);
+            self.emit(VOp::Swap);
+            self.emit(VOp::GetLocal(inits));
+            self.emit(VOp::RunDecorInitializers);
+            self.emit(VOp::Pop);
             self.chain.free_temp(inits);
         }
         for s in cls_dec_slots.into_iter().rev() {

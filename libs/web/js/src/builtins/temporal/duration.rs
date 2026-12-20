@@ -6,23 +6,44 @@ use super::iso::*;
 use super::options::*;
 use super::parse::*;
 use super::rounding::*;
-use super::{alloc_temporal, alloc_temporal_default, define_temporal_type, get_temporal, value_of_throw, TemporalObj, PROTO_DURATION};
+use super::{get_temporal, require_duration, value_of_throw, TemporalKind, TemporalObj};
 use crate::error::JsResult;
 use crate::value::{JsValue, ObjId};
 use crate::vm::{JsContext, Vm};
 
-const FIELD_NAMES: [&str; 10] = [
-    "days", "hours", "microseconds", "milliseconds", "minutes",
-    "months", "nanoseconds", "seconds", "weeks", "years",
+pub(crate) const UNIT_NAMES: [&str; 10] = [
+    "years", "months", "weeks", "days", "hours", "minutes", "seconds",
+    "milliseconds", "microseconds", "nanoseconds",
 ];
-// Maps alphabetical FIELD_NAMES index -> IsoDuration::fields() index [y,mo,w,d,h,min,s,ms,us,ns]
-const ALPHA_TO_FIELD: [usize; 10] = [3, 4, 8, 7, 5, 1, 9, 6, 2, 0];
 
-fn require_duration(cx: &mut JsContext<'_>, this: JsValue) -> JsResult<IsoDuration> {
-    match get_temporal(cx.vm, this) {
-        Some(TemporalObj::Duration(d)) => Ok(*d),
-        _ => Err(cx.vm.type_error("Incompatible Temporal.Duration receiver")),
+/// ToTemporalDuration, Duration.with and Intl.DurationFormat read in alphabetical order.
+/// Complete each coercion before asking the object for the next field.
+pub(crate) fn read_duration_fields(
+    cx: &mut JsContext<'_>,
+    bag: JsValue,
+    mut fields: [f64; 10],
+    coerce: impl Fn(&mut JsContext<'_>, &'static str, JsValue) -> JsResult<f64>,
+) -> JsResult<Option<IsoDuration>> {
+    use Unit::*;
+    let mut any = false;
+    for unit in [Day, Hour, Microsecond, Millisecond, Minute, Month, Nanosecond, Second, Week, Year] {
+        let name = UNIT_NAMES[unit as usize];
+        let value = cx.get_named(bag, name)?;
+        if !value.is_undefined() {
+            fields[unit as usize] = coerce(cx, name, value)?;
+            any = true;
+        }
     }
+    Ok(any.then(|| IsoDuration::from_fields(fields)))
+}
+
+fn duration_bag(cx: &mut JsContext<'_>, bag: JsValue, defaults: [f64; 10], empty: &str) -> JsResult<IsoDuration> {
+    let duration = read_duration_fields(cx, bag, defaults, |cx, _, v| to_int_if_integral(cx, v))?
+        .ok_or_else(|| cx.vm.type_error(empty))?;
+    if !duration.is_valid() {
+        return Err(cx.vm.range_error("Invalid Temporal.Duration"));
+    }
+    Ok(duration)
 }
 
 pub(crate) fn to_temporal_duration(cx: &mut JsContext<'_>, v: JsValue) -> JsResult<IsoDuration> {
@@ -36,30 +57,11 @@ pub(crate) fn to_temporal_duration(cx: &mut JsContext<'_>, v: JsValue) -> JsResu
     if !v.is_object() {
         return Err(cx.vm.type_error("Temporal.Duration expects a Duration, object, or ISO string"));
     }
-    let mut fields = [0.0f64; 10];
-    let mut any = false;
-    for (i, &name) in FIELD_NAMES.iter().enumerate() {
-        let fv = cx.get_named(v, name)?;
-        if !fv.is_undefined() {
-            any = true;
-            fields[ALPHA_TO_FIELD[i]] = to_int_if_integral(cx, fv)?;
-        }
-    }
-    if !any {
-        return Err(cx.vm.type_error("Duration property bag must have at least one duration field"));
-    }
-    let d = IsoDuration::from_fields(fields);
-    if !d.is_valid() {
-        return Err(cx.vm.range_error("Invalid Temporal.Duration"));
-    }
-    Ok(d)
+    duration_bag(cx, v, [0.0; 10], "Duration property bag must have at least one duration field")
 }
 
 fn ctor(cx: &mut JsContext<'_>, _: JsValue, args: &[JsValue]) -> JsResult<JsValue> {
-    let nt = cx.vm.native_new_target;
-    if nt.is_undefined() {
-        return Err(cx.vm.type_error("Temporal.Duration requires 'new'"));
-    }
+    let nt = TemporalKind::Duration.new_target(cx)?;
     let mut f = [0.0f64; 10];
     for i in 0..10 {
         let v = arg(args, i);
@@ -71,12 +73,12 @@ fn ctor(cx: &mut JsContext<'_>, _: JsValue, args: &[JsValue]) -> JsResult<JsValu
     if !d.is_valid() {
         return Err(cx.vm.range_error("Invalid Temporal.Duration"));
     }
-    alloc_temporal(cx, PROTO_DURATION, nt, TemporalObj::Duration(d))
+    TemporalObj::Duration(d).construct(cx, nt)
 }
 
 fn from(cx: &mut JsContext<'_>, _: JsValue, args: &[JsValue]) -> JsResult<JsValue> {
     let d = to_temporal_duration(cx, arg(args, 0))?;
-    Ok(alloc_temporal_default(cx.vm, PROTO_DURATION, TemporalObj::Duration(d)))
+    Ok(TemporalObj::Duration(d).alloc(cx.vm))
 }
 
 fn compare(cx: &mut JsContext<'_>, _: JsValue, args: &[JsValue]) -> JsResult<JsValue> {
@@ -84,50 +86,27 @@ fn compare(cx: &mut JsContext<'_>, _: JsValue, args: &[JsValue]) -> JsResult<JsV
     let d2 = to_temporal_duration(cx, arg(args, 1))?;
     let opts = get_options_obj(cx, arg(args, 2))?;
     let rel = get_relative_to(cx, opts)?;
-    if d1.fields() == d2.fields() {
+    if d1 == d2 {
         return Ok(JsValue::from_i32(0));
     }
-    let has_cal = d1.years != 0.0 || d1.months != 0.0 || d1.weeks != 0.0
-        || d2.years != 0.0 || d2.months != 0.0 || d2.weeks != 0.0;
+    let has_cal = d1.has_calendar_units() || d2.has_calendar_units();
     let has_days = d1.days != 0.0 || d2.days != 0.0;
-    let ord = match rel {
-        None => {
-            if has_cal {
-                return Err(cx.vm.range_error("relativeTo is required to compare calendar durations"));
-            }
-            let n1 = d1.day_time_ns_exact().ok_or_else(|| cx.vm.range_error("Duration out of range"))?;
-            let n2 = d2.day_time_ns_exact().ok_or_else(|| cx.vm.range_error("Duration out of range"))?;
-            n1.cmp(&n2)
-        }
-        Some(RelativeTo::Plain(date, cal)) => {
-            if !has_cal {
-                let n1 = d1.day_time_ns_exact().ok_or_else(|| cx.vm.range_error("Duration out of range"))?;
-                let n2 = d2.day_time_ns_exact().ok_or_else(|| cx.vm.range_error("Duration out of range"))?;
-                n1.cmp(&n2)
-            } else {
+    let mut endpoint = |d: IsoDuration| {
+        match rel {
+            None if has_cal => Err("relativeTo is required to compare calendar durations"),
+            Some(RelativeTo::Plain(date, cal)) if has_cal => {
                 let start = IsoDateTime { date, time: IsoTime::default() };
-                let e1 = add_cal_date_time(cal, start, d1, Overflow::Constrain).map_err(|e| cx.vm.range_error(e))?;
-                let e2 = add_cal_date_time(cal, start, d2, Overflow::Constrain).map_err(|e| cx.vm.range_error(e))?;
-                epoch_ns_from_dt(e1).cmp(&epoch_ns_from_dt(e2))
+                add_cal_date_time(cal, start, d, Overflow::Constrain).map(epoch_ns_from_dt)
             }
-        }
-        Some(RelativeTo::Zoned(zdt_ns, tz, cal)) => {
-            if !has_cal && !has_days {
-                let n1 = d1.time_ns_exact().ok_or_else(|| cx.vm.range_error("Duration out of range"))?;
-                let n2 = d2.time_ns_exact().ok_or_else(|| cx.vm.range_error("Duration out of range"))?;
-                n1.cmp(&n2)
-            } else {
-                let e1 = add_zdt_duration(zdt_ns, tz, cal, d1, Overflow::Constrain).map_err(|e| cx.vm.range_error(e))?;
-                let e2 = add_zdt_duration(zdt_ns, tz, cal, d2, Overflow::Constrain).map_err(|e| cx.vm.range_error(e))?;
-                e1.cmp(&e2)
+            Some(RelativeTo::Zoned(ns, tz, cal)) if has_cal || has_days => {
+                add_zdt_duration(ns, tz, cal, d, Overflow::Constrain)
             }
-        }
+            Some(RelativeTo::Zoned(..)) => d.time_ns_exact().ok_or("Duration out of range"),
+            _ => d.day_time_ns_exact().ok_or("Duration out of range"),
+        }.map_err(|e| cx.vm.range_error(e))
     };
-    Ok(JsValue::from_i32(match ord {
-        std::cmp::Ordering::Less => -1,
-        std::cmp::Ordering::Equal => 0,
-        std::cmp::Ordering::Greater => 1,
-    }))
+    let ord = endpoint(d1)?.cmp(&endpoint(d2)?);
+    Ok(JsValue::from_i32(ord as i32))
 }
 
 fn with_m(cx: &mut JsContext<'_>, this: JsValue, args: &[JsValue]) -> JsResult<JsValue> {
@@ -136,23 +115,8 @@ fn with_m(cx: &mut JsContext<'_>, this: JsValue, args: &[JsValue]) -> JsResult<J
     if !bag.is_object() {
         return Err(cx.vm.type_error("Duration.prototype.with requires an object"));
     }
-    let mut fields = d.fields();
-    let mut any = false;
-    for (i, &name) in FIELD_NAMES.iter().enumerate() {
-        let fv = cx.get_named(bag, name)?;
-        if !fv.is_undefined() {
-            any = true;
-            fields[ALPHA_TO_FIELD[i]] = to_int_if_integral(cx, fv)?;
-        }
-    }
-    if !any {
-        return Err(cx.vm.type_error("Duration.prototype.with requires at least one duration field"));
-    }
-    let out = IsoDuration::from_fields(fields);
-    if !out.is_valid() {
-        return Err(cx.vm.range_error("Invalid Temporal.Duration"));
-    }
-    Ok(alloc_temporal_default(cx.vm, PROTO_DURATION, TemporalObj::Duration(out)))
+    let out = duration_bag(cx, bag, d.fields(), "Duration.prototype.with requires at least one duration field")?;
+    Ok(TemporalObj::Duration(out).alloc(cx.vm))
 }
 
 fn add_sub(cx: &mut JsContext<'_>, this: JsValue, args: &[JsValue], negate: bool) -> JsResult<JsValue> {
@@ -161,9 +125,7 @@ fn add_sub(cx: &mut JsContext<'_>, this: JsValue, args: &[JsValue], negate: bool
     if negate {
         d2 = d2.negated();
     }
-    if d1.years != 0.0 || d1.months != 0.0 || d1.weeks != 0.0
-        || d2.years != 0.0 || d2.months != 0.0 || d2.weeks != 0.0
-    {
+    if d1.has_calendar_units() || d2.has_calendar_units() {
         return Err(cx.vm.range_error("Duration.prototype.add/subtract does not support calendar units"));
     }
     let lu = default_temporal_largest_unit(d1).min(default_temporal_largest_unit(d2));
@@ -173,11 +135,8 @@ fn add_sub(cx: &mut JsContext<'_>, this: JsValue, args: &[JsValue], negate: bool
     if sum.abs() >= MAX_TIME_DURATION_NS {
         return Err(cx.vm.range_error("Duration out of range"));
     }
-    let out = balance_time_duration(sum, lu);
-    if !out.is_valid() {
-        return Err(cx.vm.range_error("Duration out of range"));
-    }
-    Ok(alloc_temporal_default(cx.vm, PROTO_DURATION, TemporalObj::Duration(out)))
+    let out = checked_duration(balance_time_duration(sum, lu)).map_err(|e| cx.vm.range_error(e))?;
+    Ok(TemporalObj::Duration(out).alloc(cx.vm))
 }
 
 fn round(cx: &mut JsContext<'_>, this: JsValue, args: &[JsValue]) -> JsResult<JsValue> {
@@ -244,7 +203,7 @@ fn round(cx: &mut JsContext<'_>, this: JsValue, args: &[JsValue]) -> JsResult<Js
                 .map_err(|e| cx.vm.range_error(e))?
         }
     };
-    Ok(alloc_temporal_default(cx.vm, PROTO_DURATION, TemporalObj::Duration(out)))
+    Ok(TemporalObj::Duration(out).alloc(cx.vm))
 }
 
 fn total(cx: &mut JsContext<'_>, this: JsValue, args: &[JsValue]) -> JsResult<JsValue> {
@@ -271,7 +230,7 @@ fn total(cx: &mut JsContext<'_>, this: JsValue, args: &[JsValue]) -> JsResult<Js
 fn to_string_m(cx: &mut JsContext<'_>, this: JsValue, args: &[JsValue]) -> JsResult<JsValue> {
     let d = require_duration(cx, this)?;
     let opts = get_options_obj(cx, arg(args, 0))?;
-    let (prec, su, mode) = to_string_precision(cx, opts, false)?;
+    let (prec, mode) = to_string_precision(cx, opts, false)?;
     let mut out_d = d;
     if let Some(inc_ns) = precision_round_inc_ns(prec) {
         let time_ns = d.time_ns_exact().ok_or_else(|| cx.vm.range_error("Duration out of range"))?;
@@ -282,25 +241,14 @@ fn to_string_m(cx: &mut JsContext<'_>, this: JsValue, args: &[JsValue]) -> JsRes
             return Err(cx.vm.range_error("Duration out of range"));
         }
         let bal_largest = default_temporal_largest_unit(d).max(Unit::Day).min(Unit::Second);
-        let bal = if bal_largest == Unit::Day {
-            balance_time_duration(combined, Unit::Day)
-        } else {
-            balance_time_duration(rounded, bal_largest)
-        };
-        if bal_largest == Unit::Day {
-            out_d.days = bal.days;
-        }
-        out_d.hours = bal.hours;
-        out_d.minutes = bal.minutes;
-        out_d.seconds = bal.seconds;
-        out_d.milliseconds = bal.milliseconds;
-        out_d.microseconds = bal.microseconds;
-        out_d.nanoseconds = bal.nanoseconds;
-        if !out_d.is_valid() {
-            return Err(cx.vm.range_error("Duration out of range"));
-        }
+        let ns = if bal_largest == Unit::Day { combined } else { rounded };
+        out_d = checked_duration(IsoDuration {
+            years: d.years,
+            months: d.months,
+            weeks: d.weeks,
+            ..balance_time_duration(ns, bal_largest)
+        }).map_err(|e| cx.vm.range_error(e))?;
     }
-    let _ = su;
     let s = format_duration(out_d, prec);
     Ok(cx.vm.new_string(&s))
 }
@@ -316,34 +264,28 @@ fn get_field<const I: usize>(cx: &mut JsContext<'_>, this: JsValue, _: &[JsValue
 }
 
 pub(super) fn install(vm: &mut Vm, ns: ObjId) {
-    define_temporal_type(
+    TemporalKind::Duration.define(
         vm,
         ns,
-        PROTO_DURATION,
-        "Duration",
         0,
         ctor,
-        "Temporal.Duration",
         &[("from", 1, from), ("compare", 2, compare)],
         &[
             ("with", 1, with_m),
             ("negated", 0, |cx, t, _| {
                 let d = require_duration(cx, t)?;
-                Ok(alloc_temporal_default(cx.vm, PROTO_DURATION, TemporalObj::Duration(d.negated())))
+                Ok(TemporalObj::Duration(d.negated()).alloc(cx.vm))
             }),
             ("abs", 0, |cx, t, _| {
                 let d = require_duration(cx, t)?;
-                Ok(alloc_temporal_default(cx.vm, PROTO_DURATION, TemporalObj::Duration(d.abs())))
+                Ok(TemporalObj::Duration(d.abs()).alloc(cx.vm))
             }),
             ("add", 1, |cx, t, a| add_sub(cx, t, a, false)),
             ("subtract", 1, |cx, t, a| add_sub(cx, t, a, true)),
             ("round", 1, round),
             ("total", 1, total),
             ("toString", 0, to_string_m),
-            ("toLocaleString", 0, |cx, t, args| {
-                let d = require_duration(cx, t)?;
-                crate::builtins::intl::duration_format::duration_to_locale_string(cx, &d, args)
-            }),
+            ("toLocaleString", 0, |cx, t, args| TemporalKind::Duration.to_locale_string(cx, t, args)),
             ("toJSON", 0, to_json),
             ("valueOf", 0, value_of_throw),
         ],

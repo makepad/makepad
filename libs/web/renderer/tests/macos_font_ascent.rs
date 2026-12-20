@@ -19,7 +19,7 @@ fn register(vm: &mut ScriptVm) {
 
 fn spec(families: &[&str], size_px: f32, weight: u16, italic: bool) -> wt::FontSpec {
     wt::FontSpec {
-        families: families.iter().map(|&name| name.to_owned()).collect(),
+        families: wt::FontSpec::families_from_strs(families),
         size_px,
         weight,
         italic,

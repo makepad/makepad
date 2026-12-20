@@ -8,6 +8,9 @@
 //!   third (CTS `programmable,state_tracking`).
 //! - `texture_to_buffer_copy_honours_row_pitch_mips_and_padding`: `copyTextureToBuffer` lays rows
 //!   `bytesPerRow` apart, reads the mip it names and keeps the padding bytes.
+//! - `cleared_depth_and_stencil_copy_out_by_aspect`: a cleared depth or stencil aspect of
+//!   another mip and layer copies out as 16-bit or f32 depth, or stencil bytes (CTS `storeOp`,
+//!   `clear_value`).
 //! - `folded_abstract_constants_run_on_the_gpu`: the CTS's AbstractFloat / AbstractInt snippets
 //!   and a module `const` array, folded at compile time, store the right words.
 //! - `overrides_take_values_at_pipeline_creation`: a module whose overrides have no initializer
@@ -21,7 +24,7 @@ use makepad_hal::types::dialect as hal_dialect;
 use makepad_web_gpu_core::{HalGpuBackend, HalGpuDevice};
 use makepad_web_types::{
     GpuBufferDesc, GpuBufferId, GpuBufferUsage, GpuCommand, GpuComputePassCmd, GpuComputePipelineDesc, GpuDevice,
-    GpuColorAttachment, GpuColorTargetState, GpuCullMode, GpuError, GpuFrontFace, GpuIndexFormat, GpuLoadOp,
+    GpuColorAttachment, GpuColorTargetState, GpuCullMode, GpuDepthStencilAttachment, GpuError, GpuFrontFace, GpuIndexFormat, GpuLoadOp,
     GpuPrimitiveTopology, GpuRenderPassCmd, GpuRenderPipelineDesc, GpuRenderTarget, GpuResourceBinding, GpuStoreOp,
     GpuTexDataLayout, ReadbackTarget, GpuTextureAspect, GpuTextureCopyEndpoint, GpuTextureCopyOp,
     GpuTextureDesc, GpuTextureFormat, GpuTextureUsage, GpuTextureWriteDst, Web3dApi,
@@ -162,6 +165,58 @@ fn texture_to_buffer_copy_honours_row_pitch_mips_and_padding() {
     }
 }
 
+#[test]
+fn cleared_depth_and_stencil_copy_out_by_aspect() {
+    for (live, mut dev) in devices("https://cts-w3-depth-copy.example") {
+        let quarter = 0.25f32.to_le_bytes().to_vec();
+        // (format, depth clear, aspect, the bytes per texel the copy reads), from mip 1 of layer 1
+        for (format, depth, aspect, want) in [
+            (GpuTextureFormat::Depth16Unorm, 1.0, GpuTextureAspect::All, vec![0xFF, 0xFF]),
+            (GpuTextureFormat::Depth32Float, 0.25, GpuTextureAspect::DepthOnly, quarter.clone()),
+            (GpuTextureFormat::Stencil8, 0.0, GpuTextureAspect::All, vec![7]),
+            (GpuTextureFormat::Depth24PlusStencil8, 0.25, GpuTextureAspect::StencilOnly, vec![7]),
+            (GpuTextureFormat::Depth32FloatStencil8, 0.25, GpuTextureAspect::StencilOnly, vec![7]),
+            (GpuTextureFormat::Depth32FloatStencil8, 0.25, GpuTextureAspect::DepthOnly, quarter),
+        ] {
+            let usage = GpuTextureUsage::RENDER_ATTACHMENT.union(GpuTextureUsage::COPY_SRC);
+            let ds = dev
+                .create_texture(GpuTextureDesc { width: 4, height: 4, depth_or_array_layers: 2, mip_level_count: 2, format, usage, ..Default::default() })
+                .expect("create depth-stencil");
+            let (d, s) = (format.has_depth(), format.has_stencil());
+            dev.submit(&[GpuCommand::RenderPass {
+                label: None,
+                color_attachments: Vec::new(),
+                depth_stencil_attachment: Some(GpuDepthStencilAttachment {
+                    target: GpuRenderTarget::Texture { texture: ds, mip_level: 1, array_layer: 1 },
+                    depth_load_op: d.then_some(GpuLoadOp::Clear(depth)),
+                    depth_store_op: d.then_some(GpuStoreOp::Store),
+                    depth_read_only: false,
+                    stencil_load_op: s.then_some(GpuLoadOp::Clear(7)),
+                    stencil_store_op: s.then_some(GpuStoreOp::Store),
+                    stencil_read_only: false,
+                }),
+                commands: Vec::new(),
+            }])
+            .expect("clear pass");
+            let out = buffer(&mut dev, 512, 0xEE);
+            let copy = |dev: &mut HalGpuDevice, aspect| dev.copy_texture(GpuTextureCopyOp {
+                src: GpuTextureCopyEndpoint::Texture { texture: ds, mip_level: 1, origin: [0, 0, 1], aspect },
+                dst: GpuTextureCopyEndpoint::Buffer { buffer: out, offset: 0, bytes_per_row: Some(256), rows_per_image: None },
+                extent: [2, 2, 1],
+                linear_filter: false,
+            });
+            copy(&mut dev, aspect).unwrap_or_else(|e| panic!("copy {format:?} {aspect:?}: {e:?}"));
+            if live {
+                let got = dev.read_buffer(out, 0, 512).unwrap();
+                for y in 0..2 {
+                    let row = &got[y * 256..y * 256 + 2 * want.len()];
+                    assert_eq!(row, want.repeat(2), "{format:?} {aspect:?} row {y}");
+                }
+            }
+        }
+    }
+}
+
 /// The CTS's `abstractFloatSnippet` (3.75 = 0x400E0000_00000000), `abstractIntSnippet`
 /// (abs(i64::MIN) = 0x80000000_00000000), an AbstractInt comparison beyond 32 bits, and a module
 /// `const` array read by a loop.
@@ -267,6 +322,7 @@ fn bgra_target_reads_back_in_texel_order() {
         dev.submit(&[GpuCommand::RenderPass {
             label: None,
             color_attachments: vec![GpuColorAttachment {
+                view_format: None,
                 target: GpuRenderTarget::Texture { texture: tex, mip_level: 0, array_layer: 0 },
                 resolve_target: None,
                 load_op: GpuLoadOp::Clear([0.2, 0.4, 0.6, 0.8]),
@@ -317,11 +373,12 @@ fn first_instance_reaches_instance_index() {
                 cull_mode: GpuCullMode::None,
                 unclipped_depth: false,
                 depth_stencil: None,
-                color_targets: vec![GpuColorTargetState { format: GpuTextureFormat::Rgba8Unorm, ..GpuColorTargetState::default() }],
+                color_targets: vec![Some(GpuColorTargetState { format: GpuTextureFormat::Rgba8Unorm, ..GpuColorTargetState::default() })],
                 sample_count: 1,
                 sample_mask: u32::MAX,
                 alpha_to_coverage: false,
                 is_webgl: false,
+                depth_slots: 0,
                 label: None,
             })
             .expect("create render pipeline");
@@ -340,6 +397,7 @@ fn first_instance_reaches_instance_index() {
             dev.submit(&[GpuCommand::RenderPass {
                 label: None,
                 color_attachments: vec![GpuColorAttachment {
+                    view_format: None,
                     target: GpuRenderTarget::Texture { texture: tex, mip_level: 0, array_layer: 0 },
                     resolve_target: None,
                     load_op: GpuLoadOp::Clear([0.0; 4]),
@@ -359,4 +417,39 @@ fn first_instance_reaches_instance_index() {
             }
         }
     }
+}
+
+#[test]
+fn volume_copies_keep_slices_distinct_as_mip_depth_shrinks() {
+    let mut dev = HalGpuBackend::new().create_hal_device("https://volume.example", Web3dApi::WebGpu).unwrap();
+    let usage = GpuTextureUsage::COPY_SRC.union(GpuTextureUsage::COPY_DST);
+    let tex = dev.create_texture(GpuTextureDesc {
+        width: 2, height: 2, depth_or_array_layers: 8, mip_level_count: 4, usage,
+        dimension: makepad_web_types::GpuTextureDimension::D3, ..Default::default()
+    }).unwrap();
+    let aspect = GpuTextureAspect::All;
+    dev.write_texture(GpuTextureWriteDst { texture: tex, mip_level: 0, origin: [1, 0, 6], aspect },
+        &[25, 50, 75, 100], GpuTexDataLayout {
+            offset: 0, bytes_per_row: Some(4), rows_per_image: None, width: 1, height: 1,
+            depth_or_array_layers: 1, flip_y: false, premultiply_alpha: false,
+        }).unwrap();
+    let copy = |dst_slice| GpuTextureCopyOp {
+        src: GpuTextureCopyEndpoint::Texture { texture: tex, mip_level: 0, origin: [1, 0, 6], aspect },
+        dst: GpuTextureCopyEndpoint::Texture { texture: tex, mip_level: 2, origin: [0, 0, dst_slice], aspect },
+        extent: [1, 1, 1], linear_filter: false,
+    };
+    assert!(matches!(dev.copy_texture(copy(2)), Err(GpuError::Validation(_))));
+    dev.copy_texture(copy(1)).unwrap();
+    if matches!(dev.hal_dialect(), hal_dialect::MSL | hal_dialect::SPIRV) {
+        let target = |array_layer| ReadbackTarget::Texture { id: tex, mip_level: 2, array_layer };
+        assert_eq!(dev.readback_texture(target(0), [0, 0, 1, 1]).unwrap(), [0; 4]);
+        assert_eq!(dev.readback_texture(target(1), [0, 0, 1, 1]).unwrap(), [25, 50, 75, 100]);
+    }
+    if dev.hal_dialect() == hal_dialect::SPIRV {
+        dev.generate_mipmaps(tex).unwrap();
+        let target = |array_layer| ReadbackTarget::Texture { id: tex, mip_level: 1, array_layer };
+        assert_eq!(dev.readback_texture(target(0), [0, 0, 1, 1]).unwrap(), [0; 4]);
+        assert_eq!(dev.readback_texture(target(3), [0, 0, 1, 1]).unwrap(), [3, 6, 9, 13]);
+    }
+    dev.destroy_texture(tex);
 }

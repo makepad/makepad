@@ -65,6 +65,121 @@ fn msl(src: &str) -> String {
 }
 
 #[test]
+fn vector_aliases_fold_like_explicit_element_types() {
+    for n in 2..=4 {
+        for (suffix, elem) in [("i", "i32"), ("u", "u32"), ("f", "f32"), ("h", "f16")] {
+            let v = eval_consts(&format!("enable f16;
+                const a = vec{n}{suffix}(2);
+                const b = vec{n}<{elem}>(2);
+                const c = vec{n}{suffix}();"));
+            assert!(matches!(&v["a"], Ok(CVal::Vec(lanes)) if lanes.len() == n));
+            assert_eq!(v["a"], v["b"]);
+            assert!(matches!(&v["c"], Ok(CVal::Vec(lanes)) if lanes.len() == n));
+        }
+    }
+}
+
+#[test]
+fn const_vectors_broadcast_and_matrices_keep_column_order() {
+    use CVal::{F32, Mat, U32, Vec as Vector};
+    let values = eval_consts(r#"
+        const m = mat2x3f(1, 2, 3, 4, 5, 6) * mat2x2f(1, -2, 3, 1);
+        const row = vec3f(1, 2, 3) * m;
+        const scaled = mix(fract(vec3f(-1.25, 1.5, 2.25)), vec3f(0), 0.5f);
+        const fused = fma(vec2f(2, 3), vec2f(7, 8), vec2f(1, -1));
+        const bits = (vec2u(8, 31) >> vec2u(2, 1)) ^ vec2u(1);
+        const same = all(vec2(true, true)) && !any(vec2(false, false));
+        const zero = sign(-0.0f);
+        const invalid = pow(-2.0, 0.5);
+    "#);
+    assert_eq!(values["m"], Ok(Mat(vec![
+        Vector(vec![F32(-7.0), F32(-8.0), F32(-9.0)]),
+        Vector(vec![F32(7.0), F32(11.0), F32(15.0)]),
+    ])));
+    assert_eq!(values["row"], Ok(Vector(vec![F32(-50.0), F32(74.0)])));
+    assert_eq!(values["scaled"], Ok(Vector(vec![F32(0.375), F32(0.25), F32(0.125)])));
+    assert_eq!(values["fused"], Ok(Vector(vec![F32(15.0), F32(23.0)])));
+    assert_eq!(values["bits"], Ok(Vector(vec![U32(3), U32(14)])));
+    assert_eq!(values["same"], Ok(CVal::Bool(true)));
+    assert!(matches!(values["zero"], Ok(F32(v)) if v.to_bits() == 0));
+    assert!(is_error(&values["invalid"]));
+}
+
+#[test]
+fn packed_integer_bytes_and_dots() {
+    let v = eval_consts(r#"
+        requires packed_4x8_integer_dot_product;
+        const x = pack4xI8(vec4i(-129, -1, 0, 384));
+        const y = pack4xI8Clamp(vec4(-129, -1, 0, 384));
+        const z = pack4xU8Clamp(vec4u(1, 5, 256, 511));
+        const w = pack4xU8(vec4u(1, 5, 256, 511));
+        const i = unpack4xI8(x);
+        const u = unpack4xU8(y);
+        const s = dot4I8Packed(x, 0x02030405);
+        const t = dot4U8Packed(x, 0x02030405u);
+    "#);
+    assert_eq!(v["x"], Ok(CVal::U32(0x8000_ff7f)));
+    assert_eq!(v["y"], Ok(CVal::U32(0x7f00_ff80)));
+    assert_eq!(v["z"], Ok(CVal::U32(0xffff_0501)));
+    assert_eq!(v["w"], Ok(CVal::U32(0xff00_0501)));
+    assert_eq!(v["i"], Ok(CVal::Vec([127, -1, 0, -128].map(CVal::I32).to_vec())));
+    assert_eq!(v["u"], Ok(CVal::Vec([128, 255, 0, 127].map(CVal::U32).to_vec())));
+    assert_eq!(v["s"], Ok(CVal::I32(375)));
+    assert_eq!(v["t"], Ok(CVal::U32(1911)));
+
+    let src = r#"
+        @group(0) @binding(0) var<storage, read_write> b: array<u32>;
+        @compute @workgroup_size(1) fn main() {
+            let i = unpack4xI8(b[0]);
+            let u = unpack4xU8(b[1]);
+            b[2] = pack4xI8Clamp(i + vec4i(20));
+            b[3] = pack4xU8Clamp(u + vec4u(10));
+            b[4] = bitcast<u32>(dot4I8Packed(pack4xI8(i), b[1]));
+            b[5] = dot4U8Packed(b[0], pack4xU8(u));
+        }
+    "#;
+    for dialect in [ShaderTargetDialect::Msl, ShaderTargetDialect::SpirV, ShaderTargetDialect::Hlsl] {
+        compile_wgsl_module(src, Some("main"), &[], dialect, &LIMITS).expect("integer byte operations");
+    }
+}
+
+#[test]
+fn packed_integer_signature_and_requires_validation() {
+    for src in [
+        "requires unknown;",
+        "requires ;",
+        "const x = 1; requires packed_4x8_integer_dot_product;",
+        "const x = dot4U8Packed(1u);",
+        "const x = dot4I8Packed(1i, 1u);",
+        "const x = pack4xI8(vec4u());",
+        "const x = pack4xU8Clamp(vec3u(0));",
+        "const x = unpack4xI8(-1);",
+        "enable f16; const x = unpack4xI8(1.0h);",
+        "enable f16; const x = unpack4xU8(f16(1));",
+        "const x: vec4i = unpack4xU8(0);",
+        "@compute @workgroup_size(1) fn main() { unpack4xU8(0); }",
+        "@compute @workgroup_size(1) fn main() { var x = 1i; _ = dot4I8Packed(1u, x); }",
+    ] {
+        assert!(module_error(src).contains("ShaderCompile"), "{src}");
+    }
+}
+
+#[test]
+fn unpack_override_initializer_infers_the_private_vector_type() {
+    use makepad_shader::shader_ir::IrScalar;
+    use makepad_web_gpu_shader::wgsl_check::check_wgsl_module;
+    for (name, scalar) in [("unpack4xU8", IrScalar::U32), ("unpack4xI8", IrScalar::I32)] {
+        let src = format!("override value: u32; var<private> data = {name}(value);
+            @compute @workgroup_size(1) fn main() {{ _ = data; }}");
+        let ast = parse_wgsl(&lex_wgsl(&src).unwrap(), &LIMITS).unwrap();
+        let overrides = [("value".to_string(), u32::MAX as f64)];
+        let checked = check_wgsl_module(ast, &overrides, &LIMITS).unwrap();
+        assert_eq!(checked.globals[0].ty, WgslType::Vec(4, scalar));
+        compile_wgsl_module(&src, Some("main"), &overrides, ShaderTargetDialect::Msl, &LIMITS).unwrap();
+    }
+}
+
+#[test]
 fn wgsl_const_eval_abstract_numbers() {
     let v = eval_consts(
         r#"
@@ -92,11 +207,11 @@ fn wgsl_const_eval_abstract_numbers() {
     let get = |n: &str| v.get(n).cloned().unwrap_or_else(|| panic!("no const {n}")).ok();
     assert_eq!(
         get("frx"),
-        Some(CVal::Struct(vec![("fract", CVal::AFloat(0.75)), ("exp", CVal::AInt(1))])),
+        Some(CVal::Result(vec![("fract", CVal::AFloat(0.75)), ("exp", CVal::AInt(1))])),
         "frexp(1.5) = 0.75 * 2^1"
     );
     match get("sub") {
-        Some(CVal::Struct(f)) => match (&f[0].1, &f[1].1) {
+        Some(CVal::Result(f)) => match (&f[0].1, &f[1].1) {
             (CVal::AFloat(fr), CVal::AInt(e)) => {
                 assert!((0.5..1.0).contains(fr), "subnormal frexp fract {fr} in [0.5, 1)");
                 assert_eq!(ldexp_f64(*fr, *e), 3.0e-310, "subnormal frexp round-trips");
@@ -204,13 +319,16 @@ fn wgsl_const_eval_errors_bounds_and_shapes() {
     let v = eval_consts(
         r#"
         const ai_overflow = 9223372036854775807 + 1;
-        const ai_neg_overflow = -(-9223372036854775807 - 1);
+        const ai_min = -(-9223372036854775807 - 1);
         const div0 = 1 / 0;
         const imin = -2147483647i - 1i;
         const idiv = imin / -1i;
         const shift_far = 1u << 32u;
         const shift_lose = 0x80000000u << 1u;
         const shift_sign = 1i << 31u;
+        const ai_shl_zero = 0 << 65u;
+        const ai_shl_lose = 1 << 64u;
+        const ai_shr_far = -8 >> 100u;
         const ld_big = ldexp(1.0, 1025);
         const ld_zero = ldexp(0.0, 1025);
         const ld_f32 = ldexp(0.0f, 129);
@@ -237,7 +355,7 @@ fn wgsl_const_eval_errors_bounds_and_shapes() {
         "#,
     );
     for name in [
-        "ai_overflow", "ai_neg_overflow", "div0", "idiv", "shift_far", "shift_lose", "shift_sign", "ld_big", "ld_zero",
+        "ai_overflow", "div0", "idiv", "shift_far", "shift_lose", "shift_sign", "ai_shl_lose", "ld_big", "ld_zero",
         "ld_f32", "f32_inf", "sqrt_neg", "oob", "bc_neg", "a5",
     ] {
         assert!(is_error(&v[name]), "{name} is a shader-creation error, got {:?}", v[name]);
@@ -248,6 +366,9 @@ fn wgsl_const_eval_errors_bounds_and_shapes() {
     let get = |n: &str| v[n].clone().ok();
     assert_eq!(get("ld_tiny"), Some(CVal::AFloat(0.0)), "a huge negative ldexp exponent is zero, at once");
     assert_eq!(get("wrap_u"), Some(CVal::U32(u32::MAX)), "concrete u32 arithmetic wraps");
+    assert_eq!(get("ai_min"), Some(CVal::AInt(i64::MIN)), "the smallest AbstractInt is its own negation");
+    assert_eq!(get("ai_shl_zero"), Some(CVal::AInt(0)), "an AbstractInt zero shifts left by any amount");
+    assert_eq!(get("ai_shr_far"), Some(CVal::AInt(-1)), "an AbstractInt shifted right past 64 bits keeps its sign");
     assert_eq!(get("f32_sat"), Some(CVal::U32(4_294_967_040)), "f32 to u32 saturates to the largest f32 below 2^32");
     assert_eq!(get("i32_sat"), Some(CVal::I32(2_147_483_520)), "f32 to i32 saturates to the largest f32 below 2^31");
     assert_eq!(get("af_exact"), Some(CVal::U32(u32::MAX)), "AbstractFloat to u32 converts exactly");
@@ -262,6 +383,21 @@ fn wgsl_const_eval_errors_bounds_and_shapes() {
     assert_eq!(ldexp_f64(1.0, -1022), f64::MIN_POSITIVE, "the smallest normal is exact");
     assert_eq!(ldexp_f64(-1.0, 1024), f64::NEG_INFINITY, "past the f64 range is an infinity");
     assert_eq!(ldexp_f64(1.0, i64::MAX), f64::INFINITY, "a huge exponent is an infinity, at once");
+}
+
+#[test]
+fn struct_constants_fold_by_member() {
+    let text = msl("struct Size { w: u32, h: vec2u } struct Grid { size: Size, scale: f32 } alias G = Grid;
+        const GRID = G(Size(3, vec2u(5, 7)), 0.5); const SIDE = GRID.size.h.y * Size(2, vec2u()).w;
+        @group(0) @binding(0) var<storage, read_write> out: array<u32>; var<workgroup> shared_: array<u32, SIDE>;
+        @group(0) @binding(1) var<storage, read_write> grids: array<Grid>;
+        @compute @workgroup_size(1) fn main() {
+            const local = Size(GRID.size.w + 8, GRID.size.h); const pair = array(local, GRID.size);
+            out[0] = pair[0].w; out[1] = pair[out[2]].w + shared_[out[4]];
+            grids[0] = GRID; var copy = local; copy.w += out[3]; grids[1].size = copy;
+        }");
+    for value in ["11u", "[14]", "0.5"] { assert!(text.contains(value), "no {value} in {text}"); }
+    assert!(module_error("struct S { i: i32 } @compute @workgroup_size(1) fn main() { _ = vec2f()[S(2).i]; }").contains("out of bounds"));
 }
 
 #[test]

@@ -181,6 +181,7 @@ impl Streams {
         }
         Ok(())
     }
+    pub fn has_pending(&self) -> bool { !self.active.is_empty() }
     pub fn next_frame(&mut self) -> Option<Frame> {
         let count = self.active.len();
         for _ in 0..count {
@@ -227,7 +228,7 @@ impl Streams {
         &mut self,
         id: u64,
         offset: u64,
-        data: &[u8],
+        data: Vec<u8>,
         fin: bool,
         reset: Option<u64>,
     ) -> Result<Option<Event>> {
@@ -256,8 +257,15 @@ impl Streams {
             s.rx.parts.clear();
             Some(Event::Reset { id, code })
         } else {
-            s.rx.insert(offset, data)?;
-            let data = s.rx.drain();
+            // The common case is already contiguous. Pass the decoded
+            // STREAM allocation on without going through the gap map.
+            let data = if offset == s.rx.read && s.rx.parts.is_empty() {
+                s.rx.read = end;
+                data
+            } else {
+                s.rx.insert(offset, &data)?;
+                s.rx.drain()
+            };
             let fin = s.end == Some(s.rx.read);
             s.delivered = fin;
             (fin || !data.is_empty()).then_some(Event::Stream { id, data, fin })

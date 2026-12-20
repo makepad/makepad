@@ -7,5 +7,9 @@ description = "Optional Relax native execution for Makepad JavaScript"
 
 [dependencies]
 makepad-js = { path = "../js" }
+makepad-stack-budget = { path = "../../stack_budget", version = "0.1.0" }
 relax-backend = { workspace = true }
 relax-session = { workspace = true }
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(relax)"] }

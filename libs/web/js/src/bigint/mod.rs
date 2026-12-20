@@ -90,7 +90,7 @@ fn shr_mag(mag: &[u32], n: u64) -> Vec<u32> {
 }
 
 impl JsBigInt {
-    fn from_parts(neg: bool, mut mag: Vec<u32>) -> Self {
+    pub(crate) fn from_parts(neg: bool, mut mag: Vec<u32>) -> Self {
         trim(&mut mag);
         JsBigInt { neg: neg && !mag.is_empty(), mag }
     }
@@ -212,6 +212,11 @@ impl JsBigInt {
     /// Limbs in the magnitude: the `n` of the cost formulas.
     pub fn limbs(&self) -> usize {
         self.mag.len()
+    }
+
+    /// The magnitude, least significant limb first (`from_parts` inverts it).
+    pub(crate) fn magnitude(&self) -> &[u32] {
+        &self.mag
     }
 
     pub fn neg(&self) -> Self {

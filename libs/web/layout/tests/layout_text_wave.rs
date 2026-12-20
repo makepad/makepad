@@ -94,7 +94,7 @@ fn text_overflow_protects_the_first_visual_cluster_and_its_inline_box() {
         inherited.direction = direction;
         inherited.white_space = WhiteSpace::NoWrap;
         root.box_style.overflow_x = Overflow::Hidden;
-        root.box_style.text_overflow = TextOverflow::Ellipsis;
+        root.box_style.misc_mut().text_overflow = TextOverflow::Ellipsis;
         let mut span = root.clone();
         span.box_style.display = Display::Inline;
         let tree = layout(root.clone(), vec![LayoutInputNode::element(2, "span", span,
@@ -156,12 +156,12 @@ fn bidi_assigns_asymmetric_edges_once_in_visual_order() {
 #[test]
 fn clamped_transformed_float_keeps_its_transform_reference_box() {
     let mut root = block();
-    root.box_style.std_line_clamp = Some(LineClamp { lines: Some(1), ellipsis: Some("…".into()) });
+    root.box_style.misc_mut().std_line_clamp = Some(LineClamp { lines: Some(1), ellipsis: Some("…".into()) });
     let mut float = block();
     float.box_style.float = Float::Left;
     float.box_style.width = LengthOrAuto::px(10.0);
     float.box_style.height = LengthOrAuto::px(50.0);
-    float.box_style.transform.push(TransformOp::Rotate(0.5));
+    float.box_style.fx_mut().transform.push(TransformOp::Rotate(0.5));
     let tree = layout(root, vec![
         LayoutInputNode::element(2, "div", float, vec![]),
         LayoutInputNode::text(3, "one two three"),
@@ -174,7 +174,7 @@ fn clamped_transformed_float_keeps_its_transform_reference_box() {
 #[test]
 fn nested_flow_root_lines_do_not_consume_the_outer_clamp() {
     let mut root = block();
-    root.box_style.std_line_clamp = Some(LineClamp { lines: Some(1), ellipsis: Some("…".into()) });
+    root.box_style.misc_mut().std_line_clamp = Some(LineClamp { lines: Some(1), ellipsis: Some("…".into()) });
     let mut nested = block();
     nested.box_style.display = Display::ListItem;
     nested.box_style.ext.get_or_insert_with(Default::default).display_css = Some("flow-root list-item");
@@ -194,13 +194,13 @@ fn block_ellipsis_uses_whole_typographic_units_in_each_direction() {
     for (text, kept) in [("ae\u{301}cd", "a"), ("אב\u{5bc}גד", "א")] {
         let mut root = block();
         Arc::make_mut(&mut root.inherited).word_break = WordBreak::BreakAll;
-        root.box_style.std_line_clamp = Some(LineClamp { lines: Some(1), ellipsis: Some("…".into()) });
+        root.box_style.misc_mut().std_line_clamp = Some(LineClamp { lines: Some(1), ellipsis: Some("…".into()) });
         let tree = layout(root, vec![LayoutInputNode::text(2, text)], 18.0);
         assert_eq!(lines(&tree), [format!("{kept}…")], "a partial grapheme cannot fit before the ellipsis");
     }
     let mut root = block();
     Arc::make_mut(&mut root.inherited).white_space = WhiteSpace::BreakSpaces;
-    root.box_style.std_line_clamp = Some(LineClamp { lines: Some(1), ellipsis: Some("…".into()) });
+    root.box_style.misc_mut().std_line_clamp = Some(LineClamp { lines: Some(1), ellipsis: Some("…".into()) });
     let tree = layout(root, vec![LayoutInputNode::text(2, "ab   cd")], 30.0);
     assert_eq!(lines(&tree), ["ab  …"], "each fitting preserved space stays before the block ellipsis");
 }

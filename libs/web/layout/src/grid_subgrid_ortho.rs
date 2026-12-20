@@ -38,9 +38,9 @@ pub(crate) fn project_subgrid_axis(
     let s = &child.style.box_style;
     // Only the keyword normal inherits the parent gutter.
     let (gap, inherited_gap) = if child_axis == 0 {
-        (&s.column_gap, s.column_gap_is_normal())
+        (&s.limits.column_gap, s.column_gap_is_normal())
     } else {
-        (&s.row_gap, s.row_gap_is_normal())
+        (&s.limits.row_gap, s.row_gap_is_normal())
     };
     let half_gap_delta = if inherited_gap { 0.0 }
         else { (gap.resolve(0.0).max(0.0) - parent.gaps[parent_axis]) * 0.5 };

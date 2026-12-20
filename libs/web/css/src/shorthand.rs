@@ -5,35 +5,71 @@ use crate::parser::Declaration;
 use crate::style::*;
 use crate::tokenizer::{block_end, Token};
 use crate::values::*;
-use makepad_web_types::{Color, EdgeSizes};
+use makepad_web_types::{BorderStyle, Color};
 use std::sync::{Arc, OnceLock};
 
 pub(crate) use crate::bg_parse::{
-    expand_background, parse_background_boxes, parse_background_axis, parse_background_repeats,
+    parse_background_boxes, parse_background_axis, parse_background_repeats,
     parse_background_sizes, parse_box_shadow,
 };
 
-pub(crate) use crate::shorthand_box::{expand, expand_border_logical};
+pub(crate) use crate::shorthand_box::{expand, expand_border};
 
 pub(crate) type Longhand = (PropId, Vec<Token>);
+
+/// One to four values in margin order. Reuse each supplied value and clone
+/// only the omitted sides (right from top, bottom from top, left from right).
+pub(crate) fn expand_quad<T: Clone>(values: impl IntoIterator<Item = T>) -> Option<[T; 4]> {
+    let mut values = values.into_iter().fuse();
+    let top = values.next()?;
+    let right = values.next().unwrap_or_else(|| top.clone());
+    let bottom = values.next().unwrap_or_else(|| top.clone());
+    let left = values.next().unwrap_or_else(|| right.clone());
+    values.next().is_none().then_some([top, right, bottom, left])
+}
 
 pub(crate) fn ident_tok(s: &str) -> Vec<Token> {
     vec![Token::Ident(s.to_string())]
 }
 
+/// Tokenize a canonical space-separated sequence of CSS keywords.
+pub(crate) fn keyword_tokens(s: &str) -> Vec<Token> {
+    if !s.contains(' ') { return ident_tok(s); }
+    let mut out = Vec::new();
+    for (i, part) in s.split(' ').enumerate() {
+        if i > 0 {
+            out.push(Token::Whitespace);
+        }
+        out.push(Token::Ident(part.to_owned()));
+    }
+    out
+}
+
+pub(crate) fn is_css_wide(word: &str) -> bool {
+    crate::prepared_fast::CssWideKeyword::from_word(word).is_some()
+}
+
 pub(crate) fn is_css_wide_tokens(v: &[Token]) -> bool {
-    comp_ident(v).is_some_and(|w| {
-        ["inherit", "initial", "unset", "revert", "revert-layer", "revert-rule"]
-            .iter()
-            .any(|k| w.eq_ignore_ascii_case(k))
-    })
+    comp_ident(v).is_some_and(is_css_wide)
+}
+
+/// Return the canonical spelling from the grammar without allocating a lowercase copy.
+pub(crate) fn keyword_in<'a>(c: &[Token], words: &[&'a str]) -> Option<&'a str> {
+    let name = comp_ident(c)?;
+    words.iter().copied().find(|word| name.eq_ignore_ascii_case(word))
 }
 
 pub(crate) fn ident_in(c: &[Token], words: &[&str]) -> bool {
-    comp_ident(c).is_some_and(|w| words.iter().any(|k| w.eq_ignore_ascii_case(k)))
+    keyword_in(c, words).is_some()
 }
 
-pub(crate) use crate::counters::list_style_type;
+/// Two required keywords in either order (CSS `&&`).
+pub(crate) fn keyword_pair(c: &[&[Token]], first: &str, second: &str) -> bool {
+    let [a, b] = c else { return false };
+    let (Some(a), Some(b)) = (comp_ident(a), comp_ident(b)) else { return false };
+    (a.eq_ignore_ascii_case(first) && b.eq_ignore_ascii_case(second))
+        || (a.eq_ignore_ascii_case(second) && b.eq_ignore_ascii_case(first))
+}
 
 /// The value when it is exactly one component.
 pub(crate) fn single(v: &[Token]) -> Option<&[Token]> {
@@ -58,72 +94,72 @@ pub(crate) fn parse_lp(v: &[Token], ctx: &LengthCtx) -> Option<LengthPercentage>
 /// a length, or an intrinsic keyword (`content` only for `flex-basis`).
 pub(crate) fn parse_size(id: PropId, v: &[Token], ctx: &LengthCtx) -> Option<LengthOrAuto> {
     let c = single(v)?;
-    let max = matches!(id, PropId::MaxWidth | PropId::MaxHeight);
-    let word = comp_ident(c).map(str::to_ascii_lowercase);
-    match word.as_deref() {
-        Some("auto") if !max => return Some(LengthOrAuto::Auto),
-        Some("none") if max => return Some(LengthOrAuto::Auto),
-        Some("stretch" | "-webkit-fill-available") => return Some(LengthOrAuto::Stretch(None)),
-        Some("min-content") => return Some(LengthOrAuto::MinContent),
-        Some("max-content") => return Some(LengthOrAuto::MaxContent),
-        Some("fit-content") => return Some(LengthOrAuto::FitContent(None)),
-        Some("content") if id == PropId::FlexBasis => return Some(LengthOrAuto::Content),
-        Some(_) => return None,
-        None => {}
+    if let Some(word) = comp_ident(c) {
+        return crate::prepared_fast::size_keyword(id, word);
     }
-    if let Some((_, args)) = comp_function(c).filter(|(n, _)| n.eq_ignore_ascii_case("stretch")) {
-        return parse_lp(trim(args), ctx).filter(|l| !matches!(l, LengthPercentage::Px(n) | LengthPercentage::Percent(n) if *n < 0.0)).map(|l| LengthOrAuto::Stretch(Some(l)));
-    }
-    if let Some((name, args)) = comp_function(c).filter(|(n, _)| n.eq_ignore_ascii_case("fit-content")) {
-        let limit = parse_lp(trim(args), ctx).filter(|l| !matches!(l, LengthPercentage::Px(n) | LengthPercentage::Percent(n) if *n < 0.0));
-        return limit.filter(|_| !name.is_empty()).map(|l| LengthOrAuto::FitContent(Some(l)));
+    if let Some((name, args)) = comp_function(c) {
+        let stretch = name.eq_ignore_ascii_case("stretch");
+        if stretch || name.eq_ignore_ascii_case("fit-content") {
+            let limit = parse_lp(trim(args), ctx)?;
+            if matches!(limit, LengthPercentage::Px(n) | LengthPercentage::Percent(n) if n < 0.0) {
+                return None;
+            }
+            return Some(if stretch { LengthOrAuto::Stretch(Some(limit)) } else { LengthOrAuto::FitContent(Some(limit)) });
+        }
     }
     parse_length_percentage(c, ctx).map(LengthOrAuto::Length)
 }
 
-pub(crate) fn parse_font_family(v: &[Token]) -> Option<Vec<String>> {
-    let mut out = Vec::new();
-    for part in split_commas(v) {
+pub(crate) fn parse_font_family(v: &[Token]) -> Option<makepad_web_types::text::FontFamilies> {
+    let mut out: Vec<Arc<str>> = Vec::new();
+    for part in comma_items(v) {
         let part = trim(part);
         if let [Token::String(name)] = part {
-            out.push(name.clone());
+            out.push(crate::font_face::quoted_family(name));
             continue;
         }
+        // A name of one identifier excludes the CSS-wide keywords and `default`; each word of a
+        // longer name may be any identifier (CSS Fonts 4 §3.1.1).
+        let words: Vec<&Token> = part.iter().filter(|t| **t != Token::Whitespace).collect();
         let mut name = String::new();
-        for token in part.iter().filter(|t| **t != Token::Whitespace) {
-            let word = crate::effects::custom_ident(std::slice::from_ref(token), &[])?;
+        for token in &words {
+            let word = match token {
+                Token::Ident(w) if words.len() > 1 => w.as_str(),
+                _ => crate::effects::custom_ident(std::slice::from_ref(*token), &[])?,
+            };
             if !name.is_empty() {
                 name.push(' ');
             }
             name.push_str(word);
         }
-        if name.is_empty() {
+        if name.is_empty() || words.len() > 1 && words.iter().all(|t| matches!(t, Token::Ident(w) if crate::fonts_props::is_generic(w))) {
             return None;
         }
-        out.push(name);
+        out.push(Arc::from(name));
     }
-    Some(out)
+    Some(out.into())
 }
 
-fn edge(e: &EdgeSizes, i: usize) -> f32 {
-    match i {
-        0 => e.top,
-        1 => e.right,
-        2 => e.bottom,
-        _ => e.left,
-    }
-}
-
-pub(crate) fn edge_mut(e: &mut EdgeSizes, i: usize) -> &mut f32 {
-    match i {
-        0 => &mut e.top,
-        1 => &mut e.right,
-        2 => &mut e.bottom,
-        _ => &mut e.left,
-    }
+/// `font-size: math` (MathML Core): the inherited size scaled by the script level change,
+/// by 0.71 a level as for a font without a `MATH` table.
+fn math_font_size(own: &crate::style::InheritedStyle, parent: &crate::style::InheritedStyle) -> f32 {
+    let depth = |i: &crate::style::InheritedStyle| i.ext.as_ref().and_then(|e| e.extra(PropId::MathDepth))
+        .and_then(|d| d.parse::<i32>().ok()).unwrap_or(0);
+    let levels = depth(own).saturating_sub(depth(parent));
+    (parent.font_size * 0.71f32.powi(levels)).min(f32::MAX)
 }
 
 macro_rules! set_inh {
+    ($self:ident, ext.$field:ident, $value:expr) => {{
+        let value = $value;
+        let changed = match &$self.inherited.ext {
+            Some(ext) => ext.$field != value,
+            None => value != Default::default(),
+        };
+        if changed {
+            $crate::InheritedStyle::ext_mut(&mut $self.inherited).$field = value;
+        }
+    }};
     ($self:ident, $field:ident, $value:expr) => {{
         let value = $value;
         if $self.inherited.$field != value {
@@ -136,6 +172,7 @@ pub(crate) use set_inh;
 
 /// Applies longhand declarations, in cascade order, onto one element's style.
 pub(crate) struct Builder<'a> {
+    pub(crate) markers: Option<&'a crate::counters::MarkerArena>,
     pub(crate) inherited: Arc<InheritedStyle>,
     pub(crate) bx: BoxStyle,
     pub(crate) parent: &'a ComputedStyle,
@@ -152,6 +189,22 @@ pub(crate) struct Builder<'a> {
     /// The used colour scheme, for `light-dark()`: `color-scheme` against the user's preference.
     pub(crate) dark_mode: bool,
     pub(crate) prefers_dark: bool,
+    /// Device pixels per CSS pixel, which line widths snap to.
+    pub(crate) dpi: f32,
+    /// A non-inherited value was taken from the parent via `inherit`.
+    pub(crate) reads_parent_box: bool,
+    /// The declaration context of `position-try-fallbacks`.
+    pub(crate) try_rules: Option<(&'a crate::TryRules, crate::AnchorTree)>,
+    pub(crate) shadow_components: bool,
+}
+
+/// A border or outline width snapped to device pixels (CSS Values 4 §7.3): under one
+/// device pixel rounds up to one, anything else rounds down. A negative offset keeps its sign.
+pub(crate) fn snap_line_width(width: f32, dpi: f32) -> f32 {
+    let device = width.abs() * dpi;
+    // The tolerance keeps an exact multiple that rounding left just short.
+    let pixels = if device > 0.0 && device < 1.0 { 1.0 } else { (device + 1e-4).floor() };
+    (pixels / dpi).copysign(width)
 }
 
 impl<'a> Builder<'a> {
@@ -169,7 +222,9 @@ impl<'a> Builder<'a> {
     }
 
     fn with_inherited(inherited: Arc<InheritedStyle>, parent: &'a ComputedStyle, initial: &'a ComputedStyle, vp: ViewportCtx) -> Self {
+        let (dx, dy) = inherited.ext.as_ref().map_or((0., 0.), |e| e.viewport_gutters);
         Self {
+            markers: None,
             inherited,
             bx: BoxStyle::default(),
             parent,
@@ -177,8 +232,8 @@ impl<'a> Builder<'a> {
             ctx: LengthCtx {
                 font_size: parent.inherited.font_size,
                 root_font_size: parent.inherited.root_font_size,
-                viewport_width: vp.width,
-                viewport_height: vp.height,
+                viewport_width: (vp.width - dx).max(0.),
+                viewport_height: (vp.height - dy).max(0.),
                 line_height: Some(parent.inherited.line_height_px(parent.inherited.font_size * 1.2)),
             },
             border_width: [3.0; 4],
@@ -187,6 +242,10 @@ impl<'a> Builder<'a> {
             outline_color: None,
             dark_mode: parent.inherited.color_scheme.is_dark(vp.dark_mode),
             prefers_dark: vp.dark_mode,
+            dpi: if vp.dpi > 0.0 { vp.dpi } else { 1.0 },
+            reads_parent_box: false,
+            try_rules: None,
+            shadow_components: false,
         }
     }
 
@@ -197,11 +256,11 @@ impl<'a> Builder<'a> {
         b.ctx.font_size = base.inherited.font_size;
         b.ctx.root_font_size = base.inherited.root_font_size;
         b.ctx.line_height = Some(base.inherited.line_height_px(base.inherited.font_size * 1.2));
-        let w = b.bx.border_width_computed;
+        let w = b.bx.paint.border_width_computed;
         b.border_width = [w.top,w.right,w.bottom,w.left];
-        b.border_color = std::array::from_fn(|i| (b.bx.border_color_current & (1 << i) == 0).then_some(b.bx.border_color[i]));
-        b.outline_width = b.bx.outline_width_computed;
-        b.outline_color = Some(b.bx.outline_color);
+        b.border_color = std::array::from_fn(|i| (b.bx.paint.border_color_current & (1 << i) == 0).then_some(b.bx.paint.border_color[i]));
+        b.outline_width = b.bx.paint.outline_width_computed;
+        b.outline_color = (!b.bx.paint.outline_color_current).then_some(b.bx.paint.outline_color);
         b.dark_mode = b.inherited.color_scheme.is_dark(b.prefers_dark);
         b
     }
@@ -213,6 +272,9 @@ impl<'a> Builder<'a> {
 
     pub(crate) fn parse_font_size(&self, v: &[Token]) -> Option<f32> {
         let parent = self.parent.inherited.font_size;
+        if ident_in(v, &["math"]) {
+            return Some(math_font_size(&self.inherited, &self.parent.inherited));
+        }
         let absolute = kw(
             v,
             &[
@@ -233,7 +295,11 @@ impl<'a> Builder<'a> {
             return Some(parent * factor);
         }
         let px = parse_lp(v, &self.ctx)?.resolve(parent);
-        (px >= 0.0).then_some(px)
+        // A negative literal is invalid; a math function's result clamps to zero.
+        match trim(v) {
+            [Token::Function(_), ..] => Some(px.max(0.0)),
+            _ => (px >= 0.0).then_some(px),
+        }
     }
 
     pub(crate) fn parse_font_weight(&self, v: &[Token]) -> Option<f32> {
@@ -242,37 +308,45 @@ impl<'a> Builder<'a> {
             return Some(w);
         }
         if ident_in(v, &["bolder"]) {
-            return Some(if parent < 350. { 400. } else if parent < 550. { 700. } else { 900. });
+            return Some(if parent < 350. { 400. } else if parent < 550. { 700. } else { parent.max(900.) });
         }
         if ident_in(v, &["lighter"]) {
-            return Some(if parent < 550. { 100. } else if parent < 750. { 400. } else { 700. });
+            return Some(if parent < 100. { parent } else if parent < 550. { 100. } else if parent < 750. { 400. } else { 700. });
         }
-        let n = parse_number(single(v)?, &self.ctx)?;
-        (1.0..=1000.0).contains(&n).then_some(n)
+        let one = single(v)?;
+        let n = parse_number(one, &self.ctx)?;
+        // An out-of-range literal is invalid; a math function's result clamps to `[1, 1000]`.
+        match one {
+            [Token::Function(_), ..] => Some(if n.is_nan() { 1.0 } else { n.clamp(1.0, 1000.0) }),
+            _ => (1.0..=1000.0).contains(&n).then_some(n),
+        }
+    }
+
+    pub(crate) fn snap_line_width(&self, width: f32) -> f32 {
+        snap_line_width(width, self.dpi)
+    }
+
+    /// Sets one side's border style. `relief` is the 3D keyword (`groove`, `ridge`, `inset`,
+    /// `outset`) of a side that draws as solid.
+    pub(crate) fn set_border_style(&mut self, id: PropId, style: BorderStyle, relief: Option<String>) {
+        self.bx.paint_mut().border_style[id as usize - PropId::BorderTopStyle as usize] = style;
+        self.bx.set_extra(id, relief);
     }
 
     /// Copies one property from `src`: the parent (`inherit`) or the initial style.
     pub(crate) fn copy_from(&mut self, id: PropId, src: &ComputedStyle, inherit: bool) {
         use PropId as P;
         let (si, sb) = (&src.inherited, &src.box_style);
-        if matches!(id, P::Width | P::Height | P::MinWidth | P::MinHeight | P::MaxWidth | P::MaxHeight
-            | P::FlexBasis | P::TextOverflow | P::Transform) {
+        if id.is_box_size() || matches!(id, P::TextOverflow | P::Transform | P::TextDecorationThickness) {
             let css = sb.ext.as_ref().and_then(|e| e.extra(id));
-            if css.is_some() || self.bx.ext.is_some() {
-                self.bx.ext.get_or_insert_with(Default::default).set_extra(id, css.map(str::to_owned));
-            }
+            self.bx.set_extra(id, css.map(str::to_owned));
+        }
+        if let Some(value) = sb.box_length(id) {
+            self.bx.box_length_mut(id).expect("box length").clone_from(value);
+            return;
         }
         match id {
-            P::Color => {
-                self.bx.inherits_color = inherit;
-                set_inh!(self, color, si.color);
-                let css = si.ext.as_ref().and_then(|e| e.color_css.clone());
-                if css.is_some() || self.inherited.ext.as_ref().is_some_and(|e| e.color_css.is_some()) {
-                    let mut e = self.inherited.ext.as_deref().cloned().unwrap_or_default();
-                    e.color_css = css;
-                    set_inh!(self, ext, Some(Arc::new(e)));
-                }
-            }
+            P::Color => self.set_foreground(si.color, si.ext.as_ref().and_then(|e| e.color_css.clone()), inherit),
             P::FontFamily => set_inh!(self, font_family, si.font_family.clone()),
             P::FontSize => { self.bx.inherits_font_size = inherit; set_inh!(self, font_size, si.font_size); }
             P::FontWeight => Arc::make_mut(&mut self.inherited).set_computed_font_weight(si.computed_font_weight()),
@@ -280,140 +354,85 @@ impl<'a> Builder<'a> {
             P::LineHeight => set_inh!(self, line_height, si.line_height),
             P::TextAlign => {
                 set_inh!(self, text_align, si.text_align);
-                self.copy_inh_ext(si, |e| e.text_align_css, |e, v| e.text_align_css = v);
+                set_inh!(self, ext.text_align_css, si.ext.as_ref().and_then(|e| e.text_align_css));
             }
             P::TextTransform => {
                 set_inh!(self, text_transform, si.text_transform);
-                self.copy_inh_ext(si, |e| e.text_transform_css.clone(), |e, v| e.text_transform_css = v);
+                set_inh!(self, ext.text_transform_css, si.ext.as_ref().and_then(|e| e.text_transform_css.clone()));
             }
             P::TextIndent => {
                 set_inh!(self, text_indent, si.text_indent.clone());
-                let f = si.ext.as_ref().map_or(0, |e| e.text_indent_flags);
-                if f != 0 || self.inherited.ext.as_ref().is_some_and(|e| e.text_indent_flags != 0) {
-                    let mut e = self.inherited.ext.as_deref().cloned().unwrap_or_default();
-                    e.text_indent_flags = f;
-                    set_inh!(self, ext, Some(Arc::new(e)));
-                }
+                set_inh!(self, ext.text_indent_flags, si.ext.as_ref().map_or(0, |e| e.text_indent_flags));
             }
             P::OverflowWrap => set_inh!(self, overflow_wrap, si.overflow_wrap),
             P::WordBreak => {
                 set_inh!(self, word_break, si.word_break);
-                self.copy_inh_ext(si, |e| e.word_break_css, |e, v| e.word_break_css = v);
+                set_inh!(self, ext.word_break_css, si.ext.as_ref().and_then(|e| e.word_break_css));
             }
             P::Visibility => set_inh!(self, visibility, si.visibility),
             P::Cursor => { set_inh!(self, cursor, si.cursor); self.copy_inh_extra(P::Cursor, si); }
             P::PointerEvents => set_inh!(self, pointer_events, si.pointer_events),
-            P::ListStyleType => set_inh!(self, list_style_type, si.list_style_type),
+            P::ListStyleType => {
+                self.copy_inh_extra(id, si);
+                set_inh!(self, list_style_type, si.list_style_type)
+            }
             P::BorderCollapse => set_inh!(self, border_collapse, si.border_collapse),
             P::BorderSpacingH => set_inh!(self, border_spacing_h, si.border_spacing_h),
             P::BorderSpacingV => set_inh!(self, border_spacing_v, si.border_spacing_v),
             P::Direction => set_inh!(self, direction, si.direction),
             P::Display => {
-                (self.bx.display, self.bx.legacy_box) = (sb.display, sb.legacy_box);
                 let css = sb.ext.as_ref().and_then(|e| e.display_css);
-                if css.is_some() || self.bx.ext.as_ref().is_some_and(|e| e.display_css.is_some()) {
-                    self.bx.ext.get_or_insert_with(Default::default).display_css = css;
-                }
+                let name = sb.ext.as_ref().and_then(|e| e.layout_name.clone());
+                self.bx.set_display(sb.display, sb.misc.legacy_box, css, name);
             }
             P::Position => self.bx.position = sb.position,
-            P::Float => {
-                self.bx.float = sb.float;
-                let css = sb.ext.as_ref().and_then(|e| e.float_logical);
-                if css.is_some() || self.bx.ext.as_ref().is_some_and(|e| e.float_logical.is_some()) {
-                    self.bx.ext.get_or_insert_with(Default::default).float_logical = css;
-                }
-            }
-            P::Clear => {
-                self.bx.clear = sb.clear;
-                let css = sb.ext.as_ref().and_then(|e| e.clear_logical);
-                if css.is_some() || self.bx.ext.as_ref().is_some_and(|e| e.clear_logical.is_some()) {
-                    self.bx.ext.get_or_insert_with(Default::default).clear_logical = css;
-                }
-            }
-            P::BoxSizing => self.bx.box_sizing = sb.box_sizing,
-            P::Width => self.bx.width = sb.width.clone(),
-            P::Height => self.bx.height = sb.height.clone(),
-            P::MinWidth => self.bx.min_width = sb.min_width.clone(),
-            P::MinHeight => self.bx.min_height = sb.min_height.clone(),
-            P::MaxWidth => self.bx.max_width = sb.max_width.clone(),
-            P::MaxHeight => self.bx.max_height = sb.max_height.clone(),
-            P::MarginTop | P::MarginRight | P::MarginBottom | P::MarginLeft => {
-                let i = id as usize - P::MarginTop as usize;
-                *self.bx.margin.side_mut(i) = sb.margin.side(i).clone();
-            }
+            P::Float => self.bx.set_float(sb.float, sb.ext.as_ref().and_then(|e| e.float_logical)),
+            P::Clear => self.bx.set_clear(sb.clear, sb.ext.as_ref().and_then(|e| e.clear_logical)),
+            P::BoxSizing => self.bx.limits_mut().box_sizing = sb.limits.box_sizing,
             P::PaddingTop | P::PaddingRight | P::PaddingBottom | P::PaddingLeft => {
                 let i = id as usize - P::PaddingTop as usize;
                 *self.bx.padding.side_mut(i) = sb.padding.side(i).clone();
             }
             P::BorderTopWidth | P::BorderRightWidth | P::BorderBottomWidth | P::BorderLeftWidth => {
                 let i = id as usize - P::BorderTopWidth as usize;
-                self.border_width[i] = if inherit { edge(&sb.border_width_computed, i) } else { 3.0 };
+                self.border_width[i] = if inherit { sb.paint.border_width_computed.sides()[i] } else { 3.0 };
             }
             P::BorderTopStyle | P::BorderRightStyle | P::BorderBottomStyle | P::BorderLeftStyle => {
                 let i = id as usize - P::BorderTopStyle as usize;
-                self.bx.border_style[i] = sb.border_style[i];
+                self.set_border_style(id, sb.paint.border_style[i], sb.ext.as_ref().and_then(|e| e.extra(id)).map(str::to_owned));
             }
-            P::BorderTopColor | P::BorderRightColor | P::BorderBottomColor | P::BorderLeftColor => {
-                let i = id as usize - P::BorderTopColor as usize;
+            P::BorderTopColor | P::BorderRightColor | P::BorderBottomColor | P::BorderLeftColor
+            | P::OutlineColor | P::TextDecorationColor | P::BackgroundColor => {
                 if inherit {
-                    if let Some(toks) = sb.ext.as_ref().and_then(|e| e.deferred_color(id)).cloned() {
-                        let _ = self.apply_checked(id, &toks);
+                    if let Some(tokens) = sb.ext.as_ref().and_then(|e| e.deferred_color(id)) {
+                        self.apply(id, tokens);
                         return;
                     }
-                    self.border_color[i] = (sb.border_color_current & (1 << i) == 0).then_some(sb.border_color[i]);
-                    let css = sb.ext.as_ref().and_then(|e| e.computed_color(id)).map(str::to_owned);
-                    if css.is_some() || self.bx.ext.is_some() {
-                        let ext = self.bx.ext.get_or_insert_with(Default::default);
-                        ext.set_computed_color(id, css);
-                        ext.set_deferred_color(id, None);
-                    }
-                } else {
-                    self.border_color[i] = None;
-                    if let Some(ext) = self.bx.ext.as_mut() {
-                        ext.set_computed_color(id, None);
-                        ext.set_deferred_color(id, None);
-                    }
                 }
+                let paint = &sb.paint;
+                let rgba = match id {
+                    P::BackgroundColor => Some(paint.background_color),
+                    P::TextDecorationColor => paint.text_decoration_color,
+                    P::OutlineColor => (inherit && !paint.outline_color_current).then_some(paint.outline_color),
+                    _ => {
+                        let i = id as usize - P::BorderTopColor as usize;
+                        (inherit && paint.border_color_current & (1 << i) == 0).then_some(paint.border_color[i])
+                    }
+                };
+                let css = if inherit { src.color_css(id).map(str::to_owned) } else { None };
+                self.set_box_color(id, rgba, css, None);
             }
             P::BorderTopLeftRadius
             | P::BorderTopRightRadius
             | P::BorderBottomRightRadius
             | P::BorderBottomLeftRadius => {
                 let i = id as usize - P::BorderTopLeftRadius as usize;
-                self.bx.border_radius[i] = sb.border_radius[i].clone();
-                if let Some(sv) = sb.ext.as_ref().and_then(|e| e.border_radius_v.as_ref()) {
-                    let existing = self.bx.border_radius.clone();
-                    let ext = self.bx.ext.get_or_insert_with(Default::default);
-                    ext.border_radius_v.get_or_insert(existing)[i] = sv[i].clone();
-                } else if let Some(ext) = self.bx.ext.as_mut() {
-                    if let Some(vr) = ext.border_radius_v.as_mut() {
-                        vr[i] = sb.border_radius[i].clone();
-                    }
-                }
+                self.bx.set_corner_radius(i, sb.corner_radius(i).map(Clone::clone));
             }
-            P::Top | P::Right | P::Bottom | P::Left => {
-                let i = id as usize - P::Top as usize;
-                *self.bx.inset.side_mut(i) = sb.inset.side(i).clone();
-            }
-            P::ZIndex => self.bx.z_index = sb.z_index,
-            P::Opacity => self.bx.opacity = sb.opacity,
+            P::ZIndex => self.bx.pos_mut().z_index = sb.pos.z_index,
+            P::Opacity => self.bx.fx_mut().opacity = sb.fx.opacity,
             P::OverflowX => self.bx.overflow_x = sb.overflow_x,
             P::OverflowY => self.bx.overflow_y = sb.overflow_y,
-            P::BackgroundColor => {
-                if inherit {
-                    if let Some(toks) = sb.ext.as_ref().and_then(|e| e.deferred_color(id)).cloned() {
-                        let _ = self.apply_checked(id, &toks);
-                        return;
-                    }
-                }
-                self.bx.background_color = sb.background_color;
-                let css = if inherit { sb.ext.as_ref().and_then(|e| e.computed_color(id)).map(str::to_owned) } else { None };
-                if css.is_some() || self.bx.ext.is_some() {
-                    let ext = self.bx.ext.get_or_insert_with(Default::default);
-                    ext.set_computed_color(id, css);
-                    ext.set_deferred_color(id, None);
-                }
-            }
             P::BackgroundImage => {
                 let deferred = sb.ext.as_ref().and_then(|e| e.deferred_color(id)).cloned();
                 if let Some(toks) = deferred.as_ref().filter(|_| inherit) {
@@ -421,7 +440,7 @@ impl<'a> Builder<'a> {
                         return;
                     }
                 }
-                self.bx.background_images = sb.background_images.clone();
+                self.bx.paint_mut().background_images = sb.paint.background_images.clone();
                 let css = sb.ext.as_ref().and_then(|e| e.extra(P::BackgroundImage)).map(str::to_owned);
                 let blends = sb.ext.as_ref().and_then(|e| e.bg_cross_fades.clone());
                 if blends.is_some() || css.is_some() || deferred.is_some() || self.bx.ext.is_some() {
@@ -431,7 +450,7 @@ impl<'a> Builder<'a> {
                     ext.set_deferred_color(id, deferred);
                 }
             }
-            P::BackgroundSize => self.bx.background_sizes = sb.background_sizes.clone(),
+            P::BackgroundSize => self.bx.paint_mut().background_sizes = sb.paint.background_sizes.clone(),
             P::BackgroundPositionX | P::BackgroundPositionY => {
                 let is_y = id == P::BackgroundPositionY;
                 self.bx.set_bg_position_axis(is_y, sb.bg_position_axis(is_y));
@@ -439,165 +458,136 @@ impl<'a> Builder<'a> {
                     self.bx.ext.get_or_insert_with(Default::default).set_extra(id, Some(kw.to_owned()));
                 }
             }
-            P::BackgroundRepeat => self.bx.background_repeats = sb.background_repeats.clone(),
-            P::BackgroundOrigin => self.bx.background_origins = sb.background_origins.clone(),
+            P::BackgroundRepeat => self.bx.paint_mut().background_repeats = sb.paint.background_repeats.clone(),
+            P::BackgroundOrigin => self.bx.paint_mut().background_origins = sb.paint.background_origins.clone(),
             P::ObjectFit => {
-                self.bx.object_fit = sb.object_fit;
+                self.bx.misc_mut().object_fit = sb.misc.object_fit;
                 let css = sb.ext.as_ref().and_then(|e| e.object_fit_css);
                 if css.is_some() || self.bx.ext.as_ref().is_some_and(|e| e.object_fit_css.is_some()) {
                     self.bx.ext.get_or_insert_with(Default::default).object_fit_css = css;
                 }
             }
-            P::ObjectPosition => self.bx.object_position = sb.object_position.clone(),
+            P::ObjectPosition => self.bx.misc_mut().object_position = sb.misc.object_position.clone(),
             P::TextOverflow => {
-                self.bx.text_overflow = sb.text_overflow;
+                self.bx.misc_mut().text_overflow = sb.misc.text_overflow;
                 let s = sb.ext.as_ref().and_then(|e| e.text_overflow_str.clone());
                 if s.is_some() || self.bx.ext.as_ref().is_some_and(|e| e.text_overflow_str.is_some()) {
                     self.bx.ext.get_or_insert_with(Default::default).text_overflow_str = s;
                 }
             }
-            P::Isolation => self.bx.isolation = sb.isolation,
-            P::OutlineWidth => self.outline_width = if inherit { sb.outline_width_computed } else { 3.0 },
-            P::OutlineStyle => (self.bx.outline_style, self.bx.outline_auto) = (sb.outline_style, sb.outline_auto),
-            P::OutlineColor => {
-                if inherit {
-                    if let Some(toks) = sb.ext.as_ref().and_then(|e| e.deferred_color(id)).cloned() {
-                        let _ = self.apply_checked(id, &toks);
-                        return;
-                    }
-                    self.outline_color = Some(sb.outline_color);
-                    let css = sb.ext.as_ref().and_then(|e| e.computed_color(id)).map(str::to_owned);
-                    if css.is_some() || self.bx.ext.is_some() {
-                        let ext = self.bx.ext.get_or_insert_with(Default::default);
-                        ext.set_computed_color(id, css);
-                        ext.set_deferred_color(id, None);
-                    }
-                } else {
-                    self.outline_color = None;
-                    if let Some(ext) = self.bx.ext.as_mut() {
-                        ext.set_computed_color(id, None);
-                        ext.set_deferred_color(id, None);
-                    }
+            P::Isolation => self.bx.fx_mut().isolation = sb.fx.isolation,
+            P::OutlineWidth => self.outline_width = if inherit { sb.paint.outline_width_computed } else { 3.0 },
+            P::OutlineStyle => {
+                (self.bx.paint_mut().outline_style, self.bx.paint_mut().outline_auto) = (sb.paint.outline_style, sb.paint.outline_auto);
+                let relief = sb.ext.as_ref().and_then(|e| e.extra(id)).map(str::to_owned);
+                self.bx.set_extra(id, relief);
+            }
+            P::OutlineOffset => {
+                self.bx.paint_mut().outline_offset = sb.paint.outline_offset;
+                let keyword = sb.ext.as_ref().and_then(|e| e.extra(id)).map(str::to_owned);
+                let dpi = sb.ext.as_ref().and_then(|e| e.outline_offset_dpi);
+                if keyword.is_some() || dpi.is_some() || self.bx.ext.is_some() {
+                    let ext = self.bx.ext.get_or_insert_with(Default::default);
+                    ext.outline_offset_dpi = dpi;
+                    ext.set_extra(id, keyword);
                 }
             }
-            P::OutlineOffset => self.bx.outline_offset = sb.outline_offset,
-            P::BoxShadow => self.bx.box_shadow = sb.box_shadow.clone(),
+            P::BoxShadow => {
+                self.reset_shadow_components(Some(sb));
+                self.bx.paint_mut().box_shadow = sb.paint.box_shadow.clone();
+            }
             P::FlexDirection => self.bx.flex_direction = sb.flex_direction,
             P::FlexWrap => {
                 self.bx.flex_wrap = sb.flex_wrap;
                 let css = sb.ext.as_ref().and_then(|e| e.extra(P::FlexWrap)).map(str::to_owned);
-                if css.is_some() || self.bx.ext.is_some() {
-                    self.bx.ext.get_or_insert_with(Default::default).set_extra(P::FlexWrap, css);
-                }
+                self.bx.set_extra(P::FlexWrap, css);
             }
             P::JustifyContent | P::AlignItems | P::AlignSelf | P::AlignContent
-            | P::JustifyItems | P::JustifySelf => self.copy_alignment(id, sb),
-            P::FlexGrow => self.bx.flex_grow = sb.flex_grow,
-            P::FlexShrink => self.bx.flex_shrink = sb.flex_shrink,
-            P::FlexBasis => self.bx.flex_basis = sb.flex_basis.clone(),
-            P::Order => self.bx.order = sb.order,
-            P::RowGap => {
-                self.bx.row_gap = sb.row_gap.clone();
-                self.bx.row_gap_normal = sb.row_gap_normal;
+            | P::JustifyItems | P::JustifySelf => self.bx.copy_alignment(id, sb),
+            P::FlexGrow => self.bx.limits_mut().flex_grow = sb.limits.flex_grow,
+            P::FlexShrink => self.bx.limits_mut().flex_shrink = sb.limits.flex_shrink,
+            P::Order => self.bx.pos_mut().order = sb.pos.order,
+            P::RowGap => self.bx.set_gap(id, sb.limits.row_gap.clone(), sb.limits.row_gap_normal),
+            P::ColumnGap => self.bx.set_gap(id, sb.limits.column_gap.clone(), sb.limits.column_gap_normal),
+            P::VerticalAlign => {
+                let parts = crate::svg_props::VERTICAL.map(|p| sb.ext.as_ref().and_then(|e| e.extra(p)).map(str::to_owned));
+                crate::svg_props::set_vertical(&mut self.bx, sb.misc.vertical_align, parts);
             }
-            P::ColumnGap => {
-                self.bx.column_gap = sb.column_gap.clone();
-                self.bx.column_gap_normal = sb.column_gap_normal;
-            }
-            P::VerticalAlign => self.bx.vertical_align = sb.vertical_align,
-            P::TextDecorationLine => self.bx.text_decoration_line = sb.text_decoration_line,
-            P::TextDecorationColor => {
-                if inherit {
-                    if let Some(toks) = sb.ext.as_ref().and_then(|e| e.deferred_color(id)).cloned() {
-                        let _ = self.apply_checked(id, &toks);
-                        return;
-                    }
-                }
-                self.bx.text_decoration_color = sb.text_decoration_color;
-                let css = if inherit { sb.ext.as_ref().and_then(|e| e.computed_color(id)).map(str::to_owned) } else { None };
-                if css.is_some() || self.bx.ext.is_some() {
-                    let ext = self.bx.ext.get_or_insert_with(Default::default);
-                    ext.set_computed_color(id, css);
-                    ext.set_deferred_color(id, None);
-                }
-            }
+            P::TextDecorationLine => self.bx.paint_mut().text_decoration_line = sb.paint.text_decoration_line,
             P::GridTemplateColumns | P::GridTemplateRows => {
-                let cols = id == P::GridTemplateColumns;
-                let rn = sb.ext.as_ref().and_then(|e| if cols { e.grid_col_repeat_names.clone() } else { e.grid_row_repeat_names.clone() });
-                if cols {
-                    self.bx.grid_template_columns = sb.grid_template_columns.clone();
-                    if rn.is_some() || self.bx.ext.as_ref().is_some_and(|e| e.grid_col_repeat_names.is_some()) {
-                        self.bx.ext.get_or_insert_with(Default::default).grid_col_repeat_names = rn;
-                    }
-                } else {
-                    self.bx.grid_template_rows = sb.grid_template_rows.clone();
-                    if rn.is_some() || self.bx.ext.as_ref().is_some_and(|e| e.grid_row_repeat_names.is_some()) {
-                        self.bx.ext.get_or_insert_with(Default::default).grid_row_repeat_names = rn;
-                    }
-                }
-                crate::grid_shorthand::copy_subgrid(&mut self.bx, sb, usize::from(!cols));
+                let columns = id == P::GridTemplateColumns;
+                let (tracks, names) = sb.template_tracks(columns);
+                self.bx.set_template_tracks(columns, tracks.to_vec(), names.map(<[_]>::to_vec));
+                crate::grid_shorthand::copy_subgrid(&mut self.bx, sb, usize::from(!columns));
             }
-            P::GridAutoColumns => self.bx.grid_auto_columns = sb.grid_auto_columns.clone(),
-            P::GridAutoRows => self.bx.grid_auto_rows = sb.grid_auto_rows.clone(),
-            P::GridAutoFlow => self.bx.grid_auto_flow = sb.grid_auto_flow,
-            P::GridColumnStart => self.bx.grid_column_start = sb.grid_column_start.clone(),
-            P::GridColumnEnd => self.bx.grid_column_end = sb.grid_column_end.clone(),
-            P::GridRowStart => self.bx.grid_row_start = sb.grid_row_start.clone(),
-            P::GridRowEnd => self.bx.grid_row_end = sb.grid_row_end.clone(),
-            P::TableLayout => self.bx.table_layout = sb.table_layout,
+            P::GridAutoColumns => self.bx.grid_mut().grid_auto_columns = sb.grid.grid_auto_columns.clone(),
+            P::GridAutoRows => self.bx.grid_mut().grid_auto_rows = sb.grid.grid_auto_rows.clone(),
+            P::GridAutoFlow => self.bx.grid_mut().grid_auto_flow = sb.grid.grid_auto_flow,
+            P::GridColumnStart => self.bx.grid_mut().grid_column_start = sb.grid.grid_column_start.clone(),
+            P::GridColumnEnd => self.bx.grid_mut().grid_column_end = sb.grid.grid_column_end.clone(),
+            P::GridRowStart => self.bx.grid_mut().grid_row_start = sb.grid.grid_row_start.clone(),
+            P::GridRowEnd => self.bx.grid_mut().grid_row_end = sb.grid.grid_row_end.clone(),
+            P::TableLayout => self.bx.misc_mut().table_layout = sb.misc.table_layout,
             P::Transform | P::TransformOrigin | P::Translate | P::Rotate | P::Scale | P::BackfaceVisibility
             | P::WillChange => self.copy_transform_property(id, sb),
             P::TransitionProperty | P::TransitionDuration | P::TransitionTimingFunction | P::TransitionDelay
             | P::AnimationName | P::AnimationDuration | P::AnimationTimingFunction | P::AnimationDelay
             | P::AnimationIterationCount | P::AnimationDirection | P::AnimationFillMode | P::AnimationPlayState => self.copy_anim(id,sb),
-            P::Content => self.bx.content = sb.content.clone(),
+            P::Content => crate::counters::Generated {
+                content: sb.misc.content.clone(),
+                image: sb.ext.as_ref().and_then(|e| e.extra(id)).map(str::to_owned),
+                css: sb.ext.as_ref().and_then(|e| e.content_css.clone()),
+            }.apply(&mut self.bx),
             P::Quotes => set_inh!(self, quotes, si.quotes.clone()),
-            P::Clip => self.bx.clip = sb.clip,
-            P::AspectRatio => self.bx.aspect_ratio = sb.aspect_ratio,
-            P::BackgroundClip => self.bx.background_clips = sb.background_clips.clone(),
-            P::GridTemplateAreas => self.bx.grid_template_areas = sb.grid_template_areas.clone(),
+            P::Clip => self.bx.fx_mut().clip = sb.fx.clip,
+            P::AspectRatio => self.bx.limits_mut().aspect_ratio = sb.limits.aspect_ratio,
+            P::BackgroundClip => self.bx.paint_mut().background_clips = sb.paint.background_clips.clone(),
+            P::GridTemplateAreas => self.bx.grid_mut().grid_template_areas = sb.grid.grid_template_areas.clone(),
             P::Hyphens => set_inh!(self, hyphens, si.hyphens),
             P::LetterSpacing | P::WordSpacing | P::TabSize | P::TextShadow | P::WebkitLineClamp | P::LineClamp | P::WebkitBoxOrient => self.copy_text_props(id, sb, si),
             P::ColorScheme => {
                 set_inh!(self, color_scheme, si.color_scheme);
+                self.copy_inh_extra(id, si);
                 self.dark_mode = si.color_scheme.is_dark(self.prefers_dark);
             }
             P::MaskImage | P::MaskMode | P::MaskSize | P::MaskPosition | P::MaskRepeat | P::MaskOrigin | P::MaskClip
             | P::MaskComposite => self.copy_mask(id, sb),
-            P::MixBlendMode => self.bx.mix_blend_mode = sb.mix_blend_mode,
-            P::Appearance => self.bx.appearance_none = sb.appearance_none,
-            P::AccentColor => set_inh!(self, accent_color, si.accent_color),
-            P::CaretColor => set_inh!(self, caret_color, si.caret_color),
+            P::MixBlendMode => self.bx.fx_mut().mix_blend_mode = sb.fx.mix_blend_mode,
+            P::AccentColor => {
+                set_inh!(self, accent_color, si.accent_color);
+                InheritedStyle::set_ui_color_current(&mut self.inherited, id, si.ext.as_ref().is_some_and(|e| e.accent_color_current));
+            }
+            P::CaretColor => {
+                set_inh!(self, caret_color, si.caret_color);
+                InheritedStyle::set_ui_color_current(&mut self.inherited, id, si.ext.as_ref().is_some_and(|e| e.caret_color_current));
+                self.copy_inh_extra(id, si);
+            }
             P::ClipPath | P::Filter | P::BackdropFilter => self.copy_effects(id, sb, inherit),
-            P::ContainerType => self.bx.container_type = sb.container_type,
-            P::ContainerName => self.bx.container_names = sb.container_names.clone(),
-            P::CounterReset => self.bx.counter_reset = sb.counter_reset.clone(),
-            P::CounterIncrement => self.bx.counter_increment = sb.counter_increment.clone(),
-            P::CounterSet => self.bx.counter_set = sb.counter_set.clone(),
-            P::TextDecorationStyle => self.bx.text_decoration_style = sb.text_decoration_style,
-            P::TextDecorationThickness => self.bx.text_decoration_thickness = sb.text_decoration_thickness.clone(),
-            P::TextUnderlineOffset => self.bx.text_underline_offset = sb.text_underline_offset,
+            P::ContainerType => {
+                let fx = self.bx.fx_mut();
+                (fx.container_type, fx.scroll_state_container) = (sb.fx.container_type, sb.fx.scroll_state_container);
+                fx.anchored_container = sb.fx.anchored_container;
+            }
+            P::ContainerName => self.bx.fx_mut().container_names = sb.fx.container_names.clone(),
+            P::CounterReset => self.bx.misc_mut().counter_reset = sb.misc.counter_reset.clone(),
+            P::CounterIncrement => self.bx.misc_mut().counter_increment = sb.misc.counter_increment.clone(),
+            P::CounterSet => self.bx.misc_mut().counter_set = sb.misc.counter_set.clone(),
+            P::TextDecorationStyle => self.bx.paint_mut().text_decoration_style = sb.paint.text_decoration_style,
+            P::TextDecorationThickness => self.bx.paint_mut().text_decoration_thickness = sb.paint.text_decoration_thickness.clone(),
+            P::TextUnderlineOffset => crate::InheritedStyle::set_underline_offset(&mut self.inherited, si.underline_offset().cloned()),
             id if crate::extra_props::is_extra_prop(id) => self.copy_extra_prop(id, sb, si, inherit),
             _ => {}
         }
     }
 
-    fn copy_inh_extra(&mut self, id: PropId, si: &InheritedStyle) {
-        let v = si.ext.as_ref().and_then(|e| e.extra(id)).map(str::to_owned);
-        if v.is_some() || self.inherited.ext.as_ref().is_some_and(|e| e.extra(id).is_some()) {
-            let mut e = self.inherited.ext.as_deref().cloned().unwrap_or_default();
-            e.set_extra(id, v);
-            Arc::make_mut(&mut self.inherited).ext = Some(Arc::new(e));
+    pub(crate) fn set_inh_extra(&mut self, id: PropId, value: Option<String>) {
+        if self.inherited.ext.as_ref().and_then(|e| e.extra(id)) != value.as_deref() {
+            InheritedStyle::ext_mut(&mut self.inherited).set_extra(id, value);
         }
     }
 
-    fn copy_inh_ext<T>(&mut self, si: &InheritedStyle, get: impl Fn(&crate::style_ext::InheritedExt) -> Option<T>, set: impl Fn(&mut crate::style_ext::InheritedExt, Option<T>)) {
-        let v = si.ext.as_deref().and_then(&get);
-        if v.is_some() || self.inherited.ext.as_deref().is_some_and(|e| get(e).is_some()) {
-            let mut e = self.inherited.ext.as_deref().cloned().unwrap_or_default();
-            set(&mut e, v);
-            Arc::make_mut(&mut self.inherited).ext = Some(Arc::new(e));
-        }
+    pub(crate) fn copy_inh_extra(&mut self, id: PropId, si: &InheritedStyle) {
+        self.set_inh_extra(id, si.ext.as_ref().and_then(|e| e.extra(id)).map(str::to_owned));
     }
 }
 
@@ -620,9 +610,11 @@ pub(crate) enum Prepared {
 
 /// A custom property declaration: its canonical tokens and, unregistered, its specified ones.
 pub(crate) struct CustomDecl {
+    pub(crate) urls: Option<crate::parser::SheetUrls>,
     pub(crate) name: String,
     pub(crate) canonical: Arc<Vec<Token>>,
     pub(crate) specified: Option<Arc<Vec<Token>>>,
+    pub(crate) spelling: Option<Arc<str>>,
 }
 
 /// A declaration that substitutes `var()`, `env()`, `attr()` or `if()`: property name and value.
@@ -636,29 +628,25 @@ pub(crate) const BLOCK_HAS_SIBLING_FN: u8 = 1 << 1;
 pub(crate) const BLOCK_HAS_CUSTOM_PROP: u8 = 1 << 2;
 pub(crate) const BLOCK_HAS_VAR_REF: u8 = 1 << 3;
 pub(crate) const BLOCK_MAY_REVERT: u8 = 1 << 4;
-
-pub(crate) fn has_sibling_fn(tokens: &[Token]) -> bool {
-    tokens.iter().any(|t| matches!(t, Token::Function(f)
-        if f.eq_ignore_ascii_case("sibling-index") || f.eq_ignore_ascii_case("sibling-count")
-            || f.eq_ignore_ascii_case("random") || f.eq_ignore_ascii_case("random-item")))
-}
+pub(crate) const BLOCK_CALLS_FUNCTION: u8 = 1 << 5;
+pub(crate) const BLOCK_VIEWPORT: u8 = 1 << 6;
 
 impl Prepared {
-    fn longhand(id: PropId, tokens: Vec<Token>) -> Self {
+    fn longhand(id: PropId, tokens: impl AsRef<[Token]> + Into<Box<[Token]>>) -> Self {
         #[cfg(test)]
         if crate::prepared_fast::TOKENS_ONLY.with(std::cell::Cell::get) {
-            return Self::Longhand(id, tokens.into_boxed_slice());
+            return Self::Longhand(id, tokens.into());
         }
-        if let Some(kw) = crate::prepared_fast::CssWideKeyword::parse(&tokens) {
+        if let Some(kw) = crate::prepared_fast::CssWideKeyword::parse(tokens.as_ref()) {
             return Self::CssWide(id, kw);
         }
-        if let Some((colors, src)) = crate::prepared_fast::literal_color(id, &tokens) {
+        if let Some((colors, src)) = crate::prepared_fast::literal_color(id, tokens.as_ref()) {
             return Self::Color(id, colors, src);
         }
-        if let Some(value) = crate::prepared_fast::FastValue::parse(id, &tokens) {
+        if let Some(value) = crate::prepared_fast::FastValue::parse(id, tokens.as_ref()) {
             return Self::Fast(id, value);
         }
-        Self::Longhand(id, tokens.into_boxed_slice())
+        Self::Longhand(id, tokens.into())
     }
 
     fn with_var(d: &Declaration) -> Self {
@@ -690,21 +678,43 @@ impl Prepared {
             Self::Longhand(PropId::Direction | PropId::WritingMode, _) => BLOCK_HAS_DIR_WM,
             _ => 0,
         };
-        if let Some(word) = comp_ident(trim(self.tokens())) {
-            if ["revert", "revert-rule", "revert-layer"].iter().any(|v| word.eq_ignore_ascii_case(v)) {
-                flags |= BLOCK_MAY_REVERT;
-            }
+        if crate::cascade_revert::revert_kind(self.tokens()).is_some() {
+            flags |= BLOCK_MAY_REVERT;
         }
-        if has_sibling_fn(self.tokens()) { flags |= BLOCK_HAS_SIBLING_FN; }
+        if crate::tree_count::needs_element(self.tokens()) {
+            flags |= BLOCK_HAS_SIBLING_FN;
+        }
+        if flags & (BLOCK_HAS_VAR_REF | BLOCK_HAS_CUSTOM_PROP) != 0
+            && self.tokens().iter().any(|t| matches!(t, Token::Function(f) if f.starts_with("--")))
+        {
+            flags |= BLOCK_CALLS_FUNCTION;
+        }
+        // Container units fall back to the small viewport. Substitution can
+        // introduce a length from an attribute, a conditional or a function.
+        use crate::values::RelativeUnit;
+        if flags & BLOCK_CALLS_FUNCTION != 0 || self.tokens().iter().any(|t| {
+            matches!(RelativeUnit::of_token(t), Some(RelativeUnit::Viewport | RelativeUnit::Container))
+                || matches!(t, Token::Function(f) if f.eq_ignore_ascii_case("attr") || f.eq_ignore_ascii_case("if"))
+        }) {
+            flags |= BLOCK_VIEWPORT;
+        }
         flags
     }
 }
 
+/// A declaration block prepared for the cascade (a rule's, or a parsed `style` attribute's).
 #[derive(Default)]
-pub(crate) struct Block {
+pub struct Block {
     pub(crate) flags: u8,
     pub(crate) normal: Vec<Prepared>,
     pub(crate) important: Vec<Prepared>,
+}
+
+impl Block {
+    /// True when no valid declaration was kept.
+    pub fn is_empty(&self) -> bool {
+        self.normal.is_empty() && self.important.is_empty()
+    }
 }
 
 pub(crate) fn prepare_block(decls: &[Declaration]) -> Block {
@@ -712,11 +722,15 @@ pub(crate) fn prepare_block(decls: &[Declaration]) -> Block {
     let mut tmp = Vec::new();
     let mut log_tmp = Vec::new();
     for d in decls {
+        log_tmp.clear();
         let list = if d.important { &mut block.important } else { &mut block.normal };
         if d.name.starts_with("--") {
             let specified = d.raw.as_ref().filter(|_| !crate::attr::contains_subst(&d.value))
                 .map(|text| Arc::new(crate::tokenizer::tokenize_custom_value(text)));
-            list.push(Prepared::Custom(Box::new(CustomDecl { name: d.name.clone(), canonical: Arc::new(d.value.clone()), specified })));
+            let spelling = d.raw.as_ref().filter(|s| specified.is_some() && (s.contains("/*") || s.contains('\''))).cloned();
+            list.push(Prepared::Custom(Box::new(CustomDecl {
+                urls: None, name: d.name.clone(), canonical: Arc::new(d.value.clone()), specified, spelling,
+            })));
         } else if crate::attr::contains_subst(&d.value) {
             if is_supported_property(&d.name) && crate::attr::valid_subst_calls(&d.value, false) {
                 list.push(Prepared::with_var(d));
@@ -725,9 +739,10 @@ pub(crate) fn prepare_block(decls: &[Declaration]) -> Block {
             if valid {
                 list.push(Prepared::with_var(d));
             }
-        } else if crate::logical::is_logical(&d.name) {
-            log_tmp.clear();
-            if crate::logical::expand_prepared_logical(&d.name, &d.value, &mut log_tmp) != Some(true) {
+        } else if let Some(id) = PropId::direct(&d.name) {
+            list.push(Prepared::longhand(id, d.value.as_slice()));
+        } else if let Some(valid) = crate::logical::expand_prepared_logical(&d.name, &d.value, &mut log_tmp) {
+            if !valid {
                 continue;
             }
             if crate::logical::LogicalProp::from_name(&d.name).is_none() {
@@ -814,4 +829,20 @@ mod anchor_size_tests {
         assert_eq!(read(&s, "height"), "5px", "a value that does not parse is dropped");
         assert_eq!(read(&s, "flex-basis"), "7px", "flex-basis does not accept anchor-size()");
     }
+}
+
+#[cfg(test)]
+#[test]
+fn four_sides_expand_and_serialize_in_margin_order() {
+    for (input, quad, output) in [
+        (vec!["a"], ["a", "a", "a", "a"], "a"),
+        (vec!["a", "b"], ["a", "b", "a", "b"], "a b"),
+        (vec!["a", "b", "c"], ["a", "b", "c", "b"], "a b c"),
+        (vec!["a", "b", "c", "d"], ["a", "b", "c", "d"], "a b c d"),
+    ] {
+        assert_eq!(expand_quad(input), Some(quad));
+        assert_eq!(crate::cssom_serialize::sides(quad), output);
+    }
+    assert!(expand_quad([0u8; 0]).is_none());
+    assert!(expand_quad([0u8; 5]).is_none());
 }

@@ -6,11 +6,17 @@ description = "Host MediaDecodeBackend bridging MakepadOS browser media seam to 
 license = "MIT OR Apache-2.0"
 
 [dependencies]
+makepad-lock-free = { path = "../../lock_free" }
+makepad-web-audio = { path = "../audio" }
 makepad-web-types = { path = "../types" }
 makepad-platform = { path = "../../../platform", version = "2.0.0" }
 makepad-video = { package = "makepad-platform-video", path = "../../../platform/video", version = "1.0.0" }
 makepad-opus = { path = "../../opus" }
 makepad-audio-decode = { path = "../../audio_decode" }
 
+[dev-dependencies]
+# Exercise decodeAudioData with the platform backend injected into a page.
+makepad-web-runtime = { path = "../runtime" }
+
 [lints.rust]
-unexpected_cfgs = { level = "warn", check-cfg = ['cfg(makepad_os)'] }
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(makepad_os)', 'cfg(relax)'] }

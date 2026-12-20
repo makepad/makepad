@@ -2,7 +2,8 @@
 //!
 #![forbid(unsafe_code)]
 use makepad_os_net::{crypto::sha256, tls13::{build_psk_extension, fill_psk_binder, TlsClientConfig,
-    TlsError, TlsHelloProfile, EXT_PRE_SHARED_KEY}, tls13_verify::{TranscriptHash, CLIENT_SIG_SCHEMES}};
+    TlsError, TlsHelloProfile, EXT_APPLICATION_SETTINGS_NEW as ALPS, EXT_ENCRYPTED_CLIENT_HELLO as ECH, EXT_PRE_SHARED_KEY,
+    EXT_TRUST_ANCHORS as TRUST_ANCHORS, GROUP_X25519MLKEM768}, tls13_verify::{TranscriptHash, CLIENT_SIG_SCHEMES}};
 use super::{crypto::Suite, invalid, wire::take, Result};
 use std::collections::BTreeMap;
 
@@ -49,6 +50,9 @@ pub(super) fn extensions<'a>(b: &mut &'a [u8], client_hello: bool) -> Result<BTr
     Ok(map)
 }
 pub(super) const H3: &[u8] = b"\x00\x03\x02h3";
+/// What Chromium adds to the schemes of [`CLIENT_SIG_SCHEMES`] over QUIC: RSA PKCS#1 with SHA-1,
+/// which only ever described certificates and which neither browser accepts in one.
+const SIG_RSA_PKCS1_SHA1: u16 = 0x0201;
 
 fn codes(width: usize, list: &[u16]) -> Result<Vec<u8>> {
     let mut bytes = Vec::new();
@@ -56,23 +60,30 @@ fn codes(width: usize, list: &[u16]) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
+/// `ech` is the GREASE `encrypted_client_hello` body of a Chromium hello.
 pub(super) fn client_hello(
-    random: &[u8; 32], group: u16, key: &[u8], cfg: &TlsClientConfig, params: &[u8], cookie: Option<&[u8]>,
-    prefix: Option<&TranscriptHash>,
+    random: &[u8; 32], group: u16, key: &[u8], hybrid: Option<&[u8]>, ech: &[u8], cfg: &TlsClientConfig, params: &[u8],
+    cookie: Option<&[u8]>, prefix: Option<&TranscriptHash>,
 ) -> Result<Vec<u8>> {
+    let chromium = cfg.hello_profile == TlsHelloProfile::Chromium;
     let seed = sha256(&[b"mkp-tls-grease".as_slice(), random].concat());
     let grease = |i: usize| (seed[i] & 0xf0) | 0x0a;
     let ext1 = grease(1);
     let mut ext2 = grease(2);
     if ext1 == ext2 { ext2 = ext2.wrapping_add(0x10); }
     let grease_group = u16::from_be_bytes([grease(3); 2]);
+    // Chromium leaves GREASE out of its QUIC hello.
+    let codes = |width: usize, lead: u16, list: &[u16]| {
+        codes(width, &(!chromium).then_some(lead).into_iter().chain(list.iter().copied()).collect::<Vec<_>>())
+    };
     let mut b = vec![3, 3];
     b.extend(random);
     b.push(0); // QUIC never uses the TLS legacy session ID
-    b.extend(codes(2, &[u16::from_be_bytes([grease(0); 2]), 0x1301, 0x1302, 0x1303])?);
+    b.extend(codes(2, u16::from_be_bytes([grease(0); 2]), &[0x1301, 0x1302, 0x1303])?);
     b.extend([1, 0]);
     let mut order = [0, 10, 16, 5, 13, 18, 51, 45, 43, 27, 35, 57, 44];
-    if cfg.hello_profile == TlsHelloProfile::Chromium {
+    if chromium {
+        order = [0, 10, 16, 13, 51, 45, 43, 27, 57, 44, ALPS, ECH, TRUST_ANCHORS];
         let seed = sha256(&[b"mkp-ext-perm".as_slice(), random].concat());
         for (i, draw) in (1..order.len()).rev().zip(seed.chunks_exact(2)) {
             let j = u16::from_be_bytes([draw[0], draw[1]]) as usize % (i + 1);
@@ -80,7 +91,7 @@ pub(super) fn client_hello(
         }
     }
     let mut e = Vec::new();
-    ext(&mut e, u16::from_be_bytes([ext1; 2]), &[])?;
+    if !chromium { ext(&mut e, u16::from_be_bytes([ext1; 2]), &[])?; }
     for id in order {
         match id {
             0 => {
@@ -92,14 +103,30 @@ pub(super) fn client_hello(
                     ext(&mut e, id, &names)?;
                 }
             }
-            10 => ext(&mut e, id, &codes(2, &[grease_group, 29, 23, 24])?)?,
+            10 if chromium => ext(&mut e, id, &codes(2, grease_group, &[GROUP_X25519MLKEM768, 29, 23, 24])?)?,
+            10 => ext(&mut e, id, &codes(2, grease_group, &[29, 23, 24])?)?,
             16 => ext(&mut e, id, H3)?,
             5 => ext(&mut e, id, &[1, 0, 0, 0, 0])?,
-            13 => ext(&mut e, id, &codes(2, CLIENT_SIG_SCHEMES)?)?,
+            13 => {
+                let last = chromium.then_some(SIG_RSA_PKCS1_SHA1);
+                let schemes: Vec<_> = CLIENT_SIG_SCHEMES.iter().copied().chain(last).collect();
+                ext(&mut e, id, &self::codes(2, &schemes)?)?;
+            }
+            ALPS => ext(&mut e, id, H3)?,
+            ECH => ext(&mut e, id, ech)?,
+            // An empty list names no anchor but still asks the server which ones it has.
+            TRUST_ANCHORS => ext(&mut e, id, &[0, 0])?,
             18 | 35 => ext(&mut e, id, &[])?,
             51 => {
-                let mut entries = grease_group.to_be_bytes().to_vec();
-                entries.extend([0, 1, 0]);
+                let mut entries = Vec::new();
+                if !chromium {
+                    entries.extend(grease_group.to_be_bytes());
+                    entries.extend([0, 1, 0]);
+                }
+                if let Some(offer) = hybrid {
+                    entries.extend(GROUP_X25519MLKEM768.to_be_bytes());
+                    push(&mut entries, 2, offer)?;
+                }
                 entries.extend(group.to_be_bytes());
                 push(&mut entries, 2, key)?;
                 let mut shares = Vec::new();
@@ -107,9 +134,9 @@ pub(super) fn client_hello(
                 ext(&mut e, id, &shares)?;
             }
             45 => ext(&mut e, id, &[1, 1])?,
-            43 => ext(&mut e, id, &codes(1, &[u16::from_be_bytes([grease(4); 2]), 0x0304])?)?,
+            43 => ext(&mut e, id, &codes(1, u16::from_be_bytes([grease(4); 2]), &[0x0304])?)?,
             27 if cfg.cert_decompressor.is_some() && !cfg.cert_compress_algs.is_empty() => {
-                ext(&mut e, id, &codes(1, &cfg.cert_compress_algs)?)?;
+                ext(&mut e, id, &self::codes(1, &cfg.cert_compress_algs)?)?;
             }
             57 => ext(&mut e, id, params)?,
             44 => {
@@ -122,7 +149,7 @@ pub(super) fn client_hello(
             _ => {}
         }
     }
-    ext(&mut e, u16::from_be_bytes([ext2; 2]), &[0])?;
+    if !chromium { ext(&mut e, u16::from_be_bytes([ext2; 2]), &[0])?; }
     if let Some(ticket) = &cfg.resumption_ticket {
         let psk = build_psk_extension(ticket);
         let unpadded = 4 + b.len() + 2 + e.len() + psk.len();
@@ -231,13 +258,14 @@ pub(super) fn parse_hello(mut b: &[u8], client: bool, prefer_group: Option<u16>)
         }
         shares = entries;
         let groups = vector_codes(required(&e, 10)?, 2)?;
-        prefer_group.into_iter().chain([29u16, 23, 24])
+        prefer_group.into_iter().chain([GROUP_X25519MLKEM768, 29, 23, 24])
             .find(|g| groups.chunks_exact(2).any(|bytes| bytes == g.to_be_bytes()))
             .ok_or_else(|| invalid("no supported group"))?
     } else {
         num(&mut shares).map_err(|_| TlsError::IllegalParameter)?
     };
     let expected_len = match group {
+        GROUP_X25519MLKEM768 => if client { 1216 } else { 1120 },
         29 => 32, 23 => 65, 24 => 97, _ => return Err(TlsError::IllegalParameter.into()),
     };
     let key = if client {

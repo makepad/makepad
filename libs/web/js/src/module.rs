@@ -437,9 +437,9 @@ fn link_component(cx: &mut JsContext, members: &[ModuleId]) -> JsResult<()> {
 /// Iterative Tarjan traversal. The DFS frames track the next outgoing edge;
 /// the SCC stack retains finished descendants until their root completes.
 #[derive(Default)]
-pub(crate) struct Traversal {
-    pub(crate) frames: Vec<(ModuleId, Vec<ModuleId>, usize)>,
-    pub(crate) stack: Vec<ModuleId>,
+struct Traversal {
+    frames: Vec<(ModuleId, Vec<ModuleId>, usize)>,
+    stack: Vec<ModuleId>,
     index: u32,
 }
 
@@ -529,10 +529,7 @@ pub(crate) fn exec_import_meta(cx: &mut JsContext, m: ModuleId) -> JsResult<JsVa
     let meta = cx.vm.alloc_object(None, ObjectKind::Ordinary);
     cx.vm.module_mut(m).import_meta = Some(meta);
     if let Some(hooks) = cx.vm.module_hooks {
-        let mark = cx.root_mark();
-        let result = (hooks.init_import_meta)(cx, m, meta);
-        cx.root_reset(mark);
-        if let Err(e) = result {
+        if let Err(e) = cx.with_temp_roots(|cx| (hooks.init_import_meta)(cx, m, meta)) {
             cx.vm.module_mut(m).import_meta = None;
             return Err(e);
         }
@@ -548,9 +545,9 @@ pub(crate) fn exec_dynamic_import(
     options: Option<JsValue>,
     phase: ImportPhase,
 ) -> JsResult<JsValue> {
-    let mark = cx.root_mark();
-    if let Some(o) = options { cx.root(o); }
-    let result = cx.to_string(spec).and_then(|s| {
+    let result = cx.with_temp_roots(|cx| {
+        if let Some(o) = options { cx.root(o); }
+        let s = cx.to_string(spec)?;
         if let Some(attr_hook) = cx.vm.attributed_import_hook {
             let mut attrs = match options {
                 Some(o) => collect_import_attributes(cx, o)?,
@@ -580,7 +577,6 @@ pub(crate) fn exec_dynamic_import(
             None => (hooks.dynamic_import)(cx, referrer, &s),
         }
     });
-    cx.root_reset(mark);
     let promise = match result {
         Ok(p) => p,
         Err(JsException::Thrown(e)) => {
@@ -665,13 +661,11 @@ pub(crate) fn source_export_module(vm: &mut Vm, url: &str, source_obj: ObjId) ->
 /// ECMA-262 §16.2.1.12 `ParseJSONModule`: parses `json` as a single JSON value
 /// and returns a synthetic module whose only export, `default`, is that value.
 pub(crate) fn json_module(cx: &mut JsContext<'_>, url: &str, json: &str) -> Result<ModuleId, JsException> {
-    let mark = cx.root_mark();
-    let result = crate::builtins::json::parse_whole(cx, json).and_then(|value| {
+    cx.with_temp_roots(|cx| {
+        let value = crate::builtins::json::parse_whole(cx, json)?;
         cx.root(value);
         default_export_module(cx.vm, url, value)
-    });
-    cx.root_reset(mark);
-    result
+    })
 }
 
 fn execute_module(cx: &mut JsContext, m: ModuleId) -> JsResult<JsValue> {
@@ -786,7 +780,7 @@ fn on_async_module_settled(cx: &mut JsContext, _: JsValue, args: &[JsValue]) -> 
     Ok(JsValue::UNDEFINED)
 }
 
-pub(crate) fn inner_module_evaluation(cx: &mut JsContext, root: ModuleId, dfs: &mut Traversal) -> JsResult<()> {
+fn inner_module_evaluation(cx: &mut JsContext, root: ModuleId, dfs: &mut Traversal) -> JsResult<()> {
     dfs.visit_eval(cx.vm, root);
     while let Some((m, dep_opt)) = dfs.frames.last().map(|(m, list, edge)| (*m, list.get(*edge).copied())) {
         if let Some(dep) = dep_opt {
@@ -831,6 +825,37 @@ pub(crate) fn inner_module_evaluation(cx: &mut JsContext, root: ModuleId, dfs: &
     Ok(())
 }
 
+/// Evaluate a linked graph. Cache a script failure on its unfinished cycle,
+/// but restore retryable state and detach async parents on a budget abort.
+pub(crate) fn evaluate_linked(cx: &mut JsContext, root: ModuleId) -> JsResult<()> {
+    let mut dfs = Traversal::default();
+    let Err(error) = inner_module_evaluation(cx, root, &mut dfs) else { return Ok(()) };
+    for &m in &dfs.stack {
+        let rec = cx.vm.module_mut(m);
+        rec.async_eval = false;
+        match error {
+            JsException::Thrown(value) => {
+                rec.cycle_root = Some(root);
+                rec.eval_error = Some(value);
+                rec.status = Evaluated;
+            }
+            JsException::BudgetExceeded => {
+                rec.status = Linked;
+                rec.pending_async_deps = 0;
+                rec.async_parents.clear();
+                rec.top_level_cap = None;
+            }
+        }
+    }
+    if error == JsException::BudgetExceeded {
+        let aborted: HashSet<_> = dfs.stack.into_iter().collect();
+        for rec in &mut cx.vm.modules {
+            rec.async_parents.retain(|p| !aborted.contains(p));
+        }
+    }
+    Err(error)
+}
+
 pub(crate) fn evaluate_module(cx: &mut JsContext, root: ModuleId) -> JsResult<ObjId> {
     let root = match cx.vm.module(root).status {
         Evaluated | EvaluatingAsync => cx.vm.module(root).cycle_root.unwrap_or(root),
@@ -843,30 +868,10 @@ pub(crate) fn evaluate_module(cx: &mut JsContext, root: ModuleId) -> JsResult<Ob
     cx.vm.module_mut(root).top_level_cap = Some((promise, yes, no));
     if cx.vm.module(root).status == EvaluatingAsync { return Ok(promise); }
     if cx.vm.module(root).status == Linked {
-        let mut dfs = Traversal::default();
-        if let Err(e) = inner_module_evaluation(cx, root, &mut dfs) {
-            for &m in &dfs.stack {
-                let rec = cx.vm.module_mut(m);
-                rec.async_eval = false;
-                match e {
-                    JsException::Thrown(value) => {
-                        rec.cycle_root = Some(root);
-                        rec.eval_error = Some(value);
-                        rec.status = Evaluated;
-                    }
-                    JsException::BudgetExceeded => {
-                        rec.status = Linked;
-                        rec.pending_async_deps = 0;
-                        rec.async_parents.clear();
-                        rec.top_level_cap = None;
-                    }
-                }
-            }
-            if e == JsException::BudgetExceeded {
-                let aborted: HashSet<_> = dfs.stack.into_iter().collect();
-                for rec in &mut cx.vm.modules { rec.async_parents.retain(|p| !aborted.contains(p)); }
-                return Err(e);
-            }
+        // Script errors settle the top-level promise below.
+        match evaluate_linked(cx, root) {
+            Ok(()) | Err(JsException::Thrown(_)) => {}
+            Err(error) => return Err(error),
         }
     }
     if cx.vm.module(root).status == Evaluated {

@@ -294,7 +294,8 @@ ctx.startRendering().then(r => { const d = r.getChannelData(0); window.got = [sr
 const live = new AudioContext();
 const far = live.createBufferSource(); far.buffer = live.createBuffer(1, 128, 48000); far.connect(live.destination); far.start(1e300);
 const held = live.createConstantSource(); held.connect(live.destination); held.start(); held.stop(1e300);
-window.live = live.state;
+window.liveCtx = live;
+window.liveAtStart = live.state;
 </script>";
     let config = RuntimeConfig { web_audio_policy: WebAudioPolicy::AllowAll, audio_autoplay: AudioAutoplayPolicy::Allow, ..RuntimeConfig::default() };
     let mut tab = Tab::open(&[], config, html);
@@ -302,7 +303,9 @@ window.live = live.state;
     assert_eq!(tab.eval("window.got"), "true,0.25,0.25,0.25", "the samples written after `.buffer =` are the ones played");
     assert_eq!(tab.eval("window.again"), "InvalidStateError,ok,ok,InvalidStateError", "a source takes one buffer, null or not in between");
     assert_eq!(tab.eval("window.copied"), "0,0,0,0.5|0,0,0.5,0.75", "copyToChannel past the end copies nothing");
-    assert_eq!(tab.eval("window.live"), "running", "the realtime context runs");
+    // W3C: suspended at construction; with autoplay allowed, running from a later task.
+    assert_eq!(tab.eval("window.liveAtStart"), "suspended", "a new realtime context starts suspended");
+    tab.wait_js("liveCtx.state === 'running'");
     let wake = tab.page.next_wakeup();
     assert!(wake.is_none_or(|d| d >= Duration::from_secs(60)), "a far-off end is no near wake-up: {wake:?}");
 }
@@ -367,4 +370,18 @@ fn devtools_net_bounds_preview_bytes_until_inspected() {
     let entries = tab.page.devtools_network_entries();
     let late = entries.iter().find(|e| e.url.ends_with("/late.txt")).expect("the late fetch's entry");
     assert_eq!(late.response_preview.as_ref().map(String::len), Some(64 * 1024));
+}
+
+#[test]
+fn a_frames_live_audio_context_closes() {
+    let routes = [route("/audio.html", "text/html", "<!doctype html><script>
+const ctx = new AudioContext();
+ctx.close().then(() => top.got.push(ctx.state), e => top.got.push(e.name));
+ctx.close().then(() => top.got.push('twice'), e => top.got.push(e.name));
+</script>")];
+    let html = "<!doctype html><script>window.got = []</script><iframe src=/audio.html></iframe>";
+    let config = RuntimeConfig { web_audio_policy: WebAudioPolicy::AllowAll, ..RuntimeConfig::default() };
+    let mut tab = Tab::open(&routes, config, html);
+    tab.wait_js("got.length === 2");
+    assert_eq!(tab.eval("got.slice().sort().join()"), "InvalidStateError,closed");
 }

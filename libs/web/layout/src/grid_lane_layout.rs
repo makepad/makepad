@@ -94,7 +94,7 @@ fn sizing_items(
         return lane_wm::sizing_items(ctx, g, axis, available, groups);
     }
     if axis == 0 {
-        return subgrid::column_values(ctx, g, bs.justify_items, bs.align_items, available[1], bs.align_content, None);
+        return subgrid::column_values(ctx, g, bs.grid.justify_items, bs.align_items, available[1], bs.align_content, None);
     }
     let tracks = &g.tracks[axis];
     let mut ordinary = Vec::new();
@@ -127,7 +127,7 @@ fn sizing_items(
         value.span = span.clone();
         let style = &it.node.style;
         let e = box_edges(style, available[0].unwrap_or(0.0));
-        let Some(last) = super::row_baseline_mode(it.node, &[], bs, &e) else {
+        let Some(last) = super::row_baseline_mode(it.node, None, &[], bs, &e) else {
             ordinary.push(Some(value));
             continue;
         };
@@ -136,7 +136,7 @@ fn sizing_items(
             let span = start..start + span.len();
             let spanned = &tracks[span.clone()];
             if spanned.iter().any(|t| t.collapsed) { continue; }
-            let baseline = super::row_baseline_mode(it.node, spanned, bs, &e)
+            let baseline = super::row_baseline_mode(it.node, None, spanned, bs, &e)
                 .map(|_| (last, metrics[usize::from(last)]));
             rows.push(subgrid::RowValue { value: Contribution { span, ..value }, baseline });
         }
@@ -180,9 +180,9 @@ fn track_positions(
     let p = size(g, available[axis]);
     if axis == 1
         && available[1].is_none()
-        && (g.tracks[1].iter().any(|t| t.has_percent) || bs.row_gap.resolve_opt(None).is_none())
+        && (g.tracks[1].iter().any(|t| t.has_percent) || bs.limits.row_gap.resolve_opt(None).is_none())
     {
-        g.gaps[1] = bs.row_gap.resolve(p.extent).max(0.0);
+        g.gaps[1] = bs.limits.row_gap.resolve(p.extent).max(0.0);
         reset_tracks(&mut g.tracks[1], Some(p.extent));
         return size(g, Some(p.extent));
     }
@@ -218,7 +218,7 @@ fn item_constraint(
     };
     let track_x = (axis == 0) != vertical;
     let opposite_auto = if track_x { s.height.is_auto() } else { s.width.is_auto() };
-    let normal_stretches = !non_stretch_replaced(node) && (opposite_auto || s.aspect_ratio.effective(None).is_none());
+    let normal_stretches = !non_stretch_replaced(node) && (opposite_auto || s.limits.aspect_ratio.effective(None).is_none());
     let stretch = align.kw == SelfKw::Stretch || (align.kw == SelfKw::Normal && normal_stretches);
     let mut c = Constraint {
         cb_width,
@@ -229,12 +229,12 @@ fn item_constraint(
     };
     if track_x && stretch && s.width.is_auto() && !e.auto[3] && !e.auto[1] {
         let pb = e.pb_width();
-        let (min, max) = min_max(&s.min_width, &s.max_width, Some(cb_width), pb, s.box_sizing);
+        let (min, max) = min_max(&s.limits.min_width, &s.limits.max_width, Some(cb_width), pb, s.limits.box_sizing);
         c.width = WidthMode::Forced(clamp(cb_width - e.margin.horizontal() - pb, min, max) + pb);
     }
     if !track_x && stretch && s.height.is_auto() && !e.auto[0] && !e.auto[2] {
         let pb = e.pb_height();
-        let (min, max) = min_max(&s.min_height, &s.max_height, cb_height, pb, s.box_sizing);
+        let (min, max) = min_max(&s.limits.min_height, &s.limits.max_height, cb_height, pb, s.limits.box_sizing);
         c.forced_height = cb_height.map(|h| clamp(h - e.margin.vertical() - pb, min, max) + pb);
     }
     // Size the inline axis first. A subsequent explicit block-axis stretch
@@ -360,7 +360,7 @@ pub(crate) fn layout<'a>(
             }
             let baseline = if !vertical && axis == 1 && subgrid::template(it.node, 1).is_none() {
                 let e = box_edges(&it.node.style, w);
-                super::row_baseline_mode(it.node, &tracks[span.clone()], bs, &e)
+                super::row_baseline_mode(it.node, None, &tracks[span.clone()], bs, &e)
             } else {
                 None
             };
@@ -384,7 +384,7 @@ pub(crate) fn layout<'a>(
         width
     };
     let mut natural = intrinsic;
-    let stack_gap = if axis == 0 { &bs.row_gap } else { &bs.column_gap };
+    let stack_gap = if axis == 0 { &bs.limits.row_gap } else { &bs.limits.column_gap };
     if track_x && height.is_none() && stack_gap.resolve_opt(None).is_none() {
         // Cyclic gaps contribute zero percentage to the intrinsic size. Pack
         // again against the resolved box, reusing items of the same breadth.
@@ -467,6 +467,7 @@ pub(crate) fn layout<'a>(
         tracks.iter().map(|t| t.base).sum::<f32>() + crate::grid_size::gutter(tracks, g.gaps[axis])
     };
     inner.height = if track_x { extent } else { p.extent };
+    let mut decorations = g.style.gap_decorations().map(|style| (style, Vec::with_capacity(placed.len())));
     inner.collapse_through = false;
     for (index, (it, item)) in g.items.iter().zip(placed).enumerate() {
         let Placed {
@@ -503,15 +504,15 @@ pub(crate) fn layout<'a>(
         let stack_self = if vertical { align } else { justify };
         let anon_vertical_rl = vertical && map.block_rev && it.node.id.is_none()
             && crate::grid_wm::has_vertical_lines(it.node) && stack_self.kw == SelfKw::Normal;
-        if slack > 0.0 && s.aspect_ratio.effective(None).is_none() {
+        if slack > 0.0 && s.limits.aspect_ratio.effective(None).is_none() {
             if track_x && (if vertical { justify } else { align }).kw == SelfKw::Stretch && s.height.is_auto() && !e.auto[0] && !e.auto[2] {
                 let pb = e.pb_height();
-                let (lo, hi) = min_max(&s.min_height, &s.max_height, height, pb, s.box_sizing);
+                let (lo, hi) = min_max(&s.limits.min_height, &s.limits.max_height, height, pb, s.limits.box_sizing);
                 constraint.forced_height = Some(clamp(h - e.margin.vertical() - pb, lo, hi) + pb);
                 frag = relayout(ctx, &constraint);
             } else if !track_x && (stack_self.kw == SelfKw::Stretch || (anon_vertical_rl && !non_stretch_replaced(it.node))) && s.width.is_auto() && !e.auto[3] && !e.auto[1] {
                 let pb = e.pb_width();
-                let (lo, hi) = min_max(&s.min_width, &s.max_width, Some(width), pb, s.box_sizing);
+                let (lo, hi) = min_max(&s.limits.min_width, &s.limits.max_width, Some(width), pb, s.limits.box_sizing);
                 constraint.width = WidthMode::Forced(clamp(w - e.margin.horizontal() - pb, lo, hi) + pb);
                 frag = relayout(ctx, &constraint);
             }
@@ -523,10 +524,10 @@ pub(crate) fn layout<'a>(
         ], vertical);
         let [(ax, safe_x, end_x), (ay, safe_y, end_y)] = physical_align;
         let free = w - frag.size.width - e.margin.horizontal();
-        let inline_end = if !vertical && axis == 0 { inline.collect(ctx, &g, it, &span, &e, inner.children.len(), &mut frag) } else { None };
+        let inline_end = if !vertical && axis == 0 { inline.collect(ctx, &g, it, &span, &e, None, inner.children.len(), &mut frag) } else { None };
         if vertical && track_x {
             let metric = vertical_baselines.aligned_metric(index, map.block_rev);
-            inline.collect_measured(metric, inner.children.len(), &mut frag);
+            inline.collect_measured(metric, None, inner.children.len(), &mut frag);
         }
         let dx = if let Some(offset) = vertical_baselines.offset(index, track_x, free) {
             offset
@@ -552,7 +553,28 @@ pub(crate) fn layout<'a>(
         let (x, y) = if track_x { (grid_start, stack_start) } else { (stack_start, grid_start) };
         frag.pos = Point::new(x + e.margin.left + dx, y + e.margin.top + dy);
         frag.grid_area_size = Some(makepad_web_types::Size::new(w, h));
+        if let Some((_, items)) = &mut decorations {
+            // Gap placement follows packing order. Visibility and collisions
+            // use the actual margin boxes after self-alignment.
+            let (across, along, grid_outer) = if track_x {
+                (x + dx, y + dy, frag.size.width + e.margin.horizontal())
+            } else {
+                (y + dy, x + dx, frag.size.height + e.margin.vertical())
+            };
+            let outer = stacking_size(&frag, dim);
+            let across = lane_wm::physical_start(map, axis, across, grid_outer, p.extent);
+            let along = lane_wm::physical_start(map, 1-axis, along, outer, extent);
+            let along = if flow.fill_reverse { extent - along - outer } else { along };
+            items.push(crate::gap_rules::LaneItem {
+                span, at: stack_offset + at, across: across..across + grid_outer, along: along..along + outer,
+            });
+        }
         inner.children.push(frag);
+    }
+    if let Some((style, items)) = decorations {
+        let stack = stack_offset..stack_offset + lane_end;
+        inner.gap_rules = crate::gap_rules::lanes(&g, &p, style, axis, reversed, stack, extent, gap,
+            (0..items.len()).map(|k| &items[visual_order.get(k).copied().unwrap_or(k)]));
     }
     let stack = Positions {
         spacing: 0.0,
@@ -613,7 +635,7 @@ pub(crate) fn layout<'a>(
             ] {
                 // An absolutely positioned item's default static position is
                 // the flow-start edge, including on a reversed track axis.
-                let auto = if dim == 0 { child.justify_self == makepad_web_css::JustifySelf::Auto }
+                let auto = if dim == 0 { child.grid.justify_self == makepad_web_css::JustifySelf::Auto }
                     else { child.align_self == makepad_web_css::AlignSelf::Auto };
                 let flow_start = auto && alignment.kw == SelfKw::Normal;
                 if reversed[dim] && (flow_start || reverse::self_align(alignment, true, dim != axis).kw != alignment.kw) {

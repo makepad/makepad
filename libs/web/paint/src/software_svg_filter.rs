@@ -23,9 +23,14 @@ use makepad_web_css::{mul_affine, Filter};
 use makepad_web_types::{FilterOp, Rect, Size, TextMeasurer};
 use std::collections::HashMap;
 
-const MAX_FILTER_DIM: i32 = 2048;
+#[path = "software_svg_filter_tiles.rs"]
+mod tiles;
+use tiles::{reach, Bounds, Graph, Input};
 
-pub(crate) fn css_filter_op_to_ops(op: CssFilterOp) -> Vec<FilterOp> {
+// One RGBA-f32 working tile is 1 MiB, plus the filter's input halo.
+const TILE: i32 = 256;
+
+pub fn css_filter_op_to_ops(op: CssFilterOp) -> Vec<FilterOp> {
     let f = match op {
         CssFilterOp::Blur(v) => Filter::Blur(v),
         CssFilterOp::Brightness(v) => Filter::Brightness(v),
@@ -41,19 +46,6 @@ pub(crate) fn css_filter_op_to_ops(op: CssFilterOp) -> Vec<FilterOp> {
         }
     };
     filter_ops(&[f])
-}
-
-fn clamp_bounds(b: [i32; 4], center: [i32; 4]) -> [i32; 4] {
-    let mut out = b;
-    if out[2] - out[0] > MAX_FILTER_DIM {
-        out[0] = out[0].max(center[0] - MAX_FILTER_DIM / 2);
-        out[2] = (out[0] + MAX_FILTER_DIM).min(out[2]);
-    }
-    if out[3] - out[1] > MAX_FILTER_DIM {
-        out[1] = out[1].max(center[1] - MAX_FILTER_DIM / 2);
-        out[3] = (out[1] + MAX_FILTER_DIM).min(out[3]);
-    }
-    out
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -81,6 +73,53 @@ fn rect_in_units(
     )
 }
 
+/// The filter region in the referencing element's user space, shared by both renderers.
+pub fn svg_filter_region(def: &SvgFilterDef, bbox: Rect, basis: (f32, f32)) -> Rect {
+    rect_in_units(def.units, Some(def.x), Some(def.y), Some(def.width), Some(def.height), bbox, bbox, basis, def.font_size)
+}
+
+/// Primitive subregions before clipping to the filter region. An unnamed input
+/// uses the previous primitive's region, including when that primitive was named.
+pub fn svg_primitive_regions(def: &SvgFilterDef, bbox: Rect, basis: (f32, f32)) -> impl Iterator<Item = Rect> + '_ {
+    let filter_rect = svg_filter_region(def, bbox, basis);
+    let mut last_region = filter_rect;
+    let mut regions = HashMap::new();
+    let prim_scale = if def.prim_units == SvgUnits::ObjectBoundingBox { (bbox.width, bbox.height) } else { (1.0, 1.0) };
+    def.prims.iter().enumerate().map(move |(i, prim)| {
+        let input_region = |name: Option<&str>| match name {
+            Some("SourceGraphic" | "SourceAlpha" | "BackgroundImage" | "BackgroundAlpha" | "FillPaint" | "StrokePaint") => filter_rect,
+            Some(name) => regions.get(name).copied().unwrap_or(last_region),
+            None => last_region,
+        };
+        let join = |a: Rect, b: Rect| {
+            let (x, y) = (a.x.min(b.x), a.y.min(b.y));
+            Rect::new(x, y, a.right().max(b.right()) - x, a.bottom().max(b.bottom()) - y)
+        };
+        let default = match &prim.kind {
+            PrimKind::Flood { .. } | PrimKind::Turbulence { .. } | PrimKind::Image { .. } | PrimKind::Tile => filter_rect,
+            PrimKind::Offset { dx, dy } if !matches!(prim.in1.as_deref(), Some("SourceGraphic" | "SourceAlpha")) && i != 0 => {
+                let mut region = input_region(prim.in1.as_deref());
+                region.x += dx * prim_scale.0;
+                region.y += dy * prim_scale.1;
+                region
+            }
+            PrimKind::Merge { inputs } => inputs.iter().map(|n| input_region(n.as_deref())).reduce(join).unwrap_or(filter_rect),
+            PrimKind::Composite { .. } | PrimKind::Blend { .. } | PrimKind::DisplacementMap { .. } =>
+                join(input_region(prim.in1.as_deref()), input_region(prim.in2.as_deref())),
+            _ => input_region(prim.in1.as_deref()),
+        };
+        let sub_rect = rect_in_units(def.prim_units, prim.x, prim.y, prim.width, prim.height, default, bbox, basis, def.font_size);
+        last_region = sub_rect;
+        if let Some(name) = &prim.result { regions.insert(name.as_str(), sub_rect); }
+        sub_rect
+    })
+}
+
+/// A flood or shadow colour in a primitive's premultiplied working space.
+pub fn svg_filter_color(color: (f32, f32, f32, f32), opacity: f32, interp: ColorInterp) -> [f32; 4] {
+    convert_px(premul_f32(color, opacity), ColorInterp::Srgb, interp)
+}
+
 enum ResolvedStep<'a> {
     Css { op: CssFilterOp, tainted: bool },
     Local(&'a SvgFilterDef),
@@ -97,12 +136,12 @@ impl Raster<'_> {
         for step in steps {
             if let SvgFilterStep::Url(id) = step {
                 if let Some(def) = doc.defs.filter_defs.get(id) {
-                    let fr = rect_in_units(def.units, Some(def.x), Some(def.y), Some(def.width), Some(def.height), bbox, bbox, basis, def.font_size);
+                    let fr = svg_filter_region(def, bbox, basis);
                     domain = union_bounds(domain, pixel_bounds(sp.device_rect(fr), 2.0));
                 }
             }
         }
-        clamp_bounds(domain, clip_domain)
+        intersect(domain, reach(clip_domain))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -140,7 +179,9 @@ impl Raster<'_> {
         // A backdrop read as `SourceGraphic` may hold pixels the page cannot see (Filter
         // Effects 2 §3.2), so it starts tainted.
         let mut tainted = source_tainted;
-        for step in resolved {
+        let count = resolved.len();
+        for (i, step) in resolved.into_iter().enumerate() {
+            let target = if i + 1 == count { target } else { reach(target) };
             match step {
                 ResolvedStep::Css { op, tainted: step_tainted } => {
                     tainted |= step_tainted;
@@ -184,16 +225,59 @@ impl Raster<'_> {
         current_color: (f32, f32, f32, f32), src_layer: &Layer, src_tainted: bool,
         sp: Space, target: [i32; 4], budget: &mut SvgBudget, measurer: &mut dyn TextMeasurer,
     ) -> (Layer, bool) {
-        let filter_rect = rect_in_units(def.units, Some(def.x), Some(def.y), Some(def.width), Some(def.height), bbox, bbox, basis, def.font_size);
+        let filter_rect = svg_filter_region(def, bbox, basis);
         if filter_rect.width <= 0.0 || filter_rect.height <= 0.0 || def.prims.is_empty() {
             return (Layer::new([0; 4], [0.0; 4], 1.0), src_tainted);
         }
-        let f_bounds = clamp_bounds(pixel_bounds(sp.snapped(filter_rect).unwrap_or_else(|| sp.device_rect(filter_rect)), 0.0), target);
-        if f_bounds[0] >= f_bounds[2] || f_bounds[1] >= f_bounds[3] {
-            return (Layer::new([0; 4], [0.0; 4], 1.0), src_tainted);
+        let bounds = pixel_bounds(sp.snapped(filter_rect).unwrap_or_else(|| sp.device_rect(filter_rect)), 0.0);
+        let visible = intersect(bounds, target);
+        let [l, t, r, b] = visible;
+        if r <= l || b <= t { return (Layer::new(visible, [0.; 4], 1.), src_tainted); }
+        let graph = Graph::new(def, bbox, basis, bounds, sp);
+        let mut evaluate = |tile, budget: &mut SvgBudget| {
+            let need = graph.required(def, tile, reach(target));
+            self.eval_svg_tile(doc, def, basis, current_color, src_layer, src_tainted,
+                &graph, &need, budget, measurer)
+        };
+        // A single tile already owns the complete output. Transfer the pixels
+        // directly and charge its traversal against the caller's budget.
+        if r - l <= TILE && b - t <= TILE {
+            let result = evaluate(visible, budget);
+            return (Layer { bounds: visible, domain: visible, px: result.px, alpha: 1. }, result.tainted);
         }
+        let mut layer = Layer::new(visible, [0.; 4], 1.);
+        let mut tainted = false;
+        // A tile repeats the same scene traversal for feImage. Charge the worst
+        // traversal once so tiling does not cause a mid-image budget cutoff.
+        let mut visited = budget.visited_nodes;
+        for top in (t..b).step_by(TILE as usize) {
+            for left in (l..r).step_by(TILE as usize) {
+                let tile = [left, top, (left + TILE).min(r), (top + TILE).min(b)];
+                let mut tile_budget = budget.clone();
+                let result = evaluate(tile, &mut tile_budget);
+                visited = visited.max(tile_budget.visited_nodes);
+                tainted |= result.tainted;
+                let width = (tile[2] - left) as usize;
+                for (y, row) in result.px.chunks_exact(width).enumerate() {
+                    let start = layer.index(left, top + y as i32);
+                    layer.px[start..start + width].copy_from_slice(row);
+                }
+            }
+        }
+        budget.visited_nodes = visited;
+        (layer, tainted)
+    }
+
+    fn eval_svg_tile(
+        &self, doc: &SvgDocument, def: &SvgFilterDef, basis: (f32, f32),
+        current_color: (f32, f32, f32, f32), src_layer: &Layer, src_tainted: bool,
+        graph: &Graph, need: &[Bounds], budget: &mut SvgBudget, measurer: &mut dyn TextMeasurer,
+    ) -> FilterBuf {
+        let sp = graph.space;
+        let prim_scale = graph.scale;
+        let (sx_dev, sy_dev) = graph.device;
         let copy_src = |bounds: [i32; 4]| {
-            let mut b = FilterBuf::new(bounds, f_bounds, ColorInterp::Srgb);
+            let mut b = FilterBuf::new(bounds, graph.region, ColorInterp::Srgb);
             b.tainted = src_tainted;
             let [x0, y0, x1, _] = bounds;
             let w = (x1 - x0) as usize;
@@ -208,57 +292,31 @@ impl Raster<'_> {
             }
             b
         };
-        let src_graphic = copy_src(f_bounds);
-        let src_unclipped = std::cell::LazyCell::new(|| copy_src(clamp_bounds(union_bounds(f_bounds, src_layer.bounds), f_bounds)));
+        let src_graphic = std::cell::LazyCell::new(|| copy_src(intersect(need[0], graph.region)));
+        let src_unclipped = std::cell::LazyCell::new(|| copy_src(need[0]));
         let src_alpha = std::cell::LazyCell::new(|| {
             let mut alpha = src_graphic.clone();
             for p in &mut alpha.px { *p = [0.0, 0.0, 0.0, p[3]]; }
             alpha
         });
 
-        let mut named: HashMap<String, FilterBuf> = HashMap::new();
-        let mut last: Option<FilterBuf> = None;
-        let mut last_region = filter_rect;
-        let mut regions = HashMap::new();
-        let prim_scale = if def.prim_units == SvgUnits::ObjectBoundingBox { (bbox.width, bbox.height) } else { (1.0, 1.0) };
-        let (sx_dev, sy_dev) = (sp.m[0].hypot(sp.m[1]).max(1e-4), sp.m[2].hypot(sp.m[3]).max(1e-4));
-        let resolve_in = |name: Option<&str>, named: &HashMap<String, FilterBuf>, last: Option<&FilterBuf>, unclipped: bool| -> FilterBuf {
-            let fallback = || if unclipped { src_unclipped.clone() } else { src_graphic.clone() };
-            match name {
-                Some("SourceGraphic") => fallback(),
-                Some("SourceAlpha") => src_alpha.clone(),
-                Some(k) => named.get(k).cloned().or_else(|| last.cloned()).unwrap_or_else(fallback),
-                None => last.cloned().unwrap_or_else(fallback),
-            }
-        };
-
-        for prim in &def.prims {
+        let mut results: Vec<Option<FilterBuf>> = vec![None; def.prims.len()];
+        for (i, (prim, stage)) in def.prims.iter().zip(&graph.stages).enumerate() {
             let interp = prim.interp.unwrap_or(def.interp);
-            let input_region = |name: Option<&str>| match name {
-                Some("SourceGraphic" | "SourceAlpha" | "BackgroundImage" | "BackgroundAlpha" | "FillPaint" | "StrokePaint") => filter_rect,
-                Some(name) => regions.get(name).copied().unwrap_or(last_region),
-                None => last_region,
+            let f_bounds = need[i + 1];
+            let sub_rect = stage.rect;
+            let sub_bounds = intersect(f_bounds, stage.region);
+            let mut out = FilterBuf::new(f_bounds, stage.region, interp);
+            let input = |slot: usize| {
+                let buf: &FilterBuf = match stage.inputs[slot] {
+                    Input::Result(j) => results[j].as_ref().expect("live filter input"),
+                    Input::Alpha => &src_alpha,
+                    Input::Source if slot == 0 && matches!(prim.kind, PrimKind::Offset { .. } | PrimKind::DisplacementMap { .. }) => &src_unclipped,
+                    Input::Source => &src_graphic,
+                };
+                if buf.interp == interp { std::borrow::Cow::Borrowed(buf) }
+                else { std::borrow::Cow::Owned(buf.clone().into_interp(interp)) }
             };
-            let join = |a: Rect, b: Rect| {
-                let (x, y) = (a.x.min(b.x), a.y.min(b.y));
-                Rect::new(x, y, a.right().max(b.right()) - x, a.bottom().max(b.bottom()) - y)
-            };
-            let default = match &prim.kind {
-                PrimKind::Flood { .. } | PrimKind::Turbulence { .. } | PrimKind::Image { .. } | PrimKind::Tile => filter_rect,
-                PrimKind::Offset { dx, dy } if !matches!(prim.in1.as_deref(), Some("SourceGraphic" | "SourceAlpha")) && last.is_some() => {
-                    let mut region = input_region(prim.in1.as_deref());
-                    region.x += dx * prim_scale.0;
-                    region.y += dy * prim_scale.1;
-                    region
-                }
-                PrimKind::Merge { inputs } => inputs.iter().map(|n| input_region(n.as_deref())).reduce(join).unwrap_or(filter_rect),
-                PrimKind::Composite { .. } | PrimKind::Blend { .. } | PrimKind::DisplacementMap { .. } =>
-                    join(input_region(prim.in1.as_deref()), input_region(prim.in2.as_deref())),
-                _ => input_region(prim.in1.as_deref()),
-            };
-            let sub_rect = rect_in_units(def.prim_units, prim.x, prim.y, prim.width, prim.height, default, bbox, basis, def.font_size);
-            let sub_bounds = intersect(f_bounds, pixel_bounds(sp.snapped(sub_rect).unwrap_or_else(|| sp.device_rect(sub_rect)), 0.0));
-            let mut out = FilterBuf::new(f_bounds, sub_bounds, interp);
             let [fx0, fy0, fx1, _] = f_bounds;
             let fw = (fx1 - fx0) as usize;
             let [sx0, sy0, sx1, sy1] = sub_bounds;
@@ -268,14 +326,14 @@ impl Raster<'_> {
                     out.tainted = *tainted;
                     let c = if *use_cc { Some(local_color.unwrap_or(current_color)) } else { *color };
                     if let Some(base) = c {
-                        let px = convert_px(premul_f32(base, *opacity), ColorInterp::Srgb, interp);
+                        let px = svg_filter_color(base, *opacity, interp);
                         for y in sy0..sy1 {
                             for x in sx0..sx1 { out.px[(y - fy0) as usize * fw + (x - fx0) as usize] = px; }
                         }
                     }
                 }
                 PrimKind::Offset { dx, dy } => {
-                    let inp = resolve_in(prim.in1.as_deref(), &named, last.as_ref(), true).into_interp(interp);
+                    let inp = input(0);
                     out.tainted = inp.tainted;
                     let (ldx, ldy) = (dx * prim_scale.0, dy * prim_scale.1);
                     let (ddx, ddy) = (sp.m[0] * ldx + sp.m[2] * ldy, sp.m[1] * ldx + sp.m[3] * ldy);
@@ -286,7 +344,7 @@ impl Raster<'_> {
                     }
                 }
                 PrimKind::ColorMatrix(mat) => {
-                    let inp = resolve_in(prim.in1.as_deref(), &named, last.as_ref(), false).into_interp(interp);
+                    let inp = input(0);
                     out.tainted = inp.tainted;
                     for y in sy0..sy1 {
                         for x in sx0..sx1 {
@@ -301,29 +359,28 @@ impl Raster<'_> {
                         }
                     }
                 }
-                PrimKind::GaussianBlur { sx, sy, .. } => {
-                    let mut inp = resolve_in(prim.in1.as_deref(), &named, last.as_ref(), false).into_interp(interp);
+                PrimKind::GaussianBlur { sx, sy, edge_mode } => {
+                    let mut inp = input(0).into_owned();
                     out.tainted = inp.tainted;
-                    let (iw, ih) = inp.size();
-                    blur(&mut inp.px, iw, ih, Size::new(sx * prim_scale.0 * sx_dev, sy * prim_scale.1 * sy_dev));
+                    inp.blur(Size::new(sx * sx_dev, sy * sy_dev), *edge_mode);
                     for y in sy0..sy1 {
                         for x in sx0..sx1 { out.px[(y - fy0) as usize * fw + (x - fx0) as usize] = inp.get(x, y); }
                     }
                 }
                 PrimKind::DropShadow { dx, dy, sx, sy, color, current_color: use_cc, local_color, tainted, opacity } => {
-                    let inp = resolve_in(prim.in1.as_deref(), &named, last.as_ref(), false).into_interp(interp);
+                    let inp = input(0);
                     out.tainted = *tainted || inp.tainted;
                     let (iw, ih) = inp.size();
                     let mut alphas: Vec<[f32; 1]> = inp.px.iter().map(|p| [p[3]]).collect();
-                    blur(&mut alphas, iw, ih, Size::new(sx * prim_scale.0 * sx_dev, sy * prim_scale.1 * sy_dev));
+                    blur(&mut alphas, iw, ih, Size::new(sx * sx_dev, sy * sy_dev));
                     let (ldx, ldy) = (dx * prim_scale.0, dy * prim_scale.1);
                     let (ddx, ddy) = ((sp.m[0] * ldx + sp.m[2] * ldy).round() as i32, (sp.m[1] * ldx + sp.m[3] * ldy).round() as i32);
                     let base = if *use_cc { Some(local_color.unwrap_or(current_color)) } else { *color }.unwrap_or((0.0, 0.0, 0.0, 1.0));
-                    let sc = convert_px(premul_f32(base, *opacity), ColorInterp::Srgb, interp);
+                    let sc = svg_filter_color(base, *opacity, interp);
                     let [ix0, iy0, ix1, iy1] = inp.bounds;
                     for y in sy0..sy1 {
                         for x in sx0..sx1 {
-                            let (sx_i, sy_i) = (x - ddx, y - ddy);
+                            let (sx_i, sy_i) = (x.saturating_sub(ddx), y.saturating_sub(ddy));
                             let sa = if sx_i >= ix0 && sx_i < ix1 && sy_i >= iy0 && sy_i < iy1 {
                                 alphas[(sy_i - iy0) as usize * iw + (sx_i - ix0) as usize][0]
                             } else { 0.0 };
@@ -332,16 +389,16 @@ impl Raster<'_> {
                     }
                 }
                 PrimKind::Composite { op } => {
-                    let in1 = resolve_in(prim.in1.as_deref(), &named, last.as_ref(), false).into_interp(interp);
-                    let in2 = resolve_in(prim.in2.as_deref(), &named, last.as_ref(), false).into_interp(interp);
+                    let in1 = input(0);
+                    let in2 = input(1);
                     out.tainted = in1.tainted || in2.tainted;
                     for y in sy0..sy1 {
                         for x in sx0..sx1 { out.px[(y - fy0) as usize * fw + (x - fx0) as usize] = composite_px(*op, in1.get(x, y), in2.get(x, y)); }
                     }
                 }
                 PrimKind::Blend { mode } => {
-                    let in1 = resolve_in(prim.in1.as_deref(), &named, last.as_ref(), false).into_interp(interp);
-                    let in2 = resolve_in(prim.in2.as_deref(), &named, last.as_ref(), false).into_interp(interp);
+                    let in1 = input(0);
+                    let in2 = input(1);
                     let web_mode = svg_blend_to_web(*mode);
                     out.tainted = in1.tainted || in2.tainted;
                     for y in sy0..sy1 {
@@ -349,7 +406,7 @@ impl Raster<'_> {
                     }
                 }
                 PrimKind::Merge { inputs } => {
-                    let bufs: Vec<FilterBuf> = inputs.iter().map(|n| resolve_in(n.as_deref(), &named, last.as_ref(), false).into_interp(interp)).collect();
+                    let bufs: Vec<_> = (0..inputs.len()).map(input).collect();
                     out.tainted = bufs.iter().any(|b| b.tainted);
                     for y in sy0..sy1 {
                         for x in sx0..sx1 {
@@ -360,7 +417,7 @@ impl Raster<'_> {
                     }
                 }
                 PrimKind::ComponentTransfer { funcs } => {
-                    let inp = resolve_in(prim.in1.as_deref(), &named, last.as_ref(), false).into_interp(interp);
+                    let inp = input(0);
                     out.tainted = inp.tainted;
                     for y in sy0..sy1 {
                         for x in sx0..sx1 {
@@ -376,7 +433,7 @@ impl Raster<'_> {
                     }
                 }
                 PrimKind::Tile => {
-                    let inp = resolve_in(prim.in1.as_deref(), &named, last.as_ref(), false).into_interp(interp);
+                    let inp = input(0);
                     out.tainted = inp.tainted;
                     let [tx0, ty0, tx1, ty1] = inp.subregion;
                     let (tw, th) = (tx1 - tx0, ty1 - ty0);
@@ -393,8 +450,8 @@ impl Raster<'_> {
                     self.eval_fe_image(doc, href, *par, sub_rect, sub_bounds, basis, sp, interp, budget, measurer, &mut out);
                 }
                 PrimKind::DisplacementMap { scale: sc, x_sel, y_sel } => {
-                    let in1 = resolve_in(prim.in1.as_deref(), &named, last.as_ref(), true).into_interp(interp);
-                    let in2 = resolve_in(prim.in2.as_deref(), &named, last.as_ref(), false).into_interp(interp);
+                    let in1 = input(0);
+                    let in2 = input(1);
                     out.tainted = in1.tainted || in2.tainted;
                     if in2.tainted {
                         for y in sy0..sy1 {
@@ -420,20 +477,20 @@ impl Raster<'_> {
                     }
                 }
                 PrimKind::Morphology { dilate, rx, ry } => {
-                    let inp = resolve_in(prim.in1.as_deref(), &named, last.as_ref(), false).into_interp(interp);
+                    let inp = input(0);
                     out.tainted = inp.tainted;
-                    let krx = (rx * prim_scale.0 * sx_dev).round().max(0.0) as usize;
-                    let kry = (ry * prim_scale.1 * sy_dev).round().max(0.0) as usize;
+                    let krx = (rx * sx_dev).round().max(0.0) as usize;
+                    let kry = (ry * sy_dev).round().max(0.0) as usize;
                     morphology_separable(&inp, sub_bounds, krx, kry, *dilate, &mut out);
                 }
                 PrimKind::ConvolveMatrix { ox, oy, kernel, divisor, bias, tx, ty, edge, preserve_alpha } => {
-                    let inp = resolve_in(prim.in1.as_deref(), &named, last.as_ref(), false).into_interp(interp);
+                    let inp = input(0);
                     out.tainted = inp.tainted;
-                    let [bx0, by0, bx1, by1] = inp.bounds;
+                    let [bx0, by0, bx1, by1] = inp.subregion;
                     let (bw, bh) = ((bx1 - bx0).max(1), (by1 - by0).max(1));
                     let fetch = |x: i32, y: i32| match edge {
                         EdgeMode::None => inp.get(x, y),
-                        EdgeMode::Duplicate => inp.get(x.clamp(bx0, bx1 - 1), y.clamp(by0, by1 - 1)),
+                        EdgeMode::Duplicate => inp.get(x.clamp(bx0, bx0 + bw - 1), y.clamp(by0, by0 + bh - 1)),
                         EdgeMode::Wrap => inp.get(bx0 + (x - bx0).rem_euclid(bw), by0 + (y - by0).rem_euclid(bh)),
                     };
                     for y in sy0..sy1 {
@@ -461,7 +518,7 @@ impl Raster<'_> {
                     }
                 }
                 PrimKind::Lighting { specular, color, current_color: use_cc, local_color, tainted, surface_scale, k, exp, light } => {
-                    let inp = resolve_in(prim.in1.as_deref(), &named, last.as_ref(), false);
+                    let inp = input(0);
                     out.tainted = *tainted || inp.tainted;
                     let base = if *use_cc { Some(local_color.unwrap_or(current_color)) } else { *color }.unwrap_or((1.0, 1.0, 1.0, 1.0));
                     let lc = convert_px(premul_f32(base, 1.0), ColorInterp::Srgb, interp);
@@ -470,18 +527,14 @@ impl Raster<'_> {
                         eval_lighting(&inp, sub_bounds, *specular, lc, *surface_scale, *k, *exp, *light, prim_scale, sp, &mut out);
                     }
                 }
-                PrimKind::Turbulence { base_freq_x, base_freq_y, num_octaves, seed, kind, .. } => {
-                    eval_turbulence(sub_bounds, *base_freq_x, *base_freq_y, *num_octaves, *seed, *kind, sp, &mut out);
+                PrimKind::Turbulence { base_freq_x, base_freq_y, num_octaves, seed, kind, stitch_tiles } => {
+                    eval_turbulence(sub_bounds, *base_freq_x, *base_freq_y, *num_octaves, *seed, *kind, sp, stitch_tiles.then_some(sub_rect), &mut out);
                 }
             }
-            last_region = sub_rect;
-            if let Some(name) = &prim.result {
-                regions.insert(name.clone(), sub_rect);
-                named.insert(name.clone(), out.clone());
-            }
-            last = Some(out);
+            for &j in &stage.release { results[j] = None; }
+            results[i] = Some(out);
         }
-        last.map_or_else(|| (Layer::new([0; 4], [0.0; 4], 1.0), src_tainted), |b| { let tainted = b.tainted; (b.into_layer(target), tainted) })
+        results.pop().flatten().expect("non-empty filter").into_interp(ColorInterp::Srgb)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -577,7 +630,7 @@ impl Raster<'_> {
 #[cfg(test)]
 mod tests {
     use crate::{rasterize_display_list, RgbaFramebuffer, SoftwareResources};
-    use makepad_web_types::{BorderRadii, Color, DisplayItem, DisplayList, ImageHandle, Rect, Size, SvgHandle};
+    use makepad_web_types::{BackdropFilterData, BorderRadii, Color, DisplayItem, DisplayList, ImageHandle, Rect, Size, SvgFilterData, SvgHandle};
 
     /// An `<feImage>` whose `href` the page rewrote to a fetched picture's handle draws that
     /// picture into its subregion, fitted by `preserveAspectRatio`; a handle with no picture
@@ -596,11 +649,11 @@ mod tests {
         let bbox = Rect::new(10.0, 10.0, 20.0, 10.0);
         let draw = |id: &str| {
             let items = vec![
-                DisplayItem::PushSvgFilter { bounds: bbox, bbox, svg: SvgHandle(1), filter: format!("url(\"#{id}\")"), current_color: Color::BLACK },
+                DisplayItem::from(SvgFilterData { bounds: bbox, bbox, svg: SvgHandle(1), filter: format!("url(\"#{id}\")"), current_color: Color::BLACK }),
                 DisplayItem::FillRect { rect: bbox, color: red, radii: BorderRadii::ZERO },
                 DisplayItem::PopFilter,
             ];
-            rasterize_display_list(&DisplayList { viewport: Size::new(40.0, 30.0), content_size: Size::ZERO, background: Color::WHITE, items }, &res)
+            rasterize_display_list(&DisplayList { viewport: Size::new(40.0, 30.0), content_size: Size::ZERO, background: Color::WHITE, items, ..Default::default() }, &res)
         };
         let fb = draw("fill");
         assert_eq!([fb.pixel(12, 12), fb.pixel(28, 18), fb.pixel(5, 5)], [blue, blue, Color::WHITE],
@@ -621,13 +674,13 @@ mod tests {
             DisplayItem::FillRect { rect: Rect::new(20.0, 0.0, 20.0, 30.0), color: blue, radii: BorderRadii::ZERO },
             DisplayItem::PushGroup { blend: makepad_web_types::BlendMode::Normal, isolate: false },
             DisplayItem::PushClip { rect: whole, radii: BorderRadii::ZERO },
-            DisplayItem::PushSvgFilter { bounds: whole, bbox: whole, svg: SvgHandle(2), filter: "url(\"#move\")".into(), current_color: Color::BLACK },
-            DisplayItem::BackdropFilter { rect: whole, radii: BorderRadii::ZERO, ops: vec![makepad_web_types::FilterOp::Blur(0.0)] },
+            DisplayItem::from(SvgFilterData { bounds: whole, bbox: whole, svg: SvgHandle(2), filter: "url(\"#move\")".into(), current_color: Color::BLACK }),
+            DisplayItem::from(BackdropFilterData { rect: whole, radii: BorderRadii::ZERO, ops: vec![makepad_web_types::FilterOp::Blur(0.0)] }),
             DisplayItem::PopFilter,
             DisplayItem::PopClip,
             DisplayItem::PopGroup,
         ];
-        let fb = rasterize_display_list(&DisplayList { viewport: Size::new(40.0, 30.0), content_size: Size::ZERO, background: Color::WHITE, items }, &res);
+        let fb = rasterize_display_list(&DisplayList { viewport: Size::new(40.0, 30.0), content_size: Size::ZERO, background: Color::WHITE, items, ..Default::default() }, &res);
         assert_eq!([fb.pixel(10, 15), fb.pixel(30, 15)], [red, blue], "a tainted backdrop is not displaced");
     }
 }

@@ -19,6 +19,7 @@ use makepad_web_css::parser::{CssRule, Declaration};
 use makepad_web_css::tokenizer::block_end;
 use makepad_web_css::{parse_url_modifiers, parse_url_request, tokenize, PropId, Token, UrlRequestSpec};
 use std::borrow::Cow;
+use std::sync::Arc;
 
 const TAG: char = '\0';
 
@@ -123,6 +124,28 @@ fn tag_layers(images: &mut [BackgroundImage], css: &str) {
     }
 }
 
+/// True when [`tag_style`] would change `style`: a modified image list with a layer not yet
+/// tagged. Read-only, so a style shared between elements is copied only when it must change.
+pub(crate) fn needs_tag_style(style: &makepad_web_css::ComputedStyle) -> bool {
+    let bs = &style.box_style;
+    let Some(ext) = bs.ext.as_deref() else { return false };
+    let untagged = |images: &[BackgroundImage]| images.iter().any(|i| matches!(i, BackgroundImage::Url(raw) if !raw.contains(TAG)));
+    (ext.extra(PropId::BackgroundImage).is_some_and(may_have_modifiers) && untagged(&bs.paint.background_images))
+        || (ext.extra(PropId::MaskImage).is_some_and(may_have_modifiers) && bs.fx.mask.as_ref().is_some_and(|m| untagged(&m.images)))
+}
+
+/// True when [`tag_style_absolute`] may change `style`: [`needs_tag_style`], or a URL layer.
+pub(crate) fn needs_tag_style_absolute(style: &makepad_web_css::ComputedStyle) -> bool {
+    let bs = &style.box_style;
+    let has_url = |images: &[BackgroundImage]| images.iter().any(|image| matches!(image, BackgroundImage::Url(_)));
+    needs_tag_style(style) || has_url(&bs.paint.background_images) || bs.fx.mask.as_ref().is_some_and(|m| has_url(&m.images))
+}
+
+/// The style with its modified `filter` references tagged ([`tag_filter`]), when it has one.
+fn tagged_filter(style: &makepad_web_css::ComputedStyle) -> Option<String> {
+    style.box_style.ext.as_deref()?.filter_css.as_deref().and_then(tag_filter)
+}
+
 /// Tags the modified `background-image` and `mask-image` layers of one style. Cost: one
 /// substring screen per style with extended properties; a tokenize only for a modified list.
 pub(crate) fn tag_style(style: &mut makepad_web_css::ComputedStyle) {
@@ -131,10 +154,12 @@ pub(crate) fn tag_style(style: &mut makepad_web_css::ComputedStyle) {
     let bg = ext.extra(PropId::BackgroundImage).filter(|c| may_have_modifiers(c)).map(str::to_owned);
     let mask = ext.extra(PropId::MaskImage).filter(|c| may_have_modifiers(c)).map(str::to_owned);
     if let Some(css) = bg {
-        tag_layers(&mut bs.background_images, &css);
+        tag_layers(&mut bs.paint_mut().background_images, &css);
     }
-    if let (Some(css), Some(m)) = (mask, bs.mask.as_mut()) {
-        tag_layers(&mut std::sync::Arc::make_mut(m).images, &css);
+    if let Some(css) = mask.filter(|_| bs.fx.mask.is_some()) {
+        if let Some(m) = bs.fx_mut().mask.as_mut() {
+            tag_layers(&mut Arc::make_mut(m).images, &css);
+        }
     }
 }
 
@@ -142,7 +167,20 @@ pub(crate) fn tag_style(style: &mut makepad_web_css::ComputedStyle) {
 pub(crate) fn tag_style_absolute(style: &mut makepad_web_css::ComputedStyle, base: &Url) {
     tag_style(style);
     let bs = &mut style.box_style;
-    for image in bs.background_images.iter_mut().chain(bs.mask.iter_mut().flat_map(|m| &mut std::sync::Arc::make_mut(m).images)) {
+    let has_url = |images: &[BackgroundImage]| images.iter().any(|image| matches!(image, BackgroundImage::Url(_)));
+    // The groups are copied only when they hold a URL layer to rewrite.
+    if has_url(&bs.paint.background_images) {
+        absolutize_layers(&mut bs.paint_mut().background_images, base);
+    }
+    if bs.fx.mask.as_ref().is_some_and(|m| has_url(&m.images)) {
+        if let Some(m) = bs.fx_mut().mask.as_mut() {
+            absolutize_layers(&mut Arc::make_mut(m).images, base);
+        }
+    }
+}
+
+fn absolutize_layers(images: &mut [BackgroundImage], base: &Url) {
+    for image in images {
         let BackgroundImage::Url(key) = image else { continue };
         let (raw, spec) = untag(key);
         if raw.is_empty() || raw.starts_with('#') { continue; }
@@ -206,76 +244,110 @@ pub(crate) fn call_end(css: &str, from: usize) -> Option<usize> {
 /// Rebases the modified `url("…" <modifiers>)` and `src("…")` URLs of an external sheet
 /// against `base` (CSS Values 4 §4.5: empty and fragment-only URLs stay as written) and
 /// records `base` as the referrer of every URL the sheet names. Custom properties keep their
-/// URLs as written, as the parser's rebase does.
-pub(crate) fn rebase_sheet_urls(rules: &mut [CssRule], base: &Url, referrers: &mut HashMap<String, Url>) {
+/// URLs as written, as the parser's rebase does; given `registered` ones, only those change.
+pub(crate) fn rebase_sheet_urls(rules: &mut [CssRule], base: &Url, registered: &HashSet<String>, referrers: &mut HashMap<String, Url>) {
+    each_declarations(rules, &mut |list| {
+        let rebased = |d: &&mut Declaration| if d.name.starts_with("--") { registered.contains(&*d.name) } else { registered.is_empty() };
+        for decl in list.iter_mut().filter(rebased) {
+            rebase(&mut decl.value, base, referrers);
+            // The spelling kept for a custom value has its URLs as written.
+            if !registered.is_empty() { decl.raw = None; }
+        }
+    });
+}
+
+/// The custom properties that the declarations of a sheet give a URL.
+pub(crate) fn custom_urls(rules: &mut [CssRule]) -> HashSet<String> {
+    let mut names = HashSet::new();
+    each_declarations(rules, &mut |list| {
+        let custom = list.iter().filter(|d| d.name.starts_with("--") && (0..d.value.len()).any(|i| url_at(&d.value, i).is_some()));
+        names.extend(custom.map(|d| d.name.to_string()));
+    });
+    names
+}
+
+fn each_declarations(rules: &mut [CssRule], f: &mut dyn FnMut(&mut Vec<Declaration>)) {
     for rule in rules {
         match rule {
-            CssRule::Style(r) => declarations(&mut r.declarations, base, referrers),
-            CssRule::FontFace(r) => declarations(&mut r.declarations, base, referrers),
-            CssRule::Media(r) => rebase_sheet_urls(&mut r.rules, base, referrers),
-            CssRule::Supports(r) => rebase_sheet_urls(&mut r.rules, base, referrers),
-            CssRule::Container(r) => rebase_sheet_urls(&mut r.rules, base, referrers),
-            CssRule::LayerBlock(r) => rebase_sheet_urls(&mut r.rules, base, referrers),
-            CssRule::Scope(r) => rebase_sheet_urls(&mut r.rules, base, referrers),
-            CssRule::Keyframes(r) => {
-                for frame in &mut r.keyframes {
-                    declarations(&mut frame.declarations, base, referrers);
-                }
-            }
+            CssRule::Style(r) => f(&mut r.declarations),
+            CssRule::FontFace(r) => f(&mut r.declarations),
+            CssRule::Media(r) => each_declarations(&mut r.rules, f),
+            CssRule::Supports(r) => each_declarations(&mut r.rules, f),
+            CssRule::Container(r) => each_declarations(&mut r.rules, f),
+            CssRule::LayerBlock(r) => each_declarations(&mut r.rules, f),
+            CssRule::Scope(r) => each_declarations(&mut r.rules, f),
+            CssRule::Keyframes(r) => for frame in &mut r.keyframes { f(&mut frame.declarations); },
             CssRule::Import(_) | CssRule::LayerStatement(_) | CssRule::Property(_) => {}
         }
     }
 }
 
-fn declarations(list: &mut [Declaration], base: &Url, referrers: &mut HashMap<String, Url>) {
-    for decl in list.iter_mut().filter(|d| !d.name.starts_with("--")) {
-        let value = &mut decl.value;
-        let mut i = 0;
-        while i < value.len() {
-            let at = match &value[i] {
-                Token::Url(_) => Some(i),
-                Token::Function(name) if name.eq_ignore_ascii_case("url") || name.eq_ignore_ascii_case("src") => {
-                    let first = i + 1 + value[i + 1..].iter().take_while(|t| **t == Token::Whitespace).count();
-                    matches!(value.get(first), Some(Token::String(_))).then_some(first)
-                }
-                _ => None,
-            };
-            if let Some(Token::Url(url) | Token::String(url)) = at.map(|at| &mut value[at]) {
-                if !url.is_empty() && !url.starts_with('#') {
-                    if let Ok(absolute) = Url::parse_with_base(url, base) {
-                        *url = absolute.to_string();
-                        referrers.entry(url.clone()).or_insert_with(|| base.clone());
-                    }
+/// Where the text of the URL token or `url()` / `src()` function at `i` is.
+fn url_at(value: &[Token], i: usize) -> Option<usize> {
+    match &value[i] {
+        Token::Url(_) => Some(i),
+        Token::Function(name) if name.eq_ignore_ascii_case("url") || name.eq_ignore_ascii_case("src") => {
+            let first = i + 1 + value[i + 1..].iter().take_while(|t| **t == Token::Whitespace).count();
+            matches!(value.get(first), Some(Token::String(_))).then_some(first)
+        }
+        _ => None,
+    }
+}
+
+fn rebase(value: &mut [Token], base: &Url, referrers: &mut HashMap<String, Url>) {
+    for i in 0..value.len() {
+        if let Some(Token::Url(url) | Token::String(url)) = url_at(value, i).map(|at| &mut value[at]) {
+            if !url.is_empty() && !url.starts_with('#') {
+                if let Ok(absolute) = Url::parse_with_base(url, base) {
+                    *url = absolute.to_string();
+                    referrers.entry(url.clone()).or_insert_with(|| base.clone());
                 }
             }
-            i += 1;
         }
     }
 }
 
 impl WebHost {
-    /// Tags the modified image layers of every style of the last restyle.
+    /// Brings the registered properties whose URLs the loaded sheets resolve up to date with the
+    /// registry (CSS Properties and Values 1 §2.4); `true` when the sheets must load again for it.
+    /// Cost: one look at each loaded sheet that gives a custom property a URL.
+    pub(super) fn sync_registered_urls(&mut self) -> bool {
+        let registry = self.engine.registry();
+        let names: HashSet<String> = self.page.sheet_cache.values().flat_map(|s| s.custom_urls())
+            .filter(|name| registry.get(name).is_some()).cloned().collect();
+        let changed = names != self.page.registered_urls;
+        if changed { (self.page.registered_urls, self.page.sheets_changed) = (names, true); }
+        changed
+    }
+
+    /// Tags the modified image layers of every style of the last restyle. Styles that need no
+    /// tag are never copied, and a style elements share is tagged once and stays shared.
     pub(super) fn tag_modified_images(&mut self) {
         let s = &mut self.styles;
-        for style in s.elements.values_mut().chain(s.before.values_mut()).chain(s.after.values_mut()).chain(s.marker.values_mut()) {
-            tag_style(style);
+        for map in [&mut s.elements, &mut s.before, &mut s.after, &mut s.marker] {
+            map.rewrite_shared(needs_tag_style, tag_style, false);
         }
     }
 
     /// Runs `f` with each style's modified `filter` references written as tagged keys
     /// ([`tag_filter`]), for the layout build and the picture scan; `getComputedStyle` and
-    /// animations read the text as computed, so it is put back after. Cost: one field check per
-    /// style, a scan only of a filter list that names a modifier.
+    /// animations read the text as computed, so the computed style is put back after. Cost:
+    /// one field check per style, a scan only of a filter list that names a modifier; a shared
+    /// style is rewritten once and its computed original kept, never copied per element.
     pub(super) fn with_tagged_filters<R>(&mut self, f: impl FnOnce(&mut Self) -> R) -> R {
-        /// Puts the computed filter text back when `f` returns and when it unwinds.
-        struct Restore<'a> { host: &'a mut WebHost, saved: Vec<(usize, NodeId, String)> }
+        type Saved = (usize, NodeId, Arc<makepad_web_css::ComputedStyle>, Arc<makepad_web_css::ComputedStyle>);
+        /// Puts the computed styles back when `f` returns and when it unwinds.
+        struct Restore<'a> { host: &'a mut WebHost, saved: Vec<Saved> }
         impl Drop for Restore<'_> {
             fn drop(&mut self) {
                 let s = &mut self.host.styles;
-                for (kind, node, css) in std::mem::take(&mut self.saved) {
+                for (kind, node, original, tagged) in std::mem::take(&mut self.saved) {
                     let map = [&mut s.elements, &mut s.before, &mut s.after, &mut s.marker].into_iter().nth(kind);
-                    if let Some(ext) = map.and_then(|m| m.get_mut(&node)).and_then(|st| st.box_style.ext.as_deref_mut()) {
-                        ext.filter_css = Some(css);
+                    let Some(slot) = map.and_then(|m| m.get_arc_mut(&node)) else { continue };
+                    if Arc::ptr_eq(slot, &tagged) {
+                        *slot = original;
+                    } else if let Some(ext) = Arc::make_mut(slot).box_style.ext.as_deref_mut() {
+                        ext.filter_css = original.box_style.ext.as_deref().and_then(|e| e.filter_css.clone());
                     }
                 }
             }
@@ -283,10 +355,14 @@ impl WebHost {
         let mut saved = Vec::new();
         let s = &mut self.styles;
         for (kind, map) in [&mut s.elements, &mut s.before, &mut s.after, &mut s.marker].into_iter().enumerate() {
-            for (&node, style) in map.iter_mut() {
-                let Some(ext) = style.box_style.ext.as_deref_mut() else { continue };
-                let Some(tagged) = ext.filter_css.as_deref().and_then(tag_filter) else { continue };
-                saved.extend(ext.filter_css.replace(tagged).map(|css| (kind, node, css)));
+            let originals = map.rewrite_shared(|st| tagged_filter(st).is_some(), |st| {
+                if let (Some(tagged), Some(ext)) = (tagged_filter(st), st.box_style.ext.as_deref_mut()) {
+                    ext.filter_css = Some(tagged);
+                }
+            }, true);
+            for (node, original) in originals {
+                let tagged = Arc::clone(&map[&node]);
+                saved.push((kind, node, original, tagged));
             }
         }
         let guard = Restore { host: self, saved };
@@ -311,7 +387,11 @@ impl WebHost {
     /// metadata goes through the worker, which checks its bytes before decoding them.
     pub(crate) fn request_image_with(&mut self, doc: NodeId, url: Url, cors: CorsSetting, fetch: ResourceFetchOverride) -> usize {
         let url_key = url.to_string();
-        let key = (self.document_origin(doc).to_string(), url_key.clone(), super::cors_key(cors), fetch.cache_key());
+        self.settle_meta_policies(doc);
+        let refused = self.csp(doc).is_some_and(|csp| !csp.check_request(&crate::csp::Request::new(&url, crate::csp::Destination::Image), |_| {}));
+        let mut origin = self.document_origin(doc).to_string();
+        if refused { origin += &format!(" refused by {}", doc.0); }
+        let key = (origin, url_key.clone(), super::cors_key(cors), fetch.cache_key());
         if let Some(&idx) = self.page.image_keys.get(&key) {
             return idx;
         }
@@ -320,13 +400,19 @@ impl WebHost {
         self.page.image_keys.insert(key, idx);
         self.page.image_urls.entry(url_key).or_insert(idx);
         self.page.image_meta.insert(idx, (doc, cors));
+        if !self.image_allowed(doc, &url) {
+            self.console(2, format!("Content-Security-Policy refused the image {url}"));
+            self.page.pictures.states[idx] = ImageState::Failed;
+            return idx;
+        }
         let checked = fetch.integrity.is_some();
-        let inline = if checked { None } else { crate::fetch_worker::decode_data_picture(&url) };
+        let max_dim = (self.viewport.width.max(self.viewport.height) * self.dpi).ceil().max(1.) as u32;
+        let inline = if checked { None } else { crate::fetch_worker::decode_data_picture(&url, max_dim) };
         let Some(result) = inline else {
             if !fetch.is_empty() {
                 self.worker.set_override(ResourceOverrideKey::Image(idx as u64), fetch);
             }
-            self.actions.push(HostAction::Resource(ResourceKind::Image { key: idx as u64 }, url));
+            self.actions.push(HostAction::Resource(ResourceKind::Image { key: idx as u64, max_dim }, url));
             return idx;
         };
         let state = match result {

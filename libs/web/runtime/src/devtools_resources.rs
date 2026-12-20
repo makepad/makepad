@@ -10,9 +10,9 @@
 
 use crate::{DevToolsNetState, DevToolsResourceCategory, PageSession};
 use makepad_web_dom::Namespace;
-use makepad_web_net::Origin;
+use crate::storage_broker::{StorageError, StorageOp, StorageValue};
 use std::borrow::Cow;
-use std::collections::{BTreeMap, HashSet};
+use std::collections::HashSet;
 use std::sync::Arc;
 
 /// Bytes of a fetched document's markup the Sources panel keeps.
@@ -85,8 +85,8 @@ impl PageSession {
         }
         let mut sheets: Vec<_> = page.sheet_cache.iter().collect();
         sheets.sort_unstable_by_key(|(url, _)| url.as_str());
-        for (url, (css, _)) in sheets {
-            listed(&mut out, fnv(url) << 4 | 4, DevToolsSourceKind::Stylesheet, short_name(url), url.clone(), Cow::Borrowed(css));
+        for (url, sheet) in sheets {
+            listed(&mut out, fnv(url) << 4 | 4, DevToolsSourceKind::Stylesheet, short_name(url), url.clone(), Cow::Borrowed(&sheet.text));
         }
         let log = &self.devtools.net;
         let mut seen = HashSet::new();
@@ -115,67 +115,38 @@ impl PageSession {
         self.devtools_source_texts().into_iter().find(|(entry, _)| entry.id == id).map(|(_, text)| text.into_owned())
     }
 
-    /// Runs `f` on the shown document's storage area: the origin's shared one, or the
-    /// document's own for an opaque origin, as `window.localStorage` picks it.
-    fn devtools_storage<R>(&mut self, kind: DevToolsStorageKind, f: impl FnOnce(&mut BTreeMap<String, String>, usize) -> (R, bool)) -> R {
-        let h = &mut self.host;
-        let (which, quota) = (usize::from(kind == DevToolsStorageKind::Session), h.config.storage_quota_bytes);
-        if !matches!(h.page.origin, Origin::Tuple { .. }) { return f(&mut h.opaque_storage[which], quota).0; }
-        let store = if which == 0 { &h.local_storage } else { &h.session_storage };
-        let mut origins = store.lock().unwrap_or_else(|e| e.into_inner());
-        let (result, changed) = f(origins.entry(h.page.origin.to_string()).or_default(), quota);
-        if changed && which == 0 {
-            store.mark_dirty();
-            drop(origins);
-            let _ = store.flush_if_dirty();
-        }
-        result
-    }
-
-    /// The area's pairs in key order, as script enumerates them.
     pub fn devtools_storage_entries(&self, kind: DevToolsStorageKind) -> Vec<(String, String)> {
         let h = &self.host;
         let which = usize::from(kind == DevToolsStorageKind::Session);
-        let pairs = |map: &BTreeMap<String, String>| map.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
-        if !matches!(h.page.origin, Origin::Tuple { .. }) { return pairs(&h.opaque_storage[which]); }
-        let store = if which == 0 { &h.local_storage } else { &h.session_storage };
-        let origins = store.lock().unwrap_or_else(|e| e.into_inner());
-        origins.get(&h.page.origin.to_string()).map(pairs).unwrap_or_default()
+        if !matches!(h.page.origin, makepad_web_net::Origin::Tuple { .. }) {
+            return h.opaque_storage[which].iter().map(|(k, v)| (k.clone(), v.clone())).collect();
+        }
+        let result = if let Some(client) = &h.config.storage_client {
+            client.request(&h.page.origin, kind, StorageOp::Entries)
+        } else {
+            let Some(key) = h.storage_key(&h.page.origin) else { return Vec::new() };
+            let store = if which == 0 { &h.local_storage } else { &h.session_storage };
+            store.access(&key.to_string(), StorageOp::Entries, h.config.storage_quota_bytes)
+        };
+        match result { Ok(StorageValue::Entries(entries)) => entries, _ => Vec::new() }
     }
 
-    /// `setItem` from the panel, under the same quota as script's; the page sees it at once.
-    pub fn devtools_set_storage_entry(
-        &mut self,
-        kind: DevToolsStorageKind,
-        key: String,
-        value: String,
-    ) -> Result<(), String> {
-        self.devtools_storage(kind, |map, quota| {
-            let used: usize = map.iter().map(|(k, v)| k.len() + v.len()).sum();
-            let previous = map.get(&key).map_or(0, |v| key.len() + v.len());
-            if (used - previous).saturating_add(key.len()).saturating_add(value.len()) > quota {
-                return (Err("Storage quota exceeded".to_string()), false);
-            }
-            let changed = map.get(&key) != Some(&value);
-            if changed { map.insert(key, value); }
-            (Ok(()), changed)
-        })
+    fn edit_storage(&mut self, kind: DevToolsStorageKind, op: StorageOp) -> Result<bool, String> {
+        let result = self.host.storage_request(None, kind, op).map_err(|e| match e {
+            StorageError::Quota => "Storage quota exceeded", StorageError::Denied => "Storage access denied",
+        })?;
+        let changed = matches!(result, StorageValue::Changed(true));
+        if changed && kind == DevToolsStorageKind::Local { let _ = self.host.local_storage.flush_if_dirty(); }
+        Ok(changed)
     }
 
-    /// `removeItem`; whether the key was there.
+    pub fn devtools_set_storage_entry(&mut self, kind: DevToolsStorageKind, key: String, value: String) -> Result<(), String> {
+        self.edit_storage(kind, StorageOp::Set(key, value)).map(|_| ())
+    }
+
     pub fn devtools_remove_storage_entry(&mut self, kind: DevToolsStorageKind, key: &str) -> bool {
-        self.devtools_storage(kind, |map, _| {
-            let removed = map.remove(key).is_some();
-            (removed, removed)
-        })
+        self.edit_storage(kind, StorageOp::Remove(key.into())).unwrap_or(false)
     }
 
-    /// `clear`, for the shown document's origin only.
-    pub fn devtools_clear_storage(&mut self, kind: DevToolsStorageKind) {
-        self.devtools_storage(kind, |map, _| {
-            let changed = !map.is_empty();
-            map.clear();
-            ((), changed)
-        });
-    }
+    pub fn devtools_clear_storage(&mut self, kind: DevToolsStorageKind) { let _ = self.edit_storage(kind, StorageOp::Clear); }
 }

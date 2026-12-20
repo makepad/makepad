@@ -5,14 +5,18 @@
 use crate::cssom_serialize_fx::{clip_path, filters};
 pub(crate) use crate::cssom_serialize_fx::{format_filter, image};
 use crate::style::*;
-use crate::tokenizer::{serialize, Token};
+use crate::tokenizer::{quoted_string, serialize};
 use crate::values::{LengthOrAuto, LengthPercentage};
-use crate::layout_props::{GridAutoFlow, GridLine, TrackBreadth, TrackEntry, TrackRepeat, TrackSize};
+use crate::grid_tracks::RepeatNames;
+use crate::layout_props::{GridLine, TrackBreadth, TrackEntry, TrackRepeat, TrackSize};
 use makepad_web_types::{Color, Rect, Size};
 use std::ops::Range;
 
 /// `top right bottom left`, collapsed to the shortest form that keeps them.
-pub(crate) fn sides([top, right, bottom, left]: [String; 4]) -> String {
+pub(crate) fn sides<T>([top, right, bottom, left]: [T; 4]) -> String
+where
+    T: std::fmt::Display + PartialEq + Into<String>,
+{
     if right != left {
         format!("{top} {right} {bottom} {left}")
     } else if top != bottom {
@@ -20,7 +24,7 @@ pub(crate) fn sides([top, right, bottom, left]: [String; 4]) -> String {
     } else if top != right {
         format!("{top} {right}")
     } else {
-        top
+        top.into()
     }
 }
 
@@ -30,6 +34,16 @@ pub(crate) fn color(c: Color) -> String {
     } else {
         format!("rgba({}, {}, {}, {})", c.r, c.g, c.b, alpha(c.a))
     }
+}
+
+pub(crate) fn color_of(style: &ComputedStyle, id: PropId, fallback: Color) -> String {
+    let b = &style.box_style;
+    if id == PropId::OutlineColor && b.paint.outline_auto && b.paint.outline_color_current
+        && b.ext.as_ref().and_then(|e| e.deferred_color(id)).is_none_or(|v| crate::shorthand::ident_in(v, &["auto"]))
+    {
+        return "auto".into();
+    }
+    style.color_css(id).map(str::to_owned).unwrap_or_else(|| color(fallback))
 }
 
 /// CSS Color 4 alpha: two decimals when they round-trip to the same byte, else three.
@@ -63,6 +77,8 @@ fn fmt_calc_node_ctx(n: &crate::values::CalcNode, prefer_pct_zero: bool) -> Stri
     use crate::values::CalcNode as C;
     match n {
         C::Size => "size".into(),
+        C::WithZeroPercent(l) if *l < 0.0 => format!("0% - {}", px(-l)),
+        C::WithZeroPercent(l) => format!("0% + {}", px(*l)),
         C::Value { px: l, percent } => {
             if *percent == 0.0 && *l == 0.0 && (prefer_pct_zero || percent.is_sign_negative()) {
                 "0%".to_owned()
@@ -144,6 +160,12 @@ fn fmt_calc_node_ctx(n: &crate::values::CalcNode, prefer_pct_zero: bool) -> Stri
                 format!("({} * {inner_s})", num(*k))
             }
         }
+        C::Random { fixed, bounds } => {
+            let args = [&bounds.0, &bounds.1].into_iter().chain(bounds.2.as_ref());
+            let percent = args.clone().all(|a| matches!(a, C::Value { px: 0.0, .. }));
+            let bounds = args.map(|a| fmt_calc_node_ctx(a, percent)).collect::<Vec<_>>().join(", ");
+            format!("random(fixed {fixed}, {bounds})")
+        }
         C::Abs(a) => format!("abs({})", fmt_calc_node_ctx(a, prefer_pct_zero)),
         C::Sign(a) => format!("sign({})", fmt_calc_node_ctx(a, prefer_pct_zero)),
         C::Hypot(v) => format!("hypot({})", v.iter().map(|x| fmt_calc_node_ctx(x, prefer_pct_zero)).collect::<Vec<_>>().join(", ")),
@@ -166,7 +188,7 @@ pub(crate) fn lp_computed(v: &LengthPercentage) -> String {
                 other => other,
             };
             match inner {
-                C::Min(_) | C::Max(_) | C::Abs(_) | C::Sign(_) | C::Hypot(_) => fmt_calc_node_inner(inner),
+                C::Min(_) | C::Max(_) | C::Abs(_) | C::Sign(_) | C::Hypot(_) | C::Random { .. } => fmt_calc_node_inner(inner),
                 C::Value { px: l, percent } if *l == 0.0 && *percent != 0.0 => format!("{percent}%"),
                 C::Value { px: l, percent } if *l < 0.0 => format!("calc({percent}% - {})", px(-l)),
                 C::Value { px: l, percent } => format!("calc({percent}% + {})", px(*l)),
@@ -180,28 +202,31 @@ pub(crate) fn size_computed(v: &LengthOrAuto, auto: &str) -> String {
     match v {
         LengthOrAuto::Length(l) => lp_computed(l),
         LengthOrAuto::Auto => auto.to_owned(),
-        LengthOrAuto::FitContent(Some(l)) => format!("fit-content({})", breadth(&TrackBreadth::Length(l.clone()))),
+        LengthOrAuto::FitContent(Some(l)) => format!("fit-content({})", lp_computed(l)),
         LengthOrAuto::FitContent(None) => "fit-content".into(),
-        LengthOrAuto::Stretch(Some(l)) => format!("stretch({})", breadth(&TrackBreadth::Length(l.clone()))),
+        LengthOrAuto::Stretch(Some(l)) => format!("stretch({})", lp_computed(l)),
         LengthOrAuto::Stretch(None) => "stretch".into(),
         k => keyword(k),
     }
 }
 
-fn counter_list(list: &[(String, i32)]) -> String {
+fn counter_list(list: &crate::counters::CounterList) -> String {
     if list.is_empty() {
         return "none".into();
     }
-    list.iter().map(|(n, v)| format!("{n} {v}")).collect::<Vec<_>>().join(" ")
+    let one = |(n, v): (&str, i64)| {
+        if v == i64::from(crate::counters::REVERSED_AUTO) && n.starts_with("reversed(") { n.to_owned() } else { format!("{n} {v}") }
+    };
+    list.values().map(one).collect::<Vec<_>>().join(" ")
 }
 
-fn content_items(items: &[ContentItem]) -> String {
-    let style = |s: &ListStyleType| if *s == ListStyleType::Decimal { String::new() } else { format!(", {}", keyword(s)) };
+pub(crate) fn content_items(items: &[ContentItem]) -> String {
+    let style = |s: &ListStyleType| if *s == ListStyleType::Decimal { String::new() } else { format!(", {}", crate::counters::style_css(*s)) };
     let one = |i: &ContentItem| match i {
-        ContentItem::Text(s) => serialize(&[Token::String(s.clone())]),
-        ContentItem::Counter { name, style: s } => format!("counter({name}{})", style(s)),
+        ContentItem::Text(s) => quoted_string(s),
+        ContentItem::Counter { name, style: s } => format!("counter({}{})", crate::cssom::css_escape(name), style(s)),
         ContentItem::Counters { name, sep, style: s } => {
-            format!("counters({name}, {}{})", serialize(&[Token::String(sep.clone())]), style(s))
+            format!("counters({}, {}{})", crate::cssom::css_escape(name), quoted_string(sep), style(s))
         }
         ContentItem::Attr(name) => format!("attr({name})"),
         ContentItem::Quote { open, visible, .. } => {
@@ -240,12 +265,7 @@ pub(crate) fn lp(v: &LengthPercentage, base: f32) -> String {
 pub(crate) fn size(v: &LengthOrAuto, base: f32, auto: &str) -> String {
     match v {
         LengthOrAuto::Length(l) => lp(l, base),
-        LengthOrAuto::Auto => auto.to_owned(),
-        LengthOrAuto::FitContent(Some(l)) => format!("fit-content({})", breadth(&TrackBreadth::Length(l.clone()))),
-        LengthOrAuto::FitContent(None) => "fit-content".into(),
-        LengthOrAuto::Stretch(Some(l)) => format!("stretch({})", breadth(&TrackBreadth::Length(l.clone()))),
-        LengthOrAuto::Stretch(None) => "stretch".into(),
-        k => keyword(k),
+        _ => size_computed(v, auto),
     }
 }
 
@@ -263,13 +283,33 @@ fn track(t: &TrackSize) -> String {
     match t {
         TrackSize::Single(b) => breadth(b),
         TrackSize::MinMax(a, b) => format!("minmax({}, {})", breadth(a), breadth(b)),
-        TrackSize::FitContent(l) => format!("fit-content({})", breadth(&TrackBreadth::Length(l.clone()))),
+        TrackSize::FitContent(l) => format!("fit-content({})", lp_computed(l)),
     }
 }
 
 /// `[a b]`.
-fn line_names(n: &[String]) -> String {
+fn line_names(n: &[impl std::borrow::Borrow<str>]) -> String {
     format!("[{}]", n.join(" "))
+}
+
+/// The parser stores repeat names in template order. Walk both lists together,
+/// preserving first-match lookup for manually populated, unordered styles.
+fn track_entries<'a>(entries: &'a [TrackEntry], names: Option<&'a [RepeatNames]>)
+    -> impl Iterator<Item = (&'a TrackEntry, &'a [Vec<String>])>
+{
+    let mut groups = names.unwrap_or_default();
+    let ordered = groups.is_sorted_by_key(|group| group.0);
+    entries.iter().enumerate().map(move |(index, entry)| {
+        let group = if !matches!(entry, TrackEntry::Repeat(..)) {
+            None
+        } else if ordered {
+            while groups.first().is_some_and(|g| g.0 < index) { groups = &groups[1..]; }
+            groups.first().filter(|g| g.0 == index)
+        } else {
+            groups.iter().find(|g| g.0 == index)
+        };
+        (entry, group.map(|g| g.1.as_slice()).unwrap_or_default())
+    })
 }
 
 /// A grid container's resolved track list (CSSOM §9): used sizes of the
@@ -277,7 +317,7 @@ fn line_names(n: &[String]) -> String {
 /// The track list with used sizes: `sizes` holds one entry per explicit
 /// track, the tracks of an auto repeat being all those the fixed entries
 /// leave over; line names stay where they were declared.
-fn used_tracks(entries: &[TrackEntry], sizes: &[f32], repeat_names: Option<&[(usize, Vec<Vec<String>>)]>) -> String {
+fn used_tracks(entries: &[TrackEntry], sizes: &[f32], repeat_names: Option<&[RepeatNames]>) -> String {
     let fixed: usize = entries.iter().map(|e| match e {
         TrackEntry::Size(_) => 1,
         TrackEntry::Repeat(TrackRepeat::Count(n), s) => *n as usize * s.len(),
@@ -286,43 +326,31 @@ fn used_tracks(entries: &[TrackEntry], sizes: &[f32], repeat_names: Option<&[(us
     let auto = sizes.len().saturating_sub(fixed);
     let mut sizes = sizes.iter();
     let mut out = Vec::new();
-    let mut pending: Vec<String> = Vec::new();
-    let flush = |pending: &mut Vec<String>, out: &mut Vec<String>| {
+    let mut pending: Vec<&str> = Vec::new();
+    let flush = |pending: &mut Vec<&str>, out: &mut Vec<String>| {
         if !pending.is_empty() {
             out.push(line_names(pending));
             pending.clear();
         }
     };
-    for (idx, e) in entries.iter().enumerate() {
-        match e {
-            TrackEntry::LineNames(n) => pending.extend(n.iter().cloned()),
-            TrackEntry::Size(_) => {
-                flush(&mut pending, &mut out);
-                if let Some(v) = sizes.next() {
-                    out.push(px(*v));
-                }
+    for (entry, lines) in track_entries(entries, repeat_names) {
+        let (count, repeats) = match entry {
+            TrackEntry::LineNames(names) => {
+                pending.extend(names.iter().map(String::as_str));
+                continue;
             }
-            TrackEntry::Repeat(rep, s) => {
-                let reps = match rep {
-                    TrackRepeat::Count(c) => *c as usize,
-                    TrackRepeat::AutoFill | TrackRepeat::AutoFit => {
-                        if s.is_empty() { 0 } else { auto / s.len() }
-                    }
-                };
-                let lns = repeat_names.and_then(|rn| rn.iter().find(|(i, _)| *i == idx).map(|(_, v)| v.as_slice()));
-                for _ in 0..reps {
-                    for k in 0..s.len() {
-                        if let Some(slot) = lns.and_then(|v| v.get(k)) {
-                            pending.extend(slot.iter().cloned());
-                        }
-                        flush(&mut pending, &mut out);
-                        if let Some(v) = sizes.next() {
-                            out.push(px(*v));
-                        }
-                    }
-                    if let Some(slot) = lns.and_then(|v| v.get(s.len())) {
-                        pending.extend(slot.iter().cloned());
-                    }
+            TrackEntry::Size(_) => (1, 1),
+            TrackEntry::Repeat(TrackRepeat::Count(n), tracks) => (tracks.len(), *n as usize),
+            TrackEntry::Repeat(_, tracks) => (tracks.len(), auto.checked_div(tracks.len()).unwrap_or(0)),
+        };
+        for _ in 0..repeats {
+            for i in 0..=count {
+                if let Some(slot) = lines.get(i) {
+                    pending.extend(slot.iter().map(String::as_str));
+                }
+                if i < count {
+                    flush(&mut pending, &mut out);
+                    if let Some(v) = sizes.next() { out.push(px(*v)); }
                 }
             }
         }
@@ -343,11 +371,11 @@ fn areas(list: &[crate::layout_props::GridArea], dims: Option<(usize, usize)>) -
     if grid.is_empty() { "none".into() } else { grid.iter().map(|r| format!("\"{}\"", r.join(" "))).collect::<Vec<_>>().join(" ") }
 }
 
-fn tracks(entries: &[TrackEntry], repeat_names: Option<&[(usize, Vec<Vec<String>>)]>) -> String {
+fn tracks(entries: &[TrackEntry], repeat_names: Option<&[RepeatNames]>) -> String {
     if entries.is_empty() {
         return "none".into();
     }
-    let list: Vec<String> = entries.iter().enumerate().map(|(idx, e)| match e {
+    let list: Vec<String> = track_entries(entries, repeat_names).map(|(entry, lines)| match entry {
         TrackEntry::LineNames(n) => line_names(n),
         TrackEntry::Size(t) => track(t),
         TrackEntry::Repeat(count, sizes) => {
@@ -356,16 +384,12 @@ fn tracks(entries: &[TrackEntry], repeat_names: Option<&[(usize, Vec<Vec<String>
                 TrackRepeat::AutoFill => "auto-fill".into(),
                 TrackRepeat::AutoFit => "auto-fit".into(),
             };
-            let lns = repeat_names.and_then(|rn| rn.iter().find(|(i, _)| *i == idx).map(|(_, v)| v.as_slice()));
             let mut inner = Vec::new();
-            for (k, sz) in sizes.iter().enumerate() {
-                if let Some(slot) = lns.and_then(|v| v.get(k)).filter(|s| !s.is_empty()) {
+            for i in 0..=sizes.len() {
+                if let Some(slot) = lines.get(i).filter(|s| !s.is_empty()) {
                     inner.push(line_names(slot));
                 }
-                inner.push(track(sz));
-            }
-            if let Some(slot) = lns.and_then(|v| v.get(sizes.len())).filter(|s| !s.is_empty()) {
-                inner.push(line_names(slot));
+                if let Some(size) = sizes.get(i) { inner.push(track(size)); }
             }
             format!("repeat({count}, {})", inner.join(" "))
         }
@@ -385,25 +409,31 @@ fn grid_line(l: &GridLine) -> String {
     }
 }
 
-fn grid_pair_short(start: &GridLine, end: &GridLine) -> String {
-    let redundant = match start {
-        GridLine::Named(_, 0) => end == start,
-        _ => *end == GridLine::Auto,
-    };
-    if redundant { grid_line(start) } else { format!("{} / {}", grid_line(start), grid_line(end)) }
+fn placed_lines(lines: &[&GridLine]) -> String {
+    grid_placement(lines, GridLine::is_bare_name, grid_line)
 }
 
-fn grid_area_short(rs: &GridLine, cs: &GridLine, re: &GridLine, ce: &GridLine) -> String {
-    let matches_default = |from: &GridLine, target: &GridLine| match from {
-        GridLine::Named(_, 0) => target == from,
-        _ => *target == GridLine::Auto,
-    };
-    let mut n = 4usize;
-    if matches_default(cs, ce) { n = 3; }
-    if n == 3 && matches_default(rs, re) { n = 2; }
-    if n == 2 && matches_default(rs, cs) { n = 1; }
-    let all = [rs, cs, re, ce];
-    all[..n].iter().map(|l| grid_line(l)).collect::<Vec<_>>().join(" / ")
+/// Drop trailing grid lines whose values would follow from the remaining
+/// ones. Specified lines can contain unevaluated math, unlike computed lines.
+pub(crate) fn grid_placement<T: Default + PartialEq>(
+    lines: &[&T],
+    is_bare_name: impl Fn(&T) -> bool,
+    text: impl Fn(&T) -> String,
+) -> String {
+    let mut n = lines.len();
+    while n > 1 {
+        let source = lines[crate::grid_tracks::placement_source(n - 1)];
+        let last = lines[n - 1];
+        let implied = if is_bare_name(source) { last == source } else { *last == T::default() };
+        if !implied { break; }
+        n -= 1;
+    }
+    let mut out = text(lines[0]);
+    for line in &lines[1..n] {
+        out.push_str(" / ");
+        out.push_str(&text(line));
+    }
+    out
 }
 
 /// Serializes the resolved value of `prop` (CSSOM §9) for `getComputedStyle`.
@@ -435,6 +465,11 @@ pub fn serialize_computed_property_with_grid(
     serialize_computed_property_with_grid_range(style, border_box, content_box, cb_size, ranged, prop)
 }
 
+fn decoration_thickness(b: &crate::BoxStyle) -> Option<String> {
+    b.paint.text_decoration_thickness.as_ref().map(lp_computed)
+        .or_else(|| b.ext.as_ref()?.extra(PropId::TextDecorationThickness).map(str::to_owned))
+}
+
 /// [`serialize_computed_property_with_grid`] with every used track of the grid:
 /// `used_grid` is `(columns, rows, explicit columns, explicit rows)`. CSS Grid 2
 /// §7.2.6: the resolved value lists each track, implicit ones included, so the
@@ -450,14 +485,20 @@ pub fn serialize_computed_property_with_grid_range(
     let b = &style.box_style;
     let i = &style.inherited;
     if prop.starts_with("--") {
-        return style.custom_properties.get(prop).map(|t| serialize(t)).unwrap_or_default();
+        if prop.starts_with(crate::mixin::PRIVATE) { return String::new() }
+        let Some(tokens) = style.custom_properties.get(prop) else { return String::new() };
+        if let Some(spans) = style.custom_properties.spelling(prop) {
+            return crate::tokenizer::serialize_spelled(tokens, spans.iter().map(|(r, s)| (r.clone(), s.as_ref())));
+        }
+        return serialize(tokens);
     }
     let key = prop.to_ascii_lowercase();
     let key = crate::logical::computed_physical_name(&key, i.used_writing_space());
-    let (w, h) = (cb_size.width, cb_size.height);
-    let color_of = |id: PropId, fallback: Color| -> String {
-        b.ext.as_ref().and_then(|e| e.computed_color(id)).map(str::to_owned).unwrap_or_else(|| color(fallback))
-    };
+    // Shorthands recurse with the original geometry. Convert only on entry
+    // to the longhand serializer so nested reads never divide twice.
+    let zoom = (i.effective_zoom() as f32).max(f32::MIN_POSITIVE);
+    let local = |r: Rect| Rect::new(r.x / zoom, r.y / zoom, r.width / zoom, r.height / zoom);
+    let local_cb = Size::new(cb_size.width / zoom, cb_size.height / zoom);
     // Width and height expose the used size when a layout box is available.
     if let Some(ext) = b.ext.as_ref() {
         let exposes_used_size = border_box.is_some() && content_box.is_some()
@@ -473,40 +514,55 @@ pub fn serialize_computed_property_with_grid_range(
     if let Some(s) = crate::align::serialize_computed_align(b, key) {
         return s;
     }
-    if let Some(s) = crate::extra_props::serialize_computed_extra(b, i, border_box, key) {
+    if matches!(key, "alignment-baseline" | "baseline-shift") {
+        return crate::svg_props::vertical_component(b, PropId::from_name(key).unwrap());
+    }
+    if let Some(s) = crate::extra_props::serialize_computed_extra(b, i, border_box.map(local), key) {
         return s;
     }
-    if let Some(s) = crate::cssom_serialize_bg::serialize_edges_and_layers(style, border_box, cb_size, key) {
+    if let Some(s) = crate::cssom_serialize_bg::serialize_edges_and_layers(style, border_box.map(local), local_cb, key) {
         return s;
     }
     match key {
-        "display" => b.ext.as_ref().and_then(|e| e.display_css).map(str::to_owned).unwrap_or_else(|| keyword(b.display)),
+        // A discrete position or float animation can put an inline box out
+        // of flow after the cascade's display transformations.
+        "display" => b.ext.as_ref().and_then(|e| e.display_css).map(str::to_owned).unwrap_or_else(|| {
+            let display = if style.is_out_of_flow() || b.float != crate::Float::None { b.display.blockify() } else { b.display };
+            if let Some(name) = b.ext.as_ref().and_then(|e| e.layout_name.as_deref()) {
+                return crate::layout_props::layout_css(display, name);
+            }
+            keyword(display)
+        }),
         "-webkit-line-clamp" => {
             let cont = crate::props_ext::computed_str(b, i, PropId::Continue);
             let ellipsis = crate::props_ext::computed_str(b, i, PropId::BlockEllipsis);
             let lines = crate::props_ext::computed_str(b, i, PropId::MaxLines);
-            match (b.line_clamp, cont, ellipsis) {
+            match (b.misc.line_clamp, cont, ellipsis) {
                 (Some(n), "-webkit-legacy", "ellipsis") if lines == n.to_string() => n.to_string(),
                 (None, "normal", "no-ellipsis") => "none".into(),
                 _ => String::new(),
             }
         }
-        "line-clamp" => match &b.std_line_clamp {
+        "line-clamp" => match &b.misc.std_line_clamp {
             None => "none".into(),
             Some(clamp) => {
-                let lines = clamp.lines.map_or_else(|| "auto".to_string(), |n| n.to_string());
+                let lines = match clamp.lines {
+                    Some(n) if b.misc.std_line_clamp_auto => format!("{n} auto"),
+                    Some(n) => n.to_string(),
+                    None => "auto".into(),
+                };
                 match clamp.ellipsis.as_deref() {
                     Some("\u{2026}") => lines,
-                    Some(text) => format!("{lines} {}", serialize(&[Token::String(text.to_string())])),
+                    Some(text) => format!("{lines} {}", quoted_string(text)),
                     None => format!("{lines} no-ellipsis"),
                 }
             }
         },
-        "-webkit-box-orient" => if b.box_orient_vertical { "vertical" } else { "horizontal" }.into(),
+        "-webkit-box-orient" => if b.misc.box_orient_vertical { "vertical" } else { "horizontal" }.into(),
         "position" => keyword(b.position),
         "float" => b.ext.as_ref().and_then(|e| e.float_logical).map(str::to_owned).unwrap_or_else(|| keyword(b.float)),
         "clear" => b.ext.as_ref().and_then(|e| e.clear_logical).map(str::to_owned).unwrap_or_else(|| keyword(b.clear)),
-        "box-sizing" => keyword(b.box_sizing),
+        "box-sizing" => keyword(b.limits.box_sizing),
         "visibility" => keyword(i.visibility),
         "direction" => keyword(i.direction),
         "text-align" => i.ext.as_ref().and_then(|e| e.text_align_css).map(str::to_owned).unwrap_or_else(|| keyword(i.text_align)),
@@ -514,27 +570,46 @@ pub fn serialize_computed_property_with_grid_range(
         "text-transform" => i.ext.as_ref().and_then(|e| e.text_transform_css.clone()).unwrap_or_else(|| keyword(i.text_transform)),
         "overflow-wrap" => keyword(i.overflow_wrap),
         "word-break" => i.ext.as_ref().and_then(|e| e.word_break_css).map(str::to_owned).unwrap_or_else(|| keyword(i.word_break)),
-        "cursor" => i.ext.as_ref().and_then(|e| e.extra(PropId::Cursor)).map(str::to_owned).unwrap_or_else(|| keyword(i.cursor)),
-        "pointer-events" => keyword(i.pointer_events),
-        "list-style-type" => keyword(i.list_style_type),
-        "list-style" => crate::counters::format_list_style(
-            &keyword(i.list_style_type),
-            crate::props_ext::computed_str(b, i, PropId::ListStylePosition),
-            &crate::props_ext::computed_color(b, i, PropId::ListStyleImage),
-        ),
+        // The stored text names the cursor only while its keyword still maps to `i.cursor`.
+        "cursor" => i.ext.as_ref().and_then(|e| e.extra(PropId::Cursor))
+            .filter(|s| crate::Cursor::for_keyword(s.rsplit([',', ' ']).next().unwrap_or(s)) == i.cursor)
+            .map(str::to_owned).unwrap_or_else(|| keyword(i.cursor)),
+        "pointer-events" => crate::cascade_text::POINTER_EVENTS.iter()
+            .find(|(_, value)| *value == i.pointer_events).expect("pointer-events keyword").0.to_owned(),
+        "list-style-type" => crate::counters::computed_style_type(i),
+        "list-style" => {
+            let kind = crate::counters::computed_style_type(i);
+            let position = crate::props_ext::computed_str(b, i, PropId::ListStylePosition);
+            let image = crate::props_ext::computed_color(b, i, PropId::ListStyleImage);
+            if b.ext.as_ref().is_some_and(|e| e.is_marker) {
+                format!("{position} {image} {kind}")
+            } else {
+                crate::counters::format_list_style(&kind, position, &image)
+            }
+        }
         "border-collapse" => keyword(i.border_collapse),
-        "table-layout" => keyword(b.table_layout),
+        "table-layout" => keyword(b.misc.table_layout),
         "border-spacing" => {
             let (x, y) = (px(i.border_spacing_h), px(i.border_spacing_v));
             if x == y { x } else { format!("{x} {y}") }
         }
-        "color" => i.ext.as_ref().and_then(|e| e.color_css.clone()).unwrap_or_else(|| color(i.color)),
-        "color-scheme" => i.color_scheme.css(),
+        "color" => color_of(style, PropId::Color, i.color),
+        "color-scheme" => i.ext.as_ref().and_then(|e| e.extra(PropId::ColorScheme))
+            .map(str::to_owned).unwrap_or_else(|| i.color_scheme.css()),
+        "accent-color" if style.is_current_color(PropId::AccentColor) =>
+            color_of(style, PropId::Color, i.color),
         "accent-color" => i.accent_color.map_or_else(|| "auto".into(), color),
         // The resolved value is the used colour (CSS UI 4 §5.1).
-        "caret-color" => color(i.caret_color.unwrap_or(i.color)),
-        "appearance" => if b.appearance_none { "none" } else { "auto" }.into(),
-        "font-family" => i.font_family.join(", "),
+        "caret-color" => {
+            let caret = if style.is_current_color(PropId::CaretColor) || i.caret_color.is_none() {
+                color_of(style, PropId::Color, i.color)
+            } else { color(i.caret_color.unwrap_or(i.color)) };
+            match i.ext.as_ref().and_then(|e| e.extra(PropId::CaretColor)) {
+                Some(text) => format!("{caret} {text}"),
+                None => caret,
+            }
+        }
+        "font-family" => crate::fonts_props::computed_family(i),
         "font-size" => px(i.font_size),
         "font-weight" => i.computed_font_weight().to_string(),
         "font-style" => i.ext.as_ref().and_then(|e| e.extra(PropId::FontStyle)).map(str::to_owned)
@@ -544,14 +619,13 @@ pub fn serialize_computed_property_with_grid_range(
             LineHeight::Number(n) => px(n * i.font_size),
             LineHeight::Px(v) => px(v),
         },
-        "font" => format!(
-            "{}{} {} / {} {}",
-            if i.font_italic { "italic " } else { "" },
-            i.computed_font_weight(),
-            px(i.font_size),
-            serialize_computed_property(style, border_box, content_box, cb_size, "line-height"),
-            i.font_family.join(", ")
-        ),
+        "font" => {
+            let core = |name| serialize_computed_property(style, border_box, content_box, cb_size, name);
+            crate::fonts_props::computed_font(
+                [core("font-style"), core("font-weight"), core("font-size"), core("line-height"), core("font-family")],
+                i, b,
+            )
+        }
         "text-indent" => {
             let mut out = lp_computed(&i.text_indent);
             let flags = i.ext.as_ref().map_or(0, |e| e.text_indent_flags);
@@ -561,111 +635,125 @@ pub fn serialize_computed_property_with_grid_range(
         }
         "width" | "height" => match (border_box, content_box) {
             (Some(bb), Some(cb)) if !matches!(b.display, Display::Inline | Display::Contents) => {
-                let r = if b.box_sizing == BoxSizing::BorderBox { bb } else { cb };
-                px(if key == "width" { r.width } else { r.height })
+                let r = if b.limits.box_sizing == BoxSizing::BorderBox { bb } else { cb };
+                px((if key == "width" { r.width } else { r.height }) / zoom)
             }
             _ => size_computed(if key == "width" { &b.width } else { &b.height }, "auto"),
         },
-        "min-width" => size_computed(&b.min_width, "auto"),
-        "min-height" => size_computed(&b.min_height, "auto"),
-        "max-width" => size_computed(&b.max_width, "none"),
-        "max-height" => size_computed(&b.max_height, "none"),
-        "z-index" => b.z_index.map_or_else(|| "auto".into(), |z| z.to_string()),
-        "opacity" => num(b.opacity),
-        "mix-blend-mode" => keyword(b.mix_blend_mode),
-        "object-fit" => b.ext.as_ref().and_then(|e| e.object_fit_css).map(str::to_owned).unwrap_or_else(|| keyword(b.object_fit)),
-        "object-position" => format!("{} {}", lp_computed(&b.object_position.x), lp_computed(&b.object_position.y)),
-        "text-overflow" => b.ext.as_ref().and_then(|e| e.text_overflow_str.as_ref())
-            .map(|s| serialize(&[Token::String(s.clone())]))
-            .unwrap_or_else(|| keyword(b.text_overflow)),
-        "isolation" => keyword(b.isolation),
-        "outline-width" => px(b.outline_width),
-        "outline-style" if b.outline_auto => "auto".into(),
-        "outline-style" => keyword(b.outline_style),
-        "outline-color" => color_of(PropId::OutlineColor, b.outline_color),
-        "outline-offset" => px(b.outline_offset),
-        "outline" => format!("{} {} {}", color_of(PropId::OutlineColor, b.outline_color), if b.outline_auto { "auto".into() } else { keyword(b.outline_style) }, px(b.outline_width)),
-        "box-shadow" if b.box_shadow.is_empty() => "none".into(),
-        "box-shadow" => b.box_shadow.iter().map(|s| format!(
+        "min-width" => size_computed(&b.limits.min_width, "auto"),
+        "min-height" => size_computed(&b.limits.min_height, "auto"),
+        "max-width" => size_computed(&b.limits.max_width, "none"),
+        "max-height" => size_computed(&b.limits.max_height, "none"),
+        "z-index" => b.pos.z_index.map_or_else(|| "auto".into(), |z| z.to_string()),
+        "opacity" if b.ext.as_ref().and_then(|e| e.extra(crate::PropId::Opacity)) == Some("auto") => "auto".into(),
+        "opacity" => num(b.fx.opacity),
+        "mix-blend-mode" => keyword(b.fx.mix_blend_mode),
+        "object-fit" => b.ext.as_ref().and_then(|e| e.object_fit_css).map(str::to_owned).unwrap_or_else(|| keyword(b.misc.object_fit)),
+        "object-position" => format!("{} {}", lp_computed(&b.misc.object_position.x), lp_computed(&b.misc.object_position.y)),
+        "text-overflow" => b.ext.as_ref().and_then(|e| e.text_overflow_str.as_deref())
+            .map(quoted_string)
+            .unwrap_or_else(|| keyword(b.misc.text_overflow)),
+        "isolation" => keyword(b.fx.isolation),
+        "outline-width" => px(b.paint.outline_width),
+        "outline-style" => b.outline_style_css(),
+        "outline-color" => color_of(style, PropId::OutlineColor, b.paint.outline_color),
+        "outline-offset" => b.ext.as_ref().and_then(|e| e.extra(PropId::OutlineOffset))
+            .map_or_else(|| px(b.paint.outline_offset), str::to_owned),
+        "outline" => format!(
+            "{} {} {}", px(b.paint.outline_width), b.outline_style_css(),
+            color_of(style, PropId::OutlineColor, b.paint.outline_color),
+        ),
+        "box-shadow" if b.paint.box_shadow.is_empty() => "none".into(),
+        "box-shadow" => b.paint.box_shadow.iter().map(|s| format!(
             "{} {} {} {} {}{}", color(s.color), px(s.offset_x), px(s.offset_y), px(s.blur), px(s.spread),
             if s.inset { " inset" } else { "" }
         )).collect::<Vec<_>>().join(", "),
         "flex-direction" => keyword(b.flex_direction),
-        "flex-wrap" => b.ext.as_ref().and_then(|e| e.extra(PropId::FlexWrap)).map(str::to_owned)
-            .unwrap_or_else(|| if b.flex_wrap == FlexWrap::NoWrap { "nowrap".into() } else { keyword(b.flex_wrap) }),
-        "flex-flow" => {
-            let wrap = b.ext.as_ref().and_then(|e| e.extra(PropId::FlexWrap)).map(str::to_owned)
-                .unwrap_or_else(|| if b.flex_wrap == FlexWrap::NoWrap { "nowrap".into() } else { keyword(b.flex_wrap) });
-            format!("{} {wrap}", keyword(b.flex_direction))
+        "flex-wrap" | "flex-flow" => {
+            let extra = b.ext.as_ref().and_then(|e| e.extra(PropId::FlexWrap));
+            let wrap = crate::extra_props::flex_wrap_css(b.flex_wrap, extra);
+            if key == "flex-flow" { format!("{} {wrap}", keyword(b.flex_direction)) } else { wrap.to_owned() }
         }
-        "flex-grow" => num(b.flex_grow),
-        "flex-shrink" => num(b.flex_shrink),
+        "flex-grow" => num(b.limits.flex_grow),
+        "flex-shrink" => num(b.limits.flex_shrink),
         "flex-basis" | "flex" => {
-            let basis = size_computed(&b.flex_basis, "auto");
-            if key == "flex" { format!("{} {} {basis}", num(b.flex_grow), num(b.flex_shrink)) } else { basis }
+            let basis = size_computed(&b.limits.flex_basis, "auto");
+            if key == "flex" { format!("{} {} {basis}", num(b.limits.flex_grow), num(b.limits.flex_shrink)) } else { basis }
         }
-        "aspect-ratio" => crate::layout_props::serialize_aspect_ratio(b.aspect_ratio),
-        "grid-template-areas" => areas(&b.grid_template_areas, b.ext.as_ref().and_then(|e| e.grid_areas_dims)),
-        "order" => b.order.to_string(),
-        "row-gap" => lp(&b.row_gap, h),
-        "column-gap" => lp(&b.column_gap, w),
-        "gap" => {
-            let (r, c) = (lp(&b.row_gap, h), lp(&b.column_gap, w));
-            if r == c { r } else { format!("{r} {c}") }
-        }
-        "vertical-align" => match b.vertical_align {
-            VerticalAlign::Length(v) => px(v),
-            v => keyword(v),
-        },
-        "text-decoration-line" | "text-decoration" => {
-            let line = b.text_decoration_line;
-            let names: Vec<&str> = [(line.underline, "underline"), (line.overline, "overline"), (line.line_through, "line-through")]
-                .iter().filter(|(on, _)| *on).map(|(_, n)| *n).collect();
-            let names = if names.is_empty() { "none".to_owned() } else { names.join(" ") };
-            if key == "text-decoration" {
-                format!("{names} {} {}", keyword(b.text_decoration_style), color(b.text_decoration_color.unwrap_or(i.color)))
-            } else {
-                names
+        "aspect-ratio" => crate::layout_props::serialize_aspect_ratio(b.limits.aspect_ratio),
+        "grid-template-areas" => areas(&b.grid.grid_template_areas, b.ext.as_ref().and_then(|e| e.grid_areas_dims)),
+        "order" => b.pos.order.to_string(),
+        "row-gap" | "column-gap" | "gap" => {
+            let row = || if b.row_gap_is_normal() { "normal".to_owned() } else { lp_computed(&b.limits.row_gap) };
+            let col = || if b.column_gap_is_normal() { "normal".to_owned() } else { lp_computed(&b.limits.column_gap) };
+            match key {
+                "row-gap" => row(),
+                "column-gap" => col(),
+                _ => crate::props_ext::format_pair(&row(), &col()),
             }
         }
-        "text-decoration-color" => color_of(PropId::TextDecorationColor, b.text_decoration_color.unwrap_or(i.color)),
-        "content" => if let Some(s) = b.ext.as_ref().and_then(|e| e.extra(PropId::Content)) {
+        "vertical-align" => {
+            let parts = crate::svg_props::VERTICAL.map(|id| crate::svg_props::vertical_component(b, id));
+            crate::svg_props::format_vertical(parts.each_ref().map(String::as_str))
+        }
+        "text-decoration-line" => b.paint.text_decoration_line.css(),
+        "text-decoration" => {
+            // Line, thickness, style and color, leaving out initial values.
+            let p = &b.paint;
+            let parts = [
+                Some(p.text_decoration_line.css()).filter(|l| l != "none"),
+                decoration_thickness(b),
+                Some(keyword(p.text_decoration_style)).filter(|s| s != "solid"),
+                p.text_decoration_color.map(color),
+            ];
+            let parts: Vec<String> = parts.into_iter().flatten().collect();
+            if parts.is_empty() { "none".into() } else { parts.join(" ") }
+        }
+        "text-decoration-color" => color_of(style, PropId::TextDecorationColor, b.paint.text_decoration_color.unwrap_or(i.color)),
+        "content" => if let Some(s) = b.ext.as_ref().and_then(|e| e.content_css.as_deref().or_else(|| e.extra(PropId::Content))) {
             s.to_owned()
         } else {
-            match &b.content {
+            match &b.misc.content {
                 Content::Normal => "normal".into(),
                 Content::None => "none".into(),
-                Content::Text(s) => serialize(&[Token::String(s.clone())]),
+                Content::Text(s) => quoted_string(s),
                 Content::Items(items) => content_items(items),
             }
         },
-        "clip-path" => b.ext.as_ref().and_then(|e| e.extra(PropId::ClipPath)).map(str::to_owned).unwrap_or_else(|| clip_path(&b.clip_path)),
-        "filter" => b.ext.as_ref().and_then(|e| e.filter_css.clone()).unwrap_or_else(|| filters(&b.filter)),
-        "backdrop-filter" => b.ext.as_ref().and_then(|e| e.backdrop_filter_css.clone()).unwrap_or_else(|| filters(&b.backdrop_filter)),
-        "container-type" => keyword(b.container_type),
-        "container-name" => if b.container_names.is_empty() { "none".into() } else { b.container_names.join(" ") },
+        "clip-path" => b.ext.as_ref().and_then(|e| e.extra(PropId::ClipPath)).map(str::to_owned).unwrap_or_else(|| clip_path(&b.fx.clip_path)),
+        "filter" => b.ext.as_ref().and_then(|e| e.filter_css.clone()).unwrap_or_else(|| filters(&b.fx.filter)),
+        "backdrop-filter" => b.ext.as_ref().and_then(|e| e.backdrop_filter_css.clone()).unwrap_or_else(|| filters(&b.fx.backdrop_filter)),
+        "container-type" => crate::container::serialize_container_type(b.fx.container_type, b.fx.scroll_state_container, b.fx.anchored_container),
+        "container-name" => container_names(&b.fx.container_names),
         "container" => {
-            let names = if b.container_names.is_empty() { "none".into() } else { b.container_names.join(" ") };
-            if b.container_type == crate::ContainerType::Normal { names } else { format!("{names} / {}", keyword(b.container_type)) }
+            let names = container_names(&b.fx.container_names);
+            let kind = crate::container::serialize_container_type(b.fx.container_type, b.fx.scroll_state_container, b.fx.anchored_container);
+            if kind == "normal" { names } else { format!("{names} / {kind}") }
         }
-        "counter-reset" => counter_list(&b.counter_reset),
-        "counter-increment" => counter_list(&b.counter_increment),
-        "counter-set" => counter_list(&b.counter_set),
+        "counter-reset" => counter_list(&b.misc.counter_reset),
+        "counter-increment" => counter_list(&b.misc.counter_increment),
+        "counter-set" => counter_list(&b.misc.counter_set),
         "quotes" => match &i.quotes {
             crate::counters::Quotes::Auto => "auto".into(),
+            crate::counters::Quotes::MatchParent => "match-parent".into(),
             crate::counters::Quotes::None => "none".into(),
             crate::counters::Quotes::Pairs(pairs) => {
-                let mark = |s: &String| serialize(&[Token::String(s.clone())]);
-                pairs.iter().map(|(o, c)| format!("{} {}", mark(o), mark(c))).collect::<Vec<_>>().join(" ")
+                pairs.iter().flat_map(|(open, close)| [quoted_string(open), quoted_string(close)]).collect::<Vec<_>>().join(" ")
             }
         },
-        "clip" => match b.clip {
+        "clip" => match b.fx.clip {
             None => "auto".into(),
             Some(edges) => format!("rect({})", edges.map(|e| e.map_or_else(|| "auto".into(), px)).join(", ")),
         },
-        "text-decoration-style" => keyword(b.text_decoration_style),
-        "text-decoration-thickness" => b.text_decoration_thickness.as_ref().map_or_else(|| "auto".into(), lp_computed),
-        "text-underline-offset" => b.text_underline_offset.map_or_else(|| "auto".into(), px),
+        "text-decoration-style" => keyword(b.paint.text_decoration_style),
+        "text-decoration-thickness" => decoration_thickness(b).unwrap_or_else(|| "auto".into()),
+        "text-underline-offset" => i.underline_offset().map_or_else(|| "auto".into(), lp_computed),
+        "text-emphasis-color" => crate::props_ext::computed_color(b, i, PropId::TextEmphasisColor),
+        "text-emphasis" => format!(
+            "{} {}",
+            i.ext.as_ref().and_then(|e| e.extra(PropId::TextEmphasisStyle)).unwrap_or("none"),
+            crate::props_ext::computed_color(b, i, PropId::TextEmphasisColor),
+        ),
         "text-wrap" => if i.text_wrap == crate::TextWrap::NoWrap { "nowrap".into() } else { keyword(i.text_wrap) },
         "hyphens" => keyword(i.hyphens),
         "letter-spacing" => if let Some(lp) = i.ext.as_ref().and_then(|e| e.letter_spacing_lp.as_ref()) {
@@ -690,58 +778,55 @@ pub fn serialize_computed_property_with_grid_range(
         },
         "transform" => {
             let origin = crate::TransformOrigin { x: LengthPercentage::Px(0.0), y: LengthPercentage::Px(0.0) };
-            let (bw, bh) = border_box.map_or((0.0, 0.0), |r| (r.width, r.height));
+            let (bw, bh) = border_box.map(local).map_or((0.0, 0.0), |r| (r.width, r.height));
             let rect = Rect::new(0.0, 0.0, bw, bh);
-            match crate::resolve_transform_matrix3d(&b.transform, &origin, rect) {
+            match crate::resolve_transform_matrix3d(&b.fx.transform, &origin, rect) {
                 // CSS Transforms 2 §12: a matrix that is 2D serializes as `matrix()`.
                 Some(m) if [2, 3, 6, 7, 8, 9, 11, 14].iter().all(|&k| m[k] == 0.0) && m[10] == 1.0 && m[15] == 1.0 => {
                     format!("matrix({})", [m[0], m[1], m[4], m[5], m[12], m[13]].map(num).join(", "))
                 }
                 Some(m) => format!("matrix3d({})", m.map(num).join(", ")),
-                None => crate::resolve_transform_matrix(&b.transform, &origin, rect)
+                None => crate::resolve_transform_matrix(&b.fx.transform, &origin, rect)
                     .map_or_else(|| "none".into(), |m| format!("matrix({})", m.map(num).join(", "))),
             }
         }
         // CSS Transforms 2 §5: the shortest form that keeps every given component.
-        "translate" => b.translate.as_ref().map_or_else(|| "none".into(), |(x, y, z)| match (y, *z != 0.0) {
+        "translate" => b.fx.translate.as_ref().map_or_else(|| "none".into(), |(x, y, z)| match (y, *z != 0.0) {
             (_, true) => format!("{} {} {}", lp_computed(x), lp_computed(y), px(*z)),
             (LengthPercentage::Px(y), _) if *y == 0.0 => lp_computed(x),
             _ => format!("{} {}", lp_computed(x), lp_computed(y)),
         }),
-        "rotate" => b.rotate.map_or_else(|| "none".into(), |(axis, angle)| {
+        "rotate" => b.fx.rotate.map_or_else(|| "none".into(), |(axis, angle)| {
             let deg = (f64::from(angle).to_degrees() * 1e4).round() / 1e4;
             let deg = if deg == 0.0 { 0.0 } else { deg };
-            let neg = if -deg == 0.0 { 0.0 } else { -deg };
-            match axis {
-                [x, y, z] if x == 0.0 && y == 0.0 && z > 0.0 => format!("{deg}deg"),
-                [x, y, z] if x == 0.0 && y == 0.0 && z < 0.0 => format!("{neg}deg"),
-                [x, y, z] if y == 0.0 && z == 0.0 && x > 0.0 => format!("x {deg}deg"),
-                [x, y, z] if y == 0.0 && z == 0.0 && x < 0.0 => format!("x {neg}deg"),
-                [x, y, z] if x == 0.0 && z == 0.0 && y > 0.0 => format!("y {deg}deg"),
-                [x, y, z] if x == 0.0 && z == 0.0 && y < 0.0 => format!("y {neg}deg"),
-                [x, y, z] => format!("{x} {y} {z} {deg}deg"),
+            if let Some((prefix, negate)) = crate::transform::rotation_prefix(axis) {
+                let deg = if negate && deg != 0.0 { -deg } else { deg };
+                format!("{prefix}{deg}deg")
+            } else {
+                let [x, y, z] = axis;
+                format!("{x} {y} {z} {deg}deg")
             }
         }),
-        "scale" => b.scale.map_or_else(|| "none".into(), |[x, y, z]| match (x == y, z == 1.0) {
+        "scale" => b.fx.scale.map_or_else(|| "none".into(), |[x, y, z]| match (x == y, z == 1.0) {
             (_, false) => format!("{} {} {}", num(x), num(y), num(z)),
             (true, _) => num(x),
             _ => format!("{} {}", num(x), num(y)),
         }),
-        "backface-visibility" => if b.backface_hidden { "hidden" } else { "visible" }.into(),
-        "will-change" => if b.will_change.is_empty() { "auto".into() } else { b.will_change.join(", ") },
+        "backface-visibility" => if b.fx.backface_hidden { "hidden" } else { "visible" }.into(),
+        "will-change" => if b.fx.will_change.is_empty() { "auto".into() } else { b.fx.will_change.join(", ") },
         "transform-origin" => {
-            let (bw, bh) = border_box.map_or((0.0, 0.0), |r| (r.width, r.height));
+            let (bw, bh) = border_box.map(local).map_or((0.0, 0.0), |r| (r.width, r.height));
             let z = b.ext.as_ref().map_or(0.0, |e| e.transform_origin_z);
             if z != 0.0 {
-                format!("{} {} {}", lp(&b.transform_origin.x, bw), lp(&b.transform_origin.y, bh), px(z))
+                format!("{} {} {}", lp(&b.fx.transform_origin.x, bw), lp(&b.fx.transform_origin.y, bh), px(z))
             } else {
-                format!("{} {}", lp(&b.transform_origin.x, bw), lp(&b.transform_origin.y, bh))
+                format!("{} {}", lp(&b.fx.transform_origin.x, bw), lp(&b.fx.transform_origin.y, bh))
             }
         }
         "grid-template" => {
             let rows = serialize_computed_property_with_grid_range(style, border_box, content_box, cb_size, used_grid.clone(), "grid-template-rows");
             let cols = serialize_computed_property_with_grid_range(style, border_box, content_box, cb_size, used_grid, "grid-template-columns");
-            let area_s = areas(&b.grid_template_areas, b.ext.as_ref().and_then(|e| e.grid_areas_dims));
+            let area_s = areas(&b.grid.grid_template_areas, b.ext.as_ref().and_then(|e| e.grid_areas_dims));
             crate::grid_shorthand::rebuild_grid_template(&rows, &cols, &area_s)
         }
         "grid-lanes" => {
@@ -755,12 +840,14 @@ pub fn serialize_computed_property_with_grid_range(
             if let Some(sub) = crate::grid_shorthand::resolved_subgrid(b, cols, axis.clone(), content_box.is_some()) {
                 return sub;
             }
-            let entries = if cols { &b.grid_template_columns } else { &b.grid_template_rows };
-            let rnames = b.ext.as_ref().and_then(|e| {
-                if cols { e.grid_col_repeat_names.as_deref() } else { e.grid_row_repeat_names.as_deref() }
-            });
+            let (entries, rnames) = b.template_tracks(cols);
             let laid_out = !entries.is_empty() || axis.as_ref().is_some_and(|(sizes, _)| !sizes.is_empty());
-            match content_box {
+            let scaled;
+            let axis = if zoom == 1.0 { axis } else if let Some((sizes, range)) = axis {
+                scaled = sizes.iter().map(|n| n / zoom).collect::<Vec<_>>();
+                Some((scaled.as_slice(), range))
+            } else { None };
+            match content_box.map(local) {
                 Some(cb) if matches!(b.display, Display::Grid | Display::InlineGrid) && laid_out => match axis {
                     // The sizes layout gave the tracks: implicit ones around the explicit grid.
                     Some((sizes, explicit)) => {
@@ -780,7 +867,7 @@ pub fn serialize_computed_property_with_grid_range(
                         out.join(" ")
                     }
                     None => {
-                        let (avail, gap) = if cols { (cb.width, &b.column_gap) } else { (cb.height, &b.row_gap) };
+                        let (avail, gap) = if cols { (cb.width, &b.limits.column_gap) } else { (cb.height, &b.limits.row_gap) };
                         let stretch = if cols { b.justify_content_stretch } else { b.align_content == AlignContent::Stretch };
                         used_tracks(entries, &crate::layout_props::resolve_template_tracks_px(entries, avail, gap.resolve(avail), stretch), rnames)
                     }
@@ -790,35 +877,42 @@ pub fn serialize_computed_property_with_grid_range(
                 _ => tracks(entries, rnames),
             }
         }
-        "grid-auto-columns" => if b.grid_auto_columns.is_empty() { "auto".into() } else { b.grid_auto_columns.iter().map(track).collect::<Vec<_>>().join(" ") },
-        "grid-auto-rows" => if b.grid_auto_rows.is_empty() { "auto".into() } else { b.grid_auto_rows.iter().map(track).collect::<Vec<_>>().join(" ") },
-        "grid-auto-flow" => match b.grid_auto_flow {
-            GridAutoFlow::Row => "row", GridAutoFlow::Column => "column",
-            GridAutoFlow::RowDense => "dense", GridAutoFlow::ColumnDense => "column dense",
-        }.into(),
-        "grid-column-start" => grid_line(&b.grid_column_start),
-        "grid-column-end" => grid_line(&b.grid_column_end),
-        "grid-row-start" => grid_line(&b.grid_row_start),
-        "grid-row-end" => grid_line(&b.grid_row_end),
-        "grid-column" => grid_pair_short(&b.grid_column_start, &b.grid_column_end),
-        "grid-row" => grid_pair_short(&b.grid_row_start, &b.grid_row_end),
-        "grid-area" => grid_area_short(&b.grid_row_start, &b.grid_column_start, &b.grid_row_end, &b.grid_column_end),
+        "grid-auto-columns" => if b.grid.grid_auto_columns.is_empty() { "auto".into() } else { b.grid.grid_auto_columns.iter().map(track).collect::<Vec<_>>().join(" ") },
+        "grid-auto-rows" => if b.grid.grid_auto_rows.is_empty() { "auto".into() } else { b.grid.grid_auto_rows.iter().map(track).collect::<Vec<_>>().join(" ") },
+        "grid-auto-flow" => b.grid.grid_auto_flow.css().into(),
+        "grid-column-start" => grid_line(&b.grid.grid_column_start),
+        "grid-column-end" => grid_line(&b.grid.grid_column_end),
+        "grid-row-start" => grid_line(&b.grid.grid_row_start),
+        "grid-row-end" => grid_line(&b.grid.grid_row_end),
+        "grid-column" => placed_lines(&[&b.grid.grid_column_start, &b.grid.grid_column_end]),
+        "grid-row" => placed_lines(&[&b.grid.grid_row_start, &b.grid.grid_row_end]),
+        "grid-area" => placed_lines(&[&b.grid.grid_row_start, &b.grid.grid_column_start, &b.grid.grid_row_end, &b.grid.grid_column_end]),
         k if k.starts_with("animation") || k.starts_with("transition") => {
             let initial = crate::AnimProps::default();
             let a = b.anim.as_deref().unwrap_or(&initial);
+            if k == "animation-duration" && crate::props_ext::computed_str(b, i, PropId::AnimationTimeline) != "auto" {
+                return if a.animation_duration.is_empty() { "auto".into() } else {
+                    a.animation_duration.iter().map(|d| d.map_or_else(|| "auto".into(), |v| format!("{v}s")))
+                        .collect::<Vec<_>>().join(", ")
+                };
+            }
             if matches!(k, "transition" | "animation") {
                 a.shorthand_value(k)
             } else {
                 PropId::from_name(k).and_then(|id| a.css_value(id)).unwrap_or_default()
             }
         }
-        _ => String::new(),
+        _ => crate::logical::computed_shorthand(key, i.used_writing_space(), |name| {
+            serialize_computed_property(style, border_box, content_box, cb_size, name)
+        }).unwrap_or_default(),
     }
 }
 
-pub(crate) fn edge(b: &BoxStyle, s: usize) -> f32 {
-    let e = b.border_width;
-    [e.top, e.right, e.bottom, e.left][s]
+fn container_names(names: &[String]) -> String {
+    if names.is_empty() {
+        return "none".into();
+    }
+    names.iter().map(|n| crate::cssom::css_escape(n)).collect::<Vec<_>>().join(" ")
 }
 
 #[cfg(test)]
@@ -826,6 +920,52 @@ mod tests {
     use super::*;
     use crate::ua::tests::El;
     use crate::{parse_inline_style, StyleEngine};
+
+    #[test]
+    fn named_repeats_keep_first_match_and_merge_adjacent_lines() {
+        let size = TrackSize::Single(TrackBreadth::Auto);
+        let entries = [
+            TrackEntry::LineNames(vec!["lead".into()]),
+            TrackEntry::Repeat(TrackRepeat::Count(2), vec![size.clone(), size.clone()]),
+            TrackEntry::Size(size.clone()),
+            TrackEntry::Repeat(TrackRepeat::Count(1), vec![size]),
+        ];
+        let mut names: Vec<RepeatNames> = vec![
+            (3, vec![vec!["end".into()], vec![]]),
+            (1, vec![vec!["a".into()], vec!["b".into()], vec!["c".into()]]),
+            (1, vec![vec!["later".into()]]),
+        ];
+        let check = |names: &[RepeatNames]| {
+            assert_eq!(tracks(&entries, Some(names)), "[lead] repeat(2, [a] auto [b] auto [c]) auto repeat(1, [end] auto)");
+            assert_eq!(used_tracks(&entries, &[1., 2., 3., 4., 5., 6.], Some(names)),
+                "[lead a] 1px [b] 2px [c a] 3px [b] 4px [c] 5px [end] 6px");
+        };
+        check(&names);
+        names.sort_by_key(|group| group.0);
+        check(&names);
+    }
+
+    #[test]
+    fn grid_placement_omits_only_implied_lines() {
+        let engine = StyleEngine::new();
+        for (name, value, specified, computed) in [
+            ("grid-area", "hero", "hero", "hero"),
+            ("grid-area", "hero / nav / hero / nav", "hero / nav", "hero / nav"),
+            ("grid-area", "hero / nav / hero / auto", "hero / nav / hero / auto", "hero / nav / hero / auto"),
+            ("grid-area", "2 / 3 / auto / auto", "2 / 3", "2 / 3"),
+            ("grid-column", "hero / auto", "hero / auto", "hero / auto"),
+            ("grid-column", "span 1 hero / auto", "span hero", "span hero"),
+            ("grid-row", "calc(2) / auto", "calc(2)", "2"),
+        ] {
+            let declarations = parse_inline_style(&format!("{name}: {value}"));
+            assert_eq!(crate::cssom::inline_property(&declarations, name), specified, "{name}: {value}");
+            let style = engine.compute_style(El("div"), None, &declarations, Default::default());
+            assert_eq!(serialize_computed_property(&style, None, None, Size::new(0., 0.), name), computed, "{name}: {value}");
+        }
+        let tracks = crate::tokenize("[] repeat(2, [] 2em [a]) []");
+        let text = crate::cssom_specified::serialize_specified_property("grid-template-columns", &tracks);
+        assert_eq!(text.as_deref(), Some("repeat(2, 2em [a])"));
+    }
 
     #[test]
     fn used_tracks_serializes_leading_and_trailing_implicit_tracks() {

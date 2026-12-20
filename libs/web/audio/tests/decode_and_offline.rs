@@ -91,7 +91,9 @@ fn push_ogg_page(out: &mut Vec<u8>, flags: u8, granule: u64, serial: u32, seq: u
 }
 
 /// Encode a 48 kHz mono sine wave into a valid RFC 7845 Ogg-Opus stream using `makepad-opus`.
-fn build_ogg_opus_sine(num_packets: usize, freq_hz: f64) -> Vec<u8> {
+fn build_ogg_opus_sine(
+    num_packets: usize, freq_hz: f64, pre_skip: u16, gain_q8: i16, end_trim: u64,
+) -> Vec<u8> {
     let mut enc = OpusEncoder::new(EncoderConfig {
         channels: OpusChannels::Mono,
         bandwidth: Bandwidth::Full,
@@ -99,7 +101,6 @@ fn build_ogg_opus_sine(num_packets: usize, freq_hz: f64) -> Vec<u8> {
         bitrate: 64_000,
     });
     let frame_len = 960usize;
-    let pre_skip = makepad_opus::LOOKAHEAD as u16;
 
     // OpusHead (19 bytes)
     let mut head = Vec::with_capacity(19);
@@ -108,7 +109,7 @@ fn build_ogg_opus_sine(num_packets: usize, freq_hz: f64) -> Vec<u8> {
     head.push(1); // channels = mono
     head.extend_from_slice(&pre_skip.to_le_bytes());
     head.extend_from_slice(&48_000u32.to_le_bytes());
-    head.extend_from_slice(&0i16.to_le_bytes()); // output gain
+    head.extend_from_slice(&gain_q8.to_le_bytes()); // output gain
     head.push(0); // channel mapping family
 
     // OpusTags
@@ -133,6 +134,9 @@ fn build_ogg_opus_sine(num_packets: usize, freq_hz: f64) -> Vec<u8> {
         let n_bytes = enc.encode(&pcm, &mut pkt_buf);
         granule += frame_len as u64;
         let flags = if p + 1 == num_packets { 0x04 } else { 0x00 };
+        if p + 1 == num_packets {
+            granule -= end_trim;
+        }
         push_ogg_page(
             &mut ogg,
             flags,
@@ -191,16 +195,32 @@ fn decode_audio_data_wav_flac_ogg_opus_mp3_and_resample() {
     );
 
     // 2. Valid Ogg-Opus (48 kHz mono 880 Hz sine) -> decode and verify pitch & length.
-    let ogg_opus = build_ogg_opus_sine(8, 880.0);
+    let pre_skip = makepad_opus::LOOKAHEAD as u16;
+    let ogg_opus = build_ogg_opus_sine(8, 880.0, pre_skip, 0, 0);
     let op_dec = decode_audio_data(&ogg_opus, 48_000.0, quota, None).unwrap();
     assert_eq!(op_dec.sample_rate(), 48_000.0);
     assert_eq!(op_dec.number_of_channels(), 1);
     assert!(op_dec.length() >= 4096, "decoded Opus length={}", op_dec.length());
+    assert_eq!(op_dec.length(), 8 * 960 - pre_skip as usize);
     let f_op = dominant_freq_hz(op_dec.channel_data(0).unwrap(), 48_000.0);
     assert!(
         (f_op - 880.0).abs() < 40.0,
         "decoded Ogg-Opus pitch should be ~880 Hz, got {f_op:.1} Hz"
     );
+
+    // Pre-skip can span packets. The quota precedes the final granule trim.
+    let trimmed = build_ogg_opus_sine(8, 880.0, pre_skip + 960, -256, 173);
+    let needed = (op_dec.length() - 960) * 4;
+    let result = decode_audio_data(&trimmed, 48_000.0, needed, None).unwrap();
+    assert_eq!(result.length(), needed / 4 - 173);
+    let gain = 10.0f32.powf(-1.0 / 20.0);
+    for (i, &sample) in result.channel_data(0).unwrap().iter().enumerate() {
+        assert_near(sample, op_dec.channel_data(0).unwrap()[960 + i] * gain, 1e-6, "Opus gain");
+    }
+    assert!(matches!(
+        decode_audio_data(&trimmed, 48_000.0, needed - 1, None),
+        Err(AudioError::Encoding(message)) if message == "decoded Ogg Opus exceeds buffer quota"
+    ));
 
     // 3. Invalid garbage bytes -> AudioError::Encoding.
     assert!(matches!(

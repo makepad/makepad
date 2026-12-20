@@ -14,3 +14,7 @@ path = "src/bin/test262.rs"
 [[bin]]
 name = "jsbench"
 path = "src/bin/jsbench.rs"
+
+[lints.rust]
+# `cfg(relax)`: set when makepad run (Relax) compiles the crate (the code cache's live-patch epoch)
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(relax)"] }

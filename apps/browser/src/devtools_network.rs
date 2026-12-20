@@ -358,11 +358,12 @@ pub struct NetworkPane {
 }
 
 impl NetworkPane {
-    pub fn refresh(&mut self, cx: &mut Cx, page: &WebView) -> Option<usize> {
+    pub fn refresh(&mut self, cx: &mut Cx, page: &mut WebView) -> Option<(usize, u32)> {
         let id = page.active_id()?;
-        let (net_revision, entries) = page.devtools_network()?;
+        let (net_revision, entries) = page.devtools_network(cx)?;
         let revision = (id, net_revision);
         if self.revision == Some(revision) {
+            self.details(cx, page);
             return None;
         }
         if self.revision.is_some_and(|r| r.0 != id) {
@@ -371,7 +372,7 @@ impl NetworkPane {
         self.revision = Some(revision);
         self.view.check_box(cx, ids!(preserve)).set_active(cx, self.preserved.contains(&id), Animate::No);
         self.rows.clear();
-        for e in &entries {
+        for e in entries {
             if matches(e.category, self.category, &e.url, &e.method, e.status, &self.query) {
                 self.rows.push(Row {
                     key: (e.nav_id, e.id),
@@ -395,15 +396,28 @@ impl NetworkPane {
         self.scale = self.rows.iter().map(|r| r.timing.start + r.timing.duration).fold(1., f64::max);
         self.details(cx, page);
         self.redraw(cx);
-        Some(self.rows.len())
+        Some((self.rows.len(), DevToolsNetEntry::evicted_in_revision(net_revision)))
     }
-    fn details(&mut self, cx: &mut Cx, page: &WebView) {
-        let entry = self
-            .selected
-            .and_then(|(nav, id)| page.devtools_network_entry(id).filter(|e| e.nav_id == nav));
+    /// Closes the request detail and lets go of the text it showed: the panel is no longer
+    /// shown, and the page's previews go with it.
+    pub fn clear_detail(&mut self, cx: &mut Cx) {
+        (self.selected, self.revision) = (None, None);
+        self.view.widget(cx, ids!(detail)).set_visible(cx, false);
+        self.view.label(cx, ids!(info)).set_text(cx, "");
+    }
+    /// The selected request's detail; it stays as it is until the page answers.
+    fn details(&mut self, cx: &mut Cx, page: &mut WebView) {
+        let entry = match self.selected {
+            Some((nav, id)) => {
+                let Some(entry) = page.devtools_network_entry(cx, id) else { return };
+                entry.filter(|e| e.nav_id == nav)
+            }
+            None => None,
+        };
         self.view.widget(cx, ids!(detail)).set_visible(cx, entry.is_some());
         if let Some(e) = entry {
-            self.view.label(cx, ids!(info)).set_text(cx, &self.detail.describe(&e));
+            let (info, text) = (self.view.label(cx, ids!(info)), self.detail.describe(&e));
+            if info.text() != text { info.set_text(cx, &text); }
         } else {
             self.selected = None;
         }
@@ -416,10 +430,10 @@ impl NetworkPane {
             } else {
                 self.preserved.remove(&id);
             }
-            page.devtools_edit(cx, SiteQuery::SetPreserveNetworkLog { preserve: p });
+            page.devtools_edit(cx, SiteQuery::SetPreserveNetworkLog { preserve: p }, |_, _, _, _| {});
         }
         if clear {
-            page.devtools_edit(cx, SiteQuery::ClearNetworkLog);
+            page.devtools_edit(cx, SiteQuery::ClearNetworkLog, |_, _, _, _| {});
             self.selected = None;
             self.revision = None;
         }

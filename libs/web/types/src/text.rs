@@ -1,6 +1,13 @@
+use std::sync::{Arc, OnceLock};
+
+/// A `font-family` list, shared by reference: a computed style and every
+/// `FontSpec` built from it point at one allocation.
+pub type FontFamilies = Arc<[Arc<str>]>;
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct FontSpec {
-    pub families: Vec<String>,
+    /// The `font-family` list, shared with the computed style it came from.
+    pub families: FontFamilies,
     pub size_px: f32,
     /// CSS font-weight: 100..=900 (400 = normal, 700 = bold).
     pub weight: u16,
@@ -12,6 +19,32 @@ pub struct FontSpec {
 }
 
 impl FontSpec {
+    /// The initial `font-family` list, `sans-serif`: one allocation per process.
+    pub fn default_families() -> FontFamilies {
+        static INITIAL: OnceLock<FontFamilies> = OnceLock::new();
+        INITIAL.get_or_init(|| Self::families_from_strs(&["sans-serif"])).clone()
+    }
+
+    /// A family list holding `names` in order.
+    pub fn families_from_strs(names: &[&str]) -> FontFamilies {
+        names.iter().map(|&name| Arc::from(name)).collect()
+    }
+
+    /// The default font with `families` in place of the initial list.
+    pub fn from_families(families: FontFamilies) -> Self {
+        Self { families, ..Self::default() }
+    }
+
+    /// The default font with the family list `names`.
+    pub fn with_families(names: &[&str]) -> Self {
+        Self::from_families(Self::families_from_strs(names))
+    }
+
+    /// The family names in order.
+    pub fn family_names(&self) -> impl Iterator<Item = &str> + '_ {
+        self.families.iter().map(|name| &**name)
+    }
+
     pub fn is_spaced(&self) -> bool {
         self.letter_spacing != 0.0 || self.word_spacing != 0.0
     }
@@ -64,7 +97,7 @@ pub fn spacing_clusters(text: &str) -> impl Iterator<Item = &str> {
 impl Default for FontSpec {
     fn default() -> Self {
         Self {
-            families: vec!["sans-serif".to_string()],
+            families: Self::default_families(),
             size_px: 16.0,
             weight: 400,
             italic: false,
@@ -135,5 +168,15 @@ mod tests {
         assert_eq!(negative.spacing("ab"), -2.0);
         let plain = FontSpec { size_px: 10.0, ..FontSpec::default() };
         assert!(!plain.is_spaced() && plain.spacing("a b") == 0.0);
+    }
+
+    #[test]
+    fn default_families_share_one_allocation() {
+        let (a, b) = (FontSpec::default(), FontSpec::default());
+        assert!(Arc::ptr_eq(&a.families, &b.families), "the initial list is shared");
+        assert_eq!(a.family_names().collect::<Vec<_>>(), ["sans-serif"]);
+        let named = FontSpec::with_families(&["Ahem", "serif"]);
+        assert_eq!(named.family_names().collect::<Vec<_>>(), ["Ahem", "serif"]);
+        assert!(Arc::ptr_eq(&named.clone().families, &named.families), "a clone shares the list");
     }
 }

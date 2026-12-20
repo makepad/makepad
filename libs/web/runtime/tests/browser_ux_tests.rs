@@ -123,7 +123,7 @@ fn is_clear(event: &RuntimeEvent) -> bool {
 }
 
 fn shows(list: &DisplayList, wanted: &str) -> bool {
-    list.items.iter().any(|item| matches!(item, DisplayItem::TextRun { text, .. } if text.contains(wanted)))
+    list.text_runs().any(|run| run.text.contains(wanted))
 }
 
 fn viewport_offset(list: &DisplayList) -> Point {
@@ -139,6 +139,10 @@ fn stylesheet_fetch_holds_first_paint_until_css_arrives() {
     let mut tab = tab();
     let old = tab.load(OLD);
     assert!(frames(&old).iter().any(|list| shows(list, "Old")), "the page before is on screen");
+    // Measure both documents so the first compilation of the script bindings is
+    // outside the new document's real-time first-paint deadline.
+    let measure = "document.querySelector('p').getBoundingClientRect().height > 0";
+    assert_eq!(tab.eval(measure), "true", "script can measure the previous page");
 
     // The new document is here, its style sheet is not: the host hears of no frame and of no
     // resource change, so it keeps showing the page before, pictures and all.
@@ -148,7 +152,7 @@ fn stylesheet_fetch_holds_first_paint_until_css_arrives() {
     assert!(tab.page.is_loading(), "the load goes on");
     // Layout and script go on as ever; only the frame's way out is held.
     assert!(tab.page.display_list().is_some_and(|list| shows(list, "New")), "the new page is laid out");
-    assert_eq!(tab.eval("document.querySelector('p').getBoundingClientRect().height > 0"), "true", "script can measure it");
+    assert_eq!(tab.eval(measure), "true", "script can measure it");
     let wake = tab.page.next_wakeup().expect("the host is woken when the wait is over");
     assert!(wake <= FIRST_PAINT_WAIT, "woken at the deadline, not after: {wake:?}");
 
@@ -188,6 +192,23 @@ fn stalled_stylesheet_releases_first_paint_at_deadline() {
     let styled = tab.pump(Vec::new(), |_, events| events.iter().any(is_frame));
     assert_eq!(frames(&styled).last().unwrap().background, NAVY, "the late sheet still applies");
     assert!(resources(&styled).is_empty(), "nothing was left held back");
+}
+
+#[test]
+fn the_pages_own_work_leaves_the_first_paint_wait_whole() {
+    let mut tab = tab();
+    // The parser runs a script for longer than the whole wait before it finds the style sheet.
+    let busy = FIRST_PAINT_WAIT.as_millis() + 100;
+    let waiting = tab.load(&format!("<script>const t = performance.now(); while (performance.now() - t < {busy});</script>\
+        <link rel=stylesheet href=/held.css><p>Busy</p>"));
+    assert!(frames(&waiting).is_empty() && resources(&waiting).is_empty(), "held: the time went to the page, not the server");
+    assert!(tab.page.next_wakeup().is_some_and(|wake| wake <= FIRST_PAINT_WAIT), "the wait for the server is still to come");
+
+    tab.open.send(()).unwrap();
+    let shown = tab.pump(Vec::new(), |_, events| events.iter().any(is_frame));
+    let first = frames(&shown)[0];
+    assert_eq!(first.background, NAVY, "the first frame shown is the styled one");
+    assert!(shows(first, "Busy"));
 }
 
 #[test]
@@ -231,4 +252,86 @@ fn scroll_viewport_to_clamps_and_updates_display_list() {
     let seen = format!("100,500|{},{}|0,0", end.x, end.y);
     assert_eq!(tab.eval("doc.join('|')"), seen, "a scroll event at the document per move");
     assert_eq!(tab.eval("win.length"), "3", "which bubbles to the window");
+}
+
+#[test]
+fn blocking_head_script_before_stylesheet_keeps_first_paint_held_until_css_arrives() {
+    const HEAD_SCRIPT_PAGE: &str = "<!doctype html><html><head><title>HeadScript</title>\
+        <script src=/head.js></script><link rel=stylesheet href=/held.css></head>\
+        <body><p>Styled</p></body></html>";
+
+    struct TwoGateNetwork {
+        mock: MockTransport,
+        script_gate: Mutex<mpsc::Receiver<()>>,
+        css_gate: Mutex<mpsc::Receiver<()>>,
+    }
+    impl NetTransport for TwoGateNetwork {
+        fn round_trip(&self, request: &RawHttpRequest, limits: &NetLimits) -> Result<RawHttpResponse, NetError> {
+            match request.url.path() {
+                "/head.js" => { let _ = self.script_gate.lock().unwrap().recv_timeout(WAIT); }
+                "/held.css" => { let _ = self.css_gate.lock().unwrap().recv_timeout(WAIT); }
+                _ => {}
+            }
+            self.mock.round_trip(request, limits)
+        }
+    }
+
+    let mut mock = MockTransport::default();
+    for (path, mime, body) in [
+        ("page", "text/html", HEAD_SCRIPT_PAGE),
+        ("head.js", "application/javascript", "window.__headRan = true;"),
+        ("held.css", "text/css", "body{background:#000080}"),
+    ] {
+        let mut response = RawHttpResponse::new(200, body.as_bytes().to_vec());
+        response.headers = [("content-type", mime)].iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
+        mock.insert("GET", &Url::parse(&format!("{BASE}{path}")).unwrap(), response);
+    }
+    let (open_script, script_gate) = mpsc::channel();
+    let (open_css, css_gate) = mpsc::channel();
+    let (woken, wake) = mpsc::channel();
+    let config = RuntimeConfig {
+        wake: Some(Arc::new(move || { let _ = woken.send(()); })),
+        ..RuntimeConfig::default()
+    };
+    let mut page = PageSession::with_transport(
+        Size::new(800.0, 600.0),
+        config,
+        TwoGateNetwork { mock, script_gate: Mutex::new(script_gate), css_gate: Mutex::new(css_gate) },
+    );
+
+    let old = page.handle_command(PageCommand::LoadHtml { base_url: BASE.into(), html: OLD.into() }, &mut FixedTextMeasurer);
+    assert!(frames(&old).iter().any(|list| shows(list, "Old")));
+
+    // Navigate: HTML arrives and pauses in `<head>` on `/head.js` before `<link rel=stylesheet>` or `<body>`.
+    let mut waiting = page.handle_command(PageCommand::Navigate { url: format!("{BASE}page") }, &mut FixedTextMeasurer);
+    let deadline = Instant::now() + WAIT;
+    while page.title() != "HeadScript" {
+        waiting.extend(page.poll(&mut FixedTextMeasurer));
+        if page.title() == "HeadScript" { break; }
+        wake.recv_timeout(deadline.saturating_duration_since(Instant::now())).expect("document arrived");
+    }
+    assert!(frames(&waiting).is_empty(), "must not emit blank frame while parser is blocked in <head>");
+    assert!(resources(&waiting).is_empty(), "must keep prior page resources while waiting in <head>");
+
+    // Release `/head.js`: parser now parses `<link rel=stylesheet href=/held.css>` and `<body>`.
+    open_script.send(()).unwrap();
+    let mut after_script = Vec::new();
+    while !page.display_list().is_some_and(|list| shows(list, "Styled")) {
+        after_script.extend(page.poll(&mut FixedTextMeasurer));
+        if page.display_list().is_some_and(|list| shows(list, "Styled")) { break; }
+        wake.recv_timeout(deadline.saturating_duration_since(Instant::now())).expect("head.js finished");
+    }
+    assert!(frames(&after_script).is_empty(), "must stay held while <head> stylesheet is still pending");
+
+    // Release `/held.css`: the first emitted frame must be styled.
+    open_css.send(()).unwrap();
+    let mut shown = Vec::new();
+    while !shown.iter().any(is_frame) {
+        shown.extend(page.poll(&mut FixedTextMeasurer));
+        if shown.iter().any(is_frame) { break; }
+        wake.recv_timeout(deadline.saturating_duration_since(Instant::now())).expect("held.css arrived");
+    }
+    let first = frames(&shown)[0];
+    assert_eq!(first.background, NAVY, "first emitted frame must have the stylesheet applied");
+    assert!(shows(first, "Styled"));
 }

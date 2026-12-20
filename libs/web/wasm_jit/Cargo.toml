@@ -7,6 +7,7 @@ description = "Optional Relax native execution for Makepad WebAssembly"
 
 [dependencies]
 makepad-web-wasm = { path = "../wasm" }
+makepad-stack-budget = { path = "../../stack_budget", version = "0.1.0" }
 relax-backend = { workspace = true }
 relax-session = { workspace = true }
 

@@ -12,35 +12,24 @@
 //! under the arena's `tree_generation`, so a `StyleScratch` answers `:nth-*()` from
 //! one recorded list instead of walking the siblings of every element.
 
-use makepad_web_css::{PseudoState, SelectorElement, TargetRel};
+use crate::form_build::{control_value, input_type};
+use makepad_web_css::{Direction, PseudoState, SelectorElement, TargetRel};
 use makepad_web_dom::{AttrNamespace, Dom, ElementData, Namespace, NodeData, NodeId, PseudoState as DomState};
-use std::collections::{HashMap, HashSet};
-use std::sync::{Mutex, OnceLock, RwLock};
+use std::collections::HashSet;
 
-/// The document language (HTML §3.2.6.2) of each `Dom` being styled, by its address, while a
-/// [`DocLangScope`] holds it. Style workers on other threads read it through
-/// `SelectorElement::document_language`.
-static DOC_LANGS: OnceLock<RwLock<HashMap<usize, &'static str>>> = OnceLock::new();
-/// Interned language tags: a page names a handful, so the set stays small.
-static LANG_TAGS: OnceLock<Mutex<HashSet<&'static str>>> = OnceLock::new();
-/// Interned tags at most: BCP 47 tags past these bounds are not well-formed languages.
-const MAX_LANG_TAGS: usize = 256;
-const MAX_LANG_TAG_LEN: usize = 64;
-
-fn intern_lang(tag: &str) -> Option<&'static str> {
-    if tag.len() > MAX_LANG_TAG_LEN {
-        return None;
-    }
-    let mut tags = LANG_TAGS.get_or_init(Default::default).lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(&t) = tags.get(tag) {
-        return Some(t);
-    }
-    if tags.len() >= MAX_LANG_TAGS {
-        return None;
-    }
-    let t: &'static str = Box::leak(tag.to_owned().into_boxed_str());
-    tags.insert(t);
-    Some(t)
+/// Keep URL parsing, origin checks and base resolution in the document host.
+pub(crate) fn bind_link_locations(engine: &mut makepad_web_css::StyleEngine, base: &makepad_web_net::Url) {
+    use makepad_web_css::navigation::Location;
+    use makepad_web_net::Url;
+    let base = base.clone();
+    engine.set_link_matcher(move |href, location| {
+        let Ok(url) = Url::parse_with_base(href, &base) else { return false };
+        match location {
+            Location::Url(spec) => Url::parse_with_base(&spec.url, &base).is_ok_and(|target| target == url),
+            Location::Pattern(p) => url.origin() == base.origin() && p.matches_path(base.path(), url.path()),
+            Location::Named(_) => false,
+        }
+    });
 }
 
 /// A `Content-Language` value (HTTP header or `<meta http-equiv>` pragma, HTML §4.2.5.3) as
@@ -62,44 +51,6 @@ pub(crate) fn pragma_language(dom: &Dom, doc: NodeId) -> Option<String> {
     })
 }
 
-fn dom_key(dom: &Dom) -> usize {
-    std::ptr::from_ref(dom) as usize
-}
-
-/// Publishes `dom`'s document language for the selector matcher and the cascade while it
-/// lives; scopes nest, each restoring the language it replaced. Cost: one map write each way.
-pub(crate) struct DocLangScope {
-    key: usize,
-    prev: Option<&'static str>,
-}
-
-impl DocLangScope {
-    pub(crate) fn new(dom: &Dom, lang: Option<&str>) -> Self {
-        let key = dom_key(dom);
-        let mut langs = DOC_LANGS.get_or_init(Default::default).write().unwrap_or_else(|e| e.into_inner());
-        let prev = match lang.and_then(intern_lang) {
-            Some(tag) => langs.insert(key, tag),
-            None => langs.remove(&key),
-        };
-        DocLangScope { key, prev }
-    }
-}
-
-impl Drop for DocLangScope {
-    fn drop(&mut self) {
-        let mut langs = DOC_LANGS.get_or_init(Default::default).write().unwrap_or_else(|e| e.into_inner());
-        match self.prev {
-            Some(tag) => langs.insert(self.key, tag),
-            None => langs.remove(&self.key),
-        };
-    }
-}
-
-fn document_language_of(dom: &Dom) -> Option<&'static str> {
-    let langs = DOC_LANGS.get()?.read().unwrap_or_else(|e| e.into_inner());
-    langs.get(&dom_key(dom)).copied()
-}
-
 /// The element's own language attribute (HTML §3.2.6.2): `lang` in the XML namespace first
 /// (`xml:lang`, however script set it), then an `xml:lang` the parser kept unnamespaced, then `lang`.
 fn element_lang(data: &ElementData) -> Option<&str> {
@@ -109,10 +60,79 @@ fn element_lang(data: &ElementData) -> Option<&str> {
         .map(|a| a.value.as_str())
 }
 
+/// The directionality of `el` (HTML §3.2.6.4), which `:dir()` tests.
+pub(crate) fn directionality(dom: &Dom, el: NodeId) -> Direction {
+    let mut cur = el;
+    loop {
+        if let Some(data) = dom.element_data(cur).filter(|d| d.ns == Namespace::Html) {
+            let dir = data.attr("dir").unwrap_or("");
+            if dir.eq_ignore_ascii_case("ltr") { return Direction::Ltr; }
+            if dir.eq_ignore_ascii_case("rtl") { return Direction::Rtl; }
+            if dir.eq_ignore_ascii_case("auto") || data.tag == "bdi" {
+                return auto_direction(dom, cur, data).unwrap_or(Direction::Ltr);
+            }
+            // A telephone field without `dir` is left to right.
+            if data.tag == "input" && input_type(data) == "tel" { return Direction::Ltr; }
+        }
+        let Some(parent) = dom.parent(cur).or_else(|| dom.shadow_host(cur)) else { return Direction::Ltr };
+        cur = parent;
+    }
+}
+
+/// The first strong character of a control's value, else of the text below `el`
+/// that has no direction of its own.
+fn auto_direction(dom: &Dom, el: NodeId, data: &ElementData) -> Option<Direction> {
+    let textual = data.tag == "textarea" || data.tag == "input" && matches!(input_type(data).as_str(),
+        "hidden" | "text" | "search" | "tel" | "url" | "email" | "password" | "submit" | "reset" | "button");
+    if textual {
+        return first_strong(&control_value(dom, el));
+    }
+    let mut stack: Vec<NodeId> = dom.children(el).collect();
+    stack.reverse();
+    while let Some(n) = stack.pop() {
+        match dom.node(n).map(|n| &n.data) {
+            Some(NodeData::Text(text)) => {
+                if let Some(dir) = first_strong(text) { return Some(dir); }
+            }
+            Some(NodeData::Element(e)) => {
+                let own_dir = e.attr("dir").is_some_and(|d| ["ltr", "rtl", "auto"].iter().any(|v| d.eq_ignore_ascii_case(v)));
+                if !own_dir && !matches!(e.tag.as_str(), "bdi" | "script" | "style" | "textarea") {
+                    let from = stack.len();
+                    stack.extend(dom.children(n));
+                    stack[from..].reverse();
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+fn first_strong(text: &str) -> Option<Direction> {
+    text.chars().find_map(|ch| match ch as u32 {
+        0x200E => Some(Direction::Ltr),
+        0x200F => Some(Direction::Rtl),
+        0x0590..=0x08FF | 0xFB1D..=0xFDFF | 0xFE70..=0xFEFF | 0x1_0800..=0x1_0FFF | 0x1_E800..=0x1_EFFF => {
+            ch.is_alphabetic().then_some(Direction::Rtl)
+        }
+        _ => ch.is_alphabetic().then_some(Direction::Ltr),
+    })
+}
+
 #[derive(Clone, Copy)]
 pub(crate) struct TopLayerSet<'a> {
     pub modal: &'a HashSet<NodeId>,
     pub popovers: &'a HashSet<NodeId>,
+    pub fullscreen: Option<NodeId>,
+}
+
+/// Only a host viewed from its own shadow tree matches `:host`. Navigating
+/// to another element clears that role while retaining shadow-aware matching.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SelectorScope {
+    Plain,
+    ShadowAware,
+    ShadowHost,
 }
 
 #[derive(Clone, Copy)]
@@ -120,6 +140,7 @@ pub struct DomElement<'a> {
     pub dom: &'a Dom,
     pub node: NodeId,
     pub(crate) top_layer: Option<TopLayerSet<'a>>,
+    scope: SelectorScope,
 }
 
 impl<'a> DomElement<'a> {
@@ -131,7 +152,23 @@ impl<'a> DomElement<'a> {
 
     #[inline]
     pub fn new(dom: &'a Dom, node: NodeId) -> Self {
-        Self { dom, node, top_layer: None }
+        Self { dom, node, top_layer: None, scope: SelectorScope::Plain }
+    }
+
+    #[inline]
+    pub(crate) fn scoped(dom: &'a Dom, node: NodeId) -> Self {
+        Self { scope: SelectorScope::ShadowAware, ..Self::new(dom, node) }
+    }
+
+    #[inline]
+    pub(crate) fn shadow_host(dom: &'a Dom, node: NodeId) -> Self {
+        Self { scope: SelectorScope::ShadowHost, ..Self::new(dom, node) }
+    }
+
+    #[inline]
+    fn relative(self, node: NodeId) -> Self {
+        let scope = if self.matches_shadow_host() { SelectorScope::ShadowAware } else { self.scope };
+        Self { node, scope, ..self }
     }
 
     #[inline]
@@ -143,12 +180,19 @@ impl<'a> DomElement<'a> {
     fn first_element(self, mut at: Option<NodeId>, next: fn(&Dom, NodeId) -> Option<NodeId>) -> Option<Self> {
         while let Some(node) = at {
             if !self.dom.tag_atom(node).is_none() {
-                return Some(DomElement { node, ..self });
+                return Some(self.relative(node));
             }
             at = next(self.dom, node);
         }
         None
     }
+}
+
+/// `[*|name]`: the attribute with this local name in any namespace.
+fn any_ns_attr<'a>(data: &'a ElementData, name: &str) -> Option<&'a str> {
+    data.attr(name).or_else(|| data.attrs.iter()
+        .find(|a| crate::attributes::dom_attr_parts(a).2 == name)
+        .map(|a| a.value.as_str()))
 }
 
 /// True for `a` and `area` elements that point somewhere.
@@ -158,23 +202,27 @@ pub(crate) fn is_link(data: &ElementData) -> bool {
 }
 
 /// True for a control that takes no input: by its own `disabled` attribute or
-/// that of a field set or option group around it.
+/// that of a field set around it, or for an option its group or select.
 pub(crate) fn is_disabled(dom: &Dom, el: NodeId) -> bool {
     let Some(data) = dom.element_data(el) else {
         return false;
     };
     let tag = data.tag.as_str();
     if data.ns != Namespace::Html
-        || !matches!(tag, "button" | "input" | "select" | "textarea" | "option" | "optgroup" | "fieldset")
+        || !(data.form_associated || matches!(tag, "button" | "input" | "select" | "textarea" | "option" | "optgroup" | "fieldset"))
     {
         return false;
     }
     // Ancestors by their tag atom: only a `fieldset` (or an option's `optgroup`) reads its data.
+    let mut inside = el;
     data.attr("disabled").is_some()
         || dom.ancestors(el).any(|a| {
+            let child = std::mem::replace(&mut inside, a);
             let t = dom.resolve_atom(dom.tag_atom(a));
-            (t == "fieldset" || (tag == "option" && t == "optgroup"))
+            (t == "fieldset" || (tag == "option" && t == "optgroup") || (matches!(tag, "option" | "optgroup") && t == "select"))
                 && dom.element_data(a).is_some_and(|d| d.ns == Namespace::Html && d.attr("disabled").is_some())
+                // What is in the first `legend` stays enabled.
+                && !(t == "fieldset" && dom.children(a).find(|&c| dom.is_element(c, Namespace::Html, "legend")) == Some(child))
         })
 }
 
@@ -185,7 +233,10 @@ pub(crate) fn is_disabled(dom: &Dom, el: NodeId) -> bool {
 #[inline]
 fn nth_keys(dom: &Dom, node: NodeId) -> Option<(u64, u64, u64)> {
     let parent = dom.parent(node)?;
-    let mix = |id: NodeId| (dom.dom_id() << 32) | u64::from(id.0.get());
+    // Every relink advances the list generation, including slot reuse.
+    // An incarnation too wide for the cache key takes the uncached walk.
+    let arena = u32::try_from(dom.dom_id()).ok()?;
+    let mix = |id: NodeId| (u64::from(arena) << 32) | u64::from(id.0.get());
     Some((mix(node), mix(parent), dom.tree_generation()))
 }
 
@@ -202,9 +253,14 @@ pub(crate) fn is_checked(data: &ElementData) -> bool {
 
 impl SelectorElement for DomElement<'_> {
     #[inline]
-    fn is_modal(self) -> bool { self.top_layer.is_some_and(|t| t.modal.contains(&self.node)) }
+    fn is_modal(self) -> bool { self.top_layer.is_some_and(|t| t.modal.contains(&self.node) || t.fullscreen == Some(self.node)) }
+    #[inline]
+    fn is_fullscreen(self) -> bool { self.top_layer.is_some_and(|t| t.fullscreen == Some(self.node)) }
     #[inline]
     fn is_popover_open(self) -> bool { self.top_layer.is_some_and(|t| t.popovers.contains(&self.node)) }
+    #[inline]
+    /// Namespace of a parsed or script-created element for CSS selectors.
+    fn namespace_uri(&self) -> Option<&str> { Some(self.data()?.ns.uri()) }
     #[inline]
     fn local_name(&self) -> &str {
         self.dom.resolve_atom(self.dom.tag_atom(self.node))
@@ -215,14 +271,46 @@ impl SelectorElement for DomElement<'_> {
         self.data()?.id()
     }
 
+    /// A featureless host matched for `:host` is outside its light-DOM sibling list.
     #[inline]
     fn nth_cache_keys(self) -> Option<(u64, u64, u64)> {
-        nth_keys(self.dom, self.node)
+        if self.matches_shadow_host() { None } else { nth_keys(self.dom, self.node) }
     }
 
     #[inline]
     fn has_class(self, class: &str) -> bool {
         self.data().is_some_and(|d| d.has_class(class))
+    }
+
+    #[inline]
+    fn directionality(self) -> Option<Direction> {
+        Some(directionality(self.dom, self.node))
+    }
+
+    #[inline]
+    fn control_value(self) -> Option<String> {
+        let data = self.data()?;
+        (data.is_html("input") || data.is_html("textarea")).then(|| control_value(self.dom, self.node))
+    }
+
+    #[inline]
+    fn is_indeterminate_checkbox(self) -> bool {
+        self.data().is_some_and(|d| d.pseudo.contains(DomState::INDETERMINATE))
+    }
+
+    #[inline]
+    fn is_target(&self) -> bool {
+        self.data().is_some_and(|d| d.pseudo.contains(DomState::TARGET))
+    }
+
+    #[inline]
+    fn has_custom_state(self, name: &str) -> bool {
+        self.dom.has_custom_state(self.node, name)
+    }
+
+    #[inline]
+    fn attr_any_ns(&self, name: &str) -> Option<&str> {
+        any_ns_attr(self.data()?, name)
     }
 
     #[inline]
@@ -249,25 +337,55 @@ impl SelectorElement for DomElement<'_> {
         Some(data.pseudo.contains(DomState::FOCUS_WITHIN) || data.pseudo.contains(DomState::FOCUS))
     }
 
+    fn any_slotted(self, test: &mut dyn FnMut(Option<Self>) -> bool) -> bool {
+        // A slot with nothing assigned shows its fallback, which is not slotted.
+        if !self.dom.has_assigned_nodes(self.node) {
+            return false;
+        }
+        self.dom.assigned_nodes(self.node, true).into_iter()
+            .any(|node| test((!self.dom.tag_atom(node).is_none()).then_some(self.relative(node))))
+    }
+
     #[inline]
     fn parent_element(self) -> Option<Self> {
         let parent = self.dom.parent(self.node)?;
-        (!self.dom.tag_atom(parent).is_none()).then_some(DomElement { node: parent, ..self })
+        (!self.dom.tag_atom(parent).is_none()).then_some(self.relative(parent))
     }
 
     #[inline]
     fn prev_element_sibling(self) -> Option<Self> {
+        if self.matches_shadow_host() { return None; }
         self.first_element(self.dom.prev_sibling(self.node), Dom::prev_sibling)
     }
 
     #[inline]
     fn next_element_sibling(self) -> Option<Self> {
+        if self.matches_shadow_host() { return None; }
         self.first_element(self.dom.next_sibling(self.node), Dom::next_sibling)
     }
 
+    /// A featureless host's children are its shadow tree's.
     #[inline]
     fn first_element_child(self) -> Option<Self> {
-        self.first_element(self.dom.first_child(self.node), Dom::next_sibling)
+        let parent = if self.matches_shadow_host() { self.dom.shadow_root(self.node)? } else { self.node };
+        self.first_element(self.dom.first_child(parent), Dom::next_sibling)
+    }
+
+    #[inline]
+    fn shadow_host_above(self) -> Option<Self> {
+        if self.scope != SelectorScope::ShadowAware { return None; }
+        let host = self.dom.shadow_host(self.dom.parent(self.node)?)?;
+        Some(Self::shadow_host(self.dom, host).with_top_layer(self.top_layer))
+    }
+
+    #[inline]
+    fn shadow_host_argument(self) -> Option<Self> {
+        self.matches_shadow_host().then_some(self.relative(self.node))
+    }
+
+    #[inline]
+    fn matches_shadow_host(&self) -> bool {
+        self.scope == SelectorScope::ShadowHost
     }
 
     #[inline]
@@ -291,7 +409,7 @@ impl SelectorElement for DomElement<'_> {
 
     #[inline]
     fn document_language(&self) -> Option<&str> {
-        document_language_of(self.dom)
+        self.dom.document_language_of_node(self.node)
     }
 
     #[inline]
@@ -314,6 +432,7 @@ impl SelectorElement for DomElement<'_> {
             hover: data.pseudo.contains(DomState::HOVER),
             active: data.pseudo.contains(DomState::ACTIVE),
             focus: data.pseudo.contains(DomState::FOCUS),
+            focus_visible: is_focus_visible(data),
             checked: is_checked(data),
             disabled: is_disabled(self.dom, self.node),
             link: link && !visited,
@@ -323,137 +442,19 @@ impl SelectorElement for DomElement<'_> {
     }
 }
 
+/// `:focus-visible`: focused, with a ring asked for by how the focus got there
+/// ([`DomState::FOCUS_VISIBLE`]) or by a control that takes typed text.
+pub(crate) fn is_focus_visible(data: &ElementData) -> bool {
+    data.pseudo.contains(DomState::FOCUS)
+        && (data.pseudo.contains(DomState::FOCUS_VISIBLE)
+            || crate::form_build::is_text_control(data) && crate::form_build::input_type(data) != "color"
+            || data.attr("contenteditable").is_some_and(|v| !v.eq_ignore_ascii_case("false")))
+}
+
 /// A hyphenated HTML element no definition has upgraded: it fails `:defined`.
 #[inline]
 fn is_undefined_custom(data: &ElementData) -> bool {
     data.ns == Namespace::Html && !data.custom_defined && crate::custom_elements_js::is_valid_custom_element_name(&data.tag)
-}
-
-/// An element as a shadow-aware cascade sees it: a host seen from its own
-/// shadow tree (`is_shadow_host`) matches `:host`. Everything reached from it
-/// through the tree is an ordinary element.
-#[derive(Clone, Copy)]
-pub(crate) struct ScopedElement<'a> {
-    pub dom: &'a Dom,
-    pub node: NodeId,
-    pub(crate) top_layer: Option<TopLayerSet<'a>>,
-    pub is_shadow_host: bool,
-}
-
-impl<'a> ScopedElement<'a> {
-    #[inline]
-    pub(crate) fn with_top_layer(mut self, top_layer: Option<TopLayerSet<'a>>) -> Self {
-        self.top_layer = top_layer;
-        self
-    }
-
-    #[inline]
-    pub fn new(dom: &'a Dom, node: NodeId) -> Self {
-        Self { dom, node, top_layer: None, is_shadow_host: false }
-    }
-
-    #[inline]
-    pub fn shadow_host(dom: &'a Dom, node: NodeId) -> Self {
-        Self { dom, node, top_layer: None, is_shadow_host: true }
-    }
-
-    #[inline]
-    fn plain(self) -> DomElement<'a> {
-        DomElement::new(self.dom, self.node).with_top_layer(self.top_layer)
-    }
-
-    #[inline]
-    fn lift(e: Option<DomElement<'a>>) -> Option<Self> {
-        e.map(|e| Self::new(e.dom, e.node).with_top_layer(e.top_layer))
-    }
-}
-
-impl SelectorElement for ScopedElement<'_> {
-    #[inline]
-    fn is_modal(self) -> bool { self.top_layer.is_some_and(|t| t.modal.contains(&self.node)) }
-    #[inline]
-    fn is_popover_open(self) -> bool { self.top_layer.is_some_and(|t| t.popovers.contains(&self.node)) }
-    #[inline]
-    fn local_name(&self) -> &str {
-        self.dom.resolve_atom(self.dom.tag_atom(self.node))
-    }
-    #[inline]
-    fn id(&self) -> Option<&str> {
-        self.dom.element_data(self.node)?.id()
-    }
-    /// A featureless host matched for `:host` is outside its light-DOM sibling list.
-    #[inline]
-    fn nth_cache_keys(self) -> Option<(u64, u64, u64)> {
-        if self.is_shadow_host { None } else { nth_keys(self.dom, self.node) }
-    }
-    #[inline]
-    fn has_class(self, class: &str) -> bool {
-        self.dom.element_data(self.node).is_some_and(|d| d.has_class(class))
-    }
-    #[inline]
-    fn attr(&self, name: &str) -> Option<&str> {
-        self.dom.element_data(self.node)?.attr(name)
-    }
-    #[inline]
-    fn each_attr_name(&self, f: impl FnMut(&str)) -> bool {
-        self.plain().each_attr_name(f)
-    }
-    #[inline]
-    fn focus_within_hint(self) -> Option<bool> {
-        self.plain().focus_within_hint()
-    }
-    #[inline]
-    fn parent_element(self) -> Option<Self> {
-        Self::lift(self.plain().parent_element())
-    }
-    #[inline]
-    fn prev_element_sibling(self) -> Option<Self> {
-        Self::lift(self.plain().prev_element_sibling())
-    }
-    #[inline]
-    fn next_element_sibling(self) -> Option<Self> {
-        Self::lift(self.plain().next_element_sibling())
-    }
-    #[inline]
-    fn first_element_child(self) -> Option<Self> {
-        Self::lift(self.plain().first_element_child())
-    }
-    #[inline]
-    fn is_empty(self) -> bool {
-        self.plain().is_empty()
-    }
-    #[inline]
-    fn is_root(self) -> bool {
-        self.plain().is_root()
-    }
-    #[inline]
-    fn lang(&self) -> Option<&str> {
-        element_lang(self.dom.element_data(self.node)?)
-    }
-    #[inline]
-    fn document_language(&self) -> Option<&str> {
-        document_language_of(self.dom)
-    }
-    #[inline]
-    fn pseudo_state(self) -> PseudoState {
-        self.plain().pseudo_state()
-    }
-    #[inline]
-    fn scroll_target_rel(&self) -> Option<TargetRel> { self.plain().scroll_target_rel() }
-    #[inline]
-    fn shadow_host_above(self) -> Option<Self> {
-        if self.is_shadow_host { return None; }
-        let host = self.dom.shadow_host(self.dom.parent(self.node)?)?;
-        Some(Self::shadow_host(self.dom, host).with_top_layer(self.top_layer))
-    }
-    #[inline]
-    fn shadow_host_argument(self) -> Option<Self> {
-        self.is_shadow_host.then_some(Self { is_shadow_host: false, ..self })
-    }
-    #[inline]
-    fn matches_shadow_host(&self) -> bool {
-        self.is_shadow_host
-    }
 }
 
 #[cfg(test)]
@@ -525,9 +526,9 @@ mod tests {
         let items: String = (0..32).map(|i| format!("<li id=i{i}>{i}</li>")).collect();
         let (mut dom, doc) = HtmlParser::parse_document(&format!("<ul id=list>{items}</ul><p id=p>t</p>"));
         let (list, first, p) = (by_id(&dom, doc, "list"), by_id(&dom, doc, "i0"), by_id(&dom, doc, "p"));
-        let mix = |id: NodeId| (dom.dom_id() << 32) | u64::from(id.0.get());
         let (key, parent, g0) = keys(&dom, first);
-        assert_eq!((key, parent), (mix(first), mix(list)), "dom_id above the NodeId");
+        assert_eq!((key >> 32, parent >> 32), (dom.dom_id(), dom.dom_id()));
+        assert_eq!((key as u32, parent as u32), (first.0.get(), list.0.get()));
         assert_eq!(DomElement::new(&dom, first).local_name(), "li", "the local name from the tag atom");
         assert!(DomElement::new(&dom, doc).nth_cache_keys().is_none(), "no parent, no list");
 
@@ -578,6 +579,30 @@ mod tests {
     }
 
     #[test]
+    fn shadow_scope_applies_to_the_featureless_host_only() {
+        let (mut dom, doc) = HtmlParser::parse_document("<div id=a><span id=light></span></div><div id=b></div>");
+        let [a, b, light] = ["a", "b", "light"].map(|id| by_id(&dom, doc, id));
+        let root = dom.attach_shadow(a, ShadowMode::Open, false).unwrap();
+        let child = dom.create_element(Namespace::Html, "span");
+        dom.append_child(root, child).unwrap();
+        assert!(DomElement::new(&dom, child).shadow_host_above().is_none());
+        let host = DomElement::scoped(&dom, child).shadow_host_above().unwrap();
+        assert_eq!(host.node, a);
+        assert!(host.matches_shadow_host());
+        assert!(host.shadow_host_above().is_none());
+        assert!(host.next_element_sibling().is_none());
+        assert!(!host.parent_element().unwrap().matches_shadow_host());
+        let shadow_child = host.first_element_child().unwrap();
+        assert_eq!(shadow_child.node, child);
+        assert!(!shadow_child.matches_shadow_host());
+        assert_eq!(shadow_child.shadow_host_above().unwrap().node, a);
+        let argument = host.shadow_host_argument().unwrap();
+        assert!(!argument.matches_shadow_host());
+        assert_eq!(argument.next_element_sibling().unwrap().node, b);
+        assert_eq!(argument.first_element_child().unwrap().node, light);
+    }
+
+    #[test]
     fn scoped_element_nth_cache_keys_isolates_shadow_roots_from_light_dom() {
         let html = "<div id=a><span id=la></span></div><div id=b><span id=lb></span></div>";
         let (mut dom, doc) = HtmlParser::parse_document(html);
@@ -586,14 +611,14 @@ mod tests {
         let (sa, sb) = (dom.create_element(Namespace::Html, "span"), dom.create_element(Namespace::Html, "span"));
         dom.append_child(ra, sa).unwrap();
         dom.append_child(rb, sb).unwrap();
-        let scoped = |n| ScopedElement::new(&dom, n).nth_cache_keys().expect("keys");
+        let scoped = |n| DomElement::scoped(&dom, n).nth_cache_keys().expect("keys");
         assert_eq!(scoped(la), keys(&dom, la), "an ordinary scoped element keys as the plain one");
         let lists = [scoped(la).1, scoped(lb).1, scoped(sa).1, scoped(sb).1, scoped(a).1];
         let unique: HashSet<u64> = lists.iter().copied().collect();
         assert_eq!(unique.len(), lists.len(), "light lists under hosts, shadow lists under their roots, the body's list: {lists:?}");
         assert_ne!(scoped(sa).1, scoped(a).0, "a shadow tree's list is its root's, never its host's key");
-        assert!(ScopedElement::shadow_host(&dom, a).nth_cache_keys().is_none(), "a featureless `:host` has no sibling list");
-        let arg = ScopedElement::shadow_host(&dom, a).shadow_host_argument().expect("the host as an element");
+        assert!(DomElement::shadow_host(&dom, a).nth_cache_keys().is_none(), "a featureless `:host` has no sibling list");
+        let arg = DomElement::shadow_host(&dom, a).shadow_host_argument().expect("the host as an element");
         assert_eq!(arg.nth_cache_keys(), Some(keys(&dom, a)), "`:host(...)` arguments use the host's light-DOM list");
 
         // Two arenas with one shape share NodeIds and tree generations; the dom_id keeps a shared
@@ -614,5 +639,39 @@ mod tests {
         assert!(first == styles(&engine, &dom1, l1, &steps, None) && second == styles(&engine, &dom2, l2, &steps, None),
             "each arena styles as uncached with one scratch");
         assert!(first != second, "the `<p>` shifts the second list's `li:nth-of-type(3)`");
+    }
+
+    #[test]
+    fn document_language_is_stored_per_document_on_dom_without_global_state() {
+        let (mut dom, doc_a) = HtmlParser::parse_document("<div id=a></div>");
+        let a = by_id(&dom, doc_a, "a");
+        let doc_b = dom.create_document();
+        let b = dom.create_element(Namespace::Html, "div");
+        dom.append_child(doc_b, b).unwrap();
+        let doc_c = dom.create_document();
+        let c = dom.create_element(Namespace::Html, "div");
+        dom.append_child(doc_c, c).unwrap();
+
+        dom.set_document_language(doc_a, Some("fr"));
+        dom.set_document_language(doc_b, Some("de"));
+
+        assert_eq!(DomElement::new(&dom, a).document_language(), Some("fr"));
+        assert_eq!(DomElement::new(&dom, b).document_language(), Some("de"));
+        assert_eq!(DomElement::new(&dom, c).document_language(), None);
+        assert_eq!(DomElement::scoped(&dom, a).document_language(), Some("fr"));
+        assert_eq!(DomElement::scoped(&dom, b).document_language(), Some("de"));
+
+        let mut engine = StyleEngine::new();
+        engine.add_author_stylesheet(parse_stylesheet(
+            "div:lang(fr){color:rgb(255,0,0)} div:lang(de){color:rgb(0,0,255)}",
+        ));
+        let vp = ViewportCtx::default();
+        assert_eq!(engine.compute_style(DomElement::new(&dom, a), None, &[], vp).inherited.color.r, 255);
+        assert_eq!(engine.compute_style(DomElement::new(&dom, b), None, &[], vp).inherited.color.b, 255);
+        assert_eq!(engine.compute_style(DomElement::new(&dom, c), None, &[], vp).inherited.color.r, 0);
+
+        dom.free_subtree(doc_b);
+        assert_eq!(dom.document_language(doc_b), None);
+        assert_eq!(dom.document_language(doc_a), Some("fr"));
     }
 }

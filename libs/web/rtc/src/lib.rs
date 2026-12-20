@@ -7,36 +7,76 @@
 //! SHA-256 SDP fingerprint pinning, SSRF/port-blocklist ICE filtering, outbound STUN pacing,
 //! anti-fingerprinting `enumerateDevices()`, and guaranteed RAII capture teardown.
 
+// Keep each WebIDL spelling beside its Rust variant.
+macro_rules! rtc_enum {
+    ($(#[$attr:meta])* $name:ident { $($(#[$tag:meta])* $variant:ident => $text:literal),+ $(,)? }) => {
+        $(#[$attr])*
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        pub enum $name {
+            $($(#[$tag])* $variant,)+
+        }
+
+        impl $name {
+            pub fn as_str(self) -> &'static str {
+                match self {
+                    $(Self::$variant => $text,)+
+                }
+            }
+        }
+    };
+}
+
+mod audio_codec;
+mod candidate;
+mod certificate;
 pub mod datachannel;
 pub mod media_pipe;
+mod paths;
 pub mod peer_conn;
 pub mod peer_state;
 pub mod privacy;
+mod sdp;
 pub mod stream;
-use peer_conn::transceiver;
-pub mod transport;
+use peer_conn::{configuration, stats, transceiver};
+mod transport;
+mod turn_tcp;
+mod video_limits;
 pub mod yuv;
 
+#[cfg(feature = "video-codec")]
+pub use makepad_video as video;
+pub use candidate::{CandidateFields, CandidateInfo};
+pub use certificate::RtcCertificate;
 pub use datachannel::{
-    DataChannelCounters, DataChannelMeta, MAX_DATA_CHANNELS_PER_PC, MAX_DC_BUFFERED_BYTES,
+    DataChannelMeta, MAX_DATA_CHANNELS_PER_PC, MAX_DC_BUFFERED_BYTES,
     MAX_DC_MESSAGE_BYTES,
 };
-pub use peer_conn::RtcPeerConnection;
+pub use peer_conn::{
+    dtmf::ToneChange,
+    operations::{Operation, OperationId, OperationResult},
+    parameters::{
+        RtpCodecParameters, RtpEncoding, RtpHeaderExtension, RtpParameters, SenderEncoding, TransceiverInit, MAX_ENCODINGS,
+    },
+    stats::{RtcStats, StatsSelector, StatsValue},
+    transports::{CandidatePair, IceParameters, SctpTransportInfo, SynchronizationSource},
+    RtcPeerConnection,
+};
 pub use peer_state::{
     BundlePolicy, DataChannelId, DataChannelInit, DataChannelPayload, DataChannelState,
-    DtlsTransportState, IceCandidateInit, IceConnectionState, IceGatheringState, IceServerConfig,
-    IceTransportPolicy, PeerConnectionState, RtcConfiguration, RtcEvent, RtcStatEntry,
-    RtcStatsReport, RtpReceiver, RtpSender, RtpTransceiver, SdpType, SessionDescription,
+    DtlsFailure, DtlsTransportState, IceCandidateInit, IceConnectionState, IceGatheringState, IceServerConfig,
+    IceTransportPolicy, OfferOptions, PeerConnectionState, RtcConfiguration, RtcEvent, RtcStatEntry,
+    RtcStatsReport, RtpReceiver, RtpSender, RtpTransceiver, SctpTransportState, SdpType, SessionDescription,
     SignalingState, TransceiverDirection,
 };
 pub use privacy::{
     derive_ice_security_policy, filter_local_candidate, is_loopback_origin, is_secure_context,
-    parse_and_validate_ice_server_url, sdp_contains_private_candidate_ip, validate_candidate_target,
-    DevicePrivacyGuard, FilteredMediaDeviceInfo, IceServerScheme, ParsedIceServer,
+    parse_and_validate_ice_server_url, parse_ice_server_url, sdp_contains_private_candidate_ip, validate_candidate_target,
+    DevicePrivacyGuard, FilteredMediaDeviceInfo, IceServerScheme, IceUrlError, ParsedIceServer,
 };
+pub use sdp::{browser_rtp_capabilities, rtp_capabilities, supports_rtp_type, RtpCapabilities, RtpCodecCapability};
 pub use stream::{
     LatestFrameSlot, LiveAudioTrackSource, LiveVideoTrackSource, MediaStream, MediaStreamTrack,
-    TrackCapabilities, TrackConstraints, TrackId, TrackKind, TrackReadyState, TrackSettings,
+    TrackCapabilities, TrackConstraints, TrackId, TrackKind, TrackReadyState, TrackSettings, TrackSource,
 };
 
 use makepad_web_types::rtc::{
@@ -56,45 +96,81 @@ pub enum RtcError {
     InvalidStateError(String),
     InvalidModificationError(String),
     InvalidAccessError(String),
+    InvalidCharacterError(String),
     QuotaExceededError(String),
     OperationError(String),
+    SyntaxError(String),
+    NotSupportedError(String),
+    /// An `OperationError` that is an `RTCError` with the detail `sdp-syntax-error`. Lines count
+    /// from 1.
+    SdpSyntaxError { line: u32, message: String },
+    /// A JavaScript `TypeError`, not a `DOMException`.
+    TypeError(String),
+    /// A JavaScript `RangeError`.
+    RangeError(String),
 }
 
 impl RtcError {
-    pub fn dom_name(&self) -> &'static str {
+    fn parts(&self) -> (&'static str, &str) {
         match self {
-            Self::NotAllowedError(_) => "NotAllowedError",
-            Self::NotFoundError(_) => "NotFoundError",
-            Self::NotReadableError(_) => "NotReadableError",
-            Self::OverconstrainedError(_) => "OverconstrainedError",
-            Self::SecurityError(_) => "SecurityError",
-            Self::InvalidStateError(_) => "InvalidStateError",
-            Self::InvalidModificationError(_) => "InvalidModificationError",
-            Self::InvalidAccessError(_) => "InvalidAccessError",
-            Self::QuotaExceededError(_) => "QuotaExceededError",
-            Self::OperationError(_) => "OperationError",
+            Self::NotAllowedError(message) => ("NotAllowedError", message),
+            Self::NotFoundError(message) => ("NotFoundError", message),
+            Self::NotReadableError(message) => ("NotReadableError", message),
+            Self::OverconstrainedError(message) => ("OverconstrainedError", message),
+            Self::SecurityError(message) => ("SecurityError", message),
+            Self::InvalidStateError(message) => ("InvalidStateError", message),
+            Self::InvalidModificationError(message) => ("InvalidModificationError", message),
+            Self::InvalidAccessError(message) => ("InvalidAccessError", message),
+            Self::InvalidCharacterError(message) => ("InvalidCharacterError", message),
+            Self::QuotaExceededError(message) => ("QuotaExceededError", message),
+            Self::OperationError(message) => ("OperationError", message),
+            Self::SyntaxError(message) => ("SyntaxError", message),
+            Self::NotSupportedError(message) => ("NotSupportedError", message),
+            Self::TypeError(message) => ("TypeError", message),
+            Self::RangeError(message) => ("RangeError", message),
+            Self::SdpSyntaxError { message, .. } => ("OperationError", message),
         }
+    }
+
+    pub fn dom_name(&self) -> &'static str {
+        self.parts().0
+    }
+
+    /// What went wrong, without the name.
+    pub fn message(&self) -> &str {
+        self.parts().1
     }
 }
 
 impl fmt::Display for RtcError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::NotAllowedError(m)
-            | Self::NotFoundError(m)
-            | Self::NotReadableError(m)
-            | Self::OverconstrainedError(m)
-            | Self::SecurityError(m)
-            | Self::InvalidStateError(m)
-            | Self::InvalidModificationError(m)
-            | Self::InvalidAccessError(m)
-            | Self::QuotaExceededError(m)
-            | Self::OperationError(m) => write!(f, "{}: {m}", self.dom_name()),
-        }
+        let (name, message) = self.parts();
+        write!(f, "{name}: {message}")
     }
 }
 
 impl std::error::Error for RtcError {}
+
+/// One opening of a camera, microphone or display.
+struct Capture {
+    /// Unlike that of any other opening, also of the same device.
+    incarnation: u64,
+    permission: MediaDeviceKind,
+    /// Shared with the tracks and their clones, which decide when it stops.
+    source: TrackSource,
+}
+
+/// A capture that runs now, as its source tells it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CaptureInfo {
+    /// Unlike that of any other opening in this engine, also of the same device.
+    pub incarnation: u64,
+    /// Whose permission it was opened under: a display's sound is `Display`, not `AudioInput`.
+    pub permission: MediaDeviceKind,
+    pub kind: TrackKind,
+    /// The track it was opened for and its clones, those that are live.
+    pub live_tracks: u32,
+}
 
 /// Per-origin coordinator managing peer connections, resource quotas, device privacy,
 /// and active local capture handles with deterministic RAII teardown on `Drop`.
@@ -105,9 +181,10 @@ pub struct RtcEngine {
     host: Option<Arc<dyn MediaDeviceHost>>,
     privacy: DevicePrivacyGuard,
     peers: HashMap<u64, RtcPeerConnection>,
-    local_tracks: Vec<Arc<MediaStreamTrack>>,
+    captures: Vec<Capture>,
     track_registry: transceiver::TrackRegistry,
     next_pc_id: u64,
+    next_capture: u64,
 }
 
 impl RtcEngine {
@@ -124,9 +201,10 @@ impl RtcEngine {
             host,
             privacy: DevicePrivacyGuard::new(),
             peers: HashMap::new(),
-            local_tracks: Vec::new(),
+            captures: Vec::new(),
             track_registry: Default::default(),
             next_pc_id: 1,
+            next_capture: 1,
         }
     }
 
@@ -150,27 +228,33 @@ impl RtcEngine {
         self.rtc_policy.enable_webrtc && self.rtc_policy.webrtc_policy != WebRtcPolicy::Disabled
     }
 
-    /// Creates a new `RtcPeerConnection`, enforcing opt-in policy and `max_peer_connections` (16).
+    /// Creates a connection for the top-level document.
     pub fn create_peer_connection(
         &mut self,
         config: RtcConfiguration,
     ) -> Result<u64, RtcError> {
+        self.create_peer_connection_for(&self.origin.clone(), config)
+    }
+
+    /// The calling document controls ICE address exposure. Opening a transport does
+    /// not request a capture device, and a frame cannot borrow its parent's grants.
+    pub fn create_peer_connection_for(&mut self, origin: &str, config: RtcConfiguration) -> Result<u64, RtcError> {
         if !self.is_webrtc_allowed() {
             return Err(RtcError::NotAllowedError(
                 "WebRTC is disabled by default; explicit opt-in required".into(),
             ));
         }
-        // Reclaim closed peer connections before checking quota.
-        self.peers
-            .retain(|_, pc| pc.signaling_state() != SignalingState::Closed);
-        if self.peers.len() >= self.rtc_policy.max_peer_connections {
+        // A closed one answers script until `close_peer`, and counts no more.
+        let open = self.peers.values().filter(|pc| pc.signaling_state() != SignalingState::Closed).count();
+        if open >= self.rtc_policy.max_peer_connections {
             return Err(RtcError::QuotaExceededError(format!(
                 "maximum concurrent RTCPeerConnections ({}) reached",
                 self.rtc_policy.max_peer_connections
             )));
         }
-        let has_grant = self.privacy.has_any_grant(&self.origin);
-        let mut pc = RtcPeerConnection::new(&self.origin, config, self.rtc_policy.clone(), has_grant)?;
+        let has_grant = self.privacy.has_any_grant(origin);
+        let mut pc = RtcPeerConnection::new(origin, config, self.rtc_policy.clone(), has_grant)?;
+        pc.media_profile = sdp::MediaProfile::Browser;
         pc.track_registry = self.track_registry.clone();
         let id = self.next_pc_id;
         self.next_pc_id = self.next_pc_id.saturating_add(1);
@@ -202,24 +286,134 @@ impl RtcEngine {
         Ok(self.privacy.enumerate_devices_filtered(&self.origin, &raw))
     }
 
-    /// Opens local hardware video/audio capture AFTER explicit permission grant, tracking
-    /// every opened track so `revoke_capture()` / `shutdown_all()` / `Drop` guarantees `stop()`.
+    pub fn capture_for<'a>(&'a mut self, origin: &'a str) -> CaptureRequest<'a> {
+        CaptureRequest { engine: self, origin }
+    }
+
     pub fn open_local_capture(
         &mut self,
         video: Option<VideoCaptureParams>,
         audio: Option<AudioCaptureParams>,
         wake: Arc<dyn Fn() + Send + Sync>,
     ) -> Result<MediaStream, RtcError> {
-        if !is_secure_context(&self.origin) && self.media_policy != MediaDevicePolicy::AllowAllForTests {
+        self.capture_for(&self.origin.clone()).open_local_capture(video, audio, wake)
+    }
+
+    pub fn open_display_capture(
+        &mut self,
+        video: VideoCaptureParams,
+        audio: Option<AudioCaptureParams>,
+        wake: Arc<dyn Fn() + Send + Sync>,
+    ) -> Result<MediaStream, RtcError> {
+        self.capture_for(&self.origin.clone()).open_display_capture(video, audio, wake)
+    }
+
+    fn register_capture(&mut self, stream: MediaStream, permission: impl Fn(TrackKind) -> MediaDeviceKind) -> MediaStream {
+        self.captures.retain(|c| !c.source.is_stopped());
+        for track in stream.tracks() {
+            self.track_registry.insert(track);
+            self.captures.push(Capture {
+                incarnation: self.next_capture,
+                permission: permission(track.kind()),
+                source: track.source().clone(),
+            });
+            self.next_capture += 1;
+        }
+        self.notify_capture_state();
+        stream
+    }
+
+    pub fn grant_permission(&mut self, kind: MediaDeviceKind, scope: PermissionScope) {
+        self.privacy.record_grant(&self.origin, kind, scope);
+        if let Some(host) = &self.host {
+            if scope == PermissionScope::AllowOrigin || scope == PermissionScope::Denied {
+                host.set_origin_permission(&self.origin, kind, scope);
+            }
+        }
+    }
+
+    /// The captures that run now. A source runs until its last live track stops, whichever of the
+    /// track it was opened for and the clones that is, or until it is revoked.
+    pub fn captures(&self) -> impl Iterator<Item = CaptureInfo> + '_ {
+        self.captures.iter().filter(|c| !c.source.is_stopped()).map(|c| CaptureInfo {
+            incarnation: c.incarnation, permission: c.permission, kind: c.source.kind(), live_tracks: c.source.live_tracks(),
+        })
+    }
+
+    pub fn active_capture_state(&self) -> ActiveCaptureState {
+        let mut state = ActiveCaptureState::default();
+        for c in self.captures() {
+            let (active, tracks) = match c.kind {
+                TrackKind::Video => (&mut state.camera_active, &mut state.active_video_tracks),
+                TrackKind::Audio => (&mut state.mic_active, &mut state.active_audio_tracks),
+            };
+            *active = true;
+            *tracks += c.live_tracks;
+        }
+        state
+    }
+
+    fn notify_capture_state(&self) {
+        if let Some(host) = &self.host {
+            host.on_capture_state_changed(self.active_capture_state());
+        }
+    }
+
+    /// Immediately stops & revokes active camera/mic capture handles and clears grants.
+    pub fn revoke_capture(&mut self, camera: bool, mic: bool) {
+        self.privacy.revoke_origin(&self.origin, camera, mic);
+        for c in &self.captures {
+            if (camera && c.permission == MediaDeviceKind::Display) || match c.source.kind() { TrackKind::Video => camera, TrackKind::Audio => mic } {
+                c.source.force_stop();
+            }
+        }
+        self.captures.retain(|c| !c.source.is_stopped());
+        self.notify_capture_state();
+    }
+
+    /// Deterministically closes all peer connections and stops every local hardware capture handle.
+    pub fn shutdown_all(&mut self) {
+        for (_, mut pc) in self.peers.drain() {
+            pc.close();
+        }
+        for c in self.captures.drain(..) {
+            c.source.force_stop();
+        }
+        self.notify_capture_state();
+    }
+}
+
+impl Drop for RtcEngine {
+    fn drop(&mut self) {
+        self.shutdown_all();
+    }
+}
+
+/// A request borrows the document's origin for both ledger and host permission checks.
+pub struct CaptureRequest<'a> {
+    engine: &'a mut RtcEngine,
+    origin: &'a str,
+}
+
+impl CaptureRequest<'_> {
+    /// Opens local hardware video/audio capture AFTER explicit permission grant, recording
+    /// every opened source so `revoke_capture()` / `shutdown_all()` / `Drop` guarantees `stop()`.
+    pub fn open_local_capture(
+        self,
+        video: Option<VideoCaptureParams>,
+        audio: Option<AudioCaptureParams>,
+        wake: Arc<dyn Fn() + Send + Sync>,
+    ) -> Result<MediaStream, RtcError> {
+        if !is_secure_context(self.origin) && self.engine.media_policy != MediaDevicePolicy::AllowAllForTests {
             return Err(RtcError::SecurityError("getUserMedia requires a secure context".into()));
         }
-        let Some(host) = self.host.as_ref().cloned() else {
+        let Some(host) = self.engine.host.as_ref().cloned() else {
             return Err(RtcError::NotAllowedError("no media device host configured".into()));
         };
         let mut stream = MediaStream::new();
         if let Some(vp) = video {
-            if self.media_policy != MediaDevicePolicy::AllowAllForTests
-                && !self.privacy.has_grant(&self.origin, MediaDeviceKind::VideoInput)
+            if self.engine.media_policy != MediaDevicePolicy::AllowAllForTests
+                && !self.engine.privacy.has_grant(self.origin, MediaDeviceKind::VideoInput)
             {
                 return Err(RtcError::NotAllowedError("camera permission not granted".into()));
             }
@@ -229,8 +423,8 @@ impl RtcEngine {
             stream.add_track(MediaStreamTrack::captured_video("Camera", handle));
         }
         if let Some(ap) = audio {
-            if self.media_policy != MediaDevicePolicy::AllowAllForTests
-                && !self.privacy.has_grant(&self.origin, MediaDeviceKind::AudioInput)
+            if self.engine.media_policy != MediaDevicePolicy::AllowAllForTests
+                && !self.engine.privacy.has_grant(self.origin, MediaDeviceKind::AudioInput)
             {
                 return Err(RtcError::NotAllowedError("microphone permission not granted".into()));
             }
@@ -241,23 +435,26 @@ impl RtcEngine {
         }
         // Until both opens succeed the stream is the sole owner. Dropping it stops
         // every handle already opened, including on a later permission failure.
-        Ok(self.register_capture(stream))
+        Ok(self.engine.register_capture(stream, |kind| match kind {
+            TrackKind::Video => MediaDeviceKind::VideoInput,
+            TrackKind::Audio => MediaDeviceKind::AudioInput,
+        }))
     }
 
     pub fn open_display_capture(
-        &mut self,
+        self,
         video: VideoCaptureParams,
         audio: Option<AudioCaptureParams>,
         wake: Arc<dyn Fn() + Send + Sync>,
     ) -> Result<MediaStream, RtcError> {
-        if !is_secure_context(&self.origin) {
+        if !is_secure_context(self.origin) {
             return Err(RtcError::NotAllowedError("display capture requires a secure context".into()));
         }
-        let host = self.host.as_ref().ok_or_else(|| RtcError::NotAllowedError("no display capture host".into()))?;
-        if self.media_policy != MediaDevicePolicy::AllowAllForTests {
+        let host = self.engine.host.as_ref().ok_or_else(|| RtcError::NotAllowedError("no display capture host".into()))?;
+        if self.engine.media_policy != MediaDevicePolicy::AllowAllForTests {
             let kind = MediaDeviceKind::Display;
-            let granted = host.cached_permission(&self.origin, kind).map_or_else(
-                || self.privacy.has_grant(&self.origin, kind), PermissionScope::is_granted);
+            let granted = host.cached_permission(self.origin, kind).map_or_else(
+                || self.engine.privacy.has_grant(self.origin, kind), PermissionScope::is_granted);
             if !granted {
                 return Err(RtcError::NotAllowedError("display capture permission not granted".into()));
             }
@@ -275,75 +472,6 @@ impl RtcEngine {
                 handle.stop();
             }
         }
-        Ok(self.register_capture(stream))
-    }
-
-    fn register_capture(&mut self, stream: MediaStream) -> MediaStream {
-        for track in stream.tracks() {
-            self.track_registry.insert(track);
-            self.local_tracks.push(Arc::clone(track));
-        }
-        self.notify_capture_state();
-        stream
-    }
-
-    pub fn grant_permission(&mut self, kind: MediaDeviceKind, scope: PermissionScope) {
-        self.privacy.record_grant(&self.origin, kind, scope);
-        if let Some(host) = &self.host {
-            if scope == PermissionScope::AllowOrigin || scope == PermissionScope::Denied {
-                host.set_origin_permission(&self.origin, kind, scope);
-            }
-        }
-    }
-
-    pub fn active_capture_state(&self) -> ActiveCaptureState {
-        let mut state = ActiveCaptureState::default();
-        for t in &self.local_tracks {
-            if t.ready_state() == TrackReadyState::Live {
-                match t.kind() {
-                    TrackKind::Video => state.active_video_tracks += 1,
-                    TrackKind::Audio => state.active_audio_tracks += 1,
-                }
-            }
-        }
-        state.camera_active = state.active_video_tracks > 0;
-        state.mic_active = state.active_audio_tracks > 0;
-        state
-    }
-
-    fn notify_capture_state(&self) {
-        if let Some(host) = &self.host {
-            host.on_capture_state_changed(self.active_capture_state());
-        }
-    }
-
-    /// Immediately stops & revokes active camera/mic capture handles and clears grants.
-    pub fn revoke_capture(&mut self, camera: bool, mic: bool) {
-        self.privacy.revoke_origin(&self.origin, camera, mic);
-        for t in &self.local_tracks {
-            if (camera && t.kind() == TrackKind::Video) || (mic && t.kind() == TrackKind::Audio) {
-                t.revoke_source();
-            }
-        }
-        self.local_tracks
-            .retain(|t| t.ready_state() == TrackReadyState::Live);
-        self.notify_capture_state();
-    }
-
-    /// Deterministically closes all peer connections and stops every local hardware capture handle.
-    pub fn shutdown_all(&mut self) {
-        for (_, mut pc) in self.peers.drain() {
-            pc.close();
-        }
-        for t in self.local_tracks.drain(..) {
-            t.revoke_source();
-        }
-        self.notify_capture_state();
-    }
-}
-
-impl Drop for RtcEngine {
-    fn drop(&mut self) {
-        self.shutdown_all();
+        Ok(self.engine.register_capture(stream, |_| MediaDeviceKind::Display))
     }
 }

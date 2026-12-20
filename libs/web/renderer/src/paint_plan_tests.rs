@@ -1,5 +1,6 @@
 use super::*;
 use crate::painter::ItemColors;
+use crate::wt::{BackdropFilterData, DisplayItem, PushFilterData};
 use makepad_widgets::vec4;
 use wt::DisplayItem::*;
 
@@ -11,7 +12,7 @@ fn fill(rect: wt::Rect) -> wt::DisplayItem {
     FillRect { rect, color: wt::Color::WHITE, radii: wt::BorderRadii::ZERO }
 }
 fn filter(ops: Vec<wt::FilterOp>) -> wt::DisplayItem {
-    PushFilter { bounds: wt::Rect::new(900., 800., 1., 1.), ops }
+    DisplayItem::from(PushFilterData { bounds: wt::Rect::new(900., 800., 1., 1.), ops })
 }
 fn draws<'a>(plan: &'a PaintPlan) -> Vec<&'a PlannedItem<'a>> {
     plan.ops.iter().filter_map(|op| match op { PaintOp::Draw(draw) => Some(draw), _ => None }).collect()
@@ -22,7 +23,7 @@ fn mask_layer_plans_two_segments() {
     let content = fill(V);
     let source = fill(bounds);
     let marker = MaskSource { luminance: true };
-    let backdrop = BackdropFilter { rect: V, radii: wt::BorderRadii::ZERO, ops: vec![wt::FilterOp::Blur(1.)] };
+    let backdrop = DisplayItem::from(BackdropFilterData { rect: V, radii: wt::BorderRadii::ZERO, ops: vec![wt::FilterOp::Blur(1.)] });
     let list = page(vec![PushMask { bounds }, content.clone(), marker.clone(), source.clone(), backdrop.clone(),
         MaskSource { luminance: false }, PopMask]);
     let p = plan_paint(&list);
@@ -60,7 +61,7 @@ fn a_mask_with_no_pixels_hides_its_group() {
     // the plan: no layer, no draw, and no fallback to count or log.
     let above = wt::Rect::new(0., -50., 100., 40.);
     let (content, marker) = (fill(V), MaskSource { luminance: false });
-    let backdrop = BackdropFilter { rect: V, radii: wt::BorderRadii::ZERO, ops: vec![wt::FilterOp::Blur(1.)] };
+    let backdrop = DisplayItem::from(BackdropFilterData { rect: V, radii: wt::BorderRadii::ZERO, ops: vec![wt::FilterOp::Blur(1.)] });
     for (bounds, items) in [
         (above, vec![content.clone(), marker.clone(), fill(above)]),
         (wt::Rect::ZERO, vec![content.clone(), marker.clone(), fill(V)]),
@@ -68,7 +69,7 @@ fn a_mask_with_no_pixels_hides_its_group() {
         (above, vec![PushOpacity(0.5), content.clone(), content.clone(), PopOpacity, backdrop, marker.clone(),
             PushMask { bounds: V }, fill(V), marker, fill(V), PopMask]),
     ] {
-        let drawing = items.iter().filter(|item| item_bounds(item).is_some()).count();
+        let drawing = items.iter().filter(|item| item_bounds_in(&wt::DisplayList::default(), item).is_some()).count();
         let mut all = vec![PushMask { bounds }];
         all.extend(items);
         all.push(PopMask);
@@ -195,12 +196,12 @@ fn backdrop_splits_segments_and_replays_clips() {
     let clip = wt::Rect::new(10., 20., 20., 20.);
     let inner = wt::Rect::new(10., 20., 14., 13.);
     let radii = wt::BorderRadii::all(2.);
-    let blur = BackdropFilter { rect: target, radii, ops: vec![wt::FilterOp::Blur(1.)] };
-    let tint = BackdropFilter { rect: clip, radii, ops: vec![wt::FilterOp::ColorMatrix([0.; 20])] };
+    let blur = DisplayItem::from(BackdropFilterData { rect: target, radii, ops: vec![wt::FilterOp::Blur(1.)] });
+    let tint = DisplayItem::from(BackdropFilterData { rect: clip, radii, ops: vec![wt::FilterOp::ColorMatrix([0.; 20])] });
     let list = page(vec![fill(V), PushClip { rect: clip, radii }, PushClip { rect: inner, radii: wt::BorderRadii::ZERO },
         PushOpacity(1.), filter(vec![]), PushTransform([1., 0., 0., 1., 2., 3.]), blur.clone(),
         PopTransform, PopFilter, PopOpacity, PopClip, PopClip, tint.clone(),
-        BackdropFilter { rect: wt::Rect::ZERO, radii, ops: vec![wt::FilterOp::Blur(1.)] }]);
+        DisplayItem::from(BackdropFilterData { rect: wt::Rect::ZERO, radii, ops: vec![wt::FilterOp::Blur(1.)] })]);
     let p = plan_paint(&list);
     assert_eq!((p.ops.first(), p.ops.last()), (Some(&PaintOp::BeginLayer(0)), Some(&PaintOp::EndLayer(0))));
     let marks: Vec<_> = p.ops.iter().filter_map(|op| match op {
@@ -234,7 +235,7 @@ fn budget_degrades_to_fold_and_counts() {
     let r = wt::Rect::new(4., 4., 8., 8.);
     let radii = wt::BorderRadii::all(2.);
     let list = page(vec![PushClip { rect: V, radii }, PushOpacity(0.5),
-        PushClipShape(wt::ClipShape::Ellipse { center: wt::Point::new(8., 8.), radii: wt::Size::new(4., 4.) }),
+        PushClipShape(Box::new(wt::ClipShape::Ellipse { center: wt::Point::new(8., 8.), radii: wt::Size::new(4., 4.) })),
         filter(vec![wt::FilterOp::Blur(1.)]), fill(r), PopFilter, PopClip, fill(r), PopOpacity, PopClip]);
     let p = plan_paint(&list);
     assert_eq!(p.layers.iter().map(|l| l.parent).collect::<Vec<_>>(), [None, Some(0), Some(1)]);
@@ -255,10 +256,10 @@ fn budget_degrades_to_fold_and_counts() {
     let list = page(vec![filter(vec![wt::FilterOp::Blur(f32::MAX)]), fill(r), PopFilter]);
     let p = plan_paint(&list);
     assert_eq!((p.stats.drawn, p.stats.layer_fallbacks), (1, 1));
-    let list = page(vec![BackdropFilter { rect: r, radii, ops: vec![wt::FilterOp::Blur(2f32.powi(36))] }]);
+    let list = page(vec![DisplayItem::from(BackdropFilterData { rect: r, radii, ops: vec![wt::FilterOp::Blur(2f32.powi(36))] })]);
     let p = plan_paint(&list);
     assert_eq!((p.stats.layers, p.stats.layer_fallbacks), (0, 1));
-    let list = page(vec![BackdropFilter { rect: V, radii, ops: vec![wt::FilterOp::Blur(20.)] }]);
+    let list = page(vec![DisplayItem::from(BackdropFilterData { rect: V, radii, ops: vec![wt::FilterOp::Blur(20.)] })]);
     let p = plan_paint(&list);
     assert_eq!((p.stats.layer_passes, p.stats.layer_texels), (5, 2 * 101 * 101 + 3 * 51 * 51));
 }
@@ -266,7 +267,7 @@ fn budget_degrades_to_fold_and_counts() {
 fn coarse_backdrop_folds_and_reach_is_bounded_in_device_pixels() {
     let rect = wt::Rect::new(0., 0., 10., 10.);
     let list = page(vec![PushOpacity(0.5), fill(rect),
-        BackdropFilter { rect, radii: wt::BorderRadii::ZERO, ops: vec![wt::FilterOp::Blur(30000.)] },
+        DisplayItem::from(BackdropFilterData { rect, radii: wt::BorderRadii::ZERO, ops: vec![wt::FilterOp::Blur(30000.)] }),
         fill(rect), PopOpacity]);
     let p = plan_paint(&list);
     assert_eq!((p.stats.layers, p.stats.layer_fallbacks, p.stats.flattened_opacity), (0, 1, 2));
@@ -298,9 +299,9 @@ fn nested_filter_order_restoration_and_fallbacks() {
         filter(vec![matrix(bias), wt::FilterOp::Blur(1.), matrix(half),
             wt::FilterOp::DropShadow { offset: wt::Point::ZERO, blur: 1., color: wt::Color::BLACK }]),
         fill(rect), PopFilter, fill(rect), PopFilter, fill(rect), PopClip,
-        PushClipShape(wt::ClipShape::Ellipse { center: wt::Point::ZERO, radii: wt::Size::new(4., 5.) }), PopClip,
-        PushClipShape(wt::ClipShape::Polygon { points: vec![wt::Point::ZERO], even_odd: false }), PopClip,
-        BackdropFilter { rect, radii, ops: vec![matrix(half)] }]);
+        PushClipShape(Box::new(wt::ClipShape::Ellipse { center: wt::Point::ZERO, radii: wt::Size::new(4., 5.) })), PopClip,
+        PushClipShape(Box::new(wt::ClipShape::Polygon { points: vec![wt::Point::ZERO], even_odd: false })), PopClip,
+        DisplayItem::from(BackdropFilterData { rect, radii, ops: vec![matrix(half)] })]);
     let plan = plan_paint(&list);
     let outer = plan.layers.iter().find(|l| l.kind == LayerKind::Filter).unwrap();
     assert_eq!(outer.outer_clip, Some(RoundedClip { rect, radii }));
@@ -326,8 +327,8 @@ fn nested_filter_order_restoration_and_fallbacks() {
 fn backdrop_host_plans_root_crop_and_handles_folded_opacity() {
     let r = wt::Rect::new(20., 20., 40., 40.);
     let host = PushGroup { blend: wt::BlendMode::Normal, isolate: false };
-    let blur = BackdropFilter { rect: r, radii: wt::BorderRadii::ZERO, ops: vec![wt::FilterOp::Blur(2.)] };
-    let tint = BackdropFilter { rect: r, radii: wt::BorderRadii::ZERO, ops: vec![wt::FilterOp::ColorMatrix([0.5; 20])] };
+    let blur = DisplayItem::from(BackdropFilterData { rect: r, radii: wt::BorderRadii::ZERO, ops: vec![wt::FilterOp::Blur(2.)] });
+    let tint = DisplayItem::from(BackdropFilterData { rect: r, radii: wt::BorderRadii::ZERO, ops: vec![wt::FilterOp::ColorMatrix([0.5; 20])] });
     let ellipse = wt::ClipShape::Ellipse { center: wt::Point::new(40., 40.), radii: wt::Size::new(20., 20.) };
 
     // Opacity + backdrop-filter under PushBackdropHost.
@@ -337,7 +338,7 @@ fn backdrop_host_plans_root_crop_and_handles_folded_opacity() {
     assert!(p.layers[1].backdrops[0].host_region.is_some());
 
     // Single-child Opacity folds into ClipShape; host crop routes directly to ClipShape.
-    let list2 = page(vec![fill(V), host.clone(), PushOpacity(0.5), PushClipShape(ellipse), blur, fill(r), PopClip, PopOpacity, PopGroup]);
+    let list2 = page(vec![fill(V), host.clone(), PushOpacity(0.5), PushClipShape(Box::new(ellipse)), blur, fill(r), PopClip, PopOpacity, PopGroup]);
     let p2 = plan_paint(&list2);
     assert_eq!((p2.stats.layers, p2.layers[0].kind, p2.layers[1].kind), (2, LayerKind::Root, LayerKind::ClipShape));
     assert!(p2.layers[1].backdrops[0].host_region.is_some());
@@ -355,9 +356,9 @@ fn paint_plan_scratch_reuse_produces_identical_plan_across_100_frames() {
     use crate::{plan_windowed_into, DisplayListSpatialIndex};
     let list = page(vec![
         PushClip { rect: V, radii: Default::default() },
-        PushClipShape(wt::ClipShape::Ellipse { center: wt::Point::new(40., 35.), radii: wt::Size::new(20., 25.) }),
+        PushClipShape(Box::new(wt::ClipShape::Ellipse { center: wt::Point::new(40., 35.), radii: wt::Size::new(20., 25.) })),
         PushOpacity(0.6), fill(V), fill(V), PopOpacity,
-        BackdropFilter { rect: V, radii: Default::default(), ops: vec![wt::FilterOp::Blur(1.)] }, PopClip, PopClip,
+        DisplayItem::from(BackdropFilterData { rect: V, radii: Default::default(), ops: vec![wt::FilterOp::Blur(1.)] }), PopClip, PopClip,
     ]);
     let plain = page(vec![fill(V)]);
     let indices = [DisplayListSpatialIndex::build(&list), DisplayListSpatialIndex::build(&plain)];
@@ -376,4 +377,191 @@ fn paint_plan_scratch_reuse_produces_identical_plan_across_100_frames() {
         let current = (scratch.ops.as_ptr(), scratch.layers.as_ptr(), scratch.stack.as_ptr(), scratch.clips.as_ptr());
         assert_eq!(*buffers.get_or_insert(current), current, "warmed buffers moved at frame {frame}");
     }
+}
+
+#[test]
+fn shared_arena_text_runs_bound_aggregate_scan_work() {
+    use crate::{plan_paint_indexed, DisplayListSpatialIndex};
+    let mut list = wt::DisplayList::new(wt::Size::new(V.width, V.height), wt::Size::new(V.width, 2000.0), wt::Color::WHITE);
+    list.fonts.push(wt::FontSpec::default());
+    list.text_arena = "a".repeat(8192);
+    for i in 0..2000u32 {
+        let start = i % 64;
+        list.items.push(DisplayItem::TextRun {
+            pos: wt::Point::new(0.0, 4.0),
+            max_width: 0.0,
+            span: wt::TextSpan { start, len: 8192 - start },
+            font_id: wt::FontTableId(0),
+            color: wt::Color::BLACK,
+            decoration: None,
+        });
+    }
+    let idx = DisplayListSpatialIndex::build(&list);
+    let plan = plan_paint(&list);
+    let indexed = plan_paint_indexed(&list, &idx, PlanEnv::default());
+    assert_eq!(plan.stats.drawn, 2000);
+    assert_eq!(indexed.stats.drawn, 2000);
+}
+
+#[test]
+fn opacity_edits_match_fresh_plans_and_never_cross_an_overlapping_sibling() {
+    let r = wt::Rect::new(8., 8., 32., 24.);
+    let blur = filter(vec![wt::FilterOp::Blur(3.)]);
+    for (mut list, item, kind) in [
+        (page(vec![PushOpacity(0.2), blur.clone(), fill(r), fill(r), PopFilter, PopOpacity]), 0, LayerKind::Filter),
+        (page(vec![PushOpacity(0.2), PushMask { bounds: r }, fill(r), MaskSource { luminance: false },
+            fill(r), PopMask, PopOpacity]), 0, LayerKind::Mask),
+        (page(vec![blur, fill(r), PushOpacity(0.2), fill(r), PopOpacity, PopFilter]), 2, LayerKind::Filter),
+    ] {
+        let mut plan = PaintPlanScratch::default();
+        plan_full_into(&list, V, PlanEnv::default(), &mut plan, None);
+        assert!(plan.patch_opacity(item, 0.8));
+        assert_eq!(plan.layers.len(), 1);
+        assert_eq!(plan.layers[0].kind, kind);
+        assert_eq!(plan.layers[0].opacity, if item == 0 { 0.8 } else { 1. });
+        list.items[item] = PushOpacity(0.8);
+        assert_eq!(plan.into_borrowed(&list), plan_paint(&list));
+    }
+}
+
+#[test]
+fn pinch_focus_reaches_scrolled_and_fixed_ink() {
+    let offset = wt::Point::new(4., 8.);
+    let list = page(vec![PushScroll { id: wt::ScrollId(0), offset }, fill(V),
+        PushTransform([1., 0., 0., 1., offset.x, offset.y]), fill(V), PopTransform, PopScroll]);
+    let mut plan = PaintPlanScratch::default();
+    let focus = wt::Point::new(30., 20.);
+    plan.overrides.pinch = Some([2., 0., 0., 2., -focus.x, -focus.y]);
+    plan_full_into(&list, V, PlanEnv::default(), &mut plan, None);
+    let p = plan.into_borrowed(&list);
+    let ink = draws(&p);
+    let scrolled = wt::Point::new(focus.x + offset.x, focus.y + offset.y);
+    assert_eq!(ink[0].transform.map_point(scrolled), focus);
+    assert_eq!(ink[1].transform.map_point(focus), focus);
+}
+
+#[test]
+fn boxes_keep_to_the_device_grid_under_layout_transforms_alone() {
+    let r = wt::Rect::new(2.2, 3.4, 10., 10.);
+    let on_grid = |m: &[[f32; 6]]| {
+        let mut items = vec![PushScroll { id: wt::ScrollId(0), offset: wt::Point::new(0., 1.3) }];
+        items.extend(m.iter().map(|m| PushTransform(*m)));
+        items.push(fill(r));
+        let list = page(items);
+        let on_grid = draws(&plan_paint(&list))[0].on_grid;
+        on_grid
+    };
+    let (moved, zoom, grow) = ([1., 0., 0., 1., 0.5, 7.], [1.25, 0., 0., 1.25, 0., 0.], [1.25, 0., 0., 1.25, -3., -4.]);
+    assert!(on_grid(&[]) && on_grid(&[moved]) && on_grid(&[zoom, moved]));
+    assert!(!on_grid(&[grow]) && !on_grid(&[moved, zoom, zoom]), "a box that scales keeps soft edges");
+    assert!(!on_grid(&[[0.6, 0.8, -0.8, 0.6, 0., 0.]]) && !on_grid(&[[1., 0., 0.2, 1., 0., 0.]]));
+
+    // Edges round to the nearest device pixel; halves stay put under a rounding error.
+    let snapped = snap_rect(Affine { tx: 0.3, ty: -1.3, ..Affine::IDENTITY }, 2., r);
+    assert_eq!([snapped.x + 0.3, snapped.right() + 0.3, snapped.y - 1.3, snapped.bottom() - 1.3].map(|v| (v * 2e3).round() / 2e3), [2.5, 12.5, 2., 12.]);
+    for y in [7.5f32, 7.499_999, 7.500_001] {
+        assert_eq!(snap_rect(Affine::IDENTITY, 1., wt::Rect::new(0., y, 1., 1.)).y, 8.);
+    }
+    // A rounded clip cuts where the box it clips is drawn.
+    let list = page(vec![PushClip { rect: r, radii: wt::BorderRadii::all(2.) }, fill(V), PopClip]);
+    assert_eq!(draws(&plan_paint(&list))[0].rounded_clip.unwrap().rect, snap_rect(Affine::IDENTITY, 1., r));
+}
+
+#[test]
+fn a_scroll_moves_what_it_holds_by_whole_device_pixels() {
+    let r = wt::Rect::new(2.2, 30.4, 10., 10.4);
+    let at = |s: f32| {
+        let mut items = vec![PushScroll { id: wt::ScrollId(0), offset: wt::Point::new(0., s) }, fill(r)];
+        // A fixed box, one that sticks between two pixels, and a turned one.
+        for m in [[1., 0., 0., 1., 0., s], [1., 0., 0., 1., 0., s - 0.3], [0.6, 0.8, -0.8, 0.6, 40., 0.]] {
+            items.extend([PushTransform(m), fill(r), PopTransform]);
+        }
+        items.push(PopScroll);
+        let list = page(items);
+        let p = plan_paint_with(&list, PlanEnv { dpi: 2., ..Default::default() });
+        let moved = draws(&p).iter().map(|d| d.transform.ty).collect::<Vec<_>>();
+        moved
+    };
+    for s in [0f32, 0.1, 0.25, 0.3, 7.77, 11.5] {
+        let moved = at(s);
+        assert!((moved[0] * 2.).fract() == 0. && (moved[0] + s).abs() <= 0.26, "{moved:?} at {s}");
+        assert_eq!(moved[1..], [0., -0.5, moved[0]], "at {s}");
+    }
+}
+
+#[test]
+fn svg_references_take_a_layer_and_pixelated_lasts_until_reset() {
+    let bbox = wt::Rect::new(10., 10., 40., 30.);
+    let clip = || DisplayItem::from(wt::SvgClipPathData { bbox, svg: wt::SvgHandle::DOC_DEFS, clip_id: "c".into() });
+    let mask = || DisplayItem::from(wt::SvgMaskData { bounds: bbox, bbox, svg: wt::SvgHandle::DOC_DEFS, mask_id: "m".into(), luminance: None });
+    let list = page(vec![clip(), fill(V), PopClip, mask(), fill(V), MaskSource { luminance: false }, fill(V), PopMask]);
+    let p = plan_paint(&list);
+    assert_eq!((p.layers.len(), p.stats.layer_fallbacks, p.stats.unbalanced_pops, p.stats.unclosed_pushes), (2, 0, 0, 0));
+    assert!(p.layers.iter().all(|l| l.kind == LayerKind::ClipShape && l.layered));
+    assert!(matches!(p.layers[0].shape.as_ref().unwrap().shape, MaskShape::SvgClip(c) if c.clip_id == "c"));
+    assert!(matches!(p.layers[1].shape.as_ref().unwrap().shape, MaskShape::SvgMask(m) if m.mask_id == "m"));
+    assert_eq!((p.layers[0].extent, p.layers[1].extent), (V, bbox), "a clip's reach is not known from the list; a mask's is");
+    assert_eq!(draws(&p).len(), 3, "the document draws the mask, so a `MaskSource` starts nothing");
+    let folded = plan_paint_with(&list, PlanEnv { texel_budget: 0, ..Default::default() });
+    assert_eq!((folded.stats.layers, folded.stats.layer_fallbacks, draws(&folded).len()), (0, 2, 3));
+
+    let pixelated = |on| SetImageRendering { pixelated: on };
+    let list = page(vec![fill(V), PushClip { rect: V, radii: wt::BorderRadii::ZERO }, pixelated(true), fill(V), PopClip, fill(V),
+        pixelated(false), PushOpacity(0.5), fill(V), fill(V), PopOpacity]);
+    assert_eq!(draws(&plan_paint(&list)).iter().map(|d| d.pixelated).collect::<Vec<_>>(), [false, true, true, false, false]);
+}
+
+#[test]
+fn rounded_clips_combine_where_one_rounded_box_can_cut_for_both() {
+    let of = |x, y, w, h, r| RoundedClip { rect: wt::Rect::new(x, y, w, h), radii: wt::BorderRadii::all(r) };
+    let push = |c: RoundedClip| PushClip { rect: c.rect, radii: c.radii };
+    let outer = of(0., 0., 80., 80., 16.);
+    let both = |inner| {
+        let list = page(vec![push(outer), push(inner), fill(V), PopClip, PopClip]);
+        let p = plan_paint(&list);
+        (draws(&p)[0].rounded_clip.unwrap(), p.stats.approximated_clips)
+    };
+    assert_eq!(both(of(20., 20., 30., 30., 4.)), (of(20., 20., 30., 30., 4.), 0), "clear of the outer corners");
+    assert_eq!(both(of(0., -50., 80., 200., 8.)), (outer, 0), "its own corners are out of sight");
+    let met = RoundedClip { rect: wt::Rect::new(0., 0., 80., 40.), radii: wt::BorderRadii { tl: 16., tr: 16., br: 8., bl: 8. } };
+    assert_eq!(both(of(0., 0., 80., 40., 8.)), (met, 0), "the wider arc rounds a corner of both");
+    assert_eq!(both(of(4., 0., 72., 72., 8.)), (of(4., 0., 72., 72., 8.), 1), "two arcs that cross have no such box");
+}
+
+#[test]
+fn a_turned_clip_takes_a_layer_for_ink_that_leaves_it() {
+    let rect = wt::Rect::new(20., 20., 40., 20.);
+    let turn = PushTransform([0.8, 0.6, -0.6, 0.8, 30., 0.]);
+    let list = |radius, inside: Vec<wt::DisplayItem>| {
+        let mut items = vec![turn.clone(), PushClip { rect, radii: wt::BorderRadii::all(radius) }];
+        items.extend(inside);
+        items.extend([PopClip, PopTransform]);
+        page(items)
+    };
+    let clips = |p: &PaintPlan| (p.stats.layers, p.stats.approximated_clips, p.stats.clips_pushed, p.stats.layer_fallbacks);
+    let inside = list(0., vec![fill(rect), fill(wt::Rect::new(22., 22., 5., 5.))]);
+    assert_eq!(clips(&plan_paint(&inside)), (0, 0, 0, 0), "nothing to cut");
+    for cut in [list(4., vec![fill(rect)]), list(0., vec![fill(V)]),
+        list(0., vec![filter(vec![wt::FilterOp::Blur(2.)]), fill(rect), PopFilter])] {
+        let p = plan_paint(&cut);
+        let layer = &p.layers[0];
+        assert_eq!((layer.kind, p.stats.approximated_clips, p.stats.layer_fallbacks), (LayerKind::TurnedClip, 0, 0));
+        assert!(layer.layered && matches!(layer.shape.as_ref().unwrap().shape, MaskShape::Box(c) if c.rect == rect));
+        let folded = plan_paint_with(&cut, PlanEnv { texel_budget: 0, ..Default::default() });
+        assert_eq!((folded.stats.layers, folded.stats.approximated_clips, folded.stats.clips_pushed), (0, 1, 1), "cut to its bounds");
+    }
+    // A blended group in it reads what is under the clip, and what is in a group of its own does not.
+    let blend = || vec![PushGroup { blend: wt::BlendMode::Multiply, isolate: false }, fill(V), PopGroup];
+    let mut over = list(0., blend());
+    over.items.insert(0, fill(V));
+    let p = plan_paint(&over);
+    assert_eq!((p.stats.approximated_clips, p.stats.layer_fallbacks), (1, 0));
+    assert!(p.layers.iter().all(|l| l.kind != LayerKind::TurnedClip) && p.layers.iter().any(|l| matches!(l.kind, LayerKind::Blend(_)) && l.layered));
+    let alone = [vec![PushGroup { blend: wt::BlendMode::Normal, isolate: true }, fill(V)], blend(), vec![PopGroup]].concat();
+    let p = plan_paint(&list(0., alone)).stats;
+    assert_eq!((p.layers, p.approximated_clips, p.layer_fallbacks), (3, 0, 0));
+    // Two transforms that count as upright by themselves, and not together: no pass measured the clip.
+    let skew = || PushTransform([1., 8e-7, 0., 1., 0., 0.]);
+    let p = plan_paint(&page(vec![skew(), skew(), PushClip { rect, radii: wt::BorderRadii::ZERO }, fill(V), PopClip, PopTransform, PopTransform])).stats;
+    assert_eq!((p.layers, p.approximated_clips, p.drawn), (0, 1, 1));
 }

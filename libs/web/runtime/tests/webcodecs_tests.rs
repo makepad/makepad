@@ -113,6 +113,20 @@ fn webcodecs_video_frame_and_audio_data_lifecycle_copy_clone_close() {
         const df=new VideoFrame(fromData,{timestamp:1});await df.copyTo(cp);
         check(cp.join()==='7,11,13,255','ImageData bitmap');df.close();fromData.close();
 
+        let heard=0;off.addEventListener('ping',()=>heard++);off.dispatchEvent(new Event('ping'));
+        check(off instanceof EventTarget && heard===1,'OffscreenCanvas is an event target');
+        const placeholder=document.createElement('canvas');placeholder.width=3;
+        const moved=placeholder.transferControlToOffscreen();
+        check(moved instanceof OffscreenCanvas && moved.width===3,'control moves to an OffscreenCanvas');
+        await named(()=>placeholder.getContext('2d'),'InvalidStateError');
+        await named(()=>placeholder.transferControlToOffscreen(),'InvalidStateError');
+        await named(()=>{placeholder.width=4;},'InvalidStateError');
+        check(moved.getContext('2d')!==null,'the transferred canvas draws');
+        ctx.globalCompositeOperation='copy';ctx.fillStyle='rgba(0,0,255,0.5)';ctx.fillRect(0,0,1,1);
+        const copied=ctx.getImageData(0,0,1,1).data;
+        check(copied[0]===0 && copied[2]===255 && Math.abs(copied[3]-128)<2,'copy replaces the backdrop');
+        ctx.globalCompositeOperation='glow';check(ctx.globalCompositeOperation==='copy','unknown operations are ignored');
+
         const info={format:'f32',sampleRate:48000,numberOfFrames:3,numberOfChannels:2,timestamp:55};
         const a=new AudioData({...info,data:new Float32Array([1,-1,.5,-.5,.25,-.25])});
         check(a.duration===62 && a.allocationSize({planeIndex:0})===24,'audio metadata');
@@ -332,4 +346,92 @@ fn webcodecs_compressed_audio_packets() {
         check(Math.abs(peak-.118989)<.0001 && Math.abs(energy-13347*.007074*.007074)<.003 && !errors.length,
             'Vorbis PCM peak '+peak+' energy '+energy+' / '+errors);d.close();
     "#.replace("VORBIS_HEADERS",&b64(&description)).replace("VORBIS_PACKETS",&packets).replace("FLAC_FRAME",&format!("{flac:?}")));
+}
+
+#[cfg(feature = "rtc")]
+#[test]
+fn dedicated_worker_roundtrips_opus_and_takes_h264_from_the_platform_alone() {
+    run(r#"
+        const script = `
+          (async () => {
+            const errors = [], audio = [];
+            const error = e => errors.push(e.name + ': ' + e.message);
+            // No platform decoder backs this page, and no software one stands in for it.
+            const video = {codec:'avc1.42E01E', codedWidth:32, codedHeight:32, hardwareAcceleration:'prefer-software'};
+            if ((await VideoDecoder.isConfigSupported(video)).supported) throw Error('H264 without a platform decoder');
+            const config = {codec:'opus',sampleRate:48000,numberOfChannels:1};
+            const ad = new AudioDecoder({error, output:a=>audio.push(a)});
+            ad.configure(config);
+            const ae = new AudioEncoder({error, output:c=>ad.decode(c)});
+            ae.configure(config);
+            const tone = Float32Array.from({length:1920}, (_,i)=>0.5*Math.sin(i/15));
+            const signal = new AudioData({format:'f32',sampleRate:48000,numberOfChannels:1,numberOfFrames:1920,timestamp:0,data:tone});
+            ae.encode(signal); signal.close();
+            await ae.flush(); await ad.flush(); ae.close(); ad.close();
+            let power=0, count=0;
+            for (const a of audio) {
+              const f = new Float32Array(a.numberOfFrames);
+              a.copyTo(f,{planeIndex:0,format:'f32'});
+              for (const x of f) { power+=x*x; count++; }
+              a.close();
+            }
+            if (!count || Math.sqrt(power/count)<0.01 || errors.length) throw Error('Opus output '+errors);
+            postMessage('ok');
+          })().catch(e=>postMessage(String(e)));
+        `;
+        const url = URL.createObjectURL(new Blob([script],{type:'text/javascript'}));
+        const w = new Worker(url);
+        const result = await new Promise((resolve,reject) => {
+          w.onmessage = e => resolve(e.data);
+          w.onerror = e => reject(Error(e.message));
+        });
+        w.terminate(); URL.revokeObjectURL(url);
+        check(result==='ok', result);
+    "#);
+}
+
+#[cfg(feature = "rtc")]
+#[test]
+fn webcodecs_aac_reports_platform_support_and_roundtrips_stereo() {
+    use makepad_web_rtc::video::{AacStreamEncoder, AudioStreamDecoder};
+    let encode = AacStreamEncoder::new(48000, 2, 128000).is_ok();
+    let decode = AudioStreamDecoder::decodes_aac();
+    let supported = format!("const encode = {encode}, decode = {decode};");
+    run(&(supported + r#"
+        const cfg = {codec:'mp4a.40.2',sampleRate:48000,numberOfChannels:2,bitrate:128000};
+        check((await AudioEncoder.isConfigSupported(cfg)).supported === encode, 'AAC encoder probe');
+        check((await AudioDecoder.isConfigSupported(cfg)).supported === decode, 'AAC decoder probe');
+        if (!encode || !decode) return;
+        const errors = [], encoded = [], decoded = [];
+        const error = e => errors.push(e.message);
+        let description;
+        const encoder = new AudioEncoder({error,output(c,m) {
+            if (m.decoderConfig) description = m.decoderConfig;
+            encoded.push(c);
+        }});
+        encoder.configure(cfg);
+        const pcm = Float32Array.from({length:16384}, (_,i) => 0.4 * Math.sin((i>>1) * (i%2 ? 0.04 : 0.07)));
+        const input = new AudioData({format:'f32',sampleRate:48000,numberOfChannels:2,numberOfFrames:8192,timestamp:45000,data:pcm});
+        encoder.encode(input);
+        input.close();
+        await encoder.flush();
+        encoder.close();
+        check(encoded.length >= 8 && encoded[0].timestamp === 45000, 'AAC frames '+encoded.length);
+        check(new Uint8Array(description.description).join() === '17,144', 'AAC AudioSpecificConfig');
+        const decoder = new AudioDecoder({error,output:a=>decoded.push(a)});
+        decoder.configure(description);
+        for (const chunk of encoded) decoder.decode(chunk);
+        await decoder.flush();
+        decoder.close();
+        check(decoded.length >= 8 && decoded[0].timestamp === 45000, 'AAC output '+decoded.length);
+        let power = 0, count = 0;
+        for (const frame of decoded) {
+            check(frame.numberOfChannels === 2 && frame.sampleRate === 48000, 'AAC layout');
+            const out = new Float32Array(frame.numberOfFrames*2);
+            frame.copyTo(out,{format:'f32',planeIndex:0});
+            for (const x of out) {power += x*x; count++;}
+            frame.close();
+        }
+        check(Math.sqrt(power/count)>0.01 && !errors.length, 'AAC silence or errors '+errors);
+    "#));
 }

@@ -6,7 +6,137 @@ use crate::events::{MutationKind, MutationRecord};
 use crate::node::{DomError, Node, NodeData, NodeId};
 use crate::tree::Dom;
 
+/// A proposed child-list edit. Preflight uses the same rules as the mutation
+/// so callers can reject invalid edits before running their own removal hooks.
+#[derive(Clone, Copy, Debug)]
+pub enum ChildChange {
+    Insert { node: NodeId, before: Option<NodeId> },
+    Move { node: NodeId, before: Option<NodeId> },
+    Replace { node: NodeId, old: NodeId },
+    ReplaceAll(Option<NodeId>),
+}
+
+impl ChildChange {
+    pub fn node(self) -> Option<NodeId> {
+        match self {
+            Self::Insert { node, .. } | Self::Move { node, .. } | Self::Replace { node, .. } => Some(node),
+            Self::ReplaceAll(node) => node,
+        }
+    }
+}
+
 impl Dom {
+    /// WHATWG DOM §4.2.3 pre-insertion, replacement and pre-move validity.
+    pub fn validate_child_change(&self, parent: NodeId, change: ChildChange) -> Result<(), DomError> {
+        let container = self.node(parent).ok_or(DomError::InvalidNode)?;
+        let child = change.node().map(|id| self.node(id).ok_or(DomError::InvalidNode)).transpose()?;
+        if !(container.is_document() || container.is_element() || container.is_fragment_like()) {
+            return Err(DomError::HierarchyRequest);
+        }
+        let (Some(node), Some(child)) = (change.node(), child) else { return Ok(()) };
+        let (reference, removed) = match change {
+            ChildChange::Insert { before, .. } => (before, None),
+            ChildChange::Replace { old, .. } => (Some(old), Some(old)),
+            ChildChange::ReplaceAll(_) => (None, None),
+            ChildChange::Move { before, .. } => {
+                if !matches!(child.data, NodeData::Element(_) | NodeData::Text(_) | NodeData::Comment(_))
+                    || self.composed_root(node) != self.composed_root(parent)
+                {
+                    return Err(DomError::HierarchyRequest);
+                }
+                (before, Some(node))
+            }
+        };
+        // This includes cycles through template content and shadow trees.
+        if self.is_host_including_inclusive_ancestor(node, parent) {
+            return Err(DomError::HierarchyRequest);
+        }
+        if let Some(id) = reference { self.ensure_child(parent, id)?; }
+        if child.is_document() || !container.is_document() && matches!(child.data, NodeData::Doctype(_)) {
+            return Err(DomError::HierarchyRequest);
+        }
+        if !container.is_document() { return Ok(()); }
+
+        // A document can receive one element or one doctype, with the
+        // doctype first. A fragment contributes its children, never itself.
+        let inserting_element = match child.data {
+            NodeData::Text(_) => return Err(DomError::HierarchyRequest),
+            NodeData::Doctype(_) => false,
+            NodeData::Element(_) => true,
+            NodeData::Fragment { .. } | NodeData::ShadowRoot { .. } => {
+                let mut has_element = false;
+                for child in self.children(node) {
+                    let child = self.node(child).ok_or(DomError::InvalidNode)?;
+                    if child.is_text() || has_element && child.is_element() {
+                        return Err(DomError::HierarchyRequest);
+                    }
+                    has_element |= child.is_element();
+                }
+                if !has_element { return Ok(()); }
+                true
+            }
+            _ => return Ok(()),
+        };
+        if matches!(change, ChildChange::ReplaceAll(_)) { return Ok(()); }
+        let mut before = true;
+        for sibling in self.children(parent) {
+            if Some(sibling) == reference { before = false; }
+            if Some(sibling) == removed { continue; }
+            match self.node(sibling).map(|n| &n.data) {
+                Some(NodeData::Element(_)) if inserting_element || before => return Err(DomError::HierarchyRequest),
+                Some(NodeData::Doctype(_)) if !inserting_element || !before => return Err(DomError::HierarchyRequest),
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+
+    fn take_children(&mut self, parent: NodeId, transient: bool) -> Vec<NodeId> {
+        let nodes: Vec<_> = self.children(parent).collect();
+        for &node in &nodes {
+            if transient { self.attach_transient_observers(node, parent); }
+            self.unlink(node);
+        }
+        nodes
+    }
+
+    fn take_for_insertion(&mut self, node: NodeId, transient: bool) -> Vec<NodeId> {
+        if !self.node(node).is_some_and(Node::is_fragment_like) {
+            self.detach_inner(node, transient);
+            return vec![node];
+        }
+        let observed = self.events.has_observers();
+        let nodes = self.take_children(node, transient && observed);
+        if observed && !nodes.is_empty() {
+            self.queue_mutation(MutationRecord {
+                removed_nodes: nodes.clone(),
+                ..MutationRecord::new(MutationKind::ChildList, node)
+            });
+        }
+        nodes
+    }
+
+    /// A replacement or fragment insertion produces one record on the parent.
+    fn apply_child_list(&mut self, change: MutationRecord, text_candidate: bool) {
+        for &node in &change.added_nodes {
+            self.link(change.target, node, change.next_sibling);
+        }
+        self.bump_flags(crate::DomDirtyFlags::TREE);
+        if text_candidate { self.note_replaced_text(change.target, &change.removed_nodes, &change.added_nodes); }
+        if self.events.has_observers() && (!change.removed_nodes.is_empty() || !change.added_nodes.is_empty()) {
+            self.queue_mutation(change);
+        }
+    }
+
+    /// Replacing one nonblank text node by another preserves element
+    /// selectors and :empty, including when a fragment carried the new text.
+    fn note_replaced_text(&mut self, parent: NodeId, removed: &[NodeId], added: &[NodeId]) {
+        let nonblank = |n| matches!(self.node(n).map(|n| &n.data), Some(NodeData::Text(s)) if !s.trim().is_empty());
+        if matches!((removed, added), ([old], [new]) if nonblank(*old) && nonblank(*new)) {
+            self.dirty_tree_parents.note_text_replacement(parent);
+        }
+    }
+
     /// Replaces `old_child` with `new_child` under `parent`, returning
     /// `old_child` (WHATWG DOM §4.2.3 "replace"). Emits a single `childList`
     /// mutation record on `parent` containing both `removed_nodes` and
@@ -38,66 +168,23 @@ impl Dom {
         old_child: NodeId,
         transient: bool,
     ) -> Result<NodeId, DomError> {
-        self.ensure_replace_valid(parent, new_child, Some(old_child))?;
-        let mut reference = self.next_sibling(old_child);
-        if reference == Some(new_child) {
-            reference = self.next_sibling(new_child);
-        }
-        let previous = self.prev_sibling(old_child);
-        let observed = self.events.has_observers();
-
-        // WHATWG DOM §4.2.3 "replace": adopt/detach `new_child` (or unpack fragment)
-        // BEFORE silently removing `old_child`, so internal/self replacement emits
-        // exact spec records (including `previous_sibling` before removal).
-        let added_nodes: Vec<NodeId> = if self.node(new_child).is_some_and(Node::is_fragment_like) {
-            let nodes: Vec<NodeId> = self.children(new_child).collect();
-            for &n in &nodes {
-                if transient && observed {
-                    self.attach_transient_observers(n, new_child);
-                }
-                self.unlink(n);
-            }
-            if observed && !nodes.is_empty() {
-                self.queue_mutation(MutationRecord {
-                    removed_nodes: nodes.clone(),
-                    ..MutationRecord::new(MutationKind::ChildList, new_child)
-                });
-            }
-            nodes
-        } else {
-            if self.parent(new_child).is_some() {
-                if transient {
-                    self.detach_with_transient(new_child);
-                } else {
-                    self.detach(new_child);
-                }
-            }
-            vec![new_child]
-        };
-
-        let removed_nodes = if self.parent(old_child) == Some(parent) {
-            if transient && observed {
+        self.validate_child_change(parent, ChildChange::Replace { node: new_child, old: old_child })?;
+        let mut change = MutationRecord::new(MutationKind::ChildList, parent);
+        change.next_sibling = self.next_sibling(old_child);
+        if change.next_sibling == Some(new_child) { change.next_sibling = self.next_sibling(new_child); }
+        change.previous_sibling = self.prev_sibling(old_child);
+        // Adopt the new child before silently removing the old one. Self-replacement
+        // has already detached it, and the previous sibling is the one before adoption.
+        change.added_nodes = self.take_for_insertion(new_child, transient);
+        let text_candidate = self.dirty_tree_parents.only_text_replaced(parent);
+        if self.parent(old_child) == Some(parent) {
+            if transient && self.events.has_observers() {
                 self.attach_transient_observers(old_child, parent);
             }
             self.unlink(old_child);
-            vec![old_child]
-        } else {
-            Vec::new()
-        };
-
-        for &n in &added_nodes {
-            self.link(parent, n, reference);
+            change.removed_nodes = vec![old_child];
         }
-        self.bump_flags(crate::DomDirtyFlags::TREE);
-        if observed && (!removed_nodes.is_empty() || !added_nodes.is_empty()) {
-            self.queue_mutation(MutationRecord {
-                added_nodes,
-                removed_nodes,
-                previous_sibling: previous,
-                next_sibling: reference,
-                ..MutationRecord::new(MutationKind::ChildList, parent)
-            });
-        }
+        self.apply_child_list(change, text_candidate);
         Ok(old_child)
     }
 
@@ -124,71 +211,12 @@ impl Dom {
         replacement: Option<NodeId>,
         transient: bool,
     ) -> Result<(), DomError> {
-        match replacement {
-            Some(node) => self.ensure_replace_valid(parent, node, None)?,
-            None => {
-                let parent_node = self.node(parent).ok_or(DomError::InvalidNode)?;
-                match parent_node.data {
-                    NodeData::Document { .. }
-                    | NodeData::Fragment { .. }
-                    | NodeData::Element(_)
-                    | NodeData::ShadowRoot { .. } => {}
-                    _ => return Err(DomError::HierarchyRequest),
-                }
-            }
-        }
-        let observed = self.events.has_observers();
-        let removed_nodes: Vec<NodeId> = self.children(parent).collect();
-        for &n in &removed_nodes {
-            if transient && observed {
-                self.attach_transient_observers(n, parent);
-            }
-            self.unlink(n);
-        }
-
-        let added_nodes: Vec<NodeId> = match replacement {
-            None => Vec::new(),
-            Some(node) if self.node(node).is_some_and(Node::is_fragment_like) => {
-                let nodes: Vec<NodeId> = self.children(node).collect();
-                for &n in &nodes {
-                    if transient && observed {
-                        self.attach_transient_observers(n, node);
-                    }
-                    self.unlink(n);
-                }
-                if observed && !nodes.is_empty() {
-                    self.queue_mutation(MutationRecord {
-                        removed_nodes: nodes.clone(),
-                        ..MutationRecord::new(MutationKind::ChildList, node)
-                    });
-                }
-                nodes
-            }
-            Some(node) => {
-                if self.parent(node).is_some() {
-                    if transient {
-                        self.detach_with_transient(node);
-                    } else {
-                        self.detach(node);
-                    }
-                }
-                vec![node]
-            }
-        };
-
-        for &n in &added_nodes {
-            self.link(parent, n, None);
-        }
-        self.bump_flags(crate::DomDirtyFlags::TREE);
-        if observed && (!removed_nodes.is_empty() || !added_nodes.is_empty()) {
-            self.queue_mutation(MutationRecord {
-                added_nodes,
-                removed_nodes,
-                previous_sibling: None,
-                next_sibling: None,
-                ..MutationRecord::new(MutationKind::ChildList, parent)
-            });
-        }
+        self.validate_child_change(parent, ChildChange::ReplaceAll(replacement))?;
+        let text_candidate = self.dirty_tree_parents.only_text_replaced(parent);
+        let mut change = MutationRecord::new(MutationKind::ChildList, parent);
+        change.removed_nodes = self.take_children(parent, transient && self.events.has_observers());
+        if let Some(node) = replacement { change.added_nodes = self.take_for_insertion(node, transient); }
+        self.apply_child_list(change, text_candidate);
         Ok(())
     }
 
@@ -201,49 +229,26 @@ impl Dom {
         child: NodeId,
         reference: Option<NodeId>,
     ) -> Result<(), DomError> {
-        self.ensure_insert_valid(parent, child, reference)?;
-        let mut reference = reference;
-        if reference == Some(child) {
-            reference = self.next_sibling(child);
+        self.insert_before_inner(parent, child, reference, true)
+    }
+
+    pub(super) fn insert_before_inner(
+        &mut self, parent: NodeId, child: NodeId, mut reference: Option<NodeId>, transient: bool,
+    ) -> Result<(), DomError> {
+        self.validate_child_change(parent, ChildChange::Insert { node: child, before: reference })?;
+        if reference == Some(child) { reference = self.next_sibling(child); }
+        // The parser's ordinary single-node insert needs neither a list nor an observer record.
+        if !self.events.has_observers() && !self.node(child).is_some_and(Node::is_fragment_like) {
+            self.detach(child);
+            self.link(parent, child, reference);
+            self.bump_flags(crate::DomDirtyFlags::TREE);
+            return Ok(());
         }
-        let observed = self.events.has_observers();
-        let moved: Vec<NodeId> = if self.node(child).is_some_and(Node::is_fragment_like) {
-            let nodes: Vec<NodeId> = self.children(child).collect();
-            for &n in &nodes {
-                if observed {
-                    self.attach_transient_observers(n, child);
-                }
-                self.unlink(n);
-            }
-            if observed && !nodes.is_empty() {
-                self.queue_mutation(MutationRecord {
-                    removed_nodes: nodes.clone(),
-                    ..MutationRecord::new(MutationKind::ChildList, child)
-                });
-            }
-            nodes
-        } else {
-            if self.parent(child).is_some() {
-                self.detach_with_transient(child);
-            }
-            vec![child]
-        };
-        let previous = match reference {
-            Some(r) => self.prev_sibling(r),
-            None => self.last_child(parent),
-        };
-        for &n in &moved {
-            self.link(parent, n, reference);
-        }
-        self.bump_flags(crate::DomDirtyFlags::TREE);
-        if observed && !moved.is_empty() {
-            self.queue_mutation(MutationRecord {
-                added_nodes: moved,
-                previous_sibling: previous,
-                next_sibling: reference,
-                ..MutationRecord::new(MutationKind::ChildList, parent)
-            });
-        }
+        let mut change = MutationRecord::new(MutationKind::ChildList, parent);
+        change.added_nodes = self.take_for_insertion(child, transient);
+        change.previous_sibling = self.previous_at(parent, reference);
+        change.next_sibling = reference;
+        self.apply_child_list(change, false);
         Ok(())
     }
 
@@ -276,91 +281,29 @@ impl Dom {
         child: Option<NodeId>,
         transient: bool,
     ) -> Result<(), DomError> {
-        let parent_node = self.node(parent).ok_or(DomError::InvalidNode)?;
-        let node_ref = self.node(node).ok_or(DomError::InvalidNode)?;
-        let parent_is_doc = match parent_node.data {
-            NodeData::Document { .. } => true,
-            NodeData::Fragment { .. } | NodeData::Element(_) | NodeData::ShadowRoot { .. } => false,
-            _ => return Err(DomError::HierarchyRequest),
-        };
-        // WHATWG DOM "ensure pre-move validity": only Element or CharacterData,
-        // and `node` must share a shadow-including root with `parent`.
-        match node_ref.data {
-            NodeData::Element(_) | NodeData::Text(_) | NodeData::Comment(_) => {}
-            _ => return Err(DomError::HierarchyRequest),
-        }
-        if self.composed_root(node) != self.composed_root(parent) {
-            return Err(DomError::HierarchyRequest);
-        }
-        if self.is_host_including_inclusive_ancestor(node, parent) {
-            return Err(DomError::HierarchyRequest);
-        }
-        if let Some(c) = child {
-            if self.node(c).is_none() {
-                return Err(DomError::InvalidNode);
-            }
-            if self.parent(c) != Some(parent) {
-                return Err(DomError::NotFound);
-            }
-        }
-        if parent_is_doc {
-            match node_ref.data {
-                NodeData::Text(_) => return Err(DomError::HierarchyRequest),
-                NodeData::Element(_) => {
-                    let other_el = self.children(parent).any(|c| c != node && self.element_data(c).is_some());
-                    if other_el {
-                        return Err(DomError::HierarchyRequest);
-                    }
-                    let mut cur = child;
-                    while let Some(id) = cur {
-                        if matches!(self.node(id).map(|n| &n.data), Some(NodeData::Doctype(_))) {
-                            return Err(DomError::HierarchyRequest);
-                        }
-                        cur = self.next_sibling(id);
-                    }
-                }
-                _ => {}
-            }
-        }
-        let mut reference = child;
-        if reference == Some(node) {
-            reference = self.next_sibling(node);
-        }
-        let old_parent = self.parent(node);
-        let old_prev = self.prev_sibling(node);
-        let old_next = self.next_sibling(node);
-        let observed = self.events.has_observers();
-
-        if transient && observed {
-            if let Some(op) = old_parent {
-                self.attach_transient_observers(node, op);
-            }
-        }
-        self.unlink(node);
-        let new_prev = match reference {
-            Some(r) => self.prev_sibling(r),
-            None => self.last_child(parent),
-        };
+        self.validate_child_change(parent, ChildChange::Move { node, before: child })?;
+        let reference = if child == Some(node) { self.next_sibling(node) } else { child };
+        let removal = self.parent(node).and_then(|parent| self.unlink_for_removal(parent, node, transient));
+        let previous = self.previous_at(parent, reference);
         self.link(parent, node, reference);
         self.bump_flags(crate::DomDirtyFlags::TREE);
-
-        if observed {
-            if let Some(op) = old_parent {
-                self.queue_mutation(MutationRecord {
-                    removed_nodes: vec![node],
-                    previous_sibling: old_prev,
-                    next_sibling: old_next,
-                    ..MutationRecord::new(MutationKind::ChildList, op)
-                });
-            }
+        if let Some(record) = removal { self.queue_mutation(record); }
+        if self.events.has_observers() {
             self.queue_mutation(MutationRecord {
                 added_nodes: vec![node],
-                previous_sibling: new_prev,
+                previous_sibling: previous,
                 next_sibling: reference,
                 ..MutationRecord::new(MutationKind::ChildList, parent)
             });
         }
         Ok(())
+    }
+
+    fn previous_at(&self, parent: NodeId, before: Option<NodeId>) -> Option<NodeId> {
+        match before {
+            Some(id) => self.prev_sibling(id),
+            None => self.last_child(parent),
+        }
     }
 
     /// Sets `Node.textContent` per WHATWG DOM §4.4: replaces character data on
@@ -393,84 +336,5 @@ impl Dom {
             }
             _ => {}
         }
-    }
-
-    /// Validates `replace_child` (`old_child = Some(c)`) or `replace_all`
-    /// (`old_child = None`, treating all existing children of `parent` as removed).
-    fn ensure_replace_valid(
-        &self,
-        parent: NodeId,
-        new_child: NodeId,
-        old_child: Option<NodeId>,
-    ) -> Result<(), DomError> {
-        let parent_node = self.node(parent).ok_or(DomError::InvalidNode)?;
-        let child_node = self.node(new_child).ok_or(DomError::InvalidNode)?;
-        let parent_is_doc = match parent_node.data {
-            NodeData::Document { .. } => true,
-            NodeData::Fragment { .. } | NodeData::Element(_) | NodeData::ShadowRoot { .. } => false,
-            _ => return Err(DomError::HierarchyRequest),
-        };
-        if self.is_host_including_inclusive_ancestor(new_child, parent) {
-            return Err(DomError::HierarchyRequest);
-        }
-        if let Some(old) = old_child {
-            if self.node(old).is_none() {
-                return Err(DomError::InvalidNode);
-            }
-            if self.parent(old) != Some(parent) {
-                return Err(DomError::NotFound);
-            }
-        }
-        match &child_node.data {
-            NodeData::Document { .. } => return Err(DomError::HierarchyRequest),
-            NodeData::Doctype(_) if !parent_is_doc => return Err(DomError::HierarchyRequest),
-            NodeData::Text(_) if parent_is_doc => return Err(DomError::HierarchyRequest),
-            _ => {}
-        }
-        if !parent_is_doc {
-            return Ok(());
-        }
-        let is_el = |id: NodeId| self.element_data(id).is_some();
-        let is_doctype =
-            |id: NodeId| matches!(self.node(id).map(|n| &n.data), Some(NodeData::Doctype(_)));
-        let (other_el, other_doctype, doctype_after, el_before) = match old_child {
-            None => (false, false, false, false),
-            Some(old) => {
-                let other_el = self.children(parent).any(|c| c != old && is_el(c));
-                let other_doctype = self.children(parent).any(|c| c != old && is_doctype(c));
-                let mut doctype_after = false;
-                let mut cur = self.next_sibling(old);
-                while let Some(id) = cur {
-                    if is_doctype(id) {
-                        doctype_after = true;
-                        break;
-                    }
-                    cur = self.next_sibling(id);
-                }
-                let mut el_before = false;
-                let mut cur = self.prev_sibling(old);
-                while let Some(id) = cur {
-                    if is_el(id) {
-                        el_before = true;
-                        break;
-                    }
-                    cur = self.prev_sibling(id);
-                }
-                (other_el, other_doctype, doctype_after, el_before)
-            }
-        };
-        match &child_node.data {
-            NodeData::Fragment { .. } | NodeData::ShadowRoot { .. } => {
-                let elements = self.children(new_child).filter(|&c| is_el(c)).count();
-                let has_text = self.children(new_child).any(|c| self.node(c).is_some_and(Node::is_text));
-                if has_text || elements > 1 || (elements == 1 && (other_el || doctype_after)) {
-                    return Err(DomError::HierarchyRequest);
-                }
-            }
-            NodeData::Element(_) if other_el || doctype_after => return Err(DomError::HierarchyRequest),
-            NodeData::Doctype(_) if other_doctype || el_before => return Err(DomError::HierarchyRequest),
-            _ => {}
-        }
-        Ok(())
     }
 }

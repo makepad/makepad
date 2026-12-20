@@ -12,42 +12,19 @@
 //! sorts in O(k²) fragments at worst. Boxes without 3D style pay one style check.
 
 use super::{intersect, scale, Clip, Frame, Kind, Layer, Px, Raster, MAX_RASTER_PIXELS};
-use makepad_web_css::{resolve_transform_matrix, resolve_transform_matrix3d, BoxStyle, Isolation, Position, TransformOp};
+pub use makepad_web_layout::transform_3d::{Mat4, mul4, from_affine};
+use makepad_web_layout::transform_3d::{
+    context_parent, forces_flat_grouping, node_transform_4x4, perspective_matrix, perspective_origin, IDENTITY4,
+};
 use makepad_web_layout::{PaintContent, PaintNode, PaintableTree};
-use makepad_web_types::{polygon_mask, BlendMode, DisplayItem, Point, Rect};
+use makepad_web_types::{polygon_mask, DisplayItem, Plane3DData, Point, Rect};
 
-/// Column-major: `m[col * 4 + row]`.
-pub(crate) type Mat4 = [f64; 16];
-pub(crate) const IDENTITY4: Mat4 = [1., 0., 0., 0., 0., 1., 0., 0., 0., 0., 1., 0., 0., 0., 0., 1.];
 /// Points closer to the viewer's plane than this `w` are clipped away.
 const NEAR_W: f64 = 1e-4;
 
 #[path = "transform_3d_bsp.rs"]
 mod bsp;
 use bsp::{bilinear, bounding_box, bsp, clip_polygon_w_positive, corners, plane_scale, visible_polygon, Poly};
-
-pub(crate) fn mul4(a: &Mat4, b: &Mat4) -> Mat4 {
-    std::array::from_fn(|i| (0..4).map(|k| a[k * 4 + i % 4] * b[(i / 4) * 4 + k]).sum())
-}
-
-pub(crate) fn from_affine(m: [f32; 6]) -> Mat4 {
-    let [a, b, c, d, e, f] = m.map(f64::from);
-    [a, b, 0., 0., c, d, 0., 0., 0., 0., 1., 0., e, f, 0., 1.]
-}
-
-fn translate(x: f64, y: f64) -> Mat4 {
-    let mut m = IDENTITY4;
-    (m[12], m[13]) = (x, y);
-    m
-}
-
-/// CSS Transforms 2 §6.1: `perspective: d` about `origin`; `d` below 1px is used as 1px.
-pub(crate) fn perspective_matrix(d: f32, origin: Point) -> Mat4 {
-    let mut p = IDENTITY4;
-    p[11] = -1.0 / f64::from(d.max(1.0));
-    let (x, y) = (f64::from(origin.x), f64::from(origin.y));
-    mul4(&mul4(&translate(x, y), &p), &translate(-x, -y))
-}
 
 /// True when the plane z = 0 is mapped with a perspective divide (`w` varies or is not 1 on it).
 fn projects_plane(m: &Mat4) -> bool {
@@ -93,24 +70,25 @@ pub(crate) fn det4(m: &Mat4) -> f64 {
     (0..4).map(|c| if c % 2 == 0 { 1.0 } else { -1.0 } * m[c * 4] * det3(minor(m, 0, c))).sum()
 }
 
-pub(crate) fn is_singular_4x4(m: &Mat4) -> bool {
+pub fn is_singular_4x4(m: &Mat4) -> bool {
     let d = det4(m);
     !d.is_finite() || d.abs() <= 1e-12
 }
 
 /// CSS Transforms 2 §9: the back of a plane faces the viewer when `(M⁻¹)₂₂ = det(H) / det(M) < 0`,
 /// with `H` the rows and columns {0, 1, 3} of `M`.
-pub(crate) fn shows_back(m: &Mat4) -> bool {
+pub fn shows_back(m: &Mat4) -> bool {
     let d = det4(m);
     d.is_finite() && d.abs() > 1e-12 && det3(minor(m, 2, 2)) / d < 0.0
 }
 
-/// The homography from a plane's local `(x, y, 1)` to device `(X·w, Y·w, w)`.
-fn homography(m: &Mat4) -> [[f64; 3]; 3] {
+/// The homography from a plane's local `(x, y, 1)` to device `(X·w, Y·w, w)`, row-major.
+pub fn homography(m: &Mat4) -> [[f64; 3]; 3] {
     minor(m, 2, 2)
 }
 
-fn inv3(h: [[f64; 3]; 3]) -> Option<[[f64; 3]; 3]> {
+/// The inverse of `h`, unless it is singular.
+pub fn inv3(h: [[f64; 3]; 3]) -> Option<[[f64; 3]; 3]> {
     let d = det3(h);
     if !d.is_finite() || d.abs() <= 1e-18 {
         return None;
@@ -126,9 +104,30 @@ fn project(m: &Mat4, x: f64, y: f64) -> [f64; 4] {
     std::array::from_fn(|r| m[r] * x + m[4 + r] * y + m[12 + r])
 }
 
+/// The projected rectangle's bounds. A plane crossing the eye has no finite
+/// bound, so its rendering context must be kept for near-plane clipping.
+pub fn projected_bounds(m: &Mat4, r: Rect) -> Option<Rect> {
+    let b = if !projects_plane(m) && m[1] == 0. && m[4] == 0. && m[2] == 0. && m[6] == 0. && m[14].is_finite() {
+        // Independent axes with constant depth: opposite corners contain
+        // both extrema, even for mirrors. Round the far edges in local
+        // space before transforming, just as the four-corner path does.
+        let [a, _, b, _] = corners(r);
+        let image = [a, b].map(|(x, y)| (m[0] * x + m[12], m[5] * y + m[13]));
+        if !image.iter().all(|(x, y)| x.is_finite() && y.is_finite()) { return None; }
+        bounding_box(image.into_iter())?
+    } else {
+        let image = corners(r).map(|(x, y)| project(m, x, y));
+        if !image.iter().all(|c| c[3] > NEAR_W && c.iter().all(|v| v.is_finite())) {
+            return None;
+        }
+        bounding_box(image.iter().map(|c| (c[0] / c[3], c[1] / c[3])))?
+    };
+    (b.x.is_finite() && b.y.is_finite() && b.width.is_finite() && b.height.is_finite()).then_some(b)
+}
+
 /// The local point of `m`'s plane seen at device point `p`, and its depth there (larger is
 /// nearer), when the plane is in front of the viewer at `p`.
-pub(crate) fn unproject(m: &Mat4, p: Point) -> Option<(Point, f64)> {
+pub fn unproject(m: &Mat4, p: Point) -> Option<(Point, f64)> {
     let inv = inv3(homography(m))?;
     let (x, y) = (f64::from(p.x), f64::from(p.y));
     let h = |r: usize| inv[r][0] * x + inv[r][1] * y + inv[r][2];
@@ -171,137 +170,23 @@ pub(crate) fn has_3d_style(n: &PaintNode) -> bool {
     perspective.is_some() || preserve
 }
 
-/// CSS Transforms 2 §8: grouping properties force a flat `transform-style`.
-fn forces_flat_grouping(bs: &BoxStyle) -> bool {
-    let layout_contained = bs.ext.as_deref().and_then(|e| e.extra(makepad_web_css::PropId::Contain))
-        .is_some_and(|v| v.split_ascii_whitespace().any(|t| t == "layout"));
-    bs.is_scroll_container()
-        || crate::painter_box::clips_contents(bs)
-        || layout_contained
-        || super::svg_defs_bridge::has_backdrop_filter(bs)
-        || bs.has_paint_containment()
-        || bs.opacity < 1.0
-        || super::svg_defs_bridge::has_filter(bs)
-        || super::svg_defs_bridge::has_clip(bs)
-        || bs.mask().is_some()
-        || bs.isolation == Isolation::Isolate
-        || bs.mix_blend_mode != BlendMode::Normal
+/// Independent plane layers cannot inherit a parent's local overflow clip.
+/// Keep clipped content on its parent's layer, including for overflow: clip.
+fn preserves_planes(n: &PaintNode) -> bool {
+    let bs = &n.style.box_style;
+    specified_3d(n).1 && !bs.clips_overflow() && !forces_flat_grouping(bs)
 }
 
 /// The single style read for 3D paint and hit testing.
 pub(crate) fn node_style_3d(n: &PaintNode) -> NodeStyle3d {
-    let (perspective, specified) = specified_3d(n);
-    let bs = &n.style.box_style;
-    let rb = crate::effects::transform_reference_box(n);
-    let perspective_origin = match bs.ext.as_deref().and_then(|e| e.perspective_origin.as_ref()) {
-        Some(p) => Point::new(rb.x + p.x.resolve(rb.width), rb.y + p.y.resolve(rb.height)),
-        None => Point::new(rb.x + rb.width * 0.5, rb.y + rb.height * 0.5),
-    };
-    // The scroll transform follows perspective in device space. Express the fixed
-    // vanishing point in the scrolling child's coordinate system.
-    let scroll = crate::painter_box::effective_scroll_offset(n);
-    let perspective_origin = Point::new(perspective_origin.x + scroll.x, perspective_origin.y + scroll.y);
-    NodeStyle3d { perspective, perspective_origin, preserve_3d: specified && !forces_flat_grouping(bs) }
-}
-
-/// Keep the basis vectors of a principal-axis quarter turn exact. A residual sine
-/// of pi otherwise tilts even coplanar cards to opposite sides of the BSP plane.
-fn exact_axis_turn(op: &TransformOp) -> Option<TransformOp> {
-    let TransformOp::RotateAxis { axis, angle } = op else { return None };
-    let k = axis.iter().position(|v| *v != 0.0)?;
-    let (a, b) = ((k + 1) % 3, (k + 2) % 3);
-    if axis[a] != 0.0 || axis[b] != 0.0 || !angle.is_finite() { return None; }
-    let quarter = std::f64::consts::FRAC_PI_2;
-    let turns = (f64::from(*angle) / quarter).round();
-    if (turns * quarter) as f32 != *angle { return None; }
-    let (sin, cos) = [(0., 1.), (1., 0.), (0., -1.), (-1., 0.)][turns.rem_euclid(4.0) as usize];
-    let sin = sin * axis[k].signum();
-    let mut m = IDENTITY4.map(|v| v as f32);
-    (m[a * 4 + a], m[b * 4 + b]) = (cos, cos);
-    (m[a * 4 + b], m[b * 4 + a]) = (sin, -sin);
-    Some(TransformOp::Matrix3d(m))
-}
-
-/// The box's own transform as a 4×4 in document space, honoring `transform-box` and the
-/// `transform-origin` z offset.
-pub(crate) fn node_transform_4x4(n: &PaintNode) -> Option<Mat4> {
-    let bs = &n.style.box_style;
-    if n.content == PaintContent::Inline || !bs.has_transform() {
-        return None;
-    }
-    let rb = crate::effects::transform_reference_box(n);
-    let oz = bs.ext.as_deref().map_or(0.0, |e| e.transform_origin_z);
-    let list = bs.transform_list();
-    let mut ops = Vec::with_capacity(list.len() + 2);
-    if oz != 0.0 {
-        ops.push(TransformOp::TranslateZ(oz));
-    }
-    ops.extend(list.iter().map(|op| exact_axis_turn(op).unwrap_or_else(|| op.clone())));
-    if oz != 0.0 {
-        ops.push(TransformOp::TranslateZ(-oz));
-    }
-    match resolve_transform_matrix3d(&ops, &bs.transform_origin, rb) {
-        Some(m) => Some(m.map(f64::from)),
-        None => resolve_transform_matrix(&ops, &bs.transform_origin, rb).map(from_affine),
-    }
+    NodeStyle3d { perspective: specified_3d(n).0, perspective_origin: perspective_origin(n), preserve_3d: preserves_planes(n) }
 }
 
 fn parent_perspective(tree: &PaintableTree, n: &PaintNode) -> Option<Mat4> {
     let pi = context_parent(tree, n)?;
     let p = &tree.nodes[pi];
     let distance = specified_3d(p).0?;
-    is_box_child(tree, pi, n).then(|| perspective_matrix(distance, node_style_3d(p).perspective_origin))
-}
-
-/// True when `n`, whose paint parent is box `p`, is also a child of `p` in the box tree: the
-/// paint parent of an out-of-flow box is its containing block, and a block inside an inline
-/// sits under the inline's block. `perspective` reaches only children (CSS Transforms 2 §6.1).
-/// The elements before `n` in document order tell. When `n` is p's first element child there
-/// is none. Otherwise the one just before it, and its ancestors below `p`, are each either
-/// n's parent or ancestor, or a closed earlier subtree; a box that would hold `n` (a block for
-/// an in-flow `n`, a containing block for an out-of-flow one) is a closed subtree, since `n`
-/// does not paint under it. Any other box (an inline, an empty static block before an
-/// abspos `n`) may be the parent `n` left, and then `n` is not a child.
-/// A box with `perspective` contains its absolute and fixed descendants, so every element
-/// between it and `n` paints in its subtree: linear in that subtree, per child.
-fn is_box_child(tree: &PaintableTree, p: usize, n: &PaintNode) -> bool {
-    let (lo, hi) = (tree.nodes[p].tree_order, n.tree_order);
-    let Some(previous) = hi.checked_sub(1) else { return false };
-    if lo == previous { return true; }
-    let (mut prev, mut gap) = (None::<usize>, previous > lo);
-    let mut stack = tree.nodes[p].children.clone();
-    while let Some(k) = stack.pop() {
-        let m = &tree.nodes[k];
-        gap &= m.tree_order != previous;
-        if m.id.is_some() && m.tree_order > lo && m.tree_order < hi && prev.is_none_or(|q| tree.nodes[q].tree_order < m.tree_order) {
-            prev = Some(k);
-        }
-        stack.extend_from_slice(&m.children);
-    }
-    // An element with no box of its own right before `n` (an inline holding only blocks) may be
-    // the parent `n` was lifted out of.
-    if gap {
-        return false;
-    }
-    let Some(mut k) = prev else { return true };
-    let position = n.style.box_style.position;
-    let holds_n = |m: &PaintNode| {
-        let bs = &m.style.box_style;
-        match position {
-            Position::Absolute => bs.position != Position::Static || bs.has_transform() || has_3d_style(m),
-            Position::Fixed => bs.has_transform() || has_3d_style(m),
-            _ => m.content != PaintContent::Inline,
-        }
-    };
-    while k != p {
-        let m = &tree.nodes[k];
-        if !holds_n(m) {
-            return false;
-        }
-        let Some(up) = m.parent else { return false };
-        k = up;
-    }
-    true
+    Some(perspective_matrix(distance, node_style_3d(p).perspective_origin))
 }
 
 /// A child of a `preserve-3d` box paints as a plane of its context only when it has a plane of
@@ -310,22 +195,11 @@ fn is_box_child(tree: &PaintableTree, p: usize, n: &PaintNode) -> bool {
 /// the parent's context (the preserve3d-and-flattening z-order cases).
 fn takes_own_plane(n: &PaintNode) -> bool {
     let bs = &n.style.box_style;
-    bs.has_transform() || has_3d_style(n) || bs.backface_hidden || bs.will_change(true)
-}
-
-/// The box whose 3D context and `perspective` reach `n`: its paint parent, past anonymous boxes
-/// (table wrappers, rows, anonymous blocks), which have no style of their own to flatten it.
-fn context_parent(tree: &PaintableTree, n: &PaintNode) -> Option<usize> {
-    let mut p = n.parent?;
-    while tree.nodes[p].id.is_none() {
-        p = tree.nodes[p].parent?;
-    }
-    Some(p)
+    bs.has_transform() || has_3d_style(n) || bs.fx.backface_hidden || bs.will_change(true)
 }
 
 fn in_parent_context(tree: &PaintableTree, n: &PaintNode) -> bool {
-    context_parent(tree, n).is_some_and(|p| takes_own_plane(n) && specified_3d(&tree.nodes[p]).1
-        && !forces_flat_grouping(&tree.nodes[p].style.box_style) && is_box_child(tree, p, n))
+    context_parent(tree, n).is_some_and(|p| takes_own_plane(n) && preserves_planes(&tree.nodes[p]))
 }
 
 /// How a box takes part in 3D painting.
@@ -387,23 +261,20 @@ fn union(a: Rect, b: Rect) -> Rect {
 /// it draws (the rasterizer keeps what its clip shows of a
 /// plane this makes too large). Linear in the subtree; run per plane.
 fn projected_descendants(tree: &PaintableTree, i: usize, mut bounds: Rect) -> Rect {
-    let mut stack: Vec<usize> = tree.nodes[i].children.clone();
+    let mut stack: Vec<usize> = tree.nodes[i].children.to_vec();
     while let Some(j) = stack.pop() {
         let n = &tree.nodes[j];
         if role(tree, j).plane {
             // A plane reaching behind the viewer has no finite image and adds nothing.
             let m = plane_matrix(tree, j);
-            let image = corners(union(n.border_box, n.overflow_rect)).map(|(u, v)| project(&m, u, v));
-            if image.iter().all(|c| c[3] > NEAR_W) {
-                if let Some(r) = bounding_box(image.iter().map(|c| (c[0] / c[3], c[1] / c[3]))) {
-                    bounds = union(bounds, r);
-                }
+            if let Some(r) = projected_bounds(&m, union(n.border_box, n.overflow_rect)) {
+                bounds = union(bounds, r);
             }
         } else if !n.style.box_style.has_transform() {
             // A filter's ink (a drop shadow, a blur) reaches past the box's overflow.
             let bs = &n.style.box_style;
-            if !bs.filter.is_empty() {
-                let ink = crate::effects::filter_bounds(union(n.border_box, n.overflow_rect), &crate::effects::filter_ops(&bs.filter));
+            if !bs.fx.filter.is_empty() {
+                let ink = crate::effects::filter_bounds(union(n.border_box, n.overflow_rect), &crate::effects::filter_ops(&bs.fx.filter));
                 bounds = union(bounds, ink);
             }
             stack.extend_from_slice(&n.children);
@@ -412,22 +283,19 @@ fn projected_descendants(tree: &PaintableTree, i: usize, mut bounds: Rect) -> Re
     bounds
 }
 
-/// The push and pop of box `i`'s plane, when it paints as one.
-pub(crate) fn plane_items(tree: &PaintableTree, i: usize) -> Option<(DisplayItem, DisplayItem)> {
-    if !role(tree, i).plane {
-        return None;
-    }
+/// The opening display item for a box that paints as a plane.
+pub(crate) fn begin_plane(tree: &PaintableTree, i: usize) -> DisplayItem {
     let n = &tree.nodes[i];
     let bounds = projected_descendants(tree, i, union(n.border_box, n.overflow_rect));
     let matrix = plane_matrix(tree, i).map(|v| v as f32);
-    Some((DisplayItem::BeginPlane3D { matrix, bounds, backface_hidden: n.style.box_style.backface_hidden }, DisplayItem::EndPlane3D))
+    DisplayItem::from(Plane3DData { matrix, bounds, backface_hidden: n.style.box_style.fx.backface_hidden })
 }
 
 /// Box `i`'s local point under `scene_point` (in its context's space) and its depth, unless
 /// the plane is singular, turned away with `backface-visibility: hidden`, or behind the viewer.
 pub(crate) fn hit_plane(tree: &PaintableTree, i: usize, scene_point: Point) -> Option<(Point, f64)> {
     let m = plane_matrix(tree, i);
-    if is_singular_4x4(&m) || (tree.nodes[i].style.box_style.backface_hidden && shows_back(&m)) {
+    if is_singular_4x4(&m) || (tree.nodes[i].style.box_style.fx.backface_hidden && shows_back(&m)) {
         return None;
     }
     unproject(&m, scene_point)
@@ -469,16 +337,14 @@ impl Raster<'_> {
                     self.push(Frame::Space3d(Frame3d::Scene { transform: self.transform, planes: Vec::new() }));
                 }
             }
-            DisplayItem::BeginPlane3D { matrix, bounds, backface_hidden } => {
+            DisplayItem::BeginPlane3D(plane) => {
                 let base = self.frames.iter().rev().find_map(|f| match f {
                     Frame::Space3d(Frame3d::Scene { transform, .. }) => Some(*transform),
                     _ => None,
                 });
-                self.begin_plane(base.unwrap_or(self.transform), matrix, Some(*bounds), *backface_hidden, false);
+                self.begin_plane(base.unwrap_or(self.transform), &plane.matrix, Some(plane.bounds), plane.backface_hidden, false);
             }
-            DisplayItem::PushTransform3D { matrix, backface_hidden } => {
-                self.begin_plane(self.transform, matrix, None, *backface_hidden, true)
-            }
+            DisplayItem::PushTransform3D(t) => self.begin_plane(self.transform, &t.matrix, None, t.backface_hidden, true),
             DisplayItem::EndPlane3D => self.pop(Kind::Plane3D),
             DisplayItem::PopTransform3D => self.pop(Kind::Transform3D),
             DisplayItem::PopScene3D => self.pop(Kind::Scene3D),

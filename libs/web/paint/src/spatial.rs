@@ -4,15 +4,14 @@
 
 use crate::effects::{filter_bounds, filter_ops, node_paint_transform};
 use crate::painter::overflow_clip;
+use crate::software::transform_3d::{plane_matrix, projected_bounds, role, Role3d};
 use crate::stacking::{
-    compute_paint_order, is_context, is_flex_or_grid, is_float, is_hoisted, is_viewport_fixed, z_of,
+    compute_paint_order, is_context, is_flex_or_grid, is_float, is_hoisted, is_viewport_fixed, stack_key, z_of,
 };
-use makepad_web_css::{ComputedStyle, Display, Position, PropId};
+use makepad_web_css::{ComputedStyle, Display, Position, PropId, Visibility};
 use makepad_web_layout::{LineItem, PaintContent, PaintNode, PaintableTree};
-#[cfg(test)]
-use makepad_web_types::Point;
-use makepad_web_types::Rect;
-use std::collections::HashMap;
+use makepad_web_types::{Point, Rect};
+use makepad_web_css::FastMap;
 
 #[path = "spatial_bvh.rs"]
 mod bvh;
@@ -27,6 +26,8 @@ pub(crate) const FLAG_STICKY_SUBTREE: u8 = 1 << 4;
 pub(crate) const FLAG_FIXED_BG_SUBTREE: u8 = 1 << 5;
 pub(crate) const FLAG_FLOAT_SUBTREE: u8 = 1 << 6;
 pub(crate) const FLAG_SCROLL_SUBTREE: u8 = 1 << 7;
+const SUBTREE_FLAGS: u8 = FLAG_FIXED_SUBTREE | FLAG_STICKY_SUBTREE | FLAG_FIXED_BG_SUBTREE
+    | FLAG_FLOAT_SUBTREE | FLAG_SCROLL_SUBTREE;
 
 /// Precomputed hoisted children of a stacking context in exact z + paint order.
 #[derive(Clone, Debug)]
@@ -46,22 +47,21 @@ pub(crate) struct StackingEntry {
 #[derive(Clone, Debug)]
 pub struct PaintIndex {
     pub(crate) node_count: usize,
-    pub(crate) reparented: HashMap<usize, Vec<usize>>,
+    pub(crate) reparented: FastMap<usize, Vec<usize>>,
     pub(crate) backdrop_descendant: Vec<bool>,
     pub(crate) flags: Vec<u8>,
     pub(crate) own_bounds: Vec<Bounds>,
     pub(crate) subtree_bounds: Vec<Bounds>,
-    pub(crate) child_bvh: HashMap<usize, IntervalBvh>,
-    pub(crate) line_bvh: HashMap<usize, IntervalBvh>,
-    pub(crate) flex_order: HashMap<usize, Vec<usize>>,
-    pub(crate) stacking: HashMap<usize, StackingEntry>,
+    pub(crate) child_bvh: FastMap<usize, IntervalBvh>,
+    pub(crate) line_bvh: FastMap<usize, IntervalBvh>,
+    pub(crate) flex_order: FastMap<usize, Vec<usize>>,
+    pub(crate) stacking: FastMap<usize, StackingEntry>,
     pub has_any_fixed: bool,
     pub has_any_sticky: bool,
     pub has_any_fixed_bg: bool,
     pub has_any_inner_scroll: bool,
-    /// A box paints as a plane of a 3D rendering context: windowed painting and indexed hit
-    /// testing defer to the full walks.
-    pub(crate) has_3d: bool,
+    /// Only planes need a role. A patch can add or remove one without touching other scenes.
+    pub(crate) planes: FastMap<usize, Role3d>,
 }
 
 pub(crate) fn node_clips_overflow(i: usize, n: &PaintNode) -> bool {
@@ -126,7 +126,7 @@ fn text_run_bounds(tree: &PaintableTree, t: &makepad_web_layout::TextFragment) -
 fn inline_box_bounds(n: &PaintNode, rect: Rect) -> Bounds {
     let bs = &n.style.box_style;
     let mut b = Bounds::from_rect(rect);
-    for s in &bs.box_shadow {
+    for s in &bs.paint.box_shadow {
         if !s.inset {
             let reach = s.spread.max(0.0) + s.blur.max(0.0) * 1.5 + 2.0;
             b = b.union(Bounds::from_rect(Rect::new(rect.x + s.offset_x - reach, rect.y + s.offset_y - reach,
@@ -134,7 +134,7 @@ fn inline_box_bounds(n: &PaintNode, rect: Rect) -> Bounds {
         }
     }
     if crate::background::has_outline(&n.style) {
-        b = b.union(Bounds::from_rect(rect).expand((bs.outline_offset + bs.outline_width).max(0.0) + 1.0));
+        b = b.union(Bounds::from_rect(rect).expand((bs.paint.outline_offset + bs.paint.outline_width).max(0.0) + 1.0));
     }
     b
 }
@@ -147,7 +147,7 @@ fn compute_own_bounds(tree: &PaintableTree, i: usize) -> Bounds {
     } else {
         Bounds::EMPTY
     };
-    for s in &bs.box_shadow {
+    for s in &bs.paint.box_shadow {
         if !s.inset {
             let reach = s.spread.max(0.0) + s.blur.max(0.0) * 1.5 + 2.0;
             let sr = Rect::new(
@@ -160,7 +160,7 @@ fn compute_own_bounds(tree: &PaintableTree, i: usize) -> Bounds {
         }
     }
     if crate::background::has_outline(&n.style) {
-        let outset = (bs.outline_offset + bs.outline_width).max(0.0) + 1.0;
+        let outset = (bs.paint.outline_offset + bs.paint.outline_width).max(0.0) + 1.0;
         let or = Rect::new(
             n.border_box.x - outset,
             n.border_box.y - outset,
@@ -169,18 +169,21 @@ fn compute_own_bounds(tree: &PaintableTree, i: usize) -> Bounds {
         );
         b = b.union(Bounds::from_rect(or));
     }
-    if let Some(m) = &n.marker {
+    if let Some(area) = crate::border_image::area(&n.style, n.border_box) {
+        b = b.union(Bounds::from_rect(area));
+    }
+    if let Some(m) = n.marker() {
         b = b.union(text_run_bounds(tree, m));
     }
-    for edge in &n.collapsed_edges {
+    for edge in n.collapsed_edges() {
         b = b.union(Bounds::from_rect(edge.rect).expand(2.0));
     }
-    if let Some((_, rect)) = n.marker_image {
+    if let Some(rect) = n.marker_rect() {
         if rect.width > 0.0 && rect.height > 0.0 {
             b = b.union(Bounds::from_rect(rect));
         }
     }
-    for edge in &n.column_rules {
+    for edge in n.column_rules() {
         b = b.union(Bounds::from_rect(edge.rect).expand(2.0));
     }
     if let Some((_, rect)) = crate::painter::first_line_bg_rect(tree, i) {
@@ -199,29 +202,32 @@ fn compute_own_bounds(tree: &PaintableTree, i: usize) -> Bounds {
     b
 }
 
-/// Conservative containing-block travel box for a `position: sticky` node.
-/// Returns `None` if nested inside another sticky box (conservative fallback).
-fn sticky_travel_containing(tree: &PaintableTree, i: usize) -> Option<Rect> {
-    let n = &tree.nodes[i];
-    let mut parent = n.parent?;
-    // Check for nested sticky ancestors; keep them unbounded conservatively.
-    let mut anc = Some(parent);
-    let mut scrollport = None;
+/// The scroll container a sticky box's parent chain reaches first, and the sticky boxes on
+/// the way there (or to a viewport-fixed box, or the root), innermost first.
+fn sticky_ancestors(tree: &PaintableTree, i: usize) -> (Option<usize>, Vec<usize>) {
+    let mut sticky = Vec::new();
+    let mut anc = tree.nodes[i].parent;
     while let Some(a) = anc {
         let an = &tree.nodes[a];
         let bs = &an.style.box_style;
         if a != 0 && bs.is_scroll_container() {
-            scrollport = Some(a);
-            break;
+            return (Some(a), sticky);
         }
         if is_viewport_fixed(tree, a) {
             break;
         }
         if bs.position == Position::Sticky && an.parent.is_some() {
-            return None;
+            sticky.push(a);
         }
         anc = an.parent;
     }
+    (None, sticky)
+}
+
+/// Conservative containing-block travel box for a `position: sticky` node under `scrollport`.
+fn sticky_travel_containing(tree: &PaintableTree, i: usize, scrollport: Option<usize>) -> Option<Rect> {
+    let n = &tree.nodes[i];
+    let mut parent = n.parent?;
     while (tree.nodes[parent].id.is_none() || tree.nodes[parent].is_ib_wrapper())
         && tree.nodes[parent].content == PaintContent::Box
         && tree.nodes[parent].style.box_style.display == Display::Block
@@ -254,34 +260,40 @@ fn sticky_travel_containing(tree: &PaintableTree, i: usize) -> Option<Rect> {
     }
 }
 
-fn expand_sticky_bounds(tree: &PaintableTree, i: usize, b: Bounds) -> Bounds {
-    let Some(containing) = sticky_travel_containing(tree, i) else {
-        return Bounds::UNBOUNDED;
-    };
-    let box_r = tree.nodes[i].border_box;
-    let dx_lo = (containing.x - box_r.x).min(0.0);
-    let dx_hi = (containing.right() - box_r.right()).max(0.0);
-    let dy_lo = (containing.y - box_r.y).min(0.0);
-    let dy_hi = (containing.bottom() - box_r.bottom()).max(0.0);
-    if b.is_empty() {
-        return Bounds::from_rect(containing);
-    }
-    Bounds { x0: b.x0 + dx_lo, y0: b.y0 + dy_lo, x1: b.x1 + dx_hi, y1: b.y1 + dy_hi }
+/// How far the sticky box `i` can move from its natural position, as the least and greatest
+/// offsets, given the range `carried` of the sticky boxes around it: a box that shares its
+/// containing block with one of them is held in that block shifted back by their offsets.
+fn sticky_travel(tree: &PaintableTree, i: usize, scrollport: Option<usize>, carried: (Point, Point)) -> Option<(Point, Point)> {
+    let containing = sticky_travel_containing(tree, i, scrollport)?;
+    let b = tree.nodes[i].border_box;
+    let lo = Point::new((containing.x - b.x).min(0.0) - carried.1.x, (containing.y - b.y).min(0.0) - carried.1.y);
+    let hi = Point::new((containing.right() - b.right()).max(0.0) - carried.0.x,
+        (containing.bottom() - b.bottom()).max(0.0) - carried.0.y);
+    Some((lo, hi))
 }
 
-fn collect_hoisted(tree: &PaintableTree, i: usize, out: &mut Vec<usize>) {
-    for &c in &tree.nodes[i].children {
-        if tree.nodes[c].stacking_parent.is_some() {
-            continue;
-        }
-        // A sticky inline inside an effect box paints in that box's group.
-        if is_hoisted(tree, c) && !crate::inline_tree::in_effect_group(tree, c) {
-            out.push(c);
-        }
-        if !is_context(tree, c) {
-            collect_hoisted(tree, c, out);
-        }
+fn expand_sticky_bounds(tree: &PaintableTree, i: usize, b: Bounds) -> Bounds {
+    let (scrollport, around) = sticky_ancestors(tree, i);
+    // Outermost first, so each box's range includes those of the boxes around it.
+    let mut carried = (Point::ZERO, Point::ZERO);
+    for &a in around.iter().rev() {
+        let Some((lo, hi)) = sticky_travel(tree, a, scrollport, carried) else { return Bounds::UNBOUNDED };
+        carried = (Point::new(carried.0.x + lo.x, carried.0.y + lo.y), Point::new(carried.1.x + hi.x, carried.1.y + hi.y));
     }
+    let Some((lo, hi)) = sticky_travel(tree, i, scrollport, carried) else { return Bounds::UNBOUNDED };
+    let b = if b.is_empty() { Bounds::from_rect(tree.nodes[i].border_box) } else { b };
+    Bounds { x0: b.x0 + lo.x, y0: b.y0 + lo.y, x1: b.x1 + hi.x, y1: b.y1 + hi.y }
+}
+
+fn collect_hoisted_child(tree: &PaintableTree, c: usize, out: &mut Vec<usize>) {
+    if tree.nodes[c].stacking_parent().is_some() { return; }
+    // A sticky inline inside an effect box paints in that box's group.
+    if is_hoisted(tree, c) && !crate::inline_tree::in_effect_group(tree, c) { out.push(c); }
+    if !is_context(tree, c) { collect_hoisted(tree, c, out); }
+}
+
+pub(crate) fn collect_hoisted(tree: &PaintableTree, i: usize, out: &mut Vec<usize>) {
+    for &c in &tree.nodes[i].children { collect_hoisted_child(tree, c, out); }
 }
 
 /// Bounds of hoisted box `c` as seen by its enclosing stacking context `sc`,
@@ -296,7 +308,7 @@ fn hoisted_bounds_in_sc(tree: &PaintableTree, sc: usize, c: usize, subtree_bound
         if a == sc {
             break;
         }
-        if tree.nodes[cur].stacking_parent == Some(sc) {
+        if tree.nodes[cur].stacking_parent() == Some(sc) {
             break;
         }
         let an = &tree.nodes[a];
@@ -315,13 +327,28 @@ fn hoisted_bounds_in_sc(tree: &PaintableTree, sc: usize, c: usize, subtree_bound
 }
 
 fn compute_subtree_bounds(tree: &PaintableTree, i: usize, own: &[Bounds], subtree: &[Bounds],
-    flags: &[u8], reparented: &HashMap<usize, Vec<usize>>) -> Bounds {
+    flags: &[u8], reparented: &FastMap<usize, Vec<usize>>, planes: &FastMap<usize, Role3d>) -> Bounds {
     let n = &tree.nodes[i];
     let bs = &n.style.box_style;
+    let plane = planes.contains_key(&i);
+    let mut scene = Bounds::EMPTY;
+    let mut include = |local: &mut Bounds, c: usize| {
+        // The child's matrix already includes all the planes back to the scene
+        // root. Only flattened children take this box's projection again.
+        if plane && planes.get(&c).is_some_and(|r| !r.scene_root) {
+            scene = scene.union(subtree[c]);
+        } else {
+            *local = local.union(subtree[c]);
+            // Anonymous wrappers can hold both flat ink and a plane of the scene.
+            if plane && tree.nodes[c].id.is_none() {
+                scene = scene.union(subtree[c]);
+            }
+        }
+    };
     let mut children = Bounds::EMPTY;
     for &c in &n.children {
-        if tree.nodes[c].stacking_parent.is_none() {
-            children = children.union(subtree[c]);
+        if tree.nodes[c].stacking_parent().is_none() {
+            include(&mut children, c);
         }
     }
     if node_clips_overflow(i, n) {
@@ -331,22 +358,38 @@ fn compute_subtree_bounds(tree: &PaintableTree, i: usize, own: &[Bounds], subtre
     let mut b = own[i].union(children);
     if let Some(reps) = reparented.get(&i) {
         for &c in reps {
-            b = b.union(subtree[c]);
+            include(&mut b, c);
         }
     }
     if crate::software::svg_defs_bridge::svg_filter(bs).is_some() {
         // A user-space SVG filter region or flood can paint beyond even an empty box.
         b = Bounds::UNBOUNDED;
-    } else if !bs.filter.is_empty() && !b.is_empty() {
-        b = Bounds::from_rect(filter_bounds(b.to_rect(), &filter_ops(&bs.filter))).expand(1.0);
+    } else if !bs.fx.filter.is_empty() && !b.is_empty() {
+        b = Bounds::from_rect(filter_bounds(b.to_rect(), &filter_ops(&bs.fx.filter))).expand(1.0);
     }
-    if let Some(m) = node_paint_transform(n) {
+    if plane {
+        // A scrolling parent's perspective origin can change between index builds.
+        if makepad_web_layout::transform_3d::context_parent(tree, n).is_some_and(|p| {
+            let parent = &tree.nodes[p].style.box_style;
+            parent.is_scroll_container() && parent.perspective().is_some()
+        }) {
+            return Bounds::UNBOUNDED;
+        }
+        if !b.is_empty() {
+            let m = plane_matrix(tree, i);
+            // Hit testing uses the original matrix, display items its f32 representation.
+            let project = |m| projected_bounds(&m, b.to_rect()).map_or(Bounds::UNBOUNDED, Bounds::from_rect);
+            b = project(m).union(project(m.map(|v| f64::from(v as f32)))).expand(1.0);
+        }
+        b = b.union(scene);
+    } else if let Some(m) = node_paint_transform(n) {
         b = b.map_affine(m);
     }
     if flags[i] & FLAG_STICKY != 0 {
         b = expand_sticky_bounds(tree, i, b);
     }
-    if flags[i] & FLAG_FIXED != 0 { Bounds::UNBOUNDED } else { b }
+    // An anchored box goes wherever its anchor scrolls after the index is built.
+    if flags[i] & FLAG_FIXED != 0 || crate::anchor_scroll::is_anchored(n) { Bounds::UNBOUNDED } else { b }
 }
 
 fn build_line_bvh(tree: &PaintableTree, i: usize, subtree: &[Bounds], flags: &[u8]) -> Option<IntervalBvh> {
@@ -373,7 +416,7 @@ fn build_line_bvh(tree: &PaintableTree, i: usize, subtree: &[Bounds], flags: &[u
 }
 
 fn child_y_range(tree: &PaintableTree, subtree: &[Bounds], flags: &[u8], c: usize) -> (f32, f32) {
-    if tree.nodes[c].stacking_parent.is_some() {
+    if tree.nodes[c].stacking_parent().is_some() {
         (f32::INFINITY, f32::NEG_INFINITY)
     } else if flags[c] & FLAG_FIXED_SUBTREE != 0 {
         (f32::NEG_INFINITY, f32::INFINITY)
@@ -399,7 +442,7 @@ fn bounds_eq(a: Bounds, b: Bounds) -> bool {
             && a.x1.to_bits() == b.x1.to_bits() && a.y1.to_bits() == b.y1.to_bits())
 }
 
-fn replace_bvh(map: &mut HashMap<usize, IntervalBvh>, i: usize, rebuilt: Option<IntervalBvh>) {
+fn replace_bvh(map: &mut FastMap<usize, IntervalBvh>, i: usize, rebuilt: Option<IntervalBvh>) {
     if let Some(bvh) = rebuilt {
         map.insert(i, bvh);
     } else {
@@ -409,14 +452,255 @@ fn replace_bvh(map: &mut HashMap<usize, IntervalBvh>, i: usize, rebuilt: Option<
 
 fn owning_stacking_context(tree: &PaintableTree, mut cur: usize) -> Option<usize> {
     loop {
-        if let Some(sc) = tree.nodes[cur].stacking_parent { return Some(sc); }
+        if let Some(sc) = tree.nodes[cur].stacking_parent() { return Some(sc); }
         let parent = tree.nodes[cur].parent?;
         if is_context(tree, parent) { return Some(parent); }
         cur = parent;
     }
 }
 
+fn node_flags(tree: &PaintableTree, i: usize) -> u8 {
+    let n = &tree.nodes[i];
+    let bs = &n.style.box_style;
+    let mut f = 0u8;
+    if i != 0 && is_viewport_fixed(tree, i) {
+        f |= FLAG_FIXED | FLAG_FIXED_SUBTREE;
+    }
+    if bs.position == Position::Sticky {
+        f |= FLAG_STICKY | FLAG_STICKY_SUBTREE;
+    }
+    if has_fixed_bg(n) {
+        f |= FLAG_FIXED_BG | FLAG_FIXED_BG_SUBTREE;
+    }
+    if is_float(tree, i) {
+        f |= FLAG_FLOAT_SUBTREE;
+    }
+    if i != 0 && bs.is_scroll_container() {
+        f |= FLAG_SCROLL_SUBTREE;
+    }
+    f
+}
+
+fn ordered_items(tree: &PaintableTree, n: &PaintNode) -> Option<Vec<usize>> {
+    if !is_flex_or_grid(n.style.box_style.display)
+        || !n.children.iter().any(|&c| tree.nodes[c].style.box_style.pos.order != 0)
+    { return None; }
+    let mut items: Vec<_> = n.children.iter().copied()
+        .filter(|&c| tree.nodes[c].content != PaintContent::Inline && !is_hoisted(tree, c)).collect();
+    // Hoisted flex items also use order as a z-index tie breaker. Keep
+    // this container represented even when every ordered item is hoisted.
+    items.sort_by_key(|&c| (tree.nodes[c].style.box_style.pos.order, tree.nodes[c].tree_order));
+    Some(items)
+}
+
+fn stacking_entry(tree: &PaintableTree, i: usize, mut hoisted: Vec<usize>, order: &[u32],
+    subtree: &[Bounds], flags: &[u8]) -> StackingEntry {
+    hoisted.sort_by_key(|&c| (stack_key(tree, c), if order.is_empty() { tree.nodes[c].tree_order } else { order[c] }));
+    let split = hoisted.iter().position(|&c| z_of(tree, c) >= 0).unwrap_or(hoisted.len());
+    let hoisted_blends = hoisted
+        .iter()
+        .any(|&c| tree.nodes[c].style.box_style.fx.mix_blend_mode != makepad_web_types::BlendMode::Normal);
+    let mut hoisted_bounds = Vec::with_capacity(hoisted.len());
+    for &c in &hoisted {
+        hoisted_bounds.push(hoisted_bounds_in_sc(tree, i, c, subtree, flags));
+    }
+    let neg_bvh = if split >= BVH_THRESHOLD {
+        let r: Vec<(f32, f32)> = hoisted_bounds[..split].iter().map(|b| (b.y0, b.y1)).collect();
+        IntervalBvh::build(&r)
+    } else {
+        None
+    };
+    let pos_bvh = if hoisted.len() - split >= BVH_THRESHOLD {
+        let r: Vec<(f32, f32)> = hoisted_bounds[split..].iter().map(|b| (b.y0, b.y1)).collect();
+        IntervalBvh::build(&r)
+    } else {
+        None
+    };
+    StackingEntry { hoisted, hoisted_bounds, split, hoisted_blends, neg_bvh, pos_bvh }
+}
+
 impl PaintIndex {
+    /// Regroup the existing z-ordered children after opacity alone created or
+    /// removed stacking contexts. Only the changed boxes and their enclosing
+    /// contexts can gain or lose members. No visual bounds moved.
+    pub fn restack_opacity(&mut self, tree: &PaintableTree, changed: &[usize]) -> bool {
+        if self.node_count != tree.nodes.len() || !self.reparented.is_empty() || !self.planes.is_empty() {
+            return false;
+        }
+        let mut contexts = Vec::new();
+        let mut reordered = Vec::new();
+        for &i in changed {
+            let Some(n) = tree.nodes.get(i) else { return false };
+            if n.content == PaintContent::Inline || n.fragment_count > 1 || n.style.box_style.transform_style_preserve_3d() {
+                return false;
+            }
+            if i == 0 { continue; }
+            let Some(sc) = owning_stacking_context(tree, i) else { return false };
+            contexts.extend([i, sc]);
+            if let Some(p) = n.parent.filter(|p| self.flex_order.contains_key(p)) {
+                reordered.push(p);
+            }
+        }
+        contexts.sort_unstable();
+        contexts.dedup();
+        // A newly nested context can hide an old owner. That owner is
+        // reached from the outermost changed box on the same path.
+        let mut members = changed.to_vec();
+        for sc in &contexts {
+            if let Some(entry) = self.stacking.get(sc) { members.extend_from_slice(&entry.hoisted); }
+        }
+        members.sort_unstable();
+        members.dedup();
+        let mut groups = FastMap::<usize, Vec<usize>>::default();
+        for i in members {
+            if i == 0 || !is_hoisted(tree, i) { continue; }
+            let Some(sc) = owning_stacking_context(tree, i) else { return false };
+            if contexts.binary_search(&sc).is_err() { return false; }
+            groups.entry(sc).or_default().push(i);
+        }
+        reordered.sort_unstable();
+        reordered.dedup();
+        for p in reordered {
+            if let Some(items) = ordered_items(tree, &tree.nodes[p]) { self.flex_order.insert(p, items); }
+        }
+        for sc in contexts { self.stacking.remove(&sc); }
+        let order = if self.flex_order.is_empty() { Vec::new() } else { compute_paint_order(tree) };
+        for (sc, items) in groups {
+            self.stacking.insert(sc, stacking_entry(tree, sc, items, &order, &self.subtree_bounds, &self.flags));
+        }
+        true
+    }
+
+    /// One edit of a parent's children, replacing complete subtrees stored
+    /// at the end of the arena. All slots below `tail` still refer to the
+    /// same boxes. The retained children in `moved` changed coordinates
+    /// only. A link to another stacking parent needs the general build.
+    /// Returns false without modifying the index if that is necessary.
+    pub fn refresh_tail(&mut self, tree: &PaintableTree, parent: usize, tail: usize, moved: &[usize]) -> bool {
+        let len = tree.nodes.len();
+        if parent >= tail || tail > len || tail > self.node_count || !self.reparented.is_empty()
+            || tree.nodes[tail..].iter().any(|n| n.stacking_parent().is_some()
+                || !n.parent.is_some_and(|p| p == parent || p >= tail))
+            || moved.iter().any(|&i| i >= tail || tree.nodes[i].parent != Some(parent))
+        { return false; }
+        let Some(sc) = (if is_context(tree, parent) { Some(parent) } else { owning_stacking_context(tree, parent) })
+            else { return false };
+        let mut shifted = moved.to_vec();
+        let mut at = 0;
+        while at < shifted.len() {
+            shifted.extend_from_slice(&tree.nodes[shifted[at]].children);
+            at += 1;
+        }
+        for i in tail..self.node_count {
+            self.line_bvh.remove(&i);
+            self.child_bvh.remove(&i);
+            self.flex_order.remove(&i);
+            self.stacking.remove(&i);
+            self.planes.remove(&i);
+        }
+        self.node_count = len;
+        self.own_bounds.resize(len, Bounds::EMPTY);
+        self.subtree_bounds.resize(len, Bounds::EMPTY);
+        self.backdrop_descendant.resize(len, false);
+        self.flags.resize(len, 0);
+        let mut ranges = Vec::new();
+        let path = std::iter::successors(Some(parent), |&i| tree.nodes[i].parent);
+        // A taller containing block can extend a stationary sticky
+        // sibling's travel. Follow just the paths to those boxes.
+        let mut sticky = Vec::new();
+        if self.has_any_sticky {
+            let mut branch = None;
+            for i in path.clone() {
+                sticky.extend(tree.nodes[i].children.iter().copied()
+                    .filter(|&c| c < tail && Some(c) != branch && self.flags[c] & FLAG_STICKY_SUBTREE != 0));
+                branch = Some(i);
+            }
+            let mut at = 0;
+            while at < sticky.len() {
+                sticky.extend(tree.nodes[sticky[at]].children.iter().copied()
+                    .filter(|&c| self.flags[c] & FLAG_STICKY_SUBTREE != 0));
+                at += 1;
+            }
+        }
+        let mut dirty_hoisted = Vec::new();
+        for i in (tail..len).rev().chain(shifted.into_iter().rev()).chain(sticky.into_iter().rev()).chain(path) {
+            let n = &tree.nodes[i];
+            if i >= tail {
+                let r = role(tree, i);
+                if r.plane && !std::iter::successors(n.parent, |&p| tree.nodes[p].parent)
+                    .any(|p| crate::skips_node_contents(&tree.nodes[p]))
+                { self.planes.insert(i, r); }
+            } else if is_hoisted(tree, i) {
+                dirty_hoisted.push(i);
+            }
+            if i >= tail || i == parent {
+                self.flex_order.remove(&i);
+                if let Some(items) = ordered_items(tree, n) { self.flex_order.insert(i, items); }
+            }
+            if i >= tail || i <= parent {
+                let mut flags = node_flags(tree, i);
+                let mut backdrop = false;
+                for &c in &n.children {
+                    flags |= self.flags[c] & SUBTREE_FLAGS;
+                    backdrop |= self.backdrop_descendant[c] || crate::software::svg_defs_bridge::has_backdrop_filter(&tree.nodes[c].style.box_style);
+                }
+                self.flags[i] = flags;
+                self.backdrop_descendant[i] = backdrop;
+            }
+            self.own_bounds[i] = compute_own_bounds(tree, i);
+            self.subtree_bounds[i] = compute_subtree_bounds(tree, i, &self.own_bounds, &self.subtree_bounds,
+                &self.flags, &self.reparented, &self.planes);
+            replace_bvh(&mut self.line_bvh, i, build_line_bvh(tree, i, &self.subtree_bounds, &self.flags));
+            let bvh = build_child_bvh(tree, i, &self.subtree_bounds, &self.flags, &mut ranges);
+            replace_bvh(&mut self.child_bvh, i, bvh);
+        }
+        // Only the enclosing context gains or loses hoisted entries.
+        // Others keep their members, including contexts in shifted rows.
+        let order = if self.flex_order.is_empty() { Vec::new() } else { compute_paint_order(tree) };
+        let mut roots = self.stacking.remove(&sc).map_or_else(Vec::new, |s| s.hoisted);
+        roots.retain(|&c| c < tail);
+        for &c in &tree.nodes[parent].children {
+            if c >= tail { collect_hoisted_child(tree, c, &mut roots); }
+        }
+        self.refresh_hoisted(tree, dirty_hoisted);
+        if !roots.is_empty() {
+            self.stacking.insert(sc, stacking_entry(tree, sc, roots, &order, &self.subtree_bounds, &self.flags));
+        }
+        for i in tail..len {
+            if !is_context(tree, i) { continue; }
+            let mut hoisted = Vec::new();
+            collect_hoisted(tree, i, &mut hoisted);
+            if !hoisted.is_empty() {
+                self.stacking.insert(i, stacking_entry(tree, i, hoisted, &order, &self.subtree_bounds, &self.flags));
+            }
+        }
+        self.root_flags(tree);
+        true
+    }
+
+    fn root_flags(&mut self, tree: &PaintableTree) {
+        let flags = self.flags[0];
+        self.has_any_fixed = flags & FLAG_FIXED_SUBTREE != 0;
+        self.has_any_sticky = flags & FLAG_STICKY_SUBTREE != 0;
+        self.has_any_fixed_bg = flags & FLAG_FIXED_BG_SUBTREE != 0
+            || tree.canvas_background_node.is_some_and(|src| has_fixed_bg(&tree.nodes[src]));
+        self.has_any_inner_scroll = flags & FLAG_SCROLL_SUBTREE != 0;
+    }
+
+    /// A transform patch can add or remove a projective plane.
+    fn refresh_planes(&mut self, tree: &PaintableTree, sub: &[usize]) {
+        for &i in sub {
+            let role = role(tree, i);
+            if role.plane && !std::iter::successors(tree.nodes[i].parent, |&p| tree.nodes[p].parent)
+                .any(|p| crate::skips_node_contents(&tree.nodes[p]))
+            {
+                self.planes.insert(i, role);
+            } else {
+                self.planes.remove(&i);
+            }
+        }
+    }
+
     /// Incrementally updates `own_bounds`, `subtree_bounds`, `child_bvh`, `line_bvh`,
     /// and `stacking` bounds/BVHs for `root`, its descendants, and touched ancestors
     /// up to the first ancestor whose `subtree_bounds` is unchanged (or document root).
@@ -450,16 +734,17 @@ impl PaintIndex {
         }
         // Match build's reverse index order, including reparented out-of-flow children.
         sub.sort_unstable_by(|a, b| b.cmp(a));
+        self.refresh_planes(tree, &sub);
         let mut dirty_hoisted = Vec::new();
         let mut ranges = Vec::new();
         for i in sub {
             self.own_bounds[i] = compute_own_bounds(tree, i);
             self.subtree_bounds[i] = compute_subtree_bounds(tree, i, &self.own_bounds, &self.subtree_bounds,
-                &self.flags, &self.reparented);
+                &self.flags, &self.reparented, &self.planes);
             replace_bvh(&mut self.line_bvh, i, build_line_bvh(tree, i, &self.subtree_bounds, &self.flags));
             let child_bvh = build_child_bvh(tree, i, &self.subtree_bounds, &self.flags, &mut ranges);
             replace_bvh(&mut self.child_bvh, i, child_bvh);
-            if is_hoisted(tree, i) || tree.nodes[i].stacking_parent.is_some() {
+            if is_hoisted(tree, i) || tree.nodes[i].stacking_parent().is_some() {
                 dirty_hoisted.push(i);
             }
         }
@@ -467,28 +752,32 @@ impl PaintIndex {
         let mut first_parent_inline = tree.nodes[root].content == PaintContent::Inline;
         if first_parent_inline || !bounds_eq(old_root_sb, self.subtree_bounds[root]) {
             let mut prev = root;
-            while let Some(i) = tree.nodes[prev].stacking_parent.or(tree.nodes[prev].parent) {
+            while let Some(i) = tree.nodes[prev].stacking_parent().or(tree.nodes[prev].parent) {
                 if first_parent_inline {
                     self.own_bounds[i] = compute_own_bounds(tree, i);
                     first_parent_inline = false;
                 }
-                if tree.nodes[prev].stacking_parent.is_none() {
+                if tree.nodes[prev].stacking_parent().is_none() {
                     self.update_child_range(tree, i, prev);
                 }
                 // A child or atomic line can move inside the same parent bounds.
                 replace_bvh(&mut self.line_bvh, i, build_line_bvh(tree, i, &self.subtree_bounds, &self.flags));
                 let new_sb = compute_subtree_bounds(tree, i, &self.own_bounds, &self.subtree_bounds,
-                    &self.flags, &self.reparented);
+                    &self.flags, &self.reparented, &self.planes);
                 if bounds_eq(self.subtree_bounds[i], new_sb) {
                     break;
                 }
                 self.subtree_bounds[i] = new_sb;
-                if is_hoisted(tree, i) || tree.nodes[i].stacking_parent.is_some() {
+                if is_hoisted(tree, i) || tree.nodes[i].stacking_parent().is_some() {
                     dirty_hoisted.push(i);
                 }
                 prev = i;
             }
         }
+        self.refresh_hoisted(tree, dirty_hoisted);
+    }
+
+    fn refresh_hoisted(&mut self, tree: &PaintableTree, mut dirty_hoisted: Vec<usize>) {
         dirty_hoisted.sort_unstable();
         dirty_hoisted.dedup();
         let mut dirty_scs: Vec<_> = dirty_hoisted.iter().filter_map(|&h| owning_stacking_context(tree, h)).collect();
@@ -535,57 +824,51 @@ impl PaintIndex {
         if len == 0 {
             return Self {
                 node_count: 0,
-                reparented: HashMap::new(),
+                reparented: FastMap::default(),
                 backdrop_descendant: Vec::new(),
                 flags: Vec::new(),
                 own_bounds: Vec::new(),
                 subtree_bounds: Vec::new(),
-                child_bvh: HashMap::new(),
-                line_bvh: HashMap::new(),
-                flex_order: HashMap::new(),
-                stacking: HashMap::new(),
+                child_bvh: FastMap::default(),
+                line_bvh: FastMap::default(),
+                flex_order: FastMap::default(),
+                stacking: FastMap::default(),
                 has_any_fixed: false,
                 has_any_sticky: false,
                 has_any_fixed_bg: false,
                 has_any_inner_scroll: false,
-                has_3d: false,
+                planes: FastMap::default(),
             };
         }
 
-        let paint_order = compute_paint_order(tree);
-        let mut reparented = HashMap::<usize, Vec<usize>>::new();
+        let mut reparented = FastMap::<usize, Vec<usize>>::default();
         let mut backdrop_descendant = vec![false; len];
         let mut flags = vec![0u8; len];
         let mut own_bounds = vec![Bounds::EMPTY; len];
         let mut subtree_bounds = vec![Bounds::EMPTY; len];
 
+        let mut planes = FastMap::default();
+        let mut has_order = false;
+        let mut skipped = vec![false; len];
         for (i, n) in tree.nodes.iter().enumerate() {
-            if let Some(sc) = n.stacking_parent {
+            has_order |= n.style.box_style.pos.order != 0;
+            if n.parent.is_some_and(|p| skipped[p] || crate::skips_node_contents(&tree.nodes[p])) {
+                skipped[i] = true;
+            } else {
+                let role = role(tree, i);
+                if role.plane {
+                    planes.insert(i, role);
+                }
+            }
+            if let Some(sc) = n.stacking_parent() {
                 reparented.entry(sc).or_default().push(i);
             }
-            let bs = &n.style.box_style;
-            let mut f = 0u8;
-            if i != 0 && is_viewport_fixed(tree, i) {
-                f |= FLAG_FIXED | FLAG_FIXED_SUBTREE;
-            }
-            if bs.position == Position::Sticky {
-                f |= FLAG_STICKY | FLAG_STICKY_SUBTREE;
-            }
-            if has_fixed_bg(n) {
-                f |= FLAG_FIXED_BG | FLAG_FIXED_BG_SUBTREE;
-            }
-            if is_float(tree, i) {
-                f |= FLAG_FLOAT_SUBTREE;
-            }
-            if i != 0 && bs.is_scroll_container() {
-                f |= FLAG_SCROLL_SUBTREE;
-            }
-            flags[i] = f;
+            flags[i] = node_flags(tree, i);
             own_bounds[i] = compute_own_bounds(tree, i);
         }
 
         // Single reverse pre-order pass: backdrop flags + subtree visual bounds + subtree flags.
-        let mut line_bvh = HashMap::new();
+        let mut line_bvh = FastMap::default();
         for i in (0..len).rev() {
             let n = &tree.nodes[i];
             let bs = &n.style.box_style;
@@ -593,45 +876,34 @@ impl PaintIndex {
                 if let Some(p) = n.parent {
                     backdrop_descendant[p] = true;
                 }
-                if let Some(sc) = n.stacking_parent {
+                if let Some(sc) = n.stacking_parent() {
                     backdrop_descendant[sc] = true;
                 }
             }
 
-            let descendants = n.children.iter().copied().filter(|&c| tree.nodes[c].stacking_parent.is_none())
+            let descendants = n.children.iter().copied().filter(|&c| tree.nodes[c].stacking_parent().is_none())
                 .chain(reparented.get(&i).into_iter().flatten().copied());
             for c in descendants {
-                flags[i] |= flags[c] & (FLAG_FIXED_SUBTREE | FLAG_STICKY_SUBTREE | FLAG_FIXED_BG_SUBTREE
-                    | FLAG_FLOAT_SUBTREE | FLAG_SCROLL_SUBTREE);
+                flags[i] |= flags[c] & SUBTREE_FLAGS;
             }
-            subtree_bounds[i] = compute_subtree_bounds(tree, i, &own_bounds, &subtree_bounds, &flags, &reparented);
+            subtree_bounds[i] = compute_subtree_bounds(tree, i, &own_bounds, &subtree_bounds, &flags, &reparented, &planes);
             if let Some(bvh) = build_line_bvh(tree, i, &subtree_bounds, &flags) {
                 line_bvh.insert(i, bvh);
             }
         }
 
         // Build child BVHs, flex order lists, and per-stacking-context sorted hoisted lists + BVHs.
-        let mut child_bvh = HashMap::new();
-        let mut flex_order = HashMap::new();
-        let mut stacking = HashMap::new();
+        let paint_order = if has_order { compute_paint_order(tree) } else { Vec::new() };
+        let mut child_bvh = FastMap::default();
+        let mut flex_order = FastMap::default();
+        let mut stacking = FastMap::default();
         let mut ranges = Vec::new();
         for i in 0..len {
             let n = &tree.nodes[i];
             if let Some(bvh) = build_child_bvh(tree, i, &subtree_bounds, &flags, &mut ranges) {
                 child_bvh.insert(i, bvh);
             }
-            if is_flex_or_grid(n.style.box_style.display) {
-                let mut items: Vec<usize> = n
-                    .children
-                    .iter()
-                    .copied()
-                    .filter(|&c| tree.nodes[c].content != PaintContent::Inline && !is_hoisted(tree, c))
-                    .collect();
-                if items.iter().any(|&c| tree.nodes[c].style.box_style.order != 0) {
-                    items.sort_by_key(|&c| (tree.nodes[c].style.box_style.order, tree.nodes[c].tree_order));
-                    flex_order.insert(i, items);
-                }
-            }
+            if let Some(items) = ordered_items(tree, n) { flex_order.insert(i, items); }
             // An inline holding reparented boxes paints them in its group, as the full walk's
             // `inline_hoisted` does: only those boxes and theirs, never the enclosing context's.
             let context = is_context(tree, i);
@@ -649,36 +921,12 @@ impl PaintIndex {
                     }
                 }
                 if !hoisted.is_empty() {
-                    hoisted.sort_by_key(|&c| (z_of(tree, c), paint_order[c]));
-                    let split = hoisted.iter().position(|&c| z_of(tree, c) >= 0).unwrap_or(hoisted.len());
-                    let hoisted_blends = hoisted
-                        .iter()
-                        .any(|&c| tree.nodes[c].style.box_style.mix_blend_mode != makepad_web_types::BlendMode::Normal);
-                    let mut hoisted_bounds = Vec::with_capacity(hoisted.len());
-                    for &c in &hoisted {
-                        hoisted_bounds.push(hoisted_bounds_in_sc(tree, i, c, &subtree_bounds, &flags));
-                    }
-                    let neg_bvh = if split >= BVH_THRESHOLD {
-                        let r: Vec<(f32, f32)> = hoisted_bounds[..split].iter().map(|b| (b.y0, b.y1)).collect();
-                        IntervalBvh::build(&r)
-                    } else {
-                        None
-                    };
-                    let pos_bvh = if hoisted.len() - split >= BVH_THRESHOLD {
-                        let r: Vec<(f32, f32)> = hoisted_bounds[split..].iter().map(|b| (b.y0, b.y1)).collect();
-                        IntervalBvh::build(&r)
-                    } else {
-                        None
-                    };
-                    stacking.insert(i, StackingEntry { hoisted, hoisted_bounds, split, hoisted_blends, neg_bvh, pos_bvh });
+                    stacking.insert(i, stacking_entry(tree, i, hoisted, &paint_order, &subtree_bounds, &flags));
                 }
             }
         }
 
-        let root_flags = flags[0];
-        let has_any_fixed_bg = (root_flags & FLAG_FIXED_BG_SUBTREE) != 0
-            || tree.canvas_background_node.is_some_and(|src| has_fixed_bg(&tree.nodes[src]));
-        Self {
+        let mut index = Self {
             node_count: len,
             reparented,
             backdrop_descendant,
@@ -689,12 +937,80 @@ impl PaintIndex {
             line_bvh,
             flex_order,
             stacking,
-            has_any_fixed: (root_flags & FLAG_FIXED_SUBTREE) != 0,
-            has_any_sticky: (root_flags & FLAG_STICKY_SUBTREE) != 0,
-            has_any_fixed_bg,
-            has_any_inner_scroll: (root_flags & FLAG_SCROLL_SUBTREE) != 0,
-            has_3d: (0..len).any(|i| crate::software::transform_3d::role(tree, i).plane),
+            has_any_fixed: false,
+            has_any_sticky: false,
+            has_any_fixed_bg: false,
+            has_any_inner_scroll: false,
+            planes,
+        };
+        index.root_flags(tree);
+        index
+    }
+
+    pub(crate) fn plane_role(&self, i: usize) -> Role3d {
+        self.planes.get(&i).copied().unwrap_or_default()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn has_3d(&self) -> bool {
+        !self.planes.is_empty()
+    }
+
+    /// Whether box `i` and everything painted with it leave the pixels inside `window` (document
+    /// coordinates, as [`crate::WindowedDisplayList::window_rect`]) as they are: an ancestor-or-self
+    /// paints at opacity 0, its subtree's bounds, carried through every ancestor's filter and
+    /// transform, miss the window, or every box it paints is `visibility: hidden`. The bounds
+    /// cannot tell when a fixed or sticky box moves them with the scroll, an inner scroller above
+    /// it is scrolled, or an ancestor is a 3D plane; nor can they for an inline box, whose text lines
+    /// and paint group (`inline_parent_id`) its subtree does not hold. O(depth), plus the subtree
+    /// when it meets the window.
+    pub fn paints_nothing_in(&self, tree: &PaintableTree, i: usize, window: Rect) -> bool {
+        if self.node_count != tree.nodes.len() || i == 0 || i >= tree.nodes.len()
+            || tree.nodes[i].content == PaintContent::Inline
+        {
+            return false;
         }
+        let mut b = self.subtree_bounds[i];
+        let mut placed = self.flags[i] & (FLAG_FIXED_SUBTREE | FLAG_STICKY_SUBTREE) == 0;
+        let mut cur = i;
+        loop {
+            let n = &tree.nodes[cur];
+            if n.style.box_style.fx.opacity <= 0.0 {
+                return true;
+            }
+            let Some(p) = n.parent else { break };
+            let (pn, bs) = (&tree.nodes[p], &tree.nodes[p].style.box_style);
+            placed &= self.flags[p] & (FLAG_FIXED | FLAG_STICKY) == 0 && (p == 0 || pn.scroll_offset == Point::ZERO)
+                && !self.planes.contains_key(&p) && crate::software::svg_defs_bridge::svg_filter(bs).is_none();
+            if placed {
+                if !bs.fx.filter.is_empty() && !b.is_empty() {
+                    b = Bounds::from_rect(filter_bounds(b.to_rect(), &filter_ops(&bs.fx.filter))).expand(1.0);
+                }
+                if let Some(m) = node_paint_transform(pn) {
+                    b = b.map_affine(m);
+                }
+            }
+            cur = p;
+        }
+        (placed && b.intersect(Bounds::from_rect(window)).is_empty()) || self.paints_hidden(tree, i)
+    }
+
+    /// True when every box painted with `i` is `visibility: hidden` or `collapse` and draws no
+    /// filter, scrollbar or inline SVG (where a visible descendant or a flood still paints).
+    fn paints_hidden(&self, tree: &PaintableTree, i: usize) -> bool {
+        let mut stack = vec![i];
+        while let Some(c) = stack.pop() {
+            let n = &tree.nodes[c];
+            let bs = &n.style.box_style;
+            if n.style.inherited.visibility == Visibility::Visible || crate::software::svg_defs_bridge::has_filter(bs)
+                || crate::software::svg_defs_bridge::has_backdrop_filter(bs)
+                || bs.is_scroll_container() || matches!(n.content, PaintContent::Svg(_))
+            {
+                return false;
+            }
+            stack.extend(n.children.iter().chain(self.reparented.get(&c).into_iter().flatten()));
+        }
+        true
     }
 }
 

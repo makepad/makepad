@@ -2,7 +2,7 @@
 //! CSS Values 4/5 specified-value calculation tree simplification and canonical
 //! serialization (`calc()`, `min()`, `max()`, `clamp()`, trig/exp/step/sign/progress).
 
-use crate::calc::{angle_degrees_f64, is_math_function, resolution_dppx_f64, time_seconds_f64, RoundStrategy};
+use crate::calc::{angle_degrees_f64, is_math_function, resolution_dppx_f64, time_seconds_f64, MathFn, RoundStrategy};
 pub(crate) use crate::calc_simplify::Parser;
 use crate::calc_simplify::simplify_sum;
 
@@ -13,20 +13,35 @@ pub(crate) use calc_size_ser::{
     weighted_size_sum,
 };
 
-pub(crate) const MAX_DEPTH: usize = 32;
-
-#[derive(Clone, Debug, PartialEq)]
-pub(crate) enum UnitKey {
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum UnitKey<'a> {
     Num,
     Pct,
-    Dim(String),
+    Dim(&'a str),
 }
 
-impl UnitKey {
-    pub(crate) fn is_absolute(&self) -> bool {
-        matches!(self, Self::Num)
-            || matches!(self, Self::Dim(u) if matches!(u.as_str(), "px" | "deg" | "s" | "dppx"))
+impl UnitKey<'_> {
+    pub(crate) fn is_absolute(self) -> bool {
+        matches!(self, Self::Num | Self::Dim("px" | "deg" | "s" | "dppx"))
     }
+}
+
+/// An unresolved function retains the argument vector the parser already built.
+#[derive(Clone, Debug)]
+pub(crate) enum Call {
+    Min,
+    Max,
+    Clamp,
+    Round(RoundStrategy),
+    Mod,
+    Rem,
+    Hypot,
+    Abs,
+    Sign,
+    Progress(bool),
+    Scalar(MathFn),
+    /// Canonical sharing key, empty when omitted.
+    Random(String),
 }
 
 #[derive(Clone, Debug)]
@@ -38,42 +53,37 @@ pub(crate) enum SpecNode {
     Product(Vec<SpecNode>),
     Neg(Box<SpecNode>),
     Invert(Box<SpecNode>),
-    Min(Vec<SpecNode>),
-    Max(Vec<SpecNode>),
-    Clamp(Option<Box<SpecNode>>, Box<SpecNode>, Option<Box<SpecNode>>),
-    Round(RoundStrategy, Box<SpecNode>, Option<Box<SpecNode>>),
-    Mod(Box<SpecNode>, Box<SpecNode>),
-    Rem(Box<SpecNode>, Box<SpecNode>),
-    Hypot(Vec<SpecNode>),
-    Abs(Box<SpecNode>),
-    Sign(Box<SpecNode>),
-    Progress(bool, Box<SpecNode>, Box<SpecNode>, Box<SpecNode>),
-    Math1(&'static str, Box<SpecNode>),
-    Math2(&'static str, Box<SpecNode>, Box<SpecNode>),
+    Call(Call, Vec<SpecNode>),
     SiblingIndex,
+    RangeIndex,
     SiblingCount,
-    /// `random(<key>, min, max, step?)`; the key is its canonical text, `""` when omitted.
-    Random(String, Vec<SpecNode>),
     /// `calc-mix(<value> <weight>?#)`, kept when a value or weight resolves later.
     CalcMix(Vec<(SpecNode, Option<SpecNode>)>),
     Ident(String),
+    /// A valid `anchor()` or `anchor-size()` call, as its canonical text.
+    Anchor(String),
 }
 
 impl SpecNode {
-    pub(crate) fn as_scalar(&self) -> Option<(f64, UnitKey)> {
+    pub(crate) fn as_scalar(&self) -> Option<(f64, UnitKey<'_>)> {
         match self {
             Self::Num(v) => Some((*v, UnitKey::Num)),
             Self::Pct(v) => Some((*v, UnitKey::Pct)),
-            Self::Dim(v, u) => Some((*v, UnitKey::Dim(u.clone()))),
+            Self::Dim(v, u) => Some((*v, UnitKey::Dim(u))),
             _ => None,
         }
     }
 
-    pub(crate) fn from_scalar(v: f64, u: UnitKey) -> Self {
+    pub(crate) fn scalar_in(&self, unit: UnitKey<'_>) -> Option<f64> {
+        let (value, actual) = self.as_scalar()?;
+        (actual == unit).then_some(value)
+    }
+
+    pub(crate) fn from_scalar(v: f64, u: UnitKey<'_>) -> Self {
         match u {
             UnitKey::Num => Self::Num(v),
             UnitKey::Pct => Self::Pct(v),
-            UnitKey::Dim(s) => Self::Dim(v, s),
+            UnitKey::Dim(s) => Self::Dim(v, s.to_owned()),
         }
     }
 
@@ -81,23 +91,11 @@ impl SpecNode {
     /// An unresolved `pow()`, `sqrt()`, `exp()`, `log()` or trigonometric function keeps
     /// its `calc()` wrapper.
     pub(crate) fn is_math_fn_root(&self) -> bool {
-        matches!(
-            self,
-            Self::Min(_)
-                | Self::Max(_)
-                | Self::Clamp(..)
-                | Self::Round(..)
-                | Self::Mod(..)
-                | Self::Rem(..)
-                | Self::Hypot(_)
-                | Self::Abs(_)
-                | Self::Sign(_)
-                | Self::Progress(..)
-                | Self::SiblingIndex
-                | Self::SiblingCount
-                | Self::Random(..)
-                | Self::CalcMix(_)
-        )
+        match self {
+            Self::Call(call, _) => !matches!(call, Call::Scalar(_)),
+            Self::SiblingIndex | Self::RangeIndex | Self::SiblingCount | Self::CalcMix(_) | Self::Anchor(_) => true,
+            _ => false,
+        }
     }
 
     pub(crate) fn sort_key(&self) -> (u8, &str) {
@@ -128,17 +126,8 @@ impl SpecNode {
 }
 
 pub(crate) fn canonical_dim(value: f64, unit: &str) -> Option<(f64, String)> {
-    let u = unit.to_ascii_lowercase();
-    if let Some(px) = match u.as_str() {
-        "px" => Some(value),
-        "in" => Some(value * 96.0),
-        "cm" => Some(value * 96.0 / 2.54),
-        "mm" => Some(value * 96.0 / 25.4),
-        "q" => Some(value * 96.0 / 101.6),
-        "pt" => Some(value * 96.0 / 72.0),
-        "pc" => Some(value * 16.0),
-        _ => None,
-    } {
+    let u = crate::values::lowercase(unit);
+    if let Some(px) = crate::values::absolute_px(value, &u) {
         return Some((px, "px".to_owned()));
     }
     if let Some(deg) = angle_degrees_f64(value, &u) {
@@ -150,47 +139,18 @@ pub(crate) fn canonical_dim(value: f64, unit: &str) -> Option<(f64, String)> {
     if let Some(dppx) = resolution_dppx_f64(value, &u) {
         return Some((dppx, "dppx".to_owned()));
     }
-    if u == "fr" {
-        return Some((value, "fr".to_owned()));
-    }
-    const REL: &[&str] = &[
-        "em", "ex", "cap", "ch", "ic", "rem", "rex", "rcap", "rch", "ric", "lh", "rlh",
-        "vw", "vh", "vi", "vb", "vmin", "vmax",
-        "svw", "svh", "svi", "svb", "svmin", "svmax",
-        "lvw", "lvh", "lvi", "lvb", "lvmin", "lvmax",
-        "dvw", "dvh", "dvi", "dvb", "dvmin", "dvmax",
-        "cqw", "cqh", "cqi", "cqb", "cqmin", "cqmax",
-    ];
-    REL.contains(&u.as_str()).then_some((value, u))
+    (u == "fr" || crate::values::RelativeUnit::parse(&u).is_some()).then(|| (value, u.into_owned()))
 }
 
 pub(crate) fn fmt_num(v: f64) -> String {
-    if v.is_nan() {
-        return "NaN".to_owned();
-    }
-    if v == f64::INFINITY {
-        return "infinity".to_owned();
-    }
-    if v == f64::NEG_INFINITY {
-        return "-infinity".to_owned();
-    }
-    if v == 0.0 {
-        return "0".to_owned();
-    }
     let abs = v.abs();
     if abs >= 1e-6 && abs < 1e6 {
         let exp = abs.log10().floor() as i32;
         let factor = 10f64.powi(5 - exp);
         let rounded = (v * factor).round() / factor;
-        let r = rounded as f32;
-        return if r == 0.0 { "0".to_owned() } else { format!("{r}") };
+        return crate::cssom_specified::fmt_f32(rounded as f32);
     }
-    let vf = v as f32;
-    if vf.is_finite() && (abs >= 1e-6 && abs <= 1e15) {
-        if vf == 0.0 { "0".to_owned() } else { format!("{vf}") }
-    } else {
-        format!("{v}")
-    }
+    crate::cssom_specified::fmt_f64(v)
 }
 
 fn fmt_node(node: &SpecNode, out: &mut String, in_sum: bool, in_product: bool) {
@@ -274,78 +234,30 @@ fn fmt_node(node: &SpecNode, out: &mut String, in_sum: bool, in_product: bool) {
             fmt_node(inner, out, false, true);
             out.push(')');
         }
-        SpecNode::Min(args) | SpecNode::Max(args) | SpecNode::Hypot(args) => {
-            out.push_str(match node { SpecNode::Min(_) => "min(", SpecNode::Max(_) => "max(", _ => "hypot(" });
-            for (i, a) in args.iter().enumerate() {
-                if i > 0 { out.push_str(", "); }
-                fmt_node(a, out, false, false);
-            }
-            out.push(')');
-        }
-        SpecNode::Clamp(lo, mid, hi) => {
-            out.push_str("clamp(");
-            match lo { Some(n) => fmt_node(n, out, false, false), None => out.push_str("none") }
-            out.push_str(", ");
-            fmt_node(mid, out, false, false);
-            out.push_str(", ");
-            match hi { Some(n) => fmt_node(n, out, false, false), None => out.push_str("none") }
-            out.push(')');
-        }
-        SpecNode::Round(strategy, a, b) => {
-            out.push_str("round(");
-            match strategy {
-                RoundStrategy::Nearest => {}
-                RoundStrategy::Up => out.push_str("up, "),
-                RoundStrategy::Down => out.push_str("down, "),
-                RoundStrategy::ToZero => out.push_str("to-zero, "),
-            }
-            fmt_node(a, out, false, false);
-            if let Some(step) = b {
-                out.push_str(", ");
-                fmt_node(step, out, false, false);
-            }
-            out.push(')');
-        }
-        SpecNode::Mod(a, b) | SpecNode::Rem(a, b) => {
-            out.push_str(if matches!(node, SpecNode::Mod(..)) { "mod(" } else { "rem(" });
-            fmt_node(a, out, false, false);
-            out.push_str(", ");
-            fmt_node(b, out, false, false);
-            out.push(')');
-        }
-        SpecNode::Abs(a) | SpecNode::Sign(a) => {
-            out.push_str(if matches!(node, SpecNode::Abs(_)) { "abs(" } else { "sign(" });
-            fmt_node(a, out, false, false);
-            out.push(')');
-        }
-        SpecNode::Progress(clamp, v, f, t) => {
-            out.push_str(if *clamp { "progress(" } else { "progress(no-clamp " });
-            fmt_node(v, out, false, false);
-            out.push_str(", ");
-            fmt_node(f, out, false, false);
-            out.push_str(", ");
-            fmt_node(t, out, false, false);
-            out.push(')');
-        }
-        SpecNode::Math1(name, a) => {
-            out.push_str(name);
-            out.push('(');
-            fmt_node(a, out, false, false);
-            out.push(')');
-        }
-        SpecNode::Math2(name, a, b) => {
-            out.push_str(name);
-            out.push('(');
-            fmt_node(a, out, false, false);
-            out.push_str(", ");
-            fmt_node(b, out, false, false);
-            out.push(')');
-        }
-        SpecNode::Random(key, args) => {
-            out.push_str("random(");
-            if !key.is_empty() {
-                out.push_str(key);
-                out.push_str(", ");
+        SpecNode::Call(call, args) => {
+            out.push_str(match call {
+                Call::Min => "min(",
+                Call::Max => "max(",
+                Call::Hypot => "hypot(",
+                Call::Clamp => "clamp(",
+                Call::Round(RoundStrategy::Nearest) => "round(",
+                Call::Round(RoundStrategy::Up) => "round(up, ",
+                Call::Round(RoundStrategy::Down) => "round(down, ",
+                Call::Round(RoundStrategy::ToZero) => "round(to-zero, ",
+                Call::Mod => "mod(",
+                Call::Rem => "rem(",
+                Call::Abs => "abs(",
+                Call::Sign => "sign(",
+                Call::Progress(true) => "progress(",
+                Call::Progress(false) => "progress(no-clamp ",
+                Call::Scalar(f) => f.prefix(),
+                Call::Random(_) => "random(",
+            });
+            if let Call::Random(key) = call {
+                if !key.is_empty() {
+                    out.push_str(key);
+                    out.push_str(", ");
+                }
             }
             for (i, a) in args.iter().enumerate() {
                 if i > 0 { out.push_str(", "); }
@@ -373,8 +285,9 @@ fn fmt_node(node: &SpecNode, out: &mut String, in_sum: bool, in_product: bool) {
             }
             out.push(')');
         }
+        SpecNode::RangeIndex => out.push_str("range-index()"),
         SpecNode::SiblingIndex => out.push_str("sibling-index()"),
         SpecNode::SiblingCount => out.push_str("sibling-count()"),
-        SpecNode::Ident(s) => out.push_str(s),
+        SpecNode::Ident(s) | SpecNode::Anchor(s) => out.push_str(s),
     }
 }

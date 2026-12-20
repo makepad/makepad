@@ -1,18 +1,15 @@
 //! Atomic DOM tree replacement and transient-observer-aware detachment helpers
 //! per WHATWG DOM §4.2.3 & §4.3.2.
 use crate::custom_elements_js::{inserted, removing};
-use crate::dom_bindings::{check_insert_depth, validate_insert};
+use crate::dom_bindings::{check_insert_depth, validate_change};
 use crate::js_host::WebHost;
 use makepad_js::error::JsResult;
 use makepad_js::vm::Vm;
-use makepad_web_dom::{NodeData, NodeId};
+use makepad_web_dom::{ChildChange, NodeId};
 
 fn clear_focus_in(h: &mut WebHost, subtree: NodeId) {
     if h.input.focus.is_some_and(|f| h.page.dom.contains(subtree, f)) {
-        if let Some(old) = h.input.focus.take() {
-            crate::hover_fast::clear_focus_pseudo(h, old);
-            h.dirty.style = true;
-        }
+        crate::hover_fast::clear_focus(h);
     }
 }
 
@@ -26,63 +23,63 @@ pub(crate) fn detach(h: &mut WebHost, node: NodeId) {
     crate::frames::disconnected_subtree(h, node);
     removing(h, node);
     clear_focus_in(h, node);
-    if let Some(old_parent) = h.page.dom.parent(node) {
-        crate::observers_js::note_removal_for_transient(h, node, old_parent);
-    }
     h.page.dom.detach_with_transient(node);
     h.detached_roots.insert(node);
     crate::style_patch::prune_cached_styles(h, node, true, true);
 }
 
-fn finish_inserted(h: &mut WebHost, parent: NodeId, moved: &[NodeId], run_scripts: bool) {
-    if let Some(&first) = moved.first() {
-        crate::ranges::inserted(h, parent, first, moved.len());
-    }
-    if run_scripts
-        && h.is_in_active_doc(parent)
-        && h.page.dom.element_data(parent).is_some_and(|e| {
-            crate::scripts::is_script_el(e) && !e.parser_inserted && !e.already_started
-        })
-    {
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Insertion { Insert, Replace, Markup }
+
+pub(crate) fn connect_parent(h: &mut WebHost, parent: NodeId) {
+    if h.is_in_active_doc(parent) && h.page.dom.element_data(parent).is_some_and(|e| {
+        crate::scripts::is_script_el(e) && !e.parser_inserted && !e.already_started
+    }) {
         crate::scripts::script_connected(h, parent);
     }
-    for &c in moved {
-        h.detached_roots.remove(&c);
-        if h.page.dom.node(c).is_none() {
-            continue;
-        }
-        inserted(h, c);
-        if h.is_in_active_doc(c) {
-            if run_scripts {
-                let mut items = Vec::new();
-                let mut stack = vec![c];
-                while let Some(cur) = stack.pop() {
-                    if let Some(e) = h.page.dom.element_data(cur) {
-                        if e.is_html("iframe") || e.is_html("frame") { items.push((cur, true)); }
-                        else if crate::scripts::is_script_el(e) && !e.parser_inserted && !e.already_started { items.push((cur, false)); }
-                    }
-                    let mut ch: Vec<NodeId> = h.page.dom.children(cur).collect();
-                    if let Some(sr) = h.page.dom.shadow_root(cur) { ch.push(sr); }
-                    for n in ch.into_iter().rev() { stack.push(n); }
-                }
-                for (n, is_iframe) in items {
-                    if is_iframe {
-                        h.frames.discovered.insert(n);
-                        h.frames.pending_setup.insert(n);
-                        h.inline_scripts.push(n);
-                        h.actions.push(crate::js_host::HostAction::FrameNavigate(n));
-                    } else {
-                        crate::scripts::script_connected(h, n);
-                    }
-                }
-            } else {
-                crate::frames::connected_subtree(h, c);
+}
+
+/// Run frame and script hooks in tree order, before any resource hints.
+/// Connecting a subtree visits the light children before the shadow tree.
+pub(crate) fn connect_subtree(h: &mut WebHost, root: NodeId, kind: Insertion) {
+    inserted(h, root);
+    if !h.is_in_active_doc(root) { return; }
+    if kind == Insertion::Markup {
+        crate::frames::connected_subtree(h, root);
+        crate::frames::markup_inserted(h, root);
+        return;
+    }
+    enum Hook { Frame(NodeId), Script(NodeId) }
+    let mut hooks = Vec::new();
+    let mut hints = Vec::new();
+    let mut stack = vec![root];
+    while let Some(node) = stack.pop() {
+        if kind == Insertion::Insert {
+            if let Some(nonce) = h.page.dom.get_attr(node, "nonce").filter(|v| !v.is_empty() && h.csp_hides_nonces(node)).map(str::to_owned) {
+                h.attrs.element_nonces.insert(node, nonce);
+                h.page.dom.set_attr(node, "nonce", "");
+                h.attrs.sync_plain_set(node, "nonce", "");
             }
         }
+        if let Some(e) = h.page.dom.element_data(node) {
+            if e.is_html("iframe") || e.is_html("frame") {
+                hooks.push(Hook::Frame(node));
+            } else if crate::scripts::is_script_el(e) && !e.parser_inserted && !e.already_started {
+                hooks.push(Hook::Script(node));
+            } else if kind == Insertion::Insert && (e.is_html("input") || e.is_html("link")) {
+                hints.push(node);
+            }
+        }
+        stack.extend(h.page.dom.shadow_root(node));
+        stack.extend(h.page.dom.children_rev(node));
     }
-    if run_scripts {
-        crate::scripts::script_connected(h, parent);
+    for hook in hooks {
+        match hook {
+            Hook::Frame(node) => crate::frames::frame_inserted(h, node),
+            Hook::Script(node) => crate::scripts::script_connected(h, node),
+        }
     }
+    for node in hints { crate::frames::load_hinted(h, node); }
 }
 
 /// Atomic `replace_child` (`Node.replaceChild`, `ChildNode.replaceWith`, `outerHTML`).
@@ -93,7 +90,7 @@ pub(crate) fn replace(
     child: NodeId,
     old: NodeId,
 ) -> JsResult<()> {
-    replace_impl(vm, h, parent, child, old, true)
+    replace_impl(vm, h, parent, ChildChange::Replace { node: child, old }, true)
 }
 
 pub(crate) fn replace_markup(
@@ -102,134 +99,8 @@ pub(crate) fn replace_markup(
     parent: NodeId,
     fragment: NodeId,
     old: NodeId,
-) -> JsResult<Vec<NodeId>> {
-    let kids: Vec<NodeId> = h.page.dom.children(fragment).collect();
-    replace_impl(vm, h, parent, fragment, old, false)?;
-    Ok(kids)
-}
-
-fn replace_impl(
-    vm: &mut Vm,
-    h: &mut WebHost,
-    parent: NodeId,
-    child: NodeId,
-    old: NodeId,
-    run_scripts: bool,
 ) -> JsResult<()> {
-    validate_insert(vm, h, parent, child, Some(old), Some(old))?;
-    check_insert_depth(vm, &h.page.dom, parent, child, Some(old))?;
-    let moved = if h.page.dom.node(child).is_some_and(|n| n.is_fragment()) {
-        h.page.dom.children(child).collect::<Vec<_>>()
-    } else {
-        vec![child]
-    };
-    let moved_was_connected: Vec<bool> = moved.iter().map(|&n| h.is_in_active_doc(n)).collect();
-    let queued = (h.custom_elements.reactions.len(), h.shadow.pending_slotchanges.len());
-    for &n in moved.iter().rev() {
-        if let Some(old_p) = h.page.dom.parent(n) {
-            if !h.ranges.is_empty() || !h.traversals.is_empty() {
-                crate::traversal::removing(h, n);
-                crate::ranges::removing(h, n);
-            }
-            clear_focus_in(h, n);
-            crate::observers_js::note_removal_for_transient(h, n, old_p);
-            h.page.dom.attach_transient_observers(n, old_p);
-        }
-    }
-    if old != child {
-        let owner = h.owner_document(old);
-        h.set_owner(old, owner);
-        crate::traversal::removing(h, old);
-        crate::ranges::removing(h, old);
-        crate::frames::disconnected_subtree(h, old);
-        clear_focus_in(h, old);
-        crate::observers_js::note_removal_for_transient(h, old, parent);
-        h.page.dom.attach_transient_observers(old, parent);
-    }
-    removing(h, child);
-    if old != child {
-        removing(h, old);
-    }
-    if let Err(err) = h.page.dom.replace_child(parent, child, old) {
-        h.custom_elements.reactions.truncate(queued.0);
-        h.shadow.pending_slotchanges.truncate(queued.1);
-        return Err(h.dom_exception(vm, &err.to_string(), "Invalid tree replacement"));
-    }
-    if old != child {
-        h.detached_roots.insert(old);
-        crate::style_patch::prune_cached_styles(h, old, true, true);
-    }
-    if !h.is_in_active_doc(parent) {
-        for (&c, &was_connected) in moved.iter().zip(&moved_was_connected) {
-            if was_connected {
-                crate::style_patch::prune_cached_styles(h, c, true, true);
-            }
-        }
-    }
-    finish_inserted(h, parent, &moved, run_scripts);
-    Ok(())
-}
-
-fn validate_replace_all(vm: &mut Vm, h: &WebHost, parent: NodeId, replacement: Option<NodeId>) -> JsResult<()> {
-    let invalid = |vm: &mut Vm| h.dom_exception(vm, "HierarchyRequestError", "Invalid tree insertion");
-    if h.attrs.nodes.contains_key(&parent) {
-        return Err(invalid(vm));
-    }
-    let dom = &h.page.dom;
-    let parent_node = dom.node(parent).ok_or_else(|| invalid(vm))?;
-    let parent_is_doc = match parent_node.data {
-        NodeData::Document { .. } => true,
-        NodeData::Element(_) | NodeData::Fragment { .. } | NodeData::ShadowRoot { .. } => false,
-        _ => return Err(invalid(vm)),
-    };
-    let Some(child) = replacement else {
-        return Ok(());
-    };
-    if h.attrs.nodes.contains_key(&child) {
-        return Err(invalid(vm));
-    }
-    let mut at = Some(parent);
-    while let Some(n) = at {
-        if n == child {
-            return Err(invalid(vm));
-        }
-        let node = dom.node(n).ok_or_else(|| invalid(vm))?;
-        at = node.parent.or(match node.data {
-            NodeData::Fragment { host } => host,
-            NodeData::ShadowRoot { host, .. } => Some(host),
-            _ => None,
-        });
-    }
-    let inserted = dom.node(child).ok_or_else(|| invalid(vm))?;
-    if inserted.is_document() || inserted.is_shadow_root() {
-        return Err(invalid(vm));
-    }
-    let is_doctype = |n| matches!(dom.node(n).unwrap().data, NodeData::Doctype(_));
-    if !parent_is_doc {
-        return if is_doctype(child) { Err(invalid(vm)) } else { Ok(()) };
-    }
-    let mut elements = 0usize;
-    let mut doctypes = 0usize;
-    let mut check = |c| {
-        let v = dom.node(c).unwrap();
-        if v.is_text() {
-            return false;
-        }
-        elements += usize::from(v.is_element());
-        doctypes += usize::from(is_doctype(c));
-        !(is_doctype(c) && elements > 0)
-    };
-    if inserted.is_fragment() {
-        if !dom.children(child).all(&mut check) {
-            return Err(invalid(vm));
-        }
-    } else if !check(child) {
-        return Err(invalid(vm));
-    }
-    if elements > 1 || doctypes > 1 {
-        return Err(invalid(vm));
-    }
-    check_insert_depth(vm, dom, parent, child, None)
+    replace_impl(vm, h, parent, ChildChange::Replace { node: fragment, old }, false)
 }
 
 /// Atomic `replace_all` (`textContent`, `innerHTML`, `setHTMLUnsafe`, `replaceChildren`).
@@ -239,61 +110,103 @@ pub(crate) fn replace_all_nodes(
     parent: NodeId,
     replacement: Option<NodeId>,
     run_scripts: bool,
-) -> JsResult<Vec<NodeId>> {
-    validate_replace_all(vm, h, parent, replacement)?;
-    let existing: Vec<NodeId> = h.page.dom.children(parent).collect();
-    let moved: Vec<NodeId> = match replacement {
-        None => Vec::new(),
+) -> JsResult<()> {
+    replace_impl(vm, h, parent, ChildChange::ReplaceAll(replacement), run_scripts)
+}
+
+fn prepare_move(h: &mut WebHost, node: NodeId, old_parent: NodeId) {
+    if !h.ranges.is_empty() || !h.traversals.is_empty() {
+        crate::traversal::removing(h, node);
+        crate::ranges::removing(h, node);
+    }
+    clear_focus_in(h, node);
+    h.page.dom.attach_transient_observers(node, old_parent);
+}
+
+fn prepare_removal(h: &mut WebHost, parent: NodeId, node: NodeId, disconnect: bool) {
+    let owner = h.owner_document(node);
+    h.set_owner(node, owner);
+    crate::traversal::removing(h, node);
+    crate::ranges::removing(h, node);
+    if disconnect { crate::frames::disconnected_subtree(h, node); }
+    clear_focus_in(h, node);
+    h.page.dom.attach_transient_observers(node, parent);
+}
+
+fn replace_impl(
+    vm: &mut Vm, h: &mut WebHost, parent: NodeId, change: ChildChange, run_scripts: bool,
+) -> JsResult<()> {
+    validate_change(vm, h, parent, change)?;
+    let replacement = change.node();
+    match change {
+        ChildChange::Replace { node, old } => check_insert_depth(vm, &h.page.dom, parent, node, Some(old))?,
+        ChildChange::ReplaceAll(Some(node)) if h.page.dom.node(parent).is_some_and(|n| n.is_document()) => {
+            check_insert_depth(vm, &h.page.dom, parent, node, None)?;
+        }
+        _ => {}
+    }
+    let moved = match replacement {
         Some(node) if h.page.dom.node(node).is_some_and(|n| n.is_fragment()) => {
-            h.page.dom.children(node).collect()
+            std::borrow::Cow::Owned(h.page.dom.children(node).collect::<Vec<_>>())
         }
-        Some(node) => vec![node],
+        _ => std::borrow::Cow::Borrowed(replacement.as_slice()),
     };
-    let moved_was_connected: Vec<bool> = moved.iter().map(|&n| h.is_in_active_doc(n)).collect();
-    let queued = (h.custom_elements.reactions.len(), h.shadow.pending_slotchanges.len());
-    for &old in &existing {
-        let owner = h.owner_document(old);
-        h.set_owner(old, owner);
-        crate::traversal::removing(h, old);
-        crate::ranges::removing(h, old);
-        if !moved.contains(&old) {
-            crate::frames::disconnected_subtree(h, old);
-        }
-        clear_focus_in(h, old);
-        crate::observers_js::note_removal_for_transient(h, old, parent);
-        h.page.dom.attach_transient_observers(old, parent);
-        removing(h, old);
-    }
-    for &n in moved.iter().rev() {
-        if let Some(old_p) = h.page.dom.parent(n).filter(|&p| p != parent) {
-            if !h.ranges.is_empty() || !h.traversals.is_empty() {
-                crate::traversal::removing(h, n);
-                crate::ranges::removing(h, n);
+    let disconnect = !h.is_in_active_doc(parent) && moved.first().is_some_and(|&n| h.is_in_active_doc(n));
+    let queued = (h.custom_elements.save_mark(), h.shadow.pending_slotchanges.len());
+    let existing;
+    // Replace adopts the incoming nodes first. Replace-all removes the
+    // existing children first, including any that will be reinserted.
+    let (removed, result) = match &change {
+        ChildChange::Replace { node, old } => {
+            for &n in moved.iter().rev() {
+                if let Some(from) = h.page.dom.parent(n) { prepare_move(h, n, from); }
             }
-            clear_focus_in(h, n);
-            crate::observers_js::note_removal_for_transient(h, n, old_p);
-            h.page.dom.attach_transient_observers(n, old_p);
-            removing(h, n);
+            if old != node { prepare_removal(h, parent, *old, true); }
+            removing(h, *node);
+            if old != node { removing(h, *old); }
+            crate::custom_elements_js::adopting_into(h, &moved, parent);
+            (std::slice::from_ref(old), h.page.dom.replace_child(parent, *node, *old).map(drop))
         }
-    }
-    if let Err(err) = h.page.dom.replace_all(parent, replacement) {
-        h.custom_elements.reactions.truncate(queued.0);
+        ChildChange::ReplaceAll(_) => {
+            existing = h.page.dom.children(parent).collect::<Vec<_>>();
+            for &old in &existing {
+                prepare_removal(h, parent, old, Some(old) != replacement);
+                removing(h, old);
+            }
+            for &n in moved.iter().rev() {
+                if let Some(from) = h.page.dom.parent(n).filter(|&p| p != parent) {
+                    prepare_move(h, n, from);
+                    removing(h, n);
+                }
+            }
+            crate::custom_elements_js::adopting_into(h, &moved, parent);
+            (existing.as_slice(), h.page.dom.replace_all(parent, replacement))
+        }
+        _ => unreachable!("expected a child replacement"),
+    };
+    if let Err(err) = result {
+        h.custom_elements.rollback(queued.0);
         h.shadow.pending_slotchanges.truncate(queued.1);
         return Err(h.dom_exception(vm, &err.to_string(), "Invalid tree replacement"));
     }
-    for old in existing {
-        if !moved.contains(&old) {
+    // Fragment children cannot also be children of the destination. Only a
+    // single replacement node can occur on both sides of the edit.
+    for &old in removed {
+        if Some(old) != replacement {
             h.detached_roots.insert(old);
             crate::style_patch::prune_cached_styles(h, old, true, true);
         }
     }
-    if !h.is_in_active_doc(parent) {
-        for (&c, &was_connected) in moved.iter().zip(&moved_was_connected) {
-            if was_connected {
-                crate::style_patch::prune_cached_styles(h, c, true, true);
-            }
-        }
+    if disconnect {
+        for &node in moved.iter() { crate::style_patch::prune_cached_styles(h, node, true, true); }
     }
-    finish_inserted(h, parent, &moved, run_scripts);
-    Ok(moved)
+    if let Some(&first) = moved.first() { crate::ranges::inserted(h, parent, first, moved.len()); }
+    if run_scripts { connect_parent(h, parent); }
+    let kind = if run_scripts { Insertion::Replace } else { Insertion::Markup };
+    for &node in moved.iter() {
+        h.detached_roots.remove(&node);
+        if h.page.dom.node(node).is_some() { connect_subtree(h, node, kind); }
+    }
+    if run_scripts { crate::scripts::script_connected(h, parent); }
+    Ok(())
 }

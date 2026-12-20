@@ -36,16 +36,10 @@ fn build(engine: &StyleEngine, n: &N, parent: Option<&ComputedStyle>) -> LayoutI
     LayoutInputNode::Element {
         id: LayoutNodeId(n.0),
         tag: "div".into(),
-        style,
+        style: style.into(),
         children,
         table_span: TableSpan::ONE,
-        intrinsic_size: None,
-        natural: None,
-        image: None,
-        svg: None,
-        canvas: None,
-        video: None,
-        form: None,
+        replaced: Default::default(),
         marker: None,
     }
 }
@@ -65,7 +59,7 @@ fn stretch_fills_the_margin_box_in_both_axes() {
     let vp = ViewportCtx { width: VP.width, height: VP.height, dpi: 1.0, dark_mode: false };
     let s = engine.compute_style(El("div"), None, &parse_inline_style("width: stretch; max-height: -webkit-fill-available"), vp);
     assert_eq!(s.box_style.width, LengthOrAuto::Stretch(None), "stretch parses to its own value, not auto");
-    assert_eq!(s.box_style.max_height, LengthOrAuto::Stretch(None), "the -webkit- alias parses as stretch");
+    assert_eq!(s.box_style.limits.max_height, LengthOrAuto::Stretch(None), "the -webkit- alias parses as stretch");
 
     let tree = layout(N(1, "width: 200px; height: 300px; display: flow-root", vec![
         // Inline axis: the border box is the cb less the margins, whatever box-sizing says.

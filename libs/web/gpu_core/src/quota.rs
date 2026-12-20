@@ -133,7 +133,7 @@ impl QuotaTracker {
         pipelines: u32,
     ) {
         let mut s = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        s.contexts.remove(&id);
+        if s.contexts.remove(&id).is_none() { return; }
         if let Some(u) = s.origins.get_mut(origin) {
             u.vram_bytes = u.vram_bytes.saturating_sub(vram_bytes);
             u.buffers = u.buffers.saturating_sub(buffers);

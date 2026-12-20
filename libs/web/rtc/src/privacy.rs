@@ -61,9 +61,22 @@ impl DevicePrivacyGuard {
     pub fn revoke_origin(&mut self, origin: &str, camera: bool, mic: bool) {
         if camera {
             self.grants.remove(&(origin.to_string(), MediaDeviceKind::VideoInput));
+            self.grants.remove(&(origin.to_string(), MediaDeviceKind::Display));
         }
         if mic {
             self.grants.remove(&(origin.to_string(), MediaDeviceKind::AudioInput));
+        }
+    }
+
+    /// A forgotten persistent decision must also disappear from a live document.
+    /// Only a document-scoped grant is independent of the host's decision store.
+    pub fn sync_permission(&mut self, origin: &str, kind: MediaDeviceKind, scope: Option<PermissionScope>) {
+        match scope {
+            Some(scope) => self.record_grant(origin, kind, scope),
+            None => {
+                let key = (origin.to_string(), kind);
+                if self.grants.get(&key) == Some(&PermissionScope::AllowOrigin) { self.grants.remove(&key); }
+            }
         }
     }
 
@@ -203,6 +216,9 @@ pub fn filter_local_candidate(
     mdns_hostname: Option<String>,
     allow_loopback: bool,
 ) -> Option<IceCandidate> {
+    if cand.addr.ip().is_unspecified() {
+        return None;
+    }
     let mut out = cand.clone();
     // Strip private related addresses before grant.
     if !has_media_grant && policy != IcePrivacyPolicy::Full {
@@ -219,16 +235,9 @@ pub fn filter_local_candidate(
                 if out.addr.ip().is_loopback() {
                     return allow_loopback.then_some(out);
                 }
-                if is_private_ip(out.addr.ip()) || lan::is_local_network(out.addr.ip()) {
-                    if let Some(host) = mdns_hostname {
-                        if lan::allowed() {
-                            out.mdns_host = Some(host);
-                            return Some(out);
-                        }
-                    }
-                    // Suppress raw private/LAN host candidate when mDNS/LAN is unavailable.
-                    return None;
-                }
+                // A random name says nothing, also where no peer can resolve it.
+                out.mdns_host = Some(mdns_hostname?);
+                return Some(out);
             }
             if is_private_ip(out.addr.ip()) || lan::is_local_network(out.addr.ip()) {
                 return None;
@@ -244,7 +253,7 @@ pub fn filter_local_candidate(
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum IceServerScheme {
     Stun,
     Turn,
@@ -253,60 +262,88 @@ pub enum IceServerScheme {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ParsedIceServer {
     pub scheme: IceServerScheme,
+    pub tcp: bool,
     pub host: String,
     pub port: u16,
 }
 
-/// Parses and SSRF-validates an `iceServers` URL (`stun:` or `turn:`).
+/// Why an `iceServers` URL cannot be used.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum IceUrlError {
+    /// Not an RFC 7064 / RFC 7065 URI: the `RTCPeerConnection` constructor throws a `SyntaxError`.
+    Syntax(&'static str),
+    /// A well-formed server this engine never contacts: TLS transport, or an address the
+    /// SSRF policy blocks. The connection works without it.
+    Unusable(&'static str),
+}
+
+/// Parses an `iceServers` URL: `("stun" / "stuns") ":" host [":" port]` or
+/// `("turn" / "turns") ":" host [":" port] ["?transport=" ("udp" / "tcp")]`.
+pub fn parse_ice_server_url(url: &str, policy: &IceSecurityPolicy) -> Result<ParsedIceServer, IceUrlError> {
+    use IceUrlError::{Syntax, Unusable};
+    let (name, rest) = url.split_once(':').ok_or(Syntax("not an ICE server URL"))?;
+    let (scheme, tls) = match name.to_ascii_lowercase().as_str() {
+        "stun" => (IceServerScheme::Stun, false),
+        "stuns" => (IceServerScheme::Stun, true),
+        "turn" => (IceServerScheme::Turn, false),
+        "turns" => (IceServerScheme::Turn, true),
+        _ => return Err(Syntax("the scheme must be stun, stuns, turn or turns")),
+    };
+    let (authority, tcp) = match rest.split_once('?') {
+        None => (rest, false),
+        Some((a, q)) if scheme == IceServerScheme::Turn => match q {
+            "transport=udp" => (a, false),
+            "transport=tcp" => (a, true),
+            _ => return Err(Syntax("the query must be transport=udp or transport=tcp")),
+        },
+        Some(_) => return Err(Syntax("a STUN URL has no query")),
+    };
+    let default_port = if tls { 5349 } else { 3478 };
+    let port_of = |s: &str| match s.strip_prefix(':') {
+        None if s.is_empty() => Ok(default_port),
+        Some(p) if !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()) => p.parse::<u16>().map_err(|_| Syntax("port out of range")),
+        _ => Err(Syntax("malformed port")),
+    };
+    let (host, port) = if let Some(after_open) = authority.strip_prefix('[') {
+        let (h, tail) = after_open.split_once(']').ok_or(Syntax("malformed IPv6 host"))?;
+        h.parse::<std::net::Ipv6Addr>().map_err(|_| Syntax("malformed IPv6 host"))?;
+        (h, port_of(tail)?)
+    } else {
+        let end = authority.find(':').unwrap_or(authority.len());
+        (&authority[..end], port_of(&authority[end..])?)
+    };
+    if host.is_empty() {
+        return Err(Syntax("empty ICE server host"));
+    }
+    if host.bytes().any(|b| b.is_ascii_control() || matches!(b, b' ' | b'/' | b'\\' | b'@' | b'#' | b'?' | b'%' | b'[' | b']')) && !authority.starts_with('[') {
+        return Err(Syntax("invalid character in the ICE server host"));
+    }
+    if tls {
+        return Err(Unusable("encrypted ICE server transport unavailable"));
+    }
+    if is_blocked_ice_port(port) {
+        return Err(Unusable("ICE server port blocked by SSRF policy"));
+    }
+    if let Ok(ip) = host.parse::<IpAddr>() {
+        if !is_target_allowed(SocketAddr::new(ip, port), policy) {
+            return Err(Unusable("ICE server IP blocked by SSRF policy"));
+        }
+    } else if host.eq_ignore_ascii_case("localhost") && !policy.allow_loopback_ice {
+        return Err(Unusable("localhost ICE server blocked by SSRF policy"));
+    }
+    Ok(ParsedIceServer { scheme, tcp, host: host.to_string(), port })
+}
+
+/// [`parse_ice_server_url`] for callers that only need to know whether the server may be contacted.
 /// Immediately blocks restricted ports (port 0, DNS 53, SMTP 25, HTTP 80, etc.) and
 /// disallowed IP literals (loopback, 169.254.0.0/16 cloud metadata, multicast, 0.0.0.0/8, RFC1918/ULA).
 pub fn parse_and_validate_ice_server_url(
     url: &str,
     policy: &IceSecurityPolicy,
 ) -> Result<ParsedIceServer, &'static str> {
-    let trimmed = url.trim();
-    let (scheme, rest) = if let Some(r) = trimmed.strip_prefix("stun:") {
-        (IceServerScheme::Stun, r)
-    } else if let Some(r) = trimmed.strip_prefix("turn:") {
-        (IceServerScheme::Turn, r)
-    } else {
-        return Err("unsupported ICE server scheme (only stun: and turn: UDP supported)");
-    };
-    let rest = rest.strip_prefix("//").unwrap_or(rest);
-    let authority = rest.split('?').next().unwrap_or("");
-    if authority.is_empty() || authority.contains('/') || authority.contains('@') {
-        return Err("invalid ICE server authority");
-    }
-    let (host, port) = if let Some(after_open) = authority.strip_prefix('[') {
-        let (h, tail) = after_open.split_once(']').ok_or("malformed IPv6 host")?;
-        let p = if let Some(p_str) = tail.strip_prefix(':') {
-            p_str.parse::<u16>().map_err(|_| "invalid port")?
-        } else if tail.is_empty() {
-            3478
-        } else {
-            return Err("invalid IPv6 port suffix");
-        };
-        (h.to_string(), p)
-    } else if let Some((h, p_str)) = authority.rsplit_once(':') {
-        let p = p_str.parse::<u16>().map_err(|_| "invalid port")?;
-        (h.to_string(), p)
-    } else {
-        (authority.to_string(), 3478)
-    };
-    if host.is_empty() {
-        return Err("empty ICE server host");
-    }
-    if is_blocked_ice_port(port) {
-        return Err("ICE server port blocked by SSRF policy");
-    }
-    if let Ok(ip) = host.parse::<IpAddr>() {
-        if !is_target_allowed(SocketAddr::new(ip, port), policy) {
-            return Err("ICE server IP blocked by SSRF policy");
-        }
-    } else if host.eq_ignore_ascii_case("localhost") && !policy.allow_loopback_ice {
-        return Err("localhost ICE server blocked by SSRF policy");
-    }
-    Ok(ParsedIceServer { scheme, host, port })
+    parse_ice_server_url(url, policy).map_err(|e| match e {
+        IceUrlError::Syntax(why) | IceUrlError::Unusable(why) => why,
+    })
 }
 
 /// Checks whether a candidate IP literal is permissible to emit or target under `policy`.
@@ -513,5 +550,36 @@ mod tests {
         assert!(!ice.add_remote_candidate(IceCandidate::new(CandidateKind::Host, "127.0.0.1:0".parse().unwrap(), 100)));
         assert!(ice.poll_transmit(1000).is_none(), "no packet may ever be emitted to blocked targets");
         assert!(ice.stats().blocked_targets >= 4);
+    }
+
+    #[test]
+    fn ice_server_urls_separate_bad_syntax_from_servers_we_do_not_contact() {
+        let policy = IceSecurityPolicy::default();
+        for bad in [
+            "", "relative-url", "http://example.com", "turn://example.org/foo?x=y", "stun://example.org/foo?x=y",
+            "stun:", "stun::8191", "turn:", "turn::8191", "stun:example.org:131071", "turn:example.org:131071",
+            "stun:example.org:", "stun:example.org:+3478", "stun:2001:4860:4860::8888", "turn:::ffff:192.0.2.128",
+            "stun:example.org#frag", "turn:user@example.org", "stun:example.org/", "turn:example.org\\path",
+            "stun:example.org?foo=bar", "stun:example.org?transport=udp", "turn:example.org?transport=sctp",
+            "turn:example.org?transport=", "stun:[2001:db8::1", "stun:[example.org]", "stun:[2001:db8::1]3478",
+        ] {
+            assert!(matches!(parse_ice_server_url(bad, &policy), Err(IceUrlError::Syntax(_))), "{bad:?}");
+        }
+        for skipped in [
+            "stuns:example.org", "turns:example.org:443?transport=tcp", "turn:127.0.0.1?transport=tcp",
+            "stun:127.0.0.1", "stun:localhost", "turn:203.0.113.10:53",
+        ] {
+            assert!(matches!(parse_ice_server_url(skipped, &policy), Err(IceUrlError::Unusable(_))), "{skipped:?}");
+        }
+        for (url, scheme, host, port) in [
+            ("stun:stun.example.org", IceServerScheme::Stun, "stun.example.org", 3478),
+            ("STUN:stun.example.org:19302", IceServerScheme::Stun, "stun.example.org", 19302),
+            ("turn:turn.example.org?transport=tcp", IceServerScheme::Turn, "turn.example.org", 3478),
+            ("turn:[2001:db8::1]:3478?transport=tcp", IceServerScheme::Turn, "2001:db8::1", 3478),
+            ("turn:turn.example.org:443?transport=udp", IceServerScheme::Turn, "turn.example.org", 443),
+            ("stun:[2001:db8::1]:3479", IceServerScheme::Stun, "2001:db8::1", 3479),
+        ] {
+            assert_eq!(parse_ice_server_url(url, &policy), Ok(ParsedIceServer { scheme, tcp: url.ends_with("=tcp"), host: host.into(), port }), "{url}");
+        }
     }
 }

@@ -11,11 +11,10 @@ macro_rules! define_gl_constants {
 }
 
 define_gl_constants!(WEBGL1_CONSTANTS, [
-    // ClearBufferMask
+    // In the order the interface lists them.
     DEPTH_BUFFER_BIT = 0x0000_0100,
     STENCIL_BUFFER_BIT = 0x0000_0400,
     COLOR_BUFFER_BIT = 0x0000_4000,
-    // BeginMode
     POINTS = 0x0000,
     LINES = 0x0001,
     LINE_LOOP = 0x0002,
@@ -23,7 +22,6 @@ define_gl_constants!(WEBGL1_CONSTANTS, [
     TRIANGLES = 0x0004,
     TRIANGLE_STRIP = 0x0005,
     TRIANGLE_FAN = 0x0006,
-    // BlendingFactor
     ZERO = 0,
     ONE = 1,
     SRC_COLOR = 0x0300,
@@ -50,7 +48,6 @@ define_gl_constants!(WEBGL1_CONSTANTS, [
     CONSTANT_ALPHA = 0x8003,
     ONE_MINUS_CONSTANT_ALPHA = 0x8004,
     BLEND_COLOR = 0x8005,
-    // Buffer Objects
     ARRAY_BUFFER = 0x8892,
     ELEMENT_ARRAY_BUFFER = 0x8893,
     ARRAY_BUFFER_BINDING = 0x8894,
@@ -61,11 +58,10 @@ define_gl_constants!(WEBGL1_CONSTANTS, [
     BUFFER_SIZE = 0x8764,
     BUFFER_USAGE = 0x8765,
     CURRENT_VERTEX_ATTRIB = 0x8626,
-    // CullFaceMode
     FRONT = 0x0404,
     BACK = 0x0405,
     FRONT_AND_BACK = 0x0408,
-    // EnableCap
+    TEXTURE_2D = 0x0DE1,
     CULL_FACE = 0x0B44,
     BLEND = 0x0BE2,
     DITHER = 0x0BD0,
@@ -75,16 +71,13 @@ define_gl_constants!(WEBGL1_CONSTANTS, [
     POLYGON_OFFSET_FILL = 0x8037,
     SAMPLE_ALPHA_TO_COVERAGE = 0x809E,
     SAMPLE_COVERAGE = 0x80A0,
-    // ErrorCode
     NO_ERROR = 0,
     INVALID_ENUM = 0x0500,
     INVALID_VALUE = 0x0501,
     INVALID_OPERATION = 0x0502,
     OUT_OF_MEMORY = 0x0505,
-    // FrontFaceDirection
     CW = 0x0900,
     CCW = 0x0901,
-    // GetPName
     LINE_WIDTH = 0x0B21,
     ALIASED_POINT_SIZE_RANGE = 0x846D,
     ALIASED_LINE_WIDTH_RANGE = 0x846E,
@@ -132,12 +125,10 @@ define_gl_constants!(WEBGL1_CONSTANTS, [
     SAMPLE_COVERAGE_VALUE = 0x80AA,
     SAMPLE_COVERAGE_INVERT = 0x80AB,
     COMPRESSED_TEXTURE_FORMATS = 0x86A3,
-    // Hint
     DONT_CARE = 0x1100,
     FASTEST = 0x1101,
     NICEST = 0x1102,
     GENERATE_MIPMAP_HINT = 0x8192,
-    // DataType
     BYTE = 0x1400,
     UNSIGNED_BYTE = 0x1401,
     SHORT = 0x1402,
@@ -145,18 +136,15 @@ define_gl_constants!(WEBGL1_CONSTANTS, [
     INT = 0x1404,
     UNSIGNED_INT = 0x1405,
     FLOAT = 0x1406,
-    // PixelFormat
     DEPTH_COMPONENT = 0x1902,
     ALPHA = 0x1906,
     RGB = 0x1907,
     RGBA = 0x1908,
     LUMINANCE = 0x1909,
     LUMINANCE_ALPHA = 0x190A,
-    // PixelType
     UNSIGNED_SHORT_4_4_4_4 = 0x8033,
     UNSIGNED_SHORT_5_5_5_1 = 0x8034,
     UNSIGNED_SHORT_5_6_5 = 0x8363,
-    // Shaders
     FRAGMENT_SHADER = 0x8B30,
     VERTEX_SHADER = 0x8B31,
     MAX_VERTEX_ATTRIBS = 0x8869,
@@ -175,7 +163,6 @@ define_gl_constants!(WEBGL1_CONSTANTS, [
     ACTIVE_ATTRIBUTES = 0x8B89,
     SHADING_LANGUAGE_VERSION = 0x8B8C,
     CURRENT_PROGRAM = 0x8B8D,
-    // Compare / StencilOp
     NEVER = 0x0200,
     LESS = 0x0201,
     EQUAL = 0x0202,
@@ -191,11 +178,9 @@ define_gl_constants!(WEBGL1_CONSTANTS, [
     INVERT = 0x150A,
     INCR_WRAP = 0x8507,
     DECR_WRAP = 0x8508,
-    // StringName
     VENDOR = 0x1F00,
     RENDERER = 0x1F01,
     VERSION = 0x1F02,
-    // Texture filters / params / targets
     NEAREST = 0x2600,
     LINEAR = 0x2601,
     NEAREST_MIPMAP_NEAREST = 0x2700,
@@ -206,7 +191,6 @@ define_gl_constants!(WEBGL1_CONSTANTS, [
     TEXTURE_MIN_FILTER = 0x2801,
     TEXTURE_WRAP_S = 0x2802,
     TEXTURE_WRAP_T = 0x2803,
-    TEXTURE_2D = 0x0DE1,
     TEXTURE = 0x1702,
     TEXTURE_CUBE_MAP = 0x8513,
     TEXTURE_BINDING_CUBE_MAP = 0x8514,
@@ -222,7 +206,6 @@ define_gl_constants!(WEBGL1_CONSTANTS, [
     REPEAT = 0x2901,
     CLAMP_TO_EDGE = 0x812F,
     MIRRORED_REPEAT = 0x8370,
-    // Uniform types
     FLOAT_VEC2 = 0x8B50,
     FLOAT_VEC3 = 0x8B51,
     FLOAT_VEC4 = 0x8B52,
@@ -238,7 +221,6 @@ define_gl_constants!(WEBGL1_CONSTANTS, [
     FLOAT_MAT4 = 0x8B5C,
     SAMPLER_2D = 0x8B5E,
     SAMPLER_CUBE = 0x8B60,
-    // Vertex Arrays
     VERTEX_ATTRIB_ARRAY_ENABLED = 0x8622,
     VERTEX_ATTRIB_ARRAY_SIZE = 0x8623,
     VERTEX_ATTRIB_ARRAY_STRIDE = 0x8624,
@@ -255,7 +237,6 @@ define_gl_constants!(WEBGL1_CONSTANTS, [
     LOW_INT = 0x8DF3,
     MEDIUM_INT = 0x8DF4,
     HIGH_INT = 0x8DF5,
-    // Framebuffer & Renderbuffer
     FRAMEBUFFER = 0x8D40,
     RENDERBUFFER = 0x8D41,
     RGBA4 = 0x8056,
@@ -291,7 +272,6 @@ define_gl_constants!(WEBGL1_CONSTANTS, [
     RENDERBUFFER_BINDING = 0x8CA7,
     MAX_RENDERBUFFER_SIZE = 0x84E8,
     INVALID_FRAMEBUFFER_OPERATION = 0x0506,
-    // WebGL-specific
     UNPACK_FLIP_Y_WEBGL = 0x9240,
     UNPACK_PREMULTIPLY_ALPHA_WEBGL = 0x9241,
     CONTEXT_LOST_WEBGL = 0x9242,
@@ -347,6 +327,18 @@ define_gl_constants!(WEBGL2_ONLY_CONSTANTS, [
     DRAW_BUFFER1 = 0x8826,
     DRAW_BUFFER2 = 0x8827,
     DRAW_BUFFER3 = 0x8828,
+    DRAW_BUFFER4 = 0x8829,
+    DRAW_BUFFER5 = 0x882A,
+    DRAW_BUFFER6 = 0x882B,
+    DRAW_BUFFER7 = 0x882C,
+    DRAW_BUFFER8 = 0x882D,
+    DRAW_BUFFER9 = 0x882E,
+    DRAW_BUFFER10 = 0x882F,
+    DRAW_BUFFER11 = 0x8830,
+    DRAW_BUFFER12 = 0x8831,
+    DRAW_BUFFER13 = 0x8832,
+    DRAW_BUFFER14 = 0x8833,
+    DRAW_BUFFER15 = 0x8834,
     MAX_FRAGMENT_UNIFORM_COMPONENTS = 0x8B49,
     MAX_VERTEX_UNIFORM_COMPONENTS = 0x8B4A,
     SAMPLER_3D = 0x8B5F,
@@ -372,15 +364,28 @@ define_gl_constants!(WEBGL2_ONLY_CONSTANTS, [
     RGB16F = 0x881B,
     VERTEX_ATTRIB_ARRAY_INTEGER = 0x88FD,
     MAX_ARRAY_TEXTURE_LAYERS = 0x88FF,
+    MIN_PROGRAM_TEXEL_OFFSET = 0x8904,
+    MAX_PROGRAM_TEXEL_OFFSET = 0x8905,
+    MAX_VARYING_COMPONENTS = 0x8B4B,
+    TEXTURE_2D_ARRAY = 0x8C1A,
+    TEXTURE_BINDING_2D_ARRAY = 0x8C1D,
     R11F_G11F_B10F = 0x8C3A,
     UNSIGNED_INT_10F_11F_11F_REV = 0x8C3B,
     RGB9_E5 = 0x8C3D,
     UNSIGNED_INT_5_9_9_9_REV = 0x8C3E,
-    TRANSFORM_FEEDBACK_BUFFER = 0x8C8E,
-    TRANSFORM_FEEDBACK_BUFFER_BINDING = 0x8C8F,
+    TRANSFORM_FEEDBACK_BUFFER_MODE = 0x8C7F,
+    MAX_TRANSFORM_FEEDBACK_SEPARATE_COMPONENTS = 0x8C80,
+    TRANSFORM_FEEDBACK_VARYINGS = 0x8C83,
+    TRANSFORM_FEEDBACK_BUFFER_START = 0x8C84,
+    TRANSFORM_FEEDBACK_BUFFER_SIZE = 0x8C85,
+    TRANSFORM_FEEDBACK_PRIMITIVES_WRITTEN = 0x8C88,
+    RASTERIZER_DISCARD = 0x8C89,
+    MAX_TRANSFORM_FEEDBACK_INTERLEAVED_COMPONENTS = 0x8C8A,
+    MAX_TRANSFORM_FEEDBACK_SEPARATE_ATTRIBS = 0x8C8B,
     INTERLEAVED_ATTRIBS = 0x8C8C,
     SEPARATE_ATTRIBS = 0x8C8D,
-    RASTERIZER_DISCARD = 0x8C89,
+    TRANSFORM_FEEDBACK_BUFFER = 0x8C8E,
+    TRANSFORM_FEEDBACK_BUFFER_BINDING = 0x8C8F,
     RGBA32UI = 0x8D70,
     RGB32UI = 0x8D71,
     RGBA16UI = 0x8D76,
@@ -396,8 +401,20 @@ define_gl_constants!(WEBGL2_ONLY_CONSTANTS, [
     RED_INTEGER = 0x8D94,
     RGB_INTEGER = 0x8D98,
     RGBA_INTEGER = 0x8D99,
-    TEXTURE_2D_ARRAY = 0x8C1A,
-    TEXTURE_BINDING_2D_ARRAY = 0x8C1D,
+    SAMPLER_2D_ARRAY = 0x8DC1,
+    SAMPLER_2D_ARRAY_SHADOW = 0x8DC4,
+    SAMPLER_CUBE_SHADOW = 0x8DC5,
+    UNSIGNED_INT_VEC2 = 0x8DC6,
+    UNSIGNED_INT_VEC3 = 0x8DC7,
+    UNSIGNED_INT_VEC4 = 0x8DC8,
+    INT_SAMPLER_2D = 0x8DCA,
+    INT_SAMPLER_3D = 0x8DCB,
+    INT_SAMPLER_CUBE = 0x8DCC,
+    INT_SAMPLER_2D_ARRAY = 0x8DCF,
+    UNSIGNED_INT_SAMPLER_2D = 0x8DD2,
+    UNSIGNED_INT_SAMPLER_3D = 0x8DD3,
+    UNSIGNED_INT_SAMPLER_CUBE = 0x8DD4,
+    UNSIGNED_INT_SAMPLER_2D_ARRAY = 0x8DD7,
     DEPTH_COMPONENT32F = 0x8CAC,
     DEPTH32F_STENCIL8 = 0x8CAD,
     FLOAT_32_UNSIGNED_INT_24_8_REV = 0x8DAD,
@@ -427,6 +444,14 @@ define_gl_constants!(WEBGL2_ONLY_CONSTANTS, [
     COLOR_ATTACHMENT5 = 0x8CE5,
     COLOR_ATTACHMENT6 = 0x8CE6,
     COLOR_ATTACHMENT7 = 0x8CE7,
+    COLOR_ATTACHMENT8 = 0x8CE8,
+    COLOR_ATTACHMENT9 = 0x8CE9,
+    COLOR_ATTACHMENT10 = 0x8CEA,
+    COLOR_ATTACHMENT11 = 0x8CEB,
+    COLOR_ATTACHMENT12 = 0x8CEC,
+    COLOR_ATTACHMENT13 = 0x8CED,
+    COLOR_ATTACHMENT14 = 0x8CEE,
+    COLOR_ATTACHMENT15 = 0x8CEF,
     FRAMEBUFFER_INCOMPLETE_MULTISAMPLE = 0x8D56,
     MAX_SAMPLES = 0x8D57,
     HALF_FLOAT = 0x140B,
@@ -489,7 +514,6 @@ define_gl_constants!(WEBGL2_ONLY_CONSTANTS, [
     INVALID_INDEX = 0xFFFF_FFFF,
     MAX_VERTEX_OUTPUT_COMPONENTS = 0x9122,
     MAX_FRAGMENT_INPUT_COMPONENTS = 0x9125,
-    MAX_VARYING_COMPONENTS = 0x8B4B,
     MAX_SERVER_WAIT_TIMEOUT = 0x9111,
     OBJECT_TYPE = 0x9112,
     SYNC_CONDITION = 0x9113,
@@ -507,34 +531,50 @@ define_gl_constants!(WEBGL2_ONLY_CONSTANTS, [
     VERTEX_ATTRIB_ARRAY_DIVISOR = 0x88FE,
     ANY_SAMPLES_PASSED = 0x8C2F,
     ANY_SAMPLES_PASSED_CONSERVATIVE = 0x8D6A,
-    TRANSFORM_FEEDBACK_PRIMITIVES_WRITTEN = 0x8C88,
     SAMPLER_BINDING = 0x8919,
     RGB10_A2UI = 0x906F,
     INT_2_10_10_10_REV = 0x8D9F,
-    UNSIGNED_INT_VEC2 = 0x8DC6,
-    UNSIGNED_INT_VEC3 = 0x8DC7,
-    UNSIGNED_INT_VEC4 = 0x8DC8,
-    SAMPLER_2D_ARRAY = 0x8DC1,
-    SAMPLER_2D_ARRAY_SHADOW = 0x8DC4,
-    SAMPLER_CUBE_SHADOW = 0x8DC5,
-    INT_SAMPLER_2D = 0x8DCA,
-    INT_SAMPLER_3D = 0x8DCB,
-    INT_SAMPLER_CUBE = 0x8DCC,
-    INT_SAMPLER_2D_ARRAY = 0x8DCF,
-    UNSIGNED_INT_SAMPLER_2D = 0x8DD2,
-    UNSIGNED_INT_SAMPLER_3D = 0x8DD3,
-    UNSIGNED_INT_SAMPLER_CUBE = 0x8DD4,
-    UNSIGNED_INT_SAMPLER_2D_ARRAY = 0x8DD7,
-    TEXTURE_IMMUTABLE_FORMAT = 0x912F,
-    TEXTURE_IMMUTABLE_LEVELS = 0x82DF,
     TRANSFORM_FEEDBACK = 0x8E22,
+    TRANSFORM_FEEDBACK_PAUSED = 0x8E23,
+    TRANSFORM_FEEDBACK_ACTIVE = 0x8E24,
     TRANSFORM_FEEDBACK_BINDING = 0x8E25,
+    TEXTURE_IMMUTABLE_FORMAT = 0x912F,
+    MAX_ELEMENT_INDEX = 0x8D6B,
+    TEXTURE_IMMUTABLE_LEVELS = 0x82DF,
+    TIMEOUT_IGNORED = 0xFFFF_FFFF,
+    MAX_CLIENT_WAIT_TIMEOUT_WEBGL = 0x9247,
 ]);
 
 // Extension-only constants
+pub const LOWER_LEFT_EXT: u32 = 0x8CA1;
+pub const UPPER_LEFT_EXT: u32 = 0x8CA2;
+pub const CLIP_ORIGIN_EXT: u32 = 0x935C;
+pub const CLIP_DEPTH_MODE_EXT: u32 = 0x935D;
+pub const NEGATIVE_ONE_TO_ONE_EXT: u32 = 0x935E;
+pub const ZERO_TO_ONE_EXT: u32 = 0x935F;
+pub const FIRST_VERTEX_CONVENTION_WEBGL: u32 = 0x8E4D;
+pub const LAST_VERTEX_CONVENTION_WEBGL: u32 = 0x8E4E;
+pub const PROVOKING_VERTEX_WEBGL: u32 = 0x8E4F;
 pub const HALF_FLOAT_OES: u32 = 0x8D61;
+pub const DEPTH_CLAMP_EXT: u32 = 0x864F;
+pub const DEPTH_STENCIL_TEXTURE_MODE_WEBGL: u32 = 0x90EA;
+pub const STENCIL_INDEX_WEBGL: u32 = 0x1901;
+pub const MAX_CLIP_DISTANCES_WEBGL: u32 = 0x0D32;
+pub const MAX_CULL_DISTANCES_WEBGL: u32 = 0x82F9;
+pub const MAX_COMBINED_CLIP_AND_CULL_DISTANCES_WEBGL: u32 = 0x82FA;
+pub const CLIP_DISTANCE0_WEBGL: u32 = 0x3000;
+pub const CLIP_DISTANCE7_WEBGL: u32 = 0x3007;
+pub const MIN_FRAGMENT_INTERPOLATION_OFFSET_OES: u32 = 0x8E5B;
+pub const MAX_FRAGMENT_INTERPOLATION_OFFSET_OES: u32 = 0x8E5C;
+pub const FRAGMENT_INTERPOLATION_OFFSET_BITS_OES: u32 = 0x8E5D;
+pub const POLYGON_OFFSET_CLAMP_EXT: u32 = 0x8E1B;
+pub const POLYGON_MODE_WEBGL: u32 = 0x0B40;
+pub const POLYGON_OFFSET_LINE_WEBGL: u32 = 0x2A02;
+pub const LINE_WEBGL: u32 = 0x1B01;
+pub const FILL_WEBGL: u32 = 0x1B02;
 pub const SRGB_ALPHA: u32 = 0x8C42;
 pub const TEXTURE_MAX_ANISOTROPY_EXT: u32 = 0x84FE;
+pub const MIRROR_CLAMP_TO_EDGE_EXT: u32 = 0x8743;
 pub const MAX_TEXTURE_MAX_ANISOTROPY_EXT: u32 = 0x84FF;
 pub const UNMASKED_VENDOR_WEBGL: u32 = 0x9245;
 pub const UNMASKED_RENDERER_WEBGL: u32 = 0x9246;
@@ -546,36 +586,26 @@ pub const COMPRESSED_RG_RGTC2_EXT: u32 = 0x8DBD;
 pub const COMPRESSED_RGBA_ASTC_4X4_KHR: u32 = 0x93B0;
 pub const COMPRESSED_SRGB8_ALPHA8_ASTC_4X4_KHR: u32 = 0x93D0;
 
-const WEBGL2_MIXED_CASE_ALIASES: &[(&str, u32)] = &[
-    ("FLOAT_MAT2x3", FLOAT_MAT2X3),
-    ("FLOAT_MAT2x4", FLOAT_MAT2X4),
-    ("FLOAT_MAT3x2", FLOAT_MAT3X2),
-    ("FLOAT_MAT3x4", FLOAT_MAT3X4),
-    ("FLOAT_MAT4x2", FLOAT_MAT4X2),
-    ("FLOAT_MAT4x3", FLOAT_MAT4X3),
-];
 
 /// Install WebGL 1 (and optionally WebGL 2) GLenum constants on both constructor and prototype.
 pub(crate) fn install_constants(vm: &mut Vm, proto: ObjId, ctor: ObjId, is_webgl2: bool) {
-    let flags = PropFlags(PropFlags::ENUMERABLE);
-    let define_list = |vm: &mut Vm, list: &[(&str, u32)]| {
-        for &(name, val) in list {
-            let key = vm.atoms.intern(name);
-            let js_val = JsValue::number(val as f64);
-            vm.define_value(proto, key, js_val, flags);
-            vm.define_value(ctor, key, js_val, flags);
+    for &(name, val) in WEBGL1_CONSTANTS.iter().chain(if is_webgl2 { WEBGL2_ONLY_CONSTANTS } else { &[] }) {
+        match name {
+            "TEXTURE0" => for i in 0..32 { define_on_both(vm, proto, ctor, &format!("TEXTURE{i}"), f64::from(val + i)); },
+            "TIMEOUT_IGNORED" => define_on_both(vm, proto, ctor, name, -1.0),
+            _ if name.starts_with("FLOAT_MAT") => define_on_both(vm, proto, ctor, &name.replace('X', "x"), f64::from(val)),
+            _ => define_on_both(vm, proto, ctor, name, f64::from(val)),
         }
-    };
-    define_list(vm, WEBGL1_CONSTANTS);
-    for i in 0u32..32 {
-        let name = format!("TEXTURE{i}");
-        let key = vm.atoms.intern(&name);
-        let js_val = JsValue::from_i32((TEXTURE0 + i) as i32);
-        vm.define_value(proto, key, js_val, flags);
-        vm.define_value(ctor, key, js_val, flags);
     }
-    if is_webgl2 {
-        define_list(vm, WEBGL2_ONLY_CONSTANTS);
-        define_list(vm, WEBGL2_MIXED_CASE_ALIASES);
-    }
+}
+
+/// WebGL 1 has the two formats of a drawing buffer only as later additions.
+pub(crate) fn install_drawing_buffer_formats(vm: &mut Vm, proto: ObjId, ctor: ObjId) {
+    define_on_both(vm, proto, ctor, "RGB8", f64::from(RGB8));
+    define_on_both(vm, proto, ctor, "RGBA8", f64::from(RGBA8));
+}
+
+fn define_on_both(vm: &mut Vm, proto: ObjId, ctor: ObjId, name: &str, val: f64) {
+    let key = vm.atoms.intern(name);
+    for obj in [proto, ctor] { vm.define_value(obj, key, JsValue::number(val), PropFlags(PropFlags::ENUMERABLE)); }
 }

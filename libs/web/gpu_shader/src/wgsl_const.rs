@@ -1,8 +1,8 @@
 #![forbid(unsafe_code)]
 
 //! WGSL const-expression evaluation: AbstractInt (i64) and AbstractFloat (f64) arithmetic
-//! with the spec's automatic conversions, vectors, matrices, arrays, the `frexp` / `modf`
-//! result structs, and the `@const` builtins.
+//! with the spec's automatic conversions, vectors, matrices, arrays, structs, the `frexp` /
+//! `modf` result structs, and the `@const` builtins.
 //!
 //! Lowering folds every expression this evaluates (`WgslCtx::try_fold`), so abstract values
 //! keep their 64-bit range and precision and never reach a backend (MSL, HLSL and SPIR-V have
@@ -20,7 +20,7 @@ use std::cell::Cell;
 use makepad_shader::shader_ir::IrScalar;
 
 use crate::wgsl_ast::*;
-use crate::wgsl_check::WgslType;
+use crate::wgsl_check::{CheckedWgslStruct, WgslType};
 use crate::wgsl_const_fns::builtin;
 pub use crate::wgsl_const_fns::{frexp_f64, ldexp_f64};
 
@@ -40,13 +40,17 @@ pub enum CVal {
     I32(i32),
     U32(u32),
     F32(f32),
+    /// A value half precision holds exactly.
+    F16(f32),
     /// Vector components, all of one scalar kind.
     Vec(Vec<CVal>),
     /// Matrix columns, each a `Vec`.
     Mat(Vec<CVal>),
     Array(Vec<CVal>),
+    /// The fields of the module's struct of this index, in order.
+    Struct(usize, Vec<CVal>),
     /// A builtin's result struct (`frexp`, `modf`), by field name.
-    Struct(Vec<(&'static str, CVal)>),
+    Result(Vec<(&'static str, CVal)>),
 }
 
 /// Why an expression has no constant value.
@@ -85,6 +89,7 @@ pub enum Sk {
     I32,
     U32,
     F32,
+    F16,
 }
 
 impl Sk {
@@ -94,11 +99,12 @@ impl Sk {
             IrScalar::I32 => Sk::I32,
             IrScalar::U32 => Sk::U32,
             IrScalar::F32 => Sk::F32,
+            IrScalar::F16 => Sk::F16,
             _ => return None,
         })
     }
     pub(crate) fn is_float(self) -> bool {
-        matches!(self, Sk::AFloat | Sk::F32)
+        matches!(self, Sk::AFloat | Sk::F32 | Sk::F16)
     }
     pub(crate) fn name(self) -> &'static str {
         match self {
@@ -108,6 +114,7 @@ impl Sk {
             Sk::I32 => "i32",
             Sk::U32 => "u32",
             Sk::F32 => "f32",
+            Sk::F16 => "f16",
         }
     }
 }
@@ -122,8 +129,9 @@ impl CVal {
             CVal::I32(_) => Sk::I32,
             CVal::U32(_) => Sk::U32,
             CVal::F32(_) => Sk::F32,
+            CVal::F16(_) => Sk::F16,
             CVal::Vec(c) | CVal::Mat(c) | CVal::Array(c) => return c.first()?.kind(),
-            CVal::Struct(_) => return None,
+            CVal::Struct(..) | CVal::Result(_) => return None,
         })
     }
 
@@ -131,7 +139,7 @@ impl CVal {
         match self {
             CVal::AInt(_) | CVal::AFloat(_) => true,
             CVal::Vec(c) | CVal::Mat(c) | CVal::Array(c) => c.iter().any(CVal::is_abstract),
-            CVal::Struct(f) => f.iter().any(|(_, v)| v.is_abstract()),
+            CVal::Result(f) => f.iter().any(|(_, v)| v.is_abstract()),
             _ => false,
         }
     }
@@ -139,8 +147,8 @@ impl CVal {
     /// The scalars the value holds.
     pub fn leaves(&self) -> usize {
         match self {
-            CVal::Vec(c) | CVal::Mat(c) | CVal::Array(c) => c.iter().map(CVal::leaves).sum(),
-            CVal::Struct(f) => f.iter().map(|(_, v)| v.leaves()).sum(),
+            CVal::Vec(c) | CVal::Mat(c) | CVal::Array(c) | CVal::Struct(_, c) => c.iter().map(CVal::leaves).sum(),
+            CVal::Result(f) => f.iter().map(|(_, v)| v.leaves()).sum(),
             _ => 1,
         }
     }
@@ -150,7 +158,9 @@ impl CVal {
             CVal::Vec(c) => CVal::Vec(c.iter().map(|x| x.map(f)).collect::<Eval<_>>()?),
             CVal::Mat(c) => CVal::Mat(c.iter().map(|x| x.map(f)).collect::<Eval<_>>()?),
             CVal::Array(c) => CVal::Array(c.iter().map(|x| x.map(f)).collect::<Eval<_>>()?),
-            CVal::Struct(_) => return Err(Fault::NotConst),
+            CVal::Result(_) => return Err(Fault::NotConst),
+            // Its fields have types of their own.
+            CVal::Struct(..) => self.clone(),
             s => f(s)?,
         })
     }
@@ -161,7 +171,7 @@ impl CVal {
             CVal::AFloat(v) => v,
             CVal::I32(v) => f64::from(v),
             CVal::U32(v) => f64::from(v),
-            CVal::F32(v) => f64::from(v),
+            CVal::F32(v) | CVal::F16(v) => f64::from(v),
             _ => return None,
         })
     }
@@ -176,12 +186,50 @@ impl CVal {
         })
     }
 
-    pub(crate) fn components(&self) -> Vec<CVal> {
+    pub(crate) fn components(&self) -> &[CVal] {
         match self {
-            CVal::Vec(c) => c.clone(),
-            s => vec![s.clone()],
+            CVal::Vec(c) => c,
+            s => std::slice::from_ref(s),
         }
     }
+}
+
+/// `v` rounded to half precision (ties to even), an infinity past its range.
+pub(crate) fn round_f16(v: f64) -> f64 {
+    // From 65520 on, halfway past the largest value 65504, a value rounds to infinity.
+    if v.abs() >= 65520.0 {
+        return v * f64::INFINITY;
+    }
+    // Eleven significant bits, in units no smaller than 2^-24.
+    let (_, e) = crate::wgsl_const_fns::frexp_f64(v);
+    let unit = 2f64.powi((e - 11).max(-24) as i32);
+    (v / unit).round_ties_even() * unit
+}
+
+/// The bits of `v` rounded to half precision.
+pub(crate) fn half_bits(v: f64) -> u16 {
+    let v = round_f16(v);
+    let sign = if v.is_sign_negative() { 0x8000 } else { 0 };
+    let a = v.abs();
+    sign | if !a.is_finite() {
+        0x7c00
+    } else if a < 2f64.powi(-14) {
+        (a * 2f64.powi(24)) as u16
+    } else {
+        let (f, e) = crate::wgsl_const_fns::frexp_f64(a);
+        (((e + 14) as u16) << 10) + (f * 2048.0) as u16 - 1024
+    }
+}
+
+/// The value of the half-precision `bits`.
+pub(crate) fn half_value(bits: u16) -> f64 {
+    let (e, m) = (i32::from(bits >> 10 & 31), f64::from(bits & 1023));
+    let a = match e {
+        0 => m * 2f64.powi(-24),
+        31 => if m == 0.0 { f64::INFINITY } else { f64::NAN },
+        _ => (1024.0 + m) * 2f64.powi(e - 25),
+    };
+    if bits & 0x8000 != 0 { -a } else { a }
 }
 
 /// A float result of kind `k`; an infinity or a NaN is a shader-creation error.
@@ -189,7 +237,8 @@ pub(crate) fn float_of(k: Sk, v: f64) -> Eval<CVal> {
     match k {
         Sk::AFloat if v.is_finite() => Ok(CVal::AFloat(v)),
         Sk::F32 if (v as f32).is_finite() => Ok(CVal::F32(v as f32)),
-        Sk::AFloat | Sk::F32 => fail(format!("{} result {v} is not finite", k.name())),
+        Sk::F16 if round_f16(v).is_finite() => Ok(CVal::F16(round_f16(v) as f32)),
+        Sk::AFloat | Sk::F32 | Sk::F16 => fail(format!("{} result {v} is not finite", k.name())),
         _ => Err(Fault::NotConst),
     }
 }
@@ -221,24 +270,29 @@ pub(crate) fn convert(v: &CVal, to: Sk) -> Eval<CVal> {
         (s, to) if s.kind() == Some(to) => Ok(s.clone()),
         (CVal::AInt(x), Sk::AFloat) => Ok(CVal::AFloat(*x as f64)),
         (CVal::AInt(x), Sk::I32 | Sk::U32) => int_of(to, i128::from(*x)),
-        (CVal::AInt(x), Sk::F32) => float_of(Sk::F32, *x as f64),
-        (CVal::AFloat(x), Sk::F32) => float_of(Sk::F32, *x),
+        (CVal::AInt(x), Sk::F32 | Sk::F16) => float_of(to, *x as f64),
+        (CVal::AFloat(x), Sk::F32 | Sk::F16) => float_of(to, *x),
         _ => Err(Fault::NotConst),
     })
+}
+
+/// The first and last f32 values inside an i32 or u32, for constant folding
+/// and the clamp emitted for runtime conversions.
+pub(crate) fn f32_integer_bounds(signed: bool) -> [f32; 2] {
+    if signed { [i32::MIN as f32, 2_147_483_520.0] } else { [0.0, 4_294_967_040.0] }
 }
 
 /// A float converted to an integer type: rounded toward zero and clamped to the range. An f32
 /// clamps to the f32 values inside the range (WGSL: `u32(1e20f)` is 4294967040); an
 /// AbstractFloat converts exactly (the CTS builds u32 words from `u32(ldexp(f, 53))`).
-fn float_to_int(x: f64, to: Sk, from_f32: bool) -> CVal {
-    let (lo, hi) = match (to, from_f32) {
-        (Sk::I32, true) => (-2_147_483_648.0, 2_147_483_520.0),
-        (Sk::I32, false) => (-2_147_483_648.0, 2_147_483_647.0),
-        (_, true) => (0.0, 4_294_967_040.0),
-        (_, false) => (0.0, 4_294_967_295.0),
-    };
-    let t = x.trunc().clamp(lo, hi);
-    if to == Sk::I32 { CVal::I32(t as i32) } else { CVal::U32(t as u32) }
+fn float_to_int(mut x: f64, to: Sk, from_f32: bool) -> CVal {
+    let signed = to == Sk::I32;
+    if from_f32 {
+        let [lo, hi] = f32_integer_bounds(signed).map(f64::from);
+        x = x.clamp(lo, hi);
+    }
+    // Rust's float-to-integer cast truncates and saturates.
+    if signed { CVal::I32(x as i32) } else { CVal::U32(x as u32) }
 }
 
 /// The value constructor `T(e)` of a scalar (WGSL §17.1.2): numeric conversion.
@@ -250,12 +304,13 @@ fn cast(v: &CVal, to: Sk) -> Eval<CVal> {
         match to {
             Sk::Bool => Ok(CVal::Bool(match *s {
                 CVal::AFloat(x) => x != 0.0,
-                CVal::F32(x) => x != 0.0,
+                CVal::F32(x) | CVal::F16(x) => x != 0.0,
                 ref i => i.as_i128().known()? != 0,
             })),
             Sk::I32 | Sk::U32 => match *s {
                 CVal::AFloat(x) => Ok(float_to_int(x, to, false)),
                 CVal::F32(x) => Ok(float_to_int(f64::from(x), to, true)),
+                CVal::F16(x) => Ok(float_to_int(f64::from(x), to, false)),
                 CVal::AInt(x) => int_of(to, i128::from(x)),
                 // i32 <-> u32 reinterpret the bits.
                 CVal::I32(x) => Ok(CVal::U32(x as u32)),
@@ -263,7 +318,7 @@ fn cast(v: &CVal, to: Sk) -> Eval<CVal> {
                 CVal::Bool(b) => int_of(to, i128::from(b)),
                 _ => Err(Fault::NotConst),
             },
-            Sk::F32 | Sk::AFloat => match s {
+            Sk::F32 | Sk::F16 | Sk::AFloat => match s {
                 CVal::Bool(b) => float_of(to, if *b { 1.0 } else { 0.0 }),
                 n => float_of(to, n.as_f64().known()?),
             },
@@ -295,23 +350,20 @@ pub(crate) fn unify(vals: &[CVal]) -> Eval<(Vec<CVal>, Sk)> {
     Ok((vals.iter().map(|v| convert(v, k)).collect::<Eval<_>>()?, k))
 }
 
-fn splat(v: CVal, n: usize) -> CVal {
-    match v {
-        CVal::Vec(_) => v,
-        s => CVal::Vec(vec![s; n]),
-    }
-}
-
 /// Applies a scalar function componentwise over equally shaped vectors (scalars splat).
 pub(crate) fn zip_n(args: &[CVal], f: &mut impl FnMut(&[CVal]) -> Eval<CVal>) -> Eval<CVal> {
-    let n = args.iter().filter_map(|a| if let CVal::Vec(c) = a { Some(c.len()) } else { None }).max();
+    let n = args.iter().find_map(|a| if let CVal::Vec(c) = a { Some(c.len()) } else { None });
     let Some(n) = n else { return f(args) };
-    let lanes: Vec<Vec<CVal>> = args.iter().map(|a| splat(a.clone(), n).components()).collect();
-    if lanes.iter().any(|l| l.len() != n) {
+    if args.iter().any(|a| matches!(a, CVal::Vec(c) if c.len() != n)) {
         return Err(Fault::NotConst);
     }
-    let out: Eval<Vec<CVal>> = (0..n).map(|i| f(&lanes.iter().map(|l| l[i].clone()).collect::<Vec<_>>())).collect();
-    Ok(CVal::Vec(out?))
+    let mut lane = Vec::with_capacity(args.len());
+    let out = (0..n).map(|i| {
+        lane.clear();
+        lane.extend(args.iter().map(|a| if let CVal::Vec(c) = a { &c[i] } else { a }).cloned());
+        f(&lane)
+    }).collect::<Eval<_>>()?;
+    Ok(CVal::Vec(out))
 }
 
 pub(crate) fn scalar_binary(op: WgslBinOp, a: &CVal, b: &CVal) -> Eval<CVal> {
@@ -334,17 +386,10 @@ pub(crate) fn scalar_binary(op: WgslBinOp, a: &CVal, b: &CVal) -> Eval<CVal> {
             Mul => float_of(k, x * y),
             Div => float_of(k, x / y),
             Rem => float_of(k, x % y),
-            Lt => Ok(CVal::Bool(x < y)),
-            Le => Ok(CVal::Bool(x <= y)),
-            Gt => Ok(CVal::Bool(x > y)),
-            Ge => Ok(CVal::Bool(x >= y)),
-            Eq => Ok(CVal::Bool(x == y)),
-            Ne => Ok(CVal::Bool(x != y)),
-            _ => Err(Fault::NotConst),
+            _ => op.compare(x, y).map(CVal::Bool).known(),
         };
     }
     let (x, y) = (a.as_i128().known()?, b.as_i128().known()?);
-    let bits = |v: i128| v as i64 as u64;
     let width: i128 = if k == Sk::AInt { 64 } else { 32 };
     match op {
         Add => int_wrapping(k, x + y),
@@ -355,24 +400,23 @@ pub(crate) fn scalar_binary(op: WgslBinOp, a: &CVal, b: &CVal) -> Eval<CVal> {
         Div => int_of(k, x / y),
         Rem => int_of(k, x % y),
         BitAnd | BitOr | BitXor => {
-            let r = match op { BitAnd => bits(x) & bits(y), BitOr => bits(x) | bits(y), _ => bits(x) ^ bits(y) };
+            let r = op.wrapping_i64(x as i64, y as i64).known()?;
             Ok(match k {
-                Sk::AInt => CVal::AInt(r as i64),
-                Sk::I32 => CVal::I32(r as u32 as i32),
+                Sk::AInt => CVal::AInt(r),
+                Sk::I32 => CVal::I32(r as i32),
                 _ => CVal::U32(r as u32),
             })
         }
+        // An AbstractInt shifts by any amount: a left shift that drops a bit overflows, a right
+        // shift past its width leaves the sign.
+        Shl if k == Sk::AInt && x == 0 => Ok(CVal::AInt(0)),
+        Shl if k == Sk::AInt && y >= width => fail(format!("{x} << {y} overflows an AbstractInt")),
+        Shr if k == Sk::AInt => Ok(CVal::AInt((x >> y.min(width)) as i64)),
         Shl | Shr if !(0..width).contains(&y) => fail(format!("shift by {y} is not below the bit width {width}")),
         // The shift must keep every bit (WGSL: a const shift that overflows is an error).
         Shl => int_of(k, x << y),
         Shr => int_of(k, x >> y),
-        Lt => Ok(CVal::Bool(x < y)),
-        Le => Ok(CVal::Bool(x <= y)),
-        Gt => Ok(CVal::Bool(x > y)),
-        Ge => Ok(CVal::Bool(x >= y)),
-        Eq => Ok(CVal::Bool(x == y)),
-        Ne => Ok(CVal::Bool(x != y)),
-        _ => Err(Fault::NotConst),
+        _ => op.compare(x, y).map(CVal::Bool).known(),
     }
 }
 
@@ -388,8 +432,8 @@ pub(crate) fn dot(a: &[CVal], b: &[CVal]) -> Eval<CVal> {
     Ok(acc)
 }
 
-fn columns(m: &[CVal]) -> Eval<Vec<Vec<CVal>>> {
-    m.iter().map(|c| if let CVal::Vec(c) = c { Ok(c.clone()) } else { Err(Fault::NotConst) }).collect()
+pub(crate) fn columns(m: &[CVal]) -> Eval<Vec<&[CVal]>> {
+    m.iter().map(|c| if let CVal::Vec(c) = c { Ok(c.as_slice()) } else { Err(Fault::NotConst) }).collect()
 }
 
 /// Matrix arithmetic; operand shapes must agree (`matCxR * vecC`, `vecR * matCxR`,
@@ -416,9 +460,8 @@ fn mat_binary(op: WgslBinOp, a: &CVal, b: &CVal) -> Eval<CVal> {
                 .map(CVal::Vec)
         }
         (Mul, CVal::Vec(v), CVal::Mat(m)) => Ok(CVal::Vec(columns(m)?.iter().map(|c| dot(v, c)).collect::<Eval<_>>()?)),
-        (Mul, CVal::Mat(x), CVal::Mat(y)) => {
-            let lhs = CVal::Mat(x.clone());
-            Ok(CVal::Mat(columns(y)?.into_iter().map(|c| mat_binary(Mul, &lhs, &CVal::Vec(c))).collect::<Eval<_>>()?))
+        (Mul, CVal::Mat(_), CVal::Mat(y)) if y.iter().all(|c| matches!(c, CVal::Vec(_))) => {
+            Ok(CVal::Mat(y.iter().map(|column| mat_binary(Mul, a, column)).collect::<Eval<_>>()?))
         }
         _ => Err(Fault::NotConst),
     }
@@ -428,11 +471,10 @@ fn mat_binary(op: WgslBinOp, a: &CVal, b: &CVal) -> Eval<CVal> {
 pub fn binary(op: WgslBinOp, a: CVal, b: CVal) -> Eval<CVal> {
     use WgslBinOp::*;
     if matches!(a, CVal::Mat(_)) || matches!(b, CVal::Mat(_)) {
-        let (ua, ub) = match unify(&[a.clone(), b.clone()]) {
-            Ok((u, _)) => (u[0].clone(), u[1].clone()),
-            Err(_) => (a, b),
-        };
-        return mat_binary(op, &ua, &ub);
+        let args = [a, b];
+        let converted = unify(&args);
+        let pair = converted.as_ref().map_or(args.as_slice(), |(u, _)| u.as_slice());
+        return mat_binary(op, &pair[0], &pair[1]);
     }
     if matches!(op, Shl | Shr) {
         // The shift count is a u32; the shifted value keeps its own kind.
@@ -445,11 +487,12 @@ pub fn binary(op: WgslBinOp, a: CVal, b: CVal) -> Eval<CVal> {
 
 pub fn unary(op: WgslUnaryOp, v: CVal) -> Eval<CVal> {
     v.map(&mut |s| match (op, s) {
-        (WgslUnaryOp::Neg, CVal::AInt(x)) => x.checked_neg().map(CVal::AInt).ok_or_else(|| Fault::Error(format!("-({x}) overflows AbstractInt"))),
-        // Concrete integers wrap.
+        // Integers wrap.
+        (WgslUnaryOp::Neg, CVal::AInt(x)) => Ok(CVal::AInt(x.wrapping_neg())),
         (WgslUnaryOp::Neg, CVal::I32(x)) => Ok(CVal::I32(x.wrapping_neg())),
         (WgslUnaryOp::Neg, CVal::AFloat(x)) => Ok(CVal::AFloat(-x)),
         (WgslUnaryOp::Neg, CVal::F32(x)) => Ok(CVal::F32(-x)),
+        (WgslUnaryOp::Neg, CVal::F16(x)) => Ok(CVal::F16(-x)),
         (WgslUnaryOp::Not, CVal::Bool(b)) => Ok(CVal::Bool(!b)),
         (WgslUnaryOp::BitNot, CVal::AInt(x)) => Ok(CVal::AInt(!x)),
         (WgslUnaryOp::BitNot, CVal::I32(x)) => Ok(CVal::I32(!x)),
@@ -461,6 +504,10 @@ pub fn unary(op: WgslUnaryOp, v: CVal) -> Eval<CVal> {
 /// Builds a value of type `ty` from constructor arguments (`vec3<f32>(...)`, `array<u32, 4>(...)`).
 fn construct(ty: &WgslType, args: &[CVal]) -> Eval<CVal> {
     match ty {
+        WgslType::Scalar(s) if args.is_empty() => cast(&CVal::AInt(0), Sk::of_scalar(*s).known()?),
+        WgslType::Vec(n, s) if args.is_empty() => {
+            Ok(CVal::Vec(vec![cast(&CVal::AInt(0), Sk::of_scalar(*s).known()?)?; *n as usize]))
+        }
         WgslType::Scalar(s) if args.len() == 1 => cast(&args[0], Sk::of_scalar(*s).known()?),
         WgslType::Vec(n, s) => {
             let comps = vector_comps(*n as usize, args).known()?;
@@ -481,30 +528,34 @@ fn vector_comps(n: usize, args: &[CVal]) -> Option<Vec<CVal>> {
             return Some(vec![s.clone(); n]);
         }
     }
-    let flat: Vec<CVal> = args.iter().flat_map(CVal::components).collect();
+    let flat: Vec<CVal> = args.iter().flat_map(CVal::components).cloned().collect();
     (flat.len() == n).then_some(flat)
 }
 
 /// `matCxR(...)` from columns or from `c * r` scalars; `k` the element kind (`None`: inferred).
 fn matrix(c: usize, r: usize, args: &[CVal], k: Option<Sk>) -> Eval<CVal> {
-    let flat: Vec<CVal> = match args {
-        [CVal::Mat(cols)] => cols.iter().flat_map(CVal::components).collect(),
-        _ => args.iter().flat_map(CVal::components).collect(),
-    };
+    let values = if let [CVal::Mat(cols)] = args { cols.as_slice() } else { args };
+    let flat: Vec<CVal> = values.iter().flat_map(CVal::components).cloned().collect();
     if flat.len() != c * r {
         return Err(Fault::NotConst);
     }
     let (flat, uk) = unify(&flat)?;
+    // Half-precision matrices are lowered as runtime code.
+    if uk == Sk::F16 {
+        return Err(Fault::NotConst);
+    }
     let k = k.unwrap_or(if uk == Sk::AInt { Sk::AFloat } else { uk });
-    let flat: Vec<CVal> = flat.iter().map(|v| cast(v, k)).collect::<Eval<_>>()?;
-    Ok(CVal::Mat(flat.chunks(r).map(|col| CVal::Vec(col.to_vec())).collect()))
+    let columns = flat.chunks(r).map(|col| {
+        col.iter().map(|v| cast(v, k)).collect::<Eval<_>>().map(CVal::Vec)
+    });
+    columns.collect::<Eval<_>>().map(CVal::Mat)
 }
 
 /// The automatic conversion of `v` to type `ty` (a typed `const` or an array element): a value
 /// out of the type's range is an error, a value of another shape is not converted.
 pub fn convert_to(v: &CVal, ty: &WgslType) -> Eval<CVal> {
     match (ty, v) {
-        (WgslType::Scalar(s), v) if !matches!(v, CVal::Vec(_) | CVal::Mat(_) | CVal::Array(_) | CVal::Struct(_)) => {
+        (WgslType::Scalar(s), v) if !matches!(v, CVal::Vec(_) | CVal::Mat(_) | CVal::Array(_) | CVal::Struct(..) | CVal::Result(_)) => {
             convert(v, Sk::of_scalar(*s).known()?)
         }
         (WgslType::Vec(n, s), CVal::Vec(c)) if c.len() == *n as usize => convert(v, Sk::of_scalar(*s).known()?),
@@ -512,6 +563,7 @@ pub fn convert_to(v: &CVal, ty: &WgslType) -> Eval<CVal> {
         (WgslType::Array(et, len), CVal::Array(es)) if len.is_none_or(|l| l as usize == es.len()) => {
             Ok(CVal::Array(es.iter().map(|e| convert_to(e, et)).collect::<Eval<_>>()?))
         }
+        (WgslType::Struct(i), CVal::Struct(of, _)) if i == of => Ok(v.clone()),
         _ => Err(Fault::NotConst),
     }
 }
@@ -521,6 +573,10 @@ pub trait ConstScope {
     /// The value of a constant in scope; `None` for anything else (a runtime value).
     fn ident(&self, name: &str) -> Option<&CVal>;
     fn resolve(&self, ty: &WgslTypeExpr) -> Option<WgslType>;
+    /// The module's struct of this index, once laid out.
+    fn structure(&self, _index: usize) -> Option<&CheckedWgslStruct> {
+        None
+    }
     /// A user function of this name shadows a builtin.
     fn user_fn(&self, _name: &str) -> bool {
         false
@@ -548,15 +604,6 @@ fn element<'v>(base: &'v CVal, i: &CVal) -> Eval<&'v CVal> {
         Some(v) => Ok(v),
         None => fail(format!("index {i} is out of bounds for {} elements", c.len())),
     }
-}
-
-/// The component index of swizzle letter `ch` and its set (`xyzw` 0, `rgba` 1).
-fn swizzle_lane(ch: u8) -> Option<(usize, u8)> {
-    Some(match ch {
-        b'x' => (0, 0), b'y' => (1, 0), b'z' => (2, 0), b'w' => (3, 0),
-        b'r' => (0, 1), b'g' => (1, 1), b'b' => (2, 1), b'a' => (3, 1),
-        _ => return None,
-    })
 }
 
 /// Evaluates const-expressions; `abstract_seen` records whether an abstract number took part,
@@ -607,25 +654,33 @@ impl<'s> ConstEval<'s> {
             WgslExprKind::I32Lit(v) => CVal::I32(*v),
             WgslExprKind::U32Lit(v) => CVal::U32(*v),
             WgslExprKind::F32Lit(v) => CVal::F32(*v),
-            WgslExprKind::F16Lit(_) => return Err(Fault::NotConst),
+            WgslExprKind::F16Lit(v) => float_of(Sk::F16, f64::from(*v))?,
             WgslExprKind::Ident(_) => self.place(e)?.known()?.clone(),
             WgslExprKind::Unary(op, inner) => unary(*op, self.eval(inner)?)?,
-            WgslExprKind::Binary(op, l, r) => binary(*op, self.eval(l)?, self.eval(r)?)?,
+            WgslExprKind::Binary(op, l, r) => match (op, self.eval(l)?) {
+                // The left operand decides: the right one is not evaluated.
+                (WgslBinOp::And, CVal::Bool(false)) => CVal::Bool(false),
+                (WgslBinOp::Or, CVal::Bool(true)) => CVal::Bool(true),
+                (op, l) => binary(*op, l, self.eval(r)?)?,
+            },
             WgslExprKind::Bitcast { ty, arg } => self.bitcast(ty, arg)?,
             WgslExprKind::TypeCall { ty, args } => {
                 let ty = self.scope.resolve(ty).known()?;
-                // A zero-value constructor (`T()`) is left to the runtime lowering.
-                if args.is_empty() {
-                    return Err(Fault::NotConst);
-                }
-                construct(&ty, &self.eval_all(args)?)?
+                self.construct(&ty, &self.eval_all(args)?)?
             }
             WgslExprKind::Call { callee, args } => {
                 if self.scope.user_fn(callee) {
                     return Err(Fault::NotConst);
                 }
                 let args = self.eval_all(args)?;
-                self.call(callee, &args)?
+                match self.call(callee, &args) {
+                    // A struct or an alias has no meaning of its own here.
+                    Err(Fault::NotConst) => {
+                        let ty = self.scope.resolve(&WgslTypeExpr::Named(callee.clone())).known()?;
+                        self.construct(&ty, &args)?
+                    }
+                    v => v?,
+                }
             }
             WgslExprKind::Index(base, idx) => match self.place(e)? {
                 // An element of a named constant: only the element is copied.
@@ -637,18 +692,20 @@ impl<'s> ConstEval<'s> {
                 }
             },
             WgslExprKind::Field(base, field) => match self.eval(base)? {
-                CVal::Struct(fields) => fields.into_iter().find(|(n, _)| *n == field.as_str()).known()?.1,
+                CVal::Struct(of, mut values) => {
+                    let fields = &self.scope.structure(of).known()?.fields;
+                    values.swap_remove(fields.iter().position(|f| f.name == *field).known()?)
+                }
+                CVal::Result(fields) => fields.into_iter().find(|(n, _)| *n == field.as_str()).known()?.1,
                 CVal::Vec(c) => {
                     // One letter set per swizzle (`.xr` is not a swizzle), each within the vector.
-                    let lanes: Vec<(usize, u8)> = field.bytes().map(swizzle_lane).collect::<Option<_>>().known()?;
-                    if lanes.iter().any(|l| l.1 != lanes[0].1) {
-                        return Err(Fault::NotConst);
-                    }
-                    let l: Vec<CVal> = lanes.iter().map(|(i, _)| c.get(*i).cloned()).collect::<Option<_>>().known()?;
-                    match l.len() {
-                        1 => l[0].clone(),
-                        2..=4 => CVal::Vec(l),
-                        _ => return Err(Fault::NotConst),
+                    let (lanes, count) = crate::wgsl_ast::swizzle_lanes(field).known()?;
+                    if count == 1 {
+                        c.get(lanes[0] as usize).known()?.clone()
+                    } else {
+                        let values = lanes[..count as usize].iter()
+                            .map(|&i| c.get(i as usize).cloned()).collect::<Option<_>>().known()?;
+                        CVal::Vec(values)
                     }
                 }
                 _ => return Err(Fault::NotConst),
@@ -692,8 +749,9 @@ impl<'s> ConstEval<'s> {
     }
 
     fn bitcast(&self, ty: &WgslTypeExpr, arg: &WgslExpr) -> Eval<CVal> {
-        let to_k = match self.scope.resolve(ty).known()? {
-            WgslType::Scalar(s) | WgslType::Vec(_, s) => Sk::of_scalar(s).known()?,
+        let (lanes, to_k) = match self.scope.resolve(ty).known()? {
+            WgslType::Scalar(s) => (1, Sk::of_scalar(s).known()?),
+            WgslType::Vec(n, s) => (usize::from(n), Sk::of_scalar(s).known()?),
             _ => return Err(Fault::NotConst),
         };
         let v = self.eval(arg)?;
@@ -705,61 +763,65 @@ impl<'s> ConstEval<'s> {
             (Sk::AFloat, _) => convert(&v, Sk::F32)?,
             _ => v,
         };
-        v.map(&mut |s| {
-            let bits = match *s {
-                CVal::I32(x) => x as u32,
-                CVal::U32(x) => x,
-                CVal::F32(x) => x.to_bits(),
-                _ => return Err(Fault::NotConst),
-            };
-            match to_k {
-                Sk::I32 => Ok(CVal::I32(bits as i32)),
-                Sk::U32 => Ok(CVal::U32(bits)),
-                Sk::F32 => float_of(Sk::F32, f64::from(f32::from_bits(bits))),
+        if v.kind() == Some(to_k) { return Ok(v); }
+        let parts = v.components();
+        let halves: Vec<u16> = parts.iter().filter_map(|s| if let CVal::F16(x) = *s { Some(half_bits(x.into())) } else { None }).collect();
+        let words: Vec<u32> = if halves.is_empty() {
+            parts.iter().map(|s| match *s {
+                CVal::I32(x) => Ok(x as u32),
+                CVal::U32(x) => Ok(x),
+                CVal::F32(x) => Ok(x.to_bits()),
                 _ => Err(Fault::NotConst),
+            }).collect::<Eval<_>>()?
+        } else {
+            halves.chunks(2).map(|h| if let [low, high] = *h { Ok(u32::from(low) | u32::from(high) << 16) } else { Err(Fault::NotConst) }).collect::<Eval<_>>()?
+        };
+        let mut out = Vec::with_capacity(lanes);
+        for bits in words {
+            match to_k {
+                Sk::I32 => out.push(CVal::I32(bits as i32)),
+                Sk::U32 => out.push(CVal::U32(bits)),
+                Sk::F32 => out.push(float_of(Sk::F32, f32::from_bits(bits).into())?),
+                Sk::F16 => for h in [bits as u16, (bits >> 16) as u16] { out.push(float_of(Sk::F16, half_value(h))?); },
+                _ => return Err(Fault::NotConst),
             }
-        })
+        }
+        match out.len() {
+            n if n != lanes => Err(Fault::NotConst),
+            1 => out.pop().known(),
+            _ => Ok(CVal::Vec(out)),
+        }
+    }
+
+    fn construct(&self, ty: &WgslType, args: &[CVal]) -> Eval<CVal> {
+        let WgslType::Struct(index) = ty else { return construct(ty, args) };
+        let fields = &self.scope.structure(*index).known()?.fields;
+        if !args.is_empty() && args.len() != fields.len() {
+            return Err(Fault::NotConst);
+        }
+        let values = fields.iter().enumerate().map(|(i, f)| match args.get(i) {
+            Some(v) => convert_to(v, &f.ty),
+            None => construct(&f.ty, &[]),
+        });
+        Ok(CVal::Struct(*index, values.collect::<Eval<_>>()?))
     }
 
     fn call(&self, callee: &str, args: &[CVal]) -> Eval<CVal> {
-        let ty = |s: IrScalar| WgslType::Scalar(s);
-        match callee {
-            "bool" => return construct(&ty(IrScalar::Bool), args),
-            "i32" => return construct(&ty(IrScalar::I32), args),
-            "u32" => return construct(&ty(IrScalar::U32), args),
-            "f32" => return construct(&ty(IrScalar::F32), args),
-            "array" => {
-                let (elems, _) = unify(args)?;
-                return Ok(CVal::Array(elems));
-            }
-            _ => {}
+        if let Some(ty) = scalar_type(callee).or_else(|| predeclared_alias(callee)) {
+            return construct(&ty, args);
         }
-        let b = callee.as_bytes();
-        if callee.starts_with("vec") && (4..=5).contains(&b.len()) && (b'2'..=b'4').contains(&b[3]) {
-            let n = (b[3] - b'0') as usize;
-            let k = match b.get(4) {
-                None => None,
-                Some(b'f') => Some(Sk::F32),
-                Some(b'i') => Some(Sk::I32),
-                Some(b'u') => Some(Sk::U32),
-                _ => return Err(Fault::NotConst),
-            };
-            let comps = vector_comps(n, args).known()?;
-            return Ok(CVal::Vec(match k {
-                Some(k) => comps.iter().map(|c| cast(c, k)).collect::<Eval<_>>()?,
-                None => unify(&comps)?.0,
-            }));
+        if callee == "array" {
+            return Ok(CVal::Array(unify(args)?.0));
         }
-        if callee.starts_with("mat") && (6..=7).contains(&b.len()) && b[4] == b'x' {
-            let (c, r) = (b[3].wrapping_sub(b'0') as usize, b[5].wrapping_sub(b'0') as usize);
-            if !(2..=4).contains(&c) || !(2..=4).contains(&r) {
-                return Err(Fault::NotConst);
+        if let Some(n) = vector_width(callee.as_bytes()) {
+            if args.is_empty() {
+                return Ok(CVal::Vec(vec![CVal::AInt(0); n as usize]));
             }
-            return match b.get(6) {
-                None => matrix(c, r, args, None),
-                Some(b'f') => matrix(c, r, args, Some(Sk::F32)),
-                _ => Err(Fault::NotConst),
-            };
+            let comps = vector_comps(n as usize, args).known()?;
+            return Ok(CVal::Vec(unify(&comps)?.0));
+        }
+        if let Some((c, r)) = matrix_shape(callee.as_bytes()) {
+            return matrix(c as usize, r as usize, args, None);
         }
         builtin(callee, args)
     }

@@ -10,8 +10,12 @@ pub const MAX_ENTITY_NAME_LEN: usize = 32;
 
 /// Looks up one exact name (without the leading `&`).
 pub fn lookup_entity(name: &str) -> Option<&'static str> {
+    lookup_bytes(name.as_bytes())
+}
+
+fn lookup_bytes(name: &[u8]) -> Option<&'static str> {
     NAMED_ENTITIES
-        .binary_search_by(|(n, _)| n.as_bytes().cmp(name.as_bytes()))
+        .binary_search_by(|(n, _)| n.as_bytes().cmp(name))
         .ok()
         .map(|i| NAMED_ENTITIES[i].1)
 }
@@ -32,14 +36,14 @@ pub fn match_entity_prefix(input: &[char]) -> Option<(usize, &'static str)> {
             break;
         }
     }
-    while len > 0 {
-        let key = &buf[..len];
-        if let Ok(i) = NAMED_ENTITIES.binary_search_by(|(n, _)| n.as_bytes().cmp(key)) {
-            return Some((len, NAMED_ENTITIES[i].1));
-        }
-        len -= 1;
-    }
-    None
+    match_entity_prefix_bytes(&buf[..len])
+}
+
+/// Longest match in the ASCII name after the ampersand, including a trailing
+/// semicolon when present. A legacy name can match just the start of the run.
+pub fn match_entity_prefix_bytes(input: &[u8]) -> Option<(usize, &'static str)> {
+    let end = input.len().min(MAX_ENTITY_NAME_LEN);
+    (1..=end).rev().find_map(|len| lookup_bytes(&input[..len]).map(|value| (len, value)))
 }
 
 /// Replacement for a numeric reference in the C1 control range 0x80..=0x9F.

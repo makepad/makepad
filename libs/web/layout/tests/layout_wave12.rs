@@ -60,12 +60,10 @@ fn lane_box(engine: &StyleEngine, vp: ViewportCtx, css: &str, items: &[(&'static
             };
             let mut node = LayoutInputNode::element(id, tag, style, text);
             if tag == "img" {
-                if let LayoutInputNode::Element {
-                    intrinsic_size, image, ..
-                } = &mut node
+                if let LayoutInputNode::Element { replaced, .. } = &mut node
                 {
-                    *intrinsic_size = Some(Size::new(80.0, 40.0));
-                    *image = Some(ImageHandle(1));
+                    replaced.intrinsic_size = Some(Size::new(80.0, 40.0));
+                    replaced.content = Some(makepad_web_layout::PaintContent::Image(ImageHandle(1)));
                 }
             }
             node
@@ -200,7 +198,7 @@ fn auto_items_size_each_lane_and_percentage_rows_resolve_against_intrinsic_heigh
         ],
     );
     assert_eq!(
-        t.find(LayoutNodeId(1)).unwrap().grid_tracks.as_ref().unwrap().0,
+        t.find(LayoutNodeId(1)).unwrap().grid_tracks().unwrap().0,
         [40.0, 70.0]
     );
     let t = scene(
@@ -282,7 +280,7 @@ fn automatic_spans_reserve_auto_fit_lanes_and_implicit_tracks_extend_the_grid() 
         ],
     );
     assert_eq!(
-        t.find(LayoutNodeId(1)).unwrap().grid_tracks.as_ref().unwrap().0,
+        t.find(LayoutNodeId(1)).unwrap().grid_tracks().unwrap().0,
         [20.0, 20.0, 0.0, 20.0, 0.0]
     );
     assert_eq!(rect(&t, 2).x, 40.0);

@@ -1,8 +1,10 @@
 //! Conformance tests and interactive-frame microbenchmarks for `makepad-web-renderer`.
+#![forbid(unsafe_code)]
 
+use makepad_web_types::{BackdropFilterData, BorderData, BoxShadowData, FillGradientData, FormControlData};
 use makepad_web_renderer::domain_ipc::{decode_event, encode_event};
 use makepad_web_renderer::makepad_widgets;
-use makepad_web_renderer::painter::{item_bounds, plan_paint, plan_paint_with, PaintOp, PlanEnv};
+use makepad_web_renderer::painter::{item_bounds_in, plan_paint, plan_paint_with, PaintOp, PlanEnv};
 use makepad_web_renderer::wt::{
     BlendMode, BorderRadii, BorderStyle, CanvasHandle, ClipShape, Color, DisplayItem, DisplayList, EdgeSizes,
     FilterOp, FontSpec, FormControlKind, GradientFill, GradientKind, GradientStop, PageEvent, Point, Rect, ScrollId,
@@ -23,15 +25,15 @@ fn register(vm: &mut ScriptVm) {
 
 fn realistic_font_stack(size_px: f32, weight: u16) -> FontSpec {
     FontSpec {
-        families: vec![
-            "-apple-system".into(),
-            "BlinkMacSystemFont".into(),
-            "Segoe UI".into(),
-            "Roboto".into(),
-            "Helvetica Neue".into(),
-            "Arial".into(),
-            "sans-serif".into(),
-        ],
+        families: FontSpec::families_from_strs(&[
+            "-apple-system",
+            "BlinkMacSystemFont",
+            "Segoe UI",
+            "Roboto",
+            "Helvetica Neue",
+            "Arial",
+            "sans-serif",
+        ]),
         size_px,
         weight,
         italic: false,
@@ -41,49 +43,35 @@ fn realistic_font_stack(size_px: f32, weight: u16) -> FontSpec {
 }
 
 fn build_large_plain_page(item_groups: usize) -> DisplayList {
-    let mut items = Vec::with_capacity(item_groups * 5 + 4);
-    items.push(DisplayItem::PushScroll { id: ScrollId(0), offset: Point::new(0.0, 400.0) });
+    let mut list = DisplayList::new(Size::new(1280.0, 800.0), Size::new(1280.0, (item_groups as f32) * 24.0), Color::WHITE);
+    list.items.reserve(item_groups * 5 + 4);
+    list.push(DisplayItem::PushScroll { id: ScrollId(0), offset: Point::new(0.0, 400.0) });
     let body_font = realistic_font_stack(14.0, 400);
     let bold_font = realistic_font_stack(16.0, 700);
+    let plain = TextDecoration::default();
     for i in 0..item_groups {
         let y = (i as f32) * 24.0;
         let rect = Rect::new(16.0, y, 760.0, 22.0);
-        items.push(DisplayItem::FillRect {
+        list.push(DisplayItem::FillRect {
             rect,
             color: if i % 2 == 0 { Color::rgb(248, 249, 250) } else { Color::WHITE },
             radii: BorderRadii::all(4.0),
         });
-        items.push(DisplayItem::Border {
+        list.push(BorderData {
             rect,
             widths: EdgeSizes::all(1.0),
             colors: [Color::rgb(220, 224, 228); 4],
             styles: [BorderStyle::Solid; 4],
             radii: BorderRadii::all(4.0),
         });
-        items.push(DisplayItem::TextRun {
-            pos: Point::new(24.0, y + 4.0),
-            max_width: 240.0,
-            text: format!("Interactive row item number {}", i % 64),
-            font: if i % 5 == 0 { bold_font.clone() } else { body_font.clone() },
-            color: Color::rgb(24, 24, 28),
-            decoration: TextDecoration::default(),
-        });
-        items.push(DisplayItem::TextRun {
-            pos: Point::new(280.0, y + 4.0),
-            max_width: 460.0,
-            text: "The quick brown fox jumps over the lazy dog 0123456789".into(),
-            font: body_font.clone(),
-            color: Color::rgb(64, 70, 80),
-            decoration: TextDecoration::default(),
-        });
+        let label = format!("Interactive row item number {}", i % 64);
+        let font = if i % 5 == 0 { &bold_font } else { &body_font };
+        list.push_text_run(Point::new(24.0, y + 4.0), 240.0, &label, font, Color::rgb(24, 24, 28), plain);
+        let pangram = "The quick brown fox jumps over the lazy dog 0123456789";
+        list.push_text_run(Point::new(280.0, y + 4.0), 460.0, pangram, &body_font, Color::rgb(64, 70, 80), plain);
     }
-    items.push(DisplayItem::PopScroll);
-    DisplayList {
-        viewport: Size::new(1280.0, 800.0),
-        content_size: Size::new(1280.0, (item_groups as f32) * 24.0),
-        background: Color::WHITE,
-        items,
-    }
+    list.push(DisplayItem::PopScroll);
+    list
 }
 
 fn build_layered_page(groups: usize) -> DisplayList {
@@ -106,11 +94,13 @@ fn build_layered_page(groups: usize) -> DisplayList {
         content_size: Size::new(1280.0, 2000.0),
         background: Color::WHITE,
         items,
+        ..Default::default()
     }
 }
 
 fn build_paint_scene() -> DisplayList {
-    let mut items = Vec::new();
+    let mut list = DisplayList::new(Size::new(1280.0, 800.0), Size::new(1280.0, 800.0), Color::WHITE);
+    let items = &mut list.items;
     let body_font = realistic_font_stack(14.0, 400);
     let head_font = realistic_font_stack(20.0, 700);
     let grad = GradientFill {
@@ -127,41 +117,31 @@ fn build_paint_scene() -> DisplayList {
         let y = ((i / 10) as f32) * 30.0 + 8.0;
         let r = Rect::new(x, y, 116.0, 26.0);
         items.push(DisplayItem::FillRect { rect: r, color: Color::rgb(245, 247, 250), radii: BorderRadii::all(4.0) });
-        items.push(DisplayItem::Border {
+        items.push(DisplayItem::from(BorderData {
             rect: r,
             widths: EdgeSizes::all(1.0),
             colors: [Color::rgb(210, 215, 220); 4],
             styles: [BorderStyle::Solid; 4],
             radii: BorderRadii::all(4.0),
-        });
+        }));
         if i % 5 == 0 {
-            items.push(DisplayItem::FillGradient {
+            items.push(DisplayItem::from(FillGradientData {
                 rect: Rect::new(x, y, 116.0, 4.0),
                 radii: BorderRadii::ZERO,
                 tile: Rect::new(x, y, 116.0, 4.0),
                 pitch: Size::ZERO,
                 fill: grad.clone(),
-            });
+            }));
         }
     }
     for i in 0..400 {
         let x = ((i % 8) as f32) * 155.0 + 16.0;
         let y = ((i / 8) as f32) * 15.0 + 12.0;
-        items.push(DisplayItem::TextRun {
-            pos: Point::new(x, y),
-            max_width: 148.0,
-            text: format!("Cell value {}", i % 32),
-            font: if i % 8 == 0 { head_font.clone() } else { body_font.clone() },
-            color: Color::rgb(20, 24, 30),
-            decoration: TextDecoration::default(),
-        });
+        let text = format!("Cell value {}", i % 32);
+        let font = if i % 8 == 0 { &head_font } else { &body_font };
+        list.push_text_run(Point::new(x, y), 148.0, &text, font, Color::rgb(20, 24, 30), TextDecoration::default());
     }
-    DisplayList {
-        viewport: Size::new(1280.0, 800.0),
-        content_size: Size::new(1280.0, 800.0),
-        background: Color::WHITE,
-        items,
-    }
+    list
 }
 
 #[test]
@@ -172,13 +152,13 @@ fn microbenchmark_text_measure_plan_paint_and_ipc() {
         realistic_font_stack(14.0, 700),
         realistic_font_stack(16.0, 400),
         realistic_font_stack(22.0, 600),
-        FontSpec { families: vec!["monospace".into()], size_px: 13.0, ..Default::default() },
+        FontSpec { families: FontSpec::families_from_strs(&["monospace"]), size_px: 13.0, ..Default::default() },
     ];
 
     on_test_cx(move || {
         let mut cx = checkout_test_cx(register);
         let mut fonts = WebFonts::new(&mut cx);
-        let store = WebResourceStore::new();
+        let mut store = WebResourceStore::new();
 
         // Warm once so one-time font loading isn't mixed with steady-state interactive reflows.
         {
@@ -239,14 +219,14 @@ fn microbenchmark_text_measure_plan_paint_and_ipc() {
         let size = dvec2(1280.0, 800.0);
         pass.set_size(&mut cx, size);
         let mut draw_list = DrawList2d::new(&mut cx);
-        let paint_once = |cx: &mut Cx, painter: &mut DisplayListPainter, draw_list: &mut DrawList2d| {
+        let mut paint_once = |cx: &mut Cx, painter: &mut DisplayListPainter, draw_list: &mut DrawList2d| {
             let event = DrawEvent::default();
             let mut draw = CxDraw::new(cx, &event);
             let mut cx2d = Cx2d::new(&mut draw);
             cx2d.begin_pass(&pass, Some(2.0));
             draw_list.begin_always(&mut cx2d);
             cx2d.begin_root_turtle(size, Layout::flow_down());
-            painter.paint(&mut cx2d, dvec2(0.0, 0.0), &paint_scene, &store);
+            painter.paint(&mut cx2d, dvec2(0.0, 0.0), &paint_scene, &mut store);
             cx2d.end_pass_sized_turtle();
             draw_list.end(&mut cx2d);
             cx2d.end_pass(&pass);
@@ -276,11 +256,11 @@ fn microbenchmark_text_measure_plan_paint_and_ipc() {
 
         // 6. Steady-state settled-font text measurement (10,000 measure_width + 2,000 font_metrics).
         let settled_specs = [
-            FontSpec { families: vec!["sans-serif".into()], size_px: 14.0, weight: 400, ..Default::default() },
-            FontSpec { families: vec!["sans-serif".into()], size_px: 14.0, weight: 700, ..Default::default() },
-            FontSpec { families: vec!["sans-serif".into()], size_px: 16.0, weight: 400, ..Default::default() },
-            FontSpec { families: vec!["sans-serif".into()], size_px: 22.0, weight: 600, ..Default::default() },
-            FontSpec { families: vec!["monospace".into()], size_px: 13.0, weight: 400, ..Default::default() },
+            FontSpec { families: FontSpec::families_from_strs(&["sans-serif"]), size_px: 14.0, weight: 400, ..Default::default() },
+            FontSpec { families: FontSpec::families_from_strs(&["sans-serif"]), size_px: 14.0, weight: 700, ..Default::default() },
+            FontSpec { families: FontSpec::families_from_strs(&["sans-serif"]), size_px: 16.0, weight: 400, ..Default::default() },
+            FontSpec { families: FontSpec::families_from_strs(&["sans-serif"]), size_px: 22.0, weight: 600, ..Default::default() },
+            FontSpec { families: FontSpec::families_from_strs(&["monospace"]), size_px: 13.0, weight: 400, ..Default::default() },
         ];
         {
             let mut m = MakepadTextMeasurer::with_resources(&mut cx, &mut fonts, &store);
@@ -336,7 +316,7 @@ fn text_spacing_zero_size_and_font_order_cache_conformance() {
         }
 
         // Letter spacing measures cluster-by-cluster, matching GPU rendering exactly.
-        let base = FontSpec { families: vec!["sans-serif".into()], size_px: 16.0, ..Default::default() };
+        let base = FontSpec { families: FontSpec::families_from_strs(&["sans-serif"]), size_px: 16.0, ..Default::default() };
         let letter_spec = FontSpec { letter_spacing: 2.5, ..base.clone() };
         let word_spec = FontSpec { word_spacing: 6.0, ..base.clone() };
         {
@@ -362,7 +342,7 @@ fn text_spacing_zero_size_and_font_order_cache_conformance() {
         // Cache invalidation on set_font_order tie-break change and removal.
         let anton = fixture("../../../widgets/sheets/resources/Anton-Regular.ttf");
         let lexend = fixture("../../../widgets/sheets/resources/LexendZetta-Variable.ttf");
-        let family_spec = FontSpec { families: vec!["OrderFace".into()], size_px: 16.0, ..Default::default() };
+        let family_spec = FontSpec { families: FontSpec::families_from_strs(&["OrderFace"]), size_px: 16.0, ..Default::default() };
         let baseline = MakepadTextMeasurer::with_resources(&mut cx, &mut fonts, &store).measure_width(&family_spec, "HELLO");
         store.put_font(&mut cx, 10, "OrderFace", 400, 400, false, vec![], &anton).unwrap();
         store.put_font(&mut cx, 20, "OrderFace", 400, 400, false, vec![], &lexend).unwrap();
@@ -449,15 +429,10 @@ fn paint_plan_fast_path_flipped_clips_nested_clips_and_text_bounds() {
     assert_eq!(overlap_plan.stats.approximated_clips, 1, "inner rounded clip cuts outer corner arc");
 
     // TextRun with positive letter-spacing and max_width == 0 includes spacing in culling bounds.
-    let spaced_run = DisplayItem::TextRun {
-        pos: Point::new(-50.0, 20.0),
-        max_width: 0.0,
-        text: "ABCD".into(),
-        font: FontSpec { size_px: 10.0, letter_spacing: 30.0, ..Default::default() },
-        color: Color::BLACK,
-        decoration: TextDecoration::default(),
-    };
-    let bounds = item_bounds(&spaced_run).unwrap();
+    let mut spaced_list = DisplayList::default();
+    let spaced_font = FontSpec { size_px: 10.0, letter_spacing: 30.0, ..Default::default() };
+    let spaced_run = spaced_list.text_run(Point::new(-50.0, 20.0), 0.0, "ABCD", &spaced_font, Color::BLACK, TextDecoration::default());
+    let bounds = item_bounds_in(&spaced_list, &spaced_run).unwrap();
     assert!(bounds.right() > 50.0, "letter-spaced text bounds {bounds:?} must extend into viewport");
 }
 
@@ -468,8 +443,8 @@ fn backdrop_host_plan_variants_and_budget_degradation() {
     let box_rect = Rect::new(20.0, 20.0, 40.0, 40.0);
     let fg = DisplayItem::FillRect { rect: box_rect, color: Color::rgba(255, 255, 255, 80), radii: BorderRadii::ZERO };
     let host = DisplayItem::PushGroup { blend: BlendMode::Normal, isolate: false };
-    let blur = DisplayItem::BackdropFilter { rect: box_rect, radii: BorderRadii::ZERO, ops: vec![FilterOp::Blur(2.0)] };
-    let tint = DisplayItem::BackdropFilter { rect: box_rect, radii: BorderRadii::ZERO, ops: vec![FilterOp::ColorMatrix([0.5; 20])] };
+    let blur = DisplayItem::from(BackdropFilterData { rect: box_rect, radii: BorderRadii::ZERO, ops: vec![FilterOp::Blur(2.0)] });
+    let tint = DisplayItem::from(BackdropFilterData { rect: box_rect, radii: BorderRadii::ZERO, ops: vec![FilterOp::ColorMatrix([0.5; 20])] });
 
     // 1. PushBackdropHost -> PushOpacity(0.5) -> BackdropFilter(Blur) -> FillRect.
     let opacity_case = DisplayList {
@@ -495,7 +470,7 @@ fn backdrop_host_plan_variants_and_budget_degradation() {
     let folded_opacity_case = DisplayList {
         viewport: vp,
         items: vec![
-            bg.clone(), host.clone(), DisplayItem::PushOpacity(0.5), DisplayItem::PushClipShape(ellipse),
+            bg.clone(), host.clone(), DisplayItem::PushOpacity(0.5), DisplayItem::push_clip_shape(ellipse),
             blur.clone(), fg.clone(), DisplayItem::PopClip, DisplayItem::PopOpacity, DisplayItem::PopGroup,
         ],
         ..Default::default()
@@ -521,9 +496,13 @@ fn shader_backends_asymmetric_shadow_repeating_gradient_and_batch_order() {
     on_test_cx(|| {
         let mut cx = checkout_test_cx(register);
         let mut painter = cx.with_vm(DisplayListPainter::script_new_with_default);
-        let store = WebResourceStore::new();
+        let mut store = WebResourceStore::new();
 
         // Compile all renderer shaders across all 4 shader backends.
+        for draw in [&mut painter.draw_box.draw_vars, &mut painter.draw_layer.draw_vars, &mut painter.draw_blend.draw_vars,
+            &mut painter.draw_fx.draw_vars, &mut painter.draw_image.draw_vars] {
+            draw.ensure_compiled(&mut cx);
+        }
         for (draw, marker) in [
             (&painter.draw_box.draw_vars, "shadow_4"),
             (&painter.draw_box.draw_vars, "border_ink"),
@@ -547,14 +526,14 @@ fn shader_backends_asymmetric_shadow_repeating_gradient_and_batch_order() {
         let size = dvec2(240.0, 160.0);
         pass.set_size(&mut cx, size);
         let mut draw_list = DrawList2d::new(&mut cx);
-        let paint_one = |cx: &mut Cx, painter: &mut DisplayListPainter, draw_list: &mut DrawList2d, list: &DisplayList| {
+        let paint_one = |cx: &mut Cx, painter: &mut DisplayListPainter, draw_list: &mut DrawList2d, store: &mut WebResourceStore, list: &DisplayList| {
             let event = DrawEvent::default();
             let mut draw = CxDraw::new(cx, &event);
             let mut cx2d = Cx2d::new(&mut draw);
             cx2d.begin_pass(&pass, Some(2.0));
             draw_list.begin_always(&mut cx2d);
             cx2d.begin_root_turtle(size, Layout::flow_down());
-            painter.paint(&mut cx2d, dvec2(0.0, 0.0), list, &store);
+            painter.paint(&mut cx2d, dvec2(0.0, 0.0), list, store);
             cx2d.end_pass_sized_turtle();
             draw_list.end(&mut cx2d);
             cx2d.end_pass(&pass);
@@ -562,9 +541,9 @@ fn shader_backends_asymmetric_shadow_repeating_gradient_and_batch_order() {
 
         // Asymmetric BoxShadow preserves all 4 corner radii in vec_a.
         let asym_radii = BorderRadii { tl: 0.0, tr: 4.0, br: 12.0, bl: 24.0 };
-        paint_one(&mut cx, &mut painter, &mut draw_list, &DisplayList {
+        paint_one(&mut cx, &mut painter, &mut draw_list, &mut store, &DisplayList {
             viewport: Size::new(240.0, 160.0),
-            items: vec![DisplayItem::BoxShadow {
+            items: vec![DisplayItem::from(BoxShadowData {
                 rect: Rect::new(20.0, 20.0, 100.0, 60.0),
                 offset: Point::new(4.0, 6.0),
                 blur: 8.0,
@@ -572,15 +551,15 @@ fn shader_backends_asymmetric_shadow_repeating_gradient_and_batch_order() {
                 color: Color::rgba(0, 0, 0, 180),
                 radii: asym_radii,
                 inset: false,
-            }],
+            })],
             ..Default::default()
         });
         assert_eq!(painter.draw_box.vec_a, vec4(0.0, 4.0, 12.0, 24.0), "4-corner shadow radii preserved");
 
         // Zero-period repeating gradient collapses to last stop with finite window sentinels.
-        paint_one(&mut cx, &mut painter, &mut draw_list, &DisplayList {
+        paint_one(&mut cx, &mut painter, &mut draw_list, &mut store, &DisplayList {
             viewport: Size::new(240.0, 160.0),
-            items: vec![DisplayItem::FillGradient {
+            items: vec![DisplayItem::from(FillGradientData {
                 rect: Rect::new(0.0, 0.0, 80.0, 40.0),
                 radii: BorderRadii::ZERO,
                 tile: Rect::new(0.0, 0.0, 80.0, 40.0),
@@ -593,7 +572,7 @@ fn shader_backends_asymmetric_shadow_repeating_gradient_and_batch_order() {
                     ],
                     repeating: true,
                 },
-            }],
+            })],
             ..Default::default()
         });
         assert!(painter.draw_box.vec_b.x.is_finite() && painter.draw_box.vec_b.y.is_finite(),
@@ -602,37 +581,28 @@ fn shader_backends_asymmetric_shadow_repeating_gradient_and_batch_order() {
             "zero-period repeating gradient must collapse to last stop (blue): {:?}", painter.draw_box.color0);
 
         // Trailing space in underlined TextRun stays seamlessly underlined.
-        let font = FontSpec { families: vec!["sans-serif".into()], size_px: 16.0, ..Default::default() };
+        let font = FontSpec { families: FontSpec::families_from_strs(&["sans-serif"]), size_px: 16.0, ..Default::default() };
         let w_trimmed = painter.fonts.width_with(&mut cx, &font, "hello", Some(&store));
         let w_with_space = painter.fonts.width_with(&mut cx, &font, "hello ", Some(&store));
         assert!(w_with_space > w_trimmed);
-        paint_one(&mut cx, &mut painter, &mut draw_list, &DisplayList {
-            viewport: Size::new(240.0, 160.0),
-            items: vec![DisplayItem::TextRun {
-                pos: Point::new(10.0, 20.0),
-                max_width: 0.0,
-                text: "hello ".into(),
-                font: font.clone(),
-                color: Color::TRANSPARENT,
-                decoration: TextDecoration { underline: true, color: Color::BLACK, ..Default::default() },
-            }],
-            ..Default::default()
-        });
-        assert!((painter.draw_box.box_rect.z - w_with_space).abs() < 0.05,
-            "underline width {} must include trailing space ({w_with_space})", painter.draw_box.box_rect.z);
+        let mut underlined = DisplayList { viewport: Size::new(240.0, 160.0), ..Default::default() };
+        let underline = TextDecoration { underline: true, color: Color::BLACK, ..Default::default() };
+        underlined.push_text_run(Point::new(10.0, 20.0), 0.0, "hello ", &font, Color::TRANSPARENT, underline);
+        paint_one(&mut cx, &mut painter, &mut draw_list, &mut store, &underlined);
+        // Both ends are on device pixels (two to a unit): the line starts at 10 and ends where the space does.
+        assert_eq!(painter.draw_box.box_rect.z, (w_with_space * 2.0).round() / 2.0,
+            "the underline must include the trailing space ({w_with_space}, without it {w_trimmed})");
 
         // Batching preserves exact z-order across alternating Box / Text / Box / Text runs.
-        paint_one(&mut cx, &mut painter, &mut draw_list, &DisplayList {
-            viewport: Size::new(240.0, 160.0),
-            background: Color::TRANSPARENT,
-            items: vec![
-                DisplayItem::FillRect { rect: Rect::new(0.0, 0.0, 50.0, 20.0), color: Color::WHITE, radii: BorderRadii::ZERO },
-                DisplayItem::TextRun { pos: Point::new(4.0, 4.0), max_width: 40.0, text: "A".into(), font: font.clone(), color: Color::BLACK, decoration: TextDecoration::default() },
-                DisplayItem::FillRect { rect: Rect::new(0.0, 20.0, 50.0, 20.0), color: Color::WHITE, radii: BorderRadii::ZERO },
-                DisplayItem::TextRun { pos: Point::new(4.0, 24.0), max_width: 40.0, text: "B".into(), font, color: Color::BLACK, decoration: TextDecoration::default() },
-            ],
-            ..Default::default()
-        });
+        let mut interleaved = DisplayList { viewport: Size::new(240.0, 160.0), background: Color::TRANSPARENT, ..Default::default() };
+        interleaved.push(DisplayItem::FillRect { rect: Rect::new(0.0, 0.0, 50.0, 20.0), color: Color::WHITE, radii: BorderRadii::ZERO });
+        interleaved.push_text_run(Point::new(4.0, 4.0), 40.0, "A", &font, Color::BLACK, TextDecoration::default());
+        interleaved.push(DisplayItem::FillRect { rect: Rect::new(0.0, 20.0, 50.0, 20.0), color: Color::WHITE, radii: BorderRadii::ZERO });
+        interleaved.push_text_run(Point::new(4.0, 24.0), 40.0, "B", &font, Color::BLACK, TextDecoration::default());
+        paint_one(&mut cx, &mut painter, &mut draw_list, &mut store, &interleaved);
+        let ascent = painter.fonts.layout_with(&mut cx, &font, "B", &store).rows[0].ascender_in_lpxs;
+        let baseline = (painter.draw_text.xf_anchor.y + ascent) * 2.0;
+        assert!((baseline - baseline.round()).abs() < 1e-3, "the baseline is on a device pixel: {baseline}");
         let box_shader = painter.draw_box.draw_vars.draw_shader_id.unwrap();
         let text_shader = painter.draw_text.draw_vars.draw_shader_id.unwrap();
         let items = &cx.draw_lists[draw_list.draw_list_id()].draw_items;
@@ -640,7 +610,66 @@ fn shader_backends_asymmetric_shadow_repeating_gradient_and_batch_order() {
             .filter_map(|i| items[i].kind.draw_call().map(|c| c.draw_shader_id))
             .collect();
         assert_eq!(shaders, [box_shader, text_shader, box_shader, text_shader], "batched z-order preserved");
+
+        // Boxes after text that touch none of its glyphs join the box call before it: underlined
+        // links and the boxes between them take one box and one text call, where list order
+        // switches kind nine times. A clip closes the box batch; it reopens in the same call.
+        let (box_shader, text_shader) = (box_shader.index, text_shader.index);
+        let link = TextDecoration { underline: true, color: Color::rgb(0, 0, 200), ..Default::default() };
+        let mut links = DisplayList { viewport: Size::new(240.0, 160.0), background: Color::TRANSPARENT, ..Default::default() };
+        links.push(DisplayItem::FillRect { rect: Rect::new(0.0, 0.0, 240.0, 160.0), color: Color::WHITE, radii: BorderRadii::ZERO });
+        links.push(DisplayItem::PushClip { rect: Rect::new(2.0, 2.0, 8.0, 8.0), radii: BorderRadii::ZERO });
+        links.push(DisplayItem::FillRect { rect: Rect::new(0.0, 0.0, 12.0, 12.0), color: Color::rgb(200, 0, 0), radii: BorderRadii::ZERO });
+        links.push(DisplayItem::PopClip);
+        for row in 0..4 {
+            let y = 16.0 + row as f32 * 34.0;
+            links.push_text_run(Point::new(10.0, y), 120.0, "link", &font, Color::rgb(0, 0, 200), link);
+            links.push(DisplayItem::FillRect { rect: Rect::new(200.0, y, 12.0, 12.0), color: Color::rgb(250, 180, 0), radii: BorderRadii::all(2.0) });
+        }
+        paint_one(&mut cx, &mut painter, &mut draw_list, &mut store, &links);
+        assert_eq!(draw_calls(&cx, &draw_list), [(box_shader, 10), (text_shader, 16)], "boxes clear of the text share its box call");
+
+        // A styled button only adds its label. Native faces clear of earlier labels
+        // join the background, but a button on top of a label must cover it.
+        let button = |x, face| DisplayItem::from(FormControlData {
+            rect: Rect::new(x, 20., 60., 32.), face, disabled: false, accent: None, font_size: 14., ink: Color::BLACK,
+            kind: FormControlKind::Button { label: "Go".into(), pressed: false },
+        });
+        let mut buttons = DisplayList { viewport: Size::new(240., 160.), background: Color::TRANSPARENT, ..Default::default() };
+        buttons.push(DisplayItem::FillRect { rect: Rect::new(0., 0., 240., 160.), color: Color::WHITE, radii: BorderRadii::ZERO });
+        buttons.push(button(0., false));
+        buttons.push(button(80., false));
+        buttons.push(button(160., true));
+        paint_one(&mut cx, &mut painter, &mut draw_list, &mut store, &buttons);
+        assert_eq!(draw_calls(&cx, &draw_list), [(box_shader, 3), (text_shader, 6)]);
+        buttons.push(button(0., true));
+        paint_one(&mut cx, &mut painter, &mut draw_list, &mut store, &buttons);
+        assert_eq!(draw_calls(&cx, &draw_list), [(box_shader, 3), (text_shader, 6), (box_shader, 2), (text_shader, 2)]);
+
+        // A box over glyphs drawn since the box call starts a call after them; so does a
+        // line-through over its own glyphs. A box after it joins that call.
+        let mut covered = DisplayList { viewport: Size::new(240.0, 160.0), background: Color::TRANSPARENT, ..Default::default() };
+        covered.push(DisplayItem::FillRect { rect: Rect::new(0.0, 0.0, 240.0, 160.0), color: Color::WHITE, radii: BorderRadii::ZERO });
+        covered.push_text_run(Point::new(10.0, 10.0), 120.0, "cover", &font, Color::BLACK, TextDecoration::default());
+        covered.push(DisplayItem::FillRect { rect: Rect::new(20.0, 14.0, 10.0, 6.0), color: Color::rgba(255, 0, 0, 128), radii: BorderRadii::ZERO });
+        let struck = TextDecoration { line_through: true, ..Default::default() };
+        covered.push_text_run(Point::new(10.0, 60.0), 120.0, "struck", &font, Color::BLACK, struck);
+        covered.push(DisplayItem::FillRect { rect: Rect::new(200.0, 120.0, 12.0, 12.0), color: Color::BLACK, radii: BorderRadii::ZERO });
+        paint_one(&mut cx, &mut painter, &mut draw_list, &mut store, &covered);
+        assert_eq!(draw_calls(&cx, &draw_list), [(box_shader, 1), (text_shader, 5), (box_shader, 1), (text_shader, 6), (box_shader, 2)],
+            "a box over glyphs keeps list order");
     });
+}
+
+/// The shader and instance count of each draw call of `list`, in draw order.
+fn draw_calls(cx: &Cx, list: &DrawList2d) -> Vec<(usize, usize)> {
+    let items = &cx.draw_lists[list.draw_list_id()].draw_items;
+    (0..items.len())
+        .filter_map(|i| {
+            let call = items[i].kind.draw_call()?;
+            Some((call.draw_shader_id.index, items[i].instances.as_ref().map_or(0, |b| b.len()) / call.total_instance_slots.max(1)))
+        })
+        .collect()
 }
 
 #[test]
@@ -668,14 +697,14 @@ fn form_controls_long_text_scroll_accent_nan_range_and_canvas_reuse() {
         let size = dvec2(200.0, 100.0);
         pass.set_size(&mut cx, size);
         let mut draw_list = DrawList2d::new(&mut cx);
-        let paint_one = |cx: &mut Cx, painter: &mut DisplayListPainter, draw_list: &mut DrawList2d, list: &DisplayList| {
+        let mut paint_one = |cx: &mut Cx, painter: &mut DisplayListPainter, draw_list: &mut DrawList2d, list: &DisplayList| {
             let event = DrawEvent::default();
             let mut draw = CxDraw::new(cx, &event);
             let mut cx2d = Cx2d::new(&mut draw);
             cx2d.begin_pass(&pass, Some(2.0));
             draw_list.begin_always(&mut cx2d);
             cx2d.begin_root_turtle(size, Layout::flow_down());
-            painter.paint(&mut cx2d, dvec2(0.0, 0.0), list, &store);
+            painter.paint(&mut cx2d, dvec2(0.0, 0.0), list, &mut store);
             cx2d.end_pass_sized_turtle();
             draw_list.end(&mut cx2d);
             cx2d.end_pass(&pass);
@@ -688,7 +717,7 @@ fn form_controls_long_text_scroll_accent_nan_range_and_canvas_reuse() {
         paint_one(&mut cx, &mut painter, &mut draw_list, &DisplayList {
             viewport: Size::new(200.0, 100.0),
             background: Color::TRANSPARENT,
-            items: vec![DisplayItem::FormControl {
+            items: vec![DisplayItem::from(FormControlData {
                 rect: input_rect,
                 kind: FormControlKind::TextInput {
                     value: long_text.into(),
@@ -702,7 +731,7 @@ fn form_controls_long_text_scroll_accent_nan_range_and_canvas_reuse() {
                 face: true,
                 accent: Some(custom_accent),
                 ink: Color::BLACK,
-            }],
+            })],
             ..Default::default()
         });
         // Last drawn box is the 1px caret inside inner [16, 84].
@@ -714,7 +743,7 @@ fn form_controls_long_text_scroll_accent_nan_range_and_canvas_reuse() {
         paint_one(&mut cx, &mut painter, &mut draw_list, &DisplayList {
             viewport: Size::new(200.0, 100.0),
             background: Color::TRANSPARENT,
-            items: vec![DisplayItem::FormControl {
+            items: vec![DisplayItem::from(FormControlData {
                 rect: Rect::new(10.0, 50.0, 120.0, 20.0),
                 kind: FormControlKind::Range { value: f32::NAN, focused: false, active: false },
                 font_size: 14.0,
@@ -722,7 +751,7 @@ fn form_controls_long_text_scroll_accent_nan_range_and_canvas_reuse() {
                 face: true,
                 accent: None,
                 ink: Color::BLACK,
-            }],
+            })],
             ..Default::default()
         });
         assert!(painter.draw_box.rect_pos.x.is_finite() && painter.draw_box.rect_size.x.is_finite());

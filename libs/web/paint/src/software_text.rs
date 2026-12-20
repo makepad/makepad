@@ -33,6 +33,38 @@ pub enum AhemGlyphShape {
     HorizontalBar,
 }
 
+impl AhemGlyphShape {
+    /// The synthetic face covers the precomposed Latin-1 letters but has no
+    /// mark glyphs. A decomposed pair uses its single equivalent cell, including
+    /// the short capital E with acute. Uncomposable pairs retain their advances.
+    pub(crate) fn compose(base: char, suffix: &str) -> Option<Self> {
+        let mark = suffix.chars().next()?;
+        let (letters, composed) = match mark {
+            '\u{300}' => ("AEIOUaeiou", "ÀÈÌÒÙàèìòù"),
+            '\u{301}' => ("AEIOUYaeiouy", "ÁÉÍÓÚÝáéíóúý"),
+            '\u{302}' => ("AEIOUaeiou", "ÂÊÎÔÛâêîôû"),
+            '\u{303}' => ("ANOano", "ÃÑÕãñõ"),
+            '\u{308}' => ("AEIOUaeiouy", "ÄËÏÖÜäëïöüÿ"),
+            '\u{30a}' => ("Aa", "Åå"),
+            '\u{327}' => ("Cc", "Çç"),
+            _ => return None,
+        };
+        composed.chars().nth(letters.find(base)?).map(ahem_glyph_shape)
+    }
+
+    /// Bounds of the rectangular outline in a unit em cell.
+    pub(crate) fn bounds(self) -> Option<Rect> {
+        Some(match self {
+            Self::Blank => return None,
+            Self::FullSquare => Rect::new(0., 0., 1., 1.),
+            Self::AscenderBar => Rect::new(0., 0., 1., 0.8),
+            Self::DescenderBar => Rect::new(0., 0.8, 1., 0.2),
+            Self::VerticalBar => Rect::new(0.2, 0., 0.2, 1.),
+            Self::HorizontalBar => Rect::new(0., 0.2, 1., 0.2),
+        })
+    }
+}
+
 /// Unicode `Default_Ignorable_Code_Point`s: zero advance and invisible in all fonts
 /// (excluding Cc controls, which render visibly in non-Ahem per CSS Text 3 §4.1.2).
 fn default_ignorable(ch: char) -> bool {
@@ -169,8 +201,8 @@ impl TextMeasurer for SoftwareTextMeasurer {
 enum GlyphKind<'a> {
     Ahem(AhemGlyphShape),
     Bitmap,
-    /// A TrueType outline: drawn even at zero advance (marks), empty outlines still advance.
-    Outline(&'a SfntFace, u16),
+    /// Face, glyph index and baseline offset. Marks may have zero advance.
+    Outline(&'a SfntFace, u16, f32),
 }
 
 fn is_emoji_base(ch: char) -> bool {
@@ -192,6 +224,12 @@ enum RunFont<'a> {
 /// marks, joiners and consumed ligature letters after it).
 type Walked<'a> = (char, GlyphKind<'a>, f32, f32, bool);
 
+/// Horizontal origin that centres an unattached mark's ink on its base.
+fn mark_origin(face: &SfntFace, id: u16, em: f32, centre: f32) -> Option<f32> {
+    let (left, right) = face.outlines()?.x_extent(id)?;
+    Some(centre - (left + right) * 0.5 * em / face.units_per_em())
+}
+
 impl<'a> RunFont<'a> {
     fn resolve(font: &FontSpec, fonts: Option<&'a SoftwareFonts>) -> Self {
         if let Some(fonts) = fonts.filter(|fonts| !fonts.is_empty()) {
@@ -203,17 +241,17 @@ impl<'a> RunFont<'a> {
         }
     }
 
-    /// The advance in `em` and the ink of `ch` in the form `choice` asks for. A lam that
-    /// ligates records its alef's byte in `ligated`; the alef then draws nothing.
-    fn glyph(&self, ch: char, choice: Choice, ligated: &mut Option<usize>) -> (f32, GlyphKind<'a>) {
+    /// The advance in `em` and the ink of `ch` in the form `choice` asks for, at CSS `weight`. A
+    /// lam that ligates records its alef's byte in `ligated`; the alef then draws nothing.
+    fn glyph(&self, ch: char, suffix: &str, choice: Choice, weight: u16, ligated: &mut Option<usize>) -> (f32, GlyphKind<'a>) {
         if default_ignorable(ch) { return (0.0, GlyphKind::Bitmap); }
         let ahem = || (ahem_advance(ch), GlyphKind::Ahem(ahem_glyph_shape(ch)));
         let run = match self {
-            Self::Ahem => return ahem(),
-            Self::Synthetic => return (non_ahem_advance(ch), GlyphKind::Bitmap),
+            Self::Ahem if triangle_bitmap(ch).is_none() => return ahem(),
+            Self::Ahem | Self::Synthetic => return (non_ahem_advance(ch), GlyphKind::Bitmap),
             Self::Faces(run) => run,
         };
-        let (face, id) = match resolve_base(run, ch) {
+        let (face, id) = match resolve_base(run, ch, suffix) {
             ResolvedGlyph::Ahem => return ahem(),
             ResolvedGlyph::Synthetic => return (non_ahem_advance(ch), GlyphKind::Bitmap),
             ResolvedGlyph::Face { face, id } => (face, id),
@@ -222,7 +260,7 @@ impl<'a> RunFont<'a> {
             Choice::Base => id,
             Choice::Form(form) => positional_id(face, id, Some(form)),
             Choice::LamAlef { ligature, alef, at, fallback } => {
-                let same = matches!(resolve_base(run, alef), ResolvedGlyph::Face { face: f, .. } if std::ptr::eq(f, face));
+                let same = matches!(resolve_base(run, alef, ""), ResolvedGlyph::Face { face: f, .. } if std::ptr::eq(f, face));
                 match face.glyph(ligature).filter(|_| same) {
                     Some(lig) => {
                         *ligated = Some(at);
@@ -232,8 +270,8 @@ impl<'a> RunFont<'a> {
                 }
             }
         };
-        let kind = if face.outlines().is_some() { GlyphKind::Outline(face, id) } else { GlyphKind::Bitmap };
-        (face.advance_em(id), kind)
+        let kind = if face.has_outlines() { GlyphKind::Outline(face, id, 0.0) } else { GlyphKind::Bitmap };
+        (face.advance_em_at(id, weight), kind)
     }
 
     /// Glyphs in logical order with their pen positions; returns the run's advance.
@@ -242,26 +280,34 @@ impl<'a> RunFont<'a> {
         let (mut advance, mut spacing, mut scalar, mut at) = (0.0, 0.0, 0, 0);
         let (mut ligated, mut base) = (None, None::<(f32, f32)>);
         for cluster in makepad_web_types::spacing_clusters(text) {
+            let mut composed = false;
             for (i, ch) in cluster.char_indices() {
                 let choice = choices.and_then(|c| c.get(scalar)).copied().unwrap_or(Choice::Base);
                 scalar += 1;
-                let (width, kind) = if ligated == Some(at + i) {
+                if composed {
+                    composed = false;
+                    continue;
+                }
+                let (width, mut kind) = if ligated == Some(at + i) {
                     ligated = None;
                     (0.0, GlyphKind::Bitmap)
                 } else {
-                    self.glyph(ch, choice, &mut ligated)
+                    self.glyph(ch, &cluster[i + ch.len_utf8()..], choice, font.weight, &mut ligated)
                 };
+                if i == 0 && ch.len_utf8() < cluster.len() && matches!(kind, GlyphKind::Ahem(_)) {
+                    if let Some(shape) = AhemGlyphShape::compose(ch, &cluster[ch.len_utf8()..]) {
+                        kind = GlyphKind::Ahem(shape);
+                        composed = true;
+                    }
+                }
                 // The bitmap represents a joined emoji by its base glyph. Ahem paints each character.
                 let joined = i == 0 && ch.len_utf8() < cluster.len() && !matches!(kind, GlyphKind::Ahem(_))
                     && is_zwj_emoji_cluster(cluster);
                 let (mut x, w) = (advance * em + spacing, width * em);
                 // Without mark positioning tables, a zero-advance mark centres its ink over
                 // the glyph it follows (HarfBuzz's fallback), not at the pen after it.
-                if let (GlyphKind::Outline(face, id), true, Some((bx, bw))) = (kind, w == 0.0, base) {
-                    if let Some((x0, x1)) = face.outlines().and_then(|o| o.x_extent(id)) {
-                        let k = em / face.units_per_em();
-                        x = bx + (bw - (x1 - x0) * k) / 2.0 - x0 * k;
-                    }
+                if let (GlyphKind::Outline(face, id, _), true, Some((bx, bw))) = (kind, w == 0.0, base) {
+                    x = mark_origin(face, id, em, bx + bw * 0.5).unwrap_or(x);
                 }
                 place((ch, kind, x, w, w > 0.0 || base.is_none()));
                 if w > 0.0 { base = Some((x, w)); }
@@ -277,12 +323,57 @@ impl<'a> RunFont<'a> {
         advance * em + spacing
     }
 
+    /// Shape a single-face run as a whole so layout and ink share substitutions,
+    /// pair adjustments and mark offsets. A fallback boundary keeps the per-scalar walk.
+    fn shaped(&self, font: &FontSpec, text: &str, place: &mut impl FnMut(char, GlyphKind<'a>, f32, f32)) -> Option<f32> {
+        let Self::Faces(run) = self else { return None };
+        let mut glyphs = text.char_indices().filter(|&(_, ch)| !default_ignorable(ch))
+            .map(|(i, ch)| (ch, resolve_base(run, ch, &text[i + ch.len_utf8()..])));
+        let (_, ResolvedGlyph::Face { face, .. }) = glyphs.next()? else { return None };
+        // A missing mark can still compose with its base in this face. The
+        // shaper rejects any remaining .notdef, retaining normal fallback.
+        if !face.can_shape() || glyphs.any(|(ch, glyph)| !matches!(glyph,
+            ResolvedGlyph::Face { face: other, .. } if std::ptr::eq(face, other))
+            && !(combining_mark(ch) && face.glyph(ch).is_none())) {
+            return None;
+        }
+        let glyphs = face.shape(text, font.letter_spacing != 0.0)?;
+        let infos = glyphs.glyph_infos();
+        let scale = font.size_px.max(0.0) / face.units_per_em();
+        let (mut x, mut space, mut mark_shift) = (0.0, None, 0.0);
+        for (i, (g, p)) in infos.iter().zip(glyphs.glyph_positions()).enumerate() {
+            let cluster = &text[g.cluster as usize..];
+            let ch = cluster.chars().next()?;
+            let w = p.x_advance as f32 * scale;
+            let kind = GlyphKind::Outline(face, g.glyph_id as u16, -(p.y_offset as f32) * scale);
+            // A face can have GPOS mark lookups but no base anchor on a space.
+            // Centre an unattached mark there and carry its attached marks along.
+            if w > 0.0 {
+                space = ch.is_whitespace().then_some((g.cluster, x + w * 0.5));
+                mark_shift = 0.0;
+            } else if let Some((_, centre)) = space.filter(|&(start, _)| start == g.cluster) {
+                if p.x_offset == 0 && p.y_offset == 0 {
+                    mark_shift = mark_origin(face, g.glyph_id as u16, font.size_px, centre).unwrap_or(x) - x;
+                }
+            } else {
+                mark_shift = 0.0;
+            }
+            place(ch, kind, x + p.x_offset as f32 * scale + mark_shift, w);
+            x += w;
+            if font.is_spaced() && infos.get(i + 1).is_none_or(|next| next.cluster != g.cluster) {
+                x += font.cluster_spacing(cluster);
+            }
+        }
+        Some(x)
+    }
+
     /// Places each glyph at a run-relative pen position and returns the run's advance;
     /// measuring and drawing share this walk. Arabic arrives in logical order at the
     /// run's visual left edge: letters take their joined forms, and each span of Arabic
     /// units (a base with its marks, or a zero-width joiner) is laid out mirrored, so
     /// the first logical unit ends at the span's right edge.
     fn place_glyphs(&self, font: &FontSpec, text: &str, mut place: impl FnMut(char, GlyphKind<'a>, f32, f32)) -> f32 {
+        if let Some(width) = self.shaped(font, text, &mut place) { return width; }
         let Some(choices) = choices(text) else {
             return self.walk(font, text, None, |(ch, kind, x, w, _)| place(ch, kind, x, w));
         };
@@ -320,6 +411,31 @@ impl<'a> RunFont<'a> {
     }
 }
 
+/// CFF charstrings use cubic contours in font coordinates (positive y points up).
+struct GlyphPath {
+    pen: Point,
+    k: f32,
+    path: makepad_svg::path::VectorPath,
+}
+
+impl ttf_parser::OutlineBuilder for GlyphPath {
+    fn move_to(&mut self, x: f32, y: f32) {
+        self.path.move_to(self.pen.x + x * self.k, self.pen.y - y * self.k);
+    }
+    fn line_to(&mut self, x: f32, y: f32) {
+        self.path.line_to(self.pen.x + x * self.k, self.pen.y - y * self.k);
+    }
+    fn quad_to(&mut self, a: f32, b: f32, x: f32, y: f32) {
+        let (p, k) = (self.pen, self.k);
+        self.path.quad_to(p.x + a * k, p.y - b * k, p.x + x * k, p.y - y * k);
+    }
+    fn curve_to(&mut self, a: f32, b: f32, c: f32, d: f32, x: f32, y: f32) {
+        let (p, k) = (self.pen, self.k);
+        self.path.bezier_to(p.x + a * k, p.y - b * k, p.x + c * k, p.y - d * k, p.x + x * k, p.y - y * k);
+    }
+    fn close(&mut self) { self.path.close(); }
+}
+
 impl Raster<'_> {
     pub(super) fn text(&mut self, pos: Point, max_width: f32, text: &str, font: &FontSpec, color: Color, decoration: TextDecoration) {
         let em = font.size_px.max(0.0);
@@ -328,7 +444,13 @@ impl Raster<'_> {
             run.run_width(font, text)
         } else { 0.0 };
         let deco_width = if max_width.is_finite() && max_width > 0. { max_width } else { run_width };
-        let thickness = decoration.thickness.unwrap_or((em / 12.0).max(1.0));
+        // Snap an explicit, positive thickness before constructing the stroke,
+        // so dots, waves and solid lines all use the same pixel width.
+        let thickness = match decoration.thickness {
+            Some(t) if t > 0.0 => t.round().max(1.0),
+            Some(_) => 0.0,
+            None => (em / 12.0).max(1.0),
+        };
         let ink = if decoration.color.a == 0 { color } else { decoration.color };
         // An empty run draws nothing, as on the GPU; a transparent " " is decoration only,
         // drawn over its whole `max_width` whatever the space's own advance.
@@ -351,64 +473,70 @@ impl Raster<'_> {
         }
         // Line-through paints over the glyphs.
         if has_deco && decoration.line_through {
-            self.decoration(Rect::new(pos.x, pos.y + em * 0.45, deco_width, thickness), decoration.style, ink, false);
+            let top = pos.y + (em - thickness) * 0.5;
+            self.decoration(Rect::new(pos.x, top, deco_width, thickness), decoration.style, ink, false);
         }
     }
 
     fn draw_glyphs(&mut self, pos: Point, text: &str, font: &FontSpec, color: Color, run: &RunFont<'_>) {
-        // Outlines sit on the baseline that layout and the bitmap glyphs use, on a whole
-        // pixel, so line boxes and stacked blocks with the same baseline draw the same ink.
-        let baseline = (pos.y + font_metrics(font, false).ascent).round();
-        run.place_glyphs(font, text, |ch, kind, x, advance| {
-            let origin = Point::new(pos.x + x, pos.y);
-            match kind {
-                // Quarter-pixel pens: equal positions reached by different float sums draw equal ink.
-                GlyphKind::Outline(face, id) => {
-                    let pen = Point::new((origin.x * 4.0).round() / 4.0, baseline);
-                    self.outline_glyph(pen, face, id, font.size_px, color)
-                }
-                _ if advance <= 0.0 => {}
-                GlyphKind::Ahem(shape) => self.ahem_glyph(origin, shape, font.size_px, advance, color),
-                GlyphKind::Bitmap => self.bitmap_glyph(origin, ch, font.size_px, advance, color),
-            }
+        run.place_ink(pos, font, text, |ink| match ink {
+            GlyphInk::Outline(pen, face, id) => self.outline_glyph(pen, face, id, font, color),
+            GlyphInk::Cell(rect) => self.fill(rect, BorderRadii::ZERO, color),
         });
     }
 
     /// Fills glyph `id`'s outline with its origin at `pen` on the baseline, through the
     /// nonzero-winding path rasterizer so transforms, clips and opacity apply.
-    fn outline_glyph(&mut self, pen: Point, face: &SfntFace, id: u16, em: f32, color: Color) {
-        let (Some(sp), Some(outlines)) = (self.space(), face.outlines()) else { return };
+    fn outline_glyph(&mut self, pen: Point, face: &SfntFace, id: u16, font: &FontSpec, color: Color) {
+        let Some(sp) = self.space() else { return };
         if self.hidden > 0 || color.a == 0 {
             return;
         }
-        let k = em / face.units_per_em();
-        let mut contours = Vec::new();
-        // Flattened in local units; the layer's largest stretch keeps every chord within 0.2
-        // device pixels of the curve, in any direction.
-        let tolerance = 0.2 / sp.max_scale;
-        if !outlines.outline(id, [k, 0.0, 0.0, -k, pen.x, pen.y], tolerance, &mut contours) || contours.is_empty() {
-            return;
-        }
+        // A chord differs from the curve by at most 0.2 device pixels at the largest stretch.
+        let contours = glyph_contours(pen, face, id, font, 0.2 / sp.max_scale);
+        if contours.is_empty() { return; }
         let rgba = [color.r, color.g, color.b, color.a].map(|c| f32::from(c) / 255.0);
         let paint = PaintShader::Solid(premul_f32((rgba[0], rgba[1], rgba[2], rgba[3]), 1.0));
         raster_subpaths(self, &contours, false, &paint, sp);
     }
+}
 
-    fn ahem_glyph(&mut self, pos: Point, shape: AhemGlyphShape, em: f32, advance: f32, color: Color) {
-        let (gx, gy, gw, gh) = match shape {
-            AhemGlyphShape::Blank => return,
-            AhemGlyphShape::FullSquare => (0.0, 0.0, advance, em),
-            AhemGlyphShape::AscenderBar => (0.0, 0.0, advance, 0.8 * em),
-            AhemGlyphShape::DescenderBar => (0.0, 0.8 * em, advance, 0.2 * em),
-            AhemGlyphShape::VerticalBar => (0.2 * em, 0.0, 0.2 * em, em),
-            AhemGlyphShape::HorizontalBar => (0.0, 0.2 * em, advance, 0.2 * em),
-        };
-        self.fill(Rect::new(pos.x + gx, pos.y + gy, gw, gh), BorderRadii::ZERO, color);
+enum GlyphInk<'a> {
+    Outline(Point, &'a SfntFace, u16),
+    Cell(Rect),
+}
+
+impl<'a> RunFont<'a> {
+    /// Share the positioned glyphs, including mark offsets and pen snapping,
+    /// between the rasterizer and callers measuring the ink of a run.
+    fn place_ink(&self, pos: Point, font: &FontSpec, text: &str, mut emit: impl FnMut(GlyphInk<'a>)) -> f32 {
+        let baseline = (pos.y + font_metrics(font, false).ascent).round();
+        self.place_glyphs(font, text, |ch, kind, x, advance| {
+            let origin = Point::new(pos.x + x, pos.y);
+            match kind {
+                GlyphKind::Outline(face, id, dy) => {
+                    let pen = Point::new((origin.x * 4.0).round() / 4.0, baseline + dy);
+                    emit(GlyphInk::Outline(pen, face, id));
+                }
+                _ if advance <= 0.0 => {}
+                GlyphKind::Ahem(shape) => {
+                    let Some(r) = shape.bounds() else { return };
+                    let em = font.size_px;
+                    emit(GlyphInk::Cell(Rect::new(origin.x + r.x * em, origin.y + r.y * em, r.width * advance, r.height * em)));
+                }
+                GlyphKind::Bitmap => Self::bitmap_glyph(origin, ch, font, advance, |r| emit(GlyphInk::Cell(r))),
+            }
+        })
     }
 
-    fn bitmap_glyph(&mut self, pos: Point, ch: char, em: f32, advance: f32, color: Color) {
+    fn bitmap_glyph(pos: Point, ch: char, font: &FontSpec, advance: f32, mut emit: impl FnMut(Rect)) {
+        let em = font.size_px;
         let cell_w = advance / 6.0;
         let cell_h = 0.8 * em / 8.0;
+        // The fallback face has a fixed advance. Its bold master uses the spare
+        // half-cell between strokes, and italic rows lean about the baseline.
+        let bold = if font.weight >= 600 { 0.5 * cell_w } else { 0.0 };
+        let slant = if font.italic { cell_h * 14.0_f32.to_radians().tan() } else { 0.0 };
         let code = ch as u32;
         // CSS Text 3 §4.1.2: controls left by layout render visibly.
         let bits = if (0x20..0x7F).contains(&code) {
@@ -416,7 +544,7 @@ impl Raster<'_> {
         } else if !ch.is_control() && ch.is_whitespace() {
             return;
         } else {
-            BOX_GLYPH
+            triangle_bitmap(ch).unwrap_or(BOX_GLYPH)
         };
         for row in 0..7 {
             let line = (bits >> ((6 - row) * 5)) & 0x1F;
@@ -431,18 +559,77 @@ impl Raster<'_> {
                     col += 1;
                 }
                 let cell = Rect::new(
-                    pos.x + start as f32 * cell_w,
+                    pos.x + start as f32 * cell_w + (6.5 - row as f32) * slant,
                     pos.y + (row + 1) as f32 * cell_h,
-                    (col - start) as f32 * cell_w,
+                    (col - start) as f32 * cell_w + bold,
                     cell_h,
                 );
-                self.fill(cell, BorderRadii::ZERO, color);
+                emit(cell);
             }
         }
     }
 }
 
-/// A hollow box for characters outside printable ASCII.
+impl SoftwareTextMeasurer {
+    /// Advance and ink bounds at the given line origin, in CSS pixels.
+    /// Whitespace can advance the pen without contributing any ink.
+    pub fn measure_ink(&self, pos: Point, font: &FontSpec, text: &str) -> (f32, Option<Rect>) {
+        let run = RunFont::resolve(font, Some(&self.fonts));
+        let mut bounds: Option<Rect> = None;
+        let width = run.place_ink(pos, font, text, |ink| {
+            let r = match ink {
+                GlyphInk::Cell(rect) => rect,
+                GlyphInk::Outline(pen, face, id) => {
+                    // Measure the contour at subpixel precision. Header bounds include
+                    // off-curve control points and may extend well past the ink.
+                    let paths = glyph_contours(pen, face, id, font, 1.0 / 64.0);
+                    let Some([l, t, r, b]) = makepad_svg::geometry::subpaths_bbox(&paths) else { return };
+                    Rect::new(l, t, r - l, b - t)
+                }
+            };
+            if r.width <= 0.0 || r.height <= 0.0 { return; }
+            bounds = Some(bounds.map_or(r, |q| {
+                let (x, y) = (q.x.min(r.x), q.y.min(r.y));
+                Rect::new(x, y, q.right().max(r.right()) - x, q.bottom().max(r.bottom()) - y)
+            }));
+        });
+        (width, bounds)
+    }
+}
+
+/// The contours of glyph `id` at `font`'s size, and at its weight in a variable face.
+fn glyph_contours(pen: Point, face: &SfntFace, id: u16, font: &FontSpec, tolerance: f32) -> Vec<makepad_svg::geometry::Polyline> {
+    let k = font.size_px / face.units_per_em();
+    let mut contours = Vec::new();
+    if let Some(varied) = face.wght(font.weight).and_then(|wght| face.varied(wght)) {
+        let mut path = GlyphPath { pen, k, path: Default::default() };
+        if varied.outline_glyph(ttf_parser::GlyphId(id), &mut path).is_some() {
+            contours = makepad_svg::geometry::flatten_path(&path.path, tolerance, crate::software_glyf::WORK_BUDGET);
+        }
+    } else if let Some(outlines) = face.outlines() {
+        outlines.outline(id, [k, 0.0, 0.0, -k, pen.x, pen.y], tolerance, &mut contours);
+    } else if let Some(cff) = face.cff() {
+        let mut path = GlyphPath { pen, k, path: Default::default() };
+        if cff.outline(ttf_parser::GlyphId(id), &mut path).is_ok() {
+            contours = makepad_svg::geometry::flatten_path(&path.path, tolerance, crate::software_glyf::WORK_BUDGET);
+        }
+    }
+    contours
+}
+
+/// Black small triangles in the fallback face, seven rows of five bits.
+/// These geometric symbols are outside the synthetic Ahem character set.
+pub(crate) fn triangle_bitmap(ch: char) -> Option<u64> {
+    Some(match ch {
+        '▴' => 0b00000_00000_00100_01110_11111_00000_00000,
+        '▸' => 0b00000_01000_01100_01110_01100_01000_00000,
+        '▾' => 0b00000_00000_11111_01110_00100_00000_00000,
+        '◂' => 0b00000_00010_00110_01110_00110_00010_00000,
+        _ => return None,
+    })
+}
+
+/// A hollow box for missing characters.
 const BOX_GLYPH: u64 = 0x7e318c63f;
 
 /// 5x7 glyphs for U+0020..=U+007E: seven rows of five bits, top row first.
@@ -465,7 +652,7 @@ const FONT_5X7: [u64; 95] = [
 mod tests {
     use super::*;
     use crate::{rasterize_display_list, SoftwareResources};
-    use makepad_web_types::{DisplayItem, DisplayList, Size};
+    use makepad_web_types::{DisplayList, Size};
 
     #[test]
     fn ahem_shapes_spaces_and_unicode_ignorables() {
@@ -477,7 +664,7 @@ mod tests {
         assert_eq!(ahem_glyph_shape('\u{03A7}'), AhemGlyphShape::HorizontalBar);
         assert_eq!(ahem_glyph_shape('\u{2009}'), AhemGlyphShape::Blank);
 
-        let ahem = FontSpec { size_px: 10.0, families: vec!["Ahem".into()], ..FontSpec::default() };
+        let ahem = FontSpec { size_px: 10.0, families: FontSpec::families_from_strs(&["Ahem"]), ..FontSpec::default() };
         assert!((AhemTextMeasurer.measure_width(&ahem, "\u{2009}") - 2.0).abs() < 1e-3);
         assert!((AhemTextMeasurer.measure_width(&ahem, "\u{200A}") - 1.0).abs() < 1e-3);
 
@@ -491,15 +678,81 @@ mod tests {
     }
 
     #[test]
+    fn measured_cells_match_the_rasterized_ink() {
+        let mut measurer = SoftwareTextMeasurer::default();
+        for (families, text) in [("Ahem", "p É"), ("sans-serif", "H H"), ("Ahem", "ΥΧ")] {
+            let font = FontSpec { size_px: 20.0, letter_spacing: 1.0, families: FontSpec::families_from_strs(&[families]), ..Default::default() };
+            let pos = Point::new(2.0, 3.0);
+            let (width, bounds) = measurer.measure_ink(pos, &font, text);
+            assert_eq!(width, measurer.measure_width(&font, text));
+            assert_eq!(measurer.measure_ink(pos, &font, " ").1, None);
+            let mut list = DisplayList::new(Size::new(80.0, 32.0), Size::ZERO, Color::WHITE);
+            list.push_text_run(pos, 80.0, text, &font, Color::BLACK, Default::default());
+            let fb = rasterize_display_list(&list, &SoftwareResources::default());
+            let mut ink = [80, 32, 0, 0];
+            for y in 0..32 {
+                for x in 0..80 {
+                    if fb.pixel(x, y) != Color::WHITE {
+                        ink = [ink[0].min(x), ink[1].min(y), ink[2].max(x + 1), ink[3].max(y + 1)];
+                    }
+                }
+            }
+            let r = bounds.unwrap();
+            assert_eq!([r.x, r.y, r.right(), r.bottom()], ink.map(|n| n as f32), "{text}");
+        }
+    }
+
+    #[test]
+    fn a_variable_downloaded_face_draws_and_measures_at_the_run_weight() {
+        // Its default instance is the axis default; a run asking for another weight draws that
+        // instance's outlines and advances (CSS Fonts 4 §7.2), within the weights its rule declares.
+        let bytes = std::fs::read(std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../../widgets/sheets/resources/LexendZetta-Variable.ttf")).expect("workspace font fixture");
+        let mut fonts = SoftwareFonts::default();
+        assert!(fonts.put(1, "Var", 100, 900, false, &[], &bytes));
+        assert!(fonts.put(2, "Bold", 700, 700, false, &[], &bytes));
+        let res = SoftwareResources { fonts: fonts.clone(), ..Default::default() };
+        let mut measurer = SoftwareTextMeasurer { fonts };
+        let font = |family: &str, weight| FontSpec { size_px: 40.0, weight, families: FontSpec::families_from_strs(&[family]), ..Default::default() };
+        let ink = |font: &FontSpec| {
+            let mut list = DisplayList::new(Size::new(160.0, 60.0), Size::ZERO, Color::WHITE);
+            list.push_text_run(Point::new(2.0, 2.0), 160.0, "NO", font, Color::BLACK, Default::default());
+            let fb = rasterize_display_list(&list, &res);
+            (0..60).flat_map(|y| (0..160).map(move |x| (x, y))).filter(|&(x, y)| fb.pixel(x, y).r < 128).count()
+        };
+        let inks = [100, 400, 600, 900].map(|w| ink(&font("Var", w)));
+        assert!(inks.windows(2).all(|w| w[0] < w[1]), "heavier weights ink more: {inks:?}");
+        assert_eq!(ink(&font("Bold", 100)), ink(&font("Var", 700)), "a weight outside the declared range clamps to it");
+        let widths = [100, 900].map(|w| measurer.measure_width(&font("Var", w), "NO"));
+        assert!(widths[0] < widths[1], "advances follow the weight: {widths:?}");
+        let (width, bounds) = measurer.measure_ink(Point::ZERO, &font("Var", 900), "NO");
+        assert_eq!(width, widths[1]);
+        assert!(bounds.is_some_and(|b| b.width > 0.0 && b.right() <= width + 1.0), "ink is measured on the same instance");
+    }
+
+    #[test]
+    fn small_triangles_in_the_fallback_face_have_directional_ink() {
+        let font = FontSpec { size_px: 20.0, ..Default::default() };
+        let mut list = DisplayList::new(Size::new(48.0, 20.0), Size::ZERO, Color::WHITE);
+        list.push_text_run(Point::ZERO, 48.0, "▸◂▴▾", &font, Color::BLACK, Default::default());
+        let fb = rasterize_display_list(&list, &SoftwareResources::default());
+        for (x, y) in [(3, 5), (19, 5), (25, 11), (37, 7)] {
+            assert_eq!(fb.pixel(x, y), Color::BLACK);
+        }
+        for (x, y) in [(7, 5), (15, 5), (25, 7), (37, 11)] {
+            assert_eq!(fb.pixel(x, y), Color::WHITE);
+        }
+    }
+
+    #[test]
     fn an_empty_run_draws_nothing_and_a_transparent_space_decorates_its_whole_width() {
-        let ahem = FontSpec { size_px: 20.0, families: vec!["Ahem".into()], ..FontSpec::default() };
+        let ahem = FontSpec { size_px: 20.0, families: FontSpec::families_from_strs(&["Ahem"]), ..FontSpec::default() };
         let underline = TextDecoration { underline: true, color: Color::rgb(255, 0, 0), ..TextDecoration::default() };
-        let draw = |text: &str, color: Color| rasterize_display_list(&DisplayList {
-            viewport: Size::new(80.0, 30.0),
-            content_size: Size::ZERO,
-            background: Color::WHITE,
-            items: vec![DisplayItem::TextRun { pos: Point::ZERO, max_width: 60.0, text: text.into(), font: ahem.clone(), color, decoration: underline }],
-        }, &SoftwareResources::default());
+        let draw = |text: &str, color: Color| {
+            let mut list = DisplayList::new(Size::new(80.0, 30.0), Size::ZERO, Color::WHITE);
+            list.push_text_run(Point::ZERO, 60.0, text, &ahem, color, underline);
+            rasterize_display_list(&list, &SoftwareResources::default())
+        };
         let fb = draw("", Color::BLACK);
         assert!((0..80).all(|x| (0..30).all(|y| fb.pixel(x, y) == Color::WHITE)), "an empty run draws no decoration");
         // The 20px space is a third of the run: its underline still spans all 60px.
@@ -508,22 +761,25 @@ mod tests {
     }
 
     #[test]
+    fn line_through_stays_centered_as_its_thickness_changes() {
+        let font = FontSpec { size_px: 20.0, ..Default::default() };
+        for (requested, top, bottom) in [(0.3, 16, 17), (2.3, 15, 17), (24., 4, 28)] {
+            let deco = TextDecoration { line_through: true, thickness: Some(requested), color: Color::BLACK, ..Default::default() };
+            let mut list = DisplayList::new(Size::new(20., 32.), Size::ZERO, Color::WHITE);
+            list.push_text_run(Point::new(0., 6.), 20., " ", &font, Color::TRANSPARENT, deco);
+            let fb = rasterize_display_list(&list, &SoftwareResources::default());
+            for y in 0..32 {
+                assert_eq!(fb.pixel(5, y), if (top..bottom).contains(&y) { Color::BLACK } else { Color::WHITE });
+            }
+        }
+    }
+
+    #[test]
     fn underline_paints_under_glyphs_and_line_through_over_glyphs() {
-        let ahem = FontSpec { size_px: 20.0, families: vec!["Ahem".into()], ..FontSpec::default() };
+        let ahem = FontSpec { size_px: 20.0, families: FontSpec::families_from_strs(&["Ahem"]), ..FontSpec::default() };
         let deco = TextDecoration { underline: true, line_through: true, color: Color::rgb(255, 0, 0), ..TextDecoration::default() };
-        let list = DisplayList {
-            viewport: Size::new(40.0, 30.0),
-            content_size: Size::ZERO,
-            background: Color::WHITE,
-            items: vec![DisplayItem::TextRun {
-                pos: Point::new(0.0, 0.0),
-                max_width: 20.0,
-                text: "X".into(),
-                font: ahem,
-                color: Color::rgb(0, 128, 0),
-                decoration: deco,
-            }],
-        };
+        let mut list = DisplayList::new(Size::new(40.0, 30.0), Size::ZERO, Color::WHITE);
+        list.push_text_run(Point::new(0.0, 0.0), 20.0, "X", &ahem, Color::rgb(0, 128, 0), deco);
         let fb = rasterize_display_list(&list, &SoftwareResources::default());
         assert_eq!(fb.pixel(10, 18), Color::rgb(0, 128, 0), "underline stays behind opaque Ahem glyph");
         assert_eq!(fb.pixel(10, 9), Color::rgb(255, 0, 0), "line-through paints over the glyph");

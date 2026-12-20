@@ -1,47 +1,42 @@
 //! WebGL 1 & WebGL 2 texture lifecycle, texImage2D/3D, texSubImage2D/3D, and CORS taint checks.
 
 use makepad_js::error::JsResult;
+use makepad_js::vm::Vm;
 use makepad_js::{JsContext, JsValue};
 use makepad_web_types::{
+    GpuCommand, GpuDepthStencilAttachment, GpuError, GpuLoadOp, GpuRenderTarget, GpuStoreOp,
     GpuTexDataLayout, GpuTextureAspect, GpuTextureDesc, GpuTextureDimension, GpuTextureFormat,
-    GpuTextureUsage, GpuTextureWriteDst,
+    GpuTextureId, GpuTextureWriteDst,
 };
 
-use crate::buffers_draw::slice_array_buffer_source;
-use crate::image_source::external_image;
+use crate::image_source::{external_image, HostSurfaceImage, ImageSource};
 use crate::constants as gl;
-use crate::state::{GlTexture, MAX_TEXTURE_UNITS};
-use crate::texture_ops::{
-    calc_row_stride, cube_face_layer, gl_source_bytes_per_pixel, gl_to_gpu_texture_format,
-};
+use crate::state::{FboAttachment, GlTexture, WebGlContext, MAX_TEXTURE_UNITS};
+use crate::tex_upload::{prepare_surface, prepare_upload, upload_format, SurfaceUpload, Upload, UploadError};
+use crate::texture_images::{EmptyImage, TextureImage};
+use crate::texture_ops::{cube_face_layer, fill_initial, initial_texel, texture_usage_for};
 use crate::{
-    arg, extract_res_handle, make_res_obj, throw_security_error, with_ctx_and_state, with_ctx_mut,
-    ExternalImageData, ResKind,
+    arg, throw_security_error, update_ctx, with_ctx_mut,
+    ResKind,
 };
 
 pub(crate) fn gl_create_texture(cx: &mut JsContext<'_>, this: JsValue, _: &[JsValue]) -> JsResult<JsValue> {
-    with_ctx_and_state(cx, this, |vm, state, ctx_id| {
-        let ctx = state.ctx_mut(ctx_id).unwrap();
-        if ctx.is_lost() { return Ok(JsValue::NULL); }
-        let id = ctx.alloc_res_id();
-        let obj = make_res_obj(vm, state, ResKind::Texture, ctx_id, id);
-        state.ctx_mut(ctx_id).unwrap().textures.insert(id, GlTexture::new(Some(obj)));
-        Ok(JsValue::from_obj(obj))
+    crate::create_resource(cx, this, ResKind::Texture, |ctx, id, obj| {
+        ctx.textures.insert(id, GlTexture::new(obj));
     })
 }
 
 pub(crate) fn gl_delete_texture(cx: &mut JsContext<'_>, this: JsValue, args: &[JsValue]) -> JsResult<JsValue> {
-    let val = arg(args, 0);
-    with_ctx_and_state(cx, this, |vm, state, ctx_id| {
-        let handle = extract_res_handle(vm, state, ResKind::Texture, val);
-        let ctx = state.ctx_mut(ctx_id).unwrap();
-        if ctx.is_lost() { return Ok(JsValue::UNDEFINED); }
-        let Some((c, id)) = handle else { return Ok(JsValue::UNDEFINED); };
-        if c != ctx_id { ctx.record_error(gl::INVALID_OPERATION); return Ok(JsValue::UNDEFINED); }
-        ctx.flush_pending_pass();
+    crate::delete_resource(cx, this, args, ResKind::Texture, |ctx, id| {
+        if ctx.textures.get(&id).is_some_and(|r| r.deleted) { return; }
+        ctx.flush_if_pass_uses_images(id);
+        ctx.detach_bound_fbo_resource(|a| matches!(a, FboAttachment::Texture { tex_id, .. } if tex_id == id));
+        let attached = ctx.has_fbo_attachment(|a| matches!(a, FboAttachment::Texture { tex_id, .. } if tex_id == id));
         if let Some(tex) = ctx.textures.get_mut(&id) {
             tex.deleted = true;
-            if let Some(gid) = tex.gpu_id.take() { ctx.device.destroy_texture(gid); }
+            if !attached {
+                tex.release_images(ctx.device.as_mut());
+            }
         }
         for u in &mut ctx.texture_units {
             if u.tex_2d == Some(id) { u.tex_2d = None; }
@@ -49,326 +44,416 @@ pub(crate) fn gl_delete_texture(cx: &mut JsContext<'_>, this: JsValue, args: &[J
             if u.tex_3d == Some(id) { u.tex_3d = None; }
             if u.tex_2d_array == Some(id) { u.tex_2d_array = None; }
         }
-        Ok(JsValue::UNDEFINED)
     })
 }
 
 pub(crate) fn gl_is_texture(cx: &mut JsContext<'_>, this: JsValue, args: &[JsValue]) -> JsResult<JsValue> {
-    let val = arg(args, 0);
-    with_ctx_and_state(cx, this, |vm, state, ctx_id| {
-        let handle = extract_res_handle(vm, state, ResKind::Texture, val);
-        let ctx = state.ctx_mut(ctx_id).unwrap();
-        if ctx.is_lost() { return Ok(JsValue::FALSE); }
-        let ok = handle.filter(|(c, _)| *c == ctx_id).and_then(|(_, id)| ctx.textures.get(&id)).is_some_and(|t| !t.deleted && t.target.is_some());
-        Ok(JsValue::from_bool(ok))
+    crate::is_resource(cx, this, args, ResKind::Texture, |ctx, id| {
+        ctx.textures.get(&id).is_some_and(|t| !t.deleted && t.target.is_some())
     })
 }
 
 pub(crate) fn gl_active_texture(cx: &mut JsContext<'_>, this: JsValue, args: &[JsValue]) -> JsResult<JsValue> {
     let unit = cx.to_uint32(arg(args, 0))?;
-    with_ctx_mut(cx, this, |_, ctx| {
-        if !ctx.is_lost() {
-            if unit < gl::TEXTURE0 || (unit - gl::TEXTURE0) as usize >= MAX_TEXTURE_UNITS {
-                ctx.record_error(gl::INVALID_ENUM);
-            } else {
-                ctx.active_texture_unit = (unit - gl::TEXTURE0) as usize;
-            }
+    update_ctx(cx, this, |ctx| {
+        if unit < gl::TEXTURE0 || (unit - gl::TEXTURE0) as usize >= MAX_TEXTURE_UNITS {
+            ctx.record_error(gl::INVALID_ENUM);
+        } else {
+            ctx.active_texture_unit = (unit - gl::TEXTURE0) as usize;
         }
-        Ok(JsValue::UNDEFINED)
     })
 }
 
 pub(crate) fn gl_bind_texture(cx: &mut JsContext<'_>, this: JsValue, args: &[JsValue]) -> JsResult<JsValue> {
     let target = cx.to_uint32(arg(args, 0))?;
     let val = arg(args, 1);
-    with_ctx_and_state(cx, this, |vm, state, ctx_id| {
-        let handle = if val.is_nullish() {
-            None
-        } else {
-            match extract_res_handle(vm, state, ResKind::Texture, val) {
-                Some((c, id)) if c == ctx_id => Some(id),
-                _ => { state.ctx_mut(ctx_id).unwrap().record_error(gl::INVALID_OPERATION); return Ok(JsValue::UNDEFINED); }
-            }
+    crate::with_binding(cx, this, ResKind::Texture, val, |ctx, handle| {
+        let unit = &mut ctx.texture_units[ctx.active_texture_unit];
+        let slot = match target {
+            gl::TEXTURE_2D => &mut unit.tex_2d,
+            gl::TEXTURE_CUBE_MAP => &mut unit.tex_cube,
+            gl::TEXTURE_3D if ctx.is_webgl2 => &mut unit.tex_3d,
+            gl::TEXTURE_2D_ARRAY if ctx.is_webgl2 => &mut unit.tex_2d_array,
+            _ => return Err(gl::INVALID_ENUM),
         };
-        let ctx = state.ctx_mut(ctx_id).unwrap();
-        if ctx.is_lost() { return Ok(JsValue::UNDEFINED); }
-        let valid_target = matches!(target, gl::TEXTURE_2D | gl::TEXTURE_CUBE_MAP)
-            || (ctx.is_webgl2 && matches!(target, gl::TEXTURE_3D | gl::TEXTURE_2D_ARRAY));
-        if !valid_target { ctx.record_error(gl::INVALID_ENUM); return Ok(JsValue::UNDEFINED); }
         if let Some(id) = handle {
-            let Some(tex) = ctx.textures.get_mut(&id) else { ctx.record_error(gl::INVALID_OPERATION); return Ok(JsValue::UNDEFINED); };
-            if tex.deleted { ctx.record_error(gl::INVALID_OPERATION); return Ok(JsValue::UNDEFINED); }
-            match tex.target {
-                Some(prev) if prev != target => { ctx.record_error(gl::INVALID_OPERATION); return Ok(JsValue::UNDEFINED); }
-                None => tex.target = Some(target),
-                _ => {}
-            }
+            let tex = ctx.textures.get_mut(&id).filter(|t| !t.deleted).ok_or(gl::INVALID_OPERATION)?;
+            if *tex.target.get_or_insert(target) != target { return Err(gl::INVALID_OPERATION); }
         }
-        let u = &mut ctx.texture_units[ctx.active_texture_unit];
-        match target {
-            gl::TEXTURE_2D => u.tex_2d = handle,
-            gl::TEXTURE_CUBE_MAP => u.tex_cube = handle,
-            gl::TEXTURE_3D => u.tex_3d = handle,
-            gl::TEXTURE_2D_ARRAY => u.tex_2d_array = handle,
-            _ => {}
-        }
-        Ok(JsValue::UNDEFINED)
+        *slot = handle;
+        Ok(())
     })
 }
 
-#[allow(clippy::too_many_arguments)]
-fn upload_texture_2d(
-    cx: &mut JsContext<'_>, this: JsValue, target: u32, level: i32, internalformat: u32,
-    width: i32, height: i32, border: i32, format: u32, ty: u32,
-    src_val: JsValue, src_offset: usize, ext_img: Option<ExternalImageData>,
-    is_sub: bool, xoffset: i32, yoffset: i32,
-) -> JsResult<JsValue> {
-    if let Some(ref img) = ext_img {
-        if !img.origin_clean {
-            let _ = with_ctx_mut(cx, this, |_, ctx| {
-                ctx.origin_clean = false;
-                if let Ok(Some(tid)) = ctx.bound_texture_for_target(target) {
-                    if let Some(t) = ctx.textures.get_mut(&tid) { t.origin_clean = false; }
-                }
-                Ok(())
-            });
-            return Err(throw_security_error(
-                cx,
-                "Failed to execute 'texImage2D' on WebGLRenderingContext: The image element contains cross-origin data, and may not be loaded.",
-            ));
-        }
-    }
+/// A `tex(Sub)Image` rectangle of a defined level: INVALID_OPERATION for an undefined level,
+/// INVALID_VALUE for one past the level's size (`layers` counts the depth of a 3D level, the
+/// layers of an array).
+fn sub_rect_ok(t: &GlTexture, level: u32, face: u32, off: [i32; 3], size: [u32; 3], is_3d: bool) -> Result<(), u32> {
+    let dims = if let Some(empty) = t.empty_images.get(&(level, face)) {
+        [empty.size[0], empty.size[1], 1]
+    } else {
+        let image = t.image(level, face).ok_or(gl::INVALID_OPERATION)?;
+        [image.width, image.height, if is_3d { (t.depth_or_layers >> level).max(1) } else { t.depth_or_layers }]
+    };
+    let fits = (0..3).all(|i| u64::from(off[i] as u32) + u64::from(size[i]) <= u64::from(dims[i]));
+    if fits { Ok(()) } else { Err(gl::INVALID_VALUE) }
+}
 
-    with_ctx_mut(cx, this, |vm, ctx| {
-        if ctx.is_lost() { return Ok(JsValue::UNDEFINED); }
-        if level < 0 || (!is_sub && border != 0) || width < 0 || height < 0 || xoffset < 0 || yoffset < 0 {
-            ctx.record_error(gl::INVALID_VALUE);
-            return Ok(JsValue::UNDEFINED);
-        }
-        let tex_id = match ctx.bound_texture_for_target(target) {
-            Ok(Some(id)) => id,
-            Ok(None) => { ctx.record_error(gl::INVALID_OPERATION); return Ok(JsValue::UNDEFINED); }
-            Err(c) => { ctx.record_error(c); return Ok(JsValue::UNDEFINED); }
-        };
-        let is_cube = cube_face_layer(target).is_some();
-        let layer = cube_face_layer(target).unwrap_or(0);
-        // An image source uploads the `width` x `height` rect at its origin (the 6/7-argument
-        // overloads pass the image's own size); a rect past the image uploads nothing.
-        let (w, h) = (width as u32, height as u32);
-        if ext_img.as_ref().is_some_and(|img| w > img.width || h > img.height) {
+/// Initializes depth/stencil subresources to WebGL's default `(depth = 1.0, stencil = 0)`
+/// when `texImage2D`/`texImage3D` allocates or clears with `null` data.
+pub(crate) fn clear_depth_stencil_level(
+    ctx: &mut WebGlContext,
+    texture: GpuTextureId,
+    format: GpuTextureFormat,
+    mip_level: u32,
+    layer_start: u32,
+    layer_count: u32,
+) -> Result<(), GpuError> {
+    if !format.is_depth_stencil() { return Ok(()); }
+    for array_layer in layer_start..layer_start + layer_count {
+        ctx.device.submit(&[GpuCommand::RenderPass {
+            color_attachments: Vec::new(),
+            depth_stencil_attachment: Some(GpuDepthStencilAttachment {
+                target: GpuRenderTarget::Texture { texture, mip_level, array_layer },
+                depth_load_op: format.has_depth().then_some(GpuLoadOp::Clear(1.0)),
+                depth_store_op: format.has_depth().then_some(GpuStoreOp::Store),
+                depth_read_only: false,
+                stencil_load_op: format.has_stencil().then_some(GpuLoadOp::Clear(0)),
+                stencil_store_op: format.has_stencil().then_some(GpuStoreOp::Store),
+                stencil_read_only: false,
+            }),
+            commands: Vec::new(),
+            label: Some("webgl-tex-ds-init".to_string()),
+        }])?;
+    }
+    Ok(())
+}
+
+pub(crate) fn flush_tex_level_init(ctx: &mut WebGlContext, tex_id: u64, level: u32, layer: u32) {
+    let Some(t) = ctx.textures.get_mut(&tex_id) else { return; };
+    let before = t.uninit_ds.len();
+    t.uninit_ds.retain(|&p| p != (level, layer));
+    if t.uninit_ds.len() == before { return; }
+    let Some(i) = t.image(level, layer) else { return };
+    let _ = clear_depth_stencil_level(ctx, i.id, i.format, i.mip, i.layer, 1);
+}
+
+pub(crate) fn flush_tex_init(ctx: &mut WebGlContext, tex_id: u64) {
+    let Some(t) = ctx.textures.get_mut(&tex_id) else { return; };
+    if t.uninit_ds.is_empty() { return; }
+    let pending = std::mem::take(&mut t.uninit_ds);
+    for (level, layer) in pending {
+        if let Some(i) = ctx.textures[&tex_id].image(level, layer) { let _ = clear_depth_stencil_level(ctx, i.id, i.format, i.mip, i.layer, 1); }
+    }
+}
+
+/// Writes zeros over `size` texels of `dst` (a colour format; depth and stencil levels keep
+/// their storage's contents).
+fn zero_level(ctx: &mut WebGlContext, format: GpuTextureFormat, dst: GpuTextureWriteDst, size: [u32; 3]) -> Result<(), GpuError> {
+    let Some(bpp) = format.bytes_per_pixel().filter(|_| !format.has_depth() && !format.has_stencil()) else { return Ok(()) };
+    let [w, h, d] = size;
+    let layout = GpuTexDataLayout {
+        offset: 0, bytes_per_row: Some(w * bpp), rows_per_image: Some(h),
+        width: w, height: h, depth_or_array_layers: d, flip_y: false, premultiply_alpha: false,
+    };
+    ctx.device.write_texture(dst, &vec![0; w as usize * h as usize * d as usize * bpp as usize], layout)
+}
+
+// A bound unpack buffer selects the offset overload. Reject image objects before resolving
+// their pixels (or tainting the canvas for an upload that cannot proceed).
+fn upload_image(
+    cx: &mut JsContext<'_>, this: JsValue, source: JsValue, surface: bool,
+) -> JsResult<Result<Option<ImageSource>, ()>> {
+    if source.is_nullish() || source.is_number() || cx.vm.as_bytes_view(source).is_some() {
+        return Ok(Ok(None));
+    }
+    let use_image = with_ctx_mut(cx, this, |_, ctx| {
+        if ctx.is_lost() { return Ok(false); }
+        if ctx.pixel_unpack_buffer.is_some() {
             ctx.record_error(gl::INVALID_OPERATION);
-            return Ok(JsValue::UNDEFINED);
+            return Ok(false);
         }
-        let gpu_fmt = if is_sub {
-            ctx.textures.get(&tex_id).map(|t| t.format).unwrap_or(GpuTextureFormat::Rgba8Unorm)
-        } else {
-            let Some(f) = gl_to_gpu_texture_format(internalformat, format, ty) else {
-                ctx.record_error(gl::INVALID_ENUM); return Ok(JsValue::UNDEFINED);
-            };
-            f
-        };
-        let max_dim = ctx.limits.max_texture_dim_2d;
-        if w > max_dim || h > max_dim { ctx.record_error(gl::INVALID_VALUE); return Ok(JsValue::UNDEFINED); }
-
-        ctx.flush_pending_pass();
-        if !is_sub {
-            let need_realloc = {
-                let tex = &ctx.textures[&tex_id];
-                if tex.immutable { ctx.record_error(gl::INVALID_OPERATION); return Ok(JsValue::UNDEFINED); }
-                tex.gpu_id.is_none() || (level == 0 && (tex.width != w || tex.height != h || tex.format != gpu_fmt))
-            };
-            if need_realloc && w > 0 && h > 0 {
-                let base_w = (w << (level as u32)).min(max_dim).max(1);
-                let base_h = (h << (level as u32)).min(max_dim).max(1);
-                let max_mips = (32 - base_w.max(base_h).leading_zeros()).max((level as u32) + 1);
-                let desc = GpuTextureDesc {
-                    width: base_w, height: base_h, depth_or_array_layers: if is_cube { 6 } else { 1 },
-                    mip_level_count: max_mips, sample_count: 1, dimension: GpuTextureDimension::D2, format: gpu_fmt,
-                    usage: GpuTextureUsage::TEXTURE_BINDING.union(GpuTextureUsage::COPY_DST).union(GpuTextureUsage::COPY_SRC).union(GpuTextureUsage::RENDER_ATTACHMENT),
-                    is_cubemap: is_cube, label: None,
-                };
-                match ctx.device.create_texture(desc) {
-                    Ok(new_gpu) => {
-                        let t = ctx.textures.get_mut(&tex_id).unwrap();
-                        if let Some(old) = t.gpu_id.replace(new_gpu) { ctx.device.destroy_texture(old); }
-                        t.format = gpu_fmt; t.gl_internal_format = internalformat;
-                        t.width = base_w; t.height = base_h; t.depth_or_layers = if is_cube { 6 } else { 1 }; t.mip_levels = max_mips;
-                    }
-                    Err(e) => { ctx.record_gpu_error(e); return Ok(JsValue::UNDEFINED); }
-                }
-            }
-        }
-        let Some(gpu_tex) = ctx.textures.get(&tex_id).and_then(|t| t.gpu_id) else { return Ok(JsValue::UNDEFINED); };
-        if w == 0 || h == 0 { return Ok(JsValue::UNDEFINED); }
-
-        let ps = ctx.pixel_store;
-        let dst = GpuTextureWriteDst { texture: gpu_tex, mip_level: level as u32, origin: [xoffset as u32, yoffset as u32, layer], aspect: GpuTextureAspect::All };
-        if let Some(img) = ext_img {
-            let layout = GpuTexDataLayout {
-                offset: 0, bytes_per_row: Some(img.width.saturating_mul(4)), rows_per_image: Some(h),
-                width: w, height: h, depth_or_array_layers: 1, flip_y: ps.unpack_flip_y, premultiply_alpha: ps.unpack_premultiply_alpha,
-            };
-            if let Err(e) = ctx.device.write_texture(dst, &img.rgba8, layout) { ctx.record_gpu_error(e); }
-        } else if !src_val.is_nullish() && !src_val.is_number() {
-            let slice = match slice_array_buffer_source(vm, src_val, src_offset, 0) {
-                Ok(s) => s, Err(c) => { ctx.record_error(c); return Ok(JsValue::UNDEFINED); }
-            };
-            let bpp = gl_source_bytes_per_pixel(format, ty);
-            let bpr = calc_row_stride(w, bpp, ps.unpack_alignment, ps.unpack_row_length);
-            let skip = (ps.unpack_skip_rows as usize).saturating_mul(bpr as usize).saturating_add((ps.unpack_skip_pixels as usize).saturating_mul(bpp as usize));
-            let layout = GpuTexDataLayout {
-                offset: 0, bytes_per_row: Some(bpr), rows_per_image: Some(h),
-                width: w, height: h, depth_or_array_layers: 1, flip_y: ps.unpack_flip_y, premultiply_alpha: ps.unpack_premultiply_alpha,
-            };
-            if let Err(e) = ctx.device.write_texture(dst, slice.get(skip..).unwrap_or(&[]), layout) { ctx.record_gpu_error(e); }
-        }
-        Ok(JsValue::UNDEFINED)
-    })
+        Ok(true)
+    })?;
+    if use_image { external_image(cx, this, source, surface) } else { Ok(Err(())) }
 }
 
-/// The size the 6/7-argument `tex(Sub)Image2D` overloads upload: the image's own (clamped
-/// into the GLsizei range), zero for a non-image source.
-fn image_size(ext: &Option<ExternalImageData>) -> (i32, i32) {
-    ext.as_ref().map_or((0, 0), |i| (i.width.min(i32::MAX as u32) as i32, i.height.min(i32::MAX as u32) as i32))
-}
-
-pub(crate) fn gl_tex_image_2d(cx: &mut JsContext<'_>, this: JsValue, args: &[JsValue]) -> JsResult<JsValue> {
-    let (target, level, internalformat) = (cx.to_uint32(arg(args, 0))?, cx.to_int32(arg(args, 1))?, cx.to_uint32(arg(args, 2))?);
-    if args.len() == 6 {
-        let (format, ty, source) = (cx.to_uint32(arg(args, 3))?, cx.to_uint32(arg(args, 4))?, arg(args, 5));
-        let Ok(ext) = external_image(cx, this, source)? else { return Ok(JsValue::UNDEFINED) };
-        let (w, h) = image_size(&ext);
-        return upload_texture_2d(cx, this, target, level, internalformat, w, h, 0, format, ty, source, 0, ext, false, 0, 0);
-    }
-    let (w, h, border, format, ty, src_val) = (
-        cx.to_int32(arg(args, 3))?, cx.to_int32(arg(args, 4))?, cx.to_int32(arg(args, 5))?,
-        cx.to_uint32(arg(args, 6))?, cx.to_uint32(arg(args, 7))?, arg(args, 8),
-    );
-    let src_off = if args.len() >= 10 && !arg(args, 9).is_undefined() { cx.to_uint32(arg(args, 9))? as usize } else { 0 };
-    let ext = if !src_val.is_nullish() && !src_val.is_number() && cx.vm.as_bytes_view(src_val).is_none() {
-        let Ok(ext) = external_image(cx, this, src_val)? else { return Ok(JsValue::UNDEFINED) };
-        ext
-    } else { None };
-    upload_texture_2d(cx, this, target, level, internalformat, w, h, border, format, ty, src_val, src_off, ext, false, 0, 0)
-}
-
-pub(crate) fn gl_tex_sub_image_2d(cx: &mut JsContext<'_>, this: JsValue, args: &[JsValue]) -> JsResult<JsValue> {
-    let (target, level, xoff, yoff) = (cx.to_uint32(arg(args, 0))?, cx.to_int32(arg(args, 1))?, cx.to_int32(arg(args, 2))?, cx.to_int32(arg(args, 3))?);
-    if args.len() == 7 {
-        let (format, ty, source) = (cx.to_uint32(arg(args, 4))?, cx.to_uint32(arg(args, 5))?, arg(args, 6));
-        let Ok(ext) = external_image(cx, this, source)? else { return Ok(JsValue::UNDEFINED) };
-        let (w, h) = image_size(&ext);
-        return upload_texture_2d(cx, this, target, level, format, w, h, 0, format, ty, source, 0, ext, true, xoff, yoff);
-    }
-    let (w, h, format, ty, src_val) = (
-        cx.to_int32(arg(args, 4))?, cx.to_int32(arg(args, 5))?,
-        cx.to_uint32(arg(args, 6))?, cx.to_uint32(arg(args, 7))?, arg(args, 8),
-    );
-    let src_off = if args.len() >= 10 && !arg(args, 9).is_undefined() { cx.to_uint32(arg(args, 9))? as usize } else { 0 };
-    let ext = if !src_val.is_nullish() && !src_val.is_number() && cx.vm.as_bytes_view(src_val).is_none() {
-        let Ok(ext) = external_image(cx, this, src_val)? else { return Ok(JsValue::UNDEFINED) };
-        ext
-    } else { None };
-    upload_texture_2d(cx, this, target, level, format, w, h, 0, format, ty, src_val, src_off, ext, true, xoff, yoff)
-}
-
-#[allow(clippy::too_many_arguments)]
-fn upload_texture_3d(
-    cx: &mut JsContext<'_>, this: JsValue, target: u32, level: i32, internalformat: u32,
-    xoff: i32, yoff: i32, zoff: i32, width: i32, height: i32, depth: i32, border: i32,
-    format: u32, ty: u32, src_val: JsValue, src_off: usize, is_sub: bool,
+/// The short 2D overloads take dimensions from the source. All other overloads
+/// convert the dimensions and optional source offset before resolving the image.
+pub(crate) fn gl_tex_image<const VOLUME: bool, const SUB: bool>(
+    cx: &mut JsContext<'_>, this: JsValue, args: &[JsValue],
 ) -> JsResult<JsValue> {
-    let ext = if !src_val.is_nullish() && !src_val.is_number() && cx.vm.as_bytes_view(src_val).is_none() {
-        let Ok(ext) = external_image(cx, this, src_val)? else { return Ok(JsValue::UNDEFINED) };
-        ext
-    } else { None };
-    if let Some(ref img) = ext {
-        if !img.origin_clean {
-            let _ = with_ctx_mut(cx, this, |_, ctx| { ctx.origin_clean = false; Ok(()) });
-            return Err(throw_security_error(cx, "Failed to execute 'texImage3D': Cross-origin image data may not be loaded."));
-        }
+    let implicit_size = !VOLUME && args.len() == if SUB { 7 } else { 6 };
+    if !VOLUME && !implicit_size && args.len() < 9 {
+        return Err(cx.vm.type_error("Invalid texture upload argument count"));
     }
-    with_ctx_mut(cx, this, |vm, ctx| {
-        if ctx.is_lost() { return Ok(JsValue::UNDEFINED); }
-        if !matches!(target, gl::TEXTURE_3D | gl::TEXTURE_2D_ARRAY) { ctx.record_error(gl::INVALID_ENUM); return Ok(JsValue::UNDEFINED); }
-        if level < 0 || (!is_sub && border != 0) || width < 0 || height < 0 || depth < 0 || xoff < 0 || yoff < 0 || zoff < 0 {
-            ctx.record_error(gl::INVALID_VALUE); return Ok(JsValue::UNDEFINED);
+    let mut args = args.iter().copied();
+    let mut next = || args.next().unwrap_or(JsValue::UNDEFINED);
+    let target = cx.to_uint32(next())?;
+    let level = cx.to_int32(next())?;
+    let internal = if SUB { None } else { Some(cx.to_uint32(next())?) };
+    let mut origin = [0; 3];
+    let axes = if VOLUME { 3 } else { 2 };
+    if SUB {
+        for v in &mut origin[..axes] { *v = cx.to_int32(next())?; }
+    }
+    let mut size = [1; 3];
+    if !implicit_size {
+        for v in &mut size[..axes] { *v = cx.to_int32(next())?; }
+    }
+    let border = if SUB || implicit_size { 0 } else { cx.to_int32(next())? };
+    let format = cx.to_uint32(next())?;
+    let ty = cx.to_uint32(next())?;
+    let mut source = next();
+    let offset = next();
+    let src_offset = if offset.is_undefined() {
+        0
+    } else {
+        let n = cx.to_number(offset)?;
+        if !n.is_finite() || n < 0.0 {
+            return with_ctx_mut(cx, this, |_, ctx| {
+                ctx.record_error(gl::INVALID_VALUE);
+                Ok(JsValue::UNDEFINED)
+            });
         }
-        let Ok(Some(tex_id)) = ctx.bound_texture_for_target(target) else { ctx.record_error(gl::INVALID_OPERATION); return Ok(JsValue::UNDEFINED); };
-        let gpu_fmt = if is_sub {
-            ctx.textures.get(&tex_id).map(|t| t.format).unwrap_or(GpuTextureFormat::Rgba8Unorm)
-        } else {
-            let Some(f) = gl_to_gpu_texture_format(internalformat, format, ty) else { ctx.record_error(gl::INVALID_ENUM); return Ok(JsValue::UNDEFINED); };
-            f
-        };
-        let (w, h, d) = (width as u32, height as u32, depth as u32);
-        // An image source holds `d` slices of `rows_per_image` rows, `img.width` pixels each.
-        let rows_per_image = if ctx.pixel_store.unpack_image_height > 0 { ctx.pixel_store.unpack_image_height } else { h };
-        if let Some(img) = &ext {
-            let rows = u64::from(d.saturating_sub(1)) * u64::from(rows_per_image) + u64::from(h);
-            if w > img.width || rows > u64::from(img.height) || rows_per_image < h {
-                ctx.record_error(gl::INVALID_OPERATION); return Ok(JsValue::UNDEFINED);
-            }
-        }
-        ctx.flush_pending_pass();
-        if !is_sub && w > 0 && h > 0 && d > 0 {
-            let is_3d = target == gl::TEXTURE_3D;
-            let max_mips = (32 - w.max(h).max(if is_3d { d } else { 1 }).leading_zeros()).max((level as u32) + 1);
-            let desc = GpuTextureDesc {
-                width: w, height: h, depth_or_array_layers: d, mip_level_count: max_mips, sample_count: 1,
-                dimension: if is_3d { GpuTextureDimension::D3 } else { GpuTextureDimension::D2 }, format: gpu_fmt,
-                usage: GpuTextureUsage::TEXTURE_BINDING.union(GpuTextureUsage::COPY_DST).union(GpuTextureUsage::COPY_SRC).union(GpuTextureUsage::RENDER_ATTACHMENT),
-                is_cubemap: false, label: None,
+        n as usize
+    };
+    if !implicit_size { source = crate::buffers_draw::snapshot_shared(cx, source)?; }
+    let Ok(mut image) = upload_image(cx, this, source, true)? else { return Ok(JsValue::UNDEFINED); };
+    if implicit_size {
+        let Some(img) = &image else { return Err(cx.vm.type_error("Expected a TexImageSource")); };
+        let (w, h) = img.size();
+        size = [w.min(i32::MAX as u32) as i32, h.min(i32::MAX as u32) as i32, 1];
+    } else if !VOLUME && image.is_none() && !source.is_nullish() && cx.vm.as_bytes_view(source).is_none()
+        && !with_ctx_mut(cx, this, |_, ctx| Ok(ctx.is_webgl2))?
+    {
+        return Err(cx.vm.type_error("Expected an ArrayBufferView"));
+    }
+
+    let request = ImageUpload { target, level, origin, size, border, internal, format, ty, source, src_offset, volume: VOLUME };
+    loop {
+        // Cross-origin uploads throw without tainting the context. Check the
+        // origin again if a pinned surface has to be resolved to CPU pixels.
+        if image.as_ref().is_some_and(|img| !img.origin_clean()) {
+            let message = if VOLUME {
+                "Failed to execute 'texImage3D': Cross-origin image data may not be loaded."
+            } else {
+                "Failed to execute 'texImage2D' on WebGLRenderingContext: The image element contains cross-origin data, and may not be loaded."
             };
-            match ctx.device.create_texture(desc) {
-                Ok(gid) => {
-                    let t = ctx.textures.get_mut(&tex_id).unwrap();
-                    if let Some(old) = t.gpu_id.replace(gid) { ctx.device.destroy_texture(old); }
-                    t.format = gpu_fmt; t.gl_internal_format = internalformat; t.width = w; t.height = h; t.depth_or_layers = d; t.mip_levels = max_mips;
+            return Err(throw_security_error(cx, message));
+        }
+        let outcome = with_ctx_mut(cx, this, |vm, ctx| {
+            if ctx.is_lost() { return Ok(Outcome::Done); }
+            match request.write(vm, ctx, image) {
+                Ok(outcome) => Ok(outcome),
+                Err(error) => {
+                    error.record(ctx);
+                    Ok(Outcome::Done)
                 }
-                Err(e) => { ctx.record_gpu_error(e); return Ok(JsValue::UNDEFINED); }
             }
-        }
-        let Some(gpu_tex) = ctx.textures.get(&tex_id).and_then(|t| t.gpu_id) else { return Ok(JsValue::UNDEFINED); };
-        if w == 0 || h == 0 || d == 0 { return Ok(JsValue::UNDEFINED); }
-        let ps = ctx.pixel_store;
-        let dst = GpuTextureWriteDst { texture: gpu_tex, mip_level: level as u32, origin: [xoff as u32, yoff as u32, zoff as u32], aspect: GpuTextureAspect::All };
-        if let Some(img) = ext {
-            let layout = GpuTexDataLayout { offset: 0, bytes_per_row: Some(img.width.saturating_mul(4)), rows_per_image: Some(rows_per_image), width: w, height: h, depth_or_array_layers: d, flip_y: ps.unpack_flip_y, premultiply_alpha: ps.unpack_premultiply_alpha };
-            if let Err(e) = ctx.device.write_texture(dst, &img.rgba8, layout) { ctx.record_gpu_error(e); }
-        } else if !src_val.is_nullish() && !src_val.is_number() {
-            let slice = match slice_array_buffer_source(vm, src_val, src_off, 0) {
-                Ok(s) => s, Err(c) => { ctx.record_error(c); return Ok(JsValue::UNDEFINED); }
-            };
-            let bpr = calc_row_stride(w, gl_source_bytes_per_pixel(format, ty), ps.unpack_alignment, ps.unpack_row_length);
-            let layout = GpuTexDataLayout {
-                offset: 0, bytes_per_row: Some(bpr),
-                rows_per_image: Some(if ps.unpack_image_height > 0 { ps.unpack_image_height } else { h }),
-                width: w, height: h, depth_or_array_layers: d, flip_y: ps.unpack_flip_y, premultiply_alpha: ps.unpack_premultiply_alpha,
-            };
-            if let Err(e) = ctx.device.write_texture(dst, slice, layout) { ctx.record_gpu_error(e); }
-        }
-        Ok(JsValue::UNDEFINED)
-    })
+        })?;
+        if let Outcome::Done = outcome { break; }
+        let Ok(pixels) = upload_image(cx, this, source, false)? else { break; };
+        image = pixels;
+    }
+    Ok(JsValue::UNDEFINED)
 }
 
-pub(crate) fn gl_tex_image_3d(cx: &mut JsContext<'_>, this: JsValue, args: &[JsValue]) -> JsResult<JsValue> {
-    let (target, level, internalformat, w, h, d, border, format, ty, src_val) = (
-        cx.to_uint32(arg(args, 0))?, cx.to_int32(arg(args, 1))?, cx.to_uint32(arg(args, 2))?,
-        cx.to_int32(arg(args, 3))?, cx.to_int32(arg(args, 4))?, cx.to_int32(arg(args, 5))?,
-        cx.to_int32(arg(args, 6))?, cx.to_uint32(arg(args, 7))?, cx.to_uint32(arg(args, 8))?, arg(args, 9),
-    );
-    let src_off = if args.len() >= 11 && !arg(args, 10).is_undefined() { cx.to_uint32(arg(args, 10))? as usize } else { 0 };
-    upload_texture_3d(cx, this, target, level, internalformat, 0, 0, 0, w, h, d, border, format, ty, src_val, src_off, false)
+struct ImageUpload {
+    target: u32,
+    level: i32,
+    origin: [i32; 3],
+    size: [i32; 3],
+    border: i32,
+    /// Only a new definition supplies an internal format.
+    internal: Option<u32>,
+    format: u32,
+    ty: u32,
+    source: JsValue,
+    src_offset: usize,
+    /// Both 3D textures and 2D arrays use the volume unpack rules.
+    volume: bool,
 }
 
-pub(crate) fn gl_tex_sub_image_3d(cx: &mut JsContext<'_>, this: JsValue, args: &[JsValue]) -> JsResult<JsValue> {
-    let (target, level, xoff, yoff, zoff, w, h, d, format, ty, src_val) = (
-        cx.to_uint32(arg(args, 0))?, cx.to_int32(arg(args, 1))?, cx.to_int32(arg(args, 2))?,
-        cx.to_int32(arg(args, 3))?, cx.to_int32(arg(args, 4))?, cx.to_int32(arg(args, 5))?,
-        cx.to_int32(arg(args, 6))?, cx.to_int32(arg(args, 7))?, cx.to_uint32(arg(args, 8))?,
-        cx.to_uint32(arg(args, 9))?, arg(args, 10),
-    );
-    let src_off = if args.len() >= 12 && !arg(args, 11).is_undefined() { cx.to_uint32(arg(args, 11))? as usize } else { 0 };
-    upload_texture_3d(cx, this, target, level, format, xoff, yoff, zoff, w, h, d, 0, format, ty, src_val, src_off, true)
+enum Outcome { Done, NeedsPixels }
+
+enum Prepared<'a> {
+    Surface(HostSurfaceImage, SurfaceUpload),
+    Pixels(Upload<'a>),
+}
+
+impl ImageUpload {
+    fn write(&self, vm: &Vm, ctx: &mut WebGlContext, image: Option<ImageSource>) -> Result<Outcome, UploadError> {
+        let target = self.target;
+        let cube = cube_face_layer(target);
+        // Array and volume calls check target before dimensions. The planar calls check it after.
+        if self.volume && !matches!(target, gl::TEXTURE_3D | gl::TEXTURE_2D_ARRAY) {
+            return Err(gl::INVALID_ENUM.into());
+        }
+        if self.level < 0 || self.border != 0 || self.origin.iter().chain(&self.size).any(|&v| v < 0) {
+            return Err(gl::INVALID_VALUE.into());
+        }
+        if !self.volume && target != gl::TEXTURE_2D && cube.is_none() {
+            return Err(gl::INVALID_ENUM.into());
+        }
+        let id = ctx.bound_texture_for_target(target)
+            .map_err(|code| if self.volume { gl::INVALID_OPERATION } else { code })?;
+        let level = self.level as u32;
+        let face = cube.unwrap_or(0);
+        let texture = &ctx.textures[&id];
+        let format = upload_format(ctx, texture, level, face, self.internal, self.format, self.ty)?;
+        let sub = self.internal.is_none();
+        let size = self.size.map(|v| v as u32);
+        let [w, h, d] = size;
+        if !self.volume && !ctx.is_webgl2 && format.has_depth()
+            && (cube.is_some() || level != 0 || sub || !self.source.is_nullish())
+        {
+            return Err(gl::INVALID_OPERATION.into());
+        }
+        if !self.volume && !sub && ((cube.is_some() && w != h)
+            || (!ctx.is_webgl2 && level > 0 && ((w != 0 && !w.is_power_of_two()) || (h != 0 && !h.is_power_of_two()))))
+        {
+            return Err(gl::INVALID_VALUE.into());
+        }
+        let is_3d = target == gl::TEXTURE_3D;
+        let limit = if is_3d { ctx.limits.max_texture_dim_3d } else { ctx.limits.max_texture_dim_2d };
+        if level >= u32::BITS - limit.leading_zeros() || w > limit >> level || h > limit >> level
+            || (self.volume && d > if is_3d { limit >> level } else { ctx.limits.max_texture_array_layers })
+        {
+            return Err(gl::INVALID_VALUE.into());
+        }
+        if sub {
+            sub_rect_ok(texture, level, face, self.origin, size, is_3d)?;
+        } else if texture.immutable {
+            return Err(gl::INVALID_OPERATION.into());
+        }
+
+        let prepared = match image {
+            Some(ImageSource::Surface(surface)) => {
+                let Some(upload) = prepare_surface(ctx, &surface, self.format, self.ty, size, self.volume, format)? else {
+                    return Ok(Outcome::NeedsPixels);
+                };
+                Some(Prepared::Surface(surface, upload))
+            }
+            other => {
+                let pixels = if let Some(ImageSource::Pixels(img)) = other { Some(img) } else { None };
+                match prepare_upload(
+                    vm, ctx, self.source, self.src_offset, pixels, self.format, self.ty, size, self.volume, format,
+                )? {
+                    Some(upload) => Some(Prepared::Pixels(upload)),
+                    None if sub && self.source.is_nullish() => return Err(gl::INVALID_VALUE.into()),
+                    None => None,
+                }
+            }
+        };
+
+        let mut origin = self.origin.map(|v| v as u32);
+        let (texture, mip_level, fresh) = if self.volume {
+            let Some((gpu, fresh)) = self.volume_storage(ctx, id, level, size, format)? else {
+                return Ok(Outcome::Done);
+            };
+            (gpu, level, fresh)
+        } else {
+            let Some((image, fresh)) = self.planar_storage(ctx, id, level, face, [w, h], format)? else {
+                return Ok(Outcome::Done);
+            };
+            origin[2] = image.layer;
+            (image.id, image.mip, fresh)
+        };
+        if size.contains(&0) { return Ok(Outcome::Done); }
+        let dst = GpuTextureWriteDst { texture, mip_level, origin, aspect: GpuTextureAspect::All };
+        let Some(prepared) = prepared else {
+            // A null definition resets the level to zeros. Fresh storage already contains them.
+            if let Some(internal) = self.internal {
+                if format.is_depth_stencil() && !self.volume {
+                    let pending = &mut ctx.textures.get_mut(&id).unwrap().uninit_ds;
+                    if !pending.contains(&(level, face)) { pending.push((level, face)); }
+                } else if format.is_depth_stencil() && !is_3d {
+                    clear_depth_stencil_level(ctx, texture, format, level, 0, d)?;
+                } else if let Some(pixel) = initial_texel(format, internal) {
+                    fill_initial(ctx, texture, &pixel, mip_level, origin[2], size)?;
+                } else if !fresh {
+                    zero_level(ctx, format, dst, size)?;
+                }
+            }
+            return Ok(Outcome::Done);
+        };
+
+        if sub {
+            let pending = &ctx.textures[&id].uninit_ds;
+            let needs_clear = if self.volume { !pending.is_empty() } else { pending.contains(&(level, face)) };
+            if needs_clear { flush_tex_init(ctx, id); }
+        }
+        match prepared {
+            Prepared::Surface(surface, upload) => {
+                match ctx.device.upload_video_texture(upload.desc(&surface, dst, [w, h])) {
+                    Err(GpuError::Unsupported(_)) => return Ok(Outcome::NeedsPixels),
+                    result => result?,
+                }
+            }
+            Prepared::Pixels(upload) => ctx.device.write_texture(dst, &upload.data, upload.layout)?,
+        }
+        if !sub {
+            let pending = &mut ctx.textures.get_mut(&id).unwrap().uninit_ds;
+            pending.retain(|&(lv, layer)| lv != level || (!self.volume && layer != face));
+        }
+        Ok(Outcome::Done)
+    }
+
+    fn planar_storage(
+        &self, ctx: &mut WebGlContext, id: u64, level: u32, face: u32, size: [u32; 2], format: GpuTextureFormat,
+    ) -> Result<Option<(TextureImage, bool)>, GpuError> {
+        let Some(internal) = self.internal else {
+            let image = ctx.textures[&id].image(level, face);
+            ctx.flush_if_pass_uses_texture(image.map(|i| i.id));
+            return Ok(image.map(|i| (i, false)));
+        };
+        ctx.flush_if_pass_uses_images(id);
+        if size.contains(&0) {
+            let t = ctx.textures.get_mut(&id).unwrap();
+            t.define_empty(ctx.device.as_mut(), level, face, EmptyImage { size, format, internal });
+            if !ctx.is_webgl2 { t.upload_types.insert((level, face), self.ty); }
+            return Ok(None);
+        }
+        let usage = texture_usage_for(ctx, format);
+        let t = ctx.textures.get_mut(&id).unwrap();
+        let pair = t.define_image(ctx.device.as_mut(), level, face, size[0], size[1], format, internal, usage)?;
+        if !ctx.is_webgl2 {
+            if self.ty == gl::UNSIGNED_BYTE { t.upload_types.remove(&(level, face)); }
+            else { t.upload_types.insert((level, face), self.ty); }
+        }
+        Ok(Some(pair))
+    }
+
+    fn volume_storage(
+        &self, ctx: &mut WebGlContext, id: u64, level: u32, size: [u32; 3], format: GpuTextureFormat,
+    ) -> Result<Option<(GpuTextureId, bool)>, GpuError> {
+        ctx.flush_if_pass_uses_texture(ctx.textures[&id].gpu_id);
+        let t = &ctx.textures[&id];
+        let Some(internal) = self.internal else { return Ok(t.gpu_id.map(|gpu| (gpu, false))); };
+        let [w, h, d] = size;
+        let realloc = !size.contains(&0)
+            && (t.gpu_id.is_none() || (level == 0 && (t.width, t.height, t.depth_or_layers, t.format) != (w, h, d, format)));
+        if realloc {
+            // Infer the level-0 size. Array layers do not shrink.
+            let is_3d = self.target == gl::TEXTURE_3D;
+            let (width, height, depth) = (w << level, h << level, if is_3d { d << level } else { d });
+            let largest = width.max(height).max(if is_3d { depth } else { 1 });
+            let mip_level_count = (u32::BITS - largest.leading_zeros()).max(level + 1);
+            let desc = GpuTextureDesc {
+                width, height, depth_or_array_layers: depth, mip_level_count, sample_count: 1,
+                dimension: if is_3d { GpuTextureDimension::D3 } else { GpuTextureDimension::D2 },
+                format, usage: texture_usage_for(ctx, format), is_cubemap: false, is_array: !is_3d, label: None,
+            };
+            let gpu = ctx.device.create_texture(desc)?;
+            let t = ctx.textures.get_mut(&id).unwrap();
+            if let Some(old) = t.gpu_id { ctx.device.destroy_texture(old); }
+            t.set_storage(gpu, format, internal, [width, height, depth], mip_level_count);
+        }
+        let t = ctx.textures.get_mut(&id).unwrap();
+        let Some(gpu) = t.gpu_id else { return Ok(None); };
+        if level == 0 && !realloc { t.gl_internal_format = internal; }
+        t.define(level, 0);
+        Ok(Some((gpu, realloc)))
+    }
 }

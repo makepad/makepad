@@ -229,7 +229,7 @@ fn bloom_soundness_zero_false_negatives() {
     let title_style = &seq_bloom.iter().find(|(e, _)| e.idx == title).unwrap().1;
     assert_eq!(title_style.inherited.color, makepad_web_types::Color::rgb(11, 22, 33));
     assert_eq!(title_style.inherited.font_size, 20.0);
-    assert_eq!(title_style.box_style.opacity, 0.5);
+    assert_eq!(title_style.box_style.fx.opacity, 0.5);
     assert!(title_style.box_style.first_letter.is_some());
     assert!(engine.compute_pseudo_style(dom.handle(title), PseudoElement::Before, title_style, vp).is_some());
     assert!(engine.compute_pseudo_style(dom.handle(title), PseudoElement::After, title_style, vp).is_none());
@@ -537,7 +537,7 @@ fn scratch_reuse_matches_fresh_cascade_across_1000_elements() {
             el, Some(&parent), decls, vp, Some(&hints), Default::default(), ContainerScope::EMPTY, bloom, scratch);
         let actual = compute(Some(&bloom), &mut scratch);
         assert_eq!(actual, compute(None, &mut StyleScratch::new()), "element {i}");
-        assert_eq!(actual.box_style.opacity, if hinted { 0.25 } else { 1.0 }, "hint {i}");
+        assert_eq!(actual.box_style.fx.opacity, if hinted { 0.25 } else { 1.0 }, "hint {i}");
         assert_eq!(actual.inherited.font_size, if active { 19. } else { parent.inherited.font_size });
         assert_eq!(actual.inherited.direction == Direction::Rtl, active);
         assert_eq!(actual.inherited.writing_mode() == WritingMode::VerticalRl, active);

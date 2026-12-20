@@ -73,24 +73,28 @@ pub(crate) fn collapse_ellipsis_string(raw: &str) -> String {
     out
 }
 
-/// True when `style` includes the CSS Text 3 `full-width` text transform.
-pub(crate) fn has_full_width(style: &ComputedStyle) -> bool {
-    style
-        .inherited
-        .ext
-        .as_deref()
-        .and_then(|e| e.text_transform_css.as_deref())
-        .is_some_and(|s| s.split_ascii_whitespace().any(|w| w == "full-width"))
+/// Use the computed case and decode the two extended keywords once per run.
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct RunTransform {
+    pub(crate) case: TextTransform,
+    pub full_width: bool,
+    full_size_kana: bool,
 }
 
-/// True when `style` includes the CSS Text 3 `full-size-kana` text transform.
-pub(crate) fn has_full_size_kana(style: &ComputedStyle) -> bool {
-    style
-        .inherited
-        .ext
-        .as_deref()
-        .and_then(|e| e.text_transform_css.as_deref())
-        .is_some_and(|s| s.split_ascii_whitespace().any(|w| w == "full-size-kana"))
+impl RunTransform {
+    pub fn for_style(style: &ComputedStyle) -> Self {
+        let mut run = Self { case: style.inherited.text_transform, ..Self::default() };
+        if let Some(css) = style.inherited.ext.as_ref().and_then(|e| e.text_transform_css.as_deref()) {
+            for keyword in css.split_ascii_whitespace() {
+                match keyword {
+                    "full-width" => run.full_width = true,
+                    "full-size-kana" => run.full_size_kana = true,
+                    _ => {}
+                }
+            }
+        }
+        run
+    }
 }
 
 /// True when `ch` is a Unicode combining mark that must not be separated from
@@ -160,7 +164,7 @@ pub(crate) fn trailing_letter_spacing(font: &FontSpec, text: &str) -> f32 {
 }
 
 /// Maps `ch` to its Unicode titlecase equivalent where it differs from `to_uppercase()`.
-fn push_titlecase(buf: &mut String, ch: char) {
+fn push_titlecase(mut push: impl FnMut(char), ch: char) {
     let str_mapped: Option<&str> = match ch {
         '\u{00DF}' => Some("Ss"),
         '\u{0149}' => Some("\u{02BC}N"),
@@ -185,7 +189,7 @@ fn push_titlecase(buf: &mut String, ch: char) {
         _ => None,
     };
     if let Some(s) = str_mapped {
-        buf.push_str(s);
+        s.chars().for_each(push);
         return;
     }
     let mapped = match ch {
@@ -206,11 +210,11 @@ fn push_titlecase(buf: &mut String, ch: char) {
     };
     // Unicode 11.0: Georgian Mkhedruli has no titlecase mapping and stays unchanged under capitalize.
     if matches!(ch as u32, 0x10D0..=0x10FA | 0x10FD..=0x10FF) {
-        buf.push(ch);
+        push(ch);
     } else if let Some(m) = mapped {
-        buf.push(m);
+        push(m);
     } else {
-        buf.extend(ch.to_uppercase());
+        ch.to_uppercase().for_each(push);
     }
 }
 
@@ -347,17 +351,18 @@ pub(super) fn contextual_sigmas(items: &[crate::box_tree::InlineItem<'_>]) -> Ve
 
 /// Applies CSS Text 3 `text-transform` (`uppercase`, `lowercase`, `capitalize`,
 /// `full-width`, `full-size-kana`) to `ch` and appends the result to `buf`.
-pub(crate) fn apply_text_transform(buf: &mut String, ch: char, style: &ComputedStyle, capitalize: &mut bool) {
-    let fw = has_full_width(style);
-    let fsk = has_full_size_kana(style);
-    let start = buf.len();
-    match style.inherited.text_transform {
+pub(crate) fn apply_text_transform(buf: &mut String, ch: char, run: RunTransform, capitalize: &mut bool) {
+    let mut push = |c| {
+        let c = if run.full_size_kana { to_full_size_kana(c) } else { c };
+        buf.push(if run.full_width { to_fullwidth(c) } else { c });
+    };
+    match run.case {
         TextTransform::Uppercase => {
             // Unicode 11.0 Georgian Mkhedruli -> Mtavruli (CSS Text 3 §2.1).
             let c = ch as u32;
             if matches!(c, 0x10D0..=0x10FA | 0x10FD..=0x10FF) {
                 if let Some(m) = char::from_u32(c + 0x0BC0) {
-                    buf.push(m);
+                    push(m);
                 }
             } else {
                 // Precomposed Greek dialytika + accent (NFC form of Unicode SpecialCasing).
@@ -368,7 +373,7 @@ pub(crate) fn apply_text_transform(buf: &mut String, ch: char, style: &ComputedS
                     '\u{1FD7}' => buf.push_str("\u{03AA}\u{0342}"),
                     '\u{1FE2}' => buf.push_str("\u{03AB}\u{0300}"),
                     '\u{1FE7}' => buf.push_str("\u{03AB}\u{0342}"),
-                    _ => buf.extend(ch.to_uppercase()),
+                    _ => ch.to_uppercase().for_each(push),
                 }
             }
         }
@@ -376,18 +381,18 @@ pub(crate) fn apply_text_transform(buf: &mut String, ch: char, style: &ComputedS
             let c = ch as u32;
             if matches!(c, 0x1C90..=0x1CBA | 0x1CBD..=0x1CBF) {
                 if let Some(m) = char::from_u32(c - 0x0BC0) {
-                    buf.push(m);
+                    push(m);
                 }
             } else {
-                buf.extend(ch.to_lowercase());
+                ch.to_lowercase().for_each(push);
             }
         }
         TextTransform::Capitalize => {
             if *capitalize && ch.is_alphanumeric() {
-                push_titlecase(buf, ch);
+                push_titlecase(push, ch);
                 *capitalize = false;
             } else {
-                buf.push(ch);
+                push(ch);
                 if ch.is_alphanumeric() {
                     *capitalize = false;
                 } else if !is_combining_mark(ch) && !matches!(ch, '\'' | '\u{2019}' | '\u{00B7}' | '\u{0387}' | '\u{05F4}' | '\u{2027}') {
@@ -396,25 +401,14 @@ pub(crate) fn apply_text_transform(buf: &mut String, ch: char, style: &ComputedS
                 }
             }
         }
-        TextTransform::None => buf.push(ch),
+        TextTransform::None => push(ch),
     }
-    if style.inherited.text_transform != TextTransform::Capitalize {
+    if run.case != TextTransform::Capitalize {
         if ch.is_alphanumeric() {
             *capitalize = false;
         } else if !is_combining_mark(ch) && !matches!(ch, '\'' | '\u{2019}' | '\u{00B7}' | '\u{0387}' | '\u{05F4}' | '\u{2027}') {
             *capitalize = true;
         }
-    }
-    if fw || fsk {
-        let transformed: String = buf[start..]
-            .chars()
-            .map(|c| {
-                let c = if fsk { to_full_size_kana(c) } else { c };
-                if fw { to_fullwidth(c) } else { c }
-            })
-            .collect();
-        buf.truncate(start);
-        buf.push_str(&transformed);
     }
 }
 
@@ -488,12 +482,42 @@ mod tests {
     }
 
     #[test]
+    fn synthetic_small_caps_use_the_run_font_and_keep_the_strut() {
+        use makepad_web_css::PropId;
+        let render = |family: &str, caps: &str, synthesize: bool| {
+            let mut s = ComputedStyle { box_style: BoxStyle { display: Display::Block, ..Default::default() }, ..Default::default() };
+            let inh = Arc::make_mut(&mut s.inherited);
+            inh.font_size = 20.0;
+            inh.font_family = makepad_web_types::FontSpec::families_from_strs(&[family]);
+            let mut ext = InheritedExt::default();
+            ext.set_extra(PropId::FontVariantCaps, Some(caps.into()));
+            if !synthesize { ext.set_extra(PropId::FontSynthesisSmallCaps, Some("none".into())); }
+            inh.ext = Some(Arc::new(ext));
+            let root = LayoutInputNode::element(1, "div", s, vec![LayoutInputNode::text(2, "Abß")]);
+            let tree = compute_layout(&root, Size::new(400.0, 400.0), &mut FixedTextMeasurer);
+            let line = tree.nodes.iter().flat_map(|n| &n.lines).next().unwrap();
+            let runs: Vec<_> = line.items.iter().filter_map(|i| match i {
+                LineItem::Text(t) => Some((t.text.clone(), tree.fragment_font(t).size_px)),
+                _ => None,
+            }).collect();
+            (runs, line.rect.height)
+        };
+        let (normal, height) = render("serif", "small-caps", false);
+        assert_eq!(normal, [("Abß".into(), 20.0)]);
+        assert_eq!(render("Named", "small-caps", true), (normal, height));
+        assert_eq!(render("serif", "small-caps", true), (vec![("A".into(), 20.0), ("BSS".into(), 16.0)], height));
+        assert_eq!(render("sans-serif", "all-small-caps", true), (vec![("ABSS".into(), 16.0)], height));
+    }
+
+    #[test]
     fn text_transform_full_width_full_size_kana_and_greek_final_sigma() {
         let text = |s: &str| vec![LayoutInputNode::text(2, s)];
         assert_eq!(render(TextTransform::None, Some("full-width"), text("ab1!~")), "ａｂ１！～", "ASCII 0x21..0x7E to U+FF01..U+FF5E");
         assert_eq!(render(TextTransform::None, Some("full-size-kana"), text("ァぁㇰｯ")), "アあクﾂ", "small kana to full size");
         assert_eq!(render(TextTransform::Uppercase, Some("full-width full-size-kana"), text("aぁ")), "Ａあ",
             "case mapping, then the width and kana transforms");
+        assert_eq!(render(TextTransform::Uppercase, Some("full-width full-size-kana"), text("ßｧ")), "ＳＳア");
+        assert_eq!(render(TextTransform::Capitalize, Some("full-width"), text("ßa")), "Ｓｓａ");
         // Final sigma: `Σ` lowercases to `ς` at a word end, `σ` elsewhere.
         assert_eq!(render(TextTransform::Lowercase, None, text("ΟΔΟΣ ΣΑΣ")), "οδος σας");
         // The word context crosses inline boundaries: the sigma ends the word only when no letter follows.

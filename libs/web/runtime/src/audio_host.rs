@@ -13,40 +13,138 @@ use crate::audio_js::worklet::ProcessorFault;
 use crate::events_js::{dispatch, LiveEvent};
 use crate::fetch_js::Capability;
 use crate::js_host::{with_host, HostClass, WebHost};
+pub(crate) use crate::js_host::{set_slot, slot, slot_attributes};
 use crate::session::{Events, PageSession};
 use makepad_js::error::{JsException, JsResult};
+use makepad_web_audio::nodes_source::AudioBufferHost;
+use makepad_web_audio::script_processor::{ScriptBlock, ScriptIo};
 use makepad_js::vm::Vm;
 use makepad_js::{GcTracer, HostClassId, JsContext, JsValue, ObjId};
 use makepad_web_audio::{
     decode_audio_data, AnalyserState, AudioBufferData, AudioContextController, AudioContextState, AudioError,
-    AudioGraph, AudioSampleRing, ChannelCountMode, ChannelInterpretation, EdgeTarget, GraphCommand, GraphEdge, GraphEvent,
-    IirFilterState, NodeId, NodeKind, NodeSpec, OfflineRenderEngine, OfflineStepResult, RealtimeAudioRenderer,
+    AudioGraph, AudioSampleRing, ChannelCountMode, ChannelInterpretation, ContextTelemetry, EdgeTarget, GraphCommand, GraphEdge, GraphEvent,
+    IirFilterState, NodeId, NodeSpec, OfflineRenderEngine, OfflineStepResult, PlaybackStats, RealtimeAudioRenderer,
 };
+use crate::tree_build::layout_id;
+use makepad_web_css::{Display, Visibility};
 use makepad_web_dom::NodeId as DomNode;
-use makepad_web_types::media::{AudioOutputHandle, AudioRenderSource, MediaAudioTap};
+use makepad_web_types::media::{AudioOutputHandle, AudioRenderSource, MediaAudioTap, MediaDecodeBackend};
 use makepad_web_types::{AudioAutoplayPolicy, WebAudioPolicy};
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::mpsc::{channel, Receiver, Sender};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{sync_channel, Receiver, SyncSender};
+use std::sync::{Arc, Weak};
 
 /// Render quanta an `OfflineAudioContext` advances per turn.
 pub(crate) const OFFLINE_QUANTA_PER_TURN: usize = 4_096;
 /// Frames of the ring between a tapped media element and its source node (~680 ms at 48 kHz).
 const TAP_RING_FRAMES: usize = 32_768;
 
-#[derive(Clone, Copy)]
-pub(crate) struct Classes { pub token: HostClassId, pub param: HostClassId, pub buffer: HostClassId, pub wave: HostClassId, pub listener: HostClassId }
+crate::js_host::class_group!(pub(crate) Classes {
+    token: "AudioWrapperToken", param: "AudioParam", buffer: "AudioBuffer",
+    wave: "PeriodicWave", listener: "AudioListener", stats: "AudioPlaybackStats",
+});
 
 /// Which wrapper a collected token stood for.
 #[derive(Clone, Copy)]
 pub(crate) enum Owner { Ctx(u64), Node(u64), Stream(u64), Track(u64) }
 
 pub(crate) enum Engine {
-    /// A realtime context; `local` keeps the renderer when the host has no output for it.
-    Live { ctrl: AudioContextController, out: Option<AudioOutputHandle>, local: Option<RealtimeAudioRenderer> },
-    Offline { eng: OfflineRenderEngine, render: Option<Capability>, suspends: Vec<(u64, Capability)> },
+    /// Only the clock and stats outlive close. A `{type: "none"}` sink runs the graph silently.
+    Live { ctrl: Arc<ContextTelemetry>, io: Option<Box<LiveIo>>, no_output: Arc<AtomicBool> },
+    /// `renders` holds one promise per queued chunk, oldest first; a `whole` one is the plain
+    /// `startRendering()` of the full length, which also fires `complete`.
+    Offline { eng: OfflineRenderEngine, renders: VecDeque<Render>, suspends: Vec<(u64, Capability)> },
 }
+
+/// The control thread owns both endpoints when the host has no output for this context.
+pub(crate) struct LiveIo {
+    pub control: AudioContextController,
+    out: Option<AudioOutputHandle>,
+    local: Option<RealtimeAudioRenderer>,
+    /// Cleanup and playback policy changes must survive a full command ring. Keep order until
+    /// accepted, including the disconnects that must precede reuse of a node slot.
+    pending: VecDeque<Deferred>,
+    sent: u64,
+    drained: u64,
+}
+
+#[derive(Clone, Copy)]
+enum Deferred { Disconnect(GraphEdge), Remove(NodeId), Running(bool) }
+
+impl LiveIo {
+    fn new(control: AudioContextController, out: Option<AudioOutputHandle>, local: Option<RealtimeAudioRenderer>,
+        no_output: Arc<AtomicBool>) -> Engine {
+        let ctrl = control.telemetry().clone();
+        let io = Self { control, out, local, pending: VecDeque::new(), sent: 0, drained: 0 };
+        Engine::Live { ctrl, io: Some(Box::new(io)), no_output }
+    }
+
+    fn accepted(&mut self) {
+        self.sent += 1;
+        if self.local.is_some() { self.drain(); }
+    }
+
+    fn drain(&mut self) {
+        if self.sent != self.drained {
+            if let Some(renderer) = &mut self.local { renderer.render_add(48_000, 0, &mut [], &mut []); }
+        }
+        // Read first so a racing callback can only cause an extra turn, never a missed return.
+        self.drained = self.control.telemetry().commands_applied();
+        self.control.drain_retired();
+    }
+
+    fn flush_pending(&mut self) -> Result<(), AudioError> {
+        while let Some(&next) = self.pending.front() {
+            match next {
+                Deferred::Disconnect(edge) => self.control.disconnect(edge)?,
+                Deferred::Remove(id) => self.control.remove_node(id)?,
+                Deferred::Running(running) => self.control.set_running(running)?,
+            }
+            self.pending.pop_front();
+            self.accepted();
+        }
+        Ok(())
+    }
+
+    fn defer(&mut self, next: Deferred) {
+        self.pending.push_back(next);
+        if self.pending.len() == 1 && self.flush_pending().is_err() {
+            eprintln!("WebAudio command queue full, retaining control changes for the next turn");
+        }
+    }
+
+    pub fn set_running(&mut self, running: bool) {
+        self.defer(Deferred::Running(running));
+    }
+
+    pub fn issue<T>(&mut self, send: impl FnOnce(&mut AudioContextController) -> Result<T, AudioError>) -> Result<T, AudioError> {
+        self.flush_pending()?;
+        let value = send(&mut self.control)?;
+        self.accepted();
+        Ok(value)
+    }
+}
+
+impl Drop for LiveIo {
+    fn drop(&mut self) {
+        let _ = self.control.close();
+        if let Some(mut out) = self.out.take() { out.close(); }
+        self.local = None;
+        self.control.drain_retired();
+    }
+}
+
+pub(crate) struct Render {
+    pub cap: Capability,
+    pub whole: bool,
+    /// End frame of the reservation, including all earlier queued chunks.
+    pub end: usize,
+    pub bytes: usize,
+}
+
+/// A `ScriptProcessorNode`'s host end, keyed by its node record.
+pub(crate) struct ScriptRec { pub ctx: u64, pub obj: ObjId, pub io: ScriptIo, pub size: usize }
 
 pub(crate) struct Ctx {
     pub obj: ObjId,
@@ -55,10 +153,18 @@ pub(crate) struct Ctx {
     pub state: AudioContextState,
     /// Suspended by script (`suspend()`), so a user gesture does not start it.
     pub user_suspended: bool,
+    /// Held silent while its frame is out of sight and the frame's `media-playback-while-not-visible`
+    /// policy forbids playing there; showing the frame resumes it.
+    pub interrupted: bool,
     pub resumes: Vec<Capability>,
     pub nodes: HashMap<NodeId, u64>,
     /// The document whose script made it: its origin and base URL (a frame's, not the page's).
+    /// The context closes once this document stops being fully active.
     pub doc: DomNode,
+    /// Frames in its render quantum (`renderQuantumSize`).
+    pub quantum: usize,
+    /// How far its realm's time origin is after the page's, in milliseconds.
+    pub time_offset: f64,
 }
 
 /// Node-specific state mirrored on the JS side.
@@ -98,19 +204,36 @@ pub(crate) struct NodeRec {
     pub m: Mirror,
 }
 
-/// One channel of an `AudioBuffer`: in Rust until script asks for it, then in a `Float32Array`.
-pub(crate) enum Chan { Rust(Vec<f32>), Js(ObjId) }
+/// The graph shares the planar allocation until script asks for mutable samples again.
+pub(crate) struct BufRec {
+    pub sample_rate: f32,
+    pub data: Arc<AudioBufferData>,
+    pub views: Vec<Option<ObjId>>,
+}
 
-pub(crate) struct BufRec { pub sample_rate: f32, pub length: usize, pub chans: Vec<Chan>, pub bytes: usize }
-
-pub(crate) struct StreamRec { pub ring: Option<Arc<AudioSampleRing>>, pub tracks: Vec<u64>, pub id: String }
-pub(crate) struct TrackRec { pub obj: ObjId, pub enabled: Arc<AtomicBool>, pub muted: Arc<AtomicBool>, pub ended: Arc<AtomicBool>, pub id: String }
+pub(crate) struct StreamRec { pub tracks: Vec<u64>, pub id: String }
+pub(crate) struct TrackRec {
+    pub obj: ObjId,
+    /// The audio the track carries; its clones share it.
+    pub ring: Arc<AudioSampleRing>,
+    pub enabled: Arc<AtomicBool>,
+    pub muted: Arc<AtomicBool>,
+    pub ended: Arc<AtomicBool>,
+    pub id: String,
+}
 
 /// What the next turn delivers to script.
 pub(crate) enum Note {
+    Decoded(u64, Result<AudioBufferData, AudioError>),
     Event(ObjId, &'static str),
     Settle(Capability, Result<(), (&'static str, String)>),
-    Complete(u64, Capability, Option<AudioBufferData>),
+    Complete(u64, Capability, AudioBufferData),
+    /// One chunk of an incrementally rendered offline context; the last one closes it.
+    Chunk(u64, Capability, AudioBufferData, bool),
+    /// A `ScriptProcessorNode` filled a block: `audioprocess` at it.
+    AudioProcess(ObjId, u64, Box<ScriptBlock>),
+    /// A `setSinkId()` switches the context's output and settles its promise.
+    Sink(ObjId, u64, Capability, crate::audio_js::Sink),
     /// A realtime context allowed to start runs: "running" and its `statechange` (W3C: a task
     /// after the constructor), unless script suspended or closed it first.
     Started(ObjId, u64),
@@ -122,9 +245,65 @@ pub(crate) enum Note {
 }
 
 pub(crate) struct Decode { pub cap: Capability, pub ok: Option<ObjId>, pub err: Option<ObjId> }
-type DecodeDone = (u64, Result<AudioBufferData, AudioError>);
 
-struct DecodeWorker { tx: Sender<(u64, Vec<u8>, f32, usize)>, rx: Receiver<DecodeDone>, ready: Arc<AtomicUsize> }
+struct DecodeJob { id: u64, bytes: Vec<u8>, sample_rate: f32 }
+
+struct DecodeWorker {
+    tx: SyncSender<(DecodeJob, usize)>,
+    rx: Receiver<Result<AudioBufferData, AudioError>>,
+    ready: Arc<AtomicBool>,
+    active: Option<(u64, usize)>,
+    queued: VecDeque<DecodeJob>,
+    input_bytes: usize,
+}
+
+/// The platform supplies the implementation, the page's backend grants the codec. Consult
+/// capabilities on the worker only for AAC: the first probe can open platform decoders.
+struct PageAac<'a> { backend: Option<&'a dyn MediaDecodeBackend>, max: usize }
+
+impl makepad_web_audio::AacPacketDecoder for PageAac<'_> {
+    fn decode_aac(&self, rate: u32, channels: u8, config: &[u8], packets: &[&[u8]])
+        -> Result<(u32, u8, Vec<f32>), AudioError> {
+        let host = AudioBufferHost::get().filter(|_| self.backend.is_some_and(|b| b.capabilities().aac))
+            .ok_or_else(|| AudioError::Encoding("AAC decoder not available on this platform".into()))?;
+        (host.aac_decoder)(self.max).decode_aac(rate, channels, config, packets)
+    }
+}
+
+impl DecodeWorker {
+    fn start(config: &crate::RuntimeConfig) -> std::io::Result<Self> {
+        // Only one result can be in flight. Its delivery updates the page's PCM budget before
+        // the next job gets its limit, even when script submits many buffers in one turn.
+        let (tx, jobs) = sync_channel::<(DecodeJob, usize)>(1);
+        let (done, rx) = sync_channel(1);
+        let ready = Arc::new(AtomicBool::new(false));
+        let flag = ready.clone();
+        let (backend, wake) = (config.media_backend.clone(), config.wake.clone());
+        std::thread::Builder::new().name("makepad-web-audio-decode".into()).spawn(move || {
+            for (job, max) in jobs {
+                let aac = PageAac { backend: backend.as_deref(), max };
+                let result = decode_audio_data(&job.bytes, job.sample_rate, max, Some(&aac));
+                drop(job);
+                if done.send(result).is_err() { break; }
+                flag.store(true, Ordering::Release);
+                if let Some(w) = &wake { w(); }
+            }
+        })?;
+        Ok(Self { tx, rx, ready, active: None, queued: VecDeque::new(), input_bytes: 0 })
+    }
+}
+
+/// Keep room for compressed input, interleaved PCM, planar channels, resampling, script
+/// views and other tabs. Headless embedders can supply a heap policy without platform APIs.
+pub(crate) fn buffer_limit(config: &crate::RuntimeConfig) -> usize {
+    let configured = config.audio_limits.max_decoded_buffer_bytes;
+    if configured != makepad_web_audio::AudioLimits::default().max_decoded_buffer_bytes {
+        return configured;
+    }
+    let bytes = config.media_backend.as_ref().and_then(|_| AudioBufferHost::get()).and_then(|host| host.physical_memory_bytes)
+        .map_or(config.max_js_heap_bytes / 4, |ram| usize::try_from(ram / 16).unwrap_or(usize::MAX));
+    bytes.min(isize::MAX as usize)
+}
 
 #[derive(Default)]
 pub(crate) struct WebAudioHost {
@@ -132,6 +311,7 @@ pub(crate) struct WebAudioHost {
     pub tokens: HashMap<u64, Owner>,
     pub ctxs: HashMap<u64, Ctx>,
     pub nodes: HashMap<u64, NodeRec>,
+    pub scripts: HashMap<u64, ScriptRec>,
     pub params: HashMap<u64, crate::audio_param_js::ParamRec>,
     pub bufs: HashMap<u64, BufRec>,
     pub waves: HashMap<u64, Arc<makepad_web_audio::PeriodicWaveData>>,
@@ -145,14 +325,31 @@ pub(crate) struct WebAudioHost {
     decoder: Option<DecodeWorker>,
     pub gesture: bool,
     pub muted: bool,
+    /// Each context's `AudioPlaybackStats` as first read this turn.
+    pub stats: HashMap<u64, PlaybackStats>,
     pub buffer_bytes: usize,
+    /// Snapshots retained by the graph after a write or JS collection. Weak references
+    /// let the control thread reclaim the charge after the engine returns the last owner.
+    pub snapshots: Vec<(Weak<AudioBufferData>, usize)>,
     pub captured: HashSet<DomNode>,
 }
 
 /// The engine's renderer as the host's output slot sees it.
-struct LiveRender(RealtimeAudioRenderer);
+struct LiveRender { renderer: RealtimeAudioRenderer, no_output: Arc<AtomicBool> }
 impl AudioRenderSource for LiveRender {
-    fn render_add(&mut self, rate: u32, t: u64, l: &mut [f32], r: &mut [f32]) -> bool { self.0.render_add(rate, t, l, r) }
+    fn render_add(&mut self, rate: u32, t: u64, l: &mut [f32], r: &mut [f32]) -> bool {
+        if !self.no_output.load(Ordering::Acquire) { return self.renderer.render_add(rate, t, l, r); }
+        let frames = l.len().min(r.len());
+        let mut done = 0;
+        loop {
+            let (mut left, mut right) = ([0.0f32; 512], [0.0f32; 512]);
+            let n = (frames - done).min(left.len());
+            let at = t + done as u64 * 1_000_000_000 / u64::from(rate.max(1));
+            if !self.renderer.render_add(rate, at, &mut left[..n], &mut right[..n]) { return false; }
+            done += n;
+            if done >= frames { return true; }
+        }
+    }
 }
 
 /// Carries a media element's voice into its `MediaElementAudioSourceNode` ring.
@@ -232,6 +429,8 @@ pub(crate) fn node_id(vm: &Vm, h: &WebHost, this: JsValue) -> Option<u64> {
 
 impl Ctx {
     pub fn closed(&self) -> bool { self.state == AudioContextState::Closed }
+    /// What `AudioContext.state` reads in script.
+    pub fn state_str(&self) -> &'static str { if self.interrupted { "interrupted" } else { self.state.as_str() } }
     pub fn is_offline(&self) -> bool { matches!(self.engine, Engine::Offline { .. }) }
 
     pub fn current_time(&self) -> f64 {
@@ -244,36 +443,38 @@ impl Ctx {
     /// One command to the graph: queued for the audio thread, or applied to the offline graph.
     pub fn send(&mut self, cmd: GraphCommand) -> Result<(), AudioError> {
         match &mut self.engine {
-            Engine::Live { ctrl, local, .. } => { pump(local); ctrl.send(cmd) }
-            Engine::Offline { eng, .. } => { apply_offline(eng.graph_mut(), cmd); Ok(()) }
+            Engine::Live { io: Some(io), .. } => io.issue(|ctrl| ctrl.send(cmd)),
+            Engine::Live { io: None, .. } => Ok(()),
+            Engine::Offline { eng, .. } => { eng.apply_command(cmd); Ok(()) }
         }
     }
 
     pub fn create_node(&mut self, spec: NodeSpec) -> Result<NodeId, AudioError> {
-        if let Engine::Live { local, .. } = &mut self.engine { pump(local); }
         match &mut self.engine {
-            Engine::Live { ctrl, .. } => ctrl.create_node(spec),
+            Engine::Live { io: Some(io), .. } => io.issue(|ctrl| ctrl.create_node(spec)),
+            Engine::Live { io: None, .. } => Err(AudioError::InvalidState("AudioContext is closed".into())),
             Engine::Offline { eng, .. } => eng.graph_mut().add_node(spec),
         }
     }
 
     pub fn connect(&mut self, edge: GraphEdge) -> Result<(), AudioError> {
         match &mut self.engine {
-            Engine::Live { ctrl, local, .. } => { pump(local); ctrl.connect(edge) }
+            Engine::Live { io: Some(io), .. } => io.issue(|ctrl| ctrl.connect(edge)),
+            Engine::Live { io: None, .. } => Ok(()),
             Engine::Offline { eng, .. } => eng.graph_mut().connect(edge),
         }
     }
 
     pub fn disconnect(&mut self, edge: GraphEdge) {
         match &mut self.engine {
-            Engine::Live { ctrl, local, .. } => { pump(local); let _ = ctrl.disconnect(edge); }
+            Engine::Live { io, .. } => if let Some(io) = io { io.defer(Deferred::Disconnect(edge)); },
             Engine::Offline { eng, .. } => { eng.graph_mut().disconnect_edge(edge); }
         }
     }
 
     pub fn remove_node(&mut self, id: NodeId) {
         match &mut self.engine {
-            Engine::Live { ctrl, local, .. } => { pump(local); let _ = ctrl.remove_node(id); }
+            Engine::Live { io, .. } => if let Some(io) = io { io.defer(Deferred::Remove(id)); },
             Engine::Offline { eng, .. } => eng.graph_mut().remove_node(id),
         }
     }
@@ -286,149 +487,69 @@ impl Ctx {
     /// Stops the context for good and frees its output slot on this thread.
     pub fn close(&mut self) {
         self.state = AudioContextState::Closed;
-        if let Engine::Live { ctrl, out, local } = &mut self.engine {
-            let _ = ctrl.close();
-            if let Some(mut o) = out.take() { o.close(); }
-            *local = None;
+        self.interrupted = false;
+        match &mut self.engine {
+            Engine::Live { io, .. } => *io = None,
+            Engine::Offline { eng, .. } => eng.close(),
         }
     }
 }
 
-/// Drains a host-less renderer's command queue without rendering (each call takes up to one
-/// quantum's command budget; the queue holds 4 096).
-fn pump(local: &mut Option<RealtimeAudioRenderer>) {
-    if let Some(r) = local {
-        for _ in 0..32 { r.render_add(48_000, 0, &mut [], &mut []); }
-    }
-}
-
-/// Applies `cmd` to an offline graph on this thread, as the realtime renderer does on its own.
-fn apply_offline(g: &mut AudioGraph, cmd: GraphCommand) {
-    use makepad_web_audio::OscillatorType;
-    let now = g.current_time();
-    fn node(g: &mut AudioGraph, id: NodeId) -> Option<&mut NodeKind> { g.node_mut(id).map(|n| &mut n.kind) }
-    match cmd {
-        GraphCommand::AddNode { id, node } => { let _ = g.insert_preallocated_node(id, node); }
-        GraphCommand::RemoveNode { id } => g.remove_node(id),
-        GraphCommand::Connect(e) => { let _ = g.connect(e); }
-        GraphCommand::Disconnect(e) => { g.disconnect_edge(e); }
-        GraphCommand::DisconnectAllFrom { src_node, src_output } => g.disconnect_all_from(src_node, src_output),
-        GraphCommand::SetChannelConfig { node, channel_count, mode, interpretation } => {
-            if let Some(n) = g.node_mut(node) { let _ = n.set_channel_config(channel_count, mode, interpretation); }
-        }
-        GraphCommand::ParamSetValue { node: n, param, value } => {
-            if let Some(p) = node(g, n).and_then(|k| k.param_mut(param)) { p.set_value(value); }
-        }
-        GraphCommand::ParamSchedule { node: n, param, event } => {
-            if let Some(p) = node(g, n).and_then(|k| k.param_mut(param)) { let _ = p.schedule_event(event, now); }
-        }
-        GraphCommand::ParamCancel { node: n, param, cancel_time } => {
-            if let Some(p) = node(g, n).and_then(|k| k.param_mut(param)) { let _ = p.cancel_scheduled_values(cancel_time, &mut drop); }
-        }
-        GraphCommand::ParamCancelAndHold { node: n, param, cancel_time } => {
-            if let Some(p) = node(g, n).and_then(|k| k.param_mut(param)) { let _ = p.cancel_and_hold_at_time(cancel_time, &mut drop); }
-        }
-        GraphCommand::ParamSetRate { node: n, param, rate } => {
-            if let Some(p) = node(g, n).and_then(|k| k.param_mut(param)) { let _ = p.set_automation_rate(rate); }
-        }
-        GraphCommand::ListenerParamSet { param, value } => { if let Some(p) = g.listener.param_mut(param) { p.set_value(value); } }
-        GraphCommand::ListenerParamSetRate { param, rate } => { if let Some(p) = g.listener.param_mut(param) { let _ = p.set_automation_rate(rate); } }
-        GraphCommand::ListenerParamSchedule { param, event } => {
-            if let Some(p) = g.listener.param_mut(param) { let _ = p.schedule_event(event, now); }
-        }
-        GraphCommand::ListenerParamCancel { param, cancel_time } => {
-            if let Some(p) = g.listener.param_mut(param) { let _ = p.cancel_scheduled_values(cancel_time, &mut drop); }
-        }
-        GraphCommand::ListenerParamCancelAndHold { param, cancel_time } => {
-            if let Some(p) = g.listener.param_mut(param) { let _ = p.cancel_and_hold_at_time(cancel_time, &mut drop); }
-        }
-        GraphCommand::SourceStart { node: n, when, offset, duration } => {
-            match node(g, n) {
-                Some(NodeKind::Oscillator(o)) => { let _ = o.start(when); }
-                Some(NodeKind::AudioBufferSource(b)) => { let _ = b.start(when, offset, duration); }
-                Some(NodeKind::ConstantSource(c)) => { let _ = c.start(when); }
-                _ => {}
+fn mark_ctx_nodes(nodes: &HashMap<u64, NodeRec>, ctx: &Ctx, tr: &mut GcTracer<'_>) {
+    if ctx.closed() { return; }
+    for n in ctx.nodes.values().filter_map(|tid| nodes.get(tid)) {
+        if !n.edges.is_empty() || (n.started && !n.ended) { tr.mark_obj(n.obj); }
+        for edge in &n.edges {
+            if let EdgeTarget::NodeInput { node, .. } | EdgeTarget::Param { node, .. } = edge.target {
+                if let Some(dest) = ctx.nodes.get(&node).and_then(|tid| nodes.get(tid)) { tr.mark_obj(dest.obj); }
             }
-            g.mark_topology_dirty();
         }
-        GraphCommand::SourceStop { node: n, when } => match node(g, n) {
-            Some(NodeKind::Oscillator(o)) => { let _ = o.stop(when); }
-            Some(NodeKind::AudioBufferSource(b)) => { let _ = b.stop(when); }
-            Some(NodeKind::ConstantSource(c)) => { let _ = c.stop(when); }
-            _ => {}
-        },
-        GraphCommand::SetOscillatorType { node: n, osc_type } => {
-            if let Some(NodeKind::Oscillator(o)) = node(g, n) { if osc_type != OscillatorType::Custom { let _ = o.set_type(osc_type); } }
-        }
-        GraphCommand::SetOscillatorWave { node: n, wave } => {
-            if let Some(NodeKind::Oscillator(o)) = node(g, n) { let _ = o.set_periodic_wave(wave); }
-        }
-        GraphCommand::SetBufferSourceBuffer { node: n, buffer } => {
-            if let Some(NodeKind::AudioBufferSource(b)) = node(g, n) { let _ = b.set_buffer(buffer); }
-        }
-        GraphCommand::SetBufferSourceLoop { node: n, loop_enabled, loop_start, loop_end } => {
-            if let Some(NodeKind::AudioBufferSource(b)) = node(g, n) { (b.loop_enabled, b.loop_start, b.loop_end) = (loop_enabled, loop_start, loop_end); }
-        }
-        GraphCommand::SetBiquadType { node: n, filter_type } => {
-            if let Some(NodeKind::BiquadFilter(f)) = node(g, n) { f.filter_type = filter_type; }
-        }
-        GraphCommand::SetPannerConfig { node: n, config } => {
-            if let Some(NodeKind::Panner(p)) = node(g, n) { let _ = p.set_config(config); }
-        }
-        GraphCommand::SetWaveShaperCurve { node: n, curve } => {
-            let max = g.limits().max_waveshaper_curve_len;
-            if let Some(NodeKind::WaveShaper(w)) = node(g, n) { let _ = w.set_curve(curve, max); }
-        }
-        GraphCommand::SetWaveShaperOversample { node: n, oversample } => {
-            if let Some(NodeKind::WaveShaper(w)) = node(g, n) { w.oversample = oversample; }
-        }
-        GraphCommand::SetConvolverIr { node: n, ir } => {
-            if let Some(NodeKind::Convolver(c)) = node(g, n) { let _ = c.set_ir(ir); }
-        }
-        GraphCommand::SetRunning(_) | GraphCommand::Close => {}
-    }
-}
-
-fn mark_ctx_nodes(nodes: &HashMap<u64, NodeRec>, cid: u64, tr: &mut GcTracer<'_>) {
-    let mut fed = HashSet::new();
-    for n in nodes.values().filter(|n| n.ctx == cid) {
-        for e in &n.edges {
-            fed.insert(match e.target { EdgeTarget::NodeInput { node, .. } | EdgeTarget::Param { node, .. } => node });
-        }
-    }
-    for n in nodes.values() {
-        if n.ctx == cid && (!n.edges.is_empty() || (n.started && !n.ended) || fed.contains(&n.id)) { tr.mark_obj(n.obj); }
     }
 }
 
 impl WebAudioHost {
+    /// Closes an open context and rejects everything still waiting on it; `statechange` follows.
+    pub(crate) fn close_ctx(&mut self, id: u64) {
+        let Some(c) = self.ctxs.get_mut(&id).filter(|c| !c.closed()) else { return };
+        c.close();
+        let closed = |msg: &str| Err(("InvalidStateError", msg.to_owned()));
+        for cap in c.resumes.drain(..) { self.notes.push_back(Note::Settle(cap, closed("the AudioContext was closed"))); }
+        if let Engine::Offline { renders, suspends, .. } = &mut c.engine {
+            for r in renders.drain(..) {
+                self.buffer_bytes -= r.bytes;
+                self.notes.push_back(Note::Settle(r.cap, Err(("AbortError", "the OfflineAudioContext was closed".into()))));
+            }
+            for (_, cap) in suspends.drain(..) { self.notes.push_back(Note::Settle(cap, closed("the OfflineAudioContext was closed"))); }
+        }
+        self.notes.push_back(Note::Event(c.obj, "statechange"));
+    }
+
     pub(crate) fn owns_class(&self, class: HostClassId) -> bool {
-        self.classes.is_some_and(|c| [c.token, c.param, c.buffer, c.wave, c.listener].contains(&class))
+        self.classes.is_some_and(|c| c.contains(class))
     }
 
     /// Roots what must outlive script references: open realtime contexts, rendering offline ones,
     /// connected or playing nodes of live contexts, and every pending promise and event target.
     pub(crate) fn mark_roots(&mut self, tr: &mut GcTracer<'_>) {
-        let mut live = HashSet::new();
-        for (&id, c) in &self.ctxs {
-            let rendering = matches!(&c.engine, Engine::Offline { render: Some(_), .. });
+        self.reclaim_snapshots();
+        for c in self.ctxs.values() {
+            let rendering = matches!(&c.engine, Engine::Offline { renders, .. } if !renders.is_empty());
             if (!c.closed() && !c.is_offline()) || rendering {
                 tr.mark_obj(c.obj);
-                live.insert(id);
+                mark_ctx_nodes(&self.nodes, c, tr);
             }
             for cap in &c.resumes { cap.trace(tr); }
-            if let Engine::Offline { render, suspends, .. } = &c.engine {
-                if let Some(cap) = render { cap.trace(tr); }
+            if let Engine::Offline { renders, suspends, .. } = &c.engine {
+                for r in renders { r.cap.trace(tr); }
                 for (_, cap) in suspends { cap.trace(tr); }
             }
         }
-        // A connected or playing node of a live context, and every node it feeds (an analyser
-        // that only receives keeps metering after script drops it).
-        for cid in live { mark_ctx_nodes(&self.nodes, cid, tr); }
         for note in &self.notes {
             match note {
-                Note::Event(o, _) | Note::Started(o, _) | Note::Closed(o, _) | Note::Fault(o, _) => tr.mark_obj(*o),
-                Note::Settle(cap, _) | Note::Complete(_, cap, _) => cap.trace(tr),
+                Note::Decoded(..) => {} // `decodes` owns the promise and callbacks until delivery.
+                Note::Event(o, _) | Note::Started(o, _) | Note::Closed(o, _) | Note::Fault(o, _) | Note::AudioProcess(o, ..) => tr.mark_obj(*o),
+                Note::Settle(cap, _) | Note::Complete(_, cap, _) | Note::Chunk(_, cap, ..) => cap.trace(tr),
+                Note::Sink(o, _, cap, _) => { tr.mark_obj(*o); cap.trace(tr); }
             }
         }
         for d in self.decodes.values() {
@@ -440,12 +561,12 @@ impl WebAudioHost {
     pub(crate) fn trace_object(&mut self, class: HostClassId, id: u64, tr: &mut GcTracer<'_>) {
         let Some(c) = self.classes else { return };
         if c.buffer == class {
-            for ch in self.bufs.get(&id).into_iter().flat_map(|b| &b.chans) {
-                if let Chan::Js(o) = ch { tr.mark_obj(*o); }
+            if let Some(buf) = self.bufs.get(&id) {
+                for &view in buf.views.iter().flatten() { tr.mark_obj(view); }
             }
         } else if c.token == class {
             if let Some(&Owner::Ctx(cid)) = self.tokens.get(&id) {
-                mark_ctx_nodes(&self.nodes, cid, tr);
+                if let Some(ctx) = self.ctxs.get(&cid) { mark_ctx_nodes(&self.nodes, ctx, tr); }
             }
         }
     }
@@ -453,7 +574,12 @@ impl WebAudioHost {
     pub(crate) fn finalize_object(&mut self, class: HostClassId, id: u64) {
         let Some(c) = self.classes else { return };
         if class == c.buffer {
-            if let Some(b) = self.bufs.remove(&id) { self.buffer_bytes = self.buffer_bytes.saturating_sub(b.bytes); }
+            if let Some(b) = self.bufs.remove(&id) {
+                let bytes = b.data.byte_size();
+                if Arc::strong_count(&b.data) > 1 {
+                    self.snapshots.push((Arc::downgrade(&b.data), bytes));
+                } else { self.buffer_bytes -= bytes; }
+            }
         } else if class == c.param {
             self.params.remove(&id);
         } else if class == c.wave {
@@ -462,6 +588,7 @@ impl WebAudioHost {
             match self.tokens.remove(&id) {
                 Some(Owner::Ctx(tid)) => if let Some(mut ctx) = self.ctxs.remove(&tid) { ctx.close(); },
                 Some(Owner::Node(tid)) => if let Some(n) = self.nodes.remove(&tid) {
+                    self.scripts.remove(&tid);
                     if let Some(ctx) = self.ctxs.get_mut(&n.ctx) {
                         ctx.nodes.remove(&n.id);
                         if (!ctx.closed() || ctx.is_offline()) && n.id != NodeId::DESTINATION { ctx.remove_node(n.id); }
@@ -486,9 +613,18 @@ impl WebAudioHost {
 
     /// How soon a playing source of a running realtime context is due to end, so its `ended`
     /// event is taken on time while nothing else wakes the page; then every 10 ms until the
-    /// renderer reports it. O(nodes); `None` while no source can end.
+    /// renderer reports it. Pending retirements also need a turn. O(contexts + nodes).
     pub(crate) fn next_wakeup(&self) -> Option<std::time::Duration> {
-        let mut soonest: Option<f64> = None;
+        // A burst can fill the return ring after this turn, even for a suspended or muted
+        // context. Keep servicing it until every accepted command has had a control-side drain.
+        let pending = self.ctxs.values().any(|c| matches!(&c.engine, Engine::Live { io: Some(io), .. }
+            if io.sent != io.drained || !io.pending.is_empty()));
+        // A running `ScriptProcessorNode` fills a block every buffer period.
+        let mut soonest: Option<f64> = self.scripts.values()
+            .filter_map(|s| self.ctxs.get(&s.ctx).filter(|c| !c.is_offline() && c.state == AudioContextState::Running)
+                .map(|c| s.size as f64 / f64::from(c.sample_rate)))
+            .chain(pending.then_some(0.010))
+            .reduce(f64::min);
         for n in self.nodes.values().filter(|n| n.started && !n.ended) {
             let natural = n.ends_at.filter(|_| !n.m.looping.0);
             let Some(end) = natural.into_iter().chain(n.stop_at).reduce(f64::min) else { continue };
@@ -504,9 +640,9 @@ impl WebAudioHost {
     pub(crate) fn has_pending_work(&self) -> bool {
         !self.notes.is_empty()
             || !self.faults.lock().unwrap_or_else(|e| e.into_inner()).is_empty()
-            || self.decoder.as_ref().is_some_and(|d| d.ready.load(Ordering::Acquire) > 0)
+            || self.decoder.as_ref().is_some_and(|d| d.ready.load(Ordering::Acquire))
             || self.ctxs.values().any(|c| match &c.engine {
-                Engine::Offline { eng, render, .. } => render.is_some() && eng.state() == AudioContextState::Running,
+                Engine::Offline { eng, .. } => eng.has_queued_render() && eng.state() == AudioContextState::Running,
                 Engine::Live { .. } => false,
             })
     }
@@ -515,7 +651,9 @@ impl WebAudioHost {
     pub(crate) fn set_muted(&mut self, muted: bool) {
         self.muted = muted;
         for c in self.ctxs.values() {
-            if let Engine::Live { out: Some(o), .. } = &c.engine { o.set_muted(muted); }
+            if let Engine::Live { io: Some(io), .. } = &c.engine {
+                if let Some(out) = &io.out { out.set_muted(muted); }
+            }
         }
     }
 
@@ -523,9 +661,9 @@ impl WebAudioHost {
     pub(crate) fn notify_user_gesture(&mut self) {
         self.gesture = true;
         for c in self.ctxs.values_mut() {
-            let Engine::Live { ctrl, .. } = &c.engine else { continue };
-            if c.state != AudioContextState::Suspended || (c.user_suspended && c.resumes.is_empty()) { continue; }
-            if ctrl.set_running(true).is_err() { continue; }
+            let Engine::Live { io: Some(io), .. } = &mut c.engine else { continue };
+            if c.state != AudioContextState::Suspended || c.interrupted || (c.user_suspended && c.resumes.is_empty()) { continue; }
+            io.set_running(true);
             (c.state, c.user_suspended) = (AudioContextState::Running, false);
             self.notes.push_back(Note::Event(c.obj, "statechange"));
             for cap in c.resumes.drain(..) { self.notes.push_back(Note::Settle(cap, Ok(()))); }
@@ -538,43 +676,87 @@ impl WebAudioHost {
     }
 
     /// Starts a realtime context: the engine pair, and the host output slot when there is one.
-    pub(crate) fn new_live(h: &WebHost, sample_rate: f32) -> Result<Engine, AudioError> {
+    pub(crate) fn new_live(h: &WebHost, sample_rate: f32, quantum: usize) -> Result<Engine, AudioError> {
         let (limits, policy) = (h.config.audio_limits, engine_policy(h.config.web_audio_policy));
-        let (ctrl, renderer) = AudioContextController::new_pair(sample_rate, limits, policy)?;
-        if let Some(out) = h.config.media_backend.as_ref().and_then(|b| b.attach_audio_render(Box::new(LiveRender(renderer)))) {
+        let (ctrl, renderer) = AudioContextController::new_pair_with_quantum(sample_rate, limits, policy, quantum)?;
+        let no_output = Arc::new(AtomicBool::new(false));
+        let Some(backend) = &h.config.media_backend else {
+            return Ok(LiveIo::new(ctrl, None, Some(renderer), no_output));
+        };
+        let source = LiveRender { renderer, no_output: no_output.clone() };
+        if let Some(out) = backend.attach_audio_render(Box::new(source)) {
             out.set_muted(h.sub.audio.muted);
-            return Ok(Engine::Live { ctrl, out: Some(out), local: None });
+            return Ok(LiveIo::new(ctrl, Some(out), None, no_output));
         }
         // No host output (or every slot taken): a fresh pair whose renderer only drains commands.
-        let (ctrl, renderer) = AudioContextController::new_pair(sample_rate, limits, policy)?;
-        Ok(Engine::Live { ctrl, out: None, local: Some(renderer) })
+        let (ctrl, renderer) = AudioContextController::new_pair_with_quantum(sample_rate, limits, policy, quantum)?;
+        Ok(LiveIo::new(ctrl, None, Some(renderer), no_output))
     }
 
-    /// Hands `bytes` to the document's decode worker (started on first use, ends with the document).
-    pub(crate) fn submit_decode(&mut self, wake: Option<crate::WakeFn>, job: u64, bytes: Vec<u8>, sample_rate: f32, max: usize) {
-        let worker = self.decoder.get_or_insert_with(|| {
-            let (tx, jobs) = channel::<(u64, Vec<u8>, f32, usize)>();
-            let (done, rx) = channel::<DecodeDone>();
-            let ready = Arc::new(AtomicUsize::new(0));
-            let r = ready.clone();
-            let _ = std::thread::Builder::new().name("makepad-web-audio-decode".into()).spawn(move || {
-                for (id, bytes, sr, max) in jobs {
-                    let res = decode_audio_data(&bytes, sr, max, None);
-                    if done.send((id, res)).is_err() { break; }
-                    r.fetch_add(1, Ordering::AcqRel);
-                    if let Some(w) = &wake { w(); }
-                }
-            });
-            DecodeWorker { tx, rx, ready }
+    /// The common allocation path is constant-time. Recheck outstanding graph references
+    /// on pressure, when sizing a decode, and at GC, not on every buffer or every frame.
+    pub fn available_bytes(&mut self, limit: usize, needed: usize) -> usize {
+        let free = limit.saturating_sub(self.buffer_bytes);
+        if needed <= free { return free; }
+        self.reclaim_snapshots();
+        limit.saturating_sub(self.buffer_bytes)
+    }
+
+    fn reclaim_snapshots(&mut self) {
+        self.snapshots.retain(|(owner, bytes)| {
+            if owner.strong_count() != 0 { return true; }
+            self.buffer_bytes -= bytes;
+            false
         });
-        let _ = worker.tx.send((job, bytes, sample_rate, max));
     }
 
-    fn take_decoded(&mut self) -> Vec<DecodeDone> {
-        let Some(d) = &self.decoder else { return Vec::new() };
-        let out: Vec<DecodeDone> = d.rx.try_iter().collect();
-        d.ready.fetch_sub(out.len(), Ordering::AcqRel);
-        out
+    pub(crate) fn submit_decode(&mut self, config: &crate::RuntimeConfig, id: u64, bytes: Vec<u8>, sample_rate: f32) {
+        if self.decoder.is_none() {
+            match DecodeWorker::start(config) {
+                Ok(worker) => self.decoder = Some(worker),
+                Err(e) => {
+                    self.notes.push_back(Note::Decoded(id, Err(AudioError::Encoding(format!("audio decode worker: {e}")))));
+                    return;
+                }
+            }
+        }
+        let worker = self.decoder.as_mut().unwrap();
+        // Transferred ArrayBuffers cease to count against the JS heap. Bound their backlog
+        // separately from decoded PCM so a WAV header does not eat into a small output quota.
+        if bytes.capacity() > config.max_js_heap_bytes.saturating_sub(worker.input_bytes) {
+            self.notes.push_back(Note::Decoded(id, Err(AudioError::Encoding("audio decode input exceeds memory budget".into()))));
+            return;
+        }
+        worker.input_bytes += bytes.capacity();
+        worker.queued.push_back(DecodeJob { id, bytes, sample_rate });
+        self.start_decode(config);
+    }
+
+    fn start_decode(&mut self, config: &crate::RuntimeConfig) {
+        if !self.decoder.as_ref().is_some_and(|d| d.active.is_none() && !d.queued.is_empty()) { return; }
+        let limit = buffer_limit(config);
+        let max = self.available_bytes(limit, limit);
+        let worker = self.decoder.as_mut().unwrap();
+        let job = worker.queued.pop_front().unwrap();
+        let (id, bytes) = (job.id, job.bytes.capacity());
+        if worker.tx.try_send((job, max)).is_ok() {
+            worker.active = Some((id, bytes));
+        } else {
+            // A second send is impossible until the previous result has arrived.
+            self.notes.push_back(Note::Decoded(id, Err(AudioError::Encoding("audio decode worker stopped".into()))));
+            for job in worker.queued.drain(..) {
+                self.notes.push_back(Note::Decoded(job.id, Err(AudioError::Encoding("audio decode worker stopped".into()))));
+            }
+            self.decoder = None;
+        }
+    }
+
+    fn take_decoded(&mut self) {
+        let Some(worker) = &mut self.decoder else { return };
+        if !worker.ready.swap(false, Ordering::AcqRel) { return; }
+        let Some((id, _)) = worker.active else { return };
+        let result = worker.rx.try_recv().unwrap_or_else(|_| Err(AudioError::Encoding("audio decode worker stopped".into())));
+        self.notes.push_back(Note::Decoded(id, result));
     }
 
     /// Engine events and offline progress since the last turn, as notes.
@@ -583,20 +765,23 @@ impl WebAudioHost {
         for (&cid, c) in self.ctxs.iter_mut() {
             crate::audio_js::pump_offline(c);
             match &mut c.engine {
-                Engine::Live { ctrl, local, .. } => {
-                    pump(local);
-                    ctrl.drain_retired();
-                    while let Some(ev) = ctrl.poll_event() {
+                Engine::Live { io, .. } => {
+                    let Some(io) = io else { continue };
+                    io.drain();
+                    let _ = io.flush_pending();
+                    while let Some(ev) = io.control.poll_event() {
                         if let GraphEvent::SourceEnded { node } = ev { ended.push((cid, node)); }
                     }
+                    take_blocks(&self.scripts, cid, &mut self.notes);
                 }
-                Engine::Offline { eng, render, suspends } => {
-                    if render.is_none() || eng.state() != AudioContextState::Running { continue; }
+                Engine::Offline { eng, renders, suspends } => {
+                    if !eng.has_queued_render() || eng.state() != AudioContextState::Running { continue; }
                     let step = eng.step_quanta(OFFLINE_QUANTA_PER_TURN);
                     for ev in eng.drain_events() {
                         if let GraphEvent::SourceEnded { node } = ev { ended.push((cid, node)); }
                     }
-                    // A processor that errored in these quanta reports before `complete`.
+                    // A block or a processor error from these quanta reports before `complete`.
+                    take_blocks(&self.scripts, cid, &mut self.notes);
                     take_faults(&self.faults, &self.worklet_nodes, &self.nodes, (cid, &c.nodes), &mut self.notes);
                     match step {
                         OfflineStepResult::InProgress => {}
@@ -607,10 +792,26 @@ impl WebAudioHost {
                             *suspends = rest;
                             for (_, cap) in due { self.notes.push_back(Note::Settle(cap, Ok(()))); }
                         }
+                        OfflineStepResult::Chunk(buf) => {
+                            if let Some(r) = renders.pop_front() {
+                                debug_assert_eq!(r.bytes, buf.byte_size());
+                                self.notes.push_back(Note::Chunk(cid, r.cap, buf, false));
+                            }
+                        }
                         OfflineStepResult::Completed(buf) => {
                             for (_, cap) in suspends.drain(..) { self.notes.push_back(Note::Settle(cap, Err(("InvalidStateError", "rendering finished".into())))); }
-                            if let Some(cap) = render.take() { self.notes.push_back(Note::Complete(cid, cap, Some(buf))); }
-                            self.notes.push_back(Note::Closed(c.obj, cid));
+                            match renders.pop_front() {
+                                Some(Render { cap, whole: true, bytes, .. }) => {
+                                    debug_assert_eq!(bytes, buf.byte_size());
+                                    self.notes.push_back(Note::Complete(cid, cap, buf));
+                                    self.notes.push_back(Note::Closed(c.obj, cid));
+                                }
+                                Some(Render { cap, whole: false, bytes, .. }) => {
+                                    debug_assert_eq!(bytes, buf.byte_size());
+                                    self.notes.push_back(Note::Chunk(cid, cap, buf, true));
+                                }
+                                None => {}
+                            }
                         }
                     }
                 }
@@ -626,6 +827,13 @@ impl WebAudioHost {
                 self.notes.push_back(Note::Event(n.obj, "ended"));
             }
         }
+    }
+}
+
+/// Queues the `audioprocess` events of context `cid`'s filled blocks.
+fn take_blocks(scripts: &HashMap<u64, ScriptRec>, cid: u64, notes: &mut VecDeque<Note>) {
+    for (&node, script) in scripts.iter().filter(|(_, s)| s.ctx == cid) {
+        while let Some(block) = script.io.poll() { notes.push_back(Note::AudioProcess(script.obj, node, block)); }
     }
 }
 
@@ -660,46 +868,87 @@ impl PageSession {
     /// One turn of WebAudio: engine events, offline rendering, finished decodes, then the events,
     /// promises and callbacks they produce.
     pub(crate) fn step_webaudio(&mut self, events: &mut Events) {
+        if self.host.sub.audio.classes.is_none() { return; }
+        // A removed or navigated frame takes its contexts with it.
+        let h = &self.host;
+        let gone: Vec<u64> = h.sub.audio.ctxs.iter().filter(|(_, c)| !c.closed() && !h.is_active_doc(c.doc)).map(|(&id, _)| id).collect();
         let a = &mut self.host.sub.audio;
-        if a.classes.is_none() { return; }
+        for id in gone { a.close_ctx(id); }
+        a.stats.clear();
+        self.update_interruptions();
+        let a = &mut self.host.sub.audio;
         a.poll_engines();
-        let mut decoded = a.take_decoded().into_iter();
+        a.take_decoded();
         // Each event, settlement and decode is its own task: a microtask checkpoint follows it,
         // so a promise continuation sees the state the next task finds. Notes wait in the queue
         // (where `mark_roots` keeps their targets) until their task; those the tasks queue run
         // next turn.
-        enum Task { Note(Note), Decoded(u64, Result<AudioBufferData, AudioError>) }
-        let mut due = a.notes.len();
-        loop {
-            let note = if due > 0 { due -= 1; self.host.sub.audio.notes.pop_front() } else { None };
-            let Some(task) = note.map(Task::Note).or_else(|| decoded.next().map(|(job, res)| Task::Decoded(job, res))) else { break };
-            self.set_fuel(self.config.turn_ops_budget);
-            let Some(js) = self.js.as_mut() else { return };
-            let res = js.with_context(Some(&mut self.host), |cx| match task {
-                Task::Note(note) => deliver(cx, note),
-                Task::Decoded(job, res) => deliver_decoded(cx, job, res),
-            });
-            self.record_ops();
-            if let Err(e) = res { self.report_error(e); }
-            self.microtasks(events);
+        for _ in 0..a.notes.len() {
+            let Some(note) = self.host.sub.audio.notes.pop_front() else { break };
+            if !self.run_js_task(events, |cx| deliver(cx, note)) { return; }
+        }
+        self.host.sub.audio.start_decode(&self.host.config);
+    }
+}
+
+/// Whether the frames from `doc` up to the page are all shown: laid out with room, and not
+/// `visibility: hidden`. A frame not yet styled or laid out counts as shown.
+pub(crate) fn doc_visible(h: &WebHost, mut doc: DomNode) -> bool {
+    while doc != h.page.doc {
+        let Some(&iframe) = h.frames.by_doc.get(&doc) else { return true };
+        if h.frames.popups.contains_key(&iframe) { return true; }
+        if let Some(style) = h.holder_styles(iframe).and_then(|s| s.elements.get(&iframe)) {
+            if style.box_style.display == Display::None || style.inherited.visibility != Visibility::Visible { return false; }
+            let boxed = h.holder_tree(iframe).and_then(|t| t.find(layout_id(iframe)));
+            if boxed.is_some_and(|n| n.content_box.width <= 0.0 || n.content_box.height <= 0.0) { return false; }
+        }
+        doc = h.owner_document(iframe);
+    }
+    true
+}
+
+impl WebHost {
+    /// Whether `doc` is out of sight and its frames' policy forbids playing sound there.
+    pub(crate) fn playback_barred(&self, doc: DomNode) -> bool {
+        doc != self.page.doc && !self.feature_allowed(doc, "media-playback-while-not-visible", true) && !doc_visible(self, doc)
+    }
+}
+
+impl PageSession {
+    /// A running realtime context whose frame went out of sight is interrupted; showing the frame
+    /// resumes it. A context script suspended stays so.
+    fn update_interruptions(&mut self) {
+        let h = &self.host;
+        let flips: Vec<(u64, bool)> = h.sub.audio.ctxs.iter()
+            .filter(|(_, c)| !c.is_offline() && !c.closed() && c.doc != h.page.doc && (c.interrupted || c.state == AudioContextState::Running))
+            .filter_map(|(&id, c)| {
+                let barred = h.playback_barred(c.doc);
+                (barred != c.interrupted).then_some((id, barred))
+            }).collect();
+        let a = &mut self.host.sub.audio;
+        for (id, barred) in flips {
+            let Some(c) = a.ctxs.get_mut(&id) else { continue };
+            let Engine::Live { io: Some(io), .. } = &mut c.engine else { continue };
+            io.set_running(!barred);
+            c.interrupted = barred;
+            c.state = if barred { AudioContextState::Suspended } else { AudioContextState::Running };
+            a.notes.push_back(Note::Event(c.obj, "statechange"));
+            if !barred { for cap in c.resumes.drain(..) { a.notes.push_back(Note::Settle(cap, Ok(()))); } }
         }
     }
 }
 
-fn fire(cx: &mut JsContext, target: ObjId, kind: &str, class: &str, extra: Option<(&str, JsValue)>) -> JsResult<()> {
+pub(crate) fn fire(cx: &mut JsContext, target: ObjId, kind: &str, class: &str, extra: Option<(&'static str, JsValue)>) -> JsResult<()> {
     let ev = with_host(cx, |vm, h| Ok(h.new_event(vm, class, LiveEvent::new(kind, false, false, JsValue::UNDEFINED)).1))?;
-    let mark = cx.root_mark();
-    cx.root(ev);
-    if let (Some((k, v)), Some(o)) = (extra, ev.as_obj()) { crate::js_host::field(cx.vm, o, k, v); }
-    let r = dispatch(cx, JsValue::from_obj(target), ev).map(|_| ());
-    cx.root_reset(mark);
-    r
+    if let (Some((k, v)), Some(o)) = (extra, ev.as_obj()) { with_host(cx, |vm, h| { set_slot(vm, h, o, k, v); Ok(()) })?; }
+    dispatch(cx, JsValue::from_obj(target), ev).map(|_| ())
 }
 
 fn deliver(cx: &mut JsContext, note: Note) -> JsResult<()> {
     // The note left the rooted queue: its target stays rooted for the task.
     let mark = cx.root_mark();
-    if let Note::Event(o, _) | Note::Started(o, _) | Note::Closed(o, _) | Note::Fault(o, _) = &note { cx.root(JsValue::from_obj(*o)); }
+    if let Note::Event(o, _) | Note::Started(o, _) | Note::Closed(o, _) | Note::Fault(o, _) | Note::AudioProcess(o, ..) = &note { cx.root(JsValue::from_obj(*o)); }
+    if let Note::Sink(o, ..) = &note { cx.root(JsValue::from_obj(*o)); }
     let r = deliver_note(cx, note);
     cx.root_reset(mark);
     r
@@ -707,12 +956,15 @@ fn deliver(cx: &mut JsContext, note: Note) -> JsResult<()> {
 
 fn deliver_note(cx: &mut JsContext, note: Note) -> JsResult<()> {
     match note {
+        Note::Decoded(job, result) => deliver_decoded(cx, job, result),
         Note::Event(obj, kind) => fire(cx, obj, kind, "Event", None),
+        Note::AudioProcess(_, node, block) => crate::audio_js::deliver_audio_process(cx, node, block),
+        Note::Sink(obj, id, cap, sink) => crate::audio_js::deliver_sink(cx, obj, id, cap, sink),
         Note::Started(obj, id) | Note::Closed(obj, id) => {
             let closing = matches!(note, Note::Closed(..));
             let changed = with_host(cx, |_, h| Ok(audio(h).ctxs.get_mut(&id).is_some_and(|c| {
                 let to = if closing { AudioContextState::Closed } else { AudioContextState::Running };
-                let due = closing || (c.state == AudioContextState::Suspended && !c.user_suspended);
+                let due = closing || (c.state == AudioContextState::Suspended && !c.user_suspended && !c.interrupted);
                 if due { c.state = to; }
                 due
             })))?;
@@ -734,11 +986,7 @@ fn deliver_note(cx: &mut JsContext, note: Note) -> JsResult<()> {
                 }
                 Ok(ev)
             })?;
-            let mark = cx.root_mark();
-            cx.root(ev);
-            let r = dispatch(cx, JsValue::from_obj(obj), ev).map(|_| ());
-            cx.root_reset(mark);
-            r
+            dispatch(cx, JsValue::from_obj(obj), ev).map(|_| ())
         }
         Note::Settle(cap, res) => {
             let mark = cx.root_mark();
@@ -751,11 +999,25 @@ fn deliver_note(cx: &mut JsContext, note: Note) -> JsResult<()> {
             cx.root_reset(mark);
             r
         }
+        Note::Chunk(cid, cap, buf, last) => {
+            let mark = cx.root_mark();
+            cap.root(cx);
+            let buf = with_host(cx, |vm, h| Ok(crate::audio_js::wrap_buffer(vm, h, buf)))?;
+            cx.root(buf);
+            // The promise resolves while the context still reads "running".
+            let mut r = cap.settle(cx, Ok(buf)).map(|_| ());
+            if last && r.is_ok() {
+                let obj = with_host(cx, |_, h| Ok(audio(h).ctxs.get_mut(&cid).filter(|c| !c.closed()).map(|c| { c.state = AudioContextState::Closed; c.obj })))?;
+                if let Some(o) = obj { r = fire(cx, o, "statechange", "Event", None); }
+            }
+            cx.root_reset(mark);
+            r
+        }
         Note::Complete(cid, cap, buf) => {
             let mark = cx.root_mark();
             cap.root(cx);
             let obj = with_host(cx, |_, h| Ok(h.sub.audio.ctxs.get_mut(&cid).map(|c| { c.state = AudioContextState::Closed; c.obj })))?;
-            let buf = match buf { Some(b) => with_host(cx, |vm, h| Ok(crate::audio_js::new_buffer(vm, h, b)))?, None => JsValue::NULL };
+            let buf = with_host(cx, |vm, h| Ok(crate::audio_js::wrap_buffer(vm, h, buf)))?;
             cx.root(buf);
             if let Some(o) = obj { fire(cx, o, "complete", "OfflineAudioCompletionEvent", Some(("renderedBuffer", buf)))?; }
             let r = cap.settle(cx, Ok(buf)).map(|_| ());
@@ -766,22 +1028,22 @@ fn deliver_note(cx: &mut JsContext, note: Note) -> JsResult<()> {
 }
 
 fn deliver_decoded(cx: &mut JsContext, job: u64, res: Result<AudioBufferData, AudioError>) -> JsResult<()> {
-    let Some(d) = with_host(cx, |_, h| Ok(h.sub.audio.decodes.remove(&job)))? else { return Ok(()) };
+    let Some(d) = with_host(cx, |_, h| {
+        let a = audio(h);
+        if let Some(worker) = &mut a.decoder {
+            if let Some((_, bytes)) = worker.active.take_if(|(id, _)| *id == job) { worker.input_bytes -= bytes; }
+        }
+        Ok(a.decodes.remove(&job))
+    })? else { return Ok(()) };
     let mark = cx.root_mark();
     d.cap.root(cx);
-    let value = with_host(cx, |vm, h| Ok(match res {
-        Ok(data) => {
-            let bytes = data.byte_size();
-            let limit = h.config.audio_limits.max_decoded_buffer_bytes;
-            if h.sub.audio.buffer_bytes + bytes > limit {
-                Err(audio_err(vm, h, AudioError::QuotaExceeded(format!("decoded audio exceeds {limit} bytes"))))
-            } else { Ok(crate::audio_js::new_buffer(vm, h, data)) }
-        }
+    for &cb in d.ok.iter().chain(&d.err) { cx.root(JsValue::from_obj(cb)); }
+    let value = with_host(cx, |vm, h| match res {
+        Ok(data) => crate::audio_js::new_buffer(vm, h, data),
         Err(e) => Err(audio_err(vm, h, e)),
-    }))?;
+    });
     let (cb, arg) = match &value { Ok(v) => (d.ok, *v), Err(JsException::Thrown(e)) => (d.err, *e), Err(_) => (None, JsValue::UNDEFINED) };
     cx.root(arg);
-    if let Some(f) = cb { cx.root(JsValue::from_obj(f)); }
     let mut r = d.cap.settle(cx, value).map(|_| ());
     if let Some(f) = cb.filter(|_| r.is_ok()) {
         r = match cx.call(JsValue::from_obj(f), JsValue::UNDEFINED, &[arg]) {

@@ -6,9 +6,10 @@
 //! - `ChannelMergerNode` (`ChannelMergerState`)
 //! - `AnalyserNode` (`AnalyserNodeState` audio-thread tap + `AnalyserState` JS-thread FFT)
 
+use crate::detmath::DetMath;
 use crate::buffer::{sanitize_sample, AudioBus};
 use crate::fft::{apply_blackman_window, FftPlan};
-use crate::param::{AudioParamState, AutomationRate};
+use crate::param::{AudioParamState, AutomationRate, CurveSink};
 use crate::spsc::AudioSampleRing;
 use crate::{AudioError, MAX_CHANNELS, RENDER_QUANTUM_FRAMES};
 use std::f64::consts::PI;
@@ -24,14 +25,7 @@ pub struct GainNodeState {
 impl GainNodeState {
     pub fn new(max_events: usize) -> Self {
         Self {
-            gain: AudioParamState::new(
-                1.0,
-                -f32::MAX,
-                f32::MAX,
-                AutomationRate::ARate,
-                false,
-                max_events,
-            ),
+            gain: AudioParamState::full_range(1.0, max_events),
         }
     }
 
@@ -40,14 +34,15 @@ impl GainNodeState {
         start_frame: u64,
         sample_rate: f32,
         input: &AudioBus,
-        gain_mod: Option<&[f32; RENDER_QUANTUM_FRAMES]>,
+        gain_mod: Option<&[f32]>,
         out: &mut AudioBus,
-        retire_curve: &mut impl FnMut(Arc<[f32]>),
+        retire_curve: &mut impl CurveSink,
     ) {
+        let n = out.frames();
         let mut g_buf = [1.0f32; RENDER_QUANTUM_FRAMES];
         let is_const = self
             .gain
-            .compute_quantum(start_frame, sample_rate, gain_mod, &mut g_buf, retire_curve);
+            .compute_quantum(start_frame, sample_rate, gain_mod, &mut g_buf[..n], retire_curve);
         let ch = input.channels().min(out.max_channels());
         out.set_active_channels(ch);
 
@@ -60,7 +55,7 @@ impl GainNodeState {
             for c in 0..ch {
                 let src = input.channel(c);
                 let dst = out.channel_mut(c);
-                for i in 0..RENDER_QUANTUM_FRAMES {
+                for i in 0..dst.len() {
                     dst[i] = src[i] * g;
                 }
             }
@@ -68,7 +63,7 @@ impl GainNodeState {
             for c in 0..ch {
                 let src = input.channel(c);
                 let dst = out.channel_mut(c);
-                for i in 0..RENDER_QUANTUM_FRAMES {
+                for i in 0..dst.len() {
                     dst[i] = src[i] * g_buf[i];
                 }
             }
@@ -88,8 +83,195 @@ pub struct DynamicsCompressorState {
     delay_l: Box<[f32]>,
     delay_r: Box<[f32]>,
     delay_pos: usize,
-    env_gr_db: f64,
+    envelope: CompressorEnvelope,
     stereo_tail: usize,
+    curve: Option<([f32; 3], CompressionCurve)>,
+}
+
+/// The static compression curve of a `DynamicsCompressorNode`: input level to output level.
+///
+/// Below `threshold` the signal passes unchanged. From there up to `threshold + knee` the
+/// output follows `lt + (1 - exp(-k (x - lt))) / k` in linear amplitude, with `k` chosen so the
+/// curve meets, without a corner, the straight line of slope `1 / ratio` (in dB per dB) that
+/// carries on above the knee.
+#[derive(Clone, Copy, Debug)]
+struct CompressionCurve {
+    /// Threshold as linear amplitude.
+    lt: f64,
+    /// Top of the knee as linear amplitude.
+    kt: f64,
+    knee_top_db: f64,
+    knee_top_out_db: f64,
+    k: f64,
+    slope: f64,
+    /// Gain the automatic makeup restores: the curve's gain at full scale to the power -0.6.
+    makeup: f64,
+}
+
+const MAKEUP_EXPONENT: f64 = 0.6;
+/// Look-ahead that lets the gain settle before the signal that caused it plays.
+const PRE_DELAY_SECS: f64 = 0.006;
+
+/// The detector follows new peaks immediately. The gain stage samples it once per
+/// control interval, so zero crossings don't restart the attack on every cycle.
+#[derive(Clone, Debug)]
+struct CompressorEnvelope {
+    detector: f64,
+    gain: f64,
+    target: f64,
+    attack_depth_db: f64,
+    step: EnvelopeStep,
+    remaining: usize,
+    detector_frames: f64,
+    meter_db: f64,
+    meter_rate: f64,
+}
+
+#[derive(Clone, Debug)]
+enum EnvelopeStep {
+    Attack(f64),
+    Release(f64),
+}
+
+impl CompressorEnvelope {
+    fn new(rate: f64) -> Self {
+        Self {
+            detector: 0.0,
+            gain: 1.0,
+            target: 1.0,
+            attack_depth_db: 0.0,
+            step: EnvelopeStep::Attack(0.0),
+            remaining: 0,
+            detector_frames: rate * 0.0025,
+            meter_db: 0.0,
+            meter_rate: 1.0 - (-1.0 / (rate * 0.325)).det_exp(),
+        }
+    }
+
+    fn update_rate(&mut self, attack_frames: f64, release_frames: f64) {
+        self.remaining = 32;
+        // Evolve the envelope in angle space for a smooth approach to unity.
+        self.target = self.detector.det_asin() * std::f64::consts::FRAC_2_PI;
+        let gap = linear_to_db(self.gain / self.target);
+        self.step = if gap < 0.0 {
+            self.attack_depth_db = 0.0;
+            // Cubic interpolation of release time fractions at 12, 8, 4 and 0 dB
+            // below target (9%, 16%, 42% and 98%). Deeper dips recover faster.
+            let x = (3.0 + gap * 0.25).max(0.0);
+            let fraction = 0.09 + x * (0.07 + (x - 1.0) * (0.095 + (x - 2.0) * (0.11 / 6.0)));
+            EnvelopeStep::Release(db_to_linear(5.0 / (release_frames * fraction).max(1.0)))
+        } else {
+            self.attack_depth_db = self.attack_depth_db.max(gap);
+            // Keep the steepest attack until the next release. At one attack time
+            // the remaining error is a quarter dB relative to that excursion.
+            let residual = 0.25 / self.attack_depth_db.max(0.5);
+            EnvelopeStep::Attack(1.0 - residual.det_powf(1.0 / attack_frames))
+        };
+    }
+
+    fn advance(&mut self, attenuation_db: f64, attack_frames: f64, release_frames: f64) -> f64 {
+        let attenuation = db_to_linear(attenuation_db);
+        if self.remaining == 0 {
+            // Prime the first interval with the actual input, so silence and
+            // below-threshold signals start at unity without a spurious attack.
+            if self.detector == 0.0 {
+                self.detector = attenuation;
+            }
+            self.update_rate(attack_frames, release_frames);
+        }
+        if attenuation <= self.detector {
+            self.detector = attenuation;
+        } else {
+            // Retain a finite release rate even below threshold (zero reduction).
+            let rate = db_to_linear((-attenuation_db).max(2.0) / self.detector_frames) - 1.0;
+            self.detector += (attenuation - self.detector) * rate.min(1.0);
+        }
+        self.remaining -= 1;
+        self.gain = match self.step {
+            EnvelopeStep::Attack(rate) => self.gain + (self.target - self.gain) * rate,
+            EnvelopeStep::Release(factor) => (self.gain * factor).min(self.target),
+        };
+        let gain = (self.gain * std::f64::consts::FRAC_PI_2).det_sin().min(1.0);
+        let db = linear_to_db(gain);
+        if db < self.meter_db {
+            self.meter_db = db;
+        } else {
+            self.meter_db += (db - self.meter_db) * self.meter_rate;
+        }
+        gain
+    }
+}
+
+fn db_to_linear(db: f64) -> f64 {
+    10.0f64.det_powf(db / 20.0)
+}
+
+fn linear_to_db(x: f64) -> f64 {
+    20.0 * x.det_log10()
+}
+
+impl CompressionCurve {
+    fn new(threshold_db: f64, knee_db: f64, ratio: f64) -> Self {
+        let slope = 1.0 / ratio.max(1.0);
+        let lt = db_to_linear(threshold_db);
+        let knee_top_db = threshold_db + knee_db;
+        let kt = db_to_linear(knee_top_db);
+        let mut curve = Self {
+            lt,
+            kt,
+            knee_top_db,
+            knee_top_out_db: knee_top_db,
+            k: 0.0,
+            slope,
+            makeup: 1.0,
+        };
+        let span = kt - lt;
+        if span > 0.0 && slope < 1.0 {
+            // `u = k * span` makes the slope condition `exp(-u) * kt / y(u) = slope` free of
+            // units; its left side falls from 1 to 0, so bisect on a log scale.
+            let out_at = |u: f64| lt + span * (1.0 - (-u).det_exp()) / u;
+            let (mut lo, mut hi) = (1e-9f64, 1e9f64);
+            for _ in 0..100 {
+                let mid = (lo * hi).sqrt();
+                if (-mid).det_exp() * kt / out_at(mid) > slope {
+                    lo = mid;
+                } else {
+                    hi = mid;
+                }
+            }
+            let u = (lo * hi).sqrt();
+            curve.k = u / span;
+            curve.knee_top_out_db = linear_to_db(out_at(u));
+        } else if slope < 1.0 {
+            curve.knee_top_out_db = knee_top_db;
+        }
+        let full_scale_gain = curve.output(1.0);
+        curve.makeup = (1.0 / full_scale_gain).det_powf(MAKEUP_EXPONENT);
+        curve
+    }
+
+    /// Output amplitude for input amplitude `x > 0`.
+    fn output(&self, x: f64) -> f64 {
+        if self.slope >= 1.0 || x <= self.lt {
+            x
+        } else if x < self.kt {
+            self.lt + (1.0 - (-self.k * (x - self.lt)).det_exp()) / self.k
+        } else {
+            db_to_linear(self.knee_top_out_db + self.slope * (linear_to_db(x) - self.knee_top_db))
+        }
+    }
+
+    /// Gain in dB (never positive) the curve applies to input amplitude `x`.
+    fn gain_db(&self, x: f64) -> f64 {
+        if self.slope >= 1.0 || x <= self.lt {
+            0.0
+        } else if x < self.kt {
+            linear_to_db(self.output(x) / x).min(0.0)
+        } else {
+            (self.knee_top_out_db + self.slope * (linear_to_db(x) - self.knee_top_db) - linear_to_db(x))
+                .min(0.0)
+        }
+    }
 }
 
 impl DynamicsCompressorState {
@@ -97,7 +279,7 @@ impl DynamicsCompressorState {
         let p = |def: f32, min_v: f32, max_v: f32| {
             AudioParamState::new(def, min_v, max_v, AutomationRate::KRate, true, max_events)
         };
-        let predelay = ((0.006 * sample_rate as f64).round() as usize).max(1);
+        let predelay = ((PRE_DELAY_SECS * sample_rate as f64) as usize).max(1);
         Self {
             threshold: p(-24.0, -100.0, 0.0),
             knee: p(30.0, 0.0, 40.0),
@@ -108,8 +290,9 @@ impl DynamicsCompressorState {
             delay_l: vec![0.0f32; predelay].into_boxed_slice(),
             delay_r: vec![0.0f32; predelay].into_boxed_slice(),
             delay_pos: 0,
-            env_gr_db: 0.0,
+            envelope: CompressorEnvelope::new(sample_rate as f64),
             stereo_tail: 0,
+            curve: None,
         }
     }
 
@@ -128,38 +311,35 @@ impl DynamicsCompressorState {
         start_frame: u64,
         sample_rate: f32,
         input: &AudioBus,
-        mods: [Option<&[f32; RENDER_QUANTUM_FRAMES]>; 5],
+        mods: [Option<&[f32]>; 5],
         out: &mut AudioBus,
-        retire_curve: &mut impl FnMut(Arc<[f32]>),
+        retire_curve: &mut impl CurveSink,
     ) {
         let mut t_buf = [0.0f32; RENDER_QUANTUM_FRAMES];
         let mut k_buf = [0.0f32; RENDER_QUANTUM_FRAMES];
         let mut r_buf = [0.0f32; RENDER_QUANTUM_FRAMES];
         let mut a_buf = [0.0f32; RENDER_QUANTUM_FRAMES];
         let mut rel_buf = [0.0f32; RENDER_QUANTUM_FRAMES];
-        self.threshold.compute_quantum(start_frame, sample_rate, mods[0], &mut t_buf, retire_curve);
-        self.knee.compute_quantum(start_frame, sample_rate, mods[1], &mut k_buf, retire_curve);
-        self.ratio.compute_quantum(start_frame, sample_rate, mods[2], &mut r_buf, retire_curve);
-        self.attack.compute_quantum(start_frame, sample_rate, mods[3], &mut a_buf, retire_curve);
-        self.release.compute_quantum(start_frame, sample_rate, mods[4], &mut rel_buf, retire_curve);
+        let n = out.frames();
+        self.threshold.compute_quantum(start_frame, sample_rate, mods[0], &mut t_buf[..n], retire_curve);
+        self.knee.compute_quantum(start_frame, sample_rate, mods[1], &mut k_buf[..n], retire_curve);
+        self.ratio.compute_quantum(start_frame, sample_rate, mods[2], &mut r_buf[..n], retire_curve);
+        self.attack.compute_quantum(start_frame, sample_rate, mods[3], &mut a_buf[..n], retire_curve);
+        self.release.compute_quantum(start_frame, sample_rate, mods[4], &mut rel_buf[..n], retire_curve);
 
-        let thresh = t_buf[0] as f64;
-        let knee = k_buf[0] as f64;
-        let ratio = (r_buf[0] as f64).max(1.0);
-        let attack = a_buf[0] as f64;
-        let release = rel_buf[0] as f64;
+        let params = [t_buf[0], k_buf[0], r_buf[0]];
+        let curve = match self.curve {
+            Some((key, curve)) if key == params => curve,
+            _ => {
+                let curve = CompressionCurve::new(params[0] as f64, params[1] as f64, params[2] as f64);
+                self.curve = Some((params, curve));
+                curve
+            }
+        };
+        // The look-ahead leaves room for a short attack even at the zero setting.
         let sr = sample_rate as f64;
-
-        let attack_coeff = if attack > 1e-6 {
-            (-1.0 / (attack * sr)).exp()
-        } else {
-            0.0
-        };
-        let release_coeff = if release > 1e-6 {
-            (-1.0 / (release * sr)).exp()
-        } else {
-            0.0
-        };
+        let attack_frames = (a_buf[0] as f64).max(0.001) * sr;
+        let release_frames = rel_buf[0] as f64 * sr;
 
         let dlen = self.delay_l.len();
         let in_ch = input.channels().min(2);
@@ -167,14 +347,14 @@ impl DynamicsCompressorState {
             self.stereo_tail = dlen;
             2
         } else if self.stereo_tail > 0 {
-            self.stereo_tail = self.stereo_tail.saturating_sub(RENDER_QUANTUM_FRAMES);
+            self.stereo_tail = self.stereo_tail.saturating_sub(n);
             2
         } else {
             1
         };
         out.set_active_channels(ch);
 
-        for i in 0..RENDER_QUANTUM_FRAMES {
+        for i in 0..out.frames() {
             let in_l = input.channel(0)[i];
             let in_r = if in_ch >= 2 {
                 input.channel(1)[i]
@@ -183,37 +363,10 @@ impl DynamicsCompressorState {
             } else {
                 in_l
             };
-            let peak = (in_l.abs().max(in_r.abs()) as f64).max(1e-12);
-            let x_db = 20.0 * peak.log10();
-
-            let out_db = if knee <= 0.0 {
-                if x_db <= thresh {
-                    x_db
-                } else {
-                    thresh + (x_db - thresh) / ratio
-                }
-            } else {
-                let half_k = 0.5 * knee;
-                if x_db <= thresh - half_k {
-                    x_db
-                } else if x_db >= thresh + half_k {
-                    thresh + (x_db - thresh) / ratio
-                } else {
-                    let d = x_db - thresh + half_k;
-                    x_db + (1.0 / ratio - 1.0) * (d * d) / (2.0 * knee)
-                }
-            };
-
-            let target_gr_db = (out_db - x_db).min(0.0);
-            if target_gr_db < self.env_gr_db {
-                self.env_gr_db =
-                    attack_coeff * self.env_gr_db + (1.0 - attack_coeff) * target_gr_db;
-            } else {
-                self.env_gr_db =
-                    release_coeff * self.env_gr_db + (1.0 - release_coeff) * target_gr_db;
-            }
-
-            let gain_lin = 10.0f64.powf(self.env_gr_db / 20.0) as f32;
+            let level = in_l.abs().max(in_r.abs()) as f64;
+            let attenuation_db = if level < 0.0001 { 0.0 } else { curve.gain_db(level) };
+            let gain = self.envelope.advance(attenuation_db, attack_frames, release_frames);
+            let gain_lin = (gain * curve.makeup) as f32;
             let delayed_l = self.delay_l[self.delay_pos];
             let delayed_r = self.delay_r[self.delay_pos];
             self.delay_l[self.delay_pos] = in_l;
@@ -226,13 +379,13 @@ impl DynamicsCompressorState {
             }
         }
 
-        let red = (self.env_gr_db as f32).min(0.0);
+        let red = self.envelope.meter_db as f32;
         self.reduction_bits.store(red.to_bits(), Ordering::Release);
     }
 
     pub fn has_pending_tail(&self) -> bool {
         self.stereo_tail > 0
-            || self.env_gr_db < -1e-6
+            || self.envelope.meter_db < -1e-6
             || self.delay_l.iter().any(|&v| v != 0.0)
             || self.delay_r.iter().any(|&v| v != 0.0)
     }
@@ -271,11 +424,11 @@ fn halfband_fir() -> &'static [f32; FIR_TAPS] {
             let sinc = if n.abs() < 1e-12 {
                 0.5
             } else {
-                (0.5 * PI * n).sin() / (PI * n)
+                (0.5 * PI * n).det_sin() / (PI * n)
             };
             let w = 0.42
-                - 0.5 * (2.0 * PI * i as f64 / (FIR_TAPS - 1) as f64).cos()
-                + 0.08 * (4.0 * PI * i as f64 / (FIR_TAPS - 1) as f64).cos();
+                - 0.5 * (2.0 * PI * i as f64 / (FIR_TAPS - 1) as f64).det_cos()
+                + 0.08 * (4.0 * PI * i as f64 / (FIR_TAPS - 1) as f64).det_cos();
             *slot = sinc * w;
             sum += *slot;
         }
@@ -337,6 +490,8 @@ impl Default for WaveShaperState {
 
 impl WaveShaperState {
     pub fn new() -> Self {
+        // Computed once per process, here rather than on the audio thread.
+        halfband_fir();
         let mk = || Box::new(std::array::from_fn(|_| FirHistory::new()));
         Self {
             curve: None,
@@ -348,26 +503,17 @@ impl WaveShaperState {
         }
     }
 
-    /// Replace curve, validating `len >= 2` and `<= max_curve_len`. Returns previous curve for off-thread drop.
+    /// Replace the curve and answer the one before, for off-thread drop. One whose length is not in
+    /// `2..=max_curve_len` comes back.
     pub fn set_curve(
         &mut self,
         curve: Option<Arc<[f32]>>,
         max_curve_len: usize,
-    ) -> Result<Option<Arc<[f32]>>, AudioError> {
-        if let Some(ref c) = curve {
-            if c.len() < 2 {
-                return Err(AudioError::InvalidState(
-                    "WaveShaper curve length must be >= 2".into(),
-                ));
-            }
-            if c.len() > max_curve_len {
-                return Err(AudioError::QuotaExceeded(format!(
-                    "WaveShaper curve length {} exceeds limit {max_curve_len}",
-                    c.len()
-                )));
-            }
+    ) -> Result<Option<Arc<[f32]>>, Arc<[f32]>> {
+        match curve {
+            Some(c) if !(2..=max_curve_len).contains(&c.len()) => Err(c),
+            curve => Ok(std::mem::replace(&mut self.curve, curve)),
         }
-        Ok(std::mem::replace(&mut self.curve, curve))
     }
 
     pub fn has_dc_output(&self) -> bool {
@@ -397,7 +543,7 @@ impl WaveShaperState {
                 for c in 0..ch {
                     let src = input.channel(c);
                     let dst = out.channel_mut(c);
-                    for i in 0..RENDER_QUANTUM_FRAMES {
+                    for i in 0..dst.len() {
                         dst[i] = shape_sample(curve_slice, src[i]);
                     }
                 }
@@ -407,13 +553,13 @@ impl WaveShaperState {
                 for c in 0..ch {
                     let src = input.channel(c);
                     let dst = out.channel_mut(c);
-                    for i in 0..RENDER_QUANTUM_FRAMES {
+                    for i in 0..dst.len() {
                         let y0 = 2.0 * self.up1[c].step(src[i], taps);
                         let y1 = 2.0 * self.up1[c].step(0.0, taps);
                         buf2x[2 * i] = shape_sample(curve_slice, y0);
                         buf2x[2 * i + 1] = shape_sample(curve_slice, y1);
                     }
-                    for i in 0..RENDER_QUANTUM_FRAMES {
+                    for i in 0..dst.len() {
                         let d0 = self.dn1[c].step(buf2x[2 * i], taps);
                         let _d1 = self.dn1[c].step(buf2x[2 * i + 1], taps);
                         dst[i] = d0;
@@ -425,7 +571,7 @@ impl WaveShaperState {
                 for c in 0..ch {
                     let src = input.channel(c);
                     let dst = out.channel_mut(c);
-                    for i in 0..RENDER_QUANTUM_FRAMES {
+                    for i in 0..dst.len() {
                         let u0 = 2.0 * self.up1[c].step(src[i], taps);
                         let u1 = 2.0 * self.up1[c].step(0.0, taps);
                         let q0 = 2.0 * self.up2[c].step(u0, taps);
@@ -437,7 +583,7 @@ impl WaveShaperState {
                         buf4x[4 * i + 2] = shape_sample(curve_slice, q2);
                         buf4x[4 * i + 3] = shape_sample(curve_slice, q3);
                     }
-                    for i in 0..RENDER_QUANTUM_FRAMES {
+                    for i in 0..dst.len() {
                         let m0 = self.dn2[c].step(buf4x[4 * i], taps);
                         let _ = self.dn2[c].step(buf4x[4 * i + 1], taps);
                         let m1 = self.dn2[c].step(buf4x[4 * i + 2], taps);
@@ -545,8 +691,9 @@ impl AnalyserNodeState {
     pub fn process(&self, input: &AudioBus, out: &mut AudioBus) {
         out.copy_from(input);
         let mut mono = [0.0f32; RENDER_QUANTUM_FRAMES];
-        input.mix_to_mono(&mut mono);
-        self.tap_ring.push_mono_overwrite(&mono);
+        let mono = &mut mono[..input.frames()];
+        input.mix_to_mono(mono);
+        self.tap_ring.push_mono_overwrite(mono);
     }
 }
 
@@ -700,7 +847,7 @@ impl AnalyserState {
         for i in 0..n {
             let m = self.smoothed_mag[i];
             out[i] = if m > 0.0 {
-                20.0 * m.log10()
+                20.0 * m.det_log10()
             } else {
                 f32::NEG_INFINITY
             };
@@ -717,10 +864,75 @@ impl AnalyserState {
             if m <= 0.0 {
                 out[i] = 0;
             } else {
-                let db = 20.0 * (m as f64).log10();
+                let db = 20.0 * (m as f64).det_log10();
                 let scaled = (db - self.min_decibels) * inv_range;
                 out[i] = scaled.clamp(0.0, 255.0) as u8;
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod curve_tests {
+    use super::*;
+
+    #[test]
+    fn compressor_links_channels_and_preserves_partial_control_intervals() {
+        let render = |block: usize, ratio: f32| {
+            let mut comp = DynamicsCompressorState::new(48_000.0, 8);
+            comp.attack.set_value(0.0);
+            comp.release.set_value(0.0);
+            comp.ratio.set_value(ratio);
+            let mut input = AudioBus::new(2, 2);
+            let mut output = AudioBus::new(2, 2);
+            let mut result = Vec::new();
+            for start in (0..1024).step_by(block) {
+                let frames = block.min(1024 - start);
+                input.set_frames(frames);
+                output.set_frames(frames);
+                for i in 0..frames {
+                    let right = if (64..384).contains(&(start + i)) { 1.0 } else { 0.0 };
+                    input.channel_mut(0)[i] = 0.03125;
+                    input.channel_mut(1)[i] = right;
+                }
+                comp.process(start as u64, 48_000.0, &input, [None; 5], &mut output, &mut |_| {});
+                result.extend(output.channel(0).iter().copied().zip(output.channel(1).iter().copied()));
+            }
+            result
+        };
+        let linked = render(128, 12.0);
+        assert_eq!(linked, render(17, 12.0));
+        assert!(linked[..288].iter().all(|&pair| pair == (0.0, 0.0)));
+        assert!(linked[1023].0 > linked[500].0);
+        assert_eq!(linked[500].0 * 32.0, linked[500].1);
+        let bypass = render(128, 1.0);
+        assert_eq!(bypass[288], (0.03125, 0.0));
+        assert_eq!(bypass[352], (0.03125, 1.0));
+        assert_eq!(bypass[672], (0.03125, 0.0));
+    }
+
+    #[test]
+    fn compression_curve_is_continuous_and_follows_the_ratio_above_the_knee() {
+        let curve = CompressionCurve::new(-30.0, 20.0, 8.0);
+        let below = db_to_linear(-40.0);
+        assert_eq!(curve.output(below), below, "below the threshold the signal passes");
+        let mut prev = 0.0;
+        for i in 1..2000 {
+            let x = i as f64 / 1000.0;
+            let y = curve.output(x);
+            assert!(y > prev, "the curve rises with the input at {x}");
+            prev = y;
+        }
+        for edge in [curve.lt, curve.kt] {
+            let (a, b) = (curve.output(edge * 0.999_999), curve.output(edge * 1.000_001));
+            assert!((a - b).abs() < 1e-5 * b, "no jump at {edge}");
+        }
+        let (x1, x2) = (db_to_linear(-5.0), db_to_linear(-1.0));
+        let slope = (linear_to_db(curve.output(x2)) - linear_to_db(curve.output(x1))) / 4.0;
+        assert!((slope - 1.0 / 8.0).abs() < 1e-9, "slope above the knee is 1/ratio, got {slope}");
+        let (s1, s2) = (db_to_linear(-10.5), db_to_linear(-9.5));
+        let at_knee = (linear_to_db(curve.output(s2)) - linear_to_db(curve.output(s1))) / 1.0;
+        assert!((at_knee - 1.0 / 8.0).abs() < 0.01, "the knee meets the line without a corner: {at_knee}");
+        assert!(curve.makeup > 1.0 && curve.gain_db(1.0) < 0.0);
     }
 }

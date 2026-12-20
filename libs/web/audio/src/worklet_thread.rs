@@ -1,12 +1,12 @@
 //! A context's dedicated worklet thread. Control tasks and audio packets have
 //! independent queues. Only the worker touches the (potentially non-Send) JS VM.
-use crate::worklet_pipeline::WorkletEndpoint;
+use crate::worklet_pipeline::{WorkerWaker, WorkletEndpoint};
 use std::collections::VecDeque;
 use std::io;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{channel, sync_channel, Sender, SyncSender, TrySendError};
 use std::sync::{Arc, Mutex, Weak};
-use std::thread::{self, JoinHandle, Thread};
+use std::thread::{self, JoinHandle};
 
 type Task<R> = Box<dyn FnOnce(&mut R, &mut Vec<(u64, WorkletEndpoint)>) + Send>;
 type OnJoined = Box<dyn FnOnce() + Send>;
@@ -16,6 +16,7 @@ pub struct WorkletThread<R> {
     commands: SyncSender<Task<R>>,
     deferred: Weak<Mutex<VecDeque<Task<R>>>>,
     worker: Option<JoinHandle<()>>,
+    waker: WorkerWaker,
     stop: Arc<AtomicBool>,
     joiner: Arc<Sender<JoinRequest>>,
     on_joined: Option<OnJoined>,
@@ -58,7 +59,10 @@ impl<R: 'static> WorkletThread<R> {
         let deferred = Arc::downgrade(&overflow);
         let stop = Arc::new(AtomicBool::new(false));
         let cancelled = stop.clone();
+        let asleep = Arc::new(AtomicBool::new(false));
+        let sleeping = asleep.clone();
         let worker = thread::Builder::new().name("AudioWorkletThread".into()).spawn(move || {
+            let sleeper = WorkerWaker::new(thread::current(), sleeping);
             let mut realm = init(cancelled.clone());
             let mut nodes = Vec::new();
             while !cancelled.load(Ordering::Acquire) {
@@ -77,24 +81,24 @@ impl<R: 'static> WorkletThread<R> {
                     if cancelled.load(Ordering::Acquire) {
                         break;
                     }
-                    let next = nodes
-                        .iter()
-                        .enumerate()
-                        .filter_map(|(i, (_, pipe))| pipe.peek_next_frame().map(|f| (f, i)))
-                        .min();
-                    let Some((_, idx)) = next else { break };
+                    let Some(idx) = WorkletEndpoint::prepare_next(&mut nodes) else { break };
                     let (id, ref mut pipe) = nodes[idx];
                     pipe.set_single_step(true);
                     render(&mut realm, id, pipe);
                     pipe.set_single_step(false);
                 }
-                if idle { thread::park(); }
+                if idle {
+                    // A control task or a close leaves a park token behind.
+                    sleeper.sleep_unless(|| nodes.iter().any(|(_, pipe)| pipe.has_work()));
+                }
             }
         })?;
-        Ok(Self { commands, deferred, worker: Some(worker), stop, joiner, on_joined: None })
+        let waker = WorkerWaker::new(worker.thread().clone(), asleep);
+        Ok(Self { commands, deferred, worker: Some(worker), waker, stop, joiner, on_joined: None })
     }
 
-    pub fn thread(&self) -> Thread { self.worker.as_ref().unwrap().thread().clone() }
+    /// What the audio thread wakes this worker with.
+    pub fn thread(&self) -> WorkerWaker { self.waker.clone() }
 
     /// Called by the joiner after the worker and its thread-local values have exited.
     pub fn on_joined(&mut self, done: impl FnOnce() + Send + 'static) {
@@ -113,7 +117,7 @@ impl<R: 'static> WorkletThread<R> {
                     pending.push_back(task);
                     drop(pending);
                     eprintln!("AudioWorklet control queue full; retaining commands for the worker");
-                    self.thread().unpark();
+                    self.waker.unpark();
                     return true;
                 }
             }
@@ -122,7 +126,7 @@ impl<R: 'static> WorkletThread<R> {
             pending.push_back(task);
         }
         drop(pending);
-        self.thread().unpark();
+        self.waker.unpark();
         true
     }
 }
@@ -131,7 +135,7 @@ impl<R> Drop for WorkletThread<R> {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Release);
         if let Some(worker) = self.worker.take() {
-            worker.thread().unpark();
+            self.waker.unpark();
             let _ = self.joiner.send(JoinRequest { worker, done: self.on_joined.take() });
         }
     }

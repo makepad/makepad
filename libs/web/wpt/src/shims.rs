@@ -10,6 +10,11 @@
 /// Always served: posts the results as one console line for the runner.
 pub const REPORT_PREFIX: &str = "__WPT_REPORT__:";
 
+/// The built-in harness's timeout, which the runner calls when a page runs
+/// out of time: it reports the subtests that finished and times out the rest
+/// (true when it reported).
+pub const HARNESS_TIMEOUT_FN: &str = "__wptHarnessTimeout";
+
 const TESTHARNESSREPORT_JS: &str = r#"add_completion_callback(function (tests, status) {
   var out = { status: status.status, message: status.message || null, tests: [] };
   for (var i = 0; i < tests.length; i++) {
@@ -56,15 +61,28 @@ const TESTHARNESS_JS: &str = r#"(function (global) {
     // As upstream: a page without tests yet is not done at its load event; a later
     // `onload="checkLayout(...)"` or timer still adds them.
     if (tests.length === 0 && !explicitDone) return;
+    complete();
+  }
+  function complete() {
     finish_single_test_title();
     finished = true;
     var out = tests.map(function (t) { return { name: t.name, status: t.status === null ? 3 : t.status, message: t.message }; });
     completions.forEach(function (cb) { try { cb(out, harness); } catch (e) {} });
   }
-  function Test(name) {
+  // As upstream's harness timeout: tests still open time out (status 2), and so does the harness.
+  global.__wptHarnessTimeout = function () {
+    if (finished || tests.length === 0) return false;
+    tests.forEach(function (t) { if (t.status === null) { t.status = 2; t.message = "Test timed out"; } });
+    harness = { status: 2, message: "Test timed out" };
+    complete();
+    return true;
+  };
+  function Test(name, properties) {
     if (fileTest) throw new Error("Cannot add a subtest in single_test mode");
-    this.name = name; this.status = null; this.message = null; this.cleanups = []; this.closed = false;
-    tests.push(this); pending++;
+    this.name = name; this.properties = properties || {}; this.status = null; this.message = null; this.cleanups = []; this.closed = false; this.on_close = null;
+    // As upstream: a harness that already reported takes no more tests.
+    if (!finished) tests.push(this);
+    pending++;
   }
   Test.prototype.step = function (f, thisObj) {
     if (this.status !== null) return undefined;
@@ -98,27 +116,41 @@ const TESTHARNESS_JS: &str = r#"(function (global) {
   Test.prototype.close = function () {
     if (this.closed) return;
     this.closed = true;
-    this.cleanups.forEach(function (f) { try { f(); } catch (e) {} });
-    pending--;
-    maybe_complete();
+    var t = this, waits = [];
+    this.cleanups.forEach(function (f) { try { waits.push(f()); } catch (e) {} });
+    var end = function () {
+      if (t.on_close) t.on_close();
+      pending--;
+      maybe_complete();
+    };
+    // As upstream: the test ends once the promises its cleanups return settle.
+    waits = waits.filter(function (p) { return p && typeof p.then === "function"; });
+    if (waits.length) Promise.allSettled(waits).then(end); else end();
   };
-  global.test = function (f, name) {
-    var t = new Test(name || "test");
+  global.test = function (f, name, properties) {
+    var t = new Test(name || "test", properties);
     t.step(f, t, t);
     t.done();
     return t;
   };
-  global.async_test = function (f, name) {
-    if (typeof f === "string") { name = f; f = null; }
-    var t = new Test(name || "async test");
+  global.async_test = function (f, name, properties) {
+    if (typeof f === "string") { properties = name; name = f; f = null; }
+    var t = new Test(name || "async test", properties);
     if (f) t.step(f, t, t);
     return t;
   };
-  global.promise_test = function (f, name) {
-    var t = new Test(name || "promise test");
+  global.promise_test = function (f, name, properties) {
+    var t = new Test(name || "promise test", properties);
+    // As upstream: the next promise_test starts once this one has a result, even when
+    // a step failed while the returned promise never settles.
     promiseChain = promiseChain.then(function () {
-      try { return f.call(t, t); } catch (e) { return Promise.reject(e); }
-    }).then(function () { t.done(); }, function (e) { t.fail_with(e); });
+      return new Promise(function (next) {
+        t.on_close = next;
+        var p;
+        try { p = f.call(t, t); } catch (e) { p = Promise.reject(e); }
+        Promise.resolve(p).then(function () { t.done(); }, function (e) { t.fail_with(e); });
+      });
+    });
     return t;
   };
   global.promise_setup = function (f, o) {
@@ -126,7 +158,7 @@ const TESTHARNESS_JS: &str = r#"(function (global) {
     pending++;
     promiseChain = promiseChain.then(function () { return f(); }).then(
       function () { pending--; maybe_complete(); },
-      function (e) { harness = { status: 1, message: String(e) }; pending--; maybe_complete(); }
+      function (e) { harness = { status: 1, message: String(e) }; complete(); }
     );
   };
   global.generate_tests = function (f, args) {
@@ -148,7 +180,8 @@ const TESTHARNESS_JS: &str = r#"(function (global) {
       window.addEventListener("unhandledrejection", uncaught);
     }
     if (o.explicit_done) explicit = true;
-    if (f) { try { f(); } catch (e) { harness = { status: 1, message: String(e) }; } }
+    // As upstream: a setup that throws ends the run at once, with the tests made so far.
+    if (f) { try { f(); } catch (e) { harness = { status: 1, message: String(e) }; complete(); } }
   };
   global.done = function () {
     explicitDone = true;
@@ -166,11 +199,20 @@ const TESTHARNESS_JS: &str = r#"(function (global) {
   global.assert_true = function (a, d) { if (a !== true) fail("assert_true", d, "expected true got " + format_value(a)); };
   global.assert_false = function (a, d) { if (a !== false) fail("assert_false", d, "expected false got " + format_value(a)); };
   global.assert_approx_equals = function (a, e, eps, d) {
-    if (typeof a !== "number" || !(Math.abs(a - e) <= eps)) fail("assert_approx_equals", d, "expected " + format_value(e) + " +/- " + eps + " but got " + format_value(a));
+    if (typeof a !== "number") fail("assert_approx_equals", d, "expected a number but got a " + typeof a);
+    // As upstream: where neither value is finite, they must be equal (Infinity = Infinity, NaN = NaN).
+    if (!isFinite(a) && !isFinite(e)) { assert_equals(a, e, d); return; }
+    if (!(Math.abs(a - e) <= eps)) fail("assert_approx_equals", d, "expected " + format_value(e) + " +/- " + eps + " but got " + format_value(a));
   };
   global.assert_between_exclusive = function (x, min, max, d) {
     assert_greater_than(x, min, d);
     assert_less_than(x, max, d);
+  };
+  global.assert_between_inclusive = function (x, min, max, d) {
+    if (typeof min !== typeof max) fail("assert_between_inclusive", d, "expected lower (" + typeof min + ") and upper (" + typeof max + ") types to match (test error)");
+    if (typeof x !== "number" && typeof x !== "bigint") fail("assert_between_inclusive", d, "expected a number but got a " + typeof x);
+    if (typeof x !== typeof min) fail("assert_between_inclusive", d, "expected a " + typeof min + " but got a " + typeof x);
+    if (!(x >= min && x <= max)) fail("assert_between_inclusive", d, "expected a number greater than or equal to " + format_value(min) + " and less than or equal to " + format_value(max) + " but got " + format_value(x));
   };
   global.assert_in_array = function (a, list, d) { if (list.indexOf(a) < 0) fail("assert_in_array", d, "value " + format_value(a) + " not in array " + format_value(list)); };
   global.assert_array_equals = function (a, e, d) {
@@ -199,20 +241,162 @@ const TESTHARNESS_JS: &str = r#"(function (global) {
   global.assert_less_than = compare("assert_less_than", function (a, b) { return a < b; });
   global.assert_less_than_equal = compare("assert_less_than_equal", function (a, b) { return a <= b; });
   global.assert_regexp_match = function (a, re, d) { if (!re.test(a)) fail("assert_regexp_match", d, "expected " + format_value(a) + " to match " + re); };
-  global.assert_own_property = function (o, p, d) { if (!Object.prototype.hasOwnProperty.call(o, p)) fail("assert_own_property", d, "expected property " + p); };
+  global.assert_own_property = function (o, p, d) { if (!o.hasOwnProperty(p)) fail("assert_own_property", d, "expected property " + p + " missing"); };
+  global.assert_not_own_property = function (o, p, d) { if (o.hasOwnProperty(p)) fail("assert_not_own_property", d, "unexpected property " + p + " is found on object"); };
+  global.assert_class_string = function (o, cls, d) {
+    var actual = {}.toString.call(o), expected = "[object " + cls + "]";
+    if (!same_value(actual, expected)) fail("assert_class_string", d, "expected " + format_value(expected) + " but got " + format_value(actual));
+  };
+  function assert_inherits_as(name) {
+    return function (o, p, d) {
+      if (!((typeof o === "object" && o !== null) || typeof o === "function" || String(o) === "[object HTMLAllCollection]")) fail(name, d, "provided value is not an object");
+      if (!("hasOwnProperty" in o)) fail(name, d, "provided value is an object but has no hasOwnProperty method");
+      if (o.hasOwnProperty(p)) fail(name, d, "property " + p + " found on object expected in prototype chain");
+      if (!(p in o)) fail(name, d, "property " + p + " not found in prototype chain");
+    };
+  }
+  global.assert_inherits = assert_inherits_as("assert_inherits");
+  global.assert_idl_attribute = assert_inherits_as("assert_idl_attribute");
+  global.assert_readonly = function (o, p, d) {
+    if (!(p in o)) fail("assert_readonly", d, "property " + p + " not found");
+    var desc;
+    while (o && (desc = Object.getOwnPropertyDescriptor(o, p)) === undefined) o = Object.getPrototypeOf(o);
+    if (desc === undefined) fail("assert_readonly", d, "could not find a descriptor for property " + p);
+    if (desc.hasOwnProperty("value")) {
+      if (desc.writable !== false) fail("assert_readonly", d, "descriptor [[Writable]] expected false got " + format_value(desc.writable));
+    } else if (desc.hasOwnProperty("get") || desc.hasOwnProperty("set")) {
+      if (desc.set !== undefined) fail("assert_readonly", d, "property " + p + " is an accessor property with a [[Set]] attribute, cannot test readonly-ness");
+    } else {
+      fail("assert_readonly", d, "Object.getOwnPropertyDescriptor must return a fully populated property descriptor");
+    }
+  };
   global.assert_implements = function (c, d) { if (!c) fail("assert_implements", d, "not implemented"); };
   global.assert_implements_optional = global.assert_implements;
   global.assert_unreached = function (d) { fail("assert_unreached", d, "reached unreachable code"); };
-  global.assert_throws_js = function (ctor, f, d) {
-    try { f(); } catch (e) { if (!(e instanceof ctor)) fail("assert_throws_js", d, "wrong exception " + format_value(e)); return; }
-    fail("assert_throws_js", d, "function did not throw");
+  function throws_js(ctor, f, d, name) {
+    try { f.call(this); } catch (e) {
+      if (e instanceof AssertionError) throw e;
+      if (typeof e !== "object" || e === null) fail(name, d, "threw " + format_value(e) + " with type " + typeof e + ", not an object");
+      if (typeof ctor !== "function") fail(name, d, format_value(ctor) + " is not a constructor");
+      var base = ctor;
+      while (base && !(typeof base === "function" && base.name === "Error")) base = Object.getPrototypeOf(base);
+      if (base == null) fail(name, d, format_value(ctor) + " is not an Error subtype");
+      if (e.constructor !== ctor || e.name !== ctor.name) fail(name, d, "threw " + format_value(e) + " (" + e.name + ") expected instance of " + ctor.name);
+      return;
+    }
+    fail(name, d, "function did not throw");
+  }
+  global.assert_throws_js = function (ctor, f, d) { throws_js(ctor, f, d, "assert_throws_js"); };
+  var dom_codes = { IndexSizeError: 1, HierarchyRequestError: 3, WrongDocumentError: 4, InvalidCharacterError: 5,
+    NoModificationAllowedError: 7, NotFoundError: 8, NotSupportedError: 9, InUseAttributeError: 10, InvalidStateError: 11,
+    SyntaxError: 12, InvalidModificationError: 13, NamespaceError: 14, InvalidAccessError: 15, TypeMismatchError: 17,
+    SecurityError: 18, NetworkError: 19, AbortError: 20, URLMismatchError: 21, TimeoutError: 23, InvalidNodeTypeError: 24,
+    DataCloneError: 25, EncodingError: 0, NotReadableError: 0, UnknownError: 0, ConstraintError: 0, DataError: 0,
+    TransactionInactiveError: 0, ReadOnlyError: 0, VersionError: 0, OperationError: 0, NotAllowedError: 0, OptOutError: 0 };
+  var dom_legacy_names = { INDEX_SIZE_ERR: "IndexSizeError", HIERARCHY_REQUEST_ERR: "HierarchyRequestError",
+    WRONG_DOCUMENT_ERR: "WrongDocumentError", INVALID_CHARACTER_ERR: "InvalidCharacterError",
+    NO_MODIFICATION_ALLOWED_ERR: "NoModificationAllowedError", NOT_FOUND_ERR: "NotFoundError",
+    NOT_SUPPORTED_ERR: "NotSupportedError", INUSE_ATTRIBUTE_ERR: "InUseAttributeError", INVALID_STATE_ERR: "InvalidStateError",
+    SYNTAX_ERR: "SyntaxError", INVALID_MODIFICATION_ERR: "InvalidModificationError", NAMESPACE_ERR: "NamespaceError",
+    INVALID_ACCESS_ERR: "InvalidAccessError", TYPE_MISMATCH_ERR: "TypeMismatchError", SECURITY_ERR: "SecurityError",
+    NETWORK_ERR: "NetworkError", ABORT_ERR: "AbortError", URL_MISMATCH_ERR: "URLMismatchError", TIMEOUT_ERR: "TimeoutError",
+    INVALID_NODE_TYPE_ERR: "InvalidNodeTypeError", DATA_CLONE_ERR: "DataCloneError" };
+  function throws_dom(type, f, d, name) {
+    var expected = type;
+    if (typeof type === "number") {
+      expected = Object.keys(dom_codes).filter(function (k) { return type > 0 && dom_codes[k] === type; })[0];
+      if (!expected) throw new AssertionError("Test bug: unrecognized DOMException code " + format_value(type) + " passed to " + name + "()");
+    } else if (typeof type === "string") {
+      if (type in dom_legacy_names) expected = dom_legacy_names[type];
+      if (!(expected in dom_codes)) throw new AssertionError("Test bug: unrecognized DOMException code name or name " + format_value(type) + " passed to " + name + "()");
+    } else {
+      fail(name, d, format_value(type) + " is not a number or string");
+    }
+    try { f.call(this); } catch (e) {
+      if (e instanceof AssertionError) throw e;
+      if (!e || e.name !== expected) fail(name, d, "expected " + expected + " got " + format_value(e && e.name));
+      return;
+    }
+    fail(name, d, "function did not throw");
+  }
+  // Both take an optional DOMException constructor from another global before the function.
+  function dom_args(a, b, c) { return a && a.name === "DOMException" ? [b, c] : [a, b]; }
+  global.assert_throws_dom = function (type, a, b, c) { var r = dom_args(a, b, c); throws_dom(type, r[0], r[1], "assert_throws_dom"); };
+  function throws_exactly(exception, f, d, name) {
+    try { f.call(this); } catch (e) {
+      if (e instanceof AssertionError) throw e;
+      if (!same_value(e, exception)) fail(name, d, "threw " + format_value(e) + " but we expected it to throw " + format_value(exception));
+      return;
+    }
+    fail(name, d, "function did not throw");
+  }
+  global.assert_throws_exactly = function (exception, f, d) { throws_exactly(exception, f, d, "assert_throws_exactly"); };
+  global.assert_any = function (assert_func, actual, expected_array) {
+    var rest = Array.prototype.slice.call(arguments, 3), errors = [], passed = false;
+    expected_array.forEach(function (expected) {
+      try { assert_func.apply(this, [actual, expected].concat(rest)); passed = true; }
+      catch (e) { errors.push(e.message); }
+    });
+    if (!passed) throw new AssertionError(errors.join("\n\n"));
   };
-  var codes = { IndexSizeError: 1, HierarchyRequestError: 3, NotFoundError: 8, NotSupportedError: 9, InvalidStateError: 11, SyntaxError: 12, NoModificationAllowedError: 7 };
-  global.assert_throws_dom = function (type, f, d) {
-    if (typeof type === "number") type = Object.keys(codes).filter(function (k) { return codes[k] === type; })[0];
-    try { f(); } catch (e) { if (!e || e.name !== type) fail("assert_throws_dom", d, "expected " + type + " got " + format_value(e && e.name)); return; }
-    fail("assert_throws_dom", d, "function did not throw");
+  function rejects(t, promise, d, check) {
+    return new Promise(promise.then.bind(promise))
+      .then(t.unreached_func("Should have rejected: " + d))
+      .catch(function (e) { check(function () { throw e; }); });
+  }
+  global.promise_rejects_js = function (t, ctor, promise, d) {
+    return rejects(t, promise, d, function (f) { throws_js(ctor, f, d, "promise_rejects_js"); });
   };
+  global.promise_rejects_dom = function (t, type, a, b, c) {
+    var r = dom_args(a, b, c);
+    return rejects(t, r[0], r[1], function (f) { throws_dom(type, f, r[1], "promise_rejects_dom"); });
+  };
+  global.promise_rejects_exactly = function (t, exception, promise, d) {
+    return rejects(t, promise, d, function (f) { throws_exactly(exception, f, d, "promise_rejects_exactly"); });
+  };
+  global.EventWatcher = function (t, node, types, timeoutPromise) {
+    if (typeof types === "string") types = [types];
+    var waitingFor = null, recorded = null;
+    var handler = t.step_func(function (evt) {
+      assert_true(!!waitingFor, "Not expecting event, but got " + evt.type + " event");
+      assert_equals(evt.type, waitingFor.types[0], "Expected " + waitingFor.types[0] + " event, but got " + evt.type + " event instead");
+      if (Array.isArray(recorded)) recorded.push(evt);
+      if (waitingFor.types.length > 1) { waitingFor.types.shift(); return; }
+      var resolve = waitingFor.resolve, result = recorded || evt;
+      waitingFor = null; recorded = null;
+      resolve(result);
+    });
+    types.forEach(function (type) { node.addEventListener(type, handler, false); });
+    this.wait_for = function (wanted, options) {
+      if (waitingFor) return Promise.reject("Already waiting for an event or events");
+      if (typeof wanted === "string") wanted = [wanted];
+      if (options && options.record === "all") recorded = [];
+      return new Promise(function (resolve, reject) {
+        var timeout = t.step_func(function () {
+          if (!waitingFor || waitingFor.resolve !== resolve) return;
+          assert_true(waitingFor.types.length === 0, "Timed out waiting for " + waitingFor.types.join(", "));
+          var result = recorded;
+          recorded = null; waitingFor = null;
+          resolve(result);
+        });
+        if (timeoutPromise) timeoutPromise().then(timeout);
+        waitingFor = { types: wanted, resolve: resolve, reject: reject };
+      });
+    };
+    this.stop_watching = function () {
+      types.forEach(function (type) { node.removeEventListener(type, handler, false); });
+    };
+    t.add_cleanup(this.stop_watching);
+    return this;
+  };
+  global.AssertionError = AssertionError;
+  if (typeof window === "undefined") {
+    explicit = true;
+    global.add_completion_callback(function (tests, status) {
+      global.postMessage({__wptReport: {tests: tests, status: status.status, message: status.message}});
+    });
+    return;
+  }
   window.addEventListener("load", function () {
     loaded = true;
     finish_single_test_title();
@@ -300,7 +484,7 @@ const CHECK_LAYOUT_JS: &str = r#"(function (global) {
 })(this);
 "#;
 
-const PARSING_TESTCOMMON_JS: &str = r#"function test_valid_value(property, value, serialized) {
+const PARSING_TESTCOMMON_JS: &str = r#"function test_valid_value(property, value, serialized, options) {
   if (arguments.length < 3) serialized = value;
   test(function () {
     var div = document.getElementById("target") || document.createElement("div");
@@ -308,7 +492,8 @@ const PARSING_TESTCOMMON_JS: &str = r#"function test_valid_value(property, value
     div.style[property] = value;
     var read = div.style.getPropertyValue(property);
     assert_not_equals(read, "", "property should be set");
-    if (Array.isArray(serialized)) assert_in_array(read, serialized, "serialization should be sound");
+    if (options && options.comparisonFunction) options.comparisonFunction(read, serialized);
+    else if (Array.isArray(serialized)) assert_in_array(read, serialized, "serialization should be sound");
     else assert_equals(read, serialized, "serialization should be canonical");
     div.style[property] = read;
     assert_equals(div.style.getPropertyValue(property), read, "serialization should round-trip");
@@ -390,6 +575,31 @@ const COMPUTED_TESTCOMMON_JS: &str = r#"function test_computed_value(property, s
     }
   }, "Property " + property + " value '" + specified + "'" + (titleExtra ? " " + titleExtra : ""));
 }
+function test_pseudo_computed_value(pseudo, property, specified, computed, titleExtra) {
+  if (!computed) computed = specified;
+  test(function () {
+    assert_true(/^::\w+$/.test(pseudo), pseudo + " doesn't seem to be a pseudo-element");
+    var sheet = document.createElement("style"), target = document.getElementById("target");
+    document.documentElement.appendChild(sheet);
+    try {
+      sheet.sheet.insertRule('#target' + pseudo + '{}');
+      var style = sheet.sheet.cssRules[0].style, read = function () { return getComputedStyle(target, pseudo)[property]; };
+      assert_true(property in getComputedStyle(target, pseudo), property + " doesn't seem to be supported in the computed style");
+      assert_true(CSS.supports(property, specified), "'" + specified + "' is a supported value for " + property + ".");
+      style[property] = specified;
+      var value = read();
+      if (Array.isArray(computed)) assert_in_array(value, computed);
+      else assert_equals(value, computed);
+      if (value !== specified) {
+        style[property] = "";
+        style[property] = value;
+        assert_equals(read(), value, "computed value should round-trip");
+      }
+    } finally {
+      sheet.remove();
+    }
+  }, "Property " + property + " value '" + specified + "' in " + pseudo + (titleExtra ? " " + titleExtra : ""));
+}
 function testTransformValuesCloseTo(specified, epsilon, expected, description) {
   test(function() {
     var target = document.getElementById("target");
@@ -447,6 +657,10 @@ function test_is_legacy_name_alias(oldName, newName) {
 
 /// The engine measures and draws Ahem natively; the stylesheet only has to exist.
 const AHEM_CSS: &str = "/* Ahem is built into the conformance runner. */\n";
+
+/// The upstream server's alias for the parser bundled with the checkout.
+pub const WEBIDL_PARSER: &str = "resources/WebIDLParser.js";
+pub const WEBIDL_BUNDLE: &str = "resources/webidl2/lib/webidl2.js";
 
 /// Files the runner always serves itself.
 pub fn always(path: &str) -> Option<(&'static str, &'static str)> {
@@ -566,6 +780,27 @@ var HTML5_ELEMENTS = ("a abbr address area article aside audio b base bdi bdo bl
   "option output p param picture pre progress q rp rt ruby s samp script section select slot small source span " +
   "strong style sub summary sup table tbody td template textarea tfoot th thead time title tr track u ul var " +
   "video wbr").split(" ");
+var HTML5_VOID_ELEMENTS = "area base br col command embed hr img input keygen link meta param source track wbr".split(" ");
+var HTML5_INPUT_TYPES = ("hidden text search tel url email password datetime date month week time datetime-local " +
+  "number range color checkbox radio file submit image reset button").split(" ");
+function isVoidElement(name) { return HTML5_VOID_ELEMENTS.indexOf(name) >= 0; }
+function newHTMLDocument() { return document.implementation.createHTMLDocument("Test Document"); }
+function newXHTMLDocument() {
+  var ns = "http://www.w3.org/1999/xhtml";
+  var doc = document.implementation.createDocument(ns, "html", null);
+  doc.documentElement.appendChild(doc.createElementNS(ns, "head"));
+  doc.documentElement.appendChild(doc.createElementNS(ns, "body"));
+  return doc;
+}
+// One subtest that runs `body` once `url` has loaded in a frame.
+function testInIFrame(url, body, name, properties) {
+  var t = async_test(name, properties);
+  var frame = document.createElement("iframe");
+  t.add_cleanup(function () { frame.remove(); });
+  frame.onload = t.step_func_done(function () { body({ iframes: [frame] }); });
+  frame.src = url;
+  document.body.appendChild(frame);
+}
 "#,
         "css/mediaqueries/resources/matchmedia-utils.js" => r#"
 function query_is_css_parseable(query) {
@@ -700,6 +935,75 @@ mod tests {
         result.subtests[0].clone()
     }
 
+    fn subtests(html: &str) -> Vec<crate::WptSubtestResult> {
+        let path = "t/many.html";
+        let html = format!("<!doctype html><script src='/resources/testharness.js'></script>\
+            <script src='/resources/testharnessreport.js'></script>{html}");
+        let case = crate::case_for(path, &crate::parse_metadata(&html)).unwrap();
+        let files = Arc::new(HashMap::from([(path.into(), (html.into_bytes(), "text/html"))]));
+        crate::run_wpt_cases(&[case], files, &Default::default()).results.remove(0).subtests
+    }
+
+    /// Each upstream helper passes on a valid input and fails on an invalid one; the
+    /// subtest name says which outcome it expects.
+    #[test]
+    fn wpt_upstream_assertion_helpers_pass_and_fail() {
+        let results = subtests(r#"<div id=d></div><script>
+var d = document.getElementById("d");
+function Base() {} Base.prototype.inherited = 1;
+var own = new Base(); own.mine = 2;
+var ro = {}; Object.defineProperty(ro, "fixed", { value: 1, writable: false });
+Object.defineProperty(ro, "getter", { get: function () { return 1; } });
+var wr = { open: 1 };
+function dom(name) { var e = new Error(name); e.name = name; return e; }
+test(function () { assert_class_string([], "Array"); assert_class_string(d, "HTMLDivElement"); }, "pass class_string");
+test(function () { assert_class_string({}, "Array"); }, "fail class_string");
+test(function () { assert_idl_attribute(own, "inherited"); assert_inherits(own, "inherited"); }, "pass idl_attribute");
+test(function () { assert_idl_attribute(own, "mine"); }, "fail idl_attribute own");
+test(function () { assert_inherits(own, "absent"); }, "fail inherits absent");
+test(function () { assert_readonly(ro, "fixed"); assert_readonly(ro, "getter"); }, "pass readonly");
+test(function () { assert_readonly(wr, "open"); }, "fail readonly");
+test(function () { assert_not_own_property(own, "inherited"); }, "pass not_own_property");
+test(function () { assert_not_own_property(own, "mine"); }, "fail not_own_property");
+test(function () { assert_between_inclusive(2, 2, 3); }, "pass between_inclusive");
+test(function () { assert_between_inclusive(4, 2, 3); }, "fail between_inclusive");
+test(function () { assert_approx_equals(Infinity, Infinity, 1); assert_approx_equals(NaN, NaN, 1); assert_approx_equals(1.05, 1, 0.1); }, "pass approx non-finite");
+test(function () { assert_approx_equals(Infinity, -Infinity, 1); }, "fail approx infinities");
+test(function () { assert_approx_equals(NaN, 1, 1); }, "fail approx NaN");
+test(function () { assert_approx_equals("1", 1, 1); }, "fail approx string");
+test(function () { assert_throws_js(TypeError, function () { null.x; }); }, "pass throws_js");
+test(function () { assert_throws_js(Error, function () { null.x; }); }, "fail throws_js subclass");
+test(function () { assert_throws_dom("SYNTAX_ERR", function () { throw dom("SyntaxError"); }); assert_throws_dom(12, function () { throw dom("SyntaxError"); }); }, "pass throws_dom legacy");
+test(function () { assert_throws_dom("NotFoundError", function () { throw dom("SyntaxError"); }); }, "fail throws_dom");
+test(function () { var x = {}; assert_throws_exactly(x, function () { throw x; }); }, "pass throws_exactly");
+test(function () { assert_throws_exactly({}, function () { throw {}; }); }, "fail throws_exactly");
+test(function () { assert_any(assert_equals, 2, [1, 2]); }, "pass any");
+test(function () { assert_any(assert_equals, 3, [1, 2]); }, "fail any");
+promise_test(function (t) { return promise_rejects_js(t, TypeError, Promise.reject(new TypeError("x"))); }, "pass rejects_js");
+promise_test(function (t) { return promise_rejects_js(t, TypeError, Promise.resolve(1)); }, "fail rejects_js resolved");
+promise_test(function (t) { return promise_rejects_dom(t, "AbortError", Promise.reject(dom("AbortError"))); }, "pass rejects_dom");
+promise_test(function (t) { return promise_rejects_dom(t, "AbortError", Promise.reject(dom("SyntaxError"))); }, "fail rejects_dom");
+promise_test(function (t) { return promise_rejects_exactly(t, 7, Promise.reject(7)); }, "pass rejects_exactly");
+promise_test(function (t) { return promise_rejects_exactly(t, 7, Promise.reject(8)); }, "fail rejects_exactly");
+promise_test(function (t) {
+  var w = new EventWatcher(t, d, ["a", "b"]);
+  var p = w.wait_for(["a", "b"], { record: "all" });
+  d.dispatchEvent(new Event("a")); d.dispatchEvent(new Event("b"));
+  return p.then(function (evts) { assert_equals(evts.length, 2); });
+}, "pass event_watcher");
+promise_test(function (t) {
+  var w = new EventWatcher(t, d, ["a", "b"]);
+  var p = w.wait_for("a");
+  d.dispatchEvent(new Event("b"));
+  return p;
+}, "fail event_watcher order");
+</script>"#);
+        assert_eq!(results.len(), 31, "{results:#?}");
+        for t in &results {
+            assert_eq!(t.passed, t.name.starts_with("pass"), "{t:?}");
+        }
+    }
+
     #[test]
     fn wpt_single_test_completes_on_load_without_explicit_done() {
         let t = single_test("<title>On load</title><script>setup({single_test:true})</script>");
@@ -719,6 +1023,20 @@ mod tests {
         let t = single_test("<script>setup({single_test:true,explicit_done:true});done()</script><title>After done</title>");
         assert!(t.passed, "{t:?}");
         assert_eq!(t.name, "After done");
+    }
+
+    #[test]
+    fn webidl_parser_uses_the_checkout_bundle_only_when_missing() {
+        let root = std::env::temp_dir().join(format!("wpt-idl-{}", std::process::id()));
+        fs::create_dir_all(root.join("resources/webidl2/lib")).unwrap();
+        let transport = WptFsTransport::new(Some(&root), Arc::new(HashMap::new()), true);
+        let parser = "/resources/WebIDLParser.js?v=1";
+        assert!(transport.resolve(parser).is_none());
+        fs::write(root.join(super::WEBIDL_BUNDLE), b"bundle").unwrap();
+        assert_eq!(transport.resolve(parser).unwrap(), (b"bundle".to_vec(), "text/javascript"));
+        fs::write(root.join(super::WEBIDL_PARSER), b"direct").unwrap();
+        assert_eq!(transport.resolve(parser).unwrap().0, b"direct");
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

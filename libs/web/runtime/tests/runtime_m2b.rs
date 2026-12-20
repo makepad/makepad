@@ -176,15 +176,21 @@ fn mutation_observer_and_get_computed_style() {
 }
 
 #[test]
-fn dynamic_scripts_stop_at_the_turn_limit() {
-    let mut p = session(RuntimeConfig::default());
+fn dynamic_scripts_stop_with_the_budget_of_their_turn() {
+    let mut p = session(RuntimeConfig { turn_ops_budget: 20_000, ..Default::default() });
     load(&mut p, "https://page.test/", "<body></body>");
-    // A finite batch crosses the limit by one and terminates on all implementations.
-    eval(&mut p,"var ran=0;for(let i=0;i<65;i++){let s=document.createElement('script');s.textContent='ran++';document.body.appendChild(s)};0");
-    assert_eq!(eval(&mut p, "ran"), "64");
+    eval(&mut p,"var ran=0;const insert=()=>{let s=document.createElement('script');s.textContent='ran++';document.body.appendChild(s)};0");
+    eval(&mut p,"for(let i=0;i<500;i++)insert();0");
+    assert_eq!(eval(&mut p, "ran"), "500");
+    assert_eq!(p.stats().js_errors, 0);
+    // Scripts inserted without end use up the turn that inserts them, and no other.
+    eval(&mut p,"setTimeout(()=>{for(;;)insert()},0);0");
+    p.advance_time(Duration::from_millis(5), false, &mut FixedTextMeasurer);
     assert_eq!(p.stats().js_errors, 1);
-    eval(&mut p, "let next=document.createElement('script');next.textContent='ran++';document.body.appendChild(next);0");
-    assert_eq!(eval(&mut p, "ran"), "65");
+    let ran: u32 = eval(&mut p, "ran").parse().unwrap();
+    assert!(ran > 1000, "{ran} ran");
+    assert_eq!(eval(&mut p, "insert();ran"), (ran + 1).to_string());
+    assert_eq!(p.stats().js_errors, 1);
 }
 
 #[test]

@@ -1,11 +1,51 @@
 //! `Math` (ECMA-262 §21.3).
 
-use super::{arg, constant, methods};
-use crate::atom::Atom;
+use super::{constant, methods};
 use crate::error::JsResult;
-use crate::object::PropFlags;
-use crate::value::JsValue;
-use crate::vm::{JsContext, Vm};
+use crate::object::{ObjectKind, PropFlags};
+use crate::value::{f64_to_int32, JsValue};
+use crate::vm::{JsContext, NativeCallback, Vm};
+
+/// What a function computes of plain numbers, without a call.
+#[derive(Clone, Copy)]
+enum Numeric {
+    Generic,
+    Unary(fn(f64) -> f64),
+    Binary(fn(f64, f64) -> f64),
+}
+use Numeric::*;
+
+/// The already-resolved callee must be one of this realm's registered Math
+/// natives, with its original callback and primitive Number operands.
+#[inline]
+pub(crate) fn numeric_call(vm: &Vm, callee: JsValue, args: &[JsValue]) -> Option<JsValue> {
+    let value = match (numeric_op(vm, callee)?, args) {
+        (Unary(f), [x]) => f(x.as_number()?),
+        (Binary(f), [x, y]) => f(x.as_number()?, y.as_number()?),
+        _ => return None,
+    };
+    Some(JsValue::number(value))
+}
+
+/// Whether `numeric_call` computes `callee` for some arguments.
+pub(crate) fn is_numeric(vm: &Vm, callee: JsValue) -> bool {
+    !matches!(numeric_op(vm, callee), None | Some(Generic))
+}
+
+#[inline]
+fn numeric_op(vm: &Vm, callee: JsValue) -> Option<Numeric> {
+    let ObjectKind::NativeFn { func, .. } = vm.heap.obj(callee.as_obj()?).kind else { return None };
+    let i = func.0 as usize;
+    let &(_, _, callback, op) = METHODS.get(i.checked_sub(vm.realm.math_native_start)?)?;
+    std::ptr::fn_addr_eq(vm.natives[i], callback).then_some(op)
+}
+
+/// Identify only the current realm's original implementation.
+pub(crate) fn numeric_name(vm: &Vm, callee: JsValue) -> Option<&'static str> {
+    numeric_op(vm, callee)?;
+    let ObjectKind::NativeFn { func, .. } = vm.heap.obj(callee.as_obj()?).kind else { return None };
+    Some(METHODS[func.0 as usize - vm.realm.math_native_start].0)
+}
 
 pub(super) fn install(vm: &mut Vm) {
     let math = vm.new_object();
@@ -21,73 +61,54 @@ pub(super) fn install(vm: &mut Vm) {
     ] {
         constant(vm, math, name, JsValue::from_f64(v));
     }
-    methods(
-        vm,
-        math,
-        &[
-            ("abs", 1, abs),
-            ("floor", 1, floor),
-            ("ceil", 1, ceil),
-            ("round", 1, round),
-            ("trunc", 1, trunc),
-            ("sign", 1, sign),
-            ("sqrt", 1, sqrt),
-            ("cbrt", 1, cbrt),
-            ("exp", 1, exp),
-            ("expm1", 1, expm1),
-            ("log", 1, log),
-            ("log2", 1, log2),
-            ("log10", 1, log10),
-            ("log1p", 1, log1p),
-            ("sin", 1, sin),
-            ("cos", 1, cos),
-            ("tan", 1, tan),
-            ("asin", 1, asin),
-            ("acos", 1, acos),
-            ("atan", 1, atan),
-            ("sinh", 1, sinh),
-            ("cosh", 1, cosh),
-            ("tanh", 1, tanh),
-            ("asinh", 1, asinh),
-            ("acosh", 1, acosh),
-            ("atanh", 1, atanh),
-            ("fround", 1, fround),
-            ("f16round", 1, f16round),
-            ("clz32", 1, clz32),
-            ("atan2", 2, atan2),
-            ("pow", 2, pow),
-            ("imul", 2, imul),
-            ("hypot", 2, hypot),
-            ("sumPrecise", 1, super::math_sum::sum_precise),
-            ("max", 2, max),
-            ("min", 2, min),
-            ("random", 0, random),
-        ],
-    );
-    let tag = vm.new_string("Math");
-    vm.define_value(math, Atom::SYM_TO_STRING_TAG, tag, PropFlags(PropFlags::CONFIGURABLE));
+    vm.realm.math_native_start = vm.next_native_index();
+    for &(name, length, callback, _) in METHODS {
+        methods(vm, math, &[(name, length, callback)]);
+    }
+    vm.define_tag(math, "Math");
     let key = vm.atoms.intern("Math");
     vm.define_value(vm.global, key, JsValue::from_obj(math), PropFlags::HIDDEN);
 }
 
-macro_rules! unary {
-    ($($name:ident => $f:expr,)*) => {
+/// Register each numeric operation once, with its native argument conversion
+/// and the bare operation used when the operands are already numbers.
+macro_rules! numeric {
+    (@entry $name:ident($x:ident)) => {
+        (stringify!($name), 1, $name, Unary(numeric::$name))
+    };
+    (@entry $name:ident($x:ident, $y:ident)) => {
+        (stringify!($name), 2, $name, Binary(numeric::$name))
+    };
+    ($($name:ident($($x:ident),+) => $f:expr,)*) => {
+        const METHODS: &[(&str, u16, NativeCallback, Numeric)] = &[
+            $(numeric!(@entry $name($($x),+)),)*
+            ("hypot", 2, hypot, Generic),
+            ("sumPrecise", 1, super::math_sum::sum_precise, Generic),
+            ("max", 2, max, Binary(|x, y| extreme_pair(x, y, true))),
+            ("min", 2, min, Binary(|x, y| extreme_pair(x, y, false))),
+            ("random", 0, random, Generic),
+        ];
+
+        mod numeric {
+            use super::*;
+            $(pub(super) fn $name($($x: f64),+) -> f64 { $f })*
+        }
         $(fn $name(cx: &mut JsContext<'_>, _this: JsValue, args: &[JsValue]) -> JsResult<JsValue> {
-            let x = cx.to_number(arg(args, 0))?;
-            let f: fn(f64) -> f64 = $f;
-            Ok(JsValue::number(f(x)))
+            let mut args = args.iter();
+            $(let $x = cx.to_number(args.next().copied().unwrap_or(JsValue::UNDEFINED))?;)+
+            Ok(JsValue::number(numeric::$name($($x),+)))
         })*
     };
 }
 
-unary! {
-    abs => f64::abs,
-    floor => f64::floor,
-    ceil => f64::ceil,
+numeric! {
+    abs(x) => x.abs(),
+    floor(x) => x.floor(),
+    ceil(x) => x.ceil(),
     // Halves round towards +Infinity, unlike `f64::round`. `x - floor(x)`
     // is exact (Sterbenz), where `x + 0.5` would round first: 0.49999999999999994
     // rounds to 0, and (-0.5, 0) to -0.
-    round => |x| {
+    round(x) => {
         if !x.is_finite() || x == 0.0 || x.fract() == 0.0 {
             return x;
         }
@@ -100,61 +121,40 @@ unary! {
         let fl = x.floor();
         if x - fl >= 0.5 { fl + 1.0 } else { fl }
     },
-    trunc => f64::trunc,
-    sign => |x| if x.is_nan() || x == 0.0 { x } else { x.signum() },
-    sqrt => f64::sqrt,
-    cbrt => f64::cbrt,
-    exp => f64::exp,
-    expm1 => f64::exp_m1,
-    log => f64::ln,
-    log2 => f64::log2,
-    log10 => f64::log10,
-    log1p => f64::ln_1p,
-    sin => f64::sin,
-    cos => f64::cos,
-    tan => f64::tan,
-    asin => f64::asin,
-    acos => f64::acos,
-    atan => f64::atan,
-    sinh => f64::sinh,
-    cosh => f64::cosh,
-    tanh => f64::tanh,
-    asinh => f64::asinh,
-    acosh => f64::acosh,
-    atanh => |x| {
+    trunc(x) => x.trunc(),
+    sign(x) => if x.is_nan() || x == 0.0 { x } else { x.signum() },
+    sqrt(x) => x.sqrt(),
+    cbrt(x) => x.cbrt(),
+    exp(x) => x.exp(),
+    expm1(x) => x.exp_m1(),
+    log(x) => x.ln(),
+    log2(x) => x.log2(),
+    log10(x) => x.log10(),
+    log1p(x) => x.ln_1p(),
+    sin(x) => x.sin(),
+    cos(x) => x.cos(),
+    tan(x) => x.tan(),
+    asin(x) => x.asin(),
+    acos(x) => x.acos(),
+    atan(x) => x.atan(),
+    sinh(x) => x.sinh(),
+    cosh(x) => x.cosh(),
+    tanh(x) => x.tanh(),
+    asinh(x) => x.asinh(),
+    acosh(x) => x.acosh(),
+    atanh(x) => {
         let a = x.abs();
         if x.is_nan() || a > 1.0 { return f64::NAN; }
         if a == 1.0 { return f64::INFINITY.copysign(x); }
         if a == 0.0 { return x; }
         (0.5 * (2.0 * a / (1.0 - a)).ln_1p()).copysign(x)
     },
-    fround => |x| x as f32 as f64,
-    f16round => |x| super::array_buffer::f16_bits_to_f64(super::array_buffer::f64_to_f16_bits(x)),
-}
-
-fn clz32(cx: &mut JsContext<'_>, _this: JsValue, args: &[JsValue]) -> JsResult<JsValue> {
-    Ok(JsValue::from_i32(cx.to_uint32(arg(args, 0))?.leading_zeros() as i32))
-}
-
-fn atan2(cx: &mut JsContext<'_>, _this: JsValue, args: &[JsValue]) -> JsResult<JsValue> {
-    let y = cx.to_number(arg(args, 0))?;
-    let x = cx.to_number(arg(args, 1))?;
-    Ok(JsValue::number(y.atan2(x)))
-}
-
-fn pow(cx: &mut JsContext<'_>, _this: JsValue, args: &[JsValue]) -> JsResult<JsValue> {
-    let x = cx.to_number(arg(args, 0))?;
-    let y = cx.to_number(arg(args, 1))?;
-    if y.is_nan() || (x.abs() == 1.0 && y.is_infinite()) {
-        return Ok(JsValue::NAN);
-    }
-    Ok(JsValue::number(x.powf(y)))
-}
-
-fn imul(cx: &mut JsContext<'_>, _this: JsValue, args: &[JsValue]) -> JsResult<JsValue> {
-    let a = cx.to_int32(arg(args, 0))?;
-    let b = cx.to_int32(arg(args, 1))?;
-    Ok(JsValue::from_i32(a.wrapping_mul(b)))
+    fround(x) => x as f32 as f64,
+    f16round(x) => crate::builtins::array_buffer::f16_bits_to_f64(crate::builtins::array_buffer::f64_to_f16_bits(x)),
+    clz32(x) => f64::from((f64_to_int32(x) as u32).leading_zeros()),
+    atan2(y, x) => y.atan2(x),
+    pow(x, y) => if y.is_nan() || (x.abs() == 1.0 && y.is_infinite()) { f64::NAN } else { x.powf(y) },
+    imul(a, b) => f64::from(f64_to_int32(a).wrapping_mul(f64_to_int32(b))),
 }
 
 /// Scaled by the largest magnitude, so neither `1e200` overflows nor
@@ -178,25 +178,26 @@ fn hypot(cx: &mut JsContext<'_>, _this: JsValue, args: &[JsValue]) -> JsResult<J
     Ok(JsValue::number(max * sum.sqrt()))
 }
 
-fn extreme(cx: &mut JsContext<'_>, args: &[JsValue], is_max: bool) -> JsResult<JsValue> {
-    let mut best = if is_max { f64::NEG_INFINITY } else { f64::INFINITY };
-    let mut nan = false;
-    for &a in args {
-        let x = cx.to_number(a)?;
-        nan |= x.is_nan();
-        // `max(-0, +0)` is `+0`, `min(+0, -0)` is `-0`.
-        let better = if is_max {
-            x > best || (x == best && best.is_sign_negative())
-        } else {
-            x < best || (x == best && x.is_sign_negative())
-        };
-        if better {
-            best = x;
-        }
-    }
-    Ok(JsValue::number(if nan { f64::NAN } else { best }))
+fn extreme_pair(best: f64, x: f64, is_max: bool) -> f64 {
+    if best.is_nan() || x.is_nan() { return f64::NAN; }
+    let better = if is_max {
+        x > best || (x == best && best.is_sign_negative())
+    } else {
+        x < best || (x == best && x.is_sign_negative())
+    };
+    if better { x } else { best }
 }
 
+fn extreme(cx: &mut JsContext<'_>, args: &[JsValue], is_max: bool) -> JsResult<JsValue> {
+    let mut best = if is_max { f64::NEG_INFINITY } else { f64::INFINITY };
+    for &a in args {
+        best = extreme_pair(best, cx.to_number(a)?, is_max);
+    }
+    Ok(JsValue::number(best))
+}
+
+// `numeric_op` identifies natives by address, so each needs exactly one
+// non-generic definition.
 fn max(cx: &mut JsContext<'_>, _this: JsValue, args: &[JsValue]) -> JsResult<JsValue> {
     extreme(cx, args, true)
 }

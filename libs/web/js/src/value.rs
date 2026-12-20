@@ -2,6 +2,7 @@
 
 #[path = "value_conv.rs"]
 mod value_conv;
+pub(crate) use value_conv::write_number_to_buf;
 pub use value_conv::{f64_to_int32, is_js_whitespace, number_to_radix_string, number_to_string, string_to_number};
 
 /// Compact 8-byte JavaScript value using negative quiet-NaN boxing.
@@ -16,6 +17,8 @@ pub use value_conv::{f64_to_int32, is_js_whitespace, number_to_radix_string, num
 pub struct JsValue(u64);
 
 pub const CANON_NAN: u64 = 0x7FF8_0000_0000_0000;
+/// Mantissa bits that are zero in every int32 as a double, and in few results that are none.
+pub const FRACTION_BITS: u64 = (1 << 21) - 1;
 pub const TAG_BASE: u64 = 0xFFF8_0000_0000_0000;
 pub const TAG_FULL: u64 = 0xFFFF_0000_0000_0000;
 
@@ -81,15 +84,29 @@ impl JsValue {
         Self(TAG_INT32 | (n as u32 as u64))
     }
 
+    #[inline]
+    pub(crate) fn from_u32(n: u32) -> Self {
+        if n <= i32::MAX as u32 { Self::from_i32(n as i32) } else { Self::from_f64(n as f64) }
+    }
+
     /// The number `n`, stored as an int32 when it is one (and not `-0`).
     #[inline]
     pub fn number(n: f64) -> Self {
-        let i = n as i32;
-        if i as f64 == n && (i != 0 || n.is_sign_positive()) {
-            Self::from_i32(i)
-        } else {
-            Self::from_f64(n)
+        if n.to_bits() & FRACTION_BITS != 0 {
+            return Self::from_f64(n);
         }
+        match Self::exact_int(n) {
+            Some(i) => Self::from_i32(i),
+            None => Self::from_f64(n),
+        }
+    }
+
+    /// The sum holds an int32 in its low bits. Comparing the complete
+    /// representation on the round trip rejects minus zero as well.
+    #[inline]
+    pub(crate) fn exact_int(n: f64) -> Option<i32> {
+        let i = (n + 6_755_399_441_055_744.0).to_bits() as i32;
+        ((i as f64).to_bits() == n.to_bits()).then_some(i)
     }
 
     #[inline]
@@ -119,6 +136,12 @@ impl JsValue {
     #[inline]
     pub const fn from_obj(id: ObjId) -> Self {
         Self(TAG_OBJ | id.0 as u64)
+    }
+
+    /// Reconstructs a `JsValue` from raw NaN-boxed bits held by the JIT stack/frame.
+    #[inline]
+    pub const fn from_jit_bits(bits: u64) -> Self {
+        Self(bits)
     }
 
     /// The VM's internal sentinel; scripts never see it.
@@ -159,11 +182,25 @@ impl JsValue {
     /// Single-branch check that BOTH operands are `TAG_INT32`.
     #[inline]
     pub const fn both_ints(a: JsValue, b: JsValue) -> Option<(i32, i32)> {
-        if (((a.0 ^ TAG_INT32) | (b.0 ^ TAG_INT32)) >> 32) == 0 {
+        let tag = (TAG_INT32 >> 32) as u32;
+        if (((a.0 >> 32) as u32 ^ tag) | ((b.0 >> 32) as u32 ^ tag)) == 0 {
             Some((a.0 as u32 as i32, b.0 as u32 as i32))
         } else {
             None
         }
+    }
+
+    /// `===`, or None when it compares the contents of two strings or BigInts.
+    #[inline(always)]
+    pub(crate) fn strict_equals_plain(a: JsValue, b: JsValue) -> Option<bool> {
+        if a.0 == b.0 {
+            return Some(a.0 != CANON_NAN);
+        }
+        if let (Some(a), Some(b)) = (a.as_number(), b.as_number()) {
+            return Some(a == b);
+        }
+        let by_value = a.tag() == b.tag() && (a.is_string() || a.is_bigint());
+        (!by_value).then_some(false)
     }
 
     /// True for values carrying a GC-traced arena id or internal tag (`>= TAG_STR`).
@@ -195,7 +232,7 @@ impl JsValue {
 
     #[inline]
     pub const fn is_int(self) -> bool {
-        self.tag() == TAG_INT32
+        self.0 >> 48 == TAG_INT32 >> 48
     }
 
     /// Branchless single-compare check for `f64` or `i32`.
@@ -231,22 +268,22 @@ impl JsValue {
 
     #[inline]
     pub const fn is_string(self) -> bool {
-        self.tag() == TAG_STR
+        self.0 >> 48 == TAG_STR >> 48
     }
 
     #[inline]
     pub const fn is_symbol(self) -> bool {
-        self.tag() == TAG_SYM
+        self.0 >> 48 == TAG_SYM >> 48
     }
 
     #[inline]
     pub const fn is_bigint(self) -> bool {
-        self.tag() == TAG_BIGINT
+        self.0 >> 48 == TAG_BIGINT >> 48
     }
 
     #[inline]
     pub const fn is_object(self) -> bool {
-        self.tag() == TAG_OBJ
+        self.0 >> 48 == TAG_OBJ >> 48
     }
 
     #[inline]
@@ -325,8 +362,9 @@ impl JsValue {
 
 // ---- conversions (ECMA-262 §7.1) and comparisons (§7.2) ----
 
-use crate::atom::Atom;
+use crate::atom::{Atom, AtomTable};
 use crate::error::JsResult;
+use crate::gc::GcHeap;
 use crate::object::ObjectKind;
 use crate::vm::{JsContext, Vm};
 use std::rc::Rc;
@@ -342,7 +380,77 @@ pub enum Hint {
 pub const TYPEOF_NAMES: [&str; 8] =
     ["undefined", "object", "boolean", "number", "string", "symbol", "function", "bigint"];
 
+impl JsValue {
+    /// Resolve primitive keys without calling script, flattening ropes or
+    /// interning. An uninterned string is a known miss.
+    #[inline]
+    pub(crate) fn lookup_key(self, heap: &GcHeap, atoms: &AtomTable) -> Option<Option<Atom>> {
+        if let Some(s) = self.as_str_id() {
+            if heap.str_entry(s).unflattened_rope(&heap.ropes, true).is_some() { return None; }
+            return Some(atoms.lookup_js(heap.js_str(s)));
+        }
+        let atom = if let Some(i) = self.as_int() {
+            Atom::from_index(i as u32)?
+        } else if let Some(sym) = self.as_sym() {
+            Atom(sym.0)
+        } else {
+            self.as_private_key()?
+        };
+        Some(Some(atom))
+    }
+}
+
 impl Vm {
+    // A plain constructor inherits the fixed Function.prototype @@hasInstance.
+    // Always use its current prototype. Lazy prototypes and hooks take the full path.
+    #[inline]
+    fn plain_instance_prototype(&self, ctor: ObjId) -> Option<ObjId> {
+        if self.native_depth >= crate::vm::MAX_NATIVE_DEPTH { return None; }
+        let ctor = self.heap.objects.get(ctor.0)?;
+        if !matches!(ctor.kind, ObjectKind::Closure { .. } | ObjectKind::NativeFn { .. })
+            || self.native_stack_remaining() == 0
+        {
+            return None;
+        }
+        if ctor.shape() == self.realm.ctor_shape && ctor.proto() == Some(self.realm.function_proto) {
+            return ctor.inline_slots[2].as_obj();
+        }
+        // Classes and native constructors can have static properties and
+        // inherit from other constructors. A hook on any of them wins.
+        let shape = self.heap.shapes.get(ctor.shape());
+        let prototype = ctor.get_slot_raw(shape.find(Atom::PROTOTYPE)?).as_obj()?;
+        let mut current = ctor;
+        loop {
+            if current.is_exotic() || self.heap.shapes.get(current.shape()).find(Atom::SYM_HAS_INSTANCE).is_some() {
+                return None;
+            }
+            let parent = current.proto()?;
+            if parent == self.realm.function_proto { return Some(prototype); }
+            current = self.heap.obj(parent);
+        }
+    }
+
+    /// An allocation-free prototype walk. Stop at a proxy before a trap
+    /// could run, so the heap part of tick stays invariant throughout.
+    /// On a miss leave all fuel and operands for the ordinary operation.
+    #[inline(always)]
+    pub fn plain_instance_of(&self, value: JsValue, target: JsValue, fuel: &mut u64) -> Option<bool> {
+        let proto = self.plain_instance_prototype(target.as_obj()?)?;
+        let Some(mut obj) = value.as_obj() else { return Some(false) };
+        if self.atoms.unbilled_bytes != 0 || self.tick_heap_exceeded() { return None; }
+        let mut left = *fuel;
+        let found = loop {
+            left = left.checked_sub(1)?;
+            let object = self.heap.objects.get(obj.0)?;
+            if matches!(object.kind, ObjectKind::Proxy { .. }) { return None; }
+            let Some(next) = object.proto() else { break false };
+            if next == proto { break true; }
+            obj = next;
+        };
+        *fuel = left;
+        Some(found)
+    }
+
     /// `ToBoolean`
     pub fn truthy(&self, v: JsValue) -> bool {
         if let Some(i) = v.as_int() {
@@ -352,20 +460,48 @@ impl Vm {
         } else if let Some(s) = v.as_str_id() {
             !self.heap.str_entry(s).is_empty()
         } else if let Some(o) = v.as_obj() {
-            !matches!(self.heap.obj(o).kind, crate::object::ObjectKind::HtmlDda)
+            !self.is_html_dda(o)
         } else {
             v == JsValue::TRUE || v.is_symbol() || self.bigint_of(v).is_some_and(|b| !b.is_zero())
         }
     }
 
+    /// `==` of operands it compares without coercion; `None` when one needs
+    /// `ToPrimitive` or `ToNumber` first.
+    #[inline]
+    pub fn loose_equals_plain(&self, a: JsValue, b: JsValue) -> Option<bool> {
+        if a.is_nullish() || b.is_nullish() {
+            let dda = |v: JsValue| v.as_obj().is_some_and(|o| self.is_html_dda(o));
+            return Some((a.is_nullish() || dda(a)) && (b.is_nullish() || dda(b)));
+        }
+        if a.is_object() && b.is_object() || a.is_symbol() && b.is_symbol() || a.is_bool() && b.is_bool() {
+            return Some(a == b);
+        }
+        if a.is_number() && b.is_number() || a.is_string() && b.is_string() || a.is_bigint() && b.is_bigint() {
+            return Some(self.strict_equals(a, b));
+        }
+        None
+    }
+
     /// `===`
     #[inline]
     pub fn strict_equals(&self, a: JsValue, b: JsValue) -> bool {
-        if a.bits() == b.bits() {
-            return a.bits() != CANON_NAN;
-        }
-        if a.is_number() && b.is_number() {
-            return a.as_number().unwrap() == b.as_number().unwrap();
+        JsValue::strict_equals_plain(a, b).unwrap_or_else(|| self.strict_equals_slow(a, b))
+    }
+
+    /// Generated comparisons have already selected two strings or two BigInts.
+    #[inline]
+    pub fn jit_equal_contents(&self, a: JsValue, b: JsValue) -> bool {
+        use crate::js_string::JsString::Inline;
+        if let (Some(x), Some(y)) = (a.as_str_id(), b.as_str_id()) {
+            if let (Inline { byte_len: n, bytes: l, .. }, Inline { byte_len: m, bytes: r, .. }) =
+                (self.heap.str_entry(x), self.heap.str_entry(y))
+            {
+                // Inline bytes are zero-padded and may contain trailing NULs.
+                // A lossy UTF-8 match still needs the original surrogate units.
+                if n != m || l != r { return false; }
+                if self.heap.ill_formed.is_empty() { return true; }
+            }
         }
         self.strict_equals_slow(a, b)
     }
@@ -381,7 +517,10 @@ impl Vm {
                 if self.heap.str_entry(x).utf16_len() != self.heap.str_entry(y).utf16_len() {
                     return false;
                 }
-                self.heap.js_str(x).eq_str(self.heap.js_str(y))
+                if self.heap.is_ill_formed(x) || self.heap.is_ill_formed(y) {
+                    return self.heap.js_str(x).eq_str(self.heap.js_str(y));
+                }
+                self.heap.str_bytes(x) == self.heap.str_bytes(y)
             }
             _ => false,
         }
@@ -417,7 +556,7 @@ impl Vm {
             5
         } else if v.is_bigint() {
             7
-        } else if v.as_obj().is_some_and(|o| matches!(self.heap.obj(o).kind, crate::object::ObjectKind::HtmlDda)) {
+        } else if v.as_obj().is_some_and(|o| self.is_html_dda(o)) {
             0
         } else if self.is_callable(v) {
             6
@@ -431,11 +570,10 @@ impl JsContext<'_> {
     /// `ToPrimitive`
     pub fn to_primitive(&mut self, v: JsValue, hint: Hint) -> JsResult<JsValue> {
         let Some(o) = v.as_obj() else { return Ok(v) };
-        let mark = self.root_mark();
-        self.root(v);
-        let result = self.object_to_primitive(o, v, hint);
-        self.root_reset(mark);
-        result
+        self.with_temp_roots(|cx| {
+            cx.root(v);
+            cx.object_to_primitive(o, v, hint)
+        })
     }
 
     fn object_to_primitive(&mut self, o: ObjId, v: JsValue, hint: Hint) -> JsResult<JsValue> {
@@ -552,22 +690,7 @@ impl JsContext<'_> {
     /// `ToPropertyKey(v)` without interning absent string keys (still runs
     /// `ToPrimitive`/`ToString` side effects per spec).
     pub fn lookup_property_key(&mut self, v: JsValue) -> JsResult<Option<Atom>> {
-        if let Some(key) = v.as_private_key() { return Ok(Some(key)); }
-        if let Some(i) = v.as_int() {
-            if let Some(a) = u32::try_from(i).ok().and_then(Atom::from_index) {
-                return Ok(Some(a));
-            }
-        }
-        if let Some(s) = v.as_str_id() {
-            let vm = &*self.vm;
-            return Ok(match vm.heap.ill_formed.get(&s.0) {
-                Some(u) => vm.atoms.lookup_utf16(u),
-                None => vm.atoms.lookup(vm.heap.str(s)),
-            });
-        }
-        if let Some(sym) = v.as_sym() {
-            return Ok(Some(Atom(sym.0)));
-        }
+        if let Some(key) = v.lookup_key(&self.vm.heap, &self.vm.atoms) { return Ok(key); }
         if v.is_object() {
             let p = self.to_primitive(v, Hint::String)?;
             return self.lookup_property_key(p);
@@ -615,17 +738,8 @@ impl JsContext<'_> {
 
     /// `==` (ECMA-262 §7.2.14)
     pub fn loose_equals(&mut self, a: JsValue, b: JsValue) -> JsResult<bool> {
-        if a.is_number() && b.is_number() || a.is_string() && b.is_string() || a.is_bigint() && b.is_bigint() {
-            return Ok(self.vm.strict_equals(a, b));
-        }
-        if a.is_nullish() || b.is_nullish() {
-            let dda = |v: JsValue| {
-                v.as_obj().is_some_and(|o| matches!(self.vm.heap.obj(o).kind, crate::object::ObjectKind::HtmlDda))
-            };
-            return Ok((a.is_nullish() || dda(a)) && (b.is_nullish() || dda(b)));
-        }
-        if a.is_object() && b.is_object() || a.is_symbol() && b.is_symbol() || a.is_bool() && b.is_bool() {
-            return Ok(a == b);
+        if let Some(eq) = self.vm.loose_equals_plain(a, b) {
+            return Ok(eq);
         }
         if a.is_object() {
             let p = self.to_primitive(a, Hint::Default)?;
@@ -651,6 +765,9 @@ impl JsContext<'_> {
         if let (Some(x), Some(y)) = (a.as_number(), b.as_number()) {
             return Ok(JsValue::number(x + y));
         }
+        if let Some((x, y)) = self.vm.plain_strings(a, b) {
+            return self.vm.concat_str_ids(x, y);
+        }
         let a = self.to_primitive(a, Hint::Default)?;
         self.vm.temp_roots.push(a);
         let b = self.to_primitive(b, Hint::Default);
@@ -668,7 +785,7 @@ impl JsContext<'_> {
             return self.vm.concat_str_ids(x, y);
         }
         if a.is_bigint() || b.is_bigint() {
-            return self.binary_slow(crate::bytecode::Op::Add, a, b);
+            return self.binary_slow(crate::reg_bytecode::Opcode::Add, a, b);
         }
         Ok(JsValue::number(self.to_number(a)? + self.to_number(b)?))
     }
@@ -708,6 +825,11 @@ impl JsContext<'_> {
         let Some(t) = target.as_obj() else {
             return Err(self.vm.type_error("Right-hand side of 'instanceof' is not callable"));
         };
+        let mut fuel = self.vm.fuel;
+        if let Some(result) = self.vm.plain_instance_of(v, target, &mut fuel) {
+            self.vm.fuel = fuel;
+            return Ok(result);
+        }
         let method = self.get_prop(t, Atom::SYM_HAS_INSTANCE, target)?;
         if !method.is_nullish() {
             let r = self.call(method, target, &[v])?;
@@ -746,7 +868,7 @@ impl JsContext<'_> {
     }
 
     pub(crate) fn prototype_chain_contains(&mut self, mut o: ObjId, proto: ObjId) -> JsResult<bool> {
-        self.with_roots(|cx| {
+        self.with_temp_roots(|cx| {
             cx.root(JsValue::from_obj(proto));
             loop {
                 cx.vm.tick()?;

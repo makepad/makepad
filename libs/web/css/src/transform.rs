@@ -8,7 +8,10 @@
 use crate::shorthand::{ident_in, kw, parse_lp, single, trim, Builder};
 use crate::style::{BoxStyle, PropId};
 use crate::tokenizer::Token;
-use crate::values::{comp_function, comp_ident, parse_angle_ctx, parse_length, parse_number, split_commas, split_components, LengthCtx, LengthPercentage};
+use crate::values::{
+    comma_items, comp_function, components, parse_angle_ctx, parse_length, parse_number,
+    split_commas, split_components, LengthCtx, LengthPercentage,
+};
 use makepad_web_types::{Point, Rect};
 use std::borrow::Cow;
 
@@ -28,7 +31,7 @@ pub enum TransformOp {
 }
 
 impl TransformOp {
-    fn is_3d(&self) -> bool {
+    pub fn is_3d(&self) -> bool {
         matches!(self, Self::RotateAxis { .. } | Self::Scale3(..) | Self::TranslateZ(_) | Self::Matrix3d(_))
     }
 }
@@ -176,42 +179,65 @@ pub fn resolve_transform_matrix(
 
 /// The list as `matrix3d()` would give it (column-major), or `None` for a list of 2D functions.
 pub fn resolve_transform_matrix3d(ops: &[TransformOp], origin: &TransformOrigin, border_box: Rect) -> Option<[f32; 16]> {
+    let out = transform_matrix3d(ops, origin, border_box)?.map(|v| v as f32);
+    out.iter().all(|v| v.is_finite()).then_some(out)
+}
+
+/// Keep the accumulated document-space translation in double precision until
+/// the perspective divide, especially when scrolling cancels a large offset.
+pub fn transform_matrix3d(ops: &[TransformOp], origin: &TransformOrigin, border_box: Rect) -> Option<[f64; 16]> {
     if !ops.iter().any(TransformOp::is_3d) {
         return None;
     }
     let m = accumulate(ops, origin, border_box);
-    let out: [f32; 16] = std::array::from_fn(|i| m[i % 4][i / 4] as f32);
+    let out: [f64; 16] = std::array::from_fn(|i| m[i % 4][i / 4]);
     out.iter().all(|v| v.is_finite()).then_some(out)
 }
 
 impl BoxStyle {
-    /// True for a `transform` list or an individual transform property other than `none`.
+    /// The computed motion path, if it establishes a transform.
+    pub fn motion_path(&self) -> Option<&str> {
+        self.ext.as_deref()?.extra(PropId::OffsetPath).filter(|v| *v != "none")
+    }
+
+    /// True for a transform list, individual transform or motion path.
     pub fn has_transform(&self) -> bool {
-        !self.transform.is_empty() || self.translate.is_some() || self.rotate.is_some() || self.scale.is_some()
+        !self.fx.transform.is_empty() || self.fx.translate.is_some() || self.fx.rotate.is_some() || self.fx.scale.is_some()
+            || self.motion_path().is_some()
     }
 
     /// The functions that transform the box: `translate`, `rotate`, `scale`, then the
     /// `transform` list (CSS Transforms 2 §6). Borrowed when no individual property is set.
     pub fn transform_list(&self) -> Cow<'_, [TransformOp]> {
-        if self.translate.is_none() && self.rotate.is_none() && self.scale.is_none() {
-            return Cow::Borrowed(&self.transform);
+        self.transform_list_with_motion(None)
+    }
+
+    /// CSS Transforms 2 §6 inserts the layout-resolved offset between scale and transform.
+    pub fn transform_list_with_motion<'a>(&'a self, motion: Option<&'a TransformOp>) -> Cow<'a, [TransformOp]> {
+        if self.fx.translate.is_none() && self.fx.rotate.is_none() && self.fx.scale.is_none() {
+            match motion {
+                None => return Cow::Borrowed(&self.fx.transform),
+                Some(m) if self.fx.transform.is_empty() => return Cow::Borrowed(std::slice::from_ref(m)),
+                _ => {}
+            }
         }
-        let mut ops = Vec::with_capacity(self.transform.len() + 4);
-        if let Some((x, y, z)) = &self.translate {
+        let mut ops = Vec::with_capacity(self.fx.transform.len() + 4 + usize::from(motion.is_some()));
+        if let Some((x, y, z)) = &self.fx.translate {
             ops.push(TransformOp::Translate(x.clone(), y.clone()));
             if *z != 0.0 { ops.push(TransformOp::TranslateZ(*z)); }
         }
-        match self.rotate {
+        match self.fx.rotate {
             Some(([x, y, z], angle)) if x == 0.0 && y == 0.0 && z > 0.0 => ops.push(TransformOp::Rotate(angle)),
             Some((axis, angle)) => ops.push(TransformOp::RotateAxis { axis, angle }),
             None => {}
         }
-        match self.scale {
+        match self.fx.scale {
             Some([x, y, z]) if z == 1.0 => ops.push(TransformOp::Scale(x, y)),
             Some([x, y, z]) => ops.push(TransformOp::Scale3(x, y, z)),
             None => {}
         }
-        ops.extend(self.transform.iter().cloned());
+        if let Some(m) = motion { ops.push(m.clone()); }
+        ops.extend(self.fx.transform.iter().cloned());
         Cow::Owned(ops)
     }
 
@@ -220,28 +246,57 @@ impl BoxStyle {
         if !self.has_transform() {
             return None;
         }
-        resolve_transform_matrix(&self.transform_list(), &self.transform_origin, border_box)
+        resolve_transform_matrix(&self.transform_list(), &self.fx.transform_origin, border_box)
     }
 
     /// True when `backface-visibility: hidden` hides the box: its transform turns its back to
     /// the viewer, which is a negative third-row, third-column component (Transforms 2 §9).
     pub fn backface_culled(&self, border_box: Rect) -> bool {
-        if !self.backface_hidden || !self.has_transform() {
+        if !self.fx.backface_hidden || !self.has_transform() {
             return false;
         }
         let ops = self.transform_list();
-        ops.iter().any(TransformOp::is_3d) && accumulate(&ops, &self.transform_origin, border_box)[2][2] < 0.0
+        ops.iter().any(TransformOp::is_3d) && accumulate(&ops, &self.fx.transform_origin, border_box)[2][2] < 0.0
     }
 
-    /// True when `will-change` names a property whose non-initial value makes a stacking
-    /// context (Will Change 1 §3); `containing_block` asks the same for a containing block.
-    pub fn will_change(&self, containing_block: bool) -> bool {
-        const BOTH: [&str; 7] = ["transform", "translate", "rotate", "scale", "perspective", "filter", "backdrop-filter"];
-        const STACKING: [&str; 6] = ["opacity", "clip-path", "isolation", "mix-blend-mode", "mask", "mask-image"];
-        self.will_change.iter().any(|name| {
-            let name = name.strip_prefix("-webkit-").unwrap_or(name);
-            BOTH.contains(&name) || (!containing_block && STACKING.contains(&name))
+    /// Property names match ASCII-insensitively even though their spelling
+    /// as custom identifiers survives into the computed value.
+    pub fn will_change_any(&self, properties: &[&str]) -> bool {
+        self.fx.will_change.iter().any(|name| {
+            let name = if name.get(..8).is_some_and(|p| p.eq_ignore_ascii_case("-webkit-")) {
+                &name[8..]
+            } else { name };
+            properties.iter().any(|p| p.eq_ignore_ascii_case(name))
         })
+    }
+
+    /// Filters affect inlines, but do not capture descendants on the document root.
+    pub fn will_change_filter(&self) -> bool {
+        self.will_change_any(&["filter", "backdrop-filter"])
+    }
+
+    pub(crate) fn will_change_fixed_cb_without_filter(&self) -> bool {
+        self.will_change_any(&["transform", "translate", "rotate", "scale", "perspective",
+            "transform-style", "offset-path", "contain"])
+    }
+
+    /// A position hint captures absolute descendants, never fixed ones.
+    pub fn positioned_containing_block(&self) -> bool {
+        self.position != crate::Position::Static || self.will_change_any(&["position"])
+    }
+
+    /// Non-atomic inlines support effects but not transforms or containment.
+    pub fn will_change_inline_context(&self) -> bool {
+        self.will_change_filter() || self.will_change_any(&["opacity", "clip-path", "isolation",
+            "mix-blend-mode", "mask", "mask-image", "position", "view-transition-name"])
+            || (self.position != crate::Position::Static && self.will_change_any(&["z-index"]))
+    }
+
+    /// Will Change 1 §3. A z-index hint additionally depends on whether
+    /// z-index applies to this box, which requires the parent display.
+    pub fn will_change(&self, containing_block: bool) -> bool {
+        self.will_change_fixed_cb_without_filter()
+            || if containing_block { self.will_change_filter() } else { self.will_change_inline_context() }
     }
 }
 
@@ -305,15 +360,11 @@ pub(crate) fn transforms(v: &[Token], ctx: &LengthCtx) -> Option<Vec<TransformOp
     if ident_in(v, &["none"]) {
         return Some(Vec::new());
     }
-    let parts = split_components(v);
-    if parts.is_empty() {
-        return None;
-    }
-    let mut out = Vec::with_capacity(parts.len());
-    for part in parts {
+    let mut out = Vec::new();
+    for part in components(v) {
         transform_op(part, ctx, &mut out)?;
     }
-    Some(out)
+    (!out.is_empty()).then_some(out)
 }
 
 /// `translate: none | <length-percentage> [<length-percentage> <length>?]?`.
@@ -326,44 +377,69 @@ fn translate(v: &[Token], ctx: &LengthCtx) -> Option<Option<(LengthPercentage, L
     Some(Some((lp(0)?, lp(1)?, z)))
 }
 
+/// The angle comes first or last. A bare zero is a number on this property.
+pub(crate) fn rotation_angle<'a>(parts: &mut Vec<&'a [Token]>, ctx: &LengthCtx) -> Option<&'a [Token]> {
+    let first = *parts.first()?;
+    if !matches!(first, [Token::Number { .. }]) && parse_angle_ctx(first, ctx).is_some() {
+        Some(parts.remove(0))
+    } else {
+        parts.pop()
+    }
+}
+
+pub(crate) fn rotation_axis(parts: &[&[Token]], ctx: &LengthCtx) -> Option<[f32; 3]> {
+    match parts {
+        [] => Some([0.0, 0.0, 1.0]),
+        [word] => kw(word, &[("x", [1.0, 0.0, 0.0]), ("y", [0.0, 1.0, 0.0]), ("z", [0.0, 0.0, 1.0])]),
+        [x, y, z] => Some([parse_number(x, ctx)?, parse_number(y, ctx)?, parse_number(z, ctx)?]),
+        _ => None,
+    }
+}
+
+/// When only one axis is nonzero, its magnitude drops out and a negative
+/// direction reverses the angle. A zero or non-axial vector stays explicit.
+pub(crate) fn rotation_prefix([x, y, z]: [f32; 3]) -> Option<(&'static str, bool)> {
+    let (prefix, axis) = match (x == 0.0, y == 0.0, z == 0.0) {
+        (false, true, true) => ("x ", x),
+        (true, false, true) => ("y ", y),
+        (true, true, false) => ("", z),
+        _ => return None,
+    };
+    (!axis.is_nan()).then_some((prefix, axis < 0.0))
+}
+
 /// `rotate: none | <angle> | [x | y | z | <number>{3}] && <angle>`, as an axis and radians.
 fn rotate(v: &[Token], ctx: &LengthCtx) -> Option<Option<([f32; 3], f32)>> {
     if ident_in(v, &["none"]) { return Some(None); }
     let mut parts = split_components(v);
-    // The angle comes first or last. A bare zero is a number, not an angle.
-    let is_angle = |c: &[Token]| !matches!(c, [Token::Number { .. }]) && parse_angle_ctx(c, ctx).is_some();
-    let at = if parts.first().is_some_and(|c| is_angle(c)) { 0 } else { parts.len().checked_sub(1)? };
-    let angle = Some(parts.remove(at)).filter(|c| is_angle(c)).and_then(|c| parse_angle_ctx(c, ctx))?.to_radians();
-    let axis = match parts.as_slice() {
-        [] => [0.0, 0.0, 1.0],
-        [word] => kw(word, &[("x", [1.0, 0.0, 0.0]), ("y", [0.0, 1.0, 0.0]), ("z", [0.0, 0.0, 1.0])])?,
-        [x, y, z] => [parse_number(x, ctx)?, parse_number(y, ctx)?, parse_number(z, ctx)?],
-        _ => return None,
-    };
+    let angle = rotation_angle(&mut parts, ctx)?;
+    if matches!(angle, [Token::Number { .. }]) { return None; }
+    let angle = parse_angle_ctx(angle, ctx)?.to_radians();
+    let axis = rotation_axis(&parts, ctx)?;
     (angle.is_finite() && axis.iter().all(|n| n.is_finite())).then_some(Some((axis, angle)))
 }
 
 /// `scale: none | [<number> | <percentage>]{1,3}`.
 fn scale(v: &[Token], ctx: &LengthCtx) -> Option<Option<[f32; 3]>> {
     if ident_in(v, &["none"]) { return Some(None); }
-    let parts = split_components(v);
-    let factor = |c: &&[Token]| crate::calc::parse_number_or_percentage(c, ctx).map(|n| if n.is_nan() { 0.0 } else { n.clamp(-f32::MAX, f32::MAX) });
-    let f: Vec<f32> = parts.iter().map(factor).collect::<Option<_>>()?;
-    Some(Some(match f.as_slice() {
-        [x] => [*x, *x, 1.0],
-        [x, y] => [*x, *y, 1.0],
-        [x, y, z] => [*x, *y, *z],
-        _ => return None,
-    }))
+    let mut parts = components(v);
+    let factor = |c: &[Token]| crate::calc::parse_number_or_percentage(c, ctx)
+        .map(|n| if n.is_nan() { 0.0 } else { n.clamp(-f32::MAX, f32::MAX) });
+    let x = factor(parts.next()?)?;
+    let y = parts.next().map_or(Some(x), factor)?;
+    let z = parts.next().map_or(Some(1.0), factor)?;
+    parts.next().is_none().then_some(Some([x, y, z]))
 }
 
-/// `will-change: auto | <animateable-feature>#`, as lowercased names; `auto` is the empty list.
+/// `will-change: auto | <animateable-feature>#`. Only the two keywords
+/// are canonicalized. An empty list represents `auto`.
 fn will_change(v: &[Token]) -> Option<Vec<String>> {
     if ident_in(v, &["auto"]) { return Some(Vec::new()); }
-    const EXCLUDED: [&str; 9] = ["will-change", "none", "all", "auto", "initial", "inherit", "unset", "revert", "default"];
-    split_commas(v).into_iter().map(|part| {
-        let word = comp_ident(trim(part))?.to_ascii_lowercase();
-        (!EXCLUDED.contains(&word.as_str())).then_some(word)
+    comma_items(v).map(|part| {
+        let word = crate::effects::custom_ident(trim(part), &["will-change", "none", "all", "auto"])?;
+        Some(if word.eq_ignore_ascii_case("scroll-position") || word.eq_ignore_ascii_case("contents") {
+            word.to_ascii_lowercase()
+        } else { crate::cssom::css_escape(word) })
     }).collect()
 }
 
@@ -372,33 +448,34 @@ impl Builder<'_> {
         use PropId as P;
         let ctx = &self.ctx;
         macro_rules! assign {
-            ($field:ident, $expr:expr) => {{
+            ($group:ident.$field:ident, $expr:expr) => {{
                 let Some(value) = $expr else { return false };
-                self.bx.$field = value;
+                self.bx.$group().$field = value;
             }};
         }
         match id {
             P::Transform => {
-                assign!(transform, transforms(v, ctx));
-                let css = if v.iter().any(|t| matches!(t, Token::Function(n) if n.eq_ignore_ascii_case("perspective"))) {
-                    crate::cssom_specified::serialize_specified_property("transform", v)
+                assign!(fx_mut.transform, transforms(v, ctx));
+                // Preserve the computed primitives that the paint list lowers to
+                // matrices, two-axis skews or separate 2D and Z translations.
+                let css = if v.iter().any(|t| matches!(t, Token::Function(n) if ["perspective", "skewx", "skewy", "translate3d"]
+                    .iter().any(|name| n.eq_ignore_ascii_case(name)))) {
+                    crate::cssom_specified::ser_transform_list(v, Some(ctx))
                 } else { None };
-                if css.is_some() || self.bx.ext.is_some() {
-                    self.bx.ext.get_or_insert_with(Default::default).set_extra(id, css);
-                }
+                self.bx.set_extra(id, css);
             }
             P::TransformOrigin => {
                 let Some((origin, z)) = transform_origin_with_z(v, ctx) else { return false };
-                self.bx.transform_origin = origin;
+                self.bx.fx_mut().transform_origin = origin;
                 if z != 0.0 || self.bx.ext.as_ref().is_some_and(|e| e.transform_origin_z != 0.0) {
                     self.bx.ext.get_or_insert_with(Default::default).transform_origin_z = z;
                 }
             }
-            P::Translate => assign!(translate, translate(v, ctx)),
-            P::Rotate => assign!(rotate, rotate(v, ctx)),
-            P::Scale => assign!(scale, scale(v, ctx)),
-            P::BackfaceVisibility => assign!(backface_hidden, kw(v, &[("visible", false), ("hidden", true)])),
-            P::WillChange => assign!(will_change, will_change(v)),
+            P::Translate => assign!(fx_mut.translate, translate(v, ctx)),
+            P::Rotate => assign!(fx_mut.rotate, rotate(v, ctx)),
+            P::Scale => assign!(fx_mut.scale, scale(v, ctx)),
+            P::BackfaceVisibility => assign!(fx_mut.backface_hidden, kw(v, &[("visible", false), ("hidden", true)])),
+            P::WillChange => assign!(fx_mut.will_change, will_change(v)),
             _ => unreachable!("not a transform property"),
         }
         true
@@ -407,19 +484,19 @@ impl Builder<'_> {
     pub(crate) fn copy_transform_property(&mut self, id: PropId, sb: &BoxStyle) {
         use PropId as P;
         match id {
-            P::Transform => self.bx.transform = sb.transform.clone(),
+            P::Transform => self.bx.fx_mut().transform = sb.fx.transform.clone(),
             P::TransformOrigin => {
-                self.bx.transform_origin = sb.transform_origin.clone();
+                self.bx.fx_mut().transform_origin = sb.fx.transform_origin.clone();
                 let z = sb.ext.as_ref().map_or(0.0, |e| e.transform_origin_z);
                 if z != 0.0 || self.bx.ext.as_ref().is_some_and(|e| e.transform_origin_z != 0.0) {
                     self.bx.ext.get_or_insert_with(Default::default).transform_origin_z = z;
                 }
             }
-            P::Translate => self.bx.translate = sb.translate.clone(),
-            P::Rotate => self.bx.rotate = sb.rotate,
-            P::Scale => self.bx.scale = sb.scale,
-            P::BackfaceVisibility => self.bx.backface_hidden = sb.backface_hidden,
-            P::WillChange => self.bx.will_change = sb.will_change.clone(),
+            P::Translate => self.bx.fx_mut().translate = sb.fx.translate.clone(),
+            P::Rotate => self.bx.fx_mut().rotate = sb.fx.rotate,
+            P::Scale => self.bx.fx_mut().scale = sb.fx.scale,
+            P::BackfaceVisibility => self.bx.fx_mut().backface_hidden = sb.fx.backface_hidden,
+            P::WillChange => self.bx.fx_mut().will_change = sb.fx.will_change.clone(),
             _ => unreachable!("not a transform property"),
         }
     }
@@ -490,6 +567,38 @@ pub(crate) fn transform_origin_with_z(v: &[Token], ctx: &LengthCtx) -> Option<(T
 mod tests {
     use super::*;
     use crate::tokenize;
+
+    #[test]
+    fn rotation_axis_and_transform_defaults_agree_in_cssom() {
+        use crate::ua::tests::{El, read};
+        let engine = crate::StyleEngine::new();
+        for (input, expected) in [
+            ("-2 0 0 90deg", "x -90deg"), ("90deg 0 -2 0", "y -90deg"),
+            ("0 0 -3 90deg", "-90deg"), ("z 90deg", "90deg"),
+            ("0 0 0 90deg", "0 0 0 90deg"), ("1 2 3 90deg", "1 2 3 90deg"),
+        ] {
+            let css = format!("rotate: {input}");
+            let style = engine.compute_style(El("div"), None, &crate::parse_inline_style(&css), Default::default());
+            assert_eq!(crate::get_inline_property(&css, "rotate"), expected, "{input}");
+            assert_eq!(read(&style, "rotate"), expected, "{input}");
+        }
+        let css = "transform: translate(2px, 0px) skew(0, 0) scale(2, 2) rotate3d(1, 0, 0, 0)";
+        assert_eq!(crate::get_inline_property(css, "transform"),
+            "translate(2px) skew(0deg) scale(2) rotate3d(1, 0, 0, 0deg)");
+    }
+
+    #[test]
+    fn computed_transform_keeps_lowered_primitives() {
+        let engine = crate::StyleEngine::new();
+        let style = |css: &str, parent| engine.compute_style(crate::ua::tests::El("div"), parent,
+            &crate::parse_inline_style(css), Default::default());
+        let parent = style("font-size:10px; transform: perspective(10em) skewX(30deg) skewY(.25turn) translate3d(1em, 2px, 3px)", None);
+        let inherited = style("font-size:20px; transform: inherit", Some(&parent));
+        assert_eq!(inherited.box_style.ext.as_ref().and_then(|e| e.extra(PropId::Transform)),
+            Some("perspective(100px) skewx(30deg) skewy(90deg) translate3d(10px, 2px, 3px)"));
+        let reset = style("transform: skewY(0); transform: initial", Some(&parent));
+        assert_eq!(reset.box_style.ext.as_ref().and_then(|e| e.extra(PropId::Transform)), None);
+    }
 
     #[test]
     fn transform_list_order_origin_and_inverse() {
@@ -565,21 +674,20 @@ mod tests {
     #[test]
     fn individual_properties_compose_before_transform() {
         let ctx = LengthCtx::default();
-        let style = BoxStyle {
-            transform_origin: TransformOrigin { x: LengthPercentage::ZERO, y: LengthPercentage::ZERO },
-            translate: translate(&tokenize("10px"), &ctx).unwrap(),
-            rotate: rotate(&tokenize("90deg"), &ctx).unwrap(),
-            scale: scale(&tokenize("2"), &ctx).unwrap(),
-            transform: transforms(&tokenize("translateX(5px)"), &ctx).unwrap(),
-            ..Default::default()
-        };
+        let style = BoxStyle::default().with_fx(|g| {
+            g.transform_origin = TransformOrigin { x: LengthPercentage::ZERO, y: LengthPercentage::ZERO };
+            g.translate = translate(&tokenize("10px"), &ctx).unwrap();
+            g.rotate = rotate(&tokenize("90deg"), &ctx).unwrap();
+            g.scale = scale(&tokenize("2"), &ctx).unwrap();
+            g.transform = transforms(&tokenize("translateX(5px)"), &ctx).unwrap();
+        });
         // (1, 0) moves to (6, 0), scales to (12, 0), turns to (0, 12) and shifts to (10, 12).
         let p = map_point(style.transform_matrix(Rect::new(0.0, 0.0, 40.0, 40.0)).unwrap(), Point::new(1.0, 0.0));
         assert!((p.x - 10.0).abs() < 1e-4 && (p.y - 12.0).abs() < 1e-4, "{p:?}");
         assert!(matches!(style.transform_list(), Cow::Owned(list) if list.len() == 4));
-        let plain = BoxStyle { transform: style.transform.clone(), ..Default::default() };
+        let plain = BoxStyle::default().with_fx(|g| g.transform = style.fx.transform.clone());
         assert!(matches!(plain.transform_list(), Cow::Borrowed(_)), "no copy without an individual property");
-        assert!(BoxStyle { translate: translate(&tokenize("0px"), &ctx).unwrap(), ..Default::default() }.has_transform());
+        assert!(BoxStyle::default().with_fx(|g| g.translate = translate(&tokenize("0px"), &ctx).unwrap()).has_transform());
         // The grammars (CSS Transforms 2 §5).
         assert_eq!(translate(&tokenize("10px 20% 30px"), &ctx), Some(Some((LengthPercentage::Px(10.0), LengthPercentage::Percent(20.0), 30.0))));
         assert_eq!(rotate(&tokenize("x 90deg"), &ctx).unwrap().unwrap().0, [1.0, 0.0, 0.0]);
@@ -590,14 +698,20 @@ mod tests {
         for bad in ["90", "x", "x y 90deg", "1 2 90deg", "90deg 45deg"] { assert!(rotate(&tokenize(bad), &ctx).is_none(), "rotate: {bad}"); }
         for bad in ["1 2 3 4", "2px", ""] { assert!(scale(&tokenize(bad), &ctx).is_none(), "scale: {bad}"); }
         // Back faces: only a 3D turn shows one; a 2D mirror does not.
-        let facing = |css: &str, hidden| BoxStyle { transform: transforms(&tokenize(css), &ctx).unwrap(), backface_hidden: hidden, ..Default::default() }
+        let facing = |css: &str, hidden| BoxStyle::default().with_fx(|g| { g.transform = transforms(&tokenize(css), &ctx).unwrap(); g.backface_hidden = hidden; })
             .backface_culled(Rect::new(0.0, 0.0, 10.0, 10.0));
         assert!(facing("rotateY(180deg)", true) && facing("rotateX(100deg)", true) && facing("rotate3d(1, 1, 0, 180deg)", true));
         assert!(!facing("rotateY(180deg)", false) && !facing("rotateY(80deg)", true) && !facing("scaleX(-1)", true));
-        assert_eq!(will_change(&tokenize("Transform, scroll-position")), Some(vec!["transform".to_string(), "scroll-position".to_string()]));
+        assert_eq!(will_change(&tokenize("Transform, scroll-position")), Some(vec!["Transform".to_string(), "scroll-position".to_string()]));
         assert!(will_change(&tokenize("all")).is_none() && will_change(&tokenize("opacity top")).is_none());
-        let wc = |css: &str| BoxStyle { will_change: will_change(&tokenize(css)).unwrap(), ..Default::default() };
+        let wc = |css: &str| BoxStyle::default().with_fx(|g| g.will_change = will_change(&tokenize(css)).unwrap());
         assert!(wc("opacity").will_change(false) && !wc("opacity").will_change(true) && wc("transform").will_change(true));
+        assert!(wc("TRANSFORM").will_change(true) && wc("offset-path").will_change(true));
+        assert!(wc("position").positioned_containing_block() && !wc("position").will_change(true));
+        assert!(wc("view-transition-name").will_change(false));
+        for keyword in ["revert-layer", "REVERT-RULE"] {
+            assert!(will_change(&tokenize(&format!("opacity, {keyword}"))).is_none());
+        }
         assert!(!wc("top, contents").will_change(false) && !wc("auto").will_change(false));
     }
 

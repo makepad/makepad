@@ -1,6 +1,9 @@
 //! Standalone pure-Rust JS interpreter benchmark harness (`jsbench`).
 
 pub mod cases;
+mod code_cache;
+mod parse;
+mod three;
 
 use crate::bytecode::JsBudget;
 use crate::object::{JsObject, ObjectKind};
@@ -27,6 +30,7 @@ pub struct BenchSample {
     pub mops_per_sec: f64,
     pub heap_objects_delta: isize,
     pub gc_runs_delta: u64,
+    pub gc_pause_us: Option<(u64, u64)>,
 }
 
 #[derive(Clone, Debug)]
@@ -43,9 +47,12 @@ struct SavedSample {
 pub fn bench_budget() -> JsBudget {
     JsBudget {
         ops_remaining: 500_000_000,
+        max_run_time: None,
         max_call_depth: 4096,
         max_heap_bytes: 512 << 20,
         max_regex_steps: 50_000_000,
+        enable_shared_array_buffer: true,
+        ..JsBudget::default()
     }
 }
 
@@ -76,6 +83,21 @@ fn run_once_realm_boot(case: &BenchCase) -> Result<(i64, isize, u64), String> {
     Ok((sum, last_objs, gc_runs))
 }
 
+fn run_body(rt: &mut JsRuntime, case: &BenchCase) -> Result<JsValue, crate::JsException> {
+    if case.name == three::FRAMES {
+        let frame = rt.get_global(case.body).as_obj().expect("frame function");
+        let mut sum = 0.0;
+        for f in 0..120 {
+            let v = rt.call_function(frame, JsValue::UNDEFINED, &[JsValue::from_i32(f)], None)?;
+            sum += v.as_number().unwrap_or(f64::NAN);
+            rt.run_microtasks(None)?;
+        }
+        Ok(JsValue::number(sum))
+    } else {
+        rt.eval(case.body, case.name)
+    }
+}
+
 pub fn run_case(
     case: &BenchCase,
     warmup: usize,
@@ -86,6 +108,7 @@ pub fn run_case(
     let mut last_checksum = 0i64;
     let mut obj_delta = 0isize;
     let mut gc_delta = 0u64;
+    let mut gc_pause_us = None;
 
     if case.name == "realm_boot" {
         for _ in 0..warmup {
@@ -118,7 +141,7 @@ pub fn run_case(
             rt.eval(case.setup, case.name).map_err(|e| format!("{}: setup failed: {}", case.name, rt.describe_exception(&e)))?;
         }
         for _ in 0..warmup {
-            let val = rt.eval(case.body, case.name).map_err(|e| format!("{}: warmup failed: {}", case.name, rt.describe_exception(&e)))?;
+            let val = run_body(&mut rt, case).map_err(|e| format!("{}: warmup failed: {}", case.name, rt.describe_exception(&e)))?;
             let chk = value_to_i64(val)?;
             if check_checksum && chk != case.expected_checksum {
                 return Err(format!(
@@ -127,10 +150,11 @@ pub fn run_case(
                 ));
             }
         }
+        if case.name == three::FRAMES { rt.vm.gc_pauses = Some(Vec::new()); }
         for _ in 0..iters {
             let before = rt.heap_stats();
             let t0 = Instant::now();
-            let val = rt.eval(case.body, case.name).map_err(|e| format!("{}: run failed: {}", case.name, rt.describe_exception(&e)))?;
+            let val = run_body(&mut rt, case).map_err(|e| format!("{}: run failed: {}", case.name, rt.describe_exception(&e)))?;
             let us = t0.elapsed().as_micros().max(1) as u64;
             let after = rt.heap_stats();
             let chk = value_to_i64(val)?;
@@ -144,6 +168,12 @@ pub fn run_case(
             obj_delta = after.objects as isize - before.objects as isize;
             gc_delta = after.gc_runs.saturating_sub(before.gc_runs);
             times_us.push(us);
+        }
+        if let Some(mut pauses) = rt.vm.gc_pauses.take() {
+            if pauses.is_empty() { return Err(format!("{}: no collections observed", case.name)); }
+            pauses.sort_unstable();
+            let p99 = (pauses.len() * 99).div_ceil(100) - 1;
+            gc_pause_us = Some((pauses[p99].as_micros() as u64, pauses[pauses.len() - 1].as_micros() as u64));
         }
     }
 
@@ -162,6 +192,7 @@ pub fn run_case(
             mops_per_sec,
             heap_objects_delta: obj_delta,
             gc_runs_delta: gc_delta,
+            gc_pause_us,
         },
         last_checksum,
     ))
@@ -176,9 +207,10 @@ fn samples_to_json(samples: &[BenchSample]) -> String {
     out.push_str(&format!("  \"size_of_js_value\": {},\n", std::mem::size_of::<JsValue>()));
     out.push_str("  \"benchmarks\": [\n");
     for (i, s) in samples.iter().enumerate() {
+        let pauses = s.gc_pause_us.map(|(p99, max)| format!(",\"gc_pause_p99_us\":{p99},\"gc_pause_max_us\":{max}")).unwrap_or_default();
         let comma = if i + 1 < samples.len() { "," } else { "" };
         out.push_str(&format!(
-            "    {{\"name\":\"{}\",\"median_us\":{},\"min_us\":{},\"p95_us\":{},\"mops_per_sec\":{:.6},\"heap_objects_delta\":{},\"gc_runs_delta\":{}}}{}\n",
+            "    {{\"name\":\"{}\",\"median_us\":{},\"min_us\":{},\"p95_us\":{},\"mops_per_sec\":{:.6},\"heap_objects_delta\":{},\"gc_runs_delta\":{}{pauses}}}{}\n",
             s.name, s.median_us, s.min_us, s.p95_us, s.mops_per_sec, s.heap_objects_delta, s.gc_runs_delta, comma
         ));
     }
@@ -237,9 +269,23 @@ fn parse_saved_json(text: &str) -> Result<(Option<usize>, HashMap<String, SavedS
 
 const USAGE: &str = "usage: jsbench [--filter <substr>] [--iters <n>] [--warmup <n>]
                [--save <file.json>] [--compare <baseline.json>]
-               [--json] [--print-checksums] [--help]";
+               [--json] [--print-checksums] [--help]
+       jsbench --parse   generated 1/2/4/8 MB startup measurements (JSON lines)
+       jsbench --code-cache   cold compile against code-cache hits, 1/4/8 MB bundles (JSON lines)";
 
 pub fn run_bench_cli(args: &[String]) -> i32 {
+    if matches!(args, [flag] if flag == "--parse") {
+        return match parse::run() {
+            Ok(()) => 0,
+            Err(e) => { eprintln!("jsbench: {e}"); 1 }
+        };
+    }
+    if matches!(args, [flag] if flag == "--code-cache") {
+        return match code_cache::run() {
+            Ok(()) => 0,
+            Err(e) => { eprintln!("jsbench: {e}"); 1 }
+        };
+    }
     let mut filter: Option<String> = None;
     let mut iters: usize = 5;
     let mut warmup: usize = 1;
@@ -285,7 +331,7 @@ pub fn run_bench_cli(args: &[String]) -> i32 {
     };
 
     let selected: Vec<&BenchCase> = cases::BENCH_CASES
-        .iter()
+        .iter().chain(three::CASES)
         .filter(|c| filter.as_deref().is_none_or(|f| c.name.contains(f) || c.category.contains(f)))
         .collect();
     if selected.is_empty() {
@@ -367,6 +413,11 @@ pub fn run_bench_cli(args: &[String]) -> i32 {
                 "| {} | {} | {} | {} | {:.3} | {:+} | {} |",
                 s.name, s.median_us, s.min_us, s.p95_us, s.mops_per_sec, s.heap_objects_delta, s.gc_runs_delta
             );
+        }
+    }
+    for s in &samples {
+        if let Some((p99, max)) = s.gc_pause_us {
+            println!("{} GC pause over timed iterations: p99 {p99} us, max {max} us", s.name);
         }
     }
     0

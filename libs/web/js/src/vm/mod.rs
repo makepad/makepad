@@ -2,7 +2,8 @@
 //! The virtual machine: state, calls, safepoints and the interpreter loop.
 
 use crate::atom::{Atom, AtomTable};
-use crate::bytecode::{ConstEntry, FuncKind, FunctionBytecode, JsBudget, Op};
+use crate::bytecode::{FuncKind, FunctionBytecode, JsBudget};
+use crate::reg_bytecode::Opcode;
 use crate::error::{ErrorKind, JsException, JsResult};
 use crate::fast_hash::{FastHashMap, FastHashSet};
 use crate::gc::{GcHeap, HostTraceHook, Upvalue};
@@ -12,7 +13,7 @@ use crate::value::{f64_to_int32, FuncId, JsValue, ObjId, ShapeId, StrId, Upvalue
 use std::ops::{Deref, DerefMut};
 use std::rc::Rc;
 
-pub use realm::GlobalLexTable;
+pub use realm::{GlobalLexTable, RealmId};
 
 /// A native function: `(context, this, arguments) -> result`.
 pub type NativeCallback = fn(&mut JsContext<'_>, JsValue, &[JsValue]) -> Result<JsValue, JsException>;
@@ -25,41 +26,75 @@ pub type CompileStringsHook = fn(&mut JsContext<'_>, JsValue, &'static str, bool
 
 pub type ConsoleHook = Box<dyn FnMut(&str, &str)>;
 
-#[derive(Clone, Copy, Debug)]
-pub struct TryEntry {
-    pub handler_pc: u32,
-    pub stack_len: u32,
-    pub is_finally: bool,
-}
-
+#[repr(u8)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FrameKind {
-    Normal,
+    Normal = 0,
     Generator(ObjId),
-    Async { promise: ObjId, caller_waiting: bool },
+    Async { caller_waiting: bool, promise: ObjId },
     AsyncGenerator(ObjId),
 }
 
+/// A running function. Native code pushes these too, so the layout is fixed.
+#[repr(C)]
 pub struct CallFrame {
     pub kind: FrameKind,
     pub func: FuncId,
+    /// The function's register count.
+    pub frame_size: u16,
+    /// The register that receives the result of the call (or the value of
+    /// the resumption) this frame is waiting on.
+    pub ret_reg: u16,
     pub closure: ObjId,
+    /// Index in `vm.stack` of register 0, the first argument. The closure and
+    /// what the function sees as `this` sit just below it. While the frame
+    /// runs, the stack ends at its last register, `base + frame_size`.
+    pub base: u32,
+    pub pc: u32,
     pub caller_realm: realm::RealmId,
     pub is_construct: bool,
-    pub pc: u32,
-    /// Index in `vm.stack` of the first argument; the callee and `this`
-    /// slots sit just below it.
-    pub base: u32,
-    /// Watermark in `vm.try_stack` on frame entry.
-    pub try_base: u32,
-    /// Start index in `vm.saved_args` (`u32::MAX` when this frame kept no args).
+    /// The native code this frame may run in was detached: it leaves that
+    /// as soon as it gets control back.
+    pub native_retired: bool,
+    /// Start in `vm.saved_args`, or `u32::MAX` when no copy was made.
     pub args_start: u32,
+    /// With no copy, only unmodified, in-bounds sloppy parameters have a nonzero length.
     pub args_len: u32,
-    pub this_val: JsValue,
     pub new_target: JsValue,
 }
 
-const _: () = assert!(std::mem::size_of::<CallFrame>() <= 56);
+const _: () = assert!(std::mem::size_of::<CallFrame>() <= 48);
+
+enum FrameArgs {
+    Saved,
+    Parameters,
+    None,
+}
+
+impl FrameArgs {
+    #[inline]
+    fn for_call(code: &FunctionBytecode, argc: usize) -> Self {
+        let need_saved_args = code.uses_arguments()
+            || (code.keeps_args() && (argc > code.param_count as usize || code.mutates_param()));
+        if need_saved_args {
+            Self::Saved
+        } else if code.keeps_args() {
+            Self::Parameters
+        } else {
+            Self::None
+        }
+    }
+
+    #[inline]
+    fn capture(self, vm: &mut Vm, base: usize) -> (u32, u32) {
+        let args = &vm.stack[base..];
+        match self {
+            Self::Saved => vm.save_args(base, args.len()),
+            Self::Parameters => (u32::MAX, args.len() as u32),
+            Self::None => (u32::MAX, 0),
+        }
+    }
+}
 
 /// The last successful built-in RegExp match, behind the legacy static
 /// properties (`RegExp.$1`, `RegExp.lastMatch`, ...).
@@ -71,12 +106,20 @@ pub struct LegacyMatch {
     pub text: StrId,
     /// 0 is the match and 1..=9 the groups; a pattern with more groups adds
     /// its last one (`RegExp.lastParen`).
-    pub spans: Vec<Option<(u32, u32)>>,
+    pub spans: [Option<(u32, u32)>; 11],
+    /// Number of valid entries, including the full match.
+    pub span_count: u8,
 }
 
 /// The intrinsic objects every script shares.
 #[derive(Clone)]
 pub struct Realm {
+    /// Callback indices allocated by built-in installation, excluding host registrations.
+    pub(crate) builtin_natives: std::ops::Range<usize>,
+    pub(crate) math_native_start: usize,
+    /// This realm's `Function.prototype.call` and `apply`, which `invoke`
+    /// forwards to their target without a native call.
+    pub(crate) call_natives: [NativeFnId; 2],
     pub regexp_last: Option<LegacyMatch>,
     /// False after a match by a RegExp with another prototype (a subclass).
     pub regexp_legacy_valid: bool,
@@ -89,9 +132,11 @@ pub struct Realm {
     pub registry_cleanup_fn: ObjId,
     /// `%IteratorHelperPrototype%`, `%WrapForValidIteratorPrototype%` and `%Iterator%`.
     pub iterator_intrinsics: [ObjId; 3],
-    /// The private key an error keeps its stack trace under: internal
-    /// data, read by `get Error.prototype.stack`.
-    pub error_stack_key: Atom,
+    /// What the embedder set with `Vm::set_global_this`; `None` leaves
+    /// global `this` as the global object.
+    pub(crate) global_this: Option<ObjId>,
+    /// `%Error%`, whose `stackTraceLimit` bounds this realm's traces.
+    pub(crate) error_ctor: ObjId,
     /// The `Intl` prototypes, indexed as `IntlData`.
     pub intl_protos: [ObjId; 12],
     /// The `Intl` constructors that check `OrdinaryHasInstance` for legacy `FallbackSymbol` (`NumberFormat`, `DateTimeFormat`).
@@ -99,7 +144,7 @@ pub struct Realm {
     /// Per-realm `%Intl%.[[FallbackSymbol]]` (`Symbol("IntlLegacyConstructedSymbol")`).
     pub intl_fallback_symbol: Atom,
     /// The `Temporal` prototypes (`Instant..ZonedDateTime`).
-    pub temporal_protos: [ObjId; 8],
+    pub temporal_protos: [ObjId; crate::builtins::temporal::TYPE_COUNT],
     /// The natives behind every bound `NumberFormat` `format`, `Collator` `compare`, and `DateTimeFormat` `format`.
     pub intl_bound: [ObjId; 3],
     /// The fulfilled and rejected continuations of a native async task.
@@ -117,6 +162,7 @@ pub struct Realm {
     pub regexp_iter_proto: ObjId,
     pub regexp_ctor: ObjId,
     pub regexp_exec: ObjId,
+    pub(crate) regexp_exec_callback: Option<NativeCallback>,
     pub promise_proto: ObjId,
     pub promise_ctor: ObjId,
     pub capability_executor: ObjId,
@@ -188,7 +234,7 @@ pub struct Realm {
 
 /// Native calls nested inside each other (a callback calling a built-in that
 /// calls a callback ...) before the engine reports a stack overflow.
-pub(crate) const MAX_NATIVE_DEPTH: usize = 48;
+pub(crate) const MAX_NATIVE_DEPTH: usize = 256;
 
 /// Native stack a host entry may use before a call from native code (a
 /// getter, a conversion, a callback) reports a stack overflow instead. An
@@ -198,6 +244,7 @@ pub(crate) const MAX_NATIVE_DEPTH: usize = 48;
 pub(crate) const MAX_NATIVE_STACK_BYTES: usize = 1 << 20;
 
 pub struct Vm {
+    pub(crate) jit_rebind_seq: u64,
     jit_backend: Option<std::sync::Arc<dyn crate::jit::JsJitBackend>>,
     pub modules: Vec<crate::module::ModuleRecord>,
     pub module_hooks: Option<crate::module::ModuleHooks>,
@@ -212,14 +259,14 @@ pub struct Vm {
     pub(crate) unhandled_rejections: Vec<(ObjId, JsValue)>,
     /// Reported-unhandled promises that got a handler later.
     pub(crate) handled_rejections: Vec<(ObjId, JsValue)>,
+    /// How many of `unhandled_rejections` have a handler by now.
+    pub(crate) stale_rejections: usize,
     pub template_cache: FastHashMap<(FuncId, u32), ObjId>,
     pub heap: GcHeap,
     pub atoms: AtomTable,
     charged_atom_bytes: usize,
-    pub stack: Vec<JsValue>,
+    pub stack: Stack,
     pub frames: Vec<CallFrame>,
-    /// Flat exception-handler stack shared across all active `CallFrame`s.
-    pub try_stack: Vec<TryEntry>,
     /// Flat saved-arguments arena for sloppy / `uses_arguments` frames.
     pub saved_args: Vec<JsValue>,
     /// Open upvalues, ordered by the stack slot they alias.
@@ -230,9 +277,11 @@ pub struct Vm {
     /// Monotonic counter bumped whenever any `OBJ_FLAG_IS_PROTO` object undergoes
     /// a shape, prototype, accessor, delete, or lock mutation.
     pub(crate) proto_epoch: u64,
-    /// Monotonic counter bumped whenever `global_lex` adds, clears, or swaps bindings.
-    pub(crate) global_lex_epoch: u32,
-    /// VM-wide 1024-entry direct-mapped cache for megamorphic own-data property sites.
+    /// Monotonic counter bumped whenever a name can come to mean another global binding:
+    /// `global_lex` adds or swaps bindings, or `global` is replaced or a property of it
+    /// changes its slot or attributes (`slots_changed`).
+    pub(crate) global_epoch: u64,
+    /// VM-wide direct-mapped cache for megamorphic property sites.
     pub(crate) mega_cache: crate::ic::MegaCache,
     /// Values native code holds across calls back into script. Truncated
     /// when the native function that pushed them returns.
@@ -240,43 +289,73 @@ pub struct Vm {
     /// `KeepDuringJob`: the targets a WeakRef was made for or gave out in
     /// the running job. A root until the job ends.
     pub(crate) kept_alive: FastHashSet<JsValue>,
+    /// The private key an error keeps its stack trace under: internal data,
+    /// read by `get Error.prototype.stack` of any realm.
+    pub(crate) error_stack_key: Atom,
     pub realm: Realm,
     pub(crate) current_realm: realm::RealmId,
     pub(crate) realms: Vec<Option<Realm>>,
     pub(crate) realm_globals: Vec<ObjId>,
     pub(crate) realm_global_lex: Vec<Option<GlobalLexTable>>,
+    pub(crate) realm_slots: realm::RealmSlots,
     pub(crate) fn_realms: FastHashMap<ObjId, realm::RealmId>,
+    /// Objects the embedder made immutable prototype exotic objects.
+    pub(crate) immutable_protos: FastHashSet<ObjId>,
+    /// The embedder's interface prototypes of secondary realms, by `(realm, primary-realm
+    /// prototype)`, and each one's primary-realm prototype.
+    pub(crate) host_protos: FastHashMap<(realm::RealmId, ObjId), ObjId>,
+    pub(crate) host_proto_bases: FastHashMap<ObjId, ObjId>,
+    /// Objects the embedder keeps extensible: `[[PreventExtensions]]` returns false.
+    pub(crate) always_extensible: FastHashSet<ObjId>,
     /// Pending `Atomics.waitAsync` waiters for this VM.
     pub(crate) atomic_waiters: Vec<crate::builtins::shared_buffer::PendingAsyncWaiter>,
     /// Whether `Atomics.wait` is allowed to block this agent (`[[CanBlock]]`).
     pub(crate) can_block: bool,
     /// Optional cancellation flag checked by blocking `Atomics.wait` loops.
     pub(crate) wait_cancel: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+    /// When the current entry from the host runs out of `JsBudget::max_run_time`.
+    pub(crate) run_deadline: Option<std::time::Instant>,
+    /// The limit behind the last `JsException::BudgetExceeded`.
+    pub(crate) budget_limit: Option<crate::error::BudgetLimit>,
     pub natives: Vec<NativeCallback>,
     pub host_classes: Vec<HostClassDef>,
     pub budget: JsBudget,
     /// Safepoints left in the current entry from the host.
     pub fuel: u64,
     pub stress_gc: bool,
+    pub(crate) gc_pauses: Option<Vec<std::time::Duration>>,
     pub has_proxies: bool,
+    /// Set when a Proxy is installed as an object's prototype.
+    pub has_proxy_proto: bool,
     pub has_deferred_ns: bool,
-    /// Set once any object has an index-keyed property that is an accessor
-    /// or not writable. Until then no prototype can intercept an element
+    /// Set when a non-writable index, accessor or indexed exotic prototype
+    /// has appeared. Until then no non-proxy prototype can intercept an element
     /// write, and the array fast paths skip their prototype-chain check.
     pub(crate) index_guards: bool,
+    /// The last realm whose standard array prototype chain was checked for indexed writes.
+    pub(crate) array_proto_writes: Option<(realm::RealmId, bool)>,
     pub proxy_depth: usize,
     pub native_depth: usize,
+    /// A job queue drain is running (HTML's "performing a microtask checkpoint").
+    pub(crate) draining_jobs: bool,
     /// Where the native stack stood at the host's entry.
     pub(crate) native_stack_base: usize,
     /// `new.target` of the running native constructor call.
     pub native_new_target: JsValue,
+    /// Caller's active realm immediately before entering the running `NativeFn`.
+    /// Preserved across the realm switch in `call_value` so cross-realm Proxy traps
+    /// and host callbacks can identify the calling realm.
+    pub native_caller_realm: Option<realm::RealmId>,
     /// The typed array whose next `length_of` is its [[ArrayLength]]: set
     /// by a `%TypedArray%.prototype` method that runs `Array.prototype`'s.
     pub typed_length_once: Option<ObjId>,
     pub last_exception: JsValue,
+    /// Called once when a deferred compile creates children for the host to tag.
+    pub lazy_children_hook: Option<fn(&mut JsContext<'_>, FuncId)>,
     pub compile_strings_hook: Option<CompileStringsHook>,
     pub clock_hook: Option<ClockHook>,
     pub(crate) safari_compat: bool,
+    pub(crate) default_locale: &'static str,
     pub(crate) timezone_iana: Option<crate::builtins::intl::tz_rules::TzRecord>,
     pub timezone_offset_east_minutes: i32,
     pub console_hook: Option<ConsoleHook>,
@@ -329,6 +408,7 @@ impl DerefMut for JsContext<'_> {
 }
 
 impl Vm {
+    #[inline]
     pub fn jit_backend(&self) -> Option<&std::sync::Arc<dyn crate::jit::JsJitBackend>> {
         self.jit_backend.as_ref()
     }
@@ -339,14 +419,22 @@ impl Vm {
     pub fn native_stack_remaining(&self) -> usize {
         let marker = 0u8;
         let used = self.native_stack_base.saturating_sub(std::hint::black_box(&marker) as *const u8 as usize);
-        MAX_NATIVE_STACK_BYTES.saturating_sub(used)
+        let limit = if self.budget.max_native_stack_bytes == 0 { MAX_NATIVE_STACK_BYTES } else { self.budget.max_native_stack_bytes };
+        limit.saturating_sub(used)
+    }
+
+    #[inline]
+    fn stay_in_window(&mut self, id: FuncId) -> bool {
+        let Some(backend) = self.jit_backend.as_deref() else { return true };
+        self.heap.jit_meta.get_mut(id.0 as usize).is_some_and(|meta| meta.warming(backend, self.heap.gc_runs))
     }
 
     pub(crate) fn hot_function(
         &mut self, id: FuncId, code: &Rc<FunctionBytecode>,
     ) -> Option<std::sync::Arc<dyn crate::jit::JsJitFunc>> {
         let backend = self.jit_backend.as_deref()?;
-        self.heap.hot_function(id, code, backend, self.budget.max_heap_bytes)
+        let base = self.frames.last()?.base as usize;
+        self.heap.hot_function(id, code, backend, self.budget.max_heap_bytes, &self.stack[base..])
     }
 
     pub fn jit_table_bytes(&self) -> usize {
@@ -357,8 +445,12 @@ impl Vm {
         if matches!((&self.jit_backend, &backend), (Some(a), Some(b)) if std::sync::Arc::ptr_eq(a, b)) {
             return;
         }
+        self.invalidate_jit_bindings();
         self.heap.clear_jit_slots();
         self.jit_backend = backend;
+        for frame in &mut self.frames {
+            frame.native_retired = true;
+        }
     }
 
     pub fn freeze_object(&mut self, obj: ObjId) { crate::builtins::object::lock(self, obj, true); }
@@ -388,8 +480,7 @@ impl Vm {
         regexp_match_shape: ShapeId,
         typeof_names: [JsValue; 8],
     ) -> (ObjId, Realm) {
-        let array_proto_data =
-            heap.alloc_array_data(crate::object::ArrayData { elements: Vec::new(), len: 0, length_writable: true });
+        let (array_proto_data, _) = heap.alloc_array_data(Vec::new(), 0);
         let mut alloc = |proto: Option<ObjId>, kind: ObjectKind| {
             if let Some(p) = proto {
                 heap.obj_mut(p).shape_flags |= crate::object_slots::OBJ_FLAG_IS_PROTO;
@@ -424,8 +515,14 @@ impl Vm {
         let string_iter_proto = alloc(Some(iterator_proto), ObjectKind::Ordinary);
         let collection_protos = std::array::from_fn(|_| alloc(Some(object_proto), ObjectKind::Ordinary));
         let collection_iter_protos = std::array::from_fn(|_| alloc(Some(iterator_proto), ObjectKind::Ordinary));
-        heap.obj_mut(array_proto).shape_flags |= crate::object_slots::OBJ_FLAG_IS_PROTO;
+        // Caches hold what these lend to arrays and primitives before an object inherits from them.
+        for proto in [array_proto, string_proto, number_proto, boolean_proto, symbol_proto, bigint_proto] {
+            heap.obj_mut(proto).shape_flags |= crate::object_slots::OBJ_FLAG_IS_PROTO;
+        }
         let realm = Realm {
+            builtin_natives: 0..0,
+            math_native_start: usize::MAX,
+            call_natives: [NativeFnId(u32::MAX); 2],
             regexp_last: None,
             regexp_legacy_valid: true,
             typed_species: function_proto,
@@ -433,11 +530,12 @@ impl Vm {
             weak_protos: [object_proto; 2],
             registry_cleanup_fn: function_proto,
             iterator_intrinsics: [object_proto; 3],
-            error_stack_key: Atom::EMPTY,
+            global_this: None,
+            error_ctor: function_proto,
             intl_protos: [object_proto; 12],
             intl_ctors: [function_proto; 2],
             intl_fallback_symbol: Atom::EMPTY,
-            temporal_protos: [object_proto; 8],
+            temporal_protos: [object_proto; crate::builtins::temporal::TYPE_COUNT],
             intl_bound: [function_proto; 3],
             async_steps: [function_proto; 2],
             disposable_protos: [object_proto; 2],
@@ -447,7 +545,7 @@ impl Vm {
             async_gen_proto: object_proto,
             async_iterator_proto: object_proto,
             async_from_sync_proto: object_proto,
-            regexp_proto, regexp_iter_proto, regexp_ctor: function_proto, regexp_exec: function_proto,
+            regexp_proto, regexp_iter_proto, regexp_ctor: function_proto, regexp_exec: function_proto, regexp_exec_callback: None,
             promise_proto: object_proto,
             promise_ctor: function_proto,
             capability_executor: function_proto,
@@ -506,7 +604,7 @@ impl Vm {
 
     pub(crate) fn new_cold(budget: JsBudget) -> Vm {
         let mut heap = GcHeap::new();
-        let (empty_str, ascii_chars, small_int_strs) = crate::js_string::init_string_caches(&mut heap);
+        let strings = crate::js_string::init_string_caches(&mut heap);
         let readonly = PropFlags(PropFlags::CONFIGURABLE);
         let fn_shape = heap.shapes.add(ShapeTable::ROOT, Atom::LENGTH, readonly);
         let fn_shape = heap.shapes.add(fn_shape, Atom::NAME, readonly);
@@ -519,16 +617,35 @@ impl Vm {
         let typeof_names = TYPEOF_NAMES.map(|s| JsValue::from_str_id(heap.alloc_string(Rc::from(s))));
         let (global, realm) =
             Self::alloc_realm_shell(&mut heap, fn_shape, ctor_shape, ctor_proto_shape, regexp_shape, regexp_match_shape, typeof_names);
-        let fuel = budget.ops_remaining;
-        let mut atoms = AtomTable::new();
+        let mut vm = Self::from_realm(heap, AtomTable::new(), global, realm, strings, budget);
+        crate::builtins::install(&mut vm);
+        vm.note_call_natives();
+        vm.charge_atoms();
+        // What the built-ins install is live: no garbage for a boundary to find.
+        vm.heap.live_after_gc = vm.heap.allocated_bytes;
+        vm.heap.update_gc_threshold(budget.max_heap_bytes);
+        vm
+    }
+
+    /// Fresh execution state for both a cold realm and a pristine snapshot.
+    #[inline]
+    fn from_realm(
+        heap: GcHeap,
+        mut atoms: AtomTable,
+        global: ObjId,
+        realm: Realm,
+        (empty_str, ascii_chars, small_int_strs): (StrId, [StrId; 128], [StrId; 256]),
+        budget: JsBudget,
+    ) -> Self {
+        // Interrupts are shared within a runtime, never with the template.
         atoms.safepoint_threshold = heap.safepoint_threshold.clone();
-        let mut vm = Vm {
+        Self {
+            jit_rebind_seq: 0,
             jit_backend: None,
             heap, atoms,
             charged_atom_bytes: 0,
-            stack: Vec::with_capacity(1024),
+            stack: Stack::default(),
             frames: Vec::new(),
-            try_stack: Vec::new(),
             saved_args: Vec::new(),
             open_upvalues: Vec::new(),
             global,
@@ -536,38 +653,53 @@ impl Vm {
             template_cache: FastHashMap::default(),
             global_lex: GlobalLexTable::new(),
             proto_epoch: 1,
-            global_lex_epoch: 1,
+            global_epoch: 1,
             mega_cache: crate::ic::MegaCache::new(),
             temp_roots: Vec::new(),
             kept_alive: FastHashSet::default(),
+            error_stack_key: Atom::EMPTY,
             realm,
             current_realm: realm::RealmId(0),
             realms: Vec::new(),
             realm_globals: Vec::new(),
             realm_global_lex: Vec::new(),
+            realm_slots: Default::default(),
             fn_realms: FastHashMap::default(),
+            immutable_protos: FastHashSet::default(),
+            host_protos: FastHashMap::default(),
+            host_proto_bases: FastHashMap::default(),
+            always_extensible: FastHashSet::default(),
             atomic_waiters: Vec::new(),
             can_block: false,
             wait_cancel: None,
+            run_deadline: None,
+            budget_limit: None,
             natives: Vec::new(),
             host_classes: Vec::new(),
             budget,
-            fuel,
+            fuel: budget.ops_remaining,
             stress_gc: false,
+            gc_pauses: None,
             has_proxies: false,
+            has_proxy_proto: false,
             has_deferred_ns: false,
             index_guards: false,
+            array_proto_writes: None,
             modules: Vec::new(), module_hooks: None, typed_import_hook: None, deferred_import_hook: None, source_import_hook: None, attributed_import_hook: None, module_eval_cb: None, async_eval_seq: 0,
-            unhandled_rejections: Vec::new(), handled_rejections: Vec::new(),
+            unhandled_rejections: Vec::new(), handled_rejections: Vec::new(), stale_rejections: 0,
             proxy_depth: 0,
             native_depth: 0,
+            draining_jobs: false,
             native_stack_base: 0,
             native_new_target: JsValue::UNDEFINED,
+            native_caller_realm: None,
             typed_length_once: None,
             last_exception: JsValue::UNDEFINED,
+            lazy_children_hook: None,
             compile_strings_hook: None,
             clock_hook: None,
             timezone_offset_east_minutes: 0,
+            default_locale: "en-US",
             timezone_iana: None,
             safari_compat: false,
             console_hook: None,
@@ -580,27 +712,21 @@ impl Vm {
             json_no_tojson_epoch: 0,
             json_no_tojson_realm: realm::RealmId(0),
             regexp_scratch: Default::default(),
-        };
-        crate::builtins::install(&mut vm);
-        vm.charge_atoms();
-        // What the built-ins install is live: no garbage for a boundary to find.
-        vm.heap.live_after_gc = vm.heap.allocated_bytes;
-        vm.heap.update_gc_threshold(budget.max_heap_bytes);
-        vm
+        }
     }
 
     /// Lazily verifies once per `proto_epoch` that neither `Object.prototype`
-    /// nor `Array.prototype` has a `toJSON` property and no proxies exist.
+    /// nor `Array.prototype` has a `toJSON` property and no prototype is a Proxy.
     #[inline]
     pub(crate) fn json_fast_protos_clean(&mut self) -> bool {
-        if self.has_proxies || self.has_deferred_ns {
+        if self.has_proxy_proto || self.has_deferred_ns {
             return false;
         }
         if self.json_no_tojson_epoch == self.proto_epoch && self.json_no_tojson_realm == self.current_realm {
             return true;
         }
-        self.heap.obj_mut(self.realm.object_proto).shape_flags |= crate::object_slots::OBJ_FLAG_IS_PROTO;
-        self.heap.obj_mut(self.realm.array_proto).shape_flags |= crate::object_slots::OBJ_FLAG_IS_PROTO;
+        self.mark_proto(self.realm.object_proto);
+        self.mark_proto(self.realm.array_proto);
         let clean = !self.has_property(self.realm.object_proto, Atom::TO_JSON)
             && !self.has_property(self.realm.array_proto, Atom::TO_JSON);
         if clean {
@@ -610,14 +736,39 @@ impl Vm {
         clean
     }
 
+    /// A nested JS activation or an epoch change invalidates cached native
+    /// bindings even if all backing allocations happen to stay in place.
     #[inline]
-    pub fn bump_proto_epoch(&mut self) {
-        self.proto_epoch = self.proto_epoch.wrapping_add(1);
+    pub(crate) fn invalidate_jit_bindings(&mut self) {
+        self.jit_rebind_seq = self.jit_rebind_seq.wrapping_add(1);
     }
 
     #[inline]
+    pub fn jit_rebind_seq(&self) -> u64 { self.jit_rebind_seq }
+
+    #[inline]
+    pub fn bump_proto_epoch(&mut self) {
+        self.invalidate_jit_bindings();
+        self.proto_epoch = self.proto_epoch.wrapping_add(1);
+        self.array_proto_writes = None;
+    }
+
+    /// For a host that replaced `global` or `global_lex`.
+    #[inline]
     pub fn bump_global_lex_epoch(&mut self) {
-        self.global_lex_epoch = self.global_lex_epoch.wrapping_add(1);
+        self.invalidate_jit_bindings();
+        self.global_epoch = self.global_epoch.wrapping_add(1);
+    }
+
+    /// Properties of `id` went or changed their attributes, or its kind changed: what was
+    /// cached of them expires. A new property needs this only on a prototype.
+    pub(crate) fn slots_changed(&mut self, id: ObjId) {
+        if self.heap.obj(id).is_proto() {
+            self.bump_proto_epoch();
+        }
+        if id == self.global {
+            self.bump_global_lex_epoch();
+        }
     }
 
     fn safepoint_needed(&self) -> bool {
@@ -625,7 +776,8 @@ impl Vm {
     }
 
     // Embedders can also set the public stress or GC request directly.
-    fn arm_pending_safepoint(&self) {
+    #[inline]
+    pub(crate) fn arm_pending_safepoint(&self) {
         // New atoms arm the shared cell in alloc_slot. These two fields are also
         // writable by embedders, so sample them together at the native boundary.
         if self.stress_gc | self.heap.gc_needed { self.heap.safepoint_threshold.set(u32::MAX); }
@@ -648,20 +800,27 @@ impl Vm {
         self.charged_atom_bytes = bytes;
     }
 
+    fn rest_args(&mut self, skip: usize) -> JsValue {
+        let args = self.frame_args(self.frames.last().expect("frame")).get(skip..).unwrap_or(&[]).to_vec();
+        JsValue::from_obj(self.new_array(args))
+    }
+
     #[inline]
     pub(crate) fn frame_args(&self, frame: &CallFrame) -> &[JsValue] {
-        if frame.args_start == u32::MAX {
-            &[]
-        } else {
+        if frame.args_start != u32::MAX {
             let s = frame.args_start as usize;
             &self.saved_args[s..s + frame.args_len as usize]
+        } else if frame.args_len > 0 {
+            let b = frame.base as usize;
+            &self.stack[b..b + frame.args_len as usize]
+        } else {
+            &[]
         }
     }
 
     /// A native function object named `name`.
     pub fn new_native_fn(&mut self, name: &str, length: u16, f: NativeCallback, is_ctor: bool) -> ObjId {
-        let id = NativeFnId(self.natives.len() as u32);
-        self.natives.push(f);
+        let id = self.register_native(f);
         let atom = self.atoms.intern(name);
         let obj = self.alloc_object(
             Some(self.realm.function_proto),
@@ -673,15 +832,57 @@ impl Vm {
         obj
     }
 
+    /// Clones a `NativeFn` object into the currently active realm so its
+    /// `[[Prototype]]` is this realm's `Function.prototype` and its `fn_realms`
+    /// entry belongs to this realm.
+    pub fn clone_native_fn_in_current_realm(&mut self, src: ObjId) -> Option<ObjId> {
+        let ObjectKind::NativeFn { func, name, length, is_ctor } = self.heap.obj(src).kind else {
+            return None;
+        };
+        let obj = self.alloc_object(
+            Some(self.realm.function_proto),
+            ObjectKind::NativeFn { func, name, length, is_ctor },
+        );
+        let name_str = self.atoms.to_rc(name);
+        let name_val = self.new_string(&name_str);
+        let fn_shape = self.realm.fn_shape;
+        self.heap.obj_mut(obj).init_inline_2(fn_shape, JsValue::from_i32(length as i32), name_val);
+        Some(obj)
+    }
+
+    /// Exposes or hides `SharedArrayBuffer` on the current realm's global object.
+    pub fn set_shared_array_buffer_exposed(&mut self, enabled: bool) {
+        let key = self.atoms.intern("SharedArrayBuffer");
+        if enabled {
+            let ctor = self.realm.shared_buffer_ctor;
+            self.define_value(self.global, key, JsValue::from_obj(ctor), PropFlags::HIDDEN);
+        } else {
+            self.delete_own(self.global, key);
+        }
+    }
+
+    /// Copies the `argc` arguments at `base` aside: a frame's `args_start` and `args_len`.
+    #[inline]
+    fn save_args(&mut self, base: usize, argc: usize) -> (u32, u32) {
+        let start = self.saved_args.len() as u32;
+        self.saved_args.extend_from_slice(&self.stack.slots()[base..base + argc]);
+        (start, argc as u32)
+    }
+
     /// The upvalue aliasing stack slot `index`, shared by every closure that
     /// captures it.
     fn capture_upvalue(&mut self, index: usize) -> UpvalueId {
         let mut at = self.open_upvalues.len();
-        while at > 0 && self.open_upvalues[at - 1].0 >= index {
-            if self.open_upvalues[at - 1].0 == index {
-                return self.open_upvalues[at - 1].1;
+        if let Some(&(last, id)) = self.open_upvalues.last() {
+            if last == index { return id; }
+            // Bundle wrappers repeatedly capture their first few bindings
+            // after thousands of later locals have been captured.
+            if last > index {
+                match self.open_upvalues[..at - 1].binary_search_by_key(&index, |&(slot, _)| slot) {
+                    Ok(i) => return self.open_upvalues[i].1,
+                    Err(i) => at = i,
+                }
             }
-            at -= 1;
         }
         let id = self.heap.alloc_upvalue(Upvalue::Open(index));
         self.open_upvalues.insert(at, (index, id));
@@ -701,9 +902,21 @@ impl Vm {
         }
     }
 
+    #[inline(always)]
     fn upvalue_id(&self, index: u16) -> UpvalueId {
         let frame = self.frames.last().expect("frame");
-        self.heap.closure_data(frame.closure).expect("frame closure captured upvalues").upvalues[index as usize]
+        self.heap.capture_cells(frame.closure)[index as usize]
+    }
+
+    /// Hands `v` to the innermost frame in the register its pending call
+    /// (or suspension) result goes to. The registers above the finished
+    /// call come back cleared.
+    pub(crate) fn deliver(&mut self, v: JsValue) {
+        let f = self.frames.last().expect("frame");
+        let base = f.base as usize;
+        let at = base + f.ret_reg as usize;
+        self.stack.resize(base + f.frame_size as usize, JsValue::UNDEFINED);
+        self.stack[at] = v;
     }
 
     /// Emits one line of `console` output.
@@ -718,13 +931,9 @@ impl Vm {
     /// crossed the host boundary).
     pub(crate) fn reset_to(&mut self, frames: usize, stack: usize) {
         if frames == 0 {
-            self.try_stack.clear();
             self.saved_args.clear();
-        } else if let Some(first_dropped) = self.frames.get(frames) {
-            self.try_stack.truncate(first_dropped.try_base as usize);
-            if let Some(first_args) = self.frames[frames..].iter().find(|f| f.args_start != u32::MAX) {
-                self.saved_args.truncate(first_args.args_start as usize);
-            }
+        } else if let Some(first_args) = self.frames[frames.min(self.frames.len())..].iter().find(|f| f.args_start != u32::MAX) {
+            self.saved_args.truncate(first_args.args_start as usize);
         }
         self.frames.truncate(frames);
         self.close_upvalues(stack);
@@ -738,6 +947,7 @@ impl Vm {
 
 impl<'a> JsContext<'a> {
     /// Keeps `v` alive until the running native function returns.
+    #[inline]
     pub fn root(&mut self, v: JsValue) -> JsValue {
         self.vm.temp_roots.push(v);
         v
@@ -766,9 +976,21 @@ impl<'a> JsContext<'a> {
         self.vm.temp_roots.truncate(mark);
     }
 
+    /// Drop any temporary roots added by `f` when it returns, including on error.
+    /// The caller must root any returned live values before the next safepoint.
+    #[inline]
+    pub fn with_temp_roots<T>(&mut self, f: impl FnOnce(&mut Self) -> T) -> T {
+        let mark = self.root_mark();
+        let result = f(self);
+        self.root_reset(mark);
+        result
+    }
+
     /// A full garbage collection, here and now. Only at a safepoint: every
     /// live value must be on the VM stack, in a frame, or rooted.
     pub fn collect_garbage(&mut self) {
+        self.vm.invalidate_jit_bindings();
+        let started = crate::StatsTimer::start();
         let Vm {
             modules, module_eval_cb,
             microtasks, unhandled_rejections, handled_rejections,
@@ -784,10 +1006,15 @@ impl<'a> JsContext<'a> {
             mega_cache,
             temp_roots,
             kept_alive,
+            error_stack_key,
             realm,
             realms,
             realm_globals,
             realm_global_lex,
+            realm_slots,
+            fn_realms,
+            host_protos,
+            native_depth,
             atomic_waiters,
             native_new_target,
             last_exception,
@@ -796,12 +1023,14 @@ impl<'a> JsContext<'a> {
             small_int_strs,
             ..
         } = &mut *self.vm;
+        stack.wipe();
         let mut roots = |t: &mut crate::gc::GcTracer<'_>| {
             t.mark_str(*empty_str);
             for &s in ascii_chars.iter() { t.mark_str(s); }
             for &s in small_int_strs.iter() { t.mark_str(s); }
             for module in modules.iter() { module.trace(t); }
             if let Some(cb) = *module_eval_cb { t.mark_obj(cb); }
+            t.mark_atom(*error_stack_key);
             for job in microtasks.iter() {
                 job.trace(t);
             }
@@ -812,11 +1041,8 @@ impl<'a> JsContext<'a> {
             for v in stack.iter().chain(saved_args.iter()).chain(temp_roots.iter()).chain(kept_alive.iter()) {
                 t.mark_value(*v);
             }
-            if let Some(last) = &realm.regexp_last {
-                t.mark_str(last.input);
-                t.mark_str(last.text);
-            }
             for f in frames.iter() {
+                if f.caller_realm.0 != 0 { t.mark_realm(f.caller_realm); }
                 match f.kind {
                     FrameKind::Normal => {}
                     FrameKind::Generator(o) | FrameKind::AsyncGenerator(o) | FrameKind::Async { promise: o, .. } => {
@@ -825,27 +1051,26 @@ impl<'a> JsContext<'a> {
                 }
                 t.mark_func(f.func);
                 t.mark_obj(f.closure);
-                t.mark_value(f.this_val);
                 t.mark_value(f.new_target);
             }
             for (_, id) in open_upvalues.iter() {
                 t.mark_upvalue(*id);
             }
             t.mark_obj(*global);
-            for &g in realm_globals.iter() {
-                t.mark_obj(g);
-            }
             global_lex.trace(t);
-            for lex in realm_global_lex.iter().flatten() {
-                lex.trace(t);
-            }
             realm::mark_realm_roots(t, realm);
-            for r in realms.iter().flatten() {
-                if let Some(last) = &r.regexp_last {
-                    t.mark_str(last.input);
-                    t.mark_str(last.text);
+            for (i, r) in realms.iter().enumerate() {
+                // A host can temporarily replace the active realm's global.
+                if realm_globals[i] == ObjId::NONE { continue; }
+                // Native callers can hold a saved realm on the Rust stack.
+                if r.is_some() && *native_depth == 0 && realm_slots.detached.contains(&RealmId(i as u16)) {
+                    continue;
                 }
-                realm::mark_realm_roots(t, r);
+                t.mark_obj(realm_globals[i]);
+                if let Some(r) = r {
+                    realm_global_lex[i].as_ref().unwrap().trace(t);
+                    realm::mark_realm_roots(t, r);
+                }
             }
             for w in atomic_waiters.iter() {
                 t.mark_obj(w.buffer);
@@ -858,12 +1083,30 @@ impl<'a> JsContext<'a> {
             Some(h) => Some(&mut **h),
             None => None,
         };
-        heap.collect(atoms, template_cache, mega_cache, &mut roots, host);
+        if realm_slots.detached.is_empty() {
+            heap.collect(atoms, template_cache, mega_cache, &mut roots, host);
+        } else {
+            let mut detached = |t: &mut crate::gc::GcTracer<'_>| {
+                realm_slots.trace_detached(t, realms, realm_globals, realm_global_lex, fn_realms, host_protos);
+            };
+            heap.collect_with_ephemerons(atoms, template_cache, mega_cache, &mut roots, &mut detached, host);
+            self.vm.recycle_detached_realms();
+        }
+        self.vm.jit_mark_retired();
         if !self.vm.fn_realms.is_empty() {
             let heap = &self.vm.heap;
             self.vm.fn_realms.retain(|id, _| heap.is_live_obj(*id));
         }
+        if !self.vm.immutable_protos.is_empty() {
+            let heap = &self.vm.heap;
+            self.vm.immutable_protos.retain(|id| heap.is_live_obj(*id));
+        }
+        if !self.vm.always_extensible.is_empty() {
+            let heap = &self.vm.heap;
+            self.vm.always_extensible.retain(|id| heap.is_live_obj(*id));
+        }
         self.vm.heap.allocated_bytes += self.vm.microtasks.iter().map(|j| j.bytes()).sum::<usize>();
+        self.vm.heap.allocated_bytes += self.vm.modules.len() * std::mem::size_of::<crate::module::ModuleRecord>();
         // One cleanup job per registry with dead cells; a queued job stands.
         let pending = std::mem::take(&mut self.vm.heap.pending_registries);
         if !pending.is_empty() {
@@ -879,6 +1122,11 @@ impl<'a> JsContext<'a> {
         // not new allocation for the next boundary check (`gc_pacing.rs`).
         self.vm.heap.live_after_gc = self.vm.heap.allocated_bytes;
         self.vm.heap.update_gc_threshold(self.vm.budget.max_heap_bytes);
+        let elapsed = started.elapsed();
+        self.vm.heap.parse_stats.gc_ns += elapsed.as_nanos() as u64;
+        if let Some(pauses) = &mut self.vm.gc_pauses {
+            pauses.push(elapsed);
+        }
     }
 
     #[cold]
@@ -888,16 +1136,31 @@ impl<'a> JsContext<'a> {
         Ok(())
     }
 
-    /// The fuel and collection check of `Op::CheckFuel`.
+    /// The fuel and collection check at a function entry or loop back-edge.
     pub(crate) fn safepoint(&mut self) -> JsResult<()> {
         self.vm.charge_atoms();
-        let aborted = self.vm.fuel & SAFEPOINT_POLL_MASK == 0 && self.vm.wait_cancel.as_ref().is_some_and(|f| f.load(std::sync::atomic::Ordering::Relaxed));
-        if self.vm.fuel == 0 || aborted { self.vm.fuel = 0; return Err(JsException::BudgetExceeded); }
-        self.vm.fuel -= 1;
-        if self.vm.stress_gc || self.vm.heap.gc_needed {
+        use crate::error::BudgetLimit;
+        let vm = &mut *self.vm;
+        let limit = if vm.fuel == 0 {
+            Some(BudgetLimit::Operations)
+        } else if vm.fuel & SAFEPOINT_POLL_MASK != 0 {
+            None
+        } else if vm.wait_cancel.as_ref().is_some_and(|f| f.load(std::sync::atomic::Ordering::Relaxed)) {
+            Some(BudgetLimit::Stopped)
+        } else if vm.run_deadline.is_some_and(|deadline| std::time::Instant::now() >= deadline) {
+            Some(BudgetLimit::RunTime)
+        } else {
+            None
+        };
+        if let Some(limit) = limit {
+            vm.fuel = 0;
+            return Err(vm.budget_exceeded(limit));
+        }
+        vm.fuel -= 1;
+        if vm.stress_gc || vm.heap.gc_needed {
             self.collect_garbage();
             if self.vm.heap.total_allocated_bytes() > self.vm.budget.max_heap_bytes {
-                return Err(JsException::BudgetExceeded);
+                return Err(self.vm.budget_exceeded(BudgetLimit::Heap));
             }
         }
         Ok(())
@@ -942,9 +1205,15 @@ mod call;
 mod dynamic;
 mod numeric;
 mod dispose;
+pub(crate) mod ctor_cache;
+mod dense;
 mod exec;
+pub(crate) use dense::DenseLoop;
+pub(crate) use exec::{fast_arith, int_operands};
 mod exec_cold;
 mod ic_ops;
 pub(crate) mod ops;
 pub(crate) mod realm;
 pub mod snapshot;
+mod stack;
+pub use stack::Stack;

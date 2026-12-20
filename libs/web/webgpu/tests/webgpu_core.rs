@@ -147,7 +147,29 @@ fn webgpu_adapter_device_privacy_and_limits() {
         }
         const adapter = await navigator.gpu.requestAdapter({ powerPreference: "high-performance" });
         if (!adapter) throw new Error("adapter is null");
-        if (adapter.isFallbackAdapter !== false) throw new Error("isFallbackAdapter must be false");
+        const language = navigator.gpu.wgslLanguageFeatures;
+        if (language !== navigator.gpu.wgslLanguageFeatures || !(language instanceof WGSLLanguageFeatures)
+            || [...language].join() !== "readonly_and_readwrite_storage_textures,packed_4x8_integer_dot_product,"
+                + "unrestricted_pointer_parameters,pointer_composite_access,uniform_buffer_standard_layout,texture_and_sampler_let,"
+                + "swizzle_assignment,linear_indexing,fragment_depth,unrestricted_aliasing" || language.size !== 10) {
+            throw new Error("WGSL feature set mismatch");
+        }
+        let wrongBrand = false;
+        try { language.has.call(adapter.features, "fragment_depth"); }
+        catch (e) { wrongBrand = e instanceof TypeError; }
+        if (!wrongBrand) throw new Error("language and adapter feature sets must have different brands");
+        for (const features of [language, adapter.features]) {
+            let count = 0;
+            features.forEach((v, k, obj) => {
+                if (obj !== features || "add" in obj || k !== v || !obj.has(k)) throw new Error("bad feature callback");
+                ++count;
+            });
+            if (count !== features.size) throw new Error("missing features");
+        }
+        if (adapter.info.isFallbackAdapter !== false) throw new Error("isFallbackAdapter must be false");
+        for (const gone of ["isFallbackAdapter", "requestAdapterInfo"]) {
+            if (gone in adapter) throw new Error(gone + " is not a GPUAdapter member");
+        }
 
         // Privacy-sanitized GPUAdapterInfo
         const info = adapter.info;
@@ -155,13 +177,12 @@ fn webgpu_adapter_device_privacy_and_limits() {
             || info.description !== "Makepad 3D Engine") {
             throw new Error("unsanitized adapter info: " + JSON.stringify(info));
         }
-        const infoAsync = await adapter.requestAdapterInfo();
-        if (infoAsync.vendor !== "makepad") throw new Error("requestAdapterInfo mismatch");
 
         // Features: Set-like and NEVER timestamp-query
         if (adapter.features.has("timestamp-query")) throw new Error("timestamp-query must NEVER be exposed");
         if (!adapter.features.has("depth32float-stencil8")) throw new Error("missing depth32float-stencil8");
         if (!adapter.features.has("float32-filterable")) throw new Error("missing float32-filterable");
+        if (!adapter.features.has("indirect-first-instance")) throw new Error("missing indirect-first-instance");
         const featArr = [...adapter.features];
         if (featArr.length !== adapter.features.size || featArr.includes("timestamp-query")) {
             throw new Error("features iteration mismatch");
@@ -193,12 +214,13 @@ fn webgpu_adapter_device_privacy_and_limits() {
             requiredLimits: { maxTextureDimension2D: 2048 },
         });
         if (device.label !== "main-device") throw new Error("label mismatch");
-        if (!device.features.has("depth32float-stencil8") || device.features.size !== 1) {
+        if ([...device.features].join() !== "core-features-and-limits,depth32float-stencil8") {
             throw new Error("device.features mismatch");
         }
-        if (device.limits.maxTextureDimension2D !== 2048) throw new Error("required limit not applied");
+        // A required limit worse than the spec default leaves the default (WebGPU requestDevice).
+        if (device.limits.maxTextureDimension2D !== 8192) throw new Error("required limit below default not clamped");
         if (device.limits.maxBufferSize !== 256 * 1024 * 1024) throw new Error("bucketed maxBufferSize mismatch");
-        if (device.limits.maxColorAttachments !== 4) throw new Error("bucketed maxColorAttachments mismatch");
+        if (device.limits.maxColorAttachments !== 8) throw new Error("bucketed maxColorAttachments mismatch");
         if (device.limits.maxComputeWorkgroupSizeX !== 256) throw new Error("workgroup X mismatch");
         if (device.limits.maxComputeWorkgroupsPerDimension !== 65535) throw new Error("workgroups dim mismatch");
 
@@ -207,15 +229,15 @@ fn webgpu_adapter_device_privacy_and_limits() {
         for (const k in adapter.limits) { limitKeys++; }
         if (limitKeys < 30) throw new Error("expected >=30 enumerable limits, got " + limitKeys);
 
-        // Occlusion query set succeeds; timestamp query set records validation error
+        // Occlusion query set succeeds; a timestamp query set without timestamp-query throws a
+        // TypeError (WebGPU createQuerySet: a query type the device lacks the feature for).
         const oq = device.createQuerySet({ type: "occlusion", count: 8 });
         if (oq.type !== "occlusion" || oq.count !== 8) throw new Error("occlusion querySet mismatch");
         oq.destroy();
 
-        device.pushErrorScope("validation");
-        device.createQuerySet({ type: "timestamp", count: 2 });
-        const tsErr = await device.popErrorScope();
-        if (!(tsErr instanceof GPUValidationError)) throw new Error("expected GPUValidationError for timestamp querySet");
+        let tsThrew = null;
+        try { device.createQuerySet({ type: "timestamp", count: 2 }); } catch (e) { tsThrew = e.name; }
+        if (tsThrew !== "TypeError") throw new Error("timestamp querySet must throw TypeError, got " + tsThrew);
 
         return "ok:" + adapter.limits.maxTextureDimension2D + ":" + device.limits.maxBufferSize;
         "#,
@@ -250,6 +272,15 @@ fn webgpu_buffer_map_async_and_detach_on_unmap() {
         const ab = writeBuf.getMappedRange(0, 16);
         if (ab.byteLength !== 16) throw new Error("expected 16-byte ArrayBuffer");
 
+        function checkMapping(buffer) {
+            for (const method of ["transfer", "transferToFixedLength"]) {
+                let refused = false;
+                try { buffer[method](); } catch (e) { refused = e instanceof TypeError; }
+                if (!refused || buffer.byteLength !== 16) throw new Error("mapping transferable via " + method);
+            }
+        }
+        checkMapping(ab);
+
         // Overlapping getMappedRange must throw OperationError
         let overlapThrew = false;
         try { writeBuf.getMappedRange(8, 8); } catch (e) { overlapThrew = (e.name === "OperationError"); }
@@ -281,12 +312,22 @@ fn webgpu_buffer_map_async_and_detach_on_unmap() {
         if (readBuf.mapState !== "mapped") throw new Error("expected mapped mapState after await");
 
         const readAb = readBuf.getMappedRange();
+        checkMapping(readAb);
         const out = new Float32Array(readAb);
         if (out[0] !== 1.5 || out[1] !== -2.25 || out[2] !== 3.75 || out[3] !== 42.0) {
             throw new Error("readback mismatch: " + Array.from(out).join(","));
         }
         readBuf.unmap();
         if (readAb.byteLength !== 0) throw new Error("read ArrayBuffer not detached on unmap");
+
+        await readBuf.mapAsync(GPUMapMode.READ);
+        const destroyed = new Uint8Array(readBuf.getMappedRange());
+        readBuf.destroy();
+        if (destroyed.byteLength !== 0) throw new Error("buffer destroy left view attached");
+        await writeBuf.mapAsync(GPUMapMode.WRITE);
+        const lost = writeBuf.getMappedRange();
+        device.destroy();
+        if (lost.byteLength !== 0) throw new Error("device destroy left range attached");
 
         return "detached-ok";
         "#,
@@ -315,6 +356,7 @@ fn webgpu_auto_layout_and_bind_groups() {
                 name: "vs_main".into(),
                 stage: GpuShaderStage::VERTEX,
                 workgroup_size: [1, 1, 1],
+                workgroup_storage_size: 0,
                 bind_groups: vec![(
                     0,
                     vec![GpuBindGroupLayoutEntry {
@@ -325,11 +367,13 @@ fn webgpu_auto_layout_and_bind_groups() {
                 )],
                 vertex_locations: vec![0],
                 color_outputs: vec![],
+                sampled_pairs: vec![],
             },
             WgslEntryPointInfo {
                 name: "fs_main".into(),
                 stage: GpuShaderStage::FRAGMENT,
                 workgroup_size: [1, 1, 1],
+                workgroup_storage_size: 0,
                 bind_groups: vec![(
                     0,
                     vec![
@@ -365,10 +409,12 @@ fn webgpu_auto_layout_and_bind_groups() {
                 )],
                 vertex_locations: vec![],
                 color_outputs: vec![0],
+                sampled_pairs: vec![],
             },
         ],
         overrides: vec![],
         messages: vec![],
+        enables_f16: false,
     }));
 
     let (mut rt, mut host) = setup_realm(backend.clone(), true);
@@ -590,6 +636,8 @@ fn webgpu_render_and_compute_encoder_recording() {
         // Record a RenderBundle too
         const bundleEnc = device.createRenderBundleEncoder({ colorFormats: ["rgba8unorm"] });
         bundleEnc.setPipeline(rsPipe);
+        bundleEnc.setBindGroup(0, rsBg, [0]);
+        bundleEnc.setVertexBuffer(0, vbo, 0, 36);
         bundleEnc.draw(3, 1, 0, 0);
         const bundle = bundleEnc.finish({ label: "static-bundle" });
 
@@ -678,8 +726,11 @@ fn webgpu_render_and_compute_encoder_recording() {
             );
             // Replayed bundle commands
             assert!(matches!(commands[9], GpuRenderPassCmd::SetPipeline(_)));
+            assert!(matches!(commands[10], GpuRenderPassCmd::SetVertexBuffer { slot: 0, offset: 0, size: Some(36), .. }));
+            assert!(matches!(&commands[11], GpuRenderPassCmd::SetBindings(bs)
+                if matches!(bs.as_slice(), [GpuResourceBinding::UniformBuffer { group: 0, binding: 0, offset: 0, .. }])));
             assert_eq!(
-                commands[10],
+                commands[12],
                 GpuRenderPassCmd::Draw { vertex_count: 3, instance_count: 1, first_vertex: 0, first_instance: 0 }
             );
         }
@@ -851,16 +902,21 @@ fn webgpu_dynamic_offsets_and_attachment_views_validated() {
             const err = await device.popErrorScope();
             return err === null ? "ok" : err.message;
         };
+        // A failing pass command invalidates the encoder; its error is generated at finish().
         const set = (bg, offsets) => scoped(() => {
-            const pass = device.createCommandEncoder().beginComputePass();
+            const enc = device.createCommandEncoder();
+            const pass = enc.beginComputePass();
             pass.setBindGroup(0, bg, offsets);
             pass.end();
+            enc.finish();
         });
         const attach = (view) => scoped(() => {
-            const pass = device.createCommandEncoder().beginRenderPass({
+            const enc = device.createCommandEncoder();
+            const pass = enc.beginRenderPass({
                 colorAttachments: [{ view, loadOp: "clear", storeOp: "store" }],
             });
             pass.end();
+            enc.finish();
         });
         const mipped = device.createTexture({
             size: [4, 4], format: "rgba8unorm", mipLevelCount: 2, usage: GPUTextureUsage.RENDER_ATTACHMENT,
@@ -889,4 +945,73 @@ fn webgpu_dynamic_offsets_and_attachment_views_validated() {
     assert_eq!(got[7], "ok", "a one-mip view of a RENDER_ATTACHMENT texture");
     assert!(got[8].contains("1 mip level"), "a two-mip attachment view: {}", got[8]);
     assert!(got[9].contains("RENDER_ATTACHMENT"), "a view of a texture without RENDER_ATTACHMENT: {}", got[9]);
+}
+
+#[test]
+fn webgpu_draws_stay_inside_their_index_and_vertex_buffers() {
+    let backend = Arc::new(MockGpuBackend::new());
+    let (mut rt, mut host) = setup_realm(backend, true);
+    let got = run_async(&mut rt, &mut host, r#"
+        const adapter = await navigator.gpu.requestAdapter();
+        const device = await adapter.requestDevice();
+        const module = device.createShaderModule({ code: `
+            @vertex fn vs(@location(0) a: vec2f, @location(1) b: f32) -> @builtin(position) vec4f { return vec4f(a, b, 1.0); }
+            @fragment fn fs() -> @location(0) vec4f { return vec4f(1.0); }` });
+        const pipeline = device.createRenderPipeline({
+            layout: "auto",
+            vertex: { module, buffers: [
+                { arrayStride: 16, attributes: [{ format: "float32x2", offset: 4, shaderLocation: 0 }] },
+                { arrayStride: 4, stepMode: "instance", attributes: [{ format: "float32", offset: 0, shaderLocation: 1 }] },
+            ] },
+            fragment: { module, targets: [{ format: "rgba8unorm" }] },
+            primitive: { topology: "triangle-strip", stripIndexFormat: "uint16" },
+        });
+        const buffer = (size, usage) => device.createBuffer({ size, usage });
+        const vertices = buffer(44, GPUBufferUsage.VERTEX), instances = buffer(8, GPUBufferUsage.VERTEX);
+        const indices = buffer(8, GPUBufferUsage.INDEX);
+        const target = device.createTexture({ size: [4, 4], format: "rgba8unorm", usage: GPUTextureUsage.RENDER_ATTACHMENT });
+        // The same draw in a pass and in a bundle gets the same verdict.
+        const draw = async (f) => {
+            const verdicts = [];
+            for (const bundled of [false, true]) {
+                device.pushErrorScope("validation");
+                const enc = device.createCommandEncoder();
+                const pass = enc.beginRenderPass({ colorAttachments: [{ view: target.createView(), loadOp: "clear", storeOp: "store" }] });
+                const to = bundled ? device.createRenderBundleEncoder({ colorFormats: ["rgba8unorm"] }) : pass;
+                to.setPipeline(pipeline);
+                to.setVertexBuffer(0, vertices);
+                to.setVertexBuffer(1, instances);
+                f(to);
+                if (bundled) to.finish();
+                pass.end();
+                enc.finish();
+                const err = await device.popErrorScope();
+                verdicts.push(err === null ? "ok" : err.message);
+            }
+            return verdicts.join("&");
+        };
+        return [
+            await draw((p) => p.draw(3, 2)),
+            await draw((p) => p.draw(3, 2, 1)),
+            await draw((p) => p.draw(3, 2, 0, 1)),
+            await draw((p) => { p.setVertexBuffer(1, null); p.draw(3); }),
+            await draw((p) => p.drawIndexed(3)),
+            await draw((p) => { p.setIndexBuffer(indices, "uint16"); p.drawIndexed(4); }),
+            await draw((p) => { p.setIndexBuffer(indices, "uint16"); p.drawIndexed(4, 1, 1); }),
+            await draw((p) => { p.setIndexBuffer(indices, "uint32"); p.drawIndexed(2); }),
+            await draw((p) => p.setVertexBuffer(0xffffffff, null)),
+            await draw((p) => p.setVertexBuffer(1, null, 4)),
+            await draw((p) => p.setVertexBuffer(0, vertices, 2)),
+            await draw((p) => p.setIndexBuffer(indices, "uint32", 2)),
+            await draw((p) => p.setVertexBuffer(0, vertices, 40, 8)),
+        ].join("|");
+    "#);
+    let got: Vec<&str> = got.split('|').collect();
+    let want = ["ok", "vertex buffer 0", "vertex buffer 1", "not set", "needs an index buffer", "ok", "reads 5 indices", "stripIndexFormat",
+        "maxVertexBuffers", "no range", "multiple of 4", "multiple of the index size", "or range"];
+    assert_eq!(got.len(), want.len());
+    for (got, want) in got.iter().zip(want) {
+        let verdicts: Vec<_> = got.split('&').collect();
+        assert!(verdicts.len() == 2 && verdicts.iter().all(|v| if want == "ok" { *v == want } else { v.contains(want) }), "{want}: {verdicts:?}");
+    }
 }

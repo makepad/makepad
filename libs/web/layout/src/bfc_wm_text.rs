@@ -22,6 +22,7 @@ use crate::bfc::Ctx;
 use crate::bidi_line::PARA_RTL_BIT;
 use crate::inline_segs::{join_at, shaping_input, stands_upright, JoinEdges};
 use crate::paintable::{Frag, FragItem, FragLine, FragText, LineShaping, PaintContent, ProjectedLine, ShapingSource, VerticalBaselines};
+use crate::text_combine::Combine;
 use crate::writing_flex_pos::TabRuns;
 use makepad_web_css::{ComputedStyle, WritingMode, WritingSpace};
 use makepad_web_types::{FontSpec, Point, Rect, Size, TextMeasurer};
@@ -186,12 +187,16 @@ fn shaped_advances(measurer: &mut dyn TextMeasurer, font: &FontSpec, sources: &[
 
 /// A projection unit: its byte start in the run, its text, used and natural advances, and its
 /// own shaping record.
-type Unit<'t> = (usize, &'t str, f32, f32, Option<ShapingSource>);
+type Unit<'t> = (usize, &'t str, f32, f32, Option<ShapingSource>, bool);
 
 /// The projection units of run `t`, one per cluster. A run with a shaping record splits it per
 /// cluster ([`cluster_sources`]) and measures each cluster in its joining context; any other run
-/// measures each cluster alone. The run's used advance is then split over its clusters.
-fn units<'t>(ctx: &mut Ctx, t: &'t FragText, source: Option<ShapingSource>, tab_last: bool, ids: &mut u32) -> Vec<Unit<'t>> {
+/// measures each cluster alone. The run's used advance is then split over its clusters. A
+/// `text-combine-upright` composition is one unit whose natural advance is its glyphs' width.
+fn units<'t>(ctx: &mut Ctx, t: &'t FragText, combine: Option<Combine>, source: Option<ShapingSource>, tab_last: bool, ids: &mut u32) -> Vec<Unit<'t>> {
+    if let Some(combine) = combine {
+        return combined_units(ctx, t, combine, tab_last);
+    }
     let font = ctx.fonts.get(t.font_id);
     let clusters = projection_clusters(&t.text);
     let sources = match source {
@@ -205,7 +210,35 @@ fn units<'t>(ctx: &mut Ctx, t: &'t FragText, source: Option<ShapingSource>, tab_
     };
     let used = used_advances(&clusters, &natural, t.rect.width, tab_last);
     let mut sources = sources.map(Vec::into_iter);
-    clusters.iter().zip(natural).zip(used).map(|((&(start, c), n), u)| (start, c, u, n, sources.as_mut().and_then(Iterator::next).flatten())).collect()
+    clusters.iter().zip(natural).zip(used).map(|((&(start, c), n), u)| (start, c, u, n, sources.as_mut().and_then(Iterator::next).flatten(), false)).collect()
+}
+
+/// [`units`] of a run whose style combines: its compositions whole, other clusters alone.
+fn combined_units<'t>(ctx: &mut Ctx, t: &'t FragText, combine: Combine, tab_last: bool) -> Vec<Unit<'t>> {
+    let font = ctx.fonts.get(t.font_id);
+    let mut compositions = crate::text_combine::compositions(&t.text, combine).into_iter().peekable();
+    let (mut clusters, mut advances, mut natural, mut combined) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+    let mut skip = 0;
+    for (start, cluster) in projection_clusters(&t.text) {
+        if start < skip { continue }
+        let (text, advance, width, whole) = match compositions.next_if(|r| r.start == start) {
+            Some(r) => {
+                skip = r.end;
+                let text = &t.text[r];
+                (text, crate::text_combine::advance(font), crate::text_combine::glyph_width(&mut *ctx.measurer, font, text), true)
+            }
+            None => {
+                let width = ctx.measurer.measure_width(font, cluster);
+                (cluster, width, width, false)
+            }
+        };
+        clusters.push((start, text));
+        advances.push(advance);
+        natural.push(width);
+        combined.push(whole);
+    }
+    let used = used_advances(&clusters, &advances, t.rect.width, tab_last);
+    clusters.into_iter().zip(used).zip(natural).zip(combined).map(|((((start, c), u), n), whole)| (start, c, u, n, None, whole)).collect()
 }
 
 /// The records of a generated marker's clusters, whose own record exists only if it holds cursive
@@ -286,7 +319,8 @@ pub(crate) fn project_lines(ctx: &mut Ctx, lines: &mut [FragLine], children: &mu
                         .is_some_and(|(n, w, s)| t.node == Some(*n) && *w == t.rect.width.to_bits() && *s == t.text);
                     let (first, from) = (items.len(), starts.len());
                     let mut u = t.rect.x;
-                    for (start, text, used, nat, source) in units(ctx, t, source, tab_last, &mut ligature_ids) {
+                    let combine = crate::text_combine::of(t.owner.and_then(|o| children.get(o)).map_or(own, |c| &c.style));
+                    for (start, text, used, nat, source, combined) in units(ctx, t, combine, source, tab_last, &mut ligature_ids) {
                         let rect = map.rect(logical, Rect::new(u, t.rect.y, used, t.rect.height));
                         let logical_idx = match source {
                             Some(source) if t.logical_idx == u32::MAX => {
@@ -300,7 +334,7 @@ pub(crate) fn project_lines(ctx: &mut Ctx, lines: &mut [FragLine], children: &mu
                             }
                             None => t.logical_idx,
                         };
-                        items.push(FragItem::Text(FragText { rect, text: text.to_owned(), logical_idx, ..*t }));
+                        items.push(FragItem::Text(FragText { rect, text: text.to_owned(), logical_idx, combined, ..*t }));
                         natural.push(nat);
                         starts.push(start);
                         u += used;

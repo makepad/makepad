@@ -107,6 +107,24 @@ impl RoundingMode {
         }
     }
 
+    /// Choose the step farther from zero. The same ties apply to a fixed
+    /// nanosecond interval and to calendar units of unequal lengths.
+    fn round_away(self, negative: bool, half: std::cmp::Ordering, odd: bool) -> bool {
+        use std::cmp::Ordering;
+        match self {
+            Self::Trunc => false,
+            Self::Expand => true,
+            Self::Ceil => !negative,
+            Self::Floor => negative,
+            _ if half != Ordering::Equal => half == Ordering::Greater,
+            Self::HalfTrunc => false,
+            Self::HalfExpand => true,
+            Self::HalfCeil => !negative,
+            Self::HalfFloor => negative,
+            Self::HalfEven => odd,
+        }
+    }
+
     /// `GetUnsignedRoundingMode(mode, false)` / `RoundNumberToIncrementAsIfPositive`
     /// for timestamps relative to epoch (pre-1970 instants round toward +∞ for expand/halfExpand
     /// and toward -∞ for trunc/halfTrunc).
@@ -134,29 +152,7 @@ pub fn round_rational(num: i128, den: i128, mode: RoundingMode) -> i128 {
     let u_den = den as u128;
     // Compare 2 * abs_r vs u_den without overflow:
     let cmp_half = (abs_r).cmp(&(u_den - abs_r));
-    let away = match mode {
-        RoundingMode::Trunc => false,
-        RoundingMode::Expand => true,
-        RoundingMode::Ceil => !neg,
-        RoundingMode::Floor => neg,
-        RoundingMode::HalfTrunc => cmp_half == std::cmp::Ordering::Greater,
-        RoundingMode::HalfExpand => cmp_half != std::cmp::Ordering::Less,
-        RoundingMode::HalfCeil => match cmp_half {
-            std::cmp::Ordering::Greater => true,
-            std::cmp::Ordering::Less => false,
-            std::cmp::Ordering::Equal => !neg,
-        },
-        RoundingMode::HalfFloor => match cmp_half {
-            std::cmp::Ordering::Greater => true,
-            std::cmp::Ordering::Less => false,
-            std::cmp::Ordering::Equal => neg,
-        },
-        RoundingMode::HalfEven => match cmp_half {
-            std::cmp::Ordering::Greater => true,
-            std::cmp::Ordering::Less => false,
-            std::cmp::Ordering::Equal => q.unsigned_abs() % 2 == 1,
-        },
-    };
+    let away = mode.round_away(neg, cmp_half, q % 2 != 0);
     if away {
         if neg { q - 1 } else { q + 1 }
     } else {
@@ -254,6 +250,46 @@ pub fn default_temporal_largest_unit(d: IsoDuration) -> Unit {
     Unit::Nanosecond
 }
 
+pub(super) fn checked_duration(duration: IsoDuration) -> Result<IsoDuration, &'static str> {
+    if duration.is_valid() { Ok(duration) } else { Err("Duration out of range") }
+}
+
+fn round_fixed_duration(
+    ns: i128,
+    largest: Unit,
+    smallest: Unit,
+    increment: i128,
+    mode: RoundingMode,
+) -> Result<IsoDuration, &'static str> {
+    let rounded = round_to_increment(ns, smallest.ns().unwrap_or(1) * increment, mode);
+    if rounded.abs() >= MAX_TIME_DURATION_NS {
+        return Err("Duration out of range");
+    }
+    checked_duration(balance_time_duration(rounded, largest))
+}
+
+fn combine_date_time((years, months, weeks, days): (i64, i64, i64, i64), time_ns: i128) -> IsoDuration {
+    IsoDuration {
+        years: years as f64,
+        months: months as f64,
+        weeks: weeks as f64,
+        days: days as f64,
+        ..balance_time_duration(time_ns, Unit::Hour)
+    }
+}
+
+// Keep the clock remainder and the calendar difference on the same side of zero.
+fn split_date_time(start: IsoDateTime, end: IsoDateTime) -> Result<(IsoDate, i128), &'static str> {
+    let time_ns = end.time.total_ns() - start.time.total_ns();
+    if start.date < end.date && time_ns < 0 {
+        Ok((add_days_to_date(end.date, -1)?, time_ns + NS_PER_DAY))
+    } else if start.date > end.date && time_ns > 0 {
+        Ok((add_days_to_date(end.date, 1)?, time_ns - NS_PER_DAY))
+    } else {
+        Ok((end.date, time_ns))
+    }
+}
+
 /// Exact difference between two `IsoDateTime`s with balancing & rounding.
 pub fn difference_date_times(
     cal: CalendarId,
@@ -266,38 +302,11 @@ pub fn difference_date_times(
 ) -> Result<IsoDuration, &'static str> {
     if !largest.is_date() {
         let diff_ns = epoch_ns_from_dt(dt2) - epoch_ns_from_dt(dt1);
-        let inc_ns = smallest.ns().unwrap_or(1) * increment;
-        let rounded = round_to_increment(diff_ns, inc_ns, mode);
-        if rounded.abs() >= MAX_TIME_DURATION_NS {
-            return Err("Duration out of range");
-        }
-        let out = balance_time_duration(rounded, largest);
-        if !out.is_valid() {
-            return Err("Duration out of range");
-        }
-        return Ok(out);
+        return round_fixed_duration(diff_ns, largest, smallest, increment, mode);
     }
-    // Split into calendar date difference + time difference of same sign!
-    let mut time_ns = dt2.time.total_ns() - dt1.time.total_ns();
-    let mut adj_date2 = dt2.date;
-    let cmp_date = dt1.date.cmp(&dt2.date);
-    if cmp_date == std::cmp::Ordering::Less && time_ns < 0 {
-        time_ns += NS_PER_DAY;
-        adj_date2 = add_days_to_date(adj_date2, -1)?;
-    } else if cmp_date == std::cmp::Ordering::Greater && time_ns > 0 {
-        time_ns -= NS_PER_DAY;
-        adj_date2 = add_days_to_date(adj_date2, 1)?;
-    }
-    let (y, mo, w, d) = cal_date_until(cal, dt1.date, adj_date2, largest as u8);
-    let base = IsoDuration::from_fields([y as f64, mo as f64, w as f64, d as f64, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]);
-    let time_bal = balance_time_duration(time_ns, Unit::Hour);
-    let combined = IsoDuration {
-        years: base.years,
-        months: base.months,
-        weeks: base.weeks,
-        days: base.days,
-        ..time_bal
-    };
+    let (adj_date2, time_ns) = split_date_time(dt1, dt2)?;
+    let date = cal_date_until(cal, dt1.date, adj_date2, largest as u8);
+    let combined = combine_date_time(date, time_ns);
     round_relative_duration(combined, Some((dt1, cal)), largest, smallest, increment, mode)
 }
 
@@ -309,8 +318,8 @@ pub fn add_zdt_duration(
     dur: IsoDuration,
     overflow: Overflow,
 ) -> Result<i128, &'static str> {
-    let dt = dt_from_epoch_ns(zdt_ns + tz.offset_ns_at(zdt_ns) as i128);
-    let mid_ns = if dur.years != 0.0 || dur.months != 0.0 || dur.weeks != 0.0 || dur.days != 0.0 {
+    let dt = tz.local_datetime(zdt_ns);
+    let mid_ns = if dur.has_calendar_units() || dur.days != 0.0 {
         let d2 = cal_date_add_raw(
             cal,
             dt.date,
@@ -336,6 +345,73 @@ pub fn add_zdt_duration(
     Ok(out)
 }
 
+/// Origin for calendar arithmetic. In a repeated hour the local clock alone
+/// cannot identify the original instant, so keep both representations.
+pub(super) struct CalendarAnchor {
+    start: IsoDateTime,
+    cal: CalendarId,
+    pub(super) ns: i128,
+    zone: Option<TimeZone>,
+}
+
+impl CalendarAnchor {
+    pub(super) fn plain(start: IsoDateTime, cal: CalendarId) -> Self {
+        Self { start, cal, ns: epoch_ns_from_dt(start), zone: None }
+    }
+
+    pub(super) fn zoned(ns: i128, tz: TimeZone, cal: CalendarId) -> Self {
+        let start = tz.local_datetime(ns);
+        Self { start, cal, ns, zone: Some(tz) }
+    }
+
+    fn date_after(&self, [y, m, w, d]: [i64; 4]) -> Result<IsoDate, &'static str> {
+        if self.zone.is_some() {
+            cal_date_add_raw(self.cal, self.start.date, y, m, w, d as i128, Overflow::Constrain)
+        } else {
+            cal_date_add(self.cal, self.start.date, y, m, w, d as i128, Overflow::Constrain)
+        }
+    }
+
+    fn resolve(&self, date: IsoDate) -> Result<i128, &'static str> {
+        let local = epoch_ns_from_dt(IsoDateTime { date, time: self.start.time });
+        match self.zone {
+            Some(tz) => tz.disambiguate(local, "compatible"),
+            None => Ok(local),
+        }
+    }
+
+    pub(super) fn boundary(&self, delta: [i64; 4]) -> Result<i128, &'static str> {
+        if self.zone.is_some() && delta == [0; 4] {
+            return Ok(self.ns);
+        }
+        let ns = self.resolve(self.date_after(delta)?)?;
+        if self.zone.is_some() && !instant_within_limits(ns) {
+            return Err("ZonedDateTime out of range");
+        }
+        Ok(ns)
+    }
+
+    /// Keep a full-day step on the original side of the endpoint, even
+    /// when a time-zone gap changed the wall time reached on the last day.
+    pub(super) fn retreat_from(
+        &self, mut date: IsoDate, end_ns: i128, sign: i64,
+    ) -> Result<(IsoDate, i128), &'static str> {
+        while (sign > 0 && date > self.start.date) || (sign < 0 && date < self.start.date) {
+            let ns = self.resolve(date)?;
+            if (sign > 0 && ns <= end_ns) || (sign < 0 && ns >= end_ns) {
+                return Ok((date, ns));
+            }
+            date = add_days_to_date_raw(date, -(sign as i128))?;
+        }
+        Ok((self.start.date, self.ns))
+    }
+
+    pub(super) fn until(&self, end: IsoDate, largest: Unit) -> [i64; 4] {
+        let (y, m, w, d) = cal_date_until(self.cal, self.start.date, end, largest as u8);
+        [y, m, w, d]
+    }
+}
+
 /// Exact difference/rounding between two instants `(ns1, ns2)` in the same `TimeZone` & `CalendarId`.
 pub fn difference_zoned_date_times(
     ns1: i128,
@@ -349,21 +425,11 @@ pub fn difference_zoned_date_times(
 ) -> Result<IsoDuration, &'static str> {
     let eff_largest = largest.min(smallest);
     if !eff_largest.is_date() {
-        let diff_ns = ns2 - ns1;
-        let inc_ns = smallest.ns().unwrap_or(1) * increment;
-        let rounded = round_to_increment(diff_ns, inc_ns, mode);
-        if rounded.abs() >= MAX_TIME_DURATION_NS {
-            return Err("Duration out of range");
-        }
-        let out = balance_time_duration(rounded, eff_largest);
-        if !out.is_valid() {
-            return Err("Duration out of range");
-        }
-        return Ok(out);
+        return round_fixed_duration(ns2 - ns1, eff_largest, smallest, increment, mode);
     }
     if ns1 == ns2 {
         if !smallest.is_date() && (smallest != Unit::Nanosecond || increment != 1) {
-            let d = dt_from_epoch_ns(ns1 + tz.offset_ns_at(ns1) as i128);
+            let d = tz.local_datetime(ns1);
             let next_d = add_days_to_date_raw(d.date, 1)?;
             let next_ns = tz.disambiguate(epoch_ns_from_dt(IsoDateTime { date: next_d, time: d.time }), "compatible")?;
             if !instant_within_limits(next_ns) {
@@ -372,8 +438,9 @@ pub fn difference_zoned_date_times(
         }
         return Ok(IsoDuration::default());
     }
-    let start_dt = dt_from_epoch_ns(ns1 + tz.offset_ns_at(ns1) as i128);
-    let end_dt = dt_from_epoch_ns(ns2 + tz.offset_ns_at(ns2) as i128);
+    let anchor = CalendarAnchor::zoned(ns1, tz, cal);
+    let start_dt = anchor.start;
+    let end_dt = tz.local_datetime(ns2);
     let sign: i64 = if ns2 > ns1 { 1 } else { -1 };
     let mut adj_end_date = end_dt.date;
     if start_dt.date != end_dt.date {
@@ -384,31 +451,11 @@ pub fn difference_zoned_date_times(
             adj_end_date = add_days_to_date_raw(adj_end_date, 1)?;
         }
     }
-    let resolve_mid = |d: IsoDate| -> Result<i128, &'static str> {
-        if d == start_dt.date {
-            Ok(ns1)
-        } else {
-            tz.disambiguate(epoch_ns_from_dt(IsoDateTime { date: d, time: start_dt.time }), "compatible")
-        }
-    };
-    let mut mid_ns = if (sign > 0 && adj_end_date <= start_dt.date) || (sign < 0 && adj_end_date >= start_dt.date) {
-        adj_end_date = start_dt.date;
-        ns1
-    } else {
-        resolve_mid(adj_end_date)?
-    };
-    while (sign > 0 && mid_ns > ns2) || (sign < 0 && mid_ns < ns2) {
-        if adj_end_date == start_dt.date {
-            mid_ns = ns1;
-            break;
-        }
-        adj_end_date = add_days_to_date_raw(adj_end_date, -(sign as i128))?;
-        mid_ns = resolve_mid(adj_end_date)?;
-    }
+    let (mut adj_end_date, mut mid_ns) = anchor.retreat_from(adj_end_date, ns2, sign)?;
     if adj_end_date != end_dt.date {
         loop {
             let next_d = add_days_to_date_raw(adj_end_date, sign as i128)?;
-            let next_m = resolve_mid(next_d)?;
+            let next_m = anchor.resolve(next_d)?;
             if (sign > 0 && next_m < ns2) || (sign < 0 && next_m > ns2) {
                 adj_end_date = next_d;
                 mid_ns = next_m;
@@ -426,7 +473,7 @@ pub fn difference_zoned_date_times(
         let mut carried = false;
         loop {
             let next_date = add_days_to_date_raw(cur_date, sign as i128)?;
-            let next_ns = resolve_mid(next_date)?;
+            let next_ns = anchor.resolve(next_date)?;
             if smallest != Unit::Nanosecond || increment != 1 {
                 if !instant_within_limits(next_ns) {
                     return Err("Next day out of range");
@@ -454,84 +501,12 @@ pub fn difference_zoned_date_times(
                 break;
             }
         }
-        let (y, mo, w, d) = cal_date_until(cal, start_dt.date, cur_date, eff_largest as u8);
-        let t = balance_time_duration(rounded_time, Unit::Hour);
-        let out = IsoDuration::from_fields([
-            y as f64, mo as f64, w as f64, d as f64,
-            t.hours, t.minutes, t.seconds, t.milliseconds, t.microseconds, t.nanoseconds,
-        ]);
-        if !out.is_valid() {
-            return Err("Duration out of range");
-        }
-        return Ok(out);
+        let date = cal_date_until(cal, start_dt.date, cur_date, eff_largest as u8);
+        return checked_duration(combine_date_time(date, rounded_time));
     }
-    let (mut y, mut mo, mut w, mut d) = cal_date_until(cal, start_dt.date, adj_end_date, eff_largest as u8);
-    if smallest == Unit::Week && eff_largest < Unit::Week {
-        w = d / 7;
-        d %= 7;
-    }
-    let inc = increment as i64;
-    let zdt_anchor = |yy: i64, mm: i64, ww: i64, dd: i128| -> Result<i128, &'static str> {
-        if yy == 0 && mm == 0 && ww == 0 && dd == 0 {
-            return Ok(ns1);
-        }
-        let date = cal_date_add_raw(cal, start_dt.date, yy, mm, ww, dd, Overflow::Constrain)?;
-        let ns = tz.disambiguate(epoch_ns_from_dt(IsoDateTime { date, time: start_dt.time }), "compatible")?;
-        if !instant_within_limits(ns) {
-            return Err("ZonedDateTime out of range");
-        }
-        Ok(ns)
-    };
-    let (ay, amo, aw, ad) = match smallest {
-        Unit::Year => {
-            let n1 = (y / inc) * inc;
-            let n2 = n1 + sign * inc;
-            let chosen = pick_rounded_step(ns2, zdt_anchor(n1, 0, 0, 0)?, zdt_anchor(n2, 0, 0, 0)?, n1, n2, inc, mode);
-            (chosen, 0, 0, 0)
-        }
-        Unit::Month => {
-            let n1 = (mo / inc) * inc;
-            let n2 = n1 + sign * inc;
-            let chosen = pick_rounded_step(ns2, zdt_anchor(y, n1, 0, 0)?, zdt_anchor(y, n2, 0, 0)?, n1, n2, inc, mode);
-            (y, chosen, 0, 0)
-        }
-        Unit::Week => {
-            let n1 = (w / inc) * inc;
-            let n2 = n1 + sign * inc;
-            let chosen = pick_rounded_step(ns2, zdt_anchor(y, mo, n1, 0)?, zdt_anchor(y, mo, n2, 0)?, n1, n2, inc, mode);
-            (y, mo, chosen, 0)
-        }
-        Unit::Day => {
-            let n1 = (d / inc) * inc;
-            let n2 = n1 + sign * inc;
-            let chosen = pick_rounded_step(
-                ns2,
-                zdt_anchor(y, mo, w, n1 as i128)?,
-                zdt_anchor(y, mo, w, n2 as i128)?,
-                n1,
-                n2,
-                inc,
-                mode,
-            );
-            (y, mo, w, chosen)
-        }
-        _ => unreachable!(),
-    };
-    y = ay; mo = amo; w = aw; d = ad;
-    if eff_largest < smallest {
-        let final_date = cal_date_add_raw(cal, start_dt.date, y, mo, w, d as i128, Overflow::Constrain)?;
-        let (ry, rmo, rw, rd) = cal_date_until(cal, start_dt.date, final_date, eff_largest as u8);
-        if smallest == Unit::Week {
-            y = ry; mo = rmo; w = rd / 7; d = 0;
-        } else {
-            y = ry; mo = rmo; w = rw; d = rd;
-        }
-    }
-    let out = IsoDuration::from_fields([y as f64, mo as f64, w as f64, d as f64, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]);
-    if !out.is_valid() {
-        return Err("Duration out of range");
-    }
-    Ok(out)
+    round_calendar_units(
+        &anchor, adj_end_date, ns2, eff_largest, smallest, increment as i64, mode,
+    )
 }
 
 /// Rounds and balances `dur` relative to an optional plain `(IsoDateTime, CalendarId)`.
@@ -543,21 +518,12 @@ pub fn round_relative_duration(
     increment: i128,
     mode: RoundingMode,
 ) -> Result<IsoDuration, &'static str> {
-    let has_cal = dur.years != 0.0 || dur.months != 0.0 || dur.weeks != 0.0;
+    let has_cal = dur.has_calendar_units();
     let needs_rel = has_cal || largest.is_calendar() || smallest.is_calendar();
     if !needs_rel {
         // Pure day/time rounding (days are fixed 24h when no ZDT/DST).
         let total_ns = dur.day_time_ns_exact().ok_or("Duration out of range")?;
-        let inc_ns = smallest.ns().unwrap_or(1) * increment;
-        let rounded = round_to_increment(total_ns, inc_ns, mode);
-        if rounded.abs() >= MAX_TIME_DURATION_NS {
-            return Err("Duration out of range");
-        }
-        let out = balance_time_duration(rounded, largest);
-        if !out.is_valid() {
-            return Err("Duration out of range");
-        }
-        return Ok(out);
+        return round_fixed_duration(total_ns, largest, smallest, increment, mode);
     }
     let (start, cal) = rel.ok_or("relativeTo is required for calendar units")?;
     let end = add_cal_date_time(cal, start, dur, Overflow::Constrain)?;
@@ -565,121 +531,69 @@ pub fn round_relative_duration(
     let eff_largest = largest.min(smallest);
     if !eff_largest.is_date() {
         let diff_ns = epoch_ns_from_dt(end) - epoch_ns_from_dt(start);
-        let inc_ns = smallest.ns().unwrap() * increment;
-        let rounded = round_to_increment(diff_ns, inc_ns, mode);
-        if rounded.abs() >= MAX_TIME_DURATION_NS {
-            return Err("Duration out of range");
-        }
-        let out = balance_time_duration(rounded, eff_largest);
-        if !out.is_valid() {
-            return Err("Duration out of range");
-        }
-        return Ok(out);
+        return round_fixed_duration(diff_ns, eff_largest, smallest, increment, mode);
     }
+    let (adj_end_date, time_ns) = split_date_time(start, end)?;
     if !smallest.is_date() {
-        let mut time_ns = end.time.total_ns() - start.time.total_ns();
-        let mut adj_end_date = end.date;
-        if start.date < adj_end_date && time_ns < 0 {
-            time_ns += NS_PER_DAY;
-            adj_end_date = add_days_to_date(adj_end_date, -1)?;
-        } else if start.date > adj_end_date && time_ns > 0 {
-            time_ns -= NS_PER_DAY;
-            adj_end_date = add_days_to_date(adj_end_date, 1)?;
-        }
         let inc_ns = smallest.ns().unwrap() * increment;
         let rounded_time = round_to_increment(time_ns, inc_ns, mode);
         let carry_days = rounded_time / NS_PER_DAY;
         let rem_ns = rounded_time % NS_PER_DAY;
         let final_date = add_days_to_date(adj_end_date, carry_days)?;
-        let (y, mo, w, d) = cal_date_until(cal, start.date, final_date, eff_largest as u8);
-        let t = balance_time_duration(rem_ns, Unit::Hour);
-        let out = IsoDuration::from_fields([
-            y as f64, mo as f64, w as f64, d as f64,
-            t.hours, t.minutes, t.seconds, t.milliseconds, t.microseconds, t.nanoseconds,
-        ]);
-        if !out.is_valid() {
-            return Err("Duration out of range");
-        }
-        return Ok(out);
+        let date = cal_date_until(cal, start.date, final_date, eff_largest as u8);
+        return checked_duration(combine_date_time(date, rem_ns));
     }
     let end_ns = epoch_ns_from_dt(end);
-    let start_ns = epoch_ns_from_dt(start);
-    if end_ns == start_ns {
+    let anchor = CalendarAnchor::plain(start, cal);
+    if end_ns == anchor.ns {
         return Ok(IsoDuration::default());
     }
-    let sign: i64 = if end_ns > start_ns { 1 } else { -1 };
-    let time_ns = end.time.total_ns() - start.time.total_ns();
-    let mut adj_end_date = end.date;
-    if sign > 0 && time_ns < 0 {
-        adj_end_date = add_days_to_date(adj_end_date, -1)?;
-    } else if sign < 0 && time_ns > 0 {
-        adj_end_date = add_days_to_date(adj_end_date, 1)?;
+    round_calendar_units(
+        &anchor, adj_end_date, end_ns, eff_largest, smallest, increment as i64, mode,
+    )
+}
+
+/// Round at the two adjacent calendar boundaries, then rebalance any carry.
+/// Zoned boundaries keep the start's wall time and resolve to actual instants.
+fn round_calendar_units(
+    anchor: &CalendarAnchor,
+    end_date: IsoDate,
+    end_ns: i128,
+    largest: Unit,
+    smallest: Unit,
+    increment: i64,
+    mode: RoundingMode,
+) -> Result<IsoDuration, &'static str> {
+    let [years, months, mut weeks, days] = anchor.until(end_date, largest);
+    if smallest == Unit::Week && largest < Unit::Week {
+        weeks = days / 7;
     }
-    let (mut y, mut mo, mut w, mut d) = cal_date_until(cal, start.date, adj_end_date, eff_largest as u8);
-    if smallest == Unit::Week && eff_largest < Unit::Week {
-        w = d / 7;
-        d %= 7;
-    }
-    let inc = increment as i64;
-    let (anchor_y, anchor_mo, anchor_w, anchor_d) = match smallest {
-        Unit::Year => {
-            let n1 = (y / inc) * inc;
-            let n2 = n1 + sign * inc;
-            let d1 = IsoDateTime { date: cal_date_add(cal, start.date, n1, 0, 0, 0, Overflow::Constrain)?, time: start.time };
-            let d2 = IsoDateTime { date: cal_date_add(cal, start.date, n2, 0, 0, 0, Overflow::Constrain)?, time: start.time };
-            let chosen = pick_rounded_step(end_ns, epoch_ns_from_dt(d1), epoch_ns_from_dt(d2), n1, n2, inc, mode);
-            (chosen, 0, 0, 0)
-        }
-        Unit::Month => {
-            let n1 = (mo / inc) * inc;
-            let n2 = n1 + sign * inc;
-            let d1 = IsoDateTime { date: cal_date_add(cal, start.date, y, n1, 0, 0, Overflow::Constrain)?, time: start.time };
-            let d2 = IsoDateTime { date: cal_date_add(cal, start.date, y, n2, 0, 0, Overflow::Constrain)?, time: start.time };
-            let chosen = pick_rounded_step(end_ns, epoch_ns_from_dt(d1), epoch_ns_from_dt(d2), n1, n2, inc, mode);
-            (y, chosen, 0, 0)
-        }
-        Unit::Week => {
-            let n1 = (w / inc) * inc;
-            let n2 = n1 + sign * inc;
-            let d1 = IsoDateTime { date: cal_date_add(cal, start.date, y, mo, n1, 0, Overflow::Constrain)?, time: start.time };
-            let d2 = IsoDateTime { date: cal_date_add(cal, start.date, y, mo, n2, 0, Overflow::Constrain)?, time: start.time };
-            let chosen = pick_rounded_step(end_ns, epoch_ns_from_dt(d1), epoch_ns_from_dt(d2), n1, n2, inc, mode);
-            (y, mo, chosen, 0)
-        }
-        Unit::Day => {
-            let n1 = (d / inc) * inc;
-            let n2 = n1 + sign * inc;
-            let d1 = IsoDateTime { date: cal_date_add(cal, start.date, y, mo, w, n1 as i128, Overflow::Constrain)?, time: start.time };
-            let d2 = IsoDateTime { date: cal_date_add(cal, start.date, y, mo, w, n2 as i128, Overflow::Constrain)?, time: start.time };
-            let chosen = pick_rounded_step(end_ns, epoch_ns_from_dt(d1), epoch_ns_from_dt(d2), n1, n2, inc, mode);
-            (y, mo, w, chosen)
-        }
-        _ => unreachable!(),
+
+    // Unit discriminants use the same order as IsoDuration::fields.
+    let index = smallest as usize;
+    let mut fields = [years, months, weeks, days];
+    fields[index + 1..].fill(0);
+    let near = (fields[index] / increment) * increment;
+    let far = if end_ns > anchor.ns { near + increment } else { near - increment };
+    let boundary = |step: i64| {
+        let mut delta = fields;
+        delta[index] = step;
+        anchor.boundary(delta)
     };
-    y = anchor_y;
-    mo = anchor_mo;
-    w = anchor_w;
-    d = anchor_d;
-    if eff_largest < smallest {
-        let final_date = cal_date_add(cal, start.date, y, mo, w, d as i128, Overflow::Constrain)?;
-        let (ry, rmo, rw, rd) = cal_date_until(cal, start.date, final_date, eff_largest as u8);
-        if smallest == Unit::Week {
-            y = ry;
-            mo = rmo;
-            w = rd / 7;
-            d = 0;
-        } else {
-            y = ry;
-            mo = rmo;
-            w = rw;
-            d = rd;
-        }
+    fields[index] = pick_rounded_step(end_ns, boundary(near)?, boundary(far)?, near, far, increment, mode);
+    if largest < smallest {
+        let final_date = anchor.date_after(fields)?;
+        let [y, mo, w, d] = anchor.until(final_date, largest);
+        fields = if smallest == Unit::Week { [y, mo, d / 7, 0] } else { [y, mo, w, d] };
     }
-    let out = IsoDuration::from_fields([y as f64, mo as f64, w as f64, d as f64, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]);
-    if !out.is_valid() {
-        return Err("Duration out of range");
-    }
-    Ok(out)
+    let [years, months, weeks, days] = fields;
+    checked_duration(IsoDuration {
+        years: years as f64,
+        months: months as f64,
+        weeks: weeks as f64,
+        days: days as f64,
+        ..IsoDuration::default()
+    })
 }
 
 fn pick_rounded_step(
@@ -697,31 +611,8 @@ fn pick_rounded_step(
     }
     let prog = (target_ns - ns1).abs();
     let neg = n2 < n1;
-    let q1_even = (n1 / inc).unsigned_abs() % 2 == 0;
     let cmp_half = prog.cmp(&(span - prog));
-    let take_n2 = match mode {
-        RoundingMode::Trunc => false,
-        RoundingMode::Expand => true,
-        RoundingMode::Ceil => !neg,
-        RoundingMode::Floor => neg,
-        RoundingMode::HalfTrunc => cmp_half == std::cmp::Ordering::Greater,
-        RoundingMode::HalfExpand => cmp_half != std::cmp::Ordering::Less,
-        RoundingMode::HalfCeil => match cmp_half {
-            std::cmp::Ordering::Greater => true,
-            std::cmp::Ordering::Less => false,
-            std::cmp::Ordering::Equal => !neg,
-        },
-        RoundingMode::HalfFloor => match cmp_half {
-            std::cmp::Ordering::Greater => true,
-            std::cmp::Ordering::Less => false,
-            std::cmp::Ordering::Equal => neg,
-        },
-        RoundingMode::HalfEven => match cmp_half {
-            std::cmp::Ordering::Greater => true,
-            std::cmp::Ordering::Less => false,
-            std::cmp::Ordering::Equal => !q1_even,
-        },
-    };
+    let take_n2 = mode.round_away(neg, cmp_half, (n1 / inc) % 2 != 0);
     if take_n2 { n2 } else { n1 }
 }
 

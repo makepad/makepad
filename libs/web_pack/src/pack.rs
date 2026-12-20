@@ -101,6 +101,57 @@ impl PackPreset {
     }
 }
 
+/// The environment variable that names the GPU API a packed page asks for ([`WebBackend`]).
+pub const WEB_BACKEND_ENV: &str = "MAKEPAD_WEB_BACKEND";
+
+/// The GPU API a packed page asks for (`MAKEPAD_WEB_BACKEND`), written into the page as
+/// `window.makepadWebBackend` (web.js `makepad_gpu_choice`). The URL's `?backend=` still wins,
+/// and a build without the shader compiler draws its GLSL pack with WebGL2 whatever is asked.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum WebBackend {
+    /// WebGPU where it starts, else WebGL2.
+    #[default]
+    Auto,
+    WebGpu,
+    WebGl2,
+}
+
+impl WebBackend {
+    pub fn parse(s: &str) -> Option<WebBackend> {
+        match s {
+            "auto" => Some(WebBackend::Auto),
+            "webgpu" => Some(WebBackend::WebGpu),
+            "webgl2" => Some(WebBackend::WebGl2),
+            _ => None,
+        }
+    }
+
+    /// From [`WEB_BACKEND_ENV`]'s value (`None`: unset, [`WebBackend::Auto`]); a value it does
+    /// not name is an error.
+    pub fn from_env_value(value: Option<&str>) -> Result<WebBackend, String> {
+        match value {
+            None => Ok(WebBackend::Auto),
+            Some(v) => WebBackend::parse(v).ok_or_else(|| format!("{WEB_BACKEND_ENV}={v:?}: auto, webgpu or webgl2")),
+        }
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            WebBackend::Auto => "auto",
+            WebBackend::WebGpu => "webgpu",
+            WebBackend::WebGl2 => "webgl2",
+        }
+    }
+
+    /// The page's statement before the runtime starts (none for [`WebBackend::Auto`]).
+    pub fn page_script(self) -> String {
+        match self {
+            WebBackend::Auto => String::new(),
+            backend => format!("window.makepadWebBackend = '{}';", backend.name()),
+        }
+    }
+}
+
 impl Default for PackOptions {
     fn default() -> Self {
         PackPreset::Film.options()
@@ -140,5 +191,21 @@ mod tests {
         let strict = app.js_stripped_for(&needed, true);
         assert!(strict.iter().any(|s| s == "storage") && !strict.iter().any(|s| s == "text-input"));
         assert!(PackPreset::Full.options().js_stripped_for(&needed, true).is_empty());
+    }
+
+    #[test]
+    fn the_web_backend_comes_from_the_environment_and_goes_into_the_page() {
+        assert_eq!(WebBackend::from_env_value(None), Ok(WebBackend::Auto));
+        for backend in [WebBackend::Auto, WebBackend::WebGpu, WebBackend::WebGl2] {
+            assert_eq!(WebBackend::from_env_value(Some(backend.name())), Ok(backend));
+        }
+        for unknown in ["", "WebGPU", "webgl", "metal"] {
+            let error = WebBackend::from_env_value(Some(unknown)).unwrap_err();
+            assert!(error.starts_with("MAKEPAD_WEB_BACKEND=") && error.ends_with("auto, webgpu or webgl2"), "{error}");
+        }
+        // web.js makepad_gpu_choice reads window.makepadWebBackend; auto leaves the page alone.
+        assert_eq!(WebBackend::Auto.page_script(), "");
+        assert_eq!(WebBackend::WebGl2.page_script(), "window.makepadWebBackend = 'webgl2';");
+        assert_eq!(WebBackend::WebGpu.page_script(), "window.makepadWebBackend = 'webgpu';");
     }
 }

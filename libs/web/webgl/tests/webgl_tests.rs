@@ -1,12 +1,14 @@
 //! Integration tests executing real JS in `makepad_js::JsRuntime` against `MockGpuBackend`.
 
+#![forbid(unsafe_code)]
+
 use std::any::{Any, TypeId};
 use std::sync::Arc;
 
 use makepad_js::vm::Vm;
 use makepad_js::{GcTracer, HostClassId, HostTraceHook, JsException, JsRuntime, JsValue, PropFlags};
 use makepad_web_types::{
-    GpuCommand, GpuRenderPassCmd, GpuShaderVarType, MockGpuBackend, WebGlActiveAttrib,
+    GpuCommand, GpuError, GpuRenderPassCmd, GpuShaderVarType, MockGpuBackend, WebGlActiveAttrib,
     WebGlActiveUniform, WebGlActiveUniformBlock, WebGlProgramReflection, WebGlShaderVersion,
 };
 use makepad_web_webgl::{
@@ -124,10 +126,191 @@ fn sample_threejs_reflection() -> WebGlProgramReflection {
             referenced_by_vertex: true,
             referenced_by_fragment: true,
         }],
+        frag_outputs: Vec::new(),
+        frag_output_mask: 0b0001,
+        frag_output_kinds: 0,
+        vs_outputs: Vec::new(),
+        has_flat_varyings: false,
         default_uniform_block_bytes: 192,
         rt_uniform_offset: Some(160),
         frag_y_uniform_offset: Some(176),
+        raster_uniform_offset: None,
         info_log: String::new(),
+    }
+}
+
+#[test]
+fn webgl_required_arguments_precede_conversion_and_state_changes() {
+    for webgl2 in [false, true] {
+        TestHarness::new(webgl2).eval_ok(r#"
+            const proto = Object.getPrototypeOf(gl);
+            for (const name of Object.keys(proto)) {
+                const fn = Object.getOwnPropertyDescriptor(proto, name).value;
+                if (typeof fn !== "function" || !fn.length) continue;
+                try { fn.apply(gl, new Array(fn.length - 1)); }
+                catch (e) { if (e instanceof TypeError) continue; throw e; }
+                throw new Error("Missing required argument accepted by " + name);
+            }
+            let converted = false;
+            try { gl.clearColor({valueOf() { converted = true; return 1; }}, 1, 1); }
+            catch (e) { if (!(e instanceof TypeError)) throw e; }
+            if (converted || gl.getParameter(gl.COLOR_CLEAR_VALUE)[0] !== 0 || gl.getError() !== gl.NO_ERROR)
+                throw new Error("Short call converted arguments or changed GL state");
+            gl.deleteBuffer(undefined);
+            if (gl.getParameter(gl.VERSION, 1) !== gl.getParameter(gl.VERSION))
+                throw new Error("Surplus arguments should be ignored");
+        "#);
+    }
+}
+
+#[test]
+fn pipeline_and_pixel_state_keep_the_last_valid_values() {
+    for webgl2 in [false, true] {
+        TestHarness::new(webgl2).eval_ok(r#"
+            function verify(pname, value, error = gl.NO_ERROR) {
+                if (gl.getError() !== error || gl.getParameter(pname) !== value) {
+                    throw new Error("Incorrect GL state " + pname);
+                }
+            }
+            for (const func of [gl.NEVER, gl.LESS, gl.EQUAL, gl.LEQUAL,
+                                gl.GREATER, gl.NOTEQUAL, gl.GEQUAL, gl.ALWAYS]) {
+                gl.depthFunc(func);
+                verify(gl.DEPTH_FUNC, func);
+            }
+            gl.depthFunc(gl.KEEP);
+            verify(gl.DEPTH_FUNC, gl.ALWAYS, gl.INVALID_ENUM);
+            gl.stencilOpSeparate(gl.BACK, gl.INVERT, gl.INCR_WRAP, gl.DECR_WRAP);
+            gl.stencilOp(gl.ZERO, gl.LESS, gl.REPLACE);
+            verify(gl.STENCIL_BACK_FAIL, gl.INVERT, gl.INVALID_ENUM);
+            verify(gl.STENCIL_BACK_PASS_DEPTH_FAIL, gl.INCR_WRAP);
+            verify(gl.STENCIL_BACK_PASS_DEPTH_PASS, gl.DECR_WRAP);
+            verify(gl.STENCIL_FAIL, gl.KEEP);
+            gl.pixelStorei(gl.UNPACK_ALIGNMENT, 8);
+            gl.pixelStorei(gl.UNPACK_ALIGNMENT, 3);
+            verify(gl.UNPACK_ALIGNMENT, 8, gl.INVALID_VALUE);
+            gl.pixelStorei(gl.UNPACK_COLORSPACE_CONVERSION_WEBGL, -1);
+            verify(gl.UNPACK_COLORSPACE_CONVERSION_WEBGL, gl.BROWSER_DEFAULT_WEBGL, gl.INVALID_ENUM);
+            const gl2 = WebGL2RenderingContext;
+            if (gl instanceof gl2) {
+                gl.pixelStorei(gl.PACK_SKIP_ROWS, 7);
+                gl.pixelStorei(gl.PACK_SKIP_ROWS, -1);
+                verify(gl.PACK_SKIP_ROWS, 7, gl.INVALID_VALUE);
+                gl.blendEquationSeparate(gl.MIN, gl.MAX);
+            } else {
+                gl.pixelStorei(gl2.PACK_SKIP_ROWS, -1);
+                verify(gl.PACK_ALIGNMENT, 4, gl.INVALID_ENUM);
+                gl.blendEquation(gl2.MIN);
+                verify(gl.BLEND_EQUATION_RGB, gl.FUNC_ADD, gl.INVALID_ENUM);
+                const ext = gl.getExtension("EXT_blend_minmax");
+                gl.blendEquationSeparate(ext.MIN_EXT, ext.MAX_EXT);
+            }
+            verify(gl.BLEND_EQUATION_RGB, gl2.MIN);
+            verify(gl.BLEND_EQUATION_ALPHA, gl2.MAX);
+        "#);
+    }
+}
+
+#[test]
+fn draw_and_state_arguments_convert_left_to_right_before_validation() {
+    for webgl2 in [false, true] {
+        TestHarness::new(webgl2).eval_ok(r#"
+            function check(receiver, name, count) {
+                const marker = {};
+                let next = 0;
+                const args = Array.from({length: count}, (_, i) => ({
+                    valueOf() {
+                        if (next++ !== i) throw new Error("Conversion order in " + name);
+                        if (i === count - 1) throw marker;
+                        return 0;
+                    }
+                }));
+                try { receiver[name](...args); }
+                catch (e) {
+                    if (e !== marker) throw e;
+                    if (next === count && gl.getError() === gl.NO_ERROR) return;
+                }
+                throw new Error("Wrong conversion count or GL error in " + name);
+            }
+            check(gl, "drawArrays", 3);
+            check(gl, "drawElements", 4);
+            check(gl, "blendFuncSeparate", 4);
+            check(gl, "stencilOpSeparate", 4);
+            check(gl, "viewport", 4);
+            check(gl, "renderbufferStorage", 4);
+            if (gl instanceof WebGL2RenderingContext) {
+                check(gl, "drawArraysInstanced", 4);
+                check(gl, "drawElementsInstanced", 5);
+                check(gl, "drawRangeElements", 6);
+                check(gl, "renderbufferStorageMultisample", 5);
+            } else {
+                const angle = gl.getExtension("ANGLE_instanced_arrays");
+                check(angle, "drawArraysInstancedANGLE", 4);
+                check(angle, "drawElementsInstancedANGLE", 5);
+            }
+        "#);
+    }
+}
+
+#[test]
+fn webgl_reflection_getters_and_extensions_check_their_receivers() {
+    TestHarness::new(false).eval_ok(r#"
+        function rejects(fn) {
+            try { fn(); } catch (e) { if (e instanceof TypeError) return; throw e; }
+            throw new Error("Expected TypeError");
+        }
+        const format = gl.getShaderPrecisionFormat(gl.VERTEX_SHADER, gl.HIGH_INT);
+        const proto = WebGLShaderPrecisionFormat.prototype;
+        if (Object.getPrototypeOf(format) !== proto || Object.keys(format).length)
+            throw new Error("Precision fields belong to the prototype");
+        for (const [field, expected] of [["rangeMin", 31], ["rangeMax", 30], ["precision", 0]]) {
+            const d = Object.getOwnPropertyDescriptor(proto, field);
+            if (d.set || !d.enumerable || !d.configurable || d.get.call(format) !== expected)
+                throw new Error(field);
+            rejects(() => d.get.call(Object.create(proto)));
+        }
+        rejects(() => Object.getOwnPropertyDescriptor(WebGLActiveInfo.prototype, "size").get.call(format));
+        const lose = gl.getExtension("WEBGL_lose_context");
+        const vao = gl.getExtension("OES_vertex_array_object");
+        rejects(() => lose.loseContext.call(vao));
+        rejects(() => vao.createVertexArrayOES.call(lose));
+        if (gl.isContextLost() || !vao.createVertexArrayOES()) throw new Error("Wrong receiver changed state");
+    "#);
+}
+
+#[test]
+fn clip_control_and_draw_extensions_follow_webgl_context_state() {
+    for webgl2 in [false, true] {
+        TestHarness::new(webgl2).eval_ok(r#"
+            function eq(a, b) { if (a !== b) throw new Error(a + " !== " + b); }
+            eq(gl.getParameter(gl.ALIASED_POINT_SIZE_RANGE).join(), "1,511");
+            eq(gl.getParameter(0x935C), null);
+            eq(gl.getError(), gl.INVALID_ENUM);
+            const clip = gl.getExtension("EXT_clip_control");
+            eq(gl.getParameter(clip.CLIP_ORIGIN_EXT), clip.LOWER_LEFT_EXT);
+            eq(gl.getParameter(clip.CLIP_DEPTH_MODE_EXT), clip.NEGATIVE_ONE_TO_ONE_EXT);
+            clip.clipControlEXT(clip.UPPER_LEFT_EXT, clip.ZERO_TO_ONE_EXT);
+            clip.clipControlEXT(clip.LOWER_LEFT_EXT, 0);
+            eq(gl.getError(), gl.INVALID_ENUM);
+            eq(gl.getParameter(clip.CLIP_ORIGIN_EXT), 0x8CA2);
+            eq(gl.getParameter(clip.CLIP_DEPTH_MODE_EXT), 0x935F);
+            const isGL2 = gl instanceof WebGL2RenderingContext;
+            eq(!!gl.getExtension("EXT_conservative_depth"), isGL2);
+            if (!isGL2) {
+                gl.getVertexAttrib(0, 0x88FE);
+                eq(gl.getError(), gl.INVALID_ENUM);
+            }
+            const multi = gl.getExtension("WEBGL_multi_draw");
+            eq(gl.getVertexAttrib(0, 0x88FE), 0);
+            eq(gl.getError(), gl.NO_ERROR);
+            multi.multiDrawArraysWEBGL(gl.POINTS, [0], 0, [0], 0, -1);
+            eq(gl.getError(), gl.INVALID_VALUE);
+            multi.multiDrawElementsWEBGL(gl.POINTS, [1], 0, gl.UNSIGNED_BYTE, [0], 4294967296, 1);
+            eq(gl.getError(), gl.INVALID_OPERATION);
+            multi.multiDrawArraysInstancedWEBGL(gl.POINTS, [0], 0, [1], 0, [], 0, 1);
+            eq(gl.getError(), gl.INVALID_OPERATION);
+            multi.multiDrawElementsInstancedWEBGL(gl.POINTS, [], 0, gl.UNSIGNED_BYTE, [], 0, [], 0, 0);
+            eq(gl.getError(), gl.NO_ERROR);
+        "#);
     }
 }
 
@@ -216,6 +399,28 @@ fn webgl_constants_and_state_roundtrip() {
         true;
     "##);
     assert_eq!(ok.as_bool(), Some(true));
+}
+
+#[test]
+fn repeated_context_method_and_constant_lookups() {
+    for webgl2 in [false, true] {
+        let mut h = TestHarness::new(webgl2);
+        h.eval_ok(r#"
+            function update(ctx) {
+                for (let i = 0; i < 8192; ++i) {
+                    ctx.enable(ctx.SCISSOR_TEST);
+                    ctx.scissor(i, 2, 16, 8);
+                    ctx.disable(ctx.SCISSOR_TEST);
+                }
+                return ctx.getParameter(ctx.SCISSOR_BOX)[0];
+            }
+            update(gl);
+        "#);
+        let start = std::time::Instant::now();
+        assert_eq!(h.eval_ok("update(gl)").as_number(), Some(8191.));
+        println!("WebGL{} state calls: {:?} for 8192 iterations", if webgl2 { 2 } else { 1 }, start.elapsed());
+        assert_eq!(h.eval_ok("!gl.isEnabled(gl.SCISSOR_TEST) && gl.getError() === gl.NO_ERROR").as_bool(), Some(true));
+    }
 }
 
 #[test]
@@ -320,7 +525,9 @@ fn webgl_typed_array_zero_copy_uploads() {
 #[test]
 fn webgl_vao_fbo_mrt_ubo_state_validation() {
     let mut h = TestHarness::new(true);
-    h.backend.set_next_webgl_reflection(Ok(sample_threejs_reflection()));
+    let mut mrt_refl = sample_threejs_reflection();
+    mrt_refl.frag_output_mask = 0b0011;
+    h.backend.set_next_webgl_reflection(Ok(mrt_refl));
     let ok = h.eval_ok(r##"
         function assertEq(a, b, msg) {
             if (a !== b) throw new Error((msg || "assertEq") + ": expected " + b + ", got " + a);
@@ -375,6 +582,7 @@ fn webgl_vao_fbo_mrt_ubo_state_validation() {
         assertEq(gl.checkFramebufferStatus(gl.FRAMEBUFFER), gl.FRAMEBUFFER_INCOMPLETE_ATTACHMENT, "depth on color slot");
 
         // Now attach valid color0 + color1 + depth RBO -> COMPLETE!
+        assertEq(!!gl.getExtension("EXT_color_buffer_half_float"), true, "half-float render target support");
         const c0 = gl.createTexture();
         gl.bindTexture(gl.TEXTURE_2D, c0);
         gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, 64, 64, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
@@ -383,6 +591,21 @@ fn webgl_vao_fbo_mrt_ubo_state_validation() {
         gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA16F, 64, 64, 0, gl.RGBA, gl.HALF_FLOAT, null);
         const rbo = gl.createRenderbuffer();
         gl.bindRenderbuffer(gl.RENDERBUFFER, rbo);
+        const supported = gl.getInternalformatParameter(gl.RENDERBUFFER, gl.RGBA8, gl.SAMPLES);
+        assertEq(supported.join(","), "4,2", "multisample counts");
+        for (let n = 0; n <= 4; ++n) {
+            gl.renderbufferStorageMultisample(gl.RENDERBUFFER, n, gl.RGBA8, 4, 4);
+            assertEq(gl.getRenderbufferParameter(gl.RENDERBUFFER, gl.RENDERBUFFER_SAMPLES),
+                [0, 2, 2, 4, 4][n], "round up to a supported sample count");
+        }
+        gl.renderbufferStorageMultisample(gl.RENDERBUFFER, 1, gl.RGBA8, 64, 64);
+        gl.framebufferRenderbuffer(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.RENDERBUFFER, rbo);
+        assertEq(gl.getParameter(gl.SAMPLES), 2, "the storage asked for one sample has the fewest there are");
+        assertEq(gl.getParameter(gl.SAMPLE_BUFFERS), 1, "one sample buffer");
+        gl.readPixels(0, 0, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, new Uint8Array(4));
+        assertEq(gl.getError(), gl.INVALID_OPERATION, "resolve before reading a sample buffer");
+        gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT1, gl.TEXTURE_2D, c1, 0);
+        assertEq(gl.checkFramebufferStatus(gl.FRAMEBUFFER), gl.FRAMEBUFFER_INCOMPLETE_MULTISAMPLE, "sample buffer and ordinary texture");
         gl.renderbufferStorage(gl.RENDERBUFFER, gl.DEPTH24_STENCIL8, 64, 64);
 
         gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, c0, 0);
@@ -396,16 +619,17 @@ fn webgl_vao_fbo_mrt_ubo_state_validation() {
         assertEq(gl.getParameter(gl.DRAW_BUFFER1), gl.COLOR_ATTACHMENT1, "DRAW_BUFFER1");
         assertEq(gl.getParameter(gl.DRAW_BUFFER2), gl.NONE, "DRAW_BUFFER2");
 
-        // 3. UBO bindBufferRange 256-byte offset alignment check
+        // 3. UBO bindBufferRange offset alignment check
         const ubo = gl.createBuffer();
         gl.bindBuffer(gl.UNIFORM_BUFFER, ubo);
         gl.bufferData(gl.UNIFORM_BUFFER, 512, gl.DYNAMIC_DRAW);
         assertEq(gl.getError(), gl.NO_ERROR, "clear before UBO range");
-        gl.bindBufferRange(gl.UNIFORM_BUFFER, 0, ubo, 128, 64); // unaligned!
+        assertEq(gl.getParameter(gl.UNIFORM_BUFFER_OFFSET_ALIGNMENT), 16, "Chrome's alignment on macOS");
+        gl.bindBufferRange(gl.UNIFORM_BUFFER, 0, ubo, 136, 64); // unaligned!
         assertEq(gl.getError(), gl.INVALID_VALUE, "unaligned UBO offset must fail with INVALID_VALUE");
-        gl.bindBufferRange(gl.UNIFORM_BUFFER, 0, ubo, 256, 64); // 256-byte aligned!
+        gl.bindBufferRange(gl.UNIFORM_BUFFER, 0, ubo, 144, 64);
         assertEq(gl.getError(), gl.NO_ERROR, "aligned UBO offset succeeds");
-        assertEq(gl.getIndexedParameter(gl.UNIFORM_BUFFER_START, 0), 256, "UBO start");
+        assertEq(gl.getIndexedParameter(gl.UNIFORM_BUFFER_START, 0), 144, "UBO start");
         assertEq(gl.getIndexedParameter(gl.UNIFORM_BUFFER_SIZE, 0), 64, "UBO size");
         gl.bindBufferRange(gl.UNIFORM_BUFFER, 0, ubo, 256, 128); // the reflected block's 128 bytes
 
@@ -414,7 +638,7 @@ fn webgl_vao_fbo_mrt_ubo_state_validation() {
         gl.shaderSource(vs, "#version 300 es\nvoid main(){gl_Position=vec4(0.0);}");
         gl.compileShader(vs);
         const fs = gl.createShader(gl.FRAGMENT_SHADER);
-        gl.shaderSource(fs, "#version 300 es\nprecision highp float; out vec4 c; void main(){c=vec4(1.0);}");
+        gl.shaderSource(fs, "#version 300 es\nprecision highp float; layout(location=0) out vec4 c0; layout(location=1) out vec4 c1; void main(){c0=vec4(1.0);c1=vec4(1.0);}");
         gl.compileShader(fs);
         const prog = gl.createProgram();
         gl.attachShader(prog, vs); gl.attachShader(prog, fs);
@@ -425,7 +649,19 @@ fn webgl_vao_fbo_mrt_ubo_state_validation() {
         gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
         gl.drawArrays(gl.LINE_LOOP, 0, 4);                        // 4 verts -> 8 LineList indices
         gl.drawElements(gl.TRIANGLE_FAN, 5, gl.UNSIGNED_BYTE, 0); // 5 verts -> 9 TriangleList indices
-        const sync = gl.fenceSync(gl.SYNC_GPU_COMMANDS_COMPLETE, 0);
+        globalThis.__sync = gl.fenceSync(gl.SYNC_GPU_COMMANDS_COMPLETE, 0);
+        // Same JS turn must remain unsignaled per WebGL2 sync timing-attack mitigation.
+        assertEq(gl.clientWaitSync(globalThis.__sync, gl.SYNC_FLUSH_COMMANDS_BIT, 0), gl.TIMEOUT_EXPIRED, "sync unsignaled same turn");
+        assertEq(gl.getSyncParameter(globalThis.__sync, gl.SYNC_STATUS), gl.UNSIGNALED, "SYNC_STATUS UNSIGNALED same turn");
+        true;
+    "##);
+    assert_eq!(ok.as_bool(), Some(true));
+    let _ = h.host.webgl.poll_events();
+    let ok2 = h.eval_ok(r##"
+        function assertEq(a, b, msg) {
+            if (a !== b) throw new Error((msg || "assertEq") + ": expected " + b + ", got " + a);
+        }
+        const sync = globalThis.__sync;
         const waitRes = gl.clientWaitSync(sync, gl.SYNC_FLUSH_COMMANDS_BIT, 0);
         assertEq(waitRes === gl.CONDITION_SATISFIED || waitRes === gl.ALREADY_SIGNALED, true, "sync signaled");
         assertEq(gl.getSyncParameter(sync, gl.SYNC_STATUS), gl.SIGNALED, "SYNC_STATUS SIGNALED");
@@ -433,7 +669,7 @@ fn webgl_vao_fbo_mrt_ubo_state_validation() {
         assertEq(gl.getError(), gl.NO_ERROR, "final NO_ERROR");
         true;
     "##);
-    assert_eq!(ok.as_bool(), Some(true));
+    assert_eq!(ok2.as_bool(), Some(true));
 
     // Verify lazy pass batching collapsed both draws into ONE RenderPass with 2 color attachments
     // and exact emulated index counts (8 for 4-vert LINE_LOOP, 9 for 5-vert TRIANGLE_FAN).
@@ -504,13 +740,22 @@ fn webgl_extensions_and_anti_fingerprinting() {
         assertEq(gl.getExtension("EXT_disjoint_timer_query"), null, "timer query blocked");
         assertEq(gl.getExtension("EXT_disjoint_timer_query_webgl2"), null, "timer query gl2 blocked");
         assertEq(supported.includes("EXT_disjoint_timer_query"), false, "not listed");
+        // What enumeration shows is Chrome's: the listing order, the interfaces, the attributes.
+        const named = (n) => n.replace("EXT_sRGB", "EXT_texture_sRGB").toLowerCase();
+        assertEq(supported.map(named).join(), supported.map(named).sort().join(), "extensions in order");
+        const aniso = gl.getExtension("EXT_texture_filter_anisotropic");
+        assertEq(String(aniso), "[object EXTTextureFilterAnisotropic]", "extension interface");
+        assertEq(Object.keys(aniso).length, 0, "constants are the prototype's");
+        assertEq(aniso.MAX_TEXTURE_MAX_ANISOTROPY_EXT, 0x84FF, "inherited constant");
+        assertEq(Object.keys(gl.getContextAttributes()).join(), "alpha,antialias,depth,desynchronized,failIfMajorPerformanceCaveat,"
+            + "powerPreference,premultipliedAlpha,preserveDrawingBuffer,stencil,xrCompatible", "attribute order");
 
-        // Generic sanitized strings (even via WEBGL_debug_renderer_info!)
-        assertEq(gl.getParameter(gl.VENDOR), "Makepad", "VENDOR");
-        assertEq(gl.getParameter(gl.RENDERER), "Makepad WebGL", "RENDERER");
+        // Chrome's strings on macOS (even via WEBGL_debug_renderer_info!)
+        assertEq(gl.getParameter(gl.VENDOR), "WebKit", "VENDOR");
+        assertEq(gl.getParameter(gl.RENDERER), "WebKit WebGL", "RENDERER");
         const dbg = gl.getExtension("WEBGL_debug_renderer_info");
-        assertEq(gl.getParameter(dbg.UNMASKED_VENDOR_WEBGL), "Makepad", "UNMASKED_VENDOR");
-        assertEq(gl.getParameter(dbg.UNMASKED_RENDERER_WEBGL), "Makepad WebGL", "UNMASKED_RENDERER");
+        assertEq(gl.getParameter(dbg.UNMASKED_VENDOR_WEBGL), "Google Inc. (Apple)", "UNMASKED_VENDOR");
+        assertEq(gl.getParameter(dbg.UNMASKED_RENDERER_WEBGL), "ANGLE (Apple, ANGLE Metal Renderer: Apple M1, Unspecified Version)", "UNMASKED_RENDERER");
 
         // Exercise OES_vertex_array_object & ANGLE_instanced_arrays extension methods
         const vaoExt = gl.getExtension("OES_vertex_array_object");
@@ -523,6 +768,12 @@ fn webgl_extensions_and_anti_fingerprinting() {
         ang.vertexAttribDivisorANGLE(0, 4);
         assertEq(gl.getVertexAttrib(0, ang.VERTEX_ATTRIB_ARRAY_DIVISOR_ANGLE), 4, "divisorANGLE");
         assertEq(gl.getError(), gl.NO_ERROR, "GL1 ext NO_ERROR");
+        vaoExt.deleteVertexArrayOES(vao);
+        assertEq(gl.getParameter(vaoExt.VERTEX_ARRAY_BINDING_OES), null, "deleting a bound VAO");
+        assertEq(vaoExt.isVertexArrayOES(vao), false, "deleted VAO");
+        assertEq(gl.getError(), gl.NO_ERROR, "VAO deletion");
+        vaoExt.bindVertexArrayOES(vao);
+        assertEq(gl.getError(), gl.INVALID_OPERATION, "binding a deleted VAO");
         true;
     "##);
     assert_eq!(ok1.as_bool(), Some(true));
@@ -534,11 +785,11 @@ fn webgl_extensions_and_anti_fingerprinting() {
             if (a !== b) throw new Error((msg || "assertEq") + ": expected " + b + ", got " + a);
         }
         assertEq(gl.getExtension("EXT_disjoint_timer_query_webgl2"), null, "GL2 timer query null");
-        assertEq(gl.getParameter(gl.VENDOR), "Makepad", "GL2 VENDOR");
-        assertEq(gl.getParameter(gl.RENDERER), "Makepad WebGL", "GL2 RENDERER");
+        assertEq(gl.getParameter(gl.VENDOR), "WebKit", "GL2 VENDOR");
+        assertEq(gl.getParameter(gl.RENDERER), "WebKit WebGL", "GL2 RENDERER");
         const dbg = gl.getExtension("WEBGL_debug_renderer_info");
-        assertEq(gl.getParameter(dbg.UNMASKED_VENDOR_WEBGL), "Makepad", "GL2 UNMASKED_VENDOR");
-        assertEq(gl.getParameter(dbg.UNMASKED_RENDERER_WEBGL), "Makepad WebGL", "GL2 UNMASKED_RENDERER");
+        assertEq(gl.getParameter(dbg.UNMASKED_VENDOR_WEBGL), "Google Inc. (Apple)", "GL2 UNMASKED_VENDOR");
+        assertEq(gl.getParameter(dbg.UNMASKED_RENDERER_WEBGL), "ANGLE (Apple, ANGLE Metal Renderer: Apple M1, Unspecified Version)", "GL2 UNMASKED_RENDERER");
         assertEq(gl.getExtension("EXT_color_buffer_float") !== null, true, "GL2 float FBO");
         true;
     "##);
@@ -546,6 +797,35 @@ fn webgl_extensions_and_anti_fingerprinting() {
 }
 
 struct MockCorsImageProvider;
+
+#[test]
+fn tex_image_2d_preserves_high_precision_dom_samples() {
+    use makepad_web_webgl::{DecodedImage, ExternalPixels};
+    struct Pixels(fn(u16) -> [u16; 4]);
+    impl ExternalImageProvider for Pixels {
+        fn resolve_decoded_image(&mut self, _: &mut Vm, _: JsValue) -> Result<Option<DecodedImage>, JsException> {
+            let pixels = (0..8).flat_map(self.0).collect();
+            Ok(Some(DecodedImage { width: 8, height: 1, pixels: ExternalPixels::Rgba16(pixels),
+                origin_clean: true, bitmap: None }))
+        }
+    }
+    let mut h = TestHarness::new(true);
+    h.host.webgl.set_external_image_provider(Some(Box::new(Pixels(|i| [i * 64, 0, 0, u16::MAX]))));
+    let result = h.eval_ok("gl.bindTexture(gl.TEXTURE_2D, gl.createTexture());
+        gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGB10_A2, 8, 1, 0, gl.RGBA, gl.UNSIGNED_INT_2_10_10_10_REV, {});
+        gl.getError() === gl.NO_ERROR");
+    assert_eq!(result.as_bool(), Some(true));
+    let expected: Vec<u8> = (0..8u32).flat_map(|r| (r | (3 << 30)).to_le_bytes()).collect();
+    assert_eq!(h.backend.snapshot_record().texture_writes.last().unwrap().data, expected);
+
+    // A display-p3 unpack moves the sRGB colours to those primaries.
+    h.host.webgl.set_external_image_provider(Some(Box::new(Pixels(|_| [u16::MAX, 0, 0, u16::MAX]))));
+    let space = h.eval_ok("gl.unpackColorSpace = 'display-p3'; gl.unpackColorSpace = 'rec2020';
+        gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, {});
+        gl.unpackColorSpace === 'display-p3' && gl.getError() === gl.NO_ERROR");
+    assert_eq!(space.as_bool(), Some(true), "an unknown colour space changes nothing");
+    assert_eq!(h.backend.snapshot_record().texture_writes.last().unwrap().data[..4], [234, 51, 35, 255]);
+}
 
 impl ExternalImageProvider for MockCorsImageProvider {
     fn resolve_image(&mut self, vm: &mut Vm, val: JsValue) -> Result<Option<ExternalImageData>, JsException> {
@@ -567,6 +847,7 @@ impl ExternalImageProvider for MockCorsImageProvider {
             height: 2,
             rgba8: vec![255u8; 16],
             origin_clean: clean,
+            bitmap: None,
         }))
     }
 }
@@ -599,28 +880,29 @@ fn webgl_cors_taint_security_error() {
         }
         assertEq(texErrName, "SecurityError", "texImage2D SecurityError");
 
-        // And subsequent readPixels ALSO throws SecurityError because canvas is tainted!
-        let readErrName = null;
-        try {
-            gl.readPixels(0, 0, 2, 2, gl.RGBA, gl.UNSIGNED_BYTE, px);
-        } catch (e) {
-            readErrName = e.name;
-        }
-        assertEq(readErrName, "SecurityError", "readPixels SecurityError");
+        // The rejected data never reaches the context: it stays clean and readPixels works.
+        gl.readPixels(0, 0, 2, 2, gl.RGBA, gl.UNSIGNED_BYTE, px);
+        assertEq(gl.getError(), gl.NO_ERROR, "readPixels after the rejected upload");
         true;
     "##);
     assert_eq!(ok.as_bool(), Some(true));
-    assert!(!h.host.webgl.is_context_origin_clean(h.ctx_id));
+    assert!(h.host.webgl.is_context_origin_clean(h.ctx_id), "a rejected cross-origin upload leaves the context clean");
 }
 
 #[test]
 fn webgl_context_lost_and_restore() {
     let mut h = TestHarness::new(true);
+    h.host.webgl.mark_context_tainted(h.ctx_id);
     let ok = h.eval_ok(r##"
         function assertEq(a, b, msg) {
             if (a !== b) throw new Error((msg || "assertEq") + ": expected " + b + ", got " + a);
         }
         const loseExt = gl.getExtension("WEBGL_lose_context");
+        const oldBuffer = gl.createBuffer();
+        gl.bindBuffer(gl.ARRAY_BUFFER, oldBuffer);
+        gl.drawingBufferColorSpace = "display-p3";
+        gl.unpackColorSpace = "display-p3";
+        gl.viewport(1, 2, 3, 4);
         gl.enable(gl.DEPTH_TEST);
         assertEq(gl.isContextLost(), false, "initially alive");
 
@@ -630,7 +912,9 @@ fn webgl_context_lost_and_restore() {
         assertEq(gl.getError(), gl.CONTEXT_LOST_WEBGL, "first error CONTEXT_LOST_WEBGL");
         assertEq(gl.getError(), gl.NO_ERROR, "subsequent error NO_ERROR");
         assertEq(gl.getContextAttributes(), null, "attrs null when lost");
-        assertEq(gl.createBuffer(), null, "createBuffer null when lost");
+        const inert = gl.createBuffer();
+        assertEq(inert !== null, true, "lost context creates an inert buffer handle");
+        assertEq(gl.isBuffer(inert), false, "inert buffer has no storage");
         assertEq(gl.isEnabled(gl.DEPTH_TEST), false, "isEnabled false when lost");
         assertEq(gl.drawingBufferWidth, 0, "width 0 when lost");
         // Draws/clears suppressed cleanly with no crash
@@ -638,23 +922,50 @@ fn webgl_context_lost_and_restore() {
         gl.drawArrays(gl.TRIANGLES, 0, 3);
         gl.flush();
 
-        // Restore context
         loseExt.restoreContext();
+        assertEq(gl.getError(), gl.INVALID_OPERATION, "dispatch has not authorized restore");
+        true;
+    "##);
+    assert_eq!(ok.as_bool(), Some(true));
+    let lost = h.host.webgl.poll_events();
+    assert!(matches!(lost.as_slice(), [WebGlContextEventNotice::ContextLost { .. }]));
+    h.host.webgl.finish_context_lost_event(h.ctx_id, true);
+    let ok = h.eval_ok(r##"
+        loseExt.restoreContext();
+        loseExt.restoreContext();
+        assertEq(gl.isContextLost(), true, "defer restoration until the following turn");
+        assertEq(gl.getError(), gl.NO_ERROR, "requesting restoration twice is allowed");
+        true;
+    "##);
+    assert_eq!(ok.as_bool(), Some(true));
+    let events = h.host.webgl.poll_events();
+    assert!(matches!(events.as_slice(), [WebGlContextEventNotice::ContextRestored { .. }]));
+    assert!(!h.host.webgl.is_context_origin_clean(h.ctx_id));
+    let ok = h.eval_ok(r##"
         assertEq(gl.isContextLost(), false, "restored");
         assertEq(gl.getError(), gl.NO_ERROR, "restored NO_ERROR");
         assertEq(gl.drawingBufferWidth, 320, "width restored");
         assertEq(gl.isEnabled(gl.DEPTH_TEST), false, "state reset to defaults");
         assertEq(gl.getContextAttributes().alpha, true, "attrs restored");
+        assertEq(gl.getExtension("WEBGL_lose_context"), loseExt, "loss extension survives");
+        assertEq(gl.drawingBufferColorSpace, "display-p3", "canvas color space survives");
+        assertEq(gl.unpackColorSpace, "srgb", "pixel store resets");
+        assertEq(gl.getParameter(gl.VIEWPORT)[2], gl.drawingBufferWidth, "viewport resets");
+        assertEq(gl.getParameter(gl.ARRAY_BUFFER_BINDING), null, "binding resets");
         const b = gl.createBuffer();
         gl.bindBuffer(gl.ARRAY_BUFFER, b);
         assertEq(gl.isBuffer(b), true, "new buffer works after restore");
+        assertEq(gl.isBuffer(oldBuffer), false, "pre-loss object stays stale");
+        assertEq(gl.isBuffer(inert), false, "inert object stays stale");
         true;
     "##);
     assert_eq!(ok.as_bool(), Some(true));
 
-    let events = h.host.webgl.poll_events();
-    assert!(events.iter().any(|e| matches!(e, WebGlContextEventNotice::ContextLost { .. })));
-    assert!(events.iter().any(|e| matches!(e, WebGlContextEventNotice::ContextRestored { .. })));
+    h.eval_ok("loseExt.loseContext(); gl.getError()");
+    assert!(matches!(h.host.webgl.poll_events().as_slice(), [WebGlContextEventNotice::ContextLost { .. }]));
+    h.host.webgl.finish_context_lost_event(h.ctx_id, false);
+    assert_eq!(h.eval_ok("loseExt.restoreContext(); gl.getError() === gl.INVALID_OPERATION").as_bool(), Some(true));
+    assert!(h.host.webgl.poll_events().is_empty());
 }
 
 #[test]
@@ -677,8 +988,7 @@ fn webgl_threejs_init_probe_js() {
     assert_eq!(opts.power_preference, WebGlPowerPreference::HighPerformance);
 
     h.js.set_stress_gc(true);
-    h.backend.set_next_webgl_reflection(Ok(sample_threejs_reflection()));
-    let ok = h.eval_ok(r##"
+    h.eval_ok(r##"
         function assert(cond, msg) { if (!cond) throw new Error(msg || "assertion failed"); }
 
         // --- 1. Three.js r160 WebGLExtensions probe ---
@@ -761,6 +1071,9 @@ fn webgl_threejs_init_probe_js() {
         gl.bindTexture(gl.TEXTURE_3D, t3d);
         gl.texImage3D(gl.TEXTURE_3D, 0, gl.RGBA, 1, 1, 1, 0, gl.RGBA, gl.UNSIGNED_BYTE, emptyData);
 
+    "##);
+    h.backend.set_next_webgl_reflection(Ok(sample_threejs_reflection()));
+    let ok = h.eval_ok(r##"
         // --- 4. Three.js r160 WebGLPrograms compile/link/reflect/draw ---
         const vs = gl.createShader(gl.VERTEX_SHADER);
         gl.shaderSource(vs, "#version 300 es\nin vec3 position; uniform mat4 modelViewMatrix; void main(){ gl_Position = modelViewMatrix * vec4(position, 1.0); }");
@@ -781,9 +1094,16 @@ fn webgl_threejs_init_probe_js() {
         assert(gl.getProgramParameter(program, gl.ACTIVE_UNIFORMS) === 4, "active uniforms");
         assert(gl.getActiveAttrib(program, 0).name === "position", "attrib 0 name");
         assert(gl.getActiveUniform(program, 0).name === "modelViewMatrix", "uniform 0 name");
+        const weights = gl.getActiveUniform(program, 3);
+        assert(weights instanceof WebGLActiveInfo && !Object.keys(weights).length, "active info prototype");
+        assert(weights.name === "uWeights[0]" && weights.size === 4 && weights.type === gl.FLOAT, "active info fields");
         assert(gl.getAttribLocation(program, "position") === 0, "position loc");
 
         gl.useProgram(program);
+        const ubo = gl.createBuffer();
+        gl.bindBufferBase(gl.UNIFORM_BUFFER, 0, ubo);
+        gl.bufferData(gl.UNIFORM_BUFFER, 128, gl.DYNAMIC_DRAW);
+        gl.uniformBlockBinding(program, gl.getUniformBlockIndex(program, "SceneUniforms"), 0);
         const mv = new Float32Array([1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1]);
         gl.uniformMatrix4fv(gl.getUniformLocation(program, "modelViewMatrix"), false, mv);
         gl.uniform3fv(gl.getUniformLocation(program, "uColor"), [1.0, 0.5, 0.25]);
@@ -806,6 +1126,15 @@ fn webgl_threejs_init_probe_js() {
         gl.deleteShader(vs);
         gl.deleteShader(fs);
         assert(gl.getError() === gl.NO_ERROR, "zero GL errors after Three.js init probe");
+        const maxCombined = gl.getParameter(gl.MAX_COMBINED_TEXTURE_IMAGE_UNITS);
+        assert(maxCombined >= 32, "WebGL2 requires at least 32 combined texture units");
+        for (let u = 0; u < maxCombined; u++) {
+            gl.activeTexture(gl.TEXTURE0 + u);
+        }
+        assert(gl.getError() === gl.NO_ERROR, "zero GL errors across all combined texture units");
+        gl.activeTexture(gl.TEXTURE0 + maxCombined);
+        assert(gl.getError() === gl.INVALID_ENUM, "out-of-range texture unit records INVALID_ENUM");
+        gl.activeTexture(gl.TEXTURE0);
         true;
     "##);
     assert_eq!(ok.as_bool(), Some(true));
@@ -833,8 +1162,10 @@ fn webgl_tex_image_2d_reads_image_bitmaps() {
             if !flag("__bitmap") {
                 return Ok(None);
             }
-            let (width, height, rgba8) = if flag("__closed") { (0, 0, Vec::new()) } else { (1, 1, vec![9, 8, 7, 255]) };
-            Ok(Some(ExternalImageData { width, height, rgba8, origin_clean: true }))
+            let (width, height, rgba8) = if flag("__closed") { (0, 0, Vec::new()) }
+                else if flag("__rows") { (1, 2, vec![24, 16, 8, 32, 90, 60, 30, 128]) }
+                else { (1, 1, vec![9, 8, 7, 255]) };
+            Ok(Some(ExternalImageData { width, height, rgba8, origin_clean: true, bitmap: Some(flag("__premultiplied")) }))
         },
     )));
     let got = h.eval_ok(r##"
@@ -860,4 +1191,117 @@ fn webgl_tex_image_2d_reads_image_bitmaps() {
     assert_eq!(got, "0,0,0,0,1282,1282,1282,SecurityError", "per source: getError() or the thrown name");
     let uploads: Vec<Vec<u8>> = h.backend.snapshot_record().texture_writes.into_iter().map(|w| w.data).collect();
     assert_eq!(uploads, vec![vec![9, 8, 7, 255], vec![1, 2, 3, 4], vec![5, 6, 7, 8], vec![10, 11, 12, 13]], "only usable sources upload");
+    let result = h.eval_ok(r##"
+        gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, true);
+        gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, true);
+        [up({__bitmap: true, __rows: true}), up({__bitmap: true, __rows: true, __premultiplied: true})].join(",");
+    "##);
+    assert_eq!(h.js.to_rust_string(result).unwrap(), "0,0", "both bitmap alpha modes upload");
+    let writes = h.backend.snapshot_record().texture_writes;
+    assert_eq!(writes.len(), 6);
+    for write in &writes[4..] {
+        assert_eq!(write.data, [24,16,8,32, 90,60,30,128], "bitmap rows and alpha are preserved");
+        assert!(!write.layout.flip_y && !write.layout.premultiply_alpha, "GPU sees converted rows");
+    }
+}
+
+#[test]
+fn webgl_uploads_convert_client_rows_and_validate_pbo_sources() {
+    let mut h = TestHarness::new(true);
+    h.eval_ok(r##"
+        function error(expected, what) {
+            const actual = gl.getError();
+            if (actual !== expected) throw new Error(what + ": " + actual);
+        }
+        const t = gl.TEXTURE_2D, p = gl.PIXEL_UNPACK_BUFFER, invalid = gl.INVALID_OPERATION;
+        gl.bindTexture(t, gl.createTexture());
+        const image = src => gl.texImage2D(t, 0, gl.RGB8, 1, 2, 0, gl.RGB, gl.UNSIGNED_BYTE, src);
+        const sub = src => gl.texSubImage2D(t, 0, 0, 0, 1, 2, gl.RGB, gl.UNSIGNED_BYTE, src);
+        const bytes = new Uint8Array([99,98, 1,2,3,0, 4,5,6]);
+        image(bytes.subarray(2)); error(0, "view byte range");
+        image(new DataView(bytes.buffer, 2)); error(invalid, "a DataView is no pixel view");
+        image(bytes.subarray(3)); error(invalid, "short source");
+        sub(2); error(invalid, "offset without buffer");
+        gl.bindBuffer(p, gl.createBuffer());
+        gl.bufferData(p, bytes, gl.STATIC_DRAW);
+        sub(2); error(0, "row padding and PBO byte offset");
+        sub(3); error(invalid, "short buffer");
+        sub(-1); error(gl.INVALID_VALUE, "negative byte offset");
+        sub(bytes); error(invalid, "view with buffer");
+        sub({width: 1, height: 2, data: bytes}); error(invalid, "image with buffer");
+        gl.texImage2D(t, 0, gl.R16F, 1, 1, 0, gl.RED, gl.HALF_FLOAT, 1); error(invalid, "unaligned offset");
+        gl.bindBuffer(p, null);
+        gl.texSubImage2D(t, 0, 0, 0, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, bytes);
+        error(invalid, "RGB8 still defined after failed redefinition");
+        gl.pixelStorei(gl.UNPACK_ROW_LENGTH, 2);
+        gl.pixelStorei(gl.UNPACK_SKIP_PIXELS, 1);
+        const depthStencil = new Uint32Array(bytes.buffer, 0, 2);
+        gl.texImage2D(t, 0, gl.DEPTH24_STENCIL8, 1, 1, 0, gl.DEPTH_STENCIL, gl.UNSIGNED_INT_24_8, depthStencil);
+        error(0, "raw depth/stencil with skip");
+        gl.pixelStorei(gl.UNPACK_ROW_LENGTH, 0);
+        gl.pixelStorei(gl.UNPACK_SKIP_PIXELS, 0);
+        gl.bindTexture(gl.TEXTURE_3D, gl.createTexture());
+        const volume = src => gl.texImage3D(gl.TEXTURE_3D, 0, gl.RGB8, 1, 1, 2, 0, gl.RGB, gl.UNSIGNED_BYTE, src);
+        volume(bytes.subarray(2)); error(0, "two client slices");
+        gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, true);
+        volume(bytes); error(invalid, "flip on 3D view");
+        gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, false);
+        gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, true);
+        gl.bindBuffer(p, gl.createBuffer());
+        gl.bufferData(p, bytes, gl.STATIC_DRAW);
+        volume(0); error(invalid, "premultiply on 3D buffer offset");
+    "##);
+    let writes = h.backend.snapshot_record().texture_writes;
+    assert_eq!(writes.len(), 4, "failed uploads never write");
+    for i in [0, 1, 3] {
+        assert_eq!(writes[i].data, [1,2,3,255, 4,5,6,255], "write {i} expands both RGB pixels");
+        assert_eq!(writes[i].layout.bytes_per_row, Some(4), "tight RGBA stride");
+        assert_eq!(writes[i].layout.rows_per_image, Some(writes[i].layout.height), "tight slice stride");
+    }
+    assert_eq!(writes[2].layout.offset, 4, "raw upload skips one packed texel");
+    assert_eq!(writes[2].layout.bytes_per_row, Some(8), "raw upload retains client stride");
+    assert_eq!(&writes[2].data[4..8], &[3,0,4,5], "raw bytes reach the GPU intact");
+}
+
+/// The GL error code alone hides why the device refused work: the reason reaches the page once
+/// per distinct message, as a diagnostic the runtime prints to the console. A pipeline state the
+/// device refused is not asked for again on the next draw.
+#[test]
+fn gpu_refusals_carry_their_reason_once() {
+    let mut h = TestHarness::new(true);
+    let too_big = 512 * 1024 * 1024;
+    let err = h.eval_ok(&format!(
+        "const b = gl.createBuffer(); gl.bindBuffer(gl.ARRAY_BUFFER, b);
+         gl.bufferData(gl.ARRAY_BUFFER, {too_big}, gl.STATIC_DRAW);
+         gl.bufferData(gl.ARRAY_BUFFER, {too_big}, gl.STATIC_DRAW); gl.getError()"
+    ));
+    assert_eq!(err.as_number(), Some(f64::from(makepad_web_webgl::constants::OUT_OF_MEMORY)));
+    let notes = h.host.webgl.poll_events();
+    let [WebGlContextEventNotice::Diagnostic { ctx_id, message }] = notes.as_slice() else { panic!("one diagnostic: {notes:?}") };
+    assert_eq!(*ctx_id, h.ctx_id);
+    assert!(message.contains("max_buffer_size"), "{message}");
+    assert!(h.host.webgl.poll_events().is_empty(), "a reason is told once");
+
+    let mut refl = sample_threejs_reflection();
+    (refl.uniforms, refl.uniform_blocks, refl.rt_uniform_offset, refl.frag_y_uniform_offset) = (Vec::new(), Vec::new(), None, None);
+    refl.attributes.truncate(1);
+    refl.default_uniform_block_bytes = 0;
+    h.backend.set_next_webgl_reflection(Ok(refl));
+    h.backend.fail_next_render_pipeline(GpuError::ShaderCompile("payload refused".into()));
+    let errs = h.eval_ok(r##"
+        const sh = (t, src) => { const s = gl.createShader(t); gl.shaderSource(s, src); gl.compileShader(s); return s; };
+        const p = gl.createProgram();
+        gl.attachShader(p, sh(gl.VERTEX_SHADER, "#version 300 es\nin vec3 position; void main(){ gl_Position = vec4(position, 1.0); }"));
+        gl.attachShader(p, sh(gl.FRAGMENT_SHADER, "#version 300 es\nprecision highp float; out vec4 c; void main(){ c = vec4(1.0); }"));
+        gl.linkProgram(p); gl.useProgram(p);
+        gl.bindBuffer(gl.ARRAY_BUFFER, gl.createBuffer());
+        gl.bufferData(gl.ARRAY_BUFFER, new Float32Array(9), gl.STATIC_DRAW);
+        gl.enableVertexAttribArray(0); gl.vertexAttribPointer(0, 3, gl.FLOAT, false, 0, 0);
+        const errs = [];
+        for (let i = 0; i < 2; i++) { gl.drawArrays(gl.TRIANGLES, 0, 3); errs.push(gl.getError()); }
+        errs.join() === [gl.INVALID_OPERATION, gl.INVALID_OPERATION].join()"##);
+    assert_eq!(errs.as_bool(), Some(true), "both draws in the refused state fail");
+    assert!(h.backend.snapshot_record().render_pipelines.is_empty(), "the refused state is not asked for again");
+    let notes = h.host.webgl.poll_events();
+    assert!(matches!(notes.as_slice(), [WebGlContextEventNotice::Diagnostic { message, .. }] if message.contains("payload refused")), "{notes:?}");
 }

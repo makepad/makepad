@@ -18,7 +18,8 @@ fn load(url: &str, html: &str, config: RuntimeConfig) -> PageSession {
 fn navigate(config: RuntimeConfig, url: &str, routes: &[(&str, &str, &[(&str, &str)], &str)]) -> PageSession {
     let mut mock = MockTransport::default();
     for (address, mime, headers, body) in routes {
-        let mut response = RawHttpResponse::new(200, body.as_bytes().to_vec());
+        let redirect = headers.iter().any(|(k, _)| k.eq_ignore_ascii_case("location"));
+        let mut response = RawHttpResponse::new(if redirect { 302 } else { 200 }, body.as_bytes().to_vec());
         response.headers = [("content-type", *mime)].iter().chain(headers.iter()).map(|(k, v)| (k.to_string(), v.to_string())).collect();
         mock.insert("GET", &Url::parse(address).unwrap(), response);
     }
@@ -50,6 +51,99 @@ fn wait_for(page: &mut PageSession, expr: &str, want: &str) {
         page.advance_time(Duration::from_millis(1), true, &mut FixedTextMeasurer);
         std::thread::sleep(Duration::from_millis(2));
     }
+}
+
+#[test]
+fn a_ready_port_yields_to_animation_and_keeps_its_fifo_runnable() {
+    let mut page = load("https://messages.example/", "<body></body>", RuntimeConfig::default());
+    eval(&mut page, r#"
+        window.log = [];
+        window.channel = new MessageChannel();
+        channel.port1.onmessage = ({ data }) => {
+            log.push(data);
+            Promise.resolve().then(() => log.push('m' + data));
+            if (data === 1) requestAnimationFrame(() => log.push('frame'));
+            if (data === 2) channel.port2.postMessage(4);
+        };
+        for (let i = 1; i <= 3; ++i) channel.port2.postMessage(i);
+    "#);
+    turn(&mut page);
+    assert_eq!(eval(&mut page, "log.join()"), "1,m1,frame");
+    assert_eq!(page.next_wakeup(), Some(Duration::ZERO));
+    page.poll(&mut FixedTextMeasurer);
+    assert_eq!(eval(&mut page, "log.join()"), "1,m1,frame,2,m2,3,m3");
+    assert_eq!(page.next_wakeup(), Some(Duration::ZERO), "the repost is ready for the next turn");
+    page.poll(&mut FixedTextMeasurer);
+    assert_eq!(eval(&mut page, "log.join()"), "1,m1,frame,2,m2,3,m3,4,m4");
+
+    eval(&mut page, r#"
+        window.second = new MessageChannel();
+        second.port1.onmessage = ({ data }) => {
+            log.push(data);
+            if (data === "start") {
+                channel.port2.postMessage(5);
+                Promise.resolve().then(() => second.port2.postMessage("end"));
+                setTimeout(() => log.push("timer"), 0);
+            }
+        };
+        log.length = 0;
+        second.port2.postMessage("start");
+    "#);
+    page.poll(&mut FixedTextMeasurer);
+    assert_eq!(eval(&mut page, "log.join()"), "start,timer");
+    assert_eq!(page.next_wakeup(), Some(Duration::ZERO));
+    page.poll(&mut FixedTextMeasurer);
+    assert_eq!(eval(&mut page, "log.join()"), "start,timer,5,m5,end");
+
+    // A hidden document receives no display ticks. Keep serving the port.
+    page.set_visibility(false, &mut FixedTextMeasurer);
+    eval(&mut page, "log.length = 0; channel.port2.postMessage(1); channel.port2.postMessage(3);");
+    page.poll(&mut FixedTextMeasurer);
+    assert_eq!(eval(&mut page, "log.join()"), "1,m1,3,m3");
+}
+
+#[test]
+fn a_pending_frame_allows_port_progress_between_display_ticks() {
+    let mut page = load("https://messages.example/", "<body></body>", RuntimeConfig::default());
+    eval(&mut page, r#"
+        window.queue = new MessageChannel();
+        window.log = [];
+        requestAnimationFrame(() => log.push('frame'));
+        queue.port1.onmessage = ({ data }) => log.push(data);
+        for (let i = 1; i <= 3; ++i) queue.port2.postMessage(i);
+    "#);
+    for expected in ["1", "1,2"] {
+        page.poll(&mut FixedTextMeasurer);
+        assert_eq!(eval(&mut page, "log.join()"), expected);
+        assert_eq!(page.next_wakeup(), Some(Duration::ZERO));
+    }
+    turn(&mut page);
+    assert_eq!(eval(&mut page, "log.join()"), "1,2,3,frame");
+}
+
+#[test]
+fn a_port_backlog_runs_across_frames_without_waiting_for_a_timer() {
+    let mut page = load("https://messages.example/", "<body></body>", RuntimeConfig::default());
+    eval(&mut page, r#"
+        window.queue = new MessageChannel();
+        window.log = [];
+        queue.port1.onmessage = ({ data }) => {
+            log.push(data);
+            if (data % 32 === 0) requestAnimationFrame(() => log.push('frame'));
+        };
+        for (let i = 0; i < 129; ++i) queue.port2.postMessage(i);
+    "#);
+    let mut expected = Vec::new();
+    for i in 0..129 {
+        expected.push(i.to_string());
+        if i % 32 == 0 {
+            assert_eq!(page.next_wakeup(), Some(Duration::ZERO));
+            turn(&mut page);
+            expected.push("frame".to_owned());
+            assert_eq!(eval(&mut page, "log.join()"), expected.join(","));
+        }
+    }
+    assert_ne!(page.next_wakeup(), Some(Duration::ZERO));
 }
 
 #[test]
@@ -91,6 +185,31 @@ fn message_channel_wiz_next_tick_and_start_semantics() {
     eval(&mut page, "c2.port1.close(); c2.port2.postMessage('after-close')");
     turn(&mut page);
     assert_eq!(eval(&mut page, "ticks.length"), "3", "a closed port receives nothing");
+}
+
+#[test]
+fn ports_that_only_lead_to_each_other_are_collected() {
+    let mut page = load("https://www.google.com/", "<!doctype html><body></body>", RuntimeConfig::default());
+    eval(&mut page, r#"
+        window.log = [];
+        const open = name => {
+            const { port1, port2 } = new MessageChannel();
+            port1.onmessage = e => log.push(name + e.data);
+            port2.onmessage = () => {};
+            return [port1, port2];
+        };
+        window.alone = open('alone').map(port => new WeakRef(port));
+        window.held = open('held')[1];
+        open('waiting')[1].postMessage(1);
+        0
+    "#);
+    page.collect_garbage();
+    turn(&mut page);
+    page.collect_garbage();
+    assert_eq!(eval(&mut page, "alone.map(ref => ref.deref()).join()"), ",", "nothing can post to either");
+    eval(&mut page, "held.postMessage(2)");
+    turn(&mut page);
+    assert_eq!(eval(&mut page, "log.join()"), "waiting1,held2", "a message on its way and a port in hand keep theirs");
 }
 
 #[test]
@@ -171,13 +290,16 @@ fn broadcast_channel_cross_tab_same_origin_and_opaque_isolation() {
 #[test]
 fn performance_observer_buffered_mark_measure_resource_navigation_paint_longtask() {
     let html = r#"<!doctype html><title>t</title><body><p>content</p>
-        <script src="https://cdn.test/a.js"></script><script src="https://cdn.test/b.js"></script></body>"#;
+        <script src="https://cdn.test/a.js"></script><script src="https://cdn.test/b.js"></script>
+        <script src="https://cdn.test/c.js"></script></body>"#;
     let mut page = navigate(RuntimeConfig::default(), "https://www.google.com/", &[
         ("https://www.google.com/", "text/html", &[], html),
         ("https://cdn.test/a.js", "text/javascript", &[], "window.a = 1;"),
         ("https://cdn.test/b.js", "text/javascript", &[("timing-allow-origin", "*")], "window.b = 2;"),
+        ("https://cdn.test/c.js", "text/plain", &[("location", "https://cdn2.test/c.js")], ""),
+        ("https://cdn2.test/c.js", "text/javascript", &[("timing-allow-origin", "*")], "window.c = 4;"),
     ]);
-    assert_eq!(eval(&mut page, "window.a + window.b"), "3");
+    assert_eq!(eval(&mut page, "window.a + window.b + window.c"), "7");
     assert_eq!(eval(&mut page, "PerformanceObserver.supportedEntryTypes.join()"), "longtask,mark,measure,navigation,paint,resource");
     eval(&mut page, r#"
         window.seen = []; window.live = []; window.life = [];
@@ -207,6 +329,8 @@ fn performance_observer_buffered_mark_measure_resource_navigation_paint_longtask
         [a.initiatorType, a.transferSize, a.encodedBodySize, a.requestStart, a.responseEnd >= a.startTime, b.transferSize > 0, b.decodedBodySize].join()
     "#);
     assert_eq!(resources, "script,0,0,0,true,true,13", "no Timing-Allow-Origin zeroes the cross-origin details");
+    // The last hop's `*` cannot grant the timing a hop before it withheld.
+    assert_eq!(eval(&mut page, "const c = r('https://cdn.test/c.js'); [c.transferSize, c.decodedBodySize, c.requestStart].join()"), "0,0,0");
     let errors = eval(&mut page, r#"
         const err = f => { try { f(); return 'ok'; } catch (e) { return e.name; } };
         const o = new PerformanceObserver(() => {});

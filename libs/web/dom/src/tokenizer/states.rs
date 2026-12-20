@@ -10,9 +10,10 @@ impl Tokenizer {
         if self.state == S::MarkupDeclarationOpen {
             return self.markup_declaration_open();
         }
+        let start = self.pos;
         let c: Option<char> = if self.pos < self.end() {
-            let c = self.input[self.pos];
-            self.pos += 1;
+            let c = self.input[self.pos..].chars().next().unwrap();
+            self.pos += c.len_utf8();
             Some(c)
         } else if self.closed() {
             None
@@ -22,9 +23,7 @@ impl Tokenizer {
         // Puts the character back and continues in another state.
         macro_rules! reconsume {
             ($state:expr) => {{
-                if c.is_some() {
-                    self.pos -= 1;
-                }
+                self.pos = start;
                 self.state = $state;
             }};
         }
@@ -68,6 +67,7 @@ impl Tokenizer {
                 }
                 Some('?') => {
                     self.comment.clear();
+                    self.instruction_open = true;
                     reconsume!(S::BogusComment);
                 }
                 None => {
@@ -97,10 +97,7 @@ impl Tokenizer {
             S::TagName => match c {
                 Some(c) if is_ws(c) => self.state = S::BeforeAttributeName,
                 Some('/') => self.state = S::SelfClosingStartTag,
-                Some('>') => {
-                    self.state = S::Data;
-                    self.emit_tag();
-                }
+                Some('>') => self.emit_tag(),
                 Some('\0') => self.tag.name.push('\u{FFFD}'),
                 Some(c) => self.tag.name.push(c.to_ascii_lowercase()),
                 None => self.emit_eof(),
@@ -139,10 +136,7 @@ impl Tokenizer {
                 match c {
                     Some(ch) if is_ws(ch) && appropriate => self.state = S::BeforeAttributeName,
                     Some('/') if appropriate => self.state = S::SelfClosingStartTag,
-                    Some('>') if appropriate => {
-                        self.state = S::Data;
-                        self.emit_tag();
-                    }
+                    Some('>') if appropriate => self.emit_tag(),
                     Some(ch) if ch.is_ascii_alphabetic() => {
                         self.tag.name.push(ch.to_ascii_lowercase());
                         self.temp.push(ch);
@@ -155,63 +149,25 @@ impl Tokenizer {
                     }
                 }
             }
-            S::ScriptDataEscapeStart => match c {
+            S::ScriptDataEscapeStart | S::ScriptDataEscapeStartDash => match c {
                 Some('-') => {
-                    self.state = S::ScriptDataEscapeStartDash;
+                    self.state = if self.state == S::ScriptDataEscapeStart {
+                        S::ScriptDataEscapeStartDash
+                    } else {
+                        S::ScriptDataEscapedDashDash
+                    };
                     self.emit_char('-');
                 }
                 _ => reconsume!(S::ScriptData),
             },
-            S::ScriptDataEscapeStartDash => match c {
-                Some('-') => {
-                    self.state = S::ScriptDataEscapedDashDash;
-                    self.emit_char('-');
-                }
-                _ => reconsume!(S::ScriptData),
-            },
-            S::ScriptDataEscaped => match c {
-                Some('-') => {
-                    self.state = S::ScriptDataEscapedDash;
-                    self.emit_char('-');
-                }
-                Some('<') => self.state = S::RawLessThan(Raw::ScriptDataEscaped),
-                Some('\0') => self.emit_char('\u{FFFD}'),
-                Some(c) => self.emit_text(c, |c| matches!(c, '-' | '<' | '\0')),
-                None => self.emit_eof(),
-            },
-            S::ScriptDataEscapedDash => match c {
-                Some('-') => {
-                    self.state = S::ScriptDataEscapedDashDash;
-                    self.emit_char('-');
-                }
-                Some('<') => self.state = S::RawLessThan(Raw::ScriptDataEscaped),
-                Some('\0') => {
-                    self.state = S::ScriptDataEscaped;
-                    self.emit_char('\u{FFFD}');
-                }
-                Some(c) => {
-                    self.state = S::ScriptDataEscaped;
-                    self.emit_char(c);
-                }
-                None => self.emit_eof(),
-            },
-            S::ScriptDataEscapedDashDash => match c {
-                Some('-') => self.emit_char('-'),
-                Some('<') => self.state = S::RawLessThan(Raw::ScriptDataEscaped),
-                Some('>') => {
-                    self.state = S::ScriptData;
-                    self.emit_char('>');
-                }
-                Some('\0') => {
-                    self.state = S::ScriptDataEscaped;
-                    self.emit_char('\u{FFFD}');
-                }
-                Some(c) => {
-                    self.state = S::ScriptDataEscaped;
-                    self.emit_char(c);
-                }
-                None => self.emit_eof(),
-            },
+            S::ScriptDataEscaped | S::ScriptDataEscapedDash | S::ScriptDataEscapedDashDash => {
+                self.escaped_script(
+                    c,
+                    S::ScriptDataEscaped,
+                    S::ScriptDataEscapedDash,
+                    S::ScriptDataEscapedDashDash,
+                );
+            }
             S::ScriptDataDoubleEscapeStart | S::ScriptDataDoubleEscapeEnd => {
                 let start = self.state == S::ScriptDataDoubleEscapeStart;
                 match c {
@@ -237,58 +193,16 @@ impl Tokenizer {
                     }
                 }
             }
-            S::ScriptDataDoubleEscaped => match c {
-                Some('-') => {
-                    self.state = S::ScriptDataDoubleEscapedDash;
-                    self.emit_char('-');
-                }
-                Some('<') => {
-                    self.state = S::ScriptDataDoubleEscapedLessThan;
-                    self.emit_char('<');
-                }
-                Some('\0') => self.emit_char('\u{FFFD}'),
-                Some(c) => self.emit_text(c, |c| matches!(c, '-' | '<' | '\0')),
-                None => self.emit_eof(),
-            },
-            S::ScriptDataDoubleEscapedDash => match c {
-                Some('-') => {
-                    self.state = S::ScriptDataDoubleEscapedDashDash;
-                    self.emit_char('-');
-                }
-                Some('<') => {
-                    self.state = S::ScriptDataDoubleEscapedLessThan;
-                    self.emit_char('<');
-                }
-                Some('\0') => {
-                    self.state = S::ScriptDataDoubleEscaped;
-                    self.emit_char('\u{FFFD}');
-                }
-                Some(c) => {
-                    self.state = S::ScriptDataDoubleEscaped;
-                    self.emit_char(c);
-                }
-                None => self.emit_eof(),
-            },
-            S::ScriptDataDoubleEscapedDashDash => match c {
-                Some('-') => self.emit_char('-'),
-                Some('<') => {
-                    self.state = S::ScriptDataDoubleEscapedLessThan;
-                    self.emit_char('<');
-                }
-                Some('>') => {
-                    self.state = S::ScriptData;
-                    self.emit_char('>');
-                }
-                Some('\0') => {
-                    self.state = S::ScriptDataDoubleEscaped;
-                    self.emit_char('\u{FFFD}');
-                }
-                Some(c) => {
-                    self.state = S::ScriptDataDoubleEscaped;
-                    self.emit_char(c);
-                }
-                None => self.emit_eof(),
-            },
+            S::ScriptDataDoubleEscaped
+            | S::ScriptDataDoubleEscapedDash
+            | S::ScriptDataDoubleEscapedDashDash => {
+                self.escaped_script(
+                    c,
+                    S::ScriptDataDoubleEscaped,
+                    S::ScriptDataDoubleEscapedDash,
+                    S::ScriptDataDoubleEscapedDashDash,
+                );
+            }
             S::ScriptDataDoubleEscapedLessThan => match c {
                 Some('/') => {
                     self.temp.clear();
@@ -321,10 +235,7 @@ impl Tokenizer {
                 Some(c) if is_ws(c) => {}
                 Some('/') => self.state = S::SelfClosingStartTag,
                 Some('=') => self.state = S::BeforeAttributeValue,
-                Some('>') => {
-                    self.state = S::Data;
-                    self.emit_tag();
-                }
+                Some('>') => self.emit_tag(),
                 None => self.emit_eof(),
                 Some(_) => {
                     self.start_attr();
@@ -335,10 +246,7 @@ impl Tokenizer {
                 Some(c) if is_ws(c) => {}
                 Some('"') => self.state = S::AttributeValueDouble,
                 Some('\'') => self.state = S::AttributeValueSingle,
-                Some('>') => {
-                    self.state = S::Data;
-                    self.emit_tag();
-                }
+                Some('>') => self.emit_tag(),
                 _ => reconsume!(S::AttributeValueUnquoted),
             },
             S::AttributeValueDouble | S::AttributeValueSingle => {
@@ -354,10 +262,7 @@ impl Tokenizer {
             S::AttributeValueUnquoted => match c {
                 Some(c) if is_ws(c) => self.state = S::BeforeAttributeName,
                 Some('&') => return self.char_ref_in_attr(),
-                Some('>') => {
-                    self.state = S::Data;
-                    self.emit_tag();
-                }
+                Some('>') => self.emit_tag(),
                 Some('\0') => self.attr_value_push('\u{FFFD}'),
                 Some(c) => self.attr_value_push(c),
                 None => self.emit_eof(),
@@ -365,53 +270,34 @@ impl Tokenizer {
             S::AfterAttributeValueQuoted => match c {
                 Some(c) if is_ws(c) => self.state = S::BeforeAttributeName,
                 Some('/') => self.state = S::SelfClosingStartTag,
-                Some('>') => {
-                    self.state = S::Data;
-                    self.emit_tag();
-                }
+                Some('>') => self.emit_tag(),
                 None => self.emit_eof(),
                 Some(_) => reconsume!(S::BeforeAttributeName),
             },
             S::SelfClosingStartTag => match c {
                 Some('>') => {
                     self.tag.self_closing = true;
-                    self.state = S::Data;
                     self.emit_tag();
                 }
                 None => self.emit_eof(),
                 Some(_) => reconsume!(S::BeforeAttributeName),
             },
             S::BogusComment => match c {
-                Some('>') => {
-                    self.state = S::Data;
-                    self.emit_comment();
-                }
-                None => {
-                    self.emit_comment();
-                    self.emit_eof();
-                }
+                Some('>') => self.close_comment(),
+                None => self.comment_eof(),
                 Some('\0') => self.comment.push('\u{FFFD}'),
                 Some(c) => self.comment.push(c),
             },
             S::MarkupDeclarationOpen => {}
             S::CommentStart => match c {
                 Some('-') => self.state = S::CommentStartDash,
-                Some('>') => {
-                    self.state = S::Data;
-                    self.emit_comment();
-                }
+                Some('>') => self.close_comment(),
                 _ => reconsume!(S::Comment),
             },
-            S::CommentStartDash => match c {
+            S::CommentStartDash | S::CommentEndDash => match c {
                 Some('-') => self.state = S::CommentEnd,
-                Some('>') => {
-                    self.state = S::Data;
-                    self.emit_comment();
-                }
-                None => {
-                    self.emit_comment();
-                    self.emit_eof();
-                }
+                Some('>') if self.state == S::CommentStartDash => self.close_comment(),
+                None => self.comment_eof(),
                 Some(_) => {
                     self.comment.push('-');
                     reconsume!(S::Comment);
@@ -424,10 +310,7 @@ impl Tokenizer {
                 }
                 Some('-') => self.state = S::CommentEndDash,
                 Some('\0') => self.comment.push('\u{FFFD}'),
-                None => {
-                    self.emit_comment();
-                    self.emit_eof();
-                }
+                None => self.comment_eof(),
                 Some(c) => self.comment.push(c),
             },
             S::CommentLessThan => match c {
@@ -447,28 +330,11 @@ impl Tokenizer {
                 _ => reconsume!(S::CommentEndDash),
             },
             S::CommentLessThanBangDashDash => reconsume!(S::CommentEnd),
-            S::CommentEndDash => match c {
-                Some('-') => self.state = S::CommentEnd,
-                None => {
-                    self.emit_comment();
-                    self.emit_eof();
-                }
-                Some(_) => {
-                    self.comment.push('-');
-                    reconsume!(S::Comment);
-                }
-            },
             S::CommentEnd => match c {
-                Some('>') => {
-                    self.state = S::Data;
-                    self.emit_comment();
-                }
+                Some('>') => self.close_comment(),
                 Some('!') => self.state = S::CommentEndBang,
                 Some('-') => self.comment.push('-'),
-                None => {
-                    self.emit_comment();
-                    self.emit_eof();
-                }
+                None => self.comment_eof(),
                 Some(_) => {
                     self.comment.push_str("--");
                     reconsume!(S::Comment);
@@ -479,14 +345,8 @@ impl Tokenizer {
                     self.comment.push_str("--!");
                     self.state = S::CommentEndDash;
                 }
-                Some('>') => {
-                    self.state = S::Data;
-                    self.emit_comment();
-                }
-                None => {
-                    self.emit_comment();
-                    self.emit_eof();
-                }
+                Some('>') => self.close_comment(),
+                None => self.comment_eof(),
                 Some(_) => {
                     self.comment.push_str("--!");
                     reconsume!(S::Comment);
@@ -505,8 +365,7 @@ impl Tokenizer {
                 Some(c) if is_ws(c) => {}
                 Some('>') => {
                     self.doctype = Doctype { force_quirks: true, ..Doctype::default() };
-                    self.state = S::Data;
-                    self.emit_doctype();
+                    self.close_doctype();
                 }
                 None => {
                     self.doctype = Doctype { force_quirks: true, ..Doctype::default() };
@@ -521,10 +380,7 @@ impl Tokenizer {
             },
             S::DoctypeName => match c {
                 Some(c) if is_ws(c) => self.state = S::AfterDoctypeName,
-                Some('>') => {
-                    self.state = S::Data;
-                    self.emit_doctype();
-                }
+                Some('>') => self.close_doctype(),
                 None => self.doctype_eof(),
                 Some(c) => {
                     let c = if c == '\0' { '\u{FFFD}' } else { c.to_ascii_lowercase() };
@@ -533,14 +389,11 @@ impl Tokenizer {
             },
             S::AfterDoctypeName => match c {
                 Some(c) if is_ws(c) => {}
-                Some('>') => {
-                    self.state = S::Data;
-                    self.emit_doctype();
-                }
+                Some('>') => self.close_doctype(),
                 None => self.doctype_eof(),
                 Some(_) => {
                     // The keyword starts at the character just consumed.
-                    self.pos -= 1;
+                    self.pos = start;
                     let public = self.lookahead("PUBLIC", true);
                     let system = self.lookahead("SYSTEM", true);
                     if public == Some(true) {
@@ -557,98 +410,65 @@ impl Tokenizer {
                     }
                 }
             },
-            S::AfterDoctypePublicKeyword | S::BeforeDoctypePublicId => match c {
-                Some(c) if is_ws(c) => self.state = S::BeforeDoctypePublicId,
-                Some('"') => {
-                    self.doctype.public_id = Some(String::new());
-                    self.state = S::DoctypePublicIdDouble;
-                }
-                Some('\'') => {
-                    self.doctype.public_id = Some(String::new());
-                    self.state = S::DoctypePublicIdSingle;
-                }
-                Some('>') => self.doctype_abrupt_end(),
-                None => self.doctype_eof(),
-                Some(_) => {
-                    self.doctype.force_quirks = true;
-                    reconsume!(S::BogusDoctype);
-                }
-            },
-            S::DoctypePublicIdDouble | S::DoctypePublicIdSingle => {
-                let quote = if self.state == S::DoctypePublicIdDouble { '"' } else { '\'' };
+            S::AfterDoctypePublicKeyword | S::BeforeDoctypePublicId
+            | S::AfterDoctypePublicId | S::BetweenDoctypePublicAndSystem
+            | S::AfterDoctypeSystemKeyword | S::BeforeDoctypeSystemId => {
+                let public = matches!(self.state, S::AfterDoctypePublicKeyword | S::BeforeDoctypePublicId);
+                let optional = matches!(self.state, S::AfterDoctypePublicId | S::BetweenDoctypePublicAndSystem);
                 match c {
-                    Some(c) if c == quote => self.state = S::AfterDoctypePublicId,
+                    Some(c) if is_ws(c) => {
+                        self.state = if public {
+                            S::BeforeDoctypePublicId
+                        } else if optional {
+                            S::BetweenDoctypePublicAndSystem
+                        } else {
+                            S::BeforeDoctypeSystemId
+                        };
+                    }
+                    Some(quote @ ('"' | '\'')) => {
+                        let double = quote == '"';
+                        if public {
+                            self.doctype.public_id = Some(String::new());
+                            self.state = if double { S::DoctypePublicIdDouble } else { S::DoctypePublicIdSingle };
+                        } else {
+                            self.doctype.system_id = Some(String::new());
+                            self.state = if double { S::DoctypeSystemIdDouble } else { S::DoctypeSystemIdSingle };
+                        }
+                    }
+                    Some('>') if optional => self.close_doctype(),
                     Some('>') => self.doctype_abrupt_end(),
                     None => self.doctype_eof(),
-                    Some(c) => {
-                        let c = if c == '\0' { '\u{FFFD}' } else { c };
-                        self.doctype.public_id.get_or_insert_with(String::new).push(c);
+                    Some(_) => {
+                        self.doctype.force_quirks = true;
+                        reconsume!(S::BogusDoctype);
                     }
                 }
             }
-            S::AfterDoctypePublicId | S::BetweenDoctypePublicAndSystem => match c {
-                Some(c) if is_ws(c) => self.state = S::BetweenDoctypePublicAndSystem,
-                Some('>') => {
-                    self.state = S::Data;
-                    self.emit_doctype();
-                }
-                Some('"') => {
-                    self.doctype.system_id = Some(String::new());
-                    self.state = S::DoctypeSystemIdDouble;
-                }
-                Some('\'') => {
-                    self.doctype.system_id = Some(String::new());
-                    self.state = S::DoctypeSystemIdSingle;
-                }
-                None => self.doctype_eof(),
-                Some(_) => {
-                    self.doctype.force_quirks = true;
-                    reconsume!(S::BogusDoctype);
-                }
-            },
-            S::AfterDoctypeSystemKeyword | S::BeforeDoctypeSystemId => match c {
-                Some(c) if is_ws(c) => self.state = S::BeforeDoctypeSystemId,
-                Some('"') => {
-                    self.doctype.system_id = Some(String::new());
-                    self.state = S::DoctypeSystemIdDouble;
-                }
-                Some('\'') => {
-                    self.doctype.system_id = Some(String::new());
-                    self.state = S::DoctypeSystemIdSingle;
-                }
-                Some('>') => self.doctype_abrupt_end(),
-                None => self.doctype_eof(),
-                Some(_) => {
-                    self.doctype.force_quirks = true;
-                    reconsume!(S::BogusDoctype);
-                }
-            },
-            S::DoctypeSystemIdDouble | S::DoctypeSystemIdSingle => {
-                let quote = if self.state == S::DoctypeSystemIdDouble { '"' } else { '\'' };
+            S::DoctypePublicIdDouble | S::DoctypePublicIdSingle
+            | S::DoctypeSystemIdDouble | S::DoctypeSystemIdSingle => {
+                let public = matches!(self.state, S::DoctypePublicIdDouble | S::DoctypePublicIdSingle);
+                let double = matches!(self.state, S::DoctypePublicIdDouble | S::DoctypeSystemIdDouble);
+                let quote = if double { '"' } else { '\'' };
                 match c {
-                    Some(c) if c == quote => self.state = S::AfterDoctypeSystemId,
+                    Some(c) if c == quote => {
+                        self.state = if public { S::AfterDoctypePublicId } else { S::AfterDoctypeSystemId };
+                    }
                     Some('>') => self.doctype_abrupt_end(),
                     None => self.doctype_eof(),
                     Some(c) => {
-                        let c = if c == '\0' { '\u{FFFD}' } else { c };
-                        self.doctype.system_id.get_or_insert_with(String::new).push(c);
+                        let id = if public { &mut self.doctype.public_id } else { &mut self.doctype.system_id };
+                        id.get_or_insert_with(String::new).push(if c == '\0' { '\u{FFFD}' } else { c });
                     }
                 }
             }
             S::AfterDoctypeSystemId => match c {
                 Some(c) if is_ws(c) => {}
-                Some('>') => {
-                    self.state = S::Data;
-                    self.emit_doctype();
-                }
+                Some('>') => self.close_doctype(),
                 None => self.doctype_eof(),
                 Some(_) => reconsume!(S::BogusDoctype),
             },
             S::BogusDoctype => match c {
-                Some('>') => {
-                    self.state = S::Data;
-                    self.emit_doctype();
-                }
+                Some('>') => self.close_doctype(),
                 None => {
                     self.emit_doctype();
                     self.emit_eof();
@@ -679,6 +499,46 @@ impl Tokenizer {
         true
     }
 
+    /// Both escape levels track the last two dashes for the closing -->.
+    /// Only a single escape can turn a less-than sign into an end tag.
+    fn escaped_script(&mut self, c: Option<char>, text: State, dash: State, dash_dash: State) {
+        match c {
+            Some('-') => {
+                self.state = if self.state == text { dash } else { dash_dash };
+                self.emit_char('-');
+            }
+            Some('<') if text == State::ScriptDataDoubleEscaped => {
+                self.state = State::ScriptDataDoubleEscapedLessThan;
+                self.emit_char('<');
+            }
+            Some('<') => self.state = State::RawLessThan(Raw::ScriptDataEscaped),
+            Some('>') if self.state == dash_dash => {
+                self.state = State::ScriptData;
+                self.emit_char('>');
+            }
+            Some('\0') => {
+                self.state = text;
+                self.emit_char('\u{FFFD}');
+            }
+            Some(c) if self.state == text => self.emit_text(c, |c| matches!(c, '-' | '<' | '\0')),
+            Some(c) => {
+                self.state = text;
+                self.emit_char(c);
+            }
+            None => self.emit_eof(),
+        }
+    }
+
+    fn close_comment(&mut self) {
+        self.state = State::Data;
+        self.emit_comment();
+    }
+
+    fn comment_eof(&mut self) {
+        self.emit_comment();
+        self.emit_eof();
+    }
+
     /// The input ended inside a DOCTYPE.
     fn doctype_eof(&mut self) {
         self.doctype.force_quirks = true;
@@ -689,6 +549,10 @@ impl Tokenizer {
     /// A `>` cut a DOCTYPE short.
     fn doctype_abrupt_end(&mut self) {
         self.doctype.force_quirks = true;
+        self.close_doctype();
+    }
+
+    fn close_doctype(&mut self) {
         self.state = State::Data;
         self.emit_doctype();
     }

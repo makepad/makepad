@@ -5,7 +5,6 @@ use crate::background::{
     backdrop, canvas_background, decor, inline_decor_sliced, inset_shadows, outer_shadows,
     paint_background, radii,
 };
-use crate::effects::filter_ops;
 use crate::painter::{
     bg_context, canvas_rect, content, emit_column_rules, emit_marker_image, first_line_background,
     first_line_gradient, has_face, table_cells, table_edges, visible,
@@ -18,7 +17,7 @@ use crate::windowed::{filter_cull_expand, WindowPainter};
 use makepad_web_css::{BorderCollapse, Display};
 use makepad_web_layout::{CollapsedSeg, LineItem, PaintContent};
 use makepad_web_types::{BlendMode, BorderRadii, DisplayItem, Rect};
-use std::collections::HashMap;
+use makepad_web_css::FastMap;
 
 impl<'t> WindowPainter<'t> {
     pub(crate) fn emit_decor(&mut self, i: usize, cull: Bounds) {
@@ -47,13 +46,15 @@ impl<'t> WindowPainter<'t> {
         if i != 0 && self.index.own_bounds[i].intersect(cull).is_empty() {
             return;
         }
+        crate::subframe::emit_hit_region(self.tree, n, n.border_box, &mut self.items);
         if matches!(&n.content, PaintContent::Form(kind) if has_face(&n.style.box_style, kind)) {
             return;
         }
         if (self.index.flags[i] & FLAG_FIXED_BG) != 0 {
             self.has_fixed_bg_in_window = true;
         }
-        let ctx = bg_context(self.tree, i, None, self.viewport);
+        let mut mask = None;
+        let ctx = bg_context(self.tree, i, None, self.viewport, &mut self.texts, &mut mask);
         if n.style.inherited.border_collapse == BorderCollapse::Separate
             && matches!(
                 n.style.box_style.display,
@@ -72,7 +73,7 @@ impl<'t> WindowPainter<'t> {
                     outer_shadows(&n.style, n.border_box, outer, &mut self.items);
                     backdrop(&n.style.box_style, n.border_box, outer, &mut self.items);
                 }
-                if n.style.box_style.background_color.a > 0 || n.style.box_style.has_background_image() {
+                if n.style.box_style.paint.background_color.a > 0 || n.style.box_style.has_background_image() {
                     let mut cells = Vec::new();
                     if is_col {
                         if let Some(table_node) = n.parent {
@@ -81,6 +82,8 @@ impl<'t> WindowPainter<'t> {
                     } else {
                         table_cells(self.tree, i, &mut cells);
                     }
+                    // A row or column parted by columns is positioned as one box.
+                    let area = (n.fragment_count > 1).then(|| self.stitched.get_or_insert_with(|| crate::background::stitched_boxes(self.tree)).get(&i).copied()).flatten();
                     for c in cells {
                         let cell = &self.tree.nodes[c];
                         if cell.border_box.width <= 0.0
@@ -107,7 +110,7 @@ impl<'t> WindowPainter<'t> {
                             (cell.border_box, radii(&cell.style, cell.border_box))
                         };
                         self.items.push(DisplayItem::PushClip { rect: clip_rect, radii: clip_radii });
-                        paint_background(&n.style, n.border_box, n.content_box, ctx, &mut self.items);
+                        paint_background(&n.style, area.unwrap_or(n.border_box), area.unwrap_or(n.content_rect()), ctx, &mut self.items);
                         self.items.push(DisplayItem::PopClip);
                     }
                 }
@@ -118,36 +121,41 @@ impl<'t> WindowPainter<'t> {
             return;
         }
         let skip_bg = self.tree.canvas_background_node == Some(i);
-        let virt = (n.fragment_count > 1).then(|| {
+        // A cloned fragment is decorated on its own.
+        let virt = (n.fragment_count > 1 && !n.style.box_style.clones_decorations()).then(|| {
             self.stitched.get_or_insert_with(|| crate::background::stitched_boxes(self.tree)).get(&i).copied()
         }).flatten();
         if let Some(virt) = virt {
             crate::background::block_decor_sliced(n, virt, skip_bg, i == 0, ctx, &mut self.items);
         } else {
-            decor(&n.style, n.border_box, n.content_box, skip_bg, i == 0, ctx, &mut self.items);
+            crate::background::node_decor(n, n.border_box, n.content_rect(), skip_bg, i == 0, ctx, &mut self.items);
         }
-        emit_column_rules(n, &mut self.items);
-        first_line_background(self.tree, i, &mut self.items);
+        if !crate::skips_node_contents(n) {
+            emit_column_rules(self.tree, i, &mut self.items);
+            first_line_background(self.tree, i, &mut self.items);
+        }
     }
 
     pub(crate) fn emit_inline_decor(&mut self, block: usize, line: usize, item: usize) {
         if let LineItem::InlineBox { node, rect } = &self.tree.nodes[block].lines[line].items[item] {
             let n = &self.tree.nodes[*node];
+            crate::subframe::emit_hit_region(self.tree, n, *rect, &mut self.items);
             if (self.index.flags[*node] & FLAG_FIXED_BG) != 0 {
                 self.has_fixed_bg_in_window = true;
             }
-            let ctx = bg_context(self.tree, *node, Some((block, line)), self.viewport);
+            let mut mask = None;
+            let ctx = bg_context(self.tree, *node, Some((block, line)), self.viewport, &mut self.texts, &mut mask);
             let used = (line == 0).then(|| first_line_gradient(self.tree, block, &n.style)).flatten();
             let style = used.as_ref().unwrap_or(&n.style);
             let border = n.border_box;
-            let content_r = n.content_box;
+            let content_r = n.content_rect();
             let fragment_content = Rect::new(
                 rect.x + (content_r.x - border.x),
                 rect.y + (content_r.y - border.y),
                 (rect.width - (border.width - content_r.width)).max(0.0),
                 (rect.height - (border.height - content_r.height)).max(0.0),
             );
-            if !n.style.box_style.box_shadow.is_empty() {
+            if !n.style.box_style.paint.box_shadow.is_empty() && !n.style.box_style.clones_decorations() {
                 let mut frags: Vec<(usize, usize, Rect)> = Vec::new();
                 for (li, lb) in self.tree.nodes[block].lines.iter().enumerate() {
                     for (ii, it) in lb.items.iter().enumerate() {
@@ -183,16 +191,16 @@ impl<'t> WindowPainter<'t> {
 
     pub(crate) fn emit_table_edges(&mut self, i: usize, cull: Bounds) {
         let n = &self.tree.nodes[i];
-        if !visible(&n.style) || n.collapsed_edges.is_empty() {
+        if !visible(&n.style) || n.collapsed_edges().is_empty() {
             return;
         }
-        if n.collapsed_edges.len() < 64 {
-            table_edges(&n.collapsed_edges, &mut self.items);
+        if n.collapsed_edges().len() < 64 {
+            table_edges(n.collapsed_edges(), &mut self.items);
             return;
         }
         let expanded = cull.expand(32.0);
         let visible_edges: Vec<CollapsedSeg> = n
-            .collapsed_edges
+            .collapsed_edges()
             .iter()
             .copied()
             .filter(|e| !Bounds::from_rect(e.rect).intersect(expanded).is_empty())
@@ -208,13 +216,35 @@ impl<'t> WindowPainter<'t> {
                 self.emit_inline_decor(block, line, item);
                 self.queue_outline(*node, *rect);
             }
-            LineItem::Text(_) => self.text.line_text(self.tree, (block, line, item), &mut self.items),
+            LineItem::Text(t) => {
+                crate::subframe::emit_hit_region(self.tree, &self.tree.nodes[t.owner], t.rect, &mut self.items);
+                self.text.line_text(self.tree, (block, line, item), &mut self.texts, &mut self.items);
+            }
             LineItem::Atomic { node } => {
                 if !is_hoisted(self.tree, *node) && self.may_touch_node(*node, cull) {
                     self.paint(*node, false, &[], cull);
                 }
             }
         }
+    }
+
+    /// A float paints apart from the lines, still inside the opacity, filter and other
+    /// effects of the inline boxes around it. Returns how many states to pop.
+    pub(crate) fn push_enclosing_inline_effects(&mut self, block: usize, float: usize, mut cull: Bounds) -> (usize, Bounds) {
+        if self.tree.nodes[float].inline_parent_id.is_none() {
+            return (0, cull);
+        }
+        let ancestry = Ancestry::new(self.tree, block);
+        let around: Vec<usize> = std::iter::successors(ancestry.parent(float), |&u| ancestry.parent(u))
+            .filter(|&u| has_inline_effects(&self.tree.nodes[u].style.box_style))
+            .collect();
+        let mut pushed = 0;
+        for u in around.into_iter().rev() {
+            let (count, inner) = self.push_inline_effects(u, false, &[], cull);
+            pushed += count;
+            cull = inner;
+        }
+        (pushed, cull)
     }
 
     fn push_inline_effects(
@@ -226,12 +256,13 @@ impl<'t> WindowPainter<'t> {
     ) -> (usize, Bounds) {
         let bs = &self.tree.nodes[u].style.box_style;
         let mut pushed = 0;
-        if bs.mix_blend_mode != BlendMode::Normal {
-            self.push_state(DisplayItem::PushGroup { blend: bs.mix_blend_mode, isolate: true }, DisplayItem::PopGroup);
+        if bs.fx.mix_blend_mode != BlendMode::Normal {
+            self.push_state(DisplayItem::PushGroup { blend: bs.fx.mix_blend_mode, isolate: true }, DisplayItem::PopGroup);
             pushed += 1;
         }
-        if bs.opacity < 1.0 {
-            self.push_state(DisplayItem::PushOpacity(bs.opacity.clamp(0.0, 1.0)), DisplayItem::PopOpacity);
+        if bs.fx.opacity < 1.0 || self.compositor && bs.will_change_any(&["opacity"]) {
+            self.promote(u, self.items.len(), crate::LayerProperty::Opacity);
+            self.push_state(DisplayItem::PushOpacity(bs.fx.opacity.clamp(0.0, 1.0)), DisplayItem::PopOpacity);
             pushed += 1;
         }
         if include_mask && bs.mask().is_some() {
@@ -265,17 +296,18 @@ impl<'t> WindowPainter<'t> {
                     Rect::new(x, y, a.right().max(b.right()) - x, a.bottom().max(b.bottom()) - y)
                 })
                 .unwrap_or(self.tree.nodes[u].border_box);
-            cull = filter_cull_expand(cull, &filter_ops(&bs.filter));
-            self.push_state(crate::software::svg_defs_bridge::filter_item(&self.tree.nodes[u], bounds), DisplayItem::PopFilter);
+            let item = crate::software::svg_defs_bridge::filter_item(&self.tree.nodes[u], bounds);
+            cull = filter_cull_expand(cull, &item);
+            self.push_state(item, DisplayItem::PopFilter);
             pushed += 1;
         }
         // As in `stacking`: a Backdrop Root with a `backdrop-filter` inside and no layer of its
         // own isolates, and so does a context whose reparented boxes blend.
-        let has_blend = bs.mix_blend_mode != BlendMode::Normal;
-        let own_layer = has_blend || bs.opacity < 1.0 || (include_mask && bs.mask().is_some())
+        let has_blend = bs.fx.mix_blend_mode != BlendMode::Normal;
+        let own_layer = has_blend || bs.fx.opacity < 1.0 || (include_mask && bs.mask().is_some())
             || crate::software::svg_defs_bridge::has_filter(bs);
         let blends = self.index.reparented.get(&u).is_some_and(|cs| {
-            cs.iter().any(|&c| self.tree.nodes[c].style.box_style.mix_blend_mode != BlendMode::Normal)
+            cs.iter().any(|&c| self.tree.nodes[c].style.box_style.fx.mix_blend_mode != BlendMode::Normal)
         });
         if (!own_layer && crate::stacking::creates_backdrop_root(bs) && self.index.backdrop_descendant[u]) || (!has_blend && blends) {
             self.push_state(DisplayItem::PushGroup { blend: BlendMode::Normal, isolate: true }, DisplayItem::PopGroup);
@@ -411,18 +443,24 @@ impl<'t> WindowPainter<'t> {
 
     pub(crate) fn inline_content(&mut self, i: usize, cull: Bounds) {
         let n = &self.tree.nodes[i];
-        if (n.marker_image.is_some() || n.marker.is_some())
+        if (n.marker_image().is_some() || n.marker().is_some())
             && !self.index.own_bounds[i].intersect(cull).is_empty()
         {
             emit_marker_image(n, &mut self.items);
-            if let Some(m) = &n.marker {
-                self.text.marker(self.tree, m, &mut self.items);
+            if let Some(m) = n.marker() {
+                self.text.marker(self.tree, m, &mut self.texts, &mut self.items);
             }
         }
         if !matches!(n.content, PaintContent::Box | PaintContent::Inline) {
             if !self.index.own_bounds[i].intersect(cull).is_empty() {
-                content(n, &mut self.items);
-                crate::subframe::emit_node_subframe_mapped(self.tree, i, 0, &mut self.items, &mut self.isolate);
+                let start = self.items.len();
+                content(n, &mut self.texts, &mut self.items);
+                if self.compositor && matches!(n.content, PaintContent::Video(_) | PaintContent::Canvas(_)) {
+                    if let Some(k) = self.items[start..].iter().position(|v| matches!(v, DisplayItem::DrawVideo { .. } | DisplayItem::DrawCanvas { .. })) {
+                        self.promote(i, start + k, crate::LayerProperty::Surface);
+                    }
+                }
+                crate::subframe::emit_node_subframe_mapped(self.tree, i, 0, &mut self.texts, &mut self.items, &mut self.isolate);
             }
         }
         if !n.lines.is_empty() {
@@ -455,7 +493,7 @@ impl<'t> WindowPainter<'t> {
                             LineItem::Atomic { .. } => true,
                             LineItem::InlineBox { node, .. } => {
                                 let ib = &self.tree.nodes[*node];
-                                !ib.style.box_style.box_shadow.is_empty()
+                                !ib.style.box_style.paint.box_shadow.is_empty()
                                     || crate::background::has_outline(&ib.style)
                             }
                             LineItem::Text(_) => false,
@@ -475,7 +513,7 @@ impl<'t> WindowPainter<'t> {
                 let chains = self.effect_chains(i);
                 let tree = self.tree;
                 let mut item_group: Vec<Vec<Option<usize>>> = Vec::with_capacity(chains.len());
-                let mut group_items: HashMap<usize, Vec<(usize, usize)>> = HashMap::new();
+                let mut group_items: FastMap<usize, Vec<(usize, usize)>> = FastMap::default();
                 for (line, l) in chains.iter().enumerate() {
                     let groups = l.iter().enumerate().map(|(item, c)| {
                         let g = group_of(tree, c);
@@ -486,7 +524,7 @@ impl<'t> WindowPainter<'t> {
                     }).collect();
                     item_group.push(groups);
                 }
-                let mut emitted = HashMap::<usize, bool>::new();
+                let mut emitted = FastMap::<usize, bool>::default();
                 for (line, l) in n.lines.iter().enumerate() {
                     for item in 0..l.items.len() {
                         match item_group[line][item] {
@@ -531,8 +569,48 @@ impl<'t> WindowPainter<'t> {
             {
                 return;
             }
-            s.clipped(c, cull, |s, ic| s.inline_content(c, ic));
+            s.clipped(c, cull, false, |s, ic| s.inline_content(c, ic));
             s.queue_outline(c, s.tree.nodes[c].border_box);
         });
+    }
+}
+
+#[test]
+fn cloned_inline_shadows_use_each_fragments_padding_box_in_both_walks() {
+    use crate::{build_display_list, build_display_list_windowed, PaintIndex};
+    use makepad_web_css::{BoxShadow, ComputedStyle, PropId};
+    use makepad_web_layout::{compute_layout, LayoutInputNode};
+    use makepad_web_types::{BorderStyle, Color, EdgeSizes, FixedTextMeasurer, Size};
+
+    let mut style = ComputedStyle::default();
+    let root = style.anonymous_block();
+    let br = LayoutInputNode::element(4, "br", style.clone(), vec![]);
+    let bs = &mut style.box_style;
+    bs.ext.get_or_insert_with(Default::default).set_extra(PropId::BoxDecorationBreak, Some("clone".into()));
+    bs.border_width = EdgeSizes::all(2.);
+    bs.paint_mut().border_style = [BorderStyle::Solid; 4];
+    bs.paint_mut().box_shadow.push(BoxShadow {
+        offset_x: 0., offset_y: 0., blur: 0., spread: 200., color: Color::BLACK, inset: true,
+    });
+    let span = LayoutInputNode::element(2, "span", style, vec![
+        LayoutInputNode::text(3, "abc"), br, LayoutInputNode::text(5, "xyz"),
+    ]);
+    let viewport = Size::new(120., 120.);
+    let block = LayoutInputNode::element(1, "div", root, vec![span]);
+    let tree = compute_layout(&block, viewport, &mut FixedTextMeasurer);
+    let expected: Vec<_> = tree.root().unwrap().lines.iter().flat_map(|line| &line.items).filter_map(|item| {
+        let LineItem::InlineBox { node, rect } = item else { return None };
+        if tree.nodes[*node].style.box_style.paint.box_shadow.is_empty() { return None; }
+        Some(Rect::new(rect.x + 2., rect.y + 2., rect.width - 4., rect.height - 4.))
+    }).collect();
+    assert_eq!(expected.len(), 2);
+    let full = build_display_list(&tree, viewport);
+    let window = build_display_list_windowed(&tree, &PaintIndex::build(&tree), viewport, Size::ZERO);
+    for list in [&full, &window.list] {
+        let shadows: Vec<_> = list.items.iter().filter_map(|item| match item {
+            DisplayItem::BoxShadow(s) if s.inset => Some(s.rect),
+            _ => None,
+        }).collect();
+        assert_eq!(shadows, expected);
     }
 }

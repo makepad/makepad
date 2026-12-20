@@ -2,7 +2,7 @@
 #![forbid(unsafe_code)]
 
 use crate::anim_lerp::{length, lerp};
-use crate::{resolve_transform_matrix, LengthPercentage, TransformOp, TransformOrigin};
+use crate::{resolve_transform_matrix, LengthCtx, LengthPercentage, Token, TransformOp, TransformOrigin};
 use makepad_web_types::Rect;
 
 pub(crate) fn decompose(m: [f32; 6]) -> Option<[f32; 6]> {
@@ -27,6 +27,53 @@ pub(crate) fn matrix_pair(a: [f32; 6], b: [f32; 6], p: f32) -> Option<TransformO
     let [x, y, sx, sy, r, k]: [f32; 6] = std::array::from_fn(|i| lerp(a[i], b[i], p));
     let (sin, cos) = r.sin_cos();
     Some(TransformOp::Matrix([cos * sx, sin * sx, sy * (k * cos - sin), sy * (k * sin + cos), x, y]))
+}
+
+/// Interpolate the unmatched suffix as one matrix. An independent Z translation
+/// and positive Z scale can be factored out before doing the XY decomposition.
+fn matrix_tail(a: &[TransformOp], b: &[TransformOp], p: f32) -> Option<TransformOp> {
+    let origin = TransformOrigin::default();
+    let split = |ops: &[TransformOp]| {
+        if ops.iter().any(TransformOp::is_3d) {
+            let m = crate::resolve_transform_matrix3d(ops, &origin, Rect::ZERO)?;
+            if [2, 3, 6, 7, 8, 9, 11].iter().any(|&i| m[i] != 0.) || m[15] != 1. || m[10] <= 0. {
+                return None;
+            }
+            Some(([m[0], m[1], m[4], m[5], m[12], m[13]], m[10], m[14], true))
+        } else {
+            let xy = if ops.is_empty() { [1., 0., 0., 1., 0., 0.] } else { resolve_transform_matrix(ops, &origin, Rect::ZERO)? };
+            Some((xy, 1., 0., false))
+        }
+    };
+    let ((x, sx, tx, x3), (y, sy, ty, y3)) = (split(a)?, split(b)?);
+    let pair = matrix_pair(x, y, p)?;
+    if !x3 && !y3 { return Some(pair); }
+    let TransformOp::Matrix([a, b, c, d, e, f]) = pair else { return None };
+    Some(TransformOp::Matrix3d([a, b, 0., 0., c, d, 0., 0., 0., 0., lerp(sx, sy, p), 0., e, f, lerp(tx, ty, p), 1.]))
+}
+
+/// A registered transform's matrix interpolation has no reference box.
+/// Preserve the mix when a translation still needs that box to resolve.
+pub(crate) fn registered_mix(tokens: &[Token], ctx: &LengthCtx) -> Option<String> {
+    use crate::cssom_serialize::num;
+    use crate::shorthand::trim;
+    let [Token::Function(name), args @ .., Token::RightParen] = tokens else { return None };
+    if !name.eq_ignore_ascii_case("mix") || crate::tokenizer::block_end(tokens, 0) != tokens.len() - 1 { return None; }
+    let mut parts = args.split(|t| *t == Token::Semicolon).map(trim);
+    let pct = crate::calc_parse_units::parse_percentage(parts.next()?, ctx)?;
+    let (a, b) = (parts.next()?, parts.next()?);
+    if parts.next().is_some() || !pct.is_finite() { return None; }
+    let (x, y) = (crate::transform::transforms(a, ctx)?, crate::transform::transforms(b, ctx)?);
+    if x.is_empty() || y.is_empty() { return None; }
+    if x.iter().chain(&y).any(|op| matches!(op, TransformOp::Translate(u, v) if u.has_percent() || v.has_percent())) {
+        let ser = |t| crate::cssom_specified::ser_transform_list(t, Some(ctx));
+        return Some(format!("mix({}%; {}; {})", num(pct), ser(a)?, ser(b)?));
+    }
+    match matrix_tail(&x, &y, pct / 100.)? {
+        TransformOp::Matrix(m) => Some(format!("matrix({})", m.map(num).join(", "))),
+        TransformOp::Matrix3d(m) => Some(format!("matrix3d({})", m.map(num).join(", "))),
+        _ => None,
+    }
 }
 pub(crate) fn identity(op: &TransformOp) -> TransformOp {
     use TransformOp::*;
@@ -143,11 +190,7 @@ pub(crate) fn transform(a: &[TransformOp], b: &[TransformOp], p: f32) -> Vec<Tra
             (Rotate(x), RotateAxis { axis, angle }) => rotation(([0., 0., 1.], *x), (*axis, *angle), p),
             (RotateAxis { axis, angle }, Rotate(y)) => rotation((*axis, *angle), ([0., 0., 1.], *y), p),
             _ => {
-                let m = |list: &[TransformOp]| {
-                    resolve_transform_matrix(list, &TransformOrigin::default(), Rect::new(0., 0., 0., 0.))
-                        .unwrap_or([1., 0., 0., 1., 0., 0.])
-                };
-                let op = matrix_pair(m(&a[i.min(a.len())..]), m(&b[i.min(b.len())..]), p);
+                let op = matrix_tail(&a[i.min(a.len())..], &b[i.min(b.len())..], p);
                 if let Some(op) = op {
                     result.push(op)
                 } else {
@@ -159,4 +202,29 @@ pub(crate) fn transform(a: &[TransformOp], b: &[TransformOp], p: f32) -> Vec<Tra
         result.push(op);
     }
     result
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::ua::tests::{read, El};
+
+    #[test]
+    fn registered_transform_mixes_keep_box_dependencies_and_depth() {
+        let mut engine = crate::StyleEngine::new();
+        engine.add_author_stylesheet(crate::parse_stylesheet(
+            "@property --one { syntax: '<transform-function>'; inherits: false; initial-value: scale(1) }
+             @property --many { syntax: '<transform-list>'; inherits: false; initial-value: scale(1) }"));
+        let style = |mix| engine.compute_style(El("div"), None, &crate::parse_inline_style(
+            &format!("font-size:10px; --one:{mix}; --many:{mix}")), Default::default());
+        for (mix, expected) in [
+            ("mix(50%; translateZ(10em); scale(4))", "matrix3d(2.5, 0, 0, 0, 0, 2.5, 0, 0, 0, 0, 1, 0, 0, 0, 50, 1)"),
+            ("mix(50%; translateX(50%); scale(4))", "mix(50%; translateX(50%); scale(4))"),
+            ("mix(25%; translateX(4em); scale(3))", "matrix(1.5, 0, 0, 1.5, 30, 0)"),
+            ("mix(25%; rotate(100deg); bogus(1))", "scale(1)"),
+        ] {
+            let s = style(mix);
+            assert_eq!(read(&s, "--one"), expected);
+            assert_eq!(read(&s, "--many"), expected);
+        }
+    }
 }

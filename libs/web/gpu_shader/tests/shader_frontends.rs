@@ -12,6 +12,91 @@ use makepad_web_types::{
     GpuError, GpuShaderStage, GpuShaderVarType, WebGlProgramCompileReq, WebGlShaderVersion,
 };
 
+#[test]
+fn lexer_spans_and_longest_matches_keep_language_specific_tokens() {
+    use makepad_web_gpu_shader::glsl_lex::{lex_glsl, GlslTokKind as G};
+    use makepad_web_gpu_shader::wgsl_lex::{lex_wgsl, WgslTokKind as W};
+
+    let gl = lex_glsl(".5e-2f >>= 0x2u ^^ ? 010", true).unwrap();
+    let wg = lex_wgsl(".5e-2f >>= 0x2u -> @ 0x1.fp+2h").unwrap();
+    assert_eq!(gl.iter().take(6).map(|t| t.span.col).collect::<Vec<_>>(), [1, 8, 12, 17, 20, 22]);
+    assert_eq!(wg.iter().take(6).map(|t| t.span.col).collect::<Vec<_>>(), [1, 8, 12, 17, 20, 22]);
+    assert_eq!(gl.into_iter().map(|t| t.kind).collect::<Vec<_>>(), [
+        G::FloatLit(0.005), G::ShrAssign, G::UintLit(2), G::CaretCaret, G::Question, G::IntLit(8), G::Eof,
+    ]);
+    assert_eq!(wg.into_iter().map(|t| t.kind).collect::<Vec<_>>(), [
+        W::F32Lit(0.005), W::ShrAssign, W::U32Lit(2), W::Arrow, W::At, W::F16Lit(7.75), W::Eof,
+    ]);
+    assert!(matches!(lex_glsl("1e+", true), Err(GpuError::ShaderCompile(msg)) if msg == "line 1:4: invalid float literal '1e+'"));
+    assert!(matches!(lex_wgsl("1e+"), Err(GpuError::ShaderCompile(msg)) if msg == "WGSL line 1:4: bad float '1e+'"));
+}
+
+#[test]
+fn operator_precedence_respects_glsl_xor_and_wgsl_template_closers() {
+    use makepad_web_gpu_shader::{
+        glsl_ast::{GlslBinOp as Op, GlslDecl, GlslExprKind::Binary, GlslStmt},
+        glsl_lex::lex_glsl, glsl_parse::parse_glsl,
+    };
+    let limits = ShaderCompileLimits::DEFAULT;
+    let tokens = lex_glsl("void main() { a || b ^^ c && d; }", true).unwrap();
+    let gl = parse_glsl(&tokens, &limits).unwrap();
+    let GlslDecl::Function(f) = &gl.decls[0] else { panic!() };
+    let GlslStmt::Expr(expr) = &f.body.as_ref().unwrap()[0] else { panic!() };
+    let Binary(Op::Or, _, xor) = &expr.kind else { panic!() };
+    let Binary(Op::Xor, _, and) = &xor.kind else { panic!() };
+    assert!(matches!(and.kind, Binary(Op::And, _, _)));
+
+    let wg = "@group(0) @binding(0) var<storage, read_write> a: array<array<u32, 1 + 2 * 3>>;
+        @compute @workgroup_size(1) fn main() { a[0][6] <<= 2u; }";
+    compile_wgsl_module(wg, Some("main"), &[], ShaderTargetDialect::Msl, &limits).unwrap();
+}
+
+#[test]
+fn rectangular_matrix_products_preserve_rows_and_columns_in_both_languages() {
+    use makepad_shader::shader_ir::{BinOp, ExprKind, IrScalar, IrTy};
+
+    let limits = ShaderCompileLimits::DEFAULT;
+    let dialect = ShaderTargetDialect::Msl;
+    let gl = WebGlProgramCompileReq {
+        vertex_source: "#version 300 es
+            in mat2x3 base;
+            void main() {
+                mat2x3 m = 2.0 * base;
+                vec3 x = m * vec2(3.0);
+                vec2 y = x * m;
+                mat3 p = m * transpose(m);
+                gl_Position = vec4((p * x).xy, y);
+            }".into(),
+        fragment_source: "#version 300 es
+            precision highp float; out vec4 color; void main() { color = vec4(1.0); }".into(),
+        explicit_attrib_locations: Vec::new(),
+        is_webgl2: true,
+    };
+    let wg = "@group(0) @binding(0) var<storage, read_write> a: array<mat2x3f, 2>;
+        @compute @workgroup_size(1) fn main(@builtin(local_invocation_index) i: u32) {
+            let m = 2 * a[0];
+            let x = m * vec2f(3.0);
+            let y = x * m;
+            let p = m * transpose(m);
+            a[1][i].x = (p * x).y + y.x;
+        }";
+    let gl = compile_webgl_program(&gl, dialect, &limits).unwrap();
+    let wg = compile_wgsl_module(wg, Some("main"), &[], dialect, &limits).unwrap();
+    for ir in [&gl.ir, &wg.ir] {
+        let mut products = Vec::new();
+        for f in &ir.functions {
+            for expr in &f.exprs {
+                let ExprKind::Binary(BinOp::Mul, a, b) = expr.kind else { continue };
+                if [a, b].iter().any(|&op| matches!(ir.get(f.ty_of(op)), IrTy::Mat(..))) {
+                    products.push(ir.get(expr.ty).clone());
+                }
+            }
+        }
+        let vec = |n| IrTy::Vec(n, IrScalar::F32);
+        assert_eq!(products, [IrTy::Mat(2, 3), vec(3), vec(2), IrTy::Mat(3, 3), vec(3)]);
+    }
+}
+
 fn expect_text(blob: CompiledShaderBlob) -> String {
     match blob {
         CompiledShaderBlob::Text(s) => s,
@@ -26,40 +111,9 @@ fn expect_spirv(blob: CompiledShaderBlob) -> Vec<u32> {
     }
 }
 
-/// On macOS, invoke the live Apple Metal.framework compiler (`MTLDevice.makeLibrary(source:)`)
-/// to prove generated MSL compiles cleanly on the real macOS GPU driver with zero errors.
-fn assert_valid_msl(label: &str, msl: &str) {
-    assert!(msl.contains("#include <metal_stdlib>"), "{label}: missing metal_stdlib header");
-    #[cfg(target_os = "macos")]
-    {
-        use std::process::Command;
-        let path = std::env::temp_dir().join(format!("mp_web_gpu_{label}_{}.metal", std::process::id()));
-        std::fs::write(&path, msl).expect("write temp metal source");
-        let swift_src = r#"
-import Foundation
-import Metal
-guard let dev = MTLCreateSystemDefaultDevice() else { exit(0) }
-let src = try String(contentsOfFile: CommandLine.arguments[1], encoding: .utf8)
-do {
-    let _ = try dev.makeLibrary(source: src, options: nil)
-} catch {
-    fputs("\(error)\n", stderr)
-    exit(1)
-}
-"#;
-        let out = Command::new("swift")
-            .args(["-e", swift_src, path.to_str().unwrap()])
-            .output()
-            .expect("invoke swift Metal compiler");
-        let _ = std::fs::remove_file(&path);
-        if !out.status.success() {
-            let stderr = String::from_utf8_lossy(&out.stderr);
-            panic!(
-                "Apple Metal.framework rejected generated MSL for '{label}':\n{stderr}\n--- GENERATED MSL ---\n{msl}"
-            );
-        }
-    }
-}
+#[path = "support/frontends.rs"]
+mod frontends;
+use frontends::assert_valid_msl;
 
 // ============================================================================
 // 1. glsl_pp_macro_expansion_and_bomb_rejection
@@ -71,8 +125,7 @@ fn glsl_pp_macro_expansion_and_bomb_rejection() {
     let started = Instant::now();
 
     // Three.js-style preprocessor conditionals, function-like macros, token pasting (##), #undef
-    let src = r#"
-        #version 300 es
+    let src = r#"#version 300 es
         #define USE_MAP
         #define NUM_DIR_LIGHTS 2
         #define SATURATE(a) clamp(a, 0.0, 1.0)
@@ -129,137 +182,7 @@ fn glsl_pp_macro_expansion_and_bomb_rejection() {
 
 #[test]
 fn glsl_es100_threejs_mesh_standard_fragment() {
-    let vs = r#"
-        precision highp float;
-        #define USE_MAP
-        #define USE_SHADOWMAP
-
-        attribute vec3 position;
-        attribute vec3 normal;
-        attribute vec2 uv;
-
-        uniform mat4 modelMatrix;
-        uniform mat4 modelViewMatrix;
-        uniform mat4 projectionMatrix;
-        uniform mat3 normalMatrix;
-        uniform mat4 directionalShadowMatrix[2];
-        uniform float uPointSize;
-
-        varying vec3 vViewPosition;
-        varying vec3 vNormal;
-        varying vec2 vUv;
-        varying vec4 vShadowCoord[2];
-
-        void main() {
-            vec4 mvPosition = modelViewMatrix * vec4(position, 1.0);
-            vViewPosition = -mvPosition.xyz;
-            vNormal = normalize(normalMatrix * normal);
-            vUv = uv;
-            vec4 worldPos = modelMatrix * vec4(position, 1.0);
-            for (int i = 0; i < 2; i++) {
-                vShadowCoord[i] = directionalShadowMatrix[i] * worldPos;
-            }
-            gl_PointSize = uPointSize;
-            gl_Position = projectionMatrix * mvPosition;
-        }
-    "#;
-
-    let fs = r#"
-        #extension GL_OES_standard_derivatives : enable
-        precision highp float;
-
-        #define PI 3.14159265359
-        #define NUM_DIR_LIGHTS 2
-        #define saturate(a) clamp(a, 0.0, 1.0)
-
-        struct DirectionalLight {
-            vec3 direction;
-            vec3 color;
-        };
-
-        uniform vec3 diffuse;
-        uniform float roughness;
-        uniform float metalness;
-        uniform float opacity;
-        uniform DirectionalLight directionalLights[NUM_DIR_LIGHTS];
-        uniform sampler2D map;
-        uniform sampler2D normalMap;
-        uniform sampler2D shadowMap;
-        uniform samplerCube envMap;
-
-        varying vec3 vViewPosition;
-        varying vec3 vNormal;
-        varying vec2 vUv;
-        varying vec4 vShadowCoord[2];
-
-        float D_GGX(float alpha, float dotNH) {
-            float a2 = alpha * alpha;
-            float denom = dotNH * dotNH * (a2 - 1.0) + 1.0;
-            return a2 / max(PI * denom * denom, 0.0001);
-        }
-
-        vec3 F_Schlick(vec3 f0, float dotVH) {
-            float fresnel = pow(saturate(1.0 - dotVH), 5.0);
-            return f0 + (vec3(1.0) - f0) * fresnel;
-        }
-
-        vec3 perturbNormal2Arb(vec3 eye_pos, vec3 surf_norm, vec3 mapN, float faceDirection) {
-            vec3 q0 = dFdx(eye_pos);
-            vec3 q1 = dFdy(eye_pos);
-            vec2 st0 = dFdx(vUv);
-            vec2 st1 = dFdy(vUv);
-            vec3 N = surf_norm;
-            vec3 q1perp = cross(q1, N);
-            vec3 q0perp = cross(N, q0);
-            vec3 T = q1perp * st0.x + q0perp * st1.x;
-            vec3 B = q1perp * st0.y + q0perp * st1.y;
-            float det = max(dot(T, T), dot(B, B));
-            float scale = (det == 0.0) ? 0.0 : faceDirection * inversesqrt(det);
-            return normalize(T * (mapN.x * scale) + B * (mapN.y * scale) + N * mapN.z);
-        }
-
-        void main() {
-            vec4 texelColor = texture2D(map, vUv);
-            vec3 baseColor = diffuse * texelColor.rgb;
-            vec3 mapN = texture2D(normalMap, vUv).xyz * 2.0 - 1.0;
-            float faceDir = gl_FrontFacing ? 1.0 : -1.0;
-            vec3 normal = normalize(vNormal) * faceDir;
-            normal = perturbNormal2Arb(-vViewPosition, normal, mapN, faceDir);
-
-            vec3 V = normalize(vViewPosition);
-            vec3 f0 = mix(vec3(0.04), baseColor, metalness);
-            float alpha = max(roughness * roughness, 0.04);
-
-            vec3 totalLight = vec3(0.0);
-            for (int i = 0; i < NUM_DIR_LIGHTS; i++) {
-                vec3 L = normalize(directionalLights[i].direction);
-                vec3 H = normalize(L + V);
-                float dotNL = saturate(dot(normal, L));
-                float dotNH = saturate(dot(normal, H));
-                float dotVH = saturate(dot(V, H));
-                float D = D_GGX(alpha, dotNH);
-                vec3 F = F_Schlick(f0, dotVH);
-                vec3 spec = D * F * 0.25;
-                vec3 diff = baseColor * (1.0 - metalness) / PI;
-                vec2 shUv = vShadowCoord[i].xy / max(vShadowCoord[i].w, 0.0001);
-                float sh = texture2D(shadowMap, shUv).r;
-                totalLight += (diff + spec) * directionalLights[i].color * dotNL * sh;
-            }
-
-            vec3 R = reflect(-V, normal);
-            vec3 envColor = textureCube(envMap, R).rgb;
-            float edge = fwidth(vUv.x) + gl_PointCoord.x * 0.001 + gl_FragCoord.y * 0.0001;
-            vec3 finalColor = totalLight + envColor * 0.2 + vec3(edge * 0.0);
-            gl_FragColor = vec4(finalColor, opacity * texelColor.a);
-        }
-    "#;
-
-    let req = WebGlProgramCompileReq {
-        vertex_source: vs.into(),
-        fragment_source: fs.into(),
-        explicit_attrib_locations: vec![("position".into(), 0), ("normal".into(), 1), ("uv".into(), 2)],
-        is_webgl2: false,
-    };
+    let req = frontends::mesh_standard();
 
     let compiled = compile_webgl_program(&req, ShaderTargetDialect::Msl, &ShaderCompileLimits::DEFAULT)
         .expect("Three.js MeshStandardMaterial ES 1.00 must compile to MSL");
@@ -295,85 +218,7 @@ fn glsl_es100_threejs_mesh_standard_fragment() {
 
 #[test]
 fn glsl_es300_ubo_mrt_instancing_texelfetch() {
-    let vs = r#"#version 300 es
-        precision highp float;
-        precision highp int;
-
-        layout(location = 0) in vec3 aPosition;
-        layout(location = 1) in vec3 aNormal;
-
-        layout(std140) uniform CameraBlock {
-            mat4 uViewProj;
-            vec4 uEyePos;
-            float uTime;
-        } cam;
-
-        uniform sampler2D uInstanceData;
-
-        out vec3 vWorldNormal;
-        flat out int vInstanceId;
-        flat out int vVertexId;
-
-        void main() {
-            ivec2 sz = textureSize(uInstanceData, 0);
-            int row = gl_InstanceID % max(sz.y, 1);
-            vec4 offset = texelFetch(uInstanceData, ivec2(0, row), 0);
-            vec3 worldPos = aPosition + offset.xyz;
-            vWorldNormal = aNormal;
-            vInstanceId = gl_InstanceID;
-            vVertexId = gl_VertexID;
-            gl_Position = cam.uViewProj * vec4(worldPos, 1.0);
-        }
-    "#;
-
-    let fs = r#"#version 300 es
-        precision highp float;
-        precision highp int;
-
-        layout(std140) uniform CameraBlock {
-            mat4 uViewProj;
-            vec4 uEyePos;
-            float uTime;
-        } cam;
-
-        uniform sampler2D uAlbedo;
-
-        in vec3 vWorldNormal;
-        flat in int vInstanceId;
-        flat in int vVertexId;
-
-        layout(location = 0) out vec4 gAlbedo;
-        layout(location = 1) out vec4 gNormal;
-        layout(location = 2) out vec4 gMaterial;
-        layout(location = 3) out vec4 gObjectId;
-
-        void main() {
-            vec4 tex = texelFetch(uAlbedo, ivec2(vVertexId & 15, vInstanceId & 15), 0);
-            float mode = 0.0;
-            switch (vInstanceId & 3) {
-                case 0:
-                    mode = 0.25;
-                    break;
-                case 1:
-                    mode = 0.5;
-                    break;
-                default:
-                    mode = 1.0;
-                    break;
-            }
-            gAlbedo = tex;
-            gNormal = vec4(normalize(vWorldNormal) * 0.5 + 0.5, 1.0);
-            gMaterial = vec4(mode, cam.uTime, cam.uEyePos.x, 1.0);
-            gObjectId = vec4(float(vInstanceId), float(vVertexId), 0.0, 1.0);
-        }
-    "#;
-
-    let req = WebGlProgramCompileReq {
-        vertex_source: vs.into(),
-        fragment_source: fs.into(),
-        explicit_attrib_locations: Vec::new(),
-        is_webgl2: true,
-    };
+    let req = frontends::ubo_mrt();
 
     let compiled = compile_webgl_program(&req, ShaderTargetDialect::Msl, &ShaderCompileLimits::DEFAULT)
         .expect("GLSL ES 3.00 UBO + MRT + instancing + texelFetch must compile");
@@ -406,6 +251,10 @@ fn glsl_es300_ubo_mrt_instancing_texelfetch() {
 
     let glsl = expect_text(emit_module(&compiled.ir, ShaderTargetDialect::GlslEs300).expect("ES300 GLSL"));
     assert!(glsl.contains("flat out") && glsl.contains("flat in"));
+    let (vertex, fragment) = glsl.split_once("// === FRAGMENT ===").unwrap();
+    assert!(vertex.contains("layout(location = 0) in ") && vertex.contains("flat out "));
+    assert!(fragment.contains("flat in ") && fragment.contains("layout(location = 3) out "));
+    assert!(!vertex.contains("layout(location = 3) out ") && !fragment.contains("layout(location = 0) in "));
 }
 
 // ============================================================================
@@ -415,64 +264,7 @@ fn glsl_es300_ubo_mrt_instancing_texelfetch() {
 #[test]
 fn wgsl_threejs_tsl_pbr_and_compute() {
     // Part A: Three.js WebGPURenderer TSL-style PBR render WGSL (both vertex + fragment)
-    let pbr_wgsl = r#"
-        struct FrameUniforms {
-            viewProj: mat4x4<f32>,
-            cameraPos: vec4<f32>,
-            lightDir: vec4<f32>,
-        };
-
-        struct MaterialUniforms {
-            baseColor: vec4<f32>,
-            roughnessMetalness: vec4<f32>,
-        };
-
-        @group(0) @binding(0) var<uniform> frame: FrameUniforms;
-        @group(1) @binding(0) var<uniform> material: MaterialUniforms;
-        @group(1) @binding(1) var albedoTex: texture_2d<f32>;
-        @group(1) @binding(2) var linearSampler: sampler;
-
-        struct VertexIn {
-            @location(0) position: vec3<f32>,
-            @location(1) normal: vec3<f32>,
-            @location(2) uv: vec2<f32>,
-        };
-
-        struct VertexOut {
-            @builtin(position) clipPos: vec4<f32>,
-            @location(0) worldPos: vec3<f32>,
-            @location(1) worldNormal: vec3<f32>,
-            @location(2) uv: vec2<f32>,
-            @location(3) @interpolate(flat) matId: u32,
-        };
-
-        @vertex
-        fn vs_main(in: VertexIn, @builtin(instance_index) inst: u32) -> VertexOut {
-            var out: VertexOut;
-            out.worldPos = in.position;
-            out.worldNormal = in.normal;
-            out.uv = in.uv;
-            out.matId = inst;
-            out.clipPos = frame.viewProj * vec4<f32>(in.position, 1.0);
-            return out;
-        }
-
-        @fragment
-        fn fs_main(in: VertexOut, @builtin(front_facing) isFront: bool) -> @location(0) vec4<f32> {
-            let tex = textureSample(albedoTex, linearSampler, in.uv);
-            let nSign = select(-1.0, 1.0, isFront);
-            let N = normalize(in.worldNormal) * nSign;
-            let V = normalize(frame.cameraPos.xyz - in.worldPos);
-            let L = normalize(frame.lightDir.xyz);
-            let H = normalize(L + V);
-            let ndl = saturate(dot(N, L));
-            let ndh = saturate(dot(N, H));
-            let rough = max(material.roughnessMetalness.x, 0.04);
-            let spec = pow(ndh, 16.0 / (rough * rough + 0.01));
-            let color = (material.baseColor.rgb * tex.rgb * ndl) + vec3<f32>(spec * 0.25);
-            return vec4<f32>(color, material.baseColor.a * tex.a);
-        }
-    "#;
+    let pbr_wgsl = frontends::PBR_WGSL;
 
     let render = compile_wgsl_module(
         pbr_wgsl,
@@ -507,50 +299,7 @@ fn wgsl_threejs_tsl_pbr_and_compute() {
     assert!(pbr_hlsl.contains("SV_POSITION"));
 
     // Part B: Three.js WebGPU particle compute WGSL with override, storage, arrayLength, atomics, workgroupBarrier
-    let compute_wgsl = r#"
-        override WG_SIZE: u32 = 64u;
-        override DT: f32 = 0.016;
-
-        struct Particle {
-            pos: vec4<f32>,
-            vel: vec4<f32>,
-        };
-
-        struct CounterBuf {
-            count: atomic<u32>,
-        };
-
-        @group(0) @binding(0) var<storage, read_write> particles: array<Particle>;
-        @group(0) @binding(1) var<storage, read_write> counter: CounterBuf;
-
-        var<workgroup> shared_count: atomic<u32>;
-
-        @compute @workgroup_size(WG_SIZE, 1, 1)
-        fn cs_step(
-            @builtin(global_invocation_id) gid: vec3<u32>,
-            @builtin(local_invocation_index) lid: u32,
-        ) {
-            if (lid == 0u) {
-                atomicStore(&shared_count, 0u);
-            }
-            workgroupBarrier();
-
-            let n = arrayLength(&particles);
-            let idx = gid.x;
-            if (idx < n) {
-                var p = particles[idx];
-                p.pos = p.pos + p.vel * DT;
-                particles[idx] = p;
-                atomicAdd(&shared_count, 1u);
-            }
-            workgroupBarrier();
-
-            if (lid == 0u) {
-                let active = atomicLoad(&shared_count);
-                atomicAdd(&counter.count, active);
-            }
-        }
-    "#;
+    let compute_wgsl = frontends::PARTICLE_COMPUTE;
 
     let comp = compile_wgsl_module(
         compute_wgsl,
@@ -586,42 +335,37 @@ fn wgsl_threejs_tsl_pbr_and_compute() {
 // ============================================================================
 
 #[test]
+fn integer_vector_division_and_compound_remainder_guard_each_lane() {
+    use makepad_shader::shader_ir::{BinOp, ExprKind, IrScalar, IrTy};
+    let src = "@compute @workgroup_size(1) fn main(@builtin(global_invocation_id) id: vec3u) {
+        var u = vec3u(30) / id;
+        u %= id;
+        var i = vec3i(30) / vec3i(id);
+        i %= vec3i(id);
+    }";
+    let compiled = compile_wgsl_module(src, Some("main"), &[], ShaderTargetDialect::Msl, &ShaderCompileLimits::DEFAULT).unwrap();
+    let mut guards = [0; 2];
+    for f in &compiled.ir.functions {
+        for expr in &f.exprs {
+            let ExprKind::Select(condition, _, _) = expr.kind else { continue };
+            let check = &f.exprs[condition as usize];
+            match (compiled.ir.get(expr.ty), &check.kind) {
+                (IrTy::Vec(3, IrScalar::U32), ExprKind::Binary(BinOp::Eq, ..)) => guards[0] += 1,
+                (IrTy::Vec(3, IrScalar::I32), ExprKind::Binary(BinOp::LogicOr, ..)) => guards[1] += 1,
+                _ => continue,
+            }
+            assert!(matches!(compiled.ir.get(check.ty), IrTy::Vec(3, IrScalar::Bool)));
+        }
+    }
+    assert_eq!(guards, [2, 2]);
+}
+
+#[test]
 fn safety_loop_fuel_and_bounds_clamp() {
     let limits = ShaderCompileLimits::DEFAULT;
 
     // 5a. GLSL infinite loop, dynamic array indexing, texelFetch, and integer div/mod
-    let vs = r#"#version 300 es
-        precision highp float;
-        layout(location = 0) in vec3 pos;
-        void main() { gl_Position = vec4(pos, 1.0); }
-    "#;
-    let fs = r#"#version 300 es
-        precision highp float;
-        precision highp int;
-        uniform int uIdx;
-        uniform int uDenom;
-        uniform sampler2D uTex;
-        out vec4 fragColor;
-        void main() {
-            float arr[4];
-            arr[0] = 0.25; arr[1] = 0.5; arr[2] = 0.75; arr[3] = 1.0;
-            float acc = 0.0;
-            while (true) {
-                acc += arr[uIdx];
-                if (acc > 10.0) { break; }
-            }
-            int q = uIdx / uDenom;
-            int r = uIdx % uDenom;
-            vec4 t = texelFetch(uTex, ivec2(q, r), uIdx);
-            fragColor = vec4(acc, t.g, t.b, 1.0);
-        }
-    "#;
-    let req = WebGlProgramCompileReq {
-        vertex_source: vs.into(),
-        fragment_source: fs.into(),
-        explicit_attrib_locations: Vec::new(),
-        is_webgl2: true,
-    };
+    let req = frontends::loop_fuel();
     let compiled = compile_webgl_program(&req, ShaderTargetDialect::Msl, &limits)
         .expect("safety-hardened GLSL must compile");
     let msl = expect_text(compiled.blob);
@@ -633,20 +377,7 @@ fn safety_loop_fuel_and_bounds_clamp() {
     assert_valid_msl("safety_glsl_hardened", &msl);
 
     // 5b. WGSL infinite loop + storage buffer bounds clamp + integer div guard
-    let wgsl_loop = r#"
-        @group(0) @binding(0) var<storage, read_write> data: array<i32>;
-        @compute @workgroup_size(1)
-        fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
-            var local_arr: array<f32, 4> = array<f32, 4>(1.0, 2.0, 3.0, 4.0);
-            var sum: f32 = 0.0;
-            loop {
-                sum += local_arr[gid.x];
-                if (sum > 100.0) { break; }
-            }
-            let denom = data[gid.x + 1u];
-            data[gid.x] = i32(sum) / denom;
-        }
-    "#;
+    let wgsl_loop = frontends::WGSL_LOOP;
     let wcomp = compile_wgsl_module(wgsl_loop, Some("main"), &[], ShaderTargetDialect::Msl, &limits)
         .expect("safety-hardened WGSL must compile");
     assert!(
@@ -727,31 +458,7 @@ fn safety_loop_fuel_and_bounds_clamp() {
 
 #[test]
 fn webgl_clip_z_and_y_flip_injection() {
-    let vs = r#"
-        precision highp float;
-        attribute vec3 position;
-        varying vec2 vUv;
-        void main() {
-            vUv = position.xy;
-            gl_Position = vec4(position, 1.0);
-        }
-    "#;
-    let fs = r#"
-        #extension GL_OES_standard_derivatives : enable
-        precision highp float;
-        varying vec2 vUv;
-        void main() {
-            float dy = dFdy(vUv.y);
-            float f = gl_FrontFacing ? 1.0 : 0.0;
-            gl_FragColor = vec4(gl_FragCoord.y, dy, f, 1.0);
-        }
-    "#;
-    let req = WebGlProgramCompileReq {
-        vertex_source: vs.into(),
-        fragment_source: fs.into(),
-        explicit_attrib_locations: Vec::new(),
-        is_webgl2: false,
-    };
+    let req = frontends::clip_z();
     let gl = compile_webgl_program(&req, ShaderTargetDialect::Msl, &ShaderCompileLimits::DEFAULT)
         .expect("WebGL coord-remap shader must compile");
 
@@ -767,16 +474,7 @@ fn webgl_clip_z_and_y_flip_injection() {
     assert_valid_msl("webgl_clip_z_and_y_flip", &gl_msl);
 
     // Contrast: WGSL preserves native [0, 1] clip Z and MUST NOT inject `_wgl_rt` or `_wgl_frag_y`
-    let wgsl = r#"
-        @vertex
-        fn vs(@location(0) pos: vec3<f32>) -> @builtin(position) vec4<f32> {
-            return vec4<f32>(pos, 1.0);
-        }
-        @fragment
-        fn fs(@builtin(position) fc: vec4<f32>) -> @location(0) vec4<f32> {
-            return vec4<f32>(fc.x, fc.y, fc.z, 1.0);
-        }
-    "#;
+    let wgsl = frontends::WGSL_CLIP_Z;
     let w = compile_wgsl_module(wgsl, None, &[], ShaderTargetDialect::Msl, &ShaderCompileLimits::DEFAULT)
         .expect("WGSL clip-Z contrast shader must compile");
     let w_msl = expect_text(w.blob);
@@ -791,47 +489,7 @@ fn webgl_clip_z_and_y_flip_injection() {
 
 #[test]
 fn glsl_es300_shadow_bias_inout_matrix_ops() {
-    let vs = r#"#version 300 es
-        precision highp float;
-        layout(location = 0) in vec3 pos;
-        layout(location = 1) in vec3 nrm;
-        uniform mat4 uModel;
-        out vec3 vNormal;
-        out vec3 vShadow;
-        void transformNormal(mat3 m, inout vec3 n) {
-            mat3 invT = transpose(inverse(m));
-            n = normalize(invT * n);
-        }
-        void main() {
-            vec3 n = nrm;
-            transformNormal(mat3(uModel), n);
-            vNormal = n;
-            vShadow = pos * 0.5 + 0.5;
-            gl_Position = uModel * vec4(pos, 1.0);
-        }
-    "#;
-    let fs = r#"#version 300 es
-        precision highp float;
-        uniform sampler2D uAlbedo;
-        uniform sampler2DShadow uShadowMap;
-        in vec3 vNormal;
-        in vec3 vShadow;
-        layout(location = 0) out vec4 fragColor;
-        void main() {
-            vec4 c = texture(uAlbedo, vShadow.xy, -0.5);
-            if (c.a < 0.1) { discard; }
-            float vis = texture(uShadowMap, vShadow);
-            uint packed = packHalf2x16(vNormal.xy);
-            vec2 unp = unpackHalf2x16(packed);
-            fragColor = vec4(c.rgb * vis + vec3(unp.x * 0.01), 1.0);
-        }
-    "#;
-    let req = WebGlProgramCompileReq {
-        vertex_source: vs.into(),
-        fragment_source: fs.into(),
-        explicit_attrib_locations: Vec::new(),
-        is_webgl2: true,
-    };
+    let req = frontends::shadow_bias();
     let compiled = compile_webgl_program(&req, ShaderTargetDialect::Msl, &ShaderCompileLimits::DEFAULT)
         .expect("GLSL ES 3.00 shadow + bias + inout + mat3 inverse/transpose must compile");
     let msl = expect_text(compiled.blob);
@@ -847,37 +505,7 @@ fn glsl_es300_shadow_bias_inout_matrix_ops() {
 #[test]
 fn wgsl_storage_in_render_and_storage_texture_rw_cas() {
     // Render shader reading a read-only storage buffer (tests render bounds_ubo!)
-    let render_storage_wgsl = r#"
-        struct InstanceData {
-            offset: vec4<f32>,
-            color: vec4<f32>,
-        };
-        @group(0) @binding(0) var<storage, read> instances: array<InstanceData>;
-        @group(0) @binding(1) var tex: texture_2d<f32>;
-        @group(0) @binding(2) var smp: sampler;
-
-        struct VOut {
-            @builtin(position) pos: vec4<f32>,
-            @location(0) col: vec4<f32>,
-            @location(1) uv: vec2<f32>,
-        };
-
-        @vertex
-        fn vs(@location(0) p: vec3<f32>, @location(1) uv: vec2<f32>, @builtin(instance_index) inst: u32) -> VOut {
-            var o: VOut;
-            let d = instances[inst];
-            o.pos = vec4<f32>(p + d.offset.xyz, 1.0);
-            o.col = d.color;
-            o.uv = uv;
-            return o;
-        }
-
-        @fragment
-        fn fs(i: VOut) -> @location(0) vec4<f32> {
-            let t = textureSampleBias(tex, smp, i.uv, 0.5);
-            return t * i.col;
-        }
-    "#;
+    let render_storage_wgsl = frontends::RENDER_STORAGE_WGSL;
     let r = compile_wgsl_module(render_storage_wgsl, None, &[], ShaderTargetDialect::Msl, &ShaderCompileLimits::DEFAULT)
         .expect("WGSL render shader with read-only storage buffer + textureSampleBias must compile");
     let r_msl = expect_text(r.blob);
@@ -889,27 +517,7 @@ fn wgsl_storage_in_render_and_storage_texture_rw_cas() {
     assert!(r_stages.vertex.is_some() && r_stages.fragment.is_some());
 
     // Compute shader with read_write storage texture, atomicCompareExchangeWeak, loop continuing + break if
-    let rw_compute_wgsl = r#"
-        @group(0) @binding(0) var img: texture_storage_2d<rgba8unorm, read_write>;
-        @group(0) @binding(1) var<storage, read_write> lock_buf: array<atomic<u32>>;
-
-        @compute @workgroup_size(8, 8, 1)
-        fn cs_rw(@builtin(global_invocation_id) gid: vec3<u32>) {
-            let prev = textureLoad(img, gid.xy);
-            var tries: u32 = 0u;
-            loop {
-                let res = atomicCompareExchangeWeak(&lock_buf[0u], 0u, 1u);
-                if (res.exchanged) {
-                    break;
-                }
-                continuing {
-                    tries += 1u;
-                    break if tries >= 4u;
-                }
-            }
-            textureStore(img, gid.xy, prev * 0.5 + vec4<f32>(0.25));
-        }
-    "#;
+    let rw_compute_wgsl = frontends::RW_COMPUTE_WGSL;
     let c = compile_wgsl_module(rw_compute_wgsl, Some("cs_rw"), &[], ShaderTargetDialect::Msl, &ShaderCompileLimits::DEFAULT)
         .expect("WGSL compute with read_write storage texture + CAS + continuing must compile");
     let c_msl = expect_text(c.blob);
@@ -918,4 +526,130 @@ fn wgsl_storage_in_render_and_storage_texture_rw_cas() {
     assert_valid_msl("wgsl_compute_rw_texture_cas", &c_msl);
     let c_spv = expect_spirv(emit_module(&c.ir, ShaderTargetDialect::SpirV).expect("WGSL compute rw SPIR-V"));
     validate_spirv_module(&c_spv).expect("valid WGSL compute rw SPIR-V");
+
+    // Writes are there to read: for the invocation itself, and for its workgroup past a barrier.
+    let barrier_wgsl = rw_compute_wgsl.replace("prev * 0.5 + vec4<f32>(0.25));", "prev); textureBarrier(); textureStore(img, gid.yx, textureLoad(img, gid.xy));");
+    let b = compile_wgsl_module(&barrier_wgsl, Some("cs_rw"), &[], ShaderTargetDialect::Msl, &ShaderCompileLimits::DEFAULT).expect("a texture barrier");
+    let b_msl = expect_text(b.blob);
+    assert_eq!((b_msl.matches(".write(").count(), b_msl.matches(".fence();").count(), b_msl.matches("mem_flags::mem_texture").count()), (2, 2, 1), "{b_msl}");
+    assert_valid_msl("wgsl_compute_texture_barrier", &b_msl);
+    let b_spv = expect_spirv(emit_module(&b.ir, ShaderTargetDialect::SpirV).expect("SPIR-V of a texture barrier"));
+    validate_spirv_module(&b_spv).expect("valid SPIR-V of a texture barrier");
+    let mut at = 5;
+    let insts: Vec<&[u32]> = std::iter::from_fn(|| {
+        let start = at;
+        at += (*b_spv.get(start)? >> 16) as usize;
+        Some(&b_spv[start..at])
+    }).collect();
+    assert!(insts.iter().any(|i| i[0] & 0xffff == 71 && i[2..] == [23]), "OpDecorate Coherent");
+    let semantics = insts.iter().find(|i| i[0] & 0xffff == 224).expect("OpControlBarrier")[3];
+    let constant = insts.iter().position(|i| i[0] & 0xffff == 43 && i[2] == semantics && i[3] == 0x948);
+    assert!(constant.is_some(), "acquire and release of uniform, workgroup and image memory");
+}
+
+#[test]
+fn glsl_es300_threejs_std140_uniform_packing_and_ubos() {
+    let req = frontends::std140();
+    let compiled = compile_webgl_program(&req, ShaderTargetDialect::Msl, &ShaderCompileLimits::DEFAULT)
+        .expect("Three.js std140 loose uniforms + UBO packing must compile");
+    let find_u = |name: &str| {
+        compiled
+            .reflection
+            .uniforms
+            .iter()
+            .find(|u| u.name == name)
+            .unwrap_or_else(|| panic!("missing uniform {name}"))
+    };
+    assert_eq!(find_u("isOrthographic").byte_offset, find_u("cameraPosition").byte_offset + 12);
+    assert_eq!(find_u("opacity").byte_offset, find_u("diffuse").byte_offset + 12);
+    assert_eq!(find_u("morphWeights[0]").array_stride, 16);
+    assert_eq!(find_u("uvRot").matrix_stride, 16);
+    assert_eq!(find_u("SceneBlock.fogDensity").byte_offset, 12);
+    assert_eq!(find_u("SceneBlock.useFog").byte_offset, 16);
+    assert_eq!(find_u("SceneBlock.padFlag").byte_offset, 20);
+    assert_eq!(find_u("SceneBlock.fogBasis").byte_offset, 32);
+
+    let msl = expect_text(compiled.blob);
+    assert!(msl.contains("array<uint4,"), "expected uvec4 std140 uniform backing in MSL:\n{msl}");
+    assert_valid_msl("glsl_es300_threejs_std140_uniform_packing", &msl);
+
+    let spv = expect_spirv(emit_module(&compiled.ir, ShaderTargetDialect::SpirV).expect("SPIR-V"));
+    let stages = unpack_spirv_stages(&spv).expect("valid SPIR-V stages");
+    assert!(stages.vertex.is_some() && stages.fragment.is_some());
+    let _hlsl = expect_text(emit_module(&compiled.ir, ShaderTargetDialect::Hlsl).expect("HLSL"));
+    let _glsl = expect_text(emit_module(&compiled.ir, ShaderTargetDialect::GlslEs300).expect("GLSL"));
+}
+
+/// Three.js light loops (unrolled by its own `#pragma unroll_loop_start`): function-scope light
+/// and shadow structs declared bare, then assigned whole from loose uniform struct arrays that
+/// the vertex stage declares too (with its own copy of the struct).
+#[test]
+fn glsl_es300_threejs_light_shadow_struct_assignments() {
+    let req = frontends::light_structs();
+    let compiled = compile_webgl_program(&req, ShaderTargetDialect::Msl, &ShaderCompileLimits::DEFAULT)
+        .expect("Three.js light and shadow struct assignments must compile");
+    let msl = expect_text(compiled.blob);
+    assert_valid_msl("glsl_es300_threejs_light_shadow_struct_assignments", &msl);
+}
+
+/// `gl_PointSize` rasterizes clamped to `ALIASED_POINT_SIZE_RANGE`: a sub-pixel point (three.js
+/// size-attenuated stars far off) still draws one pixel, as Metal would drop it.
+#[test]
+fn glsl_point_size_clamps_to_the_advertised_range() {
+    let req = frontends::point_size();
+    let compiled = compile_webgl_program(&req, ShaderTargetDialect::Msl, &ShaderCompileLimits::DEFAULT)
+        .expect("points shader compiles");
+    let msl = expect_text(compiled.blob);
+    let line = msl.lines().find(|l| l.contains(".point_size =")).unwrap_or_else(|| panic!("no point size write:\n{msl}"));
+    assert!(line.contains("clamp(") && line.contains("511"), "point size not clamped: {line}");
+    assert_valid_msl("glsl_point_size_clamp", &msl);
+}
+
+/// Map tiles minify each stage on its own, so a vertex const and a fragment sampler may share
+/// a name: the vertex stage reads its const, never the fragment texture.
+#[test]
+fn glsl_stage_globals_of_one_name_reach_metal() {
+    let req = WebGlProgramCompileReq {
+        vertex_source: "precision highp float; attribute vec2 a; uniform vec4 B; const float H = 256.0; varying vec2 t;
+            vec2 ja(vec2 q) { q *= ceil(H / q); return q; }
+            vec2 l4(vec2 v) { return (v * vec2(B.y)) * H; }
+            void main() { t = l4(ja(a)); gl_Position = vec4(a, 0.0, 1.0); }".into(),
+        fragment_source: "precision mediump float; uniform sampler2D H; uniform highp vec4 B; varying vec2 t;
+            void main() { gl_FragColor = texture2D(H, t) * B; }".into(),
+        explicit_attrib_locations: Vec::new(),
+        is_webgl2: false,
+    };
+    let compiled = compile_webgl_program(&req, ShaderTargetDialect::Msl, &ShaderCompileLimits::DEFAULT)
+        .expect("a vertex const and a fragment sampler of one name link");
+    let msl = expect_text(compiled.blob);
+    let ceil = msl.lines().find(|l| l.contains("ceil(")).unwrap_or_else(|| panic!("no vertex helper:\n{msl}"));
+    assert!(!ceil.contains("tex_H"), "the vertex helper reads the fragment texture: {ceil}");
+    assert!(msl.contains("var_vs_g_H") && msl.contains("tex_H"), "{msl}");
+    assert_valid_msl("glsl_stage_globals_of_one_name", &msl);
+}
+
+#[test]
+fn automatic_layout_tracks_sampler_use_per_entry_point() {
+    use makepad_web_gpu_shader::{wgsl_check::check_wgsl_module, wgsl_lex::lex_wgsl, wgsl_parse::parse_wgsl};
+    use makepad_web_types::{GpuBindingType, GpuTextureSampleType as Sample};
+    let src = r#"
+        @group(0) @binding(0) var a: texture_2d<f32>;
+        @group(0) @binding(1) var b: texture_2d<f32>;
+        @group(0) @binding(2) var ms: texture_multisampled_2d<f32>;
+        @group(0) @binding(3) var s: sampler;
+        fn filtered(t: texture_2d<f32>) -> vec4f { return textureSampleLevel(t, s, vec2f(0), 0); }
+        @compute @workgroup_size(1) fn read() {
+            _ = textureLoad(a, vec2u(0), 0) + filtered(b) + textureLoad(ms, vec2u(0), 3);
+        }
+        @fragment fn shade() -> @location(0) vec4f { return filtered(a); }
+    "#;
+    let limits = ShaderCompileLimits::DEFAULT;
+    let ast = parse_wgsl(&lex_wgsl(src).unwrap(), &limits).unwrap();
+    let module = check_wgsl_module(ast, &[], &limits).unwrap();
+    let types = |i: usize| module.reflection.entry_points[i].bind_groups[0].1.iter().filter_map(|e| {
+        let GpuBindingType::Texture { sample_type, multisampled, .. } = e.ty else { return None };
+        Some((e.binding, sample_type, multisampled))
+    }).collect::<Vec<_>>();
+    assert_eq!(types(0), [(0, Sample::UnfilterableFloat, false), (1, Sample::Float, false), (2, Sample::UnfilterableFloat, true)]);
+    assert_eq!(types(1), [(0, Sample::Float, false)]);
 }

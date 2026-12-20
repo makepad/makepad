@@ -1,6 +1,8 @@
 use crate::{
-    ct_eq, rsa, KeyAlgorithm, KeyUsages, Result, RngFn, RsaAlgKind, StoredCryptoKey, ACCESS, DATA, MAX_BYTES, OP,
+    aead, ct_eq, rsa, KeyAlgorithm, KeyUsages, Result, RngFn, RsaAlgKind, StoredCryptoKey, SubtleEngine,
+    ACCESS, DATA, OP, STREAM_CHUNK,
 };
+use std::borrow::Cow;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AesMode {
@@ -8,6 +10,7 @@ pub enum AesMode {
     Ctr,
     Gcm,
     Kw,
+    Ocb,
 }
 
 /// `byte` in every lane.
@@ -99,12 +102,12 @@ fn mix_columns(x: u128) -> u128 {
 }
 
 /// FIPS 197 byte-parallel rounds shared by all three key sizes.
-struct Aes {
+pub(crate) struct Aes {
     round_keys: Vec<u128>,
 }
 
 impl Aes {
-    fn new(key: &[u8]) -> Result<Self> {
+    pub(crate) fn new(key: &[u8]) -> Result<Self> {
         if !matches!(key.len(), 16 | 24 | 32) {
             return Err(DATA);
         }
@@ -175,19 +178,24 @@ fn ghash_mul(mut x: u128, mut v: u128) -> u128 {
     product
 }
 
-fn ghash(h: u128, aad: &[u8], data: &[u8]) -> u128 {
+fn ghash(engine: &SubtleEngine, h: u128, aad: &[u8], data: &[u8]) -> Result<u128> {
     let mut acc = 0;
     for part in [aad, data] {
-        for chunk in part.chunks(16) {
-            let mut word = [0; 16];
-            word[..chunk.len()].copy_from_slice(chunk);
-            acc = ghash_mul(acc ^ u128::from_be_bytes(word), h);
+        // Only the last chunk of each part can have a partial block.
+        for chunk in part.chunks(STREAM_CHUNK) {
+            engine.check_active()?;
+            for block in chunk.chunks(16) {
+                let mut word = [0; 16];
+                word[..block.len()].copy_from_slice(block);
+                acc = ghash_mul(acc ^ u128::from_be_bytes(word), h);
+            }
         }
     }
-    let lengths = ((aad.len() as u128 * 8) << 64) | (data.len() as u128 * 8);
-    ghash_mul(acc ^ lengths, h)
+    let bits = |len: usize| (len as u64).checked_mul(8).map(u128::from).ok_or(OP);
+    let lengths = (bits(aad.len())? << 64) | bits(data.len())?;
+    Ok(ghash_mul(acc ^ lengths, h))
 }
-fn ctr(aes: &Aes, mut counter: u128, length: u8, data: &[u8]) -> Result<Vec<u8>> {
+fn ctr(engine: &SubtleEngine, aes: &Aes, mut counter: u128, length: u8, data: &mut [u8]) -> Result<()> {
     if !(1..=128).contains(&length) {
         return Err(OP);
     }
@@ -195,18 +203,28 @@ fn ctr(aes: &Aes, mut counter: u128, length: u8, data: &[u8]) -> Result<Vec<u8>>
     if data.len().div_ceil(16).saturating_sub(1) as u128 > mask {
         return Err(OP);
     }
-    let mut out = data.to_vec();
-    for block in out.chunks_mut(16) {
-        let stream = aes.encrypt_block(&counter.to_be_bytes());
-        for (byte, k) in block.iter_mut().zip(stream) {
-            *byte ^= k
+    for chunk in data.chunks_mut(STREAM_CHUNK) {
+        engine.check_active()?;
+        for block in chunk.chunks_mut(16) {
+            let stream = aes.encrypt_block(&counter.to_be_bytes());
+            for (byte, k) in block.iter_mut().zip(stream) {
+                *byte ^= k
+            }
+            counter = (counter & !mask) | (counter.wrapping_add(1) & mask);
         }
-        counter = (counter & !mask) | (counter.wrapping_add(1) & mask);
     }
-    Ok(out)
+    Ok(())
 }
-fn gcm(aes: &Aes, iv: &[u8], aad: &[u8], tag: u8, data: &[u8], seal: bool) -> Result<Vec<u8>> {
+fn gcm(
+    engine: &SubtleEngine, aes: &Aes, iv: &[u8], aad: &[u8], tag: u8, mut data: Vec<u8>, seal: bool,
+) -> Result<Vec<u8>> {
     if iv.is_empty() || !matches!(tag, 32 | 64 | 96 | 104 | 112 | 120 | 128) {
+        return Err(OP);
+    }
+    let n = usize::from(tag / 8);
+    let len = if seal { data.len() } else { data.len().checked_sub(n).ok_or(OP)? };
+    // SP 800-38D 5.2.1.1 reserves two counter values.
+    if len.div_ceil(16) > u32::MAX as usize - 1 {
         return Err(OP);
     }
     let h = u128::from_be_bytes(aes.encrypt_block(&[0; 16]));
@@ -216,46 +234,53 @@ fn gcm(aes: &Aes, iv: &[u8], aad: &[u8], tag: u8, data: &[u8], seal: bool) -> Re
         block[15] = 1;
         u128::from_be_bytes(block)
     } else {
-        ghash(h, &[], iv)
+        ghash(engine, h, &[], iv)?
     };
     let start = (j & !0xffff_ffff) | (j.wrapping_add(1) & 0xffff_ffff);
-    let auth = |ct: &[u8]| (u128::from_be_bytes(aes.encrypt_block(&j.to_be_bytes())) ^ ghash(h, aad, ct)).to_be_bytes();
-    let n = usize::from(tag / 8);
+    let mask = u128::from_be_bytes(aes.encrypt_block(&j.to_be_bytes()));
     if seal {
-        let mut ct = ctr(aes, start, 32, data)?;
-        ct.extend_from_slice(&auth(&ct)[..n]);
-        Ok(ct)
+        data.try_reserve_exact(n).map_err(|_| OP)?;
+        ctr(engine, aes, start, 32, &mut data)?;
+    }
+    let auth = (mask ^ ghash(engine, h, aad, &data[..len])?).to_be_bytes();
+    if seal {
+        data.extend_from_slice(&auth[..n]);
     } else {
-        let (ct, mac) = data.split_at_checked(data.len().checked_sub(n).ok_or(OP)?).ok_or(OP)?;
-        if !ct_eq(mac, &auth(ct)[..n]) {
+        // Authenticate the complete ciphertext before writing any plaintext.
+        if !ct_eq(&data[len..], &auth[..n]) {
             return Err(OP);
         }
-        ctr(aes, start, 32, ct)
+        data.truncate(len);
+        ctr(engine, aes, start, 32, &mut data)?;
     }
+    Ok(data)
 }
-fn cbc(aes: &Aes, iv: &[u8], data: &[u8], encrypt: bool) -> Result<Vec<u8>> {
+fn cbc(engine: &SubtleEngine, aes: &Aes, iv: &[u8], mut out: Vec<u8>, encrypt: bool) -> Result<Vec<u8>> {
     let mut last: [u8; 16] = iv.try_into().map_err(|_| OP)?;
-    let mut out = data.to_vec();
     if encrypt {
         let pad = 16 - out.len() % 16;
+        out.try_reserve_exact(pad).map_err(|_| OP)?;
         out.resize(out.len() + pad, pad as u8);
     } else if out.is_empty() || out.len() % 16 != 0 {
         return Err(OP);
     }
-    for block in out.as_chunks_mut::<16>().0 {
-        if encrypt {
-            for (p, prev) in block.iter_mut().zip(last) {
-                *p ^= prev
+    for chunk in out.chunks_mut(STREAM_CHUNK) {
+        engine.check_active()?;
+        for block in chunk.as_chunks_mut::<16>().0 {
+            if encrypt {
+                for (p, prev) in block.iter_mut().zip(last) {
+                    *p ^= prev
+                }
+                *block = aes.encrypt_block(block);
+                last = *block;
+            } else {
+                let ct = *block;
+                *block = aes.decrypt_block(block);
+                for (p, prev) in block.iter_mut().zip(last) {
+                    *p ^= prev
+                }
+                last = ct;
             }
-            *block = aes.encrypt_block(block);
-            last = *block;
-        } else {
-            let ct = *block;
-            *block = aes.decrypt_block(block);
-            for (p, prev) in block.iter_mut().zip(last) {
-                *p ^= prev
-            }
-            last = ct;
         }
     }
     if !encrypt {
@@ -307,66 +332,74 @@ fn kw(aes: &Aes, data: &[u8], wrap: bool) -> Result<Vec<u8>> {
         Err(OP)
     }
 }
-pub(crate) fn crypt(
-    mode: AesMode,
-    key: &[u8],
-    params: &EncryptParams,
-    data: &[u8],
-    encrypt: bool,
-    wrap: bool,
-) -> Result<Vec<u8>> {
-    let aes = Aes::new(key)?;
-    match (mode, params) {
-        (AesMode::Gcm, EncryptParams::Gcm { iv, aad, tag_bits }) => gcm(&aes, iv, aad, *tag_bits, data, encrypt),
-        (AesMode::Ctr, EncryptParams::Ctr { counter, length }) => {
-            ctr(&aes, u128::from_be_bytes(counter.as_slice().try_into().map_err(|_| OP)?), *length, data)
-        }
-        (AesMode::Cbc, EncryptParams::Cbc { iv }) => cbc(&aes, iv, data, encrypt),
-        (AesMode::Kw, EncryptParams::Kw) if wrap => kw(&aes, data, encrypt),
-        _ => Err(ACCESS),
-    }
-}
-
 pub enum EncryptParams {
     Gcm { iv: Vec<u8>, aad: Vec<u8>, tag_bits: u8 },
     Cbc { iv: Vec<u8> },
     Ctr { counter: Vec<u8>, length: u8 },
     Kw,
     Oaep { label: Vec<u8> },
+    Ocb { iv: Vec<u8>, aad: Vec<u8>, tag_bits: u8 },
+    ChaCha { iv: Vec<u8>, aad: Vec<u8> },
 }
 pub fn encrypt(k: &StoredCryptoKey, p: &EncryptParams, data: &[u8], rng: RngFn) -> Result<Vec<u8>> {
-    k.check(KeyUsages::ENCRYPT)?;
-    crypt_key(k, p, data, rng, true, false)
+    SubtleEngine::default().crypt(k, p, Cow::Borrowed(data), rng, true, false)
 }
 pub fn decrypt(k: &StoredCryptoKey, p: &EncryptParams, data: &[u8], rng: RngFn) -> Result<Vec<u8>> {
-    k.check(KeyUsages::DECRYPT)?;
-    crypt_key(k, p, data, rng, false, false)
+    SubtleEngine::default().crypt(k, p, Cow::Borrowed(data), rng, false, false)
 }
 /// Separate entry points preserve wrapping-only key permissions.
 pub fn wrap_bytes(k: &StoredCryptoKey, p: &EncryptParams, exported: &[u8], rng: RngFn) -> Result<Vec<u8>> {
-    k.check(KeyUsages::WRAP_KEY)?;
-    crypt_key(k, p, exported, rng, true, true)
+    SubtleEngine::default().crypt(k, p, Cow::Borrowed(exported), rng, true, true)
 }
 pub fn unwrap_bytes(k: &StoredCryptoKey, p: &EncryptParams, data: &[u8], rng: RngFn) -> Result<Vec<u8>> {
-    k.check(KeyUsages::UNWRAP_KEY)?;
-    crypt_key(k, p, data, rng, false, true)
+    SubtleEngine::default().crypt(k, p, Cow::Borrowed(data), rng, false, true)
 }
-fn crypt_key(
-    k: &StoredCryptoKey,
-    p: &EncryptParams,
-    data: &[u8],
-    rng: RngFn,
-    encrypt: bool,
-    wrap: bool,
-) -> Result<Vec<u8>> {
-    if data.len() > MAX_BYTES {
-        return Err(OP);
+impl SubtleEngine {
+    /// Reuse the Web IDL snapshot for the result. CBC and GCM need at most one extra block.
+    pub fn encrypt_owned(&self, k: &StoredCryptoKey, p: &EncryptParams, data: Vec<u8>, rng: RngFn) -> Result<Vec<u8>> {
+        self.crypt(k, p, Cow::Owned(data), rng, true, false)
     }
-    match (&k.algorithm, p) {
-        (KeyAlgorithm::Aes { mode, .. }, _) => crypt(*mode, k.secret()?, p, data, encrypt, wrap),
-        (KeyAlgorithm::Rsa { kind: RsaAlgKind::Oaep, hash, .. }, EncryptParams::Oaep { label }) => {
-            rsa::oaep(&k.material, *hash, label, data, rng, encrypt)
+    pub fn decrypt_owned(&self, k: &StoredCryptoKey, p: &EncryptParams, data: Vec<u8>, rng: RngFn) -> Result<Vec<u8>> {
+        self.crypt(k, p, Cow::Owned(data), rng, false, false)
+    }
+    fn crypt(
+        &self, k: &StoredCryptoKey, p: &EncryptParams, data: Cow<'_, [u8]>, rng: RngFn, encrypt: bool, wrap: bool,
+    ) -> Result<Vec<u8>> {
+        k.check(match (encrypt, wrap) {
+            (true, false) => KeyUsages::ENCRYPT,
+            (false, false) => KeyUsages::DECRYPT,
+            (true, true) => KeyUsages::WRAP_KEY,
+            (false, true) => KeyUsages::UNWRAP_KEY,
+        })?;
+        self.check_active()?;
+        match (&k.algorithm, p) {
+            (KeyAlgorithm::Aes { mode, .. }, _) => {
+                let aes = Aes::new(k.secret()?)?;
+                match (mode, p) {
+                    (AesMode::Gcm, EncryptParams::Gcm { iv, aad, tag_bits }) => {
+                        gcm(self, &aes, iv, aad, *tag_bits, data.into_owned(), encrypt)
+                    }
+                    (AesMode::Ctr, EncryptParams::Ctr { counter, length }) => {
+                        let counter = u128::from_be_bytes(counter.as_slice().try_into().map_err(|_| OP)?);
+                        let mut out = data.into_owned();
+                        ctr(self, &aes, counter, *length, &mut out)?;
+                        Ok(out)
+                    }
+                    (AesMode::Cbc, EncryptParams::Cbc { iv }) => cbc(self, &aes, iv, data.into_owned(), encrypt),
+                    (AesMode::Kw, EncryptParams::Kw) if wrap => kw(&aes, &data, encrypt),
+                    (AesMode::Ocb, EncryptParams::Ocb { iv, aad, tag_bits }) => {
+                        aead::ocb(&aes, iv, aad, *tag_bits, &data, encrypt)
+                    }
+                    _ => Err(ACCESS),
+                }
+            }
+            (KeyAlgorithm::ChaCha20Poly1305, EncryptParams::ChaCha { iv, aad }) => {
+                aead::chacha(k.secret()?, iv, aad, &data, encrypt)
+            }
+            (KeyAlgorithm::Rsa { kind: RsaAlgKind::Oaep, hash, .. }, EncryptParams::Oaep { label }) => {
+                rsa::oaep(&k.material, *hash, label, &data, rng, encrypt)
+            }
+            _ => Err(ACCESS),
         }
-        _ => Err(ACCESS),
     }
 }

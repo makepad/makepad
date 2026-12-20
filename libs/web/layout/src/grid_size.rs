@@ -8,7 +8,7 @@ use crate::box_tree::BoxKind;
 use crate::grid::{ non_stretch_replaced, scrolls_axis, Grid};
 use crate::grid_place::Item;
 use crate::paintable::PaintContent;
-use makepad_web_css::{AlignContent, AlignItems, JustifyItems, LengthOrAuto, LengthPercentage};
+use makepad_web_css::{AlignContent, AlignItems, JustifyItems, LengthOrAuto};
 use makepad_web_css::{TrackBreadth, TrackEntry, TrackRepeat, TrackSize, MAX_GRID_TRACKS};
 use std::ops::Range;
 
@@ -44,7 +44,7 @@ impl Maximum {
     }
 }
 
-#[derive(Clone)]
+#[derive(Clone, PartialEq)]
 pub(crate) struct Track {
     pub spec: TrackSize,
     pub min: Minimum,
@@ -55,16 +55,6 @@ pub(crate) struct Track {
     pub auto_fit: bool,
     pub collapsed: bool,
     pub has_percent: bool,
-}
-
-pub(crate) use crate::sizing::lp_has_percent;
-
-pub(crate) fn lp_resolve_opt(v: &LengthPercentage, available: Option<f32>) -> Option<f32> {
-    match available {
-        Some(basis) => Some(v.resolve(basis)),
-        None if lp_has_percent(v) => None,
-        None => Some(v.resolve(0.0)),
-    }
 }
 
 impl Track {
@@ -78,23 +68,23 @@ impl Track {
             TrackSize::FitContent(_) => (&auto, &auto),
         };
         let has_percent = match size {
-            TrackSize::Single(B::Length(v)) | TrackSize::FitContent(v) => lp_has_percent(v),
+            TrackSize::Single(B::Length(v)) | TrackSize::FitContent(v) => v.has_percent(),
             TrackSize::MinMax(a, b) => {
-                matches!(a, B::Length(v) if lp_has_percent(v))
-                    || matches!(b, B::Length(v) if lp_has_percent(v))
+                matches!(a, B::Length(v) if v.has_percent())
+                    || matches!(b, B::Length(v) if v.has_percent())
             }
             _ => false,
         };
         let (min, base) = match lo {
             B::Length(v) => {
-                lp_resolve_opt(v, available).map_or((Minimum::Auto, 0.0), |v| (Minimum::Fixed, v.max(0.0)))
+                v.resolve_opt(available).map_or((Minimum::Auto, 0.0), |v| (Minimum::Fixed, v.max(0.0)))
             }
             B::MaxContent => (Minimum::MaxContent, 0.0),
             B::MinContent => (Minimum::MinContent, 0.0),
             _ => (Minimum::Auto, 0.0),
         };
         let (mut max, mut limit) = match hi {
-            B::Length(v) => lp_resolve_opt(v, available)
+            B::Length(v) => v.resolve_opt(available)
                 .map_or((Maximum::Auto, f32::INFINITY), |v| (Maximum::Fixed, v.max(base))),
             B::MinContent => (Maximum::MinContent, f32::INFINITY),
             B::MaxContent => (Maximum::MaxContent, f32::INFINITY),
@@ -102,7 +92,7 @@ impl Track {
             B::Auto => (Maximum::Auto, f32::INFINITY),
         };
         if let TrackSize::FitContent(v) = size {
-            max = match lp_resolve_opt(v, available) {
+            max = match v.resolve_opt(available) {
                 Some(cap) => Maximum::Fit(cap.max(0.0)),
                 None => Maximum::Auto,
             };
@@ -210,7 +200,7 @@ pub(crate) fn implicit(sizes: &[TrackSize], index: isize, available: Option<f32>
     Track::new(size, available, false)
 }
 
-#[derive(Clone)]
+#[derive(Clone, PartialEq)]
 pub(crate) struct Contribution {
     pub span: Range<usize>,
     pub auto_min: f32,
@@ -627,10 +617,10 @@ pub(crate) fn column_value(
     let definite_row_h = resolved_rows
         .map(|rows| rows.size(&it.area[1]))
         .or_else(|| definite_row_span_height(g, &it.area[1], grid_h, align_content));
-    let (min_h, max_h) = min_max(&s.min_height, &s.max_height, definite_row_h, e.pb_height(), s.box_sizing);
+    let (min_h, max_h) = min_max(&s.limits.min_height, &s.limits.max_height, definite_row_h, e.pb_height(), s.limits.box_sizing);
     let align = s.align_self.resolve(align_items);
-    let justify = s.justify_self.resolve(justify_items);
-    let has_ratio = crate::sizing::effective_ratio(&s.aspect_ratio, nat_ratio).is_some();
+    let justify = s.grid.justify_self.resolve(justify_items);
+    let has_ratio = crate::sizing::effective_ratio(&s.limits.aspect_ratio, nat_ratio).is_some();
     let inline_stretches = !e.auto[3]
         && !e.auto[1]
         && s.width.is_auto()
@@ -652,14 +642,15 @@ pub(crate) fn column_value(
         Some(w) => (w, w),
         None => crate::sizing::outer_intrinsic_widths_with_height(ctx, it.node, definite_row_h, stretch_h),
     };
+    max = crate::table::bounded_content_width(max).max(min);
     // Non-replaced aspect-ratio item with definite or stretched height still floors
     // by min-content unless overflow clips.
     if s.width.is_auto() && !replaced && !s.clips_overflow() {
-        if let Some(r) = crate::sizing::effective_ratio(&s.aspect_ratio, nat_ratio) {
-            let spec_h = content_size(&s.height, definite_row_h, e.pb_height(), s.box_sizing)
+        if let Some(r) = crate::sizing::effective_ratio(&s.limits.aspect_ratio, nat_ratio) {
+            let spec_h = content_size(&s.height, definite_row_h, e.pb_height(), s.limits.box_sizing)
                 .map(|h| clamp(h, min_h, max_h));
             if let Some(h) = spec_h.or(stretch_h) {
-                let (min_w, max_w) = min_max(&s.min_width, &s.max_width, None, e.pb_width(), s.box_sizing);
+                let (min_w, max_w) = min_max(&s.limits.min_width, &s.limits.max_width, None, e.pb_width(), s.limits.box_sizing);
                 let tw = clamp(ratio_w(h, r, e.pb_width(), e.pb_height(), ratio_box(s)), min_w, max_w)
                     + e.pb_width()
                     + e.margin.horizontal();
@@ -671,19 +662,19 @@ pub(crate) fn column_value(
     let outer_pb = e.pb_width() + e.margin.horizontal();
     let is_form = matches!(&it.node.kind, BoxKind::Replaced(r) if matches!(r.content, PaintContent::Form(_)));
     let x_scrolls = !is_form && scrolls_axis(s.overflow_x);
-    let definite_w = content_size(&s.width, None, e.pb_width(), s.box_sizing).is_some()
+    let definite_w = content_size(&s.width, None, e.pb_width(), s.limits.box_sizing).is_some()
         || matches!(s.width, LengthOrAuto::MinContent | LengthOrAuto::MaxContent);
     let auto_min = if definite_w {
         min
-    } else if s.min_width.is_auto() {
+    } else if s.limits.min_width.is_auto() {
         if x_scrolls { outer_pb } else { min }
     } else {
         let mut intr = || ((min - outer_pb).max(0.0), (max - outer_pb).max(0.0));
-        match resolve_width_value(&s.min_width, None, f32::INFINITY, e.pb_width(), e.margin.horizontal(), s.box_sizing, &mut intr) {
+        match resolve_width_value(&s.limits.min_width, None, f32::INFINITY, e.pb_width(), e.margin.horizontal(), s.limits.box_sizing, &mut intr) {
             Some(mw) => mw + outer_pb,
             None => outer_pb,
         }
     };
-    let is_auto_min = s.min_width.is_auto() && !x_scrolls && (s.width.is_auto() || s.width.has_percent());
+    let is_auto_min = s.limits.min_width.is_auto() && !x_scrolls && (s.width.is_auto() || s.width.has_percent());
     Contribution { span: it.area[0].clone(), auto_min, outer_pb, is_auto_min, min, max }
 }

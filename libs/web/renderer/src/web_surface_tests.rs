@@ -1,6 +1,7 @@
 //! `WebSurface` scroll bars and display-list installation.
 #![forbid(unsafe_code)]
 use super::*;
+use std::sync::Arc;
 
 fn list(viewport: (f32, f32), content: (f32, f32), scroll: Option<(f32, f32)>) -> wt::DisplayList {
     let mut items = vec![wt::DisplayItem::PushOpacity(1.0)];
@@ -13,6 +14,7 @@ fn list(viewport: (f32, f32), content: (f32, f32), scroll: Option<(f32, f32)>) -
         content_size: wt::Size::new(content.0, content.1),
         background: wt::Color::WHITE,
         items,
+        ..Default::default()
     }
 }
 
@@ -58,12 +60,118 @@ fn scrollbar_geometry_and_drag_math() {
     assert_eq!(scroll_offset_of(&list((800.0, 600.0), (800.0, 2400.0), None)), wt::Point::ZERO);
 
     // One bar takes the whole edge; two leave the corner to each other.
-    let down_only = bars_of(&list((800.0, 600.0), (800.0, 2400.0), None), wt::Point::ZERO);
+    let down_only = bars_of(&list((800.0, 600.0), (800.0, 2400.0), None), wt::Point::ZERO, wt::Size::new(800., 600.));
     assert_eq!((down_only[0], down_only[1].map(|b| b.track_len)), (None, Some(600.0)), "vertical bar alone");
-    let both = bars_of(&list((800.0, 600.0), (1600.0, 2400.0), None), wt::Point::new(400.0, 0.0));
+    let both = bars_of(&list((800.0, 600.0), (1600.0, 2400.0), None), wt::Point::new(400.0, 0.0), wt::Size::new(800., 600.));
     assert_eq!(both.map(|b| b.map(|b| b.track_len)), [Some(800.0 - BAR_TRACK), Some(600.0 - BAR_TRACK)], "corner left free");
     assert_eq!(both[0].unwrap().thumb_pos, (788.0 - 394.0) * 0.5, "the bar across follows the x offset");
-    assert_eq!(bars_of(&list((800.0, 600.0), (800.0, 600.0), None), wt::Point::ZERO), [None; 2], "a page that fits has no bars");
+    assert_eq!(bars_of(&list((800.0, 600.0), (800.0, 600.0), None), wt::Point::ZERO, wt::Size::new(800., 600.)), [None; 2], "a page that fits has no bars");
+}
+
+#[test]
+fn live_resize_positions_tracks_at_the_drawable_edges_with_the_committed_scroll_range() {
+    let list = list((800., 600.), (1600., 2400.), None);
+    for size in [wt::Size::new(1200., 750.), wt::Size::new(400., 450.)] {
+        let bars = bars_of(&list, wt::Point::new(400., 900.), size);
+        for (axis, extent, end) in [(0, size.width, 800.), (1, size.height, 1800.)] {
+            let bar = bars[axis].unwrap();
+            assert_eq!(bar.track_len, extent - BAR_TRACK);
+            assert_eq!(bar.scroll_at(bar.thumb_pos), end * 0.5);
+            assert_eq!(bar.scroll_at(extent), end);
+        }
+    }
+}
+
+#[test]
+fn live_resize_keeps_the_grabbed_fraction_of_the_thumb_under_the_pointer() {
+    use makepad_widgets::test_cx::{checkout_test_cx, on_test_cx};
+    on_test_cx(|| {
+        let mut cx = checkout_test_cx(|vm| {
+            makepad_widgets::script_mod(vm);
+            crate::script_mod(vm);
+        });
+        let mut surface = cx.with_vm(WebSurface::script_new_with_default);
+        let page = list((800., 600.), (800., 1200.), None);
+        surface.compositor.committed = Some(CompositorFrame { viewport: page.viewport, dpi: 1., ..Default::default() });
+        surface.set_display_list(&mut cx, Rc::new(page));
+        surface.press_bar(&mut cx, 1, 225.); // three quarters along the 300px thumb
+        for (height, pointer, scroll) in [(300., 262.5, 600.), (1200., 750., 300.)] {
+            surface.report_viewport(&mut cx, (800., height, 1.));
+            let actions = cx.capture_actions(|cx| surface.drag_bar(cx, pointer));
+            let target = actions.filter_widget_actions(surface.uid).find_map(|a| match a.cast::<WebSurfaceAction>() {
+                WebSurfaceAction::ScrollTo { x, y } => Some((x, y)),
+                _ => None,
+            });
+            assert_eq!(target, Some((0., scroll)));
+        }
+    });
+}
+
+#[test]
+fn a_resized_drawable_updates_the_clip_even_during_page_zoom() {
+    use makepad_widgets::test_cx::{checkout_test_cx, on_test_cx};
+    on_test_cx(|| {
+        let mut cx = checkout_test_cx(|vm| {
+            makepad_widgets::script_mod(vm);
+            crate::script_mod(vm);
+        });
+        let mut surface = cx.with_vm(WebSurface::script_new_with_default);
+        surface.report_viewport(&mut cx, (800., 600., 2.));
+        surface.compositor.committed = Some(CompositorFrame {
+            viewport: wt::Size::new(400., 300.), dpi: 4., ..Default::default()
+        });
+        let zooming = list((1000., 750.), (1000., 4800.), None);
+        surface.begin_page_zoom(2.5);
+        assert_eq!(surface.viewport(&zooming), zooming.viewport, "a pending zoom keeps its scale");
+        surface.report_viewport(&mut cx, (960., 640., 2.));
+        assert_eq!(surface.viewport(&zooming), wt::Size::new(960., 640.), "the drawable was resized");
+        surface.report_viewport(&mut cx, (1600., 1200., 1.));
+        assert_eq!(surface.viewport(&zooming), wt::Size::new(1600., 1200.), "same physical size on a different monitor");
+    });
+}
+
+#[test]
+fn live_resize_maps_pinched_input_and_embedded_wheel_remainders() {
+    use makepad_widgets::test_cx::{checkout_test_cx, on_test_cx};
+    use wt::DisplayItem::*;
+    on_test_cx(|| {
+        let mut cx = checkout_test_cx(|vm| {
+            makepad_widgets::script_mod(vm);
+            crate::script_mod(vm);
+        });
+        let mut surface = cx.with_vm(WebSurface::script_new_with_default);
+        let child = wt::SurfaceId(12);
+        let viewport = wt::Size::new(800., 600.);
+        surface.compositor.on_frame_committed(CompositorFrame { viewport, dpi: 1., ..Default::default() });
+        surface.set_display_list(&mut cx, Rc::new(wt::DisplayList { viewport, items: vec![
+            PushClip { rect: wt::Rect::new(320., 160., 160., 80.), radii: wt::BorderRadii::ZERO },
+            EmbedSurface { surface_id: child, rect: wt::Rect::new(300., 100., 200., 200.), clip_radii: wt::BorderRadii::ZERO },
+            PopClip,
+        ], ..Default::default() }));
+        surface.resources().register_surface(child);
+        assert!(surface.resources().commit_surface(child, CompositorFrame {
+            nav_epoch: 1, frame_rev: 1, viewport: wt::Size::new(100., 100.), ..Default::default()
+        }));
+        let size = wt::Size::new(1600., 300.);
+        surface.report_viewport(&mut cx, (size.width, size.height, 1.));
+        assert_eq!(surface.input_transform(), Affine::IDENTITY);
+        assert!(surface.hit_surface(wt::Point::new(650., 75.)).is_none(), "outside the original clip");
+        surface.compositor.pinch(wt::Point::new(400., 200.), 2., viewport);
+        let at = surface.input_transform().map_point(wt::Point::new(440., 240.));
+        assert_eq!(at, wt::Point::new(420., 220.));
+        let hit = surface.hit_surface(at).unwrap();
+        assert_eq!(hit.point, wt::Point::new(120., 120.));
+        let delta = hit.child_delta(40., 10.);
+        assert_eq!(delta, wt::Point::new(40., 10.));
+        assert_eq!(hit.parent_delta(delta), wt::Point::new(40., 10.));
+        assert!(surface.resources().commit_surface(child, CompositorFrame {
+            nav_epoch: 1, frame_rev: 2, viewport: wt::Size::new(200., 50.), ..Default::default()
+        }));
+        let hit = surface.hit_surface(at).unwrap();
+        assert_eq!(hit.point, wt::Point::new(120., 120.));
+        assert_eq!(hit.child_delta(40., 10.), delta);
+        assert_eq!(hit.parent_delta(wt::Point::new(10., 5.)), wt::Point::new(10., 5.));
+    });
 }
 
 #[test]
@@ -84,7 +192,7 @@ fn set_display_list_with_gen_reuses_spatial_index_without_eq_scan() {
             items.extend((0..300).map(|i| fill(i as f32 * 40.0, if i == 0 { wt::Color::rgb(shade, shade, shade) } else { wt::Color::WHITE })));
             items.extend([PushTransform([1.0, 0.0, 0.0, 1.0, 0.0, sy]), fill(0.0, wt::Color::BLACK), PopTransform, PopScroll]);
             Rc::new(wt::DisplayList { viewport: wt::Size::new(400.0, 300.0), content_size: wt::Size::new(400.0, 12_000.0),
-                background: wt::Color::WHITE, items })
+                background: wt::Color::WHITE, items, ..Default::default() })
         };
         let fixed = 301;
         let first = page(0.0, 0);
@@ -124,6 +232,22 @@ fn set_display_list_with_gen_reuses_spatial_index_without_eq_scan() {
         // The legacy install never trusts a generation.
         surface.set_display_list(&mut cx, page(300.0, 90));
         assert_eq!((surface.spatial_structure_gen, surface.spatial_reuse_count()), (None, 3), "a legacy scroll reuse still counts");
+
+        // (d) An index that cannot model its list (an SVG clip path) is kept as built: a rebuild
+        // would find the same, and such a list is planned whole.
+        let unmodelled = |sy: f32| {
+            let mut list = (*page(sy, 90)).clone();
+            let clip = wt::SvgClipPathData { bbox: wt::Rect::new(0.0, 0.0, 20.0, 20.0), svg: wt::SvgHandle(1), clip_id: "c".into() };
+            list.items.splice(1..1, [clip.into(), fill(0.0, wt::Color::BLACK), PopClip]);
+            Rc::new(list)
+        };
+        surface.set_display_list_with_gen(&mut cx, unmodelled(0.0), 9, 1.0);
+        assert_eq!(surface.spatial_reuse_count(), 3);
+        let next = unmodelled(80.0);
+        surface.set_display_list_with_gen(&mut cx, next.clone(), 9, 1.0);
+        assert_eq!(surface.spatial_reuse_count(), 4, "an unmodelled list keeps its index on scroll");
+        let index = surface.spatial_index.as_ref().unwrap();
+        assert_eq!(plan_paint_indexed(&next, index, PlanEnv::default()), plan_paint_with(&next, PlanEnv::default()));
     });
 }
 
@@ -146,12 +270,12 @@ fn late_site_commit_never_snaps_scroll_backwards() {
             let mut items = vec![PushScroll { id: wt::ScrollId(0), offset: wt::Point::new(0.0, y) }];
             items.extend((0..300).map(|i| fill(i as f32 * 40.0, wt::Color::rgb(shade, shade, shade))));
             items.extend([PushTransform([1.0, 0.0, 0.0, 1.0, 0.0, y]), fill(0.0, wt::Color::BLACK), PopTransform, PopScroll]);
-            wt::DisplayList { viewport: wt::Size::new(400.0, 300.0), content_size: wt::Size::new(400.0, 12_000.0), background: wt::Color::WHITE, items }
+            wt::DisplayList { viewport: wt::Size::new(400.0, 300.0), content_size: wt::Size::new(400.0, 12_000.0), background: wt::Color::WHITE, items, ..Default::default() }
         };
         let plan = Arc::new(ScrollShiftPlan { fixed_indices: vec![301], sticky_slots: Vec::new() });
         // The site's frame at `y`, covering 384 px above and below the viewport.
         let frame = |ack: u64, y: f32, shade: u8| CompositorFrame {
-            nav_epoch: 1, ack_scroll_seq: ack, viewport: wt::Size::new(400.0, 300.0), scroll_offset: wt::Point::new(0.0, y),
+            frame_rev: ack + 1, nav_epoch: 1, ack_scroll_seq: ack, viewport: wt::Size::new(400.0, 300.0), scroll_offset: wt::Point::new(0.0, y),
             content_size: wt::Size::new(400.0, 12_000.0), can_shift_scroll: true, shift_plan: plan.clone(),
             overscan_rect: wt::Rect::new(-128.0, y - 384.0, 656.0, 1068.0), display_list: Arc::new(page(y, shade)), ..Default::default()
         };
@@ -199,11 +323,78 @@ fn late_site_commit_never_snaps_scroll_backwards() {
 
         // The shown list again, with a plan naming another item: nothing moves, and the shown
         // scroll stays where the list is, which tells the host to install the list afresh.
-        let shown = surface.compositor().committed.as_ref().unwrap().display_list.clone();
         surface.compositor_mut().move_to(wt::Point::new(0.0, 1300.0));
         let stale_plan = Arc::new(ScrollShiftPlan { fixed_indices: vec![1], sticky_slots: Vec::new() });
-        let bad = CompositorFrame { display_list: shown, shift_plan: stale_plan, ..frame(3, 1180.0, 90) };
+        let bad = CompositorFrame { shift_plan: stale_plan, ..frame(3, 1180.0, 90) };
         assert_eq!(surface.install_compositor_frame(&mut cx, bad, 2.0), FrameInstallAction::Install { scroll: wt::Point::new(0.0, 1300.0), shifted: true });
         assert_eq!((surface.scroll.y, surface.compositor().displayed_scroll.y), (2480.0, 1240.0), "a failed shift is never recorded");
+    });
+}
+
+/// A page moves its own focus on Tab: with the surface one of the window's tab stops, as a browser
+/// makes it, Tab reaches the page and the keyboard stays with it. From another stop, Tab still
+/// brings the keyboard into the page.
+#[test]
+fn tab_in_a_page_reaches_it_and_keeps_the_keyboard_there() {
+    use makepad_widgets::makepad_draw::cx_draw::CxDraw;
+    use makepad_widgets::makepad_script::script;
+    use makepad_widgets::nav_control::NavControl;
+    use makepad_widgets::test_cx::{checkout_test_cx, on_test_cx};
+    on_test_cx(|| {
+        let mut cx = checkout_test_cx(|vm| {
+            makepad_widgets::script_mod(vm);
+            crate::script_mod(vm);
+        });
+        let cx: &mut Cx = &mut cx;
+        let (root, mut nav) = cx.with_vm(|vm| {
+            let root = vm.eval(script! {
+                use mod.prelude.widgets.*
+                use mod.widgets.*
+                View{ width: Fill height: Fill flow: Down save := Button{text: "Save"} page := WebSurface{width: Fill height: 100} }
+            });
+            let nav = vm.eval(script! { use mod.widgets.* NavControl{} });
+            (WidgetRef::script_from_value(vm, root), NavControl::script_from_value(vm, nav))
+        });
+        let size = dvec2(320.0, 200.0);
+        let pass = DrawPass::new(cx);
+        pass.set_size(cx, size);
+        let mut list = DrawList2d::new(cx);
+        {
+            let event = DrawEvent::default();
+            let mut draw = CxDraw::new(cx, &event);
+            let mut cx2d = Cx2d::new(&mut draw);
+            cx2d.begin_pass(&pass, None);
+            list.begin_always(&mut cx2d);
+            cx2d.begin_root_turtle(size, Layout::flow_down());
+            root.draw_all(&mut cx2d, &mut Scope::empty());
+            let page = root.widget(&cx2d, ids!(page)).area();
+            cx2d.add_nav_stop(page, NavRole::TextInput, Inset::default());
+            cx2d.end_pass_sized_turtle();
+            list.end(&mut cx2d);
+            cx2d.end_pass(&pass);
+        }
+        let (save, page) = (root.widget(cx, ids!(save)).area(), root.widget(cx, ids!(page)).area());
+        let surface = root.widget(cx, ids!(page)).widget_uid();
+        // Tab as the window hands it out: its tab stops first, then the widget with the keyboard.
+        let mut tab = |cx: &mut Cx, shift: bool| {
+            let key = KeyEvent { key_code: KeyCode::Tab, modifiers: KeyModifiers { shift, ..Default::default() }, ..Default::default() };
+            nav.handle_event(cx, &Event::KeyDown(key.clone()), list.id());
+            let actions = cx.capture_actions(|cx| root.handle_event(cx, &Event::KeyDown(key), &mut Scope::empty()));
+            cx.action(());
+            cx.handle_actions();
+            actions.filter_widget_actions(surface).filter_map(|a| match a.cast::<WebSurfaceAction>() {
+                WebSurfaceAction::Input(wt::WebInputEvent::KeyDown { key, shift, .. }) => Some((key, shift)),
+                _ => None,
+            }).collect::<Vec<_>>()
+        };
+        cx.set_key_focus(save);
+        cx.action(());
+        cx.handle_actions();
+        assert_eq!(tab(cx, false), [], "the button's Tab is the window's");
+        assert_eq!(cx.key_focus(), page, "Tab from another stop brings the keyboard into the page");
+        for shift in [false, true, false] {
+            assert_eq!(tab(cx, shift), [("Tab".to_string(), shift)], "the page has its Tab");
+            assert_eq!(cx.key_focus(), page, "and keeps the keyboard");
+        }
     });
 }

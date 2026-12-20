@@ -1,13 +1,13 @@
 //! `JSON.stringify` and its zero-alloc plain-object / dense-array fast paths (ECMA-262 §25.5.2).
 
-use super::json::MAX_DEPTH;
 use super::json_raw;
 use super::arg;
 use crate::atom::Atom;
-use crate::error::{JsException, JsResult};
-use crate::js_string::{format_i32_buf, write_number_to_buf};
+use crate::error::JsResult;
+use crate::fast_hash::FastHashSet;
+use crate::js_string::format_i32_buf;
 use crate::object::{ObjectKind, PropFlags};
-use crate::value::{JsValue, ObjId, ShapeId};
+use crate::value::{write_number_to_buf, JsValue, ObjId, ShapeId};
 use crate::vm::{JsContext, Vm};
 
 fn quote(s: &str, out: &mut String) {
@@ -19,20 +19,7 @@ fn quote(s: &str, out: &mut String) {
             if run_start < i {
                 out.push_str(&s[run_start..i]);
             }
-            match b {
-                b'"' => out.push_str("\\\""),
-                b'\\' => out.push_str("\\\\"),
-                0x08 => out.push_str("\\b"),
-                0x0C => out.push_str("\\f"),
-                b'\n' => out.push_str("\\n"),
-                b'\r' => out.push_str("\\r"),
-                b'\t' => out.push_str("\\t"),
-                _ => {
-                    const HEX: &[u8; 16] = b"0123456789abcdef";
-                    let esc = [b'\\', b'u', b'0', b'0', HEX[(b >> 4) as usize], HEX[(b & 0xF) as usize]];
-                    out.push_str(std::str::from_utf8(&esc).unwrap());
-                }
-            }
+            escape_ascii(b, out);
             run_start = i + 1;
         }
     }
@@ -42,42 +29,34 @@ fn quote(s: &str, out: &mut String) {
     out.push('"');
 }
 
+fn unicode_escape(unit: u16, out: &mut String) {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let digit = |shift: u32| HEX[((unit >> shift) & 15) as usize];
+    let bytes = [b'\\', b'u', digit(12), digit(8), digit(4), digit(0)];
+    out.push_str(std::str::from_utf8(&bytes).unwrap());
+}
+
+fn escape_ascii(b: u8, out: &mut String) {
+    match b {
+        b'"' => out.push_str("\\\""),
+        b'\\' => out.push_str("\\\\"),
+        0x08 => out.push_str("\\b"),
+        0x0C => out.push_str("\\f"),
+        b'\n' => out.push_str("\\n"),
+        b'\r' => out.push_str("\\r"),
+        b'\t' => out.push_str("\\t"),
+        _ => unicode_escape(b as u16, out),
+    }
+}
+
 fn quote_utf16(units: &[u16], out: &mut String) {
     out.push('"');
-    let mut i = 0;
-    while i < units.len() {
-        let u = units[i];
-        if crate::wtf16::is_high_surrogate(u) {
-            if let Some(&lo) = units.get(i + 1) {
-                if crate::wtf16::is_low_surrogate(lo) {
-                    if let Some(c) = char::from_u32(crate::wtf16::combine_surrogates(u, lo)) {
-                        out.push(c);
-                        i += 2;
-                        continue;
-                    }
-                }
-            }
-            out.push_str(&format!("\\u{u:04x}"));
-            i += 1;
-            continue;
+    for point in char::decode_utf16(units.iter().copied()) {
+        match point {
+            Ok(c @ ('"' | '\\' | '\0'..='\u{1f}')) => escape_ascii(c as u8, out),
+            Ok(c) => out.push(c),
+            Err(e) => unicode_escape(e.unpaired_surrogate(), out),
         }
-        if crate::wtf16::is_low_surrogate(u) {
-            out.push_str(&format!("\\u{u:04x}"));
-            i += 1;
-            continue;
-        }
-        match char::from_u32(u as u32).unwrap() {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\u{8}' => out.push_str("\\b"),
-            '\u{C}' => out.push_str("\\f"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
-            c => out.push(c),
-        }
-        i += 1;
     }
     out.push('"');
 }
@@ -88,16 +67,26 @@ enum KeyRef {
     Index(usize),
 }
 
-struct FastObjFrame {
+/// An array or object whose closing bracket is still to come. They nest on
+/// the heap, so a value can nest as deeply as memory allows.
+struct Frame {
     obj: ObjId,
-    shape: ShapeId,
-    cur_idx: usize,
-    promoted_keys: Option<Vec<Atom>>,
+    /// The indent length to close with.
+    outer: usize,
+    /// Nothing is written between the brackets yet.
+    empty: bool,
+    /// Roots above this one are the value's.
+    mark: usize,
+    walk: Walk,
 }
 
-struct FastArrFrame {
-    obj: ObjId,
-    promoted: bool,
+/// What is left to write of a container. The fast walks run no script, so
+/// nothing they visit needs a root.
+enum Walk {
+    FastObject { shape: ShapeId, next: usize, count: usize },
+    FastArray { next: usize, len: usize },
+    Object { keys: std::vec::IntoIter<Atom> },
+    Array { next: usize, len: usize },
 }
 
 struct Stringifier {
@@ -106,9 +95,11 @@ struct Stringifier {
     allow: Option<Vec<Atom>>,
     gap: String,
     indent: String,
-    stack: Vec<ObjId>,
-    fast_objs: Vec<FastObjFrame>,
-    fast_arrs: Vec<FastArrFrame>,
+    frames: Vec<Frame>,
+    /// The objects of `frames` once they are too many to look through.
+    nested: Option<FastHashSet<ObjId>>,
+    /// No script ran yet; every frame is on a fast walk.
+    fast: bool,
     out: String,
 }
 
@@ -156,29 +147,30 @@ impl Stringifier {
         }
     }
 
-    fn promote_fast_frames(&mut self, cx: &mut JsContext<'_>) {
-        for f in &mut self.fast_objs {
-            if f.promoted_keys.is_none() {
-                cx.root(JsValue::from_obj(f.obj));
-                let shape = cx.vm.heap.shapes.get(f.shape);
-                let mut rem = Vec::new();
-                for p in &shape.props[f.cur_idx + 1..] {
-                    if p.flags.enumerable() && !cx.vm.atoms.is_symbol(p.atom) && !cx.vm.atoms.is_private(p.atom) {
-                        rem.push(p.atom);
-                    }
+    /// Script is about to run: roots what the fast walks visit and goes on
+    /// with ordinary property reads.
+    fn leave_fast(&mut self, cx: &mut JsContext<'_>) {
+        if !std::mem::take(&mut self.fast) {
+            return;
+        }
+        for frame in &mut self.frames {
+            cx.root(JsValue::from_obj(frame.obj));
+            frame.walk = match frame.walk {
+                Walk::FastObject { shape, next, .. } => {
+                    let keys: Vec<Atom> = cx.vm.heap.shapes.get(shape).props[next..].iter().map(|p| p.atom).collect();
+                    cx.root_atoms(&keys);
+                    Walk::Object { keys: keys.into_iter() }
                 }
-                cx.root_atoms(&rem);
-                f.promoted_keys = Some(rem);
-            }
+                Walk::FastArray { next, len } => Walk::Array { next, len },
+                Walk::Object { .. } | Walk::Array { .. } => unreachable!("a slow walk before script ran"),
+            };
         }
-        for f in &mut self.fast_arrs {
-            if !f.promoted {
-                cx.root(JsValue::from_obj(f.obj));
-                f.promoted = true;
-            }
-        }
+        let mark = cx.root_mark();
+        self.frames.iter_mut().for_each(|frame| frame.mark = mark);
     }
 
+    /// Writes `value`, or opens it when it is a container that `run` then
+    /// writes; false when it has no JSON form.
     fn fast_value(&mut self, cx: &mut JsContext<'_>, holder: JsValue, key: KeyRef, value: JsValue) -> JsResult<bool> {
         if let Some(wrote) = self.write_primitive(cx.vm, value) {
             return Ok(wrote);
@@ -190,7 +182,7 @@ impl Stringifier {
                 let shape = cx.vm.heap.shapes.get(shape_id);
                 if !shape.is_dictionary {
                     if matches!(obj.kind, ObjectKind::Ordinary) && obj.proto() == Some(cx.vm.realm.object_proto) {
-                        let mut tag = shape.json_fast.get();
+                        let mut tag = shape.json_fast();
                         if tag == 0 {
                             let plain = shape.find(Atom::TO_JSON).is_none()
                                 && shape.props.iter().all(|p| {
@@ -202,145 +194,181 @@ impl Stringifier {
                                         && cx.vm.atoms.array_index(p.atom).is_none()
                                 });
                             tag = if plain { 1 } else { 2 };
-                            shape.json_fast.set(tag);
+                            shape.cache_json_fast(tag);
                         }
                         if tag == 1 {
-                            self.fast_object(cx, o, shape_id, value)?;
+                            let count = shape.props.len();
+                            self.open(cx, o, 0, '{')?;
+                            self.walk(Walk::FastObject { shape: shape_id, next: 0, count });
                             return Ok(true);
                         }
                     } else if obj.proto() == Some(cx.vm.realm.array_proto) && shape.find(Atom::TO_JSON).is_none() {
                         if let Some(elements) = cx.vm.dense_elements(o) {
                             let len = elements.len();
-                            self.fast_array(cx, o, len, value)?;
+                            self.open(cx, o, 0, '[')?;
+                            self.walk(Walk::FastArray { next: 0, len });
                             return Ok(true);
                         }
                     }
                 }
             }
         }
-        self.promote_fast_frames(cx);
+        self.leave_fast(cx);
+        let mark = cx.root_mark();
         let atom = match key {
             KeyRef::Atom(a) => a,
             KeyRef::Index(i) => cx.index_key(i),
         };
-        self.property(cx, holder, atom, value)
+        self.property(cx, mark, holder, atom, value)
     }
 
-    fn check_cycle(&self, cx: &mut JsContext<'_>, o: ObjId) -> JsResult<()> {
-        if self.stack.contains(&o) || self.stack.len() >= MAX_DEPTH {
-            let why = if self.stack.contains(&o) { "Converting circular structure to JSON" } else { "JSON nesting is too deep" };
-            return Err(cx.vm.type_error(why));
+    /// Starts the container `o`; `walk` says how it goes on.
+    fn open(&mut self, cx: &mut JsContext<'_>, o: ObjId, mark: usize, bracket: char) -> JsResult<()> {
+        /// How many frames a cycle check looks through one by one.
+        const LINEAR: usize = 16;
+        if self.nested.is_none() && self.frames.len() > LINEAR {
+            self.nested = Some(self.frames.iter().map(|frame| frame.obj).collect());
+        }
+        let cycle = match &mut self.nested {
+            Some(nested) => !nested.insert(o),
+            None => self.frames.iter().any(|frame| frame.obj == o),
+        };
+        if cycle {
+            return Err(cx.vm.type_error("Converting circular structure to JSON"));
+        }
+        cx.vm.check_alloc((self.frames.len() + 1) * std::mem::size_of::<Frame>())?;
+        self.out.push(bracket);
+        let outer = self.indent.len();
+        self.indent.push_str(&self.gap);
+        self.frames.push(Frame { obj: o, outer, empty: true, mark, walk: Walk::Array { next: 0, len: 0 } });
+        Ok(())
+    }
+
+    fn walk(&mut self, walk: Walk) {
+        self.frames.last_mut().expect("open container").walk = walk;
+    }
+
+    fn close(&mut self, cx: &mut JsContext<'_>) {
+        let frame = self.frames.pop().expect("open container");
+        if let Some(nested) = &mut self.nested {
+            nested.remove(&frame.obj);
+        }
+        self.indent.truncate(frame.outer);
+        if !frame.empty && !self.gap.is_empty() {
+            self.out.push('\n');
+            self.out.push_str(&self.indent);
+        }
+        self.out.push(if matches!(frame.walk, Walk::FastObject { .. } | Walk::Object { .. }) { '}' } else { ']' });
+        if !self.fast {
+            cx.root_reset(frame.mark);
+        }
+    }
+
+    /// Writes what the open containers still hold.
+    fn run(&mut self, cx: &mut JsContext<'_>) -> JsResult<()> {
+        while let Some(at) = self.frames.len().checked_sub(1) {
+            let frame = &mut self.frames[at];
+            let (o, value, empty) = (frame.obj, JsValue::from_obj(frame.obj), frame.empty);
+            match &mut frame.walk {
+                Walk::FastObject { next, count, .. } if next == count => self.close(cx),
+                Walk::FastArray { next, len } | Walk::Array { next, len } if next == len => self.close(cx),
+                Walk::FastObject { shape, next, .. } => {
+                    let (shape, i) = (*shape, *next);
+                    *next += 1;
+                    self.step(cx)?;
+                    let item = cx.vm.heap.obj(o).get_slot_raw(i);
+                    if item.is_undefined() || item.is_symbol() {
+                        continue;
+                    }
+                    let key = cx.vm.heap.shapes.get(shape).props[i].atom;
+                    let before = self.entry(cx.vm, key, empty);
+                    let wrote = self.fast_value(cx, value, KeyRef::Atom(key), item)?;
+                    self.end_entry(at, wrote, before);
+                }
+                Walk::FastArray { next, .. } => {
+                    let i = *next;
+                    let item = cx.vm.array_data(o).unwrap().elements[i];
+                    if item.is_hole() {
+                        self.leave_fast(cx);
+                        continue;
+                    }
+                    *next += 1;
+                    frame.empty = false;
+                    self.step(cx)?;
+                    self.separator(empty);
+                    if item.is_undefined() || item.is_symbol() || !self.fast_value(cx, value, KeyRef::Index(i), item)? {
+                        self.out.push_str("null");
+                    }
+                }
+                Walk::Object { keys } => {
+                    let Some(key) = keys.next() else {
+                        self.close(cx);
+                        continue;
+                    };
+                    self.step(cx)?;
+                    let mark = cx.root_mark();
+                    let item = cx.get_prop(o, key, value)?;
+                    let before = self.entry(cx.vm, key, empty);
+                    let wrote = self.property(cx, mark, value, key, item)?;
+                    self.end_entry(at, wrote, before);
+                }
+                Walk::Array { next, .. } => {
+                    let i = *next;
+                    *next += 1;
+                    frame.empty = false;
+                    self.step(cx)?;
+                    self.separator(empty);
+                    let mark = cx.root_mark();
+                    let key = cx.index_key(i);
+                    cx.root_atom(key);
+                    let item = cx.get_v(value, key)?;
+                    if !self.property(cx, mark, value, key, item)? {
+                        self.out.push_str("null");
+                    }
+                }
+            }
         }
         Ok(())
     }
 
-    fn fast_object(&mut self, cx: &mut JsContext<'_>, o: ObjId, shape_id: ShapeId, value: JsValue) -> JsResult<()> {
-        self.check_cycle(cx, o)?;
-        self.stack.push(o);
-        let outer = self.open('{');
-        let prop_count = cx.vm.heap.shapes.get(shape_id).props.len();
-        let frame_idx = self.fast_objs.len();
-        self.fast_objs.push(FastObjFrame { obj: o, shape: shape_id, cur_idx: 0, promoted_keys: None });
-        let mut first = true;
-        let res: JsResult<()> = (|| {
-            for i in 0..prop_count {
-                cx.vm.tick()?;
-                cx.vm.check_string_len(self.out.len())?;
-                self.fast_objs[frame_idx].cur_idx = i;
-                let key = cx.vm.heap.shapes.get(shape_id).props[i].atom;
-                let item = cx.vm.heap.obj(o).get_slot_raw(i);
-                if item.is_undefined() || item.is_symbol() {
-                    continue;
-                }
-                let rollback = self.out.len();
-                self.separator(first);
-                self.write_key(cx.vm, key);
-                self.out.push(':');
-                if !self.gap.is_empty() {
-                    self.out.push(' ');
-                }
-                if self.fast_value(cx, value, KeyRef::Atom(key), item)? {
-                    first = false;
-                } else {
-                    self.out.truncate(rollback);
-                }
-                if let Some(remaining) = self.fast_objs[frame_idx].promoted_keys.take() {
-                    self.object_keys_loop(cx, o, value, &remaining, &mut first)?;
-                    break;
-                }
-            }
-            Ok(())
-        })();
-        self.fast_objs.pop();
-        self.stack.pop();
-        res?;
-        self.close('}', outer, first);
-        Ok(())
+    fn step(&mut self, cx: &mut JsContext<'_>) -> JsResult<()> {
+        cx.vm.tick()?;
+        cx.vm.check_string_len(self.out.len())
     }
 
-    fn fast_array(&mut self, cx: &mut JsContext<'_>, o: ObjId, len: usize, value: JsValue) -> JsResult<()> {
-        self.check_cycle(cx, o)?;
-        self.stack.push(o);
-        let outer = self.open('[');
-        let frame_idx = self.fast_arrs.len();
-        self.fast_arrs.push(FastArrFrame { obj: o, promoted: false });
-        let res: JsResult<()> = (|| {
-            for i in 0..len {
-                cx.vm.tick()?;
-                cx.vm.check_string_len(self.out.len())?;
-                self.separator(i == 0);
-                let item = cx.vm.array_data(o).unwrap().elements[i];
-                if item.is_hole() {
-                    self.promote_fast_frames(cx);
-                    self.array_slow_tail(cx, value, i, len, true)?;
-                    break;
-                }
-                if item.is_undefined() || item.is_symbol() {
-                    self.out.push_str("null");
-                } else if !self.fast_value(cx, value, KeyRef::Index(i), item)? {
-                    self.out.push_str("null");
-                }
-                if self.fast_arrs[frame_idx].promoted {
-                    self.array_slow_tail(cx, value, i + 1, len, false)?;
-                    break;
-                }
-            }
-            Ok(())
-        })();
-        self.fast_arrs.pop();
-        self.stack.pop();
-        res?;
-        self.close(']', outer, len == 0);
-        Ok(())
+    /// Writes an entry up to its value; returns the length before it.
+    fn entry(&mut self, vm: &Vm, key: Atom, first: bool) -> usize {
+        let before = self.out.len();
+        self.separator(first);
+        self.write_key(vm, key);
+        self.out.push(':');
+        if !self.gap.is_empty() {
+            self.out.push(' ');
+        }
+        before
     }
 
-    fn array_slow_tail(&mut self, cx: &mut JsContext<'_>, value: JsValue, start: usize, len: usize, sep_written: bool) -> JsResult<()> {
-        for j in start..len {
-            cx.vm.tick()?;
-            cx.vm.check_string_len(self.out.len())?;
-            if !(sep_written && j == start) {
-                self.separator(j == 0);
-            }
-            let mark = cx.root_mark();
-            let key = cx.index_key(j);
-            cx.root_atom(key);
-            let item = cx.get_v(value, key)?;
-            if !self.property(cx, value, key, item)? {
-                self.out.push_str("null");
-            }
+    /// Takes an entry whose value has no JSON form back.
+    fn end_entry(&mut self, at: usize, wrote: bool, before: usize) {
+        if wrote {
+            self.frames[at].empty = false;
+        } else {
+            self.out.truncate(before);
+        }
+    }
+
+    /// SerializeJSONProperty (§25.5.2.2). Roots from `mark` up are this
+    /// property's: they go when its value is written.
+    fn property(&mut self, cx: &mut JsContext<'_>, mark: usize, holder: JsValue, key: Atom, value: JsValue) -> JsResult<bool> {
+        let depth = self.frames.len();
+        let wrote = self.property_inner(cx, mark, holder, key, value)?;
+        if self.frames.len() == depth {
             cx.root_reset(mark);
         }
-        Ok(())
+        Ok(wrote)
     }
 
-    fn property(&mut self, cx: &mut JsContext<'_>, holder: JsValue, key: Atom, value: JsValue) -> JsResult<bool> {
-        let mark = cx.vm.temp_roots.len();
-        let r = self.property_inner(cx, holder, key, value);
-        cx.vm.temp_roots.truncate(mark);
-        r
-    }
-
-    fn property_inner(&mut self, cx: &mut JsContext<'_>, holder: JsValue, key: Atom, mut value: JsValue) -> JsResult<bool> {
+    fn property_inner(&mut self, cx: &mut JsContext<'_>, mark: usize, holder: JsValue, key: Atom, mut value: JsValue) -> JsResult<bool> {
         cx.root_atom(key);
         cx.root(value);
         if value.is_object() || value.is_bigint() {
@@ -381,24 +409,28 @@ impl Stringifier {
             return Ok(wrote);
         }
         if let Some(o) = value.as_obj().filter(|_| !cx.vm.is_callable(value)) {
-            self.check_cycle(cx, o)?;
-            self.stack.push(o);
-            let r = if cx.mop_is_array(value)? { self.array(cx, value) } else { self.object(cx, o, value) };
-            self.stack.pop();
-            r?;
+            if cx.mop_is_array(value)? {
+                self.open(cx, o, mark, '[')?;
+                let len = cx.length_of(value)?;
+                self.walk(Walk::Array { next: 0, len });
+            } else {
+                self.open(cx, o, mark, '{')?;
+                let keys = match &self.allow {
+                    Some(list) => list.clone(),
+                    None => {
+                        let keys = super::object::enumerable_keys_cx(cx, o)?;
+                        cx.root_atoms(&keys);
+                        keys
+                    }
+                };
+                self.walk(Walk::Object { keys: keys.into_iter() });
+            }
             return Ok(true);
         }
         if value.is_bigint() {
             return Err(cx.vm.type_error("Do not know how to serialize a BigInt"));
         }
         Ok(false)
-    }
-
-    fn open(&mut self, bracket: char) -> String {
-        self.out.push(bracket);
-        let outer = self.indent.clone();
-        self.indent.push_str(&self.gap);
-        outer
     }
 
     fn separator(&mut self, first: bool) {
@@ -409,61 +441,6 @@ impl Stringifier {
             self.out.push('\n');
             self.out.push_str(&self.indent);
         }
-    }
-
-    fn close(&mut self, bracket: char, outer: String, empty: bool) {
-        self.indent = outer;
-        if !empty && !self.gap.is_empty() {
-            self.out.push('\n');
-            self.out.push_str(&self.indent);
-        }
-        self.out.push(bracket);
-    }
-
-    fn array(&mut self, cx: &mut JsContext<'_>, value: JsValue) -> JsResult<()> {
-        let outer = self.open('[');
-        let len = cx.length_of(value)?;
-        self.array_slow_tail(cx, value, 0, len, false)?;
-        self.close(']', outer, len == 0);
-        Ok(())
-    }
-
-    fn object_keys_loop(&mut self, cx: &mut JsContext<'_>, o: ObjId, value: JsValue, keys: &[Atom], first: &mut bool) -> JsResult<()> {
-        for &key in keys {
-            cx.vm.tick()?;
-            cx.vm.check_string_len(self.out.len())?;
-            let item = cx.get_prop(o, key, value)?;
-            let rollback = self.out.len();
-            self.separator(*first);
-            self.write_key(cx.vm, key);
-            self.out.push(':');
-            if !self.gap.is_empty() {
-                self.out.push(' ');
-            }
-            if self.property(cx, value, key, item)? {
-                *first = false;
-            } else {
-                self.out.truncate(rollback);
-            }
-        }
-        Ok(())
-    }
-
-    fn object(&mut self, cx: &mut JsContext<'_>, o: ObjId, value: JsValue) -> JsResult<()> {
-        let outer = self.open('{');
-        let keys = match &self.allow {
-            Some(list) => list.clone(),
-            None => super::object::enumerable_keys_cx(cx, o)?,
-        };
-        let mark = cx.root_mark();
-        if self.allow.is_none() {
-            cx.root_atoms(&keys);
-        }
-        let mut first = true;
-        self.object_keys_loop(cx, o, value, &keys, &mut first)?;
-        cx.root_reset(mark);
-        self.close('}', outer, first);
-        Ok(())
     }
 }
 
@@ -482,16 +459,16 @@ pub(super) fn stringify(cx: &mut JsContext<'_>, _this: JsValue, args: &[JsValue]
             let boxed = item.as_obj().is_some_and(|o| {
                 matches!(&cx.vm.heap.obj(o).kind, ObjectKind::BoxedPrimitive(p) if p.is_string() || p.is_number())
             });
-            if item.is_string() || item.is_number() || boxed {
+            let key = if item.is_string() || item.is_number() || boxed {
                 let item = if boxed { cx.to_string_value(item)? } else { item };
-                let key = cx.to_property_key(item)?;
-                if !list.contains(&key) {
-                    list.push(key);
-                }
-            }
+                Some(cx.to_property_key(item)?)
+            } else { None };
             cx.root_reset(mark);
+            // Getting or converting the next item can run script and collect.
+            if let Some(key) = key.filter(|k| !list.contains(k)) {
+                list.push(cx.root_atom(key));
+            }
         }
-        cx.root_atoms(&list);
         allow = Some(list);
     }
     let space = match space.as_obj().map(|o| &cx.vm.heap.obj(o).kind) {
@@ -506,21 +483,20 @@ pub(super) fn stringify(cx: &mut JsContext<'_>, _this: JsValue, args: &[JsValue]
     } else {
         String::new()
     };
-    let fast_mode = !has_replacer && allow.is_none();
     let mut s = Stringifier {
         replacer,
         has_replacer,
-        allow,
         gap,
         indent: String::new(),
-        stack: Vec::new(),
-        fast_objs: Vec::new(),
-        fast_arrs: Vec::new(),
+        frames: Vec::new(),
+        nested: None,
+        fast: !has_replacer && allow.is_none(),
+        allow,
         out: if value.is_object() { String::with_capacity(64) } else { String::new() },
     };
     let root_mark = cx.root_mark();
-    let written: Result<bool, JsException> = if fast_mode {
-        s.fast_value(cx, JsValue::UNDEFINED, KeyRef::Atom(Atom::EMPTY), value)
+    let written = if s.fast {
+        s.fast_value(cx, JsValue::UNDEFINED, KeyRef::Atom(Atom::EMPTY), value)?
     } else {
         let holder = if has_replacer {
             let wrapper = cx.vm.new_object();
@@ -530,10 +506,12 @@ pub(super) fn stringify(cx: &mut JsContext<'_>, _this: JsValue, args: &[JsValue]
         } else {
             JsValue::UNDEFINED
         };
-        s.property(cx, holder, Atom::EMPTY, value)
+        let mark = cx.root_mark();
+        s.property(cx, mark, holder, Atom::EMPTY, value)?
     };
+    s.run(cx)?;
     cx.root_reset(root_mark);
-    if written? {
+    if written {
         Ok(cx.vm.new_string(&s.out))
     } else {
         Ok(JsValue::UNDEFINED)

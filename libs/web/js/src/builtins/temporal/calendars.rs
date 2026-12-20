@@ -14,75 +14,55 @@ use super::iso::{
     Overflow, ShowCalendar,
 };
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Default)]
-pub enum CalendarId {
+macro_rules! calendars {
+    ($($(#[$attr:meta])* $id:ident => $name:literal $(| $alias:literal)*,)+) => {
+        #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Default)]
+        pub enum CalendarId {
+            $($(#[$attr])* $id,)+
+        }
+
+        impl CalendarId {
+            /// `CanonicalizeCalendar` accepts ASCII case variants and CLDR aliases.
+            pub fn parse(s: &str) -> Option<Self> {
+                if !s.is_ascii() {
+                    return None;
+                }
+                match s.to_ascii_lowercase().as_str() {
+                    $($name $(| $alias)* => Some(Self::$id),)+
+                    _ => None,
+                }
+            }
+
+            pub fn as_str(self) -> &'static str {
+                match self {
+                    $(Self::$id => $name,)+
+                }
+            }
+        }
+    };
+}
+
+calendars! {
     #[default]
-    Iso8601,
-    Gregory,
-    Buddhist,
-    Roc,
-    Japanese,
-    Coptic,
-    Ethiopic,
-    Ethioaa,
-    Indian,
-    Persian,
-    IslamicCivil,
-    IslamicTbla,
-    IslamicUmalqura,
-    Hebrew,
-    Chinese,
-    Dangi,
+    Iso8601 => "iso8601",
+    Gregory => "gregory",
+    Buddhist => "buddhist",
+    Roc => "roc",
+    Japanese => "japanese",
+    Coptic => "coptic",
+    Ethiopic => "ethiopic",
+    Ethioaa => "ethioaa" | "ethiopic-amete-alem",
+    Indian => "indian",
+    Persian => "persian",
+    IslamicCivil => "islamic-civil" | "islamicc",
+    IslamicTbla => "islamic-tbla",
+    IslamicUmalqura => "islamic-umalqura",
+    Hebrew => "hebrew",
+    Chinese => "chinese",
+    Dangi => "dangi",
 }
 
 impl CalendarId {
-    /// `CanonicalizeCalendar` (ASCII case-insensitive, including CLDR aliases `islamicc` & `ethiopic-amete-alem`).
-    pub fn parse(s: &str) -> Option<Self> {
-        if !s.is_ascii() {
-            return None;
-        }
-        Some(match s.to_ascii_lowercase().as_str() {
-            "iso8601" => Self::Iso8601,
-            "gregory" => Self::Gregory,
-            "buddhist" => Self::Buddhist,
-            "roc" => Self::Roc,
-            "japanese" => Self::Japanese,
-            "coptic" => Self::Coptic,
-            "ethiopic" => Self::Ethiopic,
-            "ethioaa" | "ethiopic-amete-alem" => Self::Ethioaa,
-            "indian" => Self::Indian,
-            "persian" => Self::Persian,
-            "islamic-civil" | "islamicc" => Self::IslamicCivil,
-            "islamic-tbla" => Self::IslamicTbla,
-            "islamic-umalqura" => Self::IslamicUmalqura,
-            "hebrew" => Self::Hebrew,
-            "chinese" => Self::Chinese,
-            "dangi" => Self::Dangi,
-            _ => return None,
-        })
-    }
-
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Iso8601 => "iso8601",
-            Self::Gregory => "gregory",
-            Self::Buddhist => "buddhist",
-            Self::Roc => "roc",
-            Self::Japanese => "japanese",
-            Self::Coptic => "coptic",
-            Self::Ethiopic => "ethiopic",
-            Self::Ethioaa => "ethioaa",
-            Self::Indian => "indian",
-            Self::Persian => "persian",
-            Self::IslamicCivil => "islamic-civil",
-            Self::IslamicTbla => "islamic-tbla",
-            Self::IslamicUmalqura => "islamic-umalqura",
-            Self::Hebrew => "hebrew",
-            Self::Chinese => "chinese",
-            Self::Dangi => "dangi",
-        }
-    }
-
     /// True if this calendar supports `era` and `eraYear` fields.
     #[inline]
     pub fn has_eras(self) -> bool {
@@ -229,6 +209,22 @@ pub struct CalDate {
 }
 
 impl CalDate {
+    pub(super) fn fields(self) -> DateFields {
+        let mut fields = DateFields::default();
+        fields.merge(self);
+        fields
+    }
+
+    pub(super) fn first_of_month(self, cal: CalendarId) -> Result<IsoDate, CalFieldErr> {
+        self.fields().resolve_year_month(cal, Overflow::Constrain)
+    }
+
+    pub(super) fn reference_month_day(self, cal: CalendarId) -> Result<IsoDate, CalFieldErr> {
+        let mut fields = DateFields::default();
+        fields.merge_month_day(self);
+        fields.resolve_month_day(cal, Overflow::Constrain)
+    }
+
     pub fn month_code(self) -> String {
         if self.is_leap_month {
             format!("M{:02}L", self.month_num)
@@ -238,22 +234,16 @@ impl CalDate {
     }
 }
 
-/// Parses a generic Temporal `monthCode` (`M01`..`M99` or `M01L`..`M99L`).
-pub fn parse_cal_month_code(s: &str) -> Option<(u8, bool)> {
-    let b = s.as_bytes();
-    let is_leap = match b.len() {
-        3 => false,
-        4 if b[3] == b'L' => true,
-        _ => return None,
-    };
-    if b[0] != b'M' || !b[1].is_ascii_digit() || !b[2].is_ascii_digit() {
-        return None;
-    }
-    let m = (b[1] - b'0') * 10 + (b[2] - b'0');
-    if m == 0 {
-        return None;
-    }
-    Some((m, is_leap))
+/// Fields for CalendarResolveFields. Store the number and leap flag once
+/// monthCode syntax has been checked. Calendar validation follows all reads.
+#[derive(Default, PartialEq)]
+pub(super) struct DateFields {
+    pub year: Option<i64>,
+    pub era: Option<String>,
+    pub era_year: Option<i64>,
+    pub month: Option<i64>,
+    pub month_code: Option<(u8, bool)>,
+    pub day: Option<i64>,
 }
 
 /// Validates whether `(month_num, is_leap)` can EVER occur in calendar `cal`.
@@ -442,8 +432,8 @@ pub fn iso_to_cal(cal: CalendarId, iso: IsoDate) -> CalDate {
     let day = (rem + 1) as u8;
     let (month_num, is_leap_month) = layout.month_code_of_ordinal(ordinal);
     let in_leap_year = match cal {
-        CalendarId::Coptic | CalendarId::Ethiopic | CalendarId::Ethioaa => layout.days_in_year == 366,
-        CalendarId::Indian | CalendarId::Persian => layout.days_in_year == 366,
+        CalendarId::Coptic | CalendarId::Ethiopic | CalendarId::Ethioaa
+        | CalendarId::Indian | CalendarId::Persian => layout.days_in_year == 366,
         CalendarId::IslamicCivil | CalendarId::IslamicTbla | CalendarId::IslamicUmalqura => {
             layout.days_in_year == 355
         }
@@ -467,12 +457,8 @@ pub fn iso_to_cal(cal: CalendarId, iso: IsoDate) -> CalDate {
     }
 }
 
-/// Converts `(cal, cal_year, ordinal_month, day)` to `IsoDate` (regulating `day` with `overflow`).
-pub(super) fn cal_ymd_to_iso(cal: CalendarId, cal_year: i64, ordinal_month: u8, day: i64, overflow: Overflow) -> Result<IsoDate, &'static str> {
-    if !(-1_000_000..=1_000_000).contains(&cal_year) {
-        return Err("Calendar year out of range");
-    }
-    let layout = year_layout(cal, cal_year);
+/// Converts an ordinal month and day in a resolved year to ISO, regulating the day.
+pub(super) fn cal_ymd_to_iso(layout: &YearLayout, ordinal_month: u8, day: i64, overflow: Overflow) -> Result<IsoDate, &'static str> {
     if ordinal_month < 1 || ordinal_month > layout.months_in_year {
         return Err("Calendar month out of range");
     }
@@ -497,14 +483,14 @@ pub(super) fn cal_ymd_to_iso(cal: CalendarId, cal_year: i64, ordinal_month: u8, 
     Ok(ymd_from_epoch_days(ed))
 }
 
-/// Resolves `(month_num_opt, month_code_opt)` for `(cal, cal_year, overflow)` into 1-based ordinal month.
+/// Resolves month/monthCode to the year layout and its 1-based ordinal month.
 pub(super) fn resolve_month_for_year(
     cal: CalendarId,
     cal_year: i64,
     m_num: Option<i64>,
     m_code: Option<(u8, bool)>,
     overflow: Overflow,
-) -> Result<u8, &'static str> {
+) -> Result<(YearLayout, u8), &'static str> {
     if !(-1_000_000..=1_000_000).contains(&cal_year) {
         return Err("Calendar year out of range");
     }
@@ -530,18 +516,14 @@ pub(super) fn resolve_month_for_year(
                 return Err("month and monthCode conflict");
             }
         }
-        return Ok(ord);
+        return Ok((layout, ord));
     }
     let n = m_num.ok_or("Missing month or monthCode")?;
-    match overflow {
-        Overflow::Reject => {
-            if n < 1 || n > layout.months_in_year as i64 {
-                return Err("Calendar month out of range");
-            }
-            Ok(n as u8)
-        }
-        Overflow::Constrain => Ok(n.clamp(1, layout.months_in_year as i64) as u8),
+    let count = layout.months_in_year as i64;
+    if overflow == Overflow::Reject && !(1..=count).contains(&n) {
+        return Err("Calendar month out of range");
     }
+    Ok((layout, n.clamp(1, count) as u8))
 }
 
 /// Error kind for `CalendarResolveFields` (spec distinguishes `TypeError` for missing fields vs `RangeError` for invalid/conflicting values).
@@ -551,166 +533,117 @@ pub enum CalFieldErr {
     Range(&'static str),
 }
 
-/// Resolves `(year, era, era_year)` into arithmetic `year` per TC39 `CalendarResolveFields`.
-pub fn resolve_year_fields(
-    cal: CalendarId,
-    year: Option<i64>,
-    era: Option<&str>,
-    era_year: Option<i64>,
-) -> Result<i64, CalFieldErr> {
-    if cal.has_eras() {
-        if era.is_some() != era_year.is_some() {
+impl DateFields {
+    /// CalendarMergeFields replaces month/monthCode and year/era/eraYear as groups.
+    pub fn merge(&mut self, current: CalDate) {
+        if self.year.is_none() && self.era.is_none() && self.era_year.is_none() {
+            self.year = Some(current.year as i64);
+        }
+        self.merge_month_day(current);
+    }
+
+    /// PlainMonthDay has no year to contribute.
+    pub fn merge_month_day(&mut self, current: CalDate) {
+        if self.month.is_none() && self.month_code.is_none() {
+            self.month_code = Some((current.month_num, current.is_leap_month));
+        }
+        self.day.get_or_insert(current.day as i64);
+    }
+
+    fn check_era(&self, cal: CalendarId) -> Result<(), CalFieldErr> {
+        if cal.has_eras() && self.era.is_some() != self.era_year.is_some() {
             return Err(CalFieldErr::Type("era and eraYear must both be present or both absent"));
         }
-        if year.is_none() && era.is_none() {
-            return Err(CalFieldErr::Type("Missing required year or era/eraYear"));
-        }
-        if let (Some(e), Some(ey)) = (era, era_year) {
-            let from_era = cal.era_to_year(e, ey).ok_or(CalFieldErr::Range("Invalid era for calendar"))?;
-            if let Some(y) = year {
-                if y != from_era {
+        Ok(())
+    }
+
+    /// Resolves year/era/eraYear into an arithmetic year.
+    fn resolve_year(&self, cal: CalendarId) -> Result<i64, CalFieldErr> {
+        if cal.has_eras() {
+            self.check_era(cal)?;
+            if let (Some(era), Some(year)) = (self.era.as_deref(), self.era_year) {
+                let from_era = cal.era_to_year(era, year).ok_or(CalFieldErr::Range("Invalid era for calendar"))?;
+                if self.year.is_some_and(|y| y != from_era) {
                     return Err(CalFieldErr::Range("Conflicting year and era/eraYear"));
                 }
+                return Ok(from_era);
             }
-            return Ok(from_era);
+            return self.year.ok_or(CalFieldErr::Type("Missing required year or era/eraYear"));
         }
+        self.year.ok_or(CalFieldErr::Type("Missing required year"))
     }
-    year.ok_or(CalFieldErr::Type("Missing required year"))
-}
 
-/// `CalendarDateFromFields` for `PlainDate`, `PlainDateTime`, `ZonedDateTime`.
-pub fn cal_date_from_fields(
-    cal: CalendarId,
-    year: Option<i64>,
-    era: Option<&str>,
-    era_year: Option<i64>,
-    m_num: Option<i64>,
-    m_code_str: Option<&str>,
-    day: Option<i64>,
-    overflow: Overflow,
-) -> Result<IsoDate, CalFieldErr> {
-    let cal_year = resolve_year_fields(cal, year, era, era_year)?;
-    let Some(day) = day else {
-        return Err(CalFieldErr::Type("Missing required day field"));
-    };
-    if m_num.is_none() && m_code_str.is_none() {
-        return Err(CalFieldErr::Type("Missing required month or monthCode"));
+    fn check_month(&self, cal: CalendarId, has_year: bool) -> Result<(), CalFieldErr> {
+        if self.month.is_none() && self.month_code.is_none() {
+            return Err(CalFieldErr::Type("Missing required month or monthCode"));
+        }
+        // On non-ISO calendars, numeric month requires year (or era+eraYear).
+        if self.month.is_some() && cal != CalendarId::Iso8601 && !has_year {
+            return Err(CalFieldErr::Type("year or era/eraYear required when month is specified"));
+        }
+        if matches!(self.month_code, Some((0, _))) {
+            return Err(CalFieldErr::Range("Invalid monthCode"));
+        }
+        Ok(())
     }
-    let m_code = match m_code_str {
-        Some(s) => Some(parse_cal_month_code(s).ok_or(CalFieldErr::Range("Invalid monthCode"))?),
-        None => None,
-    };
-    let ord = resolve_month_for_year(cal, cal_year, m_num, m_code, overflow).map_err(CalFieldErr::Range)?;
-    cal_ymd_to_iso(cal, cal_year, ord, day, overflow).map_err(CalFieldErr::Range)
-}
 
-/// `CalendarYearMonthFromFields` for `PlainYearMonth`.
-pub fn cal_ym_from_fields(
-    cal: CalendarId,
-    year: Option<i64>,
-    era: Option<&str>,
-    era_year: Option<i64>,
-    m_num: Option<i64>,
-    m_code_str: Option<&str>,
-    overflow: Overflow,
-) -> Result<IsoDate, CalFieldErr> {
-    let cal_year = resolve_year_fields(cal, year, era, era_year)?;
-    if m_num.is_none() && m_code_str.is_none() {
-        return Err(CalFieldErr::Type("Missing required month or monthCode"));
+    fn resolve_month(&self, cal: CalendarId, year: i64, overflow: Overflow) -> Result<(YearLayout, u8), CalFieldErr> {
+        resolve_month_for_year(cal, year, self.month, self.month_code, overflow).map_err(CalFieldErr::Range)
     }
-    let m_code = match m_code_str {
-        Some(s) => Some(parse_cal_month_code(s).ok_or(CalFieldErr::Range("Invalid monthCode"))?),
-        None => None,
-    };
-    let ord = resolve_month_for_year(cal, cal_year, m_num, m_code, overflow).map_err(CalFieldErr::Range)?;
-    cal_ymd_to_iso(cal, cal_year, ord, 1, Overflow::Constrain).map_err(CalFieldErr::Range)
-}
 
-/// `CalendarMonthDayFromFields` for `PlainMonthDay`.
-pub fn cal_md_from_fields(
-    cal: CalendarId,
-    year: Option<i64>,
-    era: Option<&str>,
-    era_year: Option<i64>,
-    m_num: Option<i64>,
-    m_code_str: Option<&str>,
-    day: Option<i64>,
-    overflow: Overflow,
-) -> Result<IsoDate, CalFieldErr> {
-    if cal.has_eras() && (era.is_some() != era_year.is_some()) {
-        return Err(CalFieldErr::Type("era and eraYear must both be present or both absent"));
+    /// CalendarDateFromFields for PlainDate, PlainDateTime and ZonedDateTime.
+    pub fn resolve(&self, cal: CalendarId, overflow: Overflow) -> Result<IsoDate, CalFieldErr> {
+        let year = self.resolve_year(cal)?;
+        let day = self.day.ok_or(CalFieldErr::Type("Missing required day field"))?;
+        self.check_month(cal, true)?;
+        let (layout, ord) = self.resolve_month(cal, year, overflow)?;
+        cal_ymd_to_iso(&layout, ord, day, overflow).map_err(CalFieldErr::Range)
     }
-    let Some(day) = day else {
-        return Err(CalFieldErr::Type("Missing required day field"));
-    };
-    if m_num.is_none() && m_code_str.is_none() {
-        return Err(CalFieldErr::Type("Missing required month or monthCode"));
-    }
-    let has_year_spec = year.is_some() || (cal.has_eras() && era.is_some());
-    // Per TC39 spec: on non-ISO calendars, numeric `month` requires `year` (or `era`+`eraYear`).
-    if m_num.is_some() && cal != CalendarId::Iso8601 && !has_year_spec {
-        return Err(CalFieldErr::Type("year or era/eraYear required when month is specified"));
-    }
-    let m_code = match m_code_str {
-        Some(s) => Some(parse_cal_month_code(s).ok_or(CalFieldErr::Range("Invalid monthCode"))?),
-        None => None,
-    };
 
-    // If year (or era+eraYear) was given, validate it and extract the canonical `(mc_num, mc_leap, eff_day)`.
-    let (target_num, target_leap, eff_day) = if has_year_spec {
-        let raw_year = resolve_year_fields(cal, year, era, era_year)?;
-        let cal_year = if cal == CalendarId::Iso8601 {
-            // For ISO-8601 PlainMonthDay, year is used solely to check Feb 29 leap-year overflow.
-            raw_year.rem_euclid(400) + 1600
-        } else {
-            if !(-280_000..=280_000).contains(&raw_year) {
-                return Err(CalFieldErr::Range("Calendar year out of range"));
-            }
-            raw_year
-        };
-        let ord = resolve_month_for_year(cal, cal_year, m_num, m_code, overflow).map_err(CalFieldErr::Range)?;
-        let layout = year_layout(cal, cal_year);
-        let dim = layout.month_lens[(ord - 1) as usize] as i64;
-        let d = match overflow {
-            Overflow::Reject => {
-                if day < 1 || day > dim {
-                    return Err(CalFieldErr::Range("Day out of range"));
+    /// CalendarYearMonthFromFields for PlainYearMonth.
+    pub fn resolve_year_month(&self, cal: CalendarId, overflow: Overflow) -> Result<IsoDate, CalFieldErr> {
+        let year = self.resolve_year(cal)?;
+        self.check_month(cal, true)?;
+        let (layout, ord) = self.resolve_month(cal, year, overflow)?;
+        cal_ymd_to_iso(&layout, ord, 1, Overflow::Constrain).map_err(CalFieldErr::Range)
+    }
+
+    /// CalendarMonthDayFromFields for PlainMonthDay.
+    pub fn resolve_month_day(&self, cal: CalendarId, overflow: Overflow) -> Result<IsoDate, CalFieldErr> {
+        self.check_era(cal)?;
+        let day = self.day.ok_or(CalFieldErr::Type("Missing required day field"))?;
+        let has_year = self.year.is_some() || (cal.has_eras() && self.era.is_some());
+        self.check_month(cal, has_year)?;
+        let ((num, leap), max_day) = if has_year {
+            let raw_year = self.resolve_year(cal)?;
+            let year = if cal == CalendarId::Iso8601 {
+                // For ISO-8601 PlainMonthDay, year is used solely to check Feb 29 leap-year overflow.
+                raw_year.rem_euclid(400) + 1600
+            } else {
+                if !(-280_000..=280_000).contains(&raw_year) {
+                    return Err(CalFieldErr::Range("Calendar year out of range"));
                 }
-                day as u8
+                raw_year
+            };
+            let (layout, ord) = self.resolve_month(cal, year, overflow)?;
+            (layout.month_code_of_ordinal(ord), layout.month_lens[(ord - 1) as usize])
+        } else if cal == CalendarId::Iso8601 {
+            let (layout, ord) = self.resolve_month(cal, 1972, overflow)?;
+            ((ord, false), layout.month_lens[(ord - 1) as usize])
+        } else {
+            let (num, leap) = self.month_code.ok_or(CalFieldErr::Type("Missing required month or monthCode"))?;
+            if !is_valid_month_code_for_calendar(cal, num, leap) {
+                return Err(CalFieldErr::Range("Invalid monthCode for calendar"));
             }
-            Overflow::Constrain => day.clamp(1, dim) as u8,
+            ((num, leap), max_days_in_month_code(cal, num, leap))
         };
-        let (mn, ml) = layout.month_code_of_ordinal(ord);
-        (mn, ml, d)
-    } else if cal == CalendarId::Iso8601 {
-        let ord = resolve_month_for_year(cal, 1972, m_num, m_code, overflow).map_err(CalFieldErr::Range)?;
-        let dim = days_in_month(1972, ord) as i64;
-        let d = match overflow {
-            Overflow::Reject => {
-                if day < 1 || day > dim { return Err(CalFieldErr::Range("Day out of range")); }
-                day as u8
-            }
-            Overflow::Constrain => day.clamp(1, dim) as u8,
-        };
-        (ord, false, d)
-    } else {
-        let (mn, ml) = m_code.unwrap();
-        if !is_valid_month_code_for_calendar(cal, mn, ml) {
-            return Err(CalFieldErr::Range("Invalid monthCode for calendar"));
+        let constrained = day.clamp(1, max_day as i64);
+        if overflow == Overflow::Reject && day != constrained {
+            return Err(CalFieldErr::Range("Day out of range"));
         }
-        let max_possible = max_days_in_month_code(cal, mn, ml) as i64;
-        let d = match overflow {
-            Overflow::Reject => {
-                if day < 1 || day > max_possible { return Err(CalFieldErr::Range("Day out of range")); }
-                day as u8
-            }
-            Overflow::Constrain => day.clamp(1, max_possible) as u8,
-        };
-        (mn, ml, d)
-    };
-
-    // Map `(target_num, target_leap, eff_day)` to its canonical reference ISO date (<= 1972-12-31).
-    find_reference_iso_date(cal, target_num, target_leap, eff_day, overflow).map_err(CalFieldErr::Range)
+        // Map to the canonical reference ISO date (<= 1972-12-31).
+        find_reference_iso_date(cal, num, leap, constrained as u8, overflow).map_err(CalFieldErr::Range)
+    }
 }
 
 fn max_days_in_month_code(cal: CalendarId, num: u8, is_leap: bool) -> u8 {
@@ -719,8 +652,7 @@ fn max_days_in_month_code(cal: CalendarId, num: u8, is_leap: bool) -> u8 {
             days_in_month(1972, num)
         }
         CalendarId::Coptic | CalendarId::Ethiopic | CalendarId::Ethioaa => if num == 13 { 6 } else { 30 },
-        CalendarId::Indian => if num <= 6 { 31 } else { 30 },
-        CalendarId::Persian => if num <= 6 { 31 } else { 30 },
+        CalendarId::Indian | CalendarId::Persian => if num <= 6 { 31 } else { 30 },
         CalendarId::Hebrew => match (num, is_leap) {
             (1 | 2 | 3 | 5 | 7 | 9 | 11, false) | (5, true) => 30,
             _ => 29,

@@ -11,19 +11,19 @@ use makepad_web_types::{
     GpuTextureUsage, GpuTextureWriteDst,
 };
 
-use crate::adapter_device::{poll_single_device, record_device_error, record_gpu_error};
+use crate::adapter_device::{poll_single_device, record_gpu_error};
 use crate::helpers::{
-    accessor, arg, buffer_source_element_size, collect_sequence, method, opt_bool, opt_str,
-    opt_u32, opt_u32_opt, opt_u64, prop, resolved_promise, throw_dom_exception, to_u64_enforced,
+    label_accessor, arg, buffer_source_element_size, collect_sequence, method, opt_bool,
+    opt_u32_opt, opt_u64, prop, resolved_promise, throw_dom_exception, to_u64_enforced,
     with_state, Capability,
 };
-use crate::parse::{parse_extent_3d, parse_origin_2d, parse_origin_3d, parse_texture_aspect};
+use crate::parse::{parse_extent_3d, parse_origin, parse_texture_copy, TextureCopy};
 use crate::resources::TextureBacking;
-use crate::{ExternalImageData, GpuErrorKind, HostClass, WebGpuHostState};
+use crate::{ExternalImageData, HostClass, WebGpuHostState};
 
 pub(crate) fn install(vm: &mut Vm, state: &mut WebGpuHostState) {
     let qp = state.proto(HostClass::GpuQueue);
-    accessor(vm, qp, "label", Some(queue_get_label), Some(queue_set_label));
+    label_accessor!(vm, state, GpuQueue, devices.queue_label);
     method(vm, qp, "submit", 1, queue_submit);
     method(vm, qp, "writeBuffer", 3, queue_write_buffer);
     method(vm, qp, "writeTexture", 4, queue_write_texture);
@@ -31,69 +31,70 @@ pub(crate) fn install(vm: &mut Vm, state: &mut WebGpuHostState) {
     method(vm, qp, "onSubmittedWorkDone", 0, queue_on_submitted_work_done);
 }
 
-fn queue_get_label(cx: &mut JsContext<'_>, this: JsValue, _: &[JsValue]) -> JsResult<JsValue> {
-    with_state(cx, |vm, s| {
-        let dev_id = s.receiver_id(vm, this, HostClass::GpuQueue)?;
-        let l = s.devices.get(&dev_id).map_or("", |d| d.queue_label.as_str()).to_string();
-        Ok(vm.new_string(&l))
-    })
+// Argument errors throw synchronously. Validation and backend errors go through
+// device error scopes after releasing the VM and host state borrows.
+enum QueueError {
+    Type(&'static str),
+    Range(&'static str),
+    Device(GpuError),
 }
 
-fn queue_set_label(cx: &mut JsContext<'_>, this: JsValue, args: &[JsValue]) -> JsResult<JsValue> {
-    let t = cx.to_string(arg(args, 0))?.to_string();
-    with_state(cx, |vm, s| {
-        let dev_id = s.receiver_id(vm, this, HostClass::GpuQueue)?;
-        if let Some(d) = s.devices.get_mut(&dev_id) { d.queue_label = t; }
-        Ok(JsValue::UNDEFINED)
-    })
+impl From<GpuError> for QueueError {
+    fn from(error: GpuError) -> Self {
+        Self::Device(error)
+    }
+}
+
+fn validation(message: impl Into<String>) -> QueueError {
+    QueueError::Device(GpuError::Validation(message.into()))
+}
+
+fn enqueue(
+    cx: &mut JsContext<'_>, dev_id: u64,
+    action: impl FnOnce(&Vm, &mut WebGpuHostState) -> Result<(), QueueError>,
+) -> JsResult<()> {
+    match with_state(cx, |vm, s| Ok(action(vm, s)))? {
+        Ok(()) => Ok(()),
+        Err(QueueError::Type(msg)) => Err(cx.vm.type_error(msg)),
+        Err(QueueError::Range(msg)) => Err(cx.vm.range_error(msg)),
+        Err(QueueError::Device(error)) => record_gpu_error(cx, dev_id, error),
+    }
 }
 
 fn queue_submit(cx: &mut JsContext<'_>, this: JsValue, args: &[JsValue]) -> JsResult<JsValue> {
-    let dev_id = with_state(cx, |vm, s| s.receiver_id(vm, this, HostClass::GpuQueue))?;
+    let dev_id = HostClass::GpuQueue.receiver(cx, this)?;
     let items = collect_sequence(cx, arg(args, 0))?;
     let mut cb_ids = Vec::with_capacity(items.len());
     for item in items {
-        let id = with_state(cx, |vm, s| s.receiver_id(vm, item, HostClass::GpuCommandBuffer))?;
+        let id = HostClass::GpuCommandBuffer.receiver(cx, item)?;
         cb_ids.push(id);
     }
 
-    let (val_err, gpu_err) = with_state(cx, |_, s| {
+    enqueue(cx, dev_id, |_, s| {
         let mut cmds = Vec::new();
         for cb_id in cb_ids {
-            let Some(cb) = s.command_buffers.get_mut(&cb_id) else {
-                return Ok((Some("Unknown GPUCommandBuffer".to_string()), None));
-            };
+            let cb = s.command_buffers.get_mut(&cb_id).ok_or_else(|| validation("Unknown GPUCommandBuffer"))?;
             if cb.device_id != dev_id || !cb.valid || cb.used {
-                return Ok((Some("GPUCommandBuffer is invalid, already submitted, or wrong device".into()), None));
+                return Err(validation("GPUCommandBuffer is invalid, already submitted, or wrong device"));
             }
             cb.used = true;
             cmds.extend(std::mem::take(&mut cb.commands));
         }
-        let Some(dev) = s.devices.get_mut(&dev_id) else {
-            return Ok((None, Some(GpuError::ContextLost("GPUDevice destroyed".into()))));
-        };
+        let dev = s.device_mut(dev_id)?;
         let fence_id = dev.next_fence_id;
         dev.next_fence_id += 1;
-        dev.last_submitted_fence = fence_id;
         cmds.push(GpuCommand::SignalFence(fence_id));
-        match dev.backend.submit(&cmds) {
-            Ok(()) => Ok((None, None)),
-            Err(e) => Ok((None, Some(e))),
-        }
+        dev.backend.submit(&cmds)?;
+        dev.last_submitted_fence = fence_id;
+        Ok(())
     })?;
-
-    if let Some(msg) = val_err {
-        record_device_error(cx, dev_id, GpuErrorKind::Validation, &msg)?;
-    } else if let Some(e) = gpu_err {
-        record_gpu_error(cx, dev_id, e)?;
-    }
     poll_single_device(cx, dev_id)?;
     Ok(JsValue::UNDEFINED)
 }
 
 fn queue_write_buffer(cx: &mut JsContext<'_>, this: JsValue, args: &[JsValue]) -> JsResult<JsValue> {
-    let dev_id = with_state(cx, |vm, s| s.receiver_id(vm, this, HostClass::GpuQueue))?;
-    let buf_id = with_state(cx, |vm, s| s.receiver_id(vm, arg(args, 0), HostClass::GpuBuffer))?;
+    let dev_id = HostClass::GpuQueue.receiver(cx, this)?;
+    let buf_id = HostClass::GpuBuffer.receiver(cx, arg(args, 0))?;
     let buf_off = to_u64_enforced(cx, arg(args, 1), "bufferOffset")?;
     let data_v = arg(args, 2);
     let data_off_v = arg(args, 3);
@@ -112,108 +113,65 @@ fn queue_write_buffer(cx: &mut JsContext<'_>, this: JsValue, args: &[JsValue]) -
         None => None,
     };
 
-    // Validate bounds against byte view before borrowing slice cleanly.
-    let view_len = cx
-        .vm
-        .as_bytes_view(data_v)
-        .map(<[u8]>::len)
-        .ok_or_else(|| cx.vm.type_error("writeBuffer data buffer is detached"))?;
-    if byte_off > view_len {
-        return Err(cx.vm.range_error("writeBuffer dataOffset out of bounds"));
-    }
-    let len = byte_len.unwrap_or(view_len - byte_off);
-    let end = byte_off.checked_add(len).ok_or_else(|| cx.vm.range_error("writeBuffer size overflow"))?;
-    if end > view_len {
-        return Err(cx.vm.range_error("writeBuffer size exceeds data length"));
-    }
-
-    // Zero-copy slice directly out of `Vm::as_bytes_view` into `GpuDevice::write_buffer`!
-    let (val_err, gpu_err) = with_state(cx, |vm, s| {
-        let Some(view) = vm.as_bytes_view(data_v) else {
-            return Err(vm.type_error("writeBuffer data buffer is detached"));
-        };
-        let slice = &view[byte_off..end];
-        let Some(b) = s.buffers.get(&buf_id) else {
-            return Ok((Some("Unknown GPUBuffer".to_string()), None));
-        };
+    // Borrow the bytes once, after all argument conversions that could detach the buffer.
+    enqueue(cx, dev_id, |vm, s| {
+        let view = vm.as_bytes_view(data_v).ok_or(QueueError::Type("writeBuffer data buffer is detached"))?;
+        if byte_off > view.len() {
+            return Err(QueueError::Range("writeBuffer dataOffset out of bounds"));
+        }
+        let len = byte_len.unwrap_or(view.len() - byte_off);
+        let end = byte_off.checked_add(len).ok_or(QueueError::Range("writeBuffer size overflow"))?;
+        let slice = view.get(byte_off..end).ok_or(QueueError::Range("writeBuffer size exceeds data length"))?;
+        let b = s.buffers.get(&buf_id).ok_or_else(|| validation("Unknown GPUBuffer"))?;
         if b.device_id != dev_id || b.destroyed {
-            return Ok((Some("GPUBuffer destroyed or wrong device".into()), None));
+            return Err(validation("GPUBuffer destroyed or wrong device"));
         }
         if !b.usage.contains(GpuBufferUsage::COPY_DST) {
-            return Ok((Some("GPUBuffer lacks COPY_DST usage".into()), None));
+            return Err(validation("GPUBuffer lacks COPY_DST usage"));
         }
         if buf_off % 4 != 0 || slice.len() % 4 != 0 {
-            return Ok((Some("writeBuffer offset and byte size must be multiples of 4".into()), None));
+            return Err(validation("writeBuffer offset and byte size must be multiples of 4"));
         }
         if buf_off.checked_add(slice.len() as u64).is_none_or(|e| e > b.size) {
-            return Ok((Some("writeBuffer range exceeds GPUBuffer size".into()), None));
+            return Err(validation("writeBuffer range exceeds GPUBuffer size"));
         }
-        let Some(bid) = b.backend_id else {
-            return Ok((Some("Invalid GPUBuffer".into()), None));
-        };
-        let Some(dev) = s.devices.get_mut(&dev_id) else {
-            return Ok((None, Some(GpuError::ContextLost("GPUDevice destroyed".into()))));
-        };
-        match dev.backend.write_buffer(bid, buf_off, slice) {
-            Ok(()) => Ok((None, None)),
-            Err(e) => Ok((None, Some(e))),
-        }
+        let bid = b.backend_id.ok_or_else(|| validation("Invalid GPUBuffer"))?;
+        let dev = s.device_mut(dev_id)?;
+        dev.backend.write_buffer(bid, buf_off, slice)?;
+        Ok(())
     })?;
-
-    if let Some(msg) = val_err {
-        record_device_error(cx, dev_id, GpuErrorKind::Validation, &msg)?;
-    } else if let Some(e) = gpu_err {
-        record_gpu_error(cx, dev_id, e)?;
-    }
     Ok(JsValue::UNDEFINED)
 }
 
 fn queue_write_texture(cx: &mut JsContext<'_>, this: JsValue, args: &[JsValue]) -> JsResult<JsValue> {
-    let dev_id = with_state(cx, |vm, s| s.receiver_id(vm, this, HostClass::GpuQueue))?;
+    let dev_id = HostClass::GpuQueue.receiver(cx, this)?;
     let dst_v = arg(args, 0);
     let data_v = arg(args, 1);
     let layout_v = arg(args, 2);
     let size_v = arg(args, 3);
 
-    let tex_v = prop(cx, dst_v, "texture")?;
-    let tex_id = with_state(cx, |vm, s| s.receiver_id(vm, tex_v, HostClass::GpuTexture))?;
-    let mip_level = opt_u32(cx, dst_v, "mipLevel", 0)?;
-    let origin_v = prop(cx, dst_v, "origin")?;
-    let origin = parse_origin_3d(cx, origin_v)?;
-    let aspect = match opt_str(cx, dst_v, "aspect")? {
-        Some(s) => parse_texture_aspect(&s).ok_or_else(|| cx.vm.type_error("Invalid aspect"))?,
-        None => GpuTextureAspect::All,
-    };
+    let TextureCopy { tex_id, mip_level, origin, aspect, .. } = parse_texture_copy(cx, dst_v)?;
     let offset = opt_u64(cx, layout_v, "offset", 0)?;
     let bytes_per_row = opt_u32_opt(cx, layout_v, "bytesPerRow")?;
     let rows_per_image = opt_u32_opt(cx, layout_v, "rowsPerImage")?;
     let [width, height, depth] = parse_extent_3d(cx, size_v)?;
 
-    let view_len = cx
-        .vm
-        .as_bytes_view(data_v)
-        .map(<[u8]>::len)
-        .ok_or_else(|| cx.vm.type_error("writeTexture data must be an attached BufferSource"))?;
-    if (offset as usize) > view_len {
-        return Err(cx.vm.range_error("writeTexture layout.offset exceeds data length"));
-    }
-
-    let (val_err, gpu_err) = with_state(cx, |vm, s| {
-        let Some(bytes) = vm.as_bytes_view(data_v) else {
-            return Err(vm.type_error("writeTexture data must be an attached BufferSource"));
-        };
-        let Some(t) = s.textures.get(&tex_id) else {
-            return Ok((Some("Unknown GPUTexture".to_string()), None));
-        };
+    enqueue(cx, dev_id, |vm, s| {
+        let bytes = vm.as_bytes_view(data_v).ok_or(QueueError::Type("writeTexture data must be an attached BufferSource"))?;
+        if (offset as usize) > bytes.len() {
+            return Err(QueueError::Range("writeTexture layout.offset exceeds data length"));
+        }
+        let t = s.textures.get(&tex_id).ok_or_else(|| validation("Unknown GPUTexture"))?;
         if t.device_id != dev_id || t.destroyed || !t.usage.contains(GpuTextureUsage::COPY_DST) {
-            return Ok((Some("GPUTexture destroyed, wrong device, or lacks COPY_DST usage".into()), None));
+            return Err(validation("GPUTexture destroyed, wrong device, or lacks COPY_DST usage"));
+        }
+        if t.format.has_depth() && t.format.has_stencil() && aspect == GpuTextureAspect::All {
+            return Err(validation("writeTexture requires depth-only or stencil-only aspect for combined depth-stencil formats"));
         }
         let TextureBacking::DeviceTexture(tid) = t.backing else {
-            return Ok((Some("writeTexture cannot target a swapchain canvas surface directly".into()), None));
+            return Err(validation("writeTexture cannot target a swapchain canvas surface directly"));
         };
-        let Some(dev) = s.devices.get_mut(&dev_id) else {
-            return Ok((None, Some(GpuError::ContextLost("GPUDevice destroyed".into()))));
-        };
+        let dev = s.device_mut(dev_id)?;
         let dst = GpuTextureWriteDst { texture: tid, mip_level, origin, aspect };
         let layout = GpuTexDataLayout {
             offset,
@@ -225,17 +183,9 @@ fn queue_write_texture(cx: &mut JsContext<'_>, this: JsValue, args: &[JsValue]) 
             flip_y: false,
             premultiply_alpha: false,
         };
-        match dev.backend.write_texture(dst, bytes, layout) {
-            Ok(()) => Ok((None, None)),
-            Err(e) => Ok((None, Some(e))),
-        }
+        dev.backend.write_texture(dst, bytes, layout)?;
+        Ok(())
     })?;
-
-    if let Some(msg) = val_err {
-        record_device_error(cx, dev_id, GpuErrorKind::Validation, &msg)?;
-    } else if let Some(e) = gpu_err {
-        record_gpu_error(cx, dev_id, e)?;
-    }
     Ok(JsValue::UNDEFINED)
 }
 
@@ -310,25 +260,17 @@ fn queue_copy_external_image_to_texture(
     this: JsValue,
     args: &[JsValue],
 ) -> JsResult<JsValue> {
-    let dev_id = with_state(cx, |vm, s| s.receiver_id(vm, this, HostClass::GpuQueue))?;
+    let dev_id = HostClass::GpuQueue.receiver(cx, this)?;
     let src_v = arg(args, 0);
     let dst_v = arg(args, 1);
     let size_v = arg(args, 2);
 
     let source_obj = prop(cx, src_v, "source")?;
     let src_origin_v = prop(cx, src_v, "origin")?;
-    let src_origin = parse_origin_2d(cx, src_origin_v)?;
+    let src_origin = parse_origin::<2>(cx, src_origin_v)?;
     let flip_y = opt_bool(cx, src_v, "flipY", false)?;
 
-    let dst_tex_v = prop(cx, dst_v, "texture")?;
-    let tex_id = with_state(cx, |vm, s| s.receiver_id(vm, dst_tex_v, HostClass::GpuTexture))?;
-    let mip_level = opt_u32(cx, dst_v, "mipLevel", 0)?;
-    let dst_origin_v = prop(cx, dst_v, "origin")?;
-    let dst_origin = parse_origin_3d(cx, dst_origin_v)?;
-    let aspect = match opt_str(cx, dst_v, "aspect")? {
-        Some(s) => parse_texture_aspect(&s).ok_or_else(|| cx.vm.type_error("Invalid aspect"))?,
-        None => GpuTextureAspect::All,
-    };
+    let TextureCopy { tex_id, mip_level, origin, aspect, .. } = parse_texture_copy(cx, dst_v)?;
     let premultiply_alpha = opt_bool(cx, dst_v, "premultipliedAlpha", false)?;
     let [copy_w, copy_h, copy_d] = parse_extent_3d(cx, size_v)?;
 
@@ -350,21 +292,19 @@ fn queue_copy_external_image_to_texture(
         cropped.extend_from_slice(&img.rgba8[src_row..src_row + row_bytes]);
     }
 
-    let (val_err, gpu_err) = with_state(cx, |_, s| {
-        let Some(t) = s.textures.get(&tex_id) else {
-            return Ok((Some("Unknown GPUTexture".to_string()), None));
-        };
+    enqueue(cx, dev_id, |_, s| {
+        let t = s.textures.get(&tex_id).ok_or_else(|| validation("Unknown GPUTexture"))?;
         if t.device_id != dev_id || t.destroyed || !t.usage.contains(GpuTextureUsage::COPY_DST) {
-            return Ok((Some("copyExternalImageToTexture target texture lacks COPY_DST or is invalid".into()), None));
+            return Err(validation("copyExternalImageToTexture target texture lacks COPY_DST or is invalid"));
         }
         let TextureBacking::DeviceTexture(tid) = t.backing else {
-            return Ok((Some("copyExternalImageToTexture target cannot be swapchain surface".into()), None));
+            return Err(validation("copyExternalImageToTexture target cannot be swapchain surface"));
         };
         if copy_d > 1 {
-            return Ok((Some(format!("copyExternalImageToTexture copySize.depthOrArrayLayers {copy_d} must be 1")), None));
+            return Err(validation(format!("copyExternalImageToTexture copySize.depthOrArrayLayers {copy_d} must be 1")));
         }
         if copy_w == 0 || copy_h == 0 || copy_d == 0 {
-            return Ok((None, None));
+            return Ok(());
         }
         // The source is RGBA8; a BGRA destination takes its pixels with red and blue swapped.
         if matches!(t.format, GpuTextureFormat::Bgra8Unorm | GpuTextureFormat::Bgra8UnormSrgb) {
@@ -372,10 +312,8 @@ fn queue_copy_external_image_to_texture(
                 px.swap(0, 2);
             }
         }
-        let Some(dev) = s.devices.get_mut(&dev_id) else {
-            return Ok((None, Some(GpuError::ContextLost("GPUDevice destroyed".into()))));
-        };
-        let dst = GpuTextureWriteDst { texture: tid, mip_level, origin: dst_origin, aspect };
+        let dev = s.device_mut(dev_id)?;
+        let dst = GpuTextureWriteDst { texture: tid, mip_level, origin, aspect };
         let layout = GpuTexDataLayout {
             offset: 0,
             bytes_per_row: Some(row_bytes as u32),
@@ -386,22 +324,14 @@ fn queue_copy_external_image_to_texture(
             flip_y,
             premultiply_alpha,
         };
-        match dev.backend.write_texture(dst, &cropped, layout) {
-            Ok(()) => Ok((None, None)),
-            Err(e) => Ok((None, Some(e))),
-        }
+        dev.backend.write_texture(dst, &cropped, layout)?;
+        Ok(())
     })?;
-
-    if let Some(msg) = val_err {
-        record_device_error(cx, dev_id, GpuErrorKind::Validation, &msg)?;
-    } else if let Some(e) = gpu_err {
-        record_gpu_error(cx, dev_id, e)?;
-    }
     Ok(JsValue::UNDEFINED)
 }
 
 fn queue_on_submitted_work_done(cx: &mut JsContext<'_>, this: JsValue, _: &[JsValue]) -> JsResult<JsValue> {
-    let dev_id = with_state(cx, |vm, s| s.receiver_id(vm, this, HostClass::GpuQueue))?;
+    let dev_id = HostClass::GpuQueue.receiver(cx, this)?;
     poll_single_device(cx, dev_id)?;
     let already_done = with_state(cx, |_, s| {
         let Some(dev) = s.devices.get(&dev_id) else { return Ok(true); };

@@ -2,11 +2,11 @@
 //! - `BiquadFilterNode` (all 8 W3C §1.10 filter types + `getFrequencyResponse`)
 //! - `IIRFilterNode` (`f64` Transposed Direct Form II, order `1..=20` + `getFrequencyResponse`)
 
+use crate::detmath::DetMath;
 use crate::buffer::AudioBus;
-use crate::param::{AudioParamState, AutomationRate};
+use crate::param::{AudioParamState, AutomationRate, CurveSink};
 use crate::{AudioError, MAX_CHANNELS, RENDER_QUANTUM_FRAMES};
 use std::f64::consts::{PI, SQRT_2};
-use std::sync::Arc;
 
 /// All 8 W3C `BiquadFilterType` variants (§1.10).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -47,14 +47,7 @@ struct BiquadCoeffs {
 }
 
 impl BiquadCoeffs {
-    const IDENTITY: Self = Self {
-        b0: 1.0,
-        b1: 0.0,
-        b2: 0.0,
-        a1: 0.0,
-        a2: 0.0,
-    };
-
+    const IDENTITY: Self = Self { b0: 1.0, ..Self::ZERO };
     const ZERO: Self = Self {
         b0: 0.0,
         b1: 0.0,
@@ -87,169 +80,156 @@ impl BiquadCoeffs {
         gain_db: f64,
         sample_rate: f64,
     ) -> Self {
+        use BiquadFilterType::*;
+
         let nyq = 0.5 * sample_rate;
         let f_eff = if detune == 0.0 {
             frequency
         } else {
-            frequency * 2.0f64.powf(detune / 1200.0)
+            frequency * 2.0f64.det_powf(detune / 1200.0)
         };
         let f_norm = (f_eff / nyq).clamp(0.0, 1.0);
-        let w0 = PI * f_norm;
-        let cos_w0 = w0.cos();
-        let sin_w0 = w0.sin();
+        let gain = || 10.0f64.det_powf(gain_db.clamp(-200.0, 200.0) / 40.0);
+        let flat_gain = || {
+            let a = gain();
+            Self::from_raw(a * a, 0.0, 0.0, 1.0, 0.0, 0.0)
+        };
 
+        // At DC and Nyquist the filter reduces to a constant before Q applies.
+        if f_norm <= 0.0 || f_norm >= 1.0 {
+            let dc = f_norm <= 0.0;
+            return match filter_type {
+                Lowpass => if dc { Self::ZERO } else { Self::IDENTITY },
+                Highpass => if dc { Self::IDENTITY } else { Self::ZERO },
+                Lowshelf => if dc { Self::IDENTITY } else { flat_gain() },
+                Highshelf => if dc { flat_gain() } else { Self::IDENTITY },
+                Bandpass => Self::ZERO,
+                Peaking | Notch | Allpass => Self::IDENTITY,
+            };
+        }
+        if q <= 0.0 {
+            match filter_type {
+                Bandpass => return Self::IDENTITY,
+                Peaking => return flat_gain(),
+                Notch => return Self::ZERO,
+                Allpass => return Self { b0: -1.0, ..Self::ZERO },
+                _ => {}
+            }
+        }
+
+        let w0 = PI * f_norm;
+        let cos_w0 = w0.det_cos();
+        let sin_w0 = w0.det_sin();
+        let middle = -2.0 * cos_w0;
+        let alpha = |quality: f64| sin_w0 / (2.0 * quality);
+        let standard = |b0, b1, b2, alpha| {
+            Self::from_raw(b0, b1, b2, 1.0 + alpha, middle, 1.0 - alpha)
+        };
         match filter_type {
-            BiquadFilterType::Lowpass => {
-                if f_norm >= 1.0 {
-                    return Self::IDENTITY;
-                }
-                if f_norm <= 0.0 {
-                    return Self::ZERO;
-                }
-                // W3C §1.10.2: Q for lowpass/highpass is in dB (`10^(Q/20)`).
-                let q_lin = 10.0f64.powf(q.clamp(-200.0, 200.0) / 20.0);
-                let alpha = sin_w0 / (2.0 * q_lin);
-                let b1 = 1.0 - cos_w0;
-                let b0 = 0.5 * b1;
-                Self::from_raw(b0, b1, b0, 1.0 + alpha, -2.0 * cos_w0, 1.0 - alpha)
+            Lowpass | Highpass => {
+                // W3C §1.10.2 gives lowpass and highpass Q in dB.
+                let q_lin = 10.0f64.det_powf(q.clamp(-200.0, 200.0) / 20.0);
+                let low = filter_type == Lowpass;
+                let scale = if low { 1.0 - cos_w0 } else { 1.0 + cos_w0 };
+                let b0 = 0.5 * scale;
+                standard(b0, if low { scale } else { -scale }, b0, alpha(q_lin))
             }
-            BiquadFilterType::Highpass => {
-                if f_norm >= 1.0 {
-                    return Self::ZERO;
-                }
-                if f_norm <= 0.0 {
-                    return Self::IDENTITY;
-                }
-                let q_lin = 10.0f64.powf(q.clamp(-200.0, 200.0) / 20.0);
-                let alpha = sin_w0 / (2.0 * q_lin);
-                let b0 = 0.5 * (1.0 + cos_w0);
-                let b1 = -(1.0 + cos_w0);
-                Self::from_raw(b0, b1, b0, 1.0 + alpha, -2.0 * cos_w0, 1.0 - alpha)
+            Bandpass => {
+                let a = alpha(q);
+                standard(a, 0.0, -a, a)
             }
-            BiquadFilterType::Bandpass => {
-                if f_norm <= 0.0 || f_norm >= 1.0 {
-                    return Self::ZERO;
-                }
-                if q <= 0.0 {
-                    return Self::IDENTITY;
-                }
-                let alpha = sin_w0 / (2.0 * q);
-                Self::from_raw(alpha, 0.0, -alpha, 1.0 + alpha, -2.0 * cos_w0, 1.0 - alpha)
-            }
-            BiquadFilterType::Lowshelf => {
-                let a = 10.0f64.powf(gain_db.clamp(-200.0, 200.0) / 40.0);
-                if f_norm >= 1.0 {
-                    return Self::from_raw(a * a, 0.0, 0.0, 1.0, 0.0, 0.0);
-                }
-                if f_norm <= 0.0 {
-                    return Self::IDENTITY;
-                }
+            Lowshelf | Highshelf => {
+                let a = gain();
                 let alpha_s = 0.5 * sin_w0 * SQRT_2;
-                let s_a = 2.0 * a.sqrt() * alpha_s;
+                let slope = 2.0 * a.sqrt() * alpha_s;
                 let ap1 = a + 1.0;
                 let am1 = a - 1.0;
+                // The two shelves exchange the numerator and denominator bases.
+                let low = ap1 - am1 * cos_w0;
+                let high = ap1 + am1 * cos_w0;
+                let (numerator, b1, denominator, a1) = if filter_type == Lowshelf {
+                    (low, 2.0 * a * (am1 - ap1 * cos_w0), high, -2.0 * (am1 + ap1 * cos_w0))
+                } else {
+                    (high, -2.0 * a * (am1 + ap1 * cos_w0), low, 2.0 * (am1 - ap1 * cos_w0))
+                };
                 Self::from_raw(
-                    a * (ap1 - am1 * cos_w0 + s_a),
-                    2.0 * a * (am1 - ap1 * cos_w0),
-                    a * (ap1 - am1 * cos_w0 - s_a),
-                    ap1 + am1 * cos_w0 + s_a,
-                    -2.0 * (am1 + ap1 * cos_w0),
-                    ap1 + am1 * cos_w0 - s_a,
+                    a * (numerator + slope),
+                    b1,
+                    a * (numerator - slope),
+                    denominator + slope,
+                    a1,
+                    denominator - slope,
                 )
             }
-            BiquadFilterType::Highshelf => {
-                let a = 10.0f64.powf(gain_db.clamp(-200.0, 200.0) / 40.0);
-                if f_norm >= 1.0 {
-                    return Self::IDENTITY;
-                }
-                if f_norm <= 0.0 {
-                    return Self::from_raw(a * a, 0.0, 0.0, 1.0, 0.0, 0.0);
-                }
-                let alpha_s = 0.5 * sin_w0 * SQRT_2;
-                let s_a = 2.0 * a.sqrt() * alpha_s;
-                let ap1 = a + 1.0;
-                let am1 = a - 1.0;
-                Self::from_raw(
-                    a * (ap1 + am1 * cos_w0 + s_a),
-                    -2.0 * a * (am1 + ap1 * cos_w0),
-                    a * (ap1 + am1 * cos_w0 - s_a),
-                    ap1 - am1 * cos_w0 + s_a,
-                    2.0 * (am1 - ap1 * cos_w0),
-                    ap1 - am1 * cos_w0 - s_a,
-                )
-            }
-            BiquadFilterType::Peaking => {
-                let a = 10.0f64.powf(gain_db.clamp(-200.0, 200.0) / 40.0);
-                if f_norm <= 0.0 || f_norm >= 1.0 {
-                    return Self::IDENTITY;
-                }
-                if q <= 0.0 {
-                    return Self::from_raw(a * a, 0.0, 0.0, 1.0, 0.0, 0.0);
-                }
-                let alpha = sin_w0 / (2.0 * q);
+            Peaking => {
+                let a = gain();
+                let alpha = alpha(q);
                 Self::from_raw(
                     1.0 + alpha * a,
-                    -2.0 * cos_w0,
+                    middle,
                     1.0 - alpha * a,
                     1.0 + alpha / a,
-                    -2.0 * cos_w0,
+                    middle,
                     1.0 - alpha / a,
                 )
             }
-            BiquadFilterType::Notch => {
-                if f_norm <= 0.0 || f_norm >= 1.0 {
-                    return Self::IDENTITY;
-                }
-                if q <= 0.0 {
-                    return Self::ZERO;
-                }
-                let alpha = sin_w0 / (2.0 * q);
-                Self::from_raw(
-                    1.0,
-                    -2.0 * cos_w0,
-                    1.0,
-                    1.0 + alpha,
-                    -2.0 * cos_w0,
-                    1.0 - alpha,
-                )
-            }
-            BiquadFilterType::Allpass => {
-                if f_norm <= 0.0 || f_norm >= 1.0 {
-                    return Self::IDENTITY;
-                }
-                if q <= 0.0 {
-                    return Self::from_raw(-1.0, 0.0, 0.0, 1.0, 0.0, 0.0);
-                }
-                let alpha = sin_w0 / (2.0 * q);
-                Self::from_raw(
-                    1.0 - alpha,
-                    -2.0 * cos_w0,
-                    1.0 + alpha,
-                    1.0 + alpha,
-                    -2.0 * cos_w0,
-                    1.0 - alpha,
-                )
+            Notch => standard(1.0, middle, 1.0, alpha(q)),
+            Allpass => {
+                let a = alpha(q);
+                standard(1.0 - a, middle, 1.0 + a, a)
             }
         }
     }
 
     /// Evaluate complex transfer function `H(e^{j*omega}) = (b0 + b1*z^-1 + b2*z^-2) / (1 + a1*z^-1 + a2*z^-2)`.
     fn eval_response(&self, omega: f64) -> (f32, f32) {
-        let c1 = (-omega).cos();
-        let s1 = (-omega).sin();
-        let c2 = (-2.0 * omega).cos();
-        let s2 = (-2.0 * omega).sin();
+        let c1 = (-omega).det_cos();
+        let s1 = (-omega).det_sin();
+        let c2 = (-2.0 * omega).det_cos();
+        let s2 = (-2.0 * omega).det_sin();
         let num_re = self.b0 + self.b1 * c1 + self.b2 * c2;
         let num_im = self.b1 * s1 + self.b2 * s2;
         let den_re = 1.0 + self.a1 * c1 + self.a2 * c2;
         let den_im = self.a1 * s1 + self.a2 * s2;
-        let den_mag2 = den_re * den_re + den_im * den_im;
-        if den_mag2 < 1e-30 {
-            return (0.0, 0.0);
-        }
-        let h_re = (num_re * den_re + num_im * den_im) / den_mag2;
-        let h_im = (num_im * den_re - num_re * den_im) / den_mag2;
-        ((h_re * h_re + h_im * h_im).sqrt() as f32, h_im.atan2(h_re) as f32)
+        transfer_response(num_re, num_im, den_re, den_im)
+    }
+}
+
+/// Magnitude and phase of the complex numerator divided by the denominator.
+fn transfer_response(num_re: f64, num_im: f64, den_re: f64, den_im: f64) -> (f32, f32) {
+    let den_mag2 = den_re * den_re + den_im * den_im;
+    if den_mag2 < 1e-30 {
+        return (0.0, 0.0);
+    }
+    let h_re = (num_re * den_re + num_im * den_im) / den_mag2;
+    let h_im = (num_im * den_re - num_re * den_im) / den_mag2;
+    ((h_re * h_re + h_im * h_im).sqrt() as f32, h_im.det_atan2(h_re) as f32)
+}
+
+fn check_response_lengths(freqs: &[f32], mag: &[f32], phase: &[f32]) -> Result<(), AudioError> {
+    if freqs.len() != mag.len() || freqs.len() != phase.len() {
+        return Err(AudioError::InvalidAccess(
+            "getFrequencyResponse arrays must have equal length".into(),
+        ));
+    }
+    Ok(())
+}
+
+fn frequency_response(
+    sample_rate: f64,
+    freqs: &[f32],
+    magnitude: &mut [f32],
+    phase: &mut [f32],
+    evaluate: impl Fn(f64) -> (f32, f32),
+) {
+    let nyquist = 0.5 * sample_rate;
+    for ((&hz, mag), phase) in freqs.iter().zip(magnitude).zip(phase) {
+        let f = hz as f64;
+        (*mag, *phase) = if !f.is_finite() || f < 0.0 || f > nyquist {
+            (f32::NAN, f32::NAN)
+        } else {
+            evaluate(2.0 * PI * f / sample_rate)
+        };
     }
 }
 
@@ -266,22 +246,18 @@ pub struct BiquadFilterState {
     state: [[f64; 4]; MAX_CHANNELS],
 }
 
+/// `BiquadFilterNode.gain.maxValue`: 40·log10 of the largest float.
+pub const BIQUAD_GAIN_MAX: f32 = 1541.2737;
+
 impl BiquadFilterState {
     pub fn new(sample_rate: f32, max_events: usize) -> Self {
         let nyq = sample_rate * 0.5;
         Self {
             filter_type: BiquadFilterType::Lowpass,
             frequency: AudioParamState::new(350.0, 0.0, nyq, AutomationRate::ARate, false, max_events),
-            detune: AudioParamState::new(
-                0.0,
-                -153_600.0,
-                153_600.0,
-                AutomationRate::ARate,
-                false,
-                max_events,
-            ),
-            q: AudioParamState::new(1.0, -f32::MAX, f32::MAX, AutomationRate::ARate, false, max_events),
-            gain: AudioParamState::new(0.0, -f32::MAX, f32::MAX, AutomationRate::ARate, false, max_events),
+            detune: AudioParamState::detune_a_rate(max_events),
+            q: AudioParamState::full_range(1.0, max_events),
+            gain: AudioParamState::new(0.0, -f32::MAX, BIQUAD_GAIN_MAX, AutomationRate::ARate, false, max_events),
             sample_rate,
             state: [[0.0; 4]; MAX_CHANNELS],
         }
@@ -294,11 +270,7 @@ impl BiquadFilterState {
         mag_out: &mut [f32],
         phase_out: &mut [f32],
     ) -> Result<(), AudioError> {
-        if freqs_hz.len() != mag_out.len() || freqs_hz.len() != phase_out.len() {
-            return Err(AudioError::InvalidAccess(
-                "getFrequencyResponse arrays must have equal length".into(),
-            ));
-        }
+        check_response_lengths(freqs_hz, mag_out, phase_out)?;
         Self::frequency_response_for(
             self.filter_type,
             self.frequency.value() as f64,
@@ -327,20 +299,7 @@ impl BiquadFilterState {
         phase_out: &mut [f32],
     ) {
         let coeffs = BiquadCoeffs::compute(filter_type, frequency, detune, q, gain_db, sample_rate);
-        let nyq = 0.5 * sample_rate;
-        let n = freqs_hz.len().min(mag_out.len()).min(phase_out.len());
-        for i in 0..n {
-            let f = freqs_hz[i] as f64;
-            if !f.is_finite() || f < 0.0 || f > nyq {
-                mag_out[i] = f32::NAN;
-                phase_out[i] = f32::NAN;
-            } else {
-                let omega = 2.0 * PI * f / sample_rate;
-                let (m, p) = coeffs.eval_response(omega);
-                mag_out[i] = m;
-                phase_out[i] = p;
-            }
-        }
+        frequency_response(sample_rate, freqs_hz, mag_out, phase_out, |omega| coeffs.eval_response(omega));
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -349,29 +308,30 @@ impl BiquadFilterState {
         start_frame: u64,
         sample_rate: f32,
         input: &AudioBus,
-        freq_mod: Option<&[f32; RENDER_QUANTUM_FRAMES]>,
-        detune_mod: Option<&[f32; RENDER_QUANTUM_FRAMES]>,
-        q_mod: Option<&[f32; RENDER_QUANTUM_FRAMES]>,
-        gain_mod: Option<&[f32; RENDER_QUANTUM_FRAMES]>,
+        freq_mod: Option<&[f32]>,
+        detune_mod: Option<&[f32]>,
+        q_mod: Option<&[f32]>,
+        gain_mod: Option<&[f32]>,
         out: &mut AudioBus,
-        retire_curve: &mut impl FnMut(Arc<[f32]>),
+        retire_curve: &mut impl CurveSink,
     ) {
         let mut f_buf = [0.0f32; RENDER_QUANTUM_FRAMES];
         let mut d_buf = [0.0f32; RENDER_QUANTUM_FRAMES];
         let mut q_buf = [0.0f32; RENDER_QUANTUM_FRAMES];
         let mut g_buf = [0.0f32; RENDER_QUANTUM_FRAMES];
+        let n = out.frames();
         let cf = self
             .frequency
-            .compute_quantum(start_frame, sample_rate, freq_mod, &mut f_buf, retire_curve);
+            .compute_quantum(start_frame, sample_rate, freq_mod, &mut f_buf[..n], retire_curve);
         let cd = self
             .detune
-            .compute_quantum(start_frame, sample_rate, detune_mod, &mut d_buf, retire_curve);
+            .compute_quantum(start_frame, sample_rate, detune_mod, &mut d_buf[..n], retire_curve);
         let cq = self
             .q
-            .compute_quantum(start_frame, sample_rate, q_mod, &mut q_buf, retire_curve);
+            .compute_quantum(start_frame, sample_rate, q_mod, &mut q_buf[..n], retire_curve);
         let cg = self
             .gain
-            .compute_quantum(start_frame, sample_rate, gain_mod, &mut g_buf, retire_curve);
+            .compute_quantum(start_frame, sample_rate, gain_mod, &mut g_buf[..n], retire_curve);
 
         let in_ch = input.channels();
         let tail_ch = (0..out.max_channels())
@@ -383,7 +343,7 @@ impl BiquadFilterState {
         let sr = sample_rate as f64;
         let constant = cf && cd && cq && cg;
         let mut coeffs = [BiquadCoeffs::IDENTITY; RENDER_QUANTUM_FRAMES];
-        for i in 0..if constant { 1 } else { RENDER_QUANTUM_FRAMES } {
+        for i in 0..if constant { 1 } else { n } {
             coeffs[i] = BiquadCoeffs::compute(
                 self.filter_type,
                 f_buf[i] as f64,
@@ -400,7 +360,7 @@ impl BiquadFilterState {
             let [mut x1, mut x2, mut y1, mut y2] = *state;
             let src = (c < in_ch).then(|| input.channel(c));
             let dst = out.channel_mut(c);
-            for i in 0..RENDER_QUANTUM_FRAMES {
+            for i in 0..dst.len() {
                 let k = &coeffs[if constant { 0 } else { i }];
                 let x = src.map_or(0.0, |s| s[i] as f64);
                 let y = k.b0 * x + k.b1 * x1 + k.b2 * x2 - k.a1 * y1 - k.a2 * y2;
@@ -495,44 +455,25 @@ impl IirFilterState {
         mag_out: &mut [f32],
         phase_out: &mut [f32],
     ) -> Result<(), AudioError> {
-        if freqs_hz.len() != mag_out.len() || freqs_hz.len() != phase_out.len() {
-            return Err(AudioError::InvalidAccess(
-                "getFrequencyResponse arrays must have equal length".into(),
-            ));
-        }
-        let sr = self.sample_rate as f64;
-        let nyq = 0.5 * sr;
-        for i in 0..freqs_hz.len() {
-            let f = freqs_hz[i] as f64;
-            if !f.is_finite() || f < 0.0 || f > nyq {
-                mag_out[i] = f32::NAN;
-                phase_out[i] = f32::NAN;
-                continue;
+        check_response_lengths(freqs_hz, mag_out, phase_out)?;
+        frequency_response(self.sample_rate as f64, freqs_hz, mag_out, phase_out, |omega| {
+            let (mut num_re, mut num_im) = (0.0, 0.0);
+            let (mut den_re, mut den_im) = (0.0, 0.0);
+            // Both polynomials use the same complex exponential at each tap.
+            for k in 0..self.nb.max(self.na) {
+                let angle = -omega * k as f64;
+                let (re, im) = (angle.det_cos(), angle.det_sin());
+                if k < self.nb {
+                    num_re += self.b[k] * re;
+                    num_im += self.b[k] * im;
+                }
+                if k < self.na {
+                    den_re += self.a[k] * re;
+                    den_im += self.a[k] * im;
+                }
             }
-            let omega = 2.0 * PI * f / sr;
-            let (mut num_re, mut num_im) = (0.0f64, 0.0f64);
-            for k in 0..self.nb {
-                let ang = -omega * (k as f64);
-                num_re += self.b[k] * ang.cos();
-                num_im += self.b[k] * ang.sin();
-            }
-            let (mut den_re, mut den_im) = (0.0f64, 0.0f64);
-            for k in 0..self.na {
-                let ang = -omega * (k as f64);
-                den_re += self.a[k] * ang.cos();
-                den_im += self.a[k] * ang.sin();
-            }
-            let den_mag2 = den_re * den_re + den_im * den_im;
-            if den_mag2 < 1e-30 {
-                mag_out[i] = 0.0;
-                phase_out[i] = 0.0;
-            } else {
-                let h_re = (num_re * den_re + num_im * den_im) / den_mag2;
-                let h_im = (num_im * den_re - num_re * den_im) / den_mag2;
-                mag_out[i] = (h_re * h_re + h_im * h_im).sqrt() as f32;
-                phase_out[i] = h_im.atan2(h_re) as f32;
-            }
-        }
+            transfer_response(num_re, num_im, den_re, den_im)
+        });
         Ok(())
     }
 
@@ -551,7 +492,7 @@ impl IirFilterState {
             let src = (c < in_ch).then(|| input.channel(c));
             let dst = out.channel_mut(c);
             let z = &mut self.state[c];
-            for i in 0..RENDER_QUANTUM_FRAMES {
+            for i in 0..dst.len() {
                 let x = src.map_or(0.0, |s| s[i] as f64);
                 let y = b0 * x + if m > 0 { z[0] } else { 0.0 };
                 for k in 0..m {
@@ -581,6 +522,35 @@ mod tests {
     use super::*;
 
     #[test]
+    fn biquad_endpoint_limits_take_precedence_over_zero_q() {
+        use BiquadFilterType::*;
+
+        let check = |kind, frequency, q, scale| {
+            let c = BiquadCoeffs::compute(kind, frequency, 0.0, q, 40.0, 48_000.0);
+            assert_eq!([c.b0, c.b1, c.b2, c.a1, c.a2], [scale, 0.0, 0.0, 0.0, 0.0], "{kind:?} at {frequency}");
+        };
+        let gain = 10.0f64.det_powf(1.0);
+        let boosted = gain * gain;
+        for (kind, dc, nyquist) in [
+            (Lowpass, 0.0, 1.0),
+            (Highpass, 1.0, 0.0),
+            (Bandpass, 0.0, 0.0),
+            (Lowshelf, 1.0, boosted),
+            (Highshelf, boosted, 1.0),
+            (Peaking, 1.0, 1.0),
+            (Notch, 1.0, 1.0),
+            (Allpass, 1.0, 1.0),
+        ] {
+            check(kind, 0.0, 0.0, dc);
+            check(kind, 24_000.0, 0.0, nyquist);
+        }
+        for (kind, mid) in [(Bandpass, 1.0), (Peaking, boosted), (Notch, 0.0), (Allpass, -1.0)] {
+            check(kind, 12_000.0, -1.0, mid);
+            check(kind, 12_000.0, 0.0, mid);
+        }
+    }
+
+    #[test]
     fn biquad_automation_runs_direct_form_one_like_the_w3c_reference() {
         const Q: usize = RENDER_QUANTUM_FRAMES;
         let sr = 16_000.0f32;
@@ -589,7 +559,7 @@ mod tests {
         f.frequency.set_value_at_time(2_200.0, 0.0).unwrap();
         f.frequency.linear_ramp_to_value_at_time(6_600.0, (2 * Q) as f64 / sr as f64, 0.0).unwrap();
         let (mut input, mut out) = (AudioBus::new_max(1), AudioBus::new_max(1));
-        let signal: Vec<f32> = (0..2 * Q).map(|k| (0.3 * k as f32).sin()).collect();
+        let signal: Vec<f32> = (0..2 * Q).map(|k| (0.3 * k as f32).det_sin()).collect();
         let mut actual = Vec::new();
         for q in 0..2 {
             input.channel_mut(0).copy_from_slice(&signal[q * Q..(q + 1) * Q]);

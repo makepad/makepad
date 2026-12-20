@@ -13,6 +13,9 @@ struct InlineMember {
     metric: f32,
     item: usize,
     ancestors: Vec<usize>,
+    /// An `align-content` participant: pad it rather than move it; `true` when
+    /// its width follows its content.
+    content: Option<bool>,
 }
 
 impl InlineGroups {
@@ -22,15 +25,18 @@ impl InlineGroups {
         it: &Item<'_>,
         span: &Range<usize>,
         e: &crate::sizing::BoxEdges,
+        content: Option<bool>,
         index: usize,
         frag: &mut Frag<'_>,
     ) -> Option<bool> {
         let local = crate::grid::baseline::inline_metric(ctx, g, it, span, e, frag.size.width, Some(frag), None);
-        self.collect_measured(local, index, frag);
-        local.map(|(_, end, _)| end)
+        self.collect_measured(local, content, index, frag);
+        local.filter(|_| content.is_none()).map(|(_, end, _)| end)
     }
 
-    pub(crate) fn collect_measured(&mut self, local: Option<(usize, bool, f32)>, index: usize, frag: &mut Frag<'_>) {
+    pub(crate) fn collect_measured(
+        &mut self, local: Option<(usize, bool, f32)>, content: Option<bool>, index: usize, frag: &mut Frag<'_>,
+    ) {
         if let Some((track, end, metric)) = local {
             self.0.push(InlineMember {
                 track,
@@ -38,6 +44,7 @@ impl InlineGroups {
                 metric,
                 item: index,
                 ancestors: Vec::new(),
+                content,
             });
         }
         if let Some(info) = frag.grid_abspos.as_mut() {
@@ -67,7 +74,14 @@ impl InlineGroups {
                 for &index in m.ancestors.iter().rev() {
                     children = &mut children[index].children;
                 }
-                children[m.item].pos.x += if m.end != reverse { -shim } else { shim };
+                let (item, high) = (&mut children[m.item], m.end != reverse);
+                if let Some(grows) = m.content {
+                    // The box stays against the group's edge as it grows.
+                    crate::grid::baseline::pad(item, shim.max(0.0), true, high, grows);
+                    if grows && high { item.pos.x -= shim; }
+                } else {
+                    item.pos.x += if high { -shim } else { shim };
+                }
             }
             if let Some(a) = &grid.shared[axis] {
                 let span = m.track..m.track + 1;

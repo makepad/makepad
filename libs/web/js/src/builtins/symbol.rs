@@ -32,8 +32,7 @@ pub(super) fn install(vm: &mut Vm) {
     }
     methods(vm, proto, &[("toString", 0, to_string), ("valueOf", 0, value_of)]);
     getter(vm, proto, Atom::DESCRIPTION, "get description", description);
-    let tag = vm.new_string("Symbol");
-    vm.define_value(proto, Atom::SYM_TO_STRING_TAG, tag, PropFlags(PropFlags::CONFIGURABLE));
+    vm.define_tag(proto, "Symbol");
     let to_primitive = vm.new_native_fn("[Symbol.toPrimitive]", 1, value_of, false);
     vm.define_value(proto, Atom::SYM_TO_PRIMITIVE, JsValue::from_obj(to_primitive), PropFlags(PropFlags::CONFIGURABLE));
 }

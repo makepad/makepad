@@ -1,4 +1,4 @@
-//! Planar 128-sample `AudioBus`, W3C §1.6 speaker/discrete channel mixing matrices,
+//! Planar `AudioBus` (blocks of up to 128 frames), W3C §1.6 speaker/discrete channel mixing matrices,
 //! immutable `AudioBufferData`, and NaN/Inf/subnormal sanitization.
 
 use crate::{AudioError, MAX_CHANNELS, MAX_SAMPLE_RATE, MIN_SAMPLE_RATE, RENDER_QUANTUM_FRAMES};
@@ -107,6 +107,9 @@ pub fn compute_channel_count(
 pub struct AudioBus {
     storage: Box<[[f32; RENDER_QUANTUM_FRAMES]]>,
     active_channels: usize,
+    /// Frames of the block being rendered (`1..=RENDER_QUANTUM_FRAMES`): the length of every
+    /// channel slice. A render quantum larger than a block is rendered as several blocks.
+    frames: usize,
 }
 
 impl AudioBus {
@@ -118,6 +121,7 @@ impl AudioBus {
         Self {
             storage,
             active_channels: active,
+            frames: RENDER_QUANTUM_FRAMES,
         }
     }
 
@@ -134,6 +138,17 @@ impl AudioBus {
     #[inline]
     pub fn channels(&self) -> usize {
         self.active_channels
+    }
+
+    #[inline]
+    pub fn frames(&self) -> usize {
+        self.frames
+    }
+
+    /// Sets the block length, clamped to the bus capacity.
+    #[inline]
+    pub fn set_frames(&mut self, frames: usize) {
+        self.frames = frames.clamp(1, RENDER_QUANTUM_FRAMES);
     }
 
     /// Set active channel count (clamped to pre-allocated capacity) and zero all active channels.
@@ -159,17 +174,17 @@ impl AudioBus {
 
     /// True when every active channel is all zeros.
     pub fn is_silent(&self) -> bool {
-        self.storage[..self.active_channels].iter().all(|c| c.iter().all(|&s| s == 0.0))
+        self.storage[..self.active_channels].iter().all(|c| c[..self.frames].iter().all(|&s| s == 0.0))
     }
 
     #[inline]
-    pub fn channel(&self, ch: usize) -> &[f32; RENDER_QUANTUM_FRAMES] {
-        &self.storage[ch]
+    pub fn channel(&self, ch: usize) -> &[f32] {
+        &self.storage[ch][..self.frames]
     }
 
     #[inline]
-    pub fn channel_mut(&mut self, ch: usize) -> &mut [f32; RENDER_QUANTUM_FRAMES] {
-        &mut self.storage[ch]
+    pub fn channel_mut(&mut self, ch: usize) -> &mut [f32] {
+        &mut self.storage[ch][..self.frames]
     }
 
     pub(crate) fn active_planes_mut(&mut self) -> &mut [[f32; RENDER_QUANTUM_FRAMES]] {
@@ -180,179 +195,106 @@ impl AudioBus {
     pub fn copy_from(&mut self, src: &AudioBus) {
         let ch = src.active_channels.min(self.storage.len());
         self.active_channels = ch;
-        for c in 0..ch {
-            self.storage[c] = src.storage[c];
-        }
+        self.storage[..ch].copy_from_slice(&src.storage[..ch]);
     }
 
     /// Accumulate (`+=`) `src` into `self` according to W3C §1.6 up-mix / down-mix matrices.
     pub fn mix_from(&mut self, src: &AudioBus, interp: ChannelInterpretation) {
-        let src_ch = src.active_channels;
-        let dst_ch = self.active_channels;
-        if src_ch == dst_ch {
-            for c in 0..dst_ch {
-                add_slice(&mut self.storage[c], &src.storage[c]);
-            }
-            return;
-        }
-        if interp == ChannelInterpretation::Speakers {
-            match (src_ch, dst_ch) {
-                // W3C §1.6.1 Speaker Up-mixing
-                (1, 2) | (1, 4) => {
-                    let m = &src.storage[0];
-                    add_slice(&mut self.storage[0], m);
-                    add_slice(&mut self.storage[1], m);
+        let source = &src.storage[..src.active_channels];
+        let destination = &mut self.storage[..self.active_channels];
+        if interp == ChannelInterpretation::Speakers && source.len() != destination.len() {
+            match (source, destination.len()) {
+                // W3C §1.6.1 Speaker up-mixing. Stereo already occupies the first two
+                // channels of quad and 5.1, so it follows the channel-wise path below.
+                ([mono], 2 | 4) => {
+                    add_to(&mut destination[0], mono);
+                    add_to(&mut destination[1], mono);
                     return;
                 }
-                (1, 6) => {
-                    // Mono -> 5.1 center channel (index 2)
-                    add_slice(&mut self.storage[2], &src.storage[0]);
+                ([mono], 6) => {
+                    // Mono -> 5.1 center channel (index 2).
+                    add_to(&mut destination[2], mono);
                     return;
                 }
-                (2, 4) | (2, 6) => {
-                    add_slice(&mut self.storage[0], &src.storage[0]);
-                    add_slice(&mut self.storage[1], &src.storage[1]);
+                ([l, r, sl, sr], 6) => {
+                    add_to(&mut destination[0], l);
+                    add_to(&mut destination[1], r);
+                    add_to(&mut destination[4], sl);
+                    add_to(&mut destination[5], sr);
                     return;
                 }
-                (4, 6) => {
-                    add_slice(&mut self.storage[0], &src.storage[0]);
-                    add_slice(&mut self.storage[1], &src.storage[1]);
-                    add_slice(&mut self.storage[4], &src.storage[2]);
-                    add_slice(&mut self.storage[5], &src.storage[3]);
-                    return;
-                }
-                // W3C §1.6.2 Speaker Down-mixing
-                (2, 1) => {
-                    let (l, r) = (&src.storage[0], &src.storage[1]);
-                    let dst = &mut self.storage[0];
+                // W3C §1.6.2 Speaker down-mixing.
+                (_, 1) => return Self::mix_planes_to_mono(source, &mut destination[0]),
+                ([l, r, sl, sr], 2) => {
                     for i in 0..RENDER_QUANTUM_FRAMES {
-                        dst[i] += 0.5 * (l[i] + r[i]);
+                        destination[0][i] += 0.5 * (l[i] + sl[i]);
+                        destination[1][i] += 0.5 * (r[i] + sr[i]);
                     }
                     return;
                 }
-                (4, 1) => {
-                    let (l, r, sl, sr) = (
-                        &src.storage[0],
-                        &src.storage[1],
-                        &src.storage[2],
-                        &src.storage[3],
-                    );
-                    let dst = &mut self.storage[0];
+                ([l, r, c, _, sl, sr], 2) => {
                     for i in 0..RENDER_QUANTUM_FRAMES {
-                        dst[i] += 0.25 * (l[i] + r[i] + sl[i] + sr[i]);
+                        destination[0][i] += l[i] + FRAC_1_SQRT_2 * (c[i] + sl[i]);
+                        destination[1][i] += r[i] + FRAC_1_SQRT_2 * (c[i] + sr[i]);
                     }
                     return;
                 }
-                (6, 1) => {
-                    let (l, r, c, sl, sr) = (
-                        &src.storage[0],
-                        &src.storage[1],
-                        &src.storage[2],
-                        &src.storage[4],
-                        &src.storage[5],
-                    );
-                    let dst = &mut self.storage[0];
+                ([l, r, c, _, sl, sr], 4) => {
                     for i in 0..RENDER_QUANTUM_FRAMES {
-                        dst[i] += FRAC_1_SQRT_2 * (l[i] + r[i]) + c[i] + 0.5 * (sl[i] + sr[i]);
-                    }
-                    return;
-                }
-                (4, 2) => {
-                    let (l, r, sl, sr) = (
-                        &src.storage[0],
-                        &src.storage[1],
-                        &src.storage[2],
-                        &src.storage[3],
-                    );
-                    for i in 0..RENDER_QUANTUM_FRAMES {
-                        self.storage[0][i] += 0.5 * (l[i] + sl[i]);
-                        self.storage[1][i] += 0.5 * (r[i] + sr[i]);
-                    }
-                    return;
-                }
-                (6, 2) => {
-                    let (l, r, c, sl, sr) = (
-                        &src.storage[0],
-                        &src.storage[1],
-                        &src.storage[2],
-                        &src.storage[4],
-                        &src.storage[5],
-                    );
-                    for i in 0..RENDER_QUANTUM_FRAMES {
-                        self.storage[0][i] += l[i] + FRAC_1_SQRT_2 * (c[i] + sl[i]);
-                        self.storage[1][i] += r[i] + FRAC_1_SQRT_2 * (c[i] + sr[i]);
-                    }
-                    return;
-                }
-                (6, 4) => {
-                    let (l, r, c, sl, sr) = (
-                        &src.storage[0],
-                        &src.storage[1],
-                        &src.storage[2],
-                        &src.storage[4],
-                        &src.storage[5],
-                    );
-                    for i in 0..RENDER_QUANTUM_FRAMES {
-                        self.storage[0][i] += l[i] + FRAC_1_SQRT_2 * c[i];
-                        self.storage[1][i] += r[i] + FRAC_1_SQRT_2 * c[i];
-                        self.storage[2][i] += sl[i];
-                        self.storage[3][i] += sr[i];
+                        destination[0][i] += l[i] + FRAC_1_SQRT_2 * c[i];
+                        destination[1][i] += r[i] + FRAC_1_SQRT_2 * c[i];
+                        destination[2][i] += sl[i];
+                        destination[3][i] += sr[i];
                     }
                     return;
                 }
                 _ => {}
             }
         }
-        // Discrete or non-canonical speaker counts: channel-by-channel addition.
-        let n = src_ch.min(dst_ch);
-        for c in 0..n {
-            add_slice(&mut self.storage[c], &src.storage[c]);
+        // Equal counts, discrete mixing or non-canonical speaker counts.
+        for (dst, src) in destination.iter_mut().zip(source) {
+            add_to(dst, src);
         }
     }
 
     /// Accumulate (`+=`) this bus down-mixed to mono using W3C `Speakers` rules
     /// (used for `AudioParam` modulation inputs and `AnalyserNode` mono taps).
-    pub fn mix_to_mono(&self, out: &mut [f32; RENDER_QUANTUM_FRAMES]) {
-        match self.active_channels {
-            1 => add_slice(out, &self.storage[0]),
-            2 => {
-                let (l, r) = (&self.storage[0], &self.storage[1]);
-                for i in 0..RENDER_QUANTUM_FRAMES {
+    pub fn mix_to_mono(&self, out: &mut [f32]) {
+        Self::mix_planes_to_mono(&self.storage[..self.active_channels], out);
+    }
+
+    pub(crate) fn mix_planes_to_mono(planes: &[impl AsRef<[f32]>], out: &mut [f32]) {
+        let n = out.len().min(RENDER_QUANTUM_FRAMES);
+        match planes {
+            [] => {}
+            [l, r] => {
+                let (l, r) = (l.as_ref(), r.as_ref());
+                for i in 0..n {
                     out[i] += 0.5 * (l[i] + r[i]);
                 }
             }
-            4 => {
-                let (l, r, sl, sr) = (
-                    &self.storage[0],
-                    &self.storage[1],
-                    &self.storage[2],
-                    &self.storage[3],
-                );
-                for i in 0..RENDER_QUANTUM_FRAMES {
+            [l, r, sl, sr] => {
+                let (l, r, sl, sr) = (l.as_ref(), r.as_ref(), sl.as_ref(), sr.as_ref());
+                for i in 0..n {
                     out[i] += 0.25 * (l[i] + r[i] + sl[i] + sr[i]);
                 }
             }
-            6 => {
-                let (l, r, c, sl, sr) = (
-                    &self.storage[0],
-                    &self.storage[1],
-                    &self.storage[2],
-                    &self.storage[4],
-                    &self.storage[5],
-                );
-                for i in 0..RENDER_QUANTUM_FRAMES {
+            [l, r, c, _, sl, sr] => {
+                let (l, r, c) = (l.as_ref(), r.as_ref(), c.as_ref());
+                let (sl, sr) = (sl.as_ref(), sr.as_ref());
+                for i in 0..n {
                     out[i] += FRAC_1_SQRT_2 * (l[i] + r[i]) + c[i] + 0.5 * (sl[i] + sr[i]);
                 }
             }
-            _ => add_slice(out, &self.storage[0]),
+            [first, ..] => add_to(out, first.as_ref()),
         }
     }
 }
 
 #[inline]
-fn add_slice(dst: &mut [f32; RENDER_QUANTUM_FRAMES], src: &[f32; RENDER_QUANTUM_FRAMES]) {
-    for i in 0..RENDER_QUANTUM_FRAMES {
-        dst[i] += src[i];
+fn add_to(dst: &mut [f32], src: &[f32]) {
+    for (d, s) in dst.iter_mut().zip(src) {
+        *d += *s;
     }
 }
 

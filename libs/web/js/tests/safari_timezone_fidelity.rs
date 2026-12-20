@@ -47,3 +47,19 @@ fn safari_compat_error_stack_no_capture_stack_trace_and_native_tostring() {
     assert!(message.starts_with("TypeError: ") && !message.contains("[fidelity.js"), "{message}");
     assert_eq!(eval(&mut js, "Array.prototype.push.toString()"), "function push() {\n    [native code]\n}");
 }
+
+#[test]
+fn intl_default_locale_is_per_vm_and_only_used_as_fallback() {
+    let mut js = JsRuntime::new();
+    let mut other = JsRuntime::new();
+    assert!(js.set_default_locale("TR-tr"));
+    assert!(!js.set_default_locale("tr_TR"));
+    assert!(!js.set_default_locale("zz-ZZ"));
+    assert_eq!(eval(&mut js, r#"
+        [Intl.NumberFormat().resolvedOptions().locale, Intl.DateTimeFormat("zz").resolvedOptions().locale,
+         new Intl.Segmenter("fr-CA").resolvedOptions().locale, "I".toLocaleLowerCase()].join("|")
+    "#), "tr-TR|tr-TR|fr-CA|ı");
+    assert_eq!(eval(&mut other, "Intl.NumberFormat().resolvedOptions().locale"), "en-US");
+    assert!(js.set_default_locale("sv-SE"));
+    assert_eq!(eval(&mut js, "'ä'.localeCompare('z') > 0"), "true");
+}

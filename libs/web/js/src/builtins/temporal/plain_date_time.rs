@@ -2,27 +2,16 @@
 
 use super::super::arg;
 use super::calendars::{
-    add_cal_date_time, cal_date_from_fields, format_cal_annotation, iso_to_cal, CalendarId,
+    add_cal_date_time, format_cal_annotation, iso_to_cal, CalendarId,
 };
 use super::iso::*;
 use super::options::*;
 use super::parse::*;
 use super::rounding::*;
-use super::{
-    alloc_temporal, alloc_temporal_default, define_temporal_type, get_temporal, value_of_throw,
-    TemporalObj, PROTO_DURATION, PROTO_PLAIN_DATE, PROTO_PLAIN_DATE_TIME, PROTO_PLAIN_TIME,
-    PROTO_ZONED_DATE_TIME,
-};
+use super::{get_temporal, require_dt, value_of_throw, TemporalKind, TemporalObj};
 use crate::error::JsResult;
 use crate::value::{JsValue, ObjId};
 use crate::vm::{JsContext, Vm};
-
-fn require_dt(cx: &mut JsContext<'_>, this: JsValue) -> JsResult<(IsoDateTime, CalendarId)> {
-    match get_temporal(cx.vm, this) {
-        Some(TemporalObj::PlainDateTime { dt, cal }) => Ok((*dt, *cal)),
-        _ => Err(cx.vm.type_error("Incompatible Temporal.PlainDateTime receiver")),
-    }
-}
 
 pub(crate) fn to_temporal_dt(cx: &mut JsContext<'_>, v: JsValue, opts_v: JsValue) -> JsResult<(IsoDateTime, CalendarId)> {
     if let Some(t) = get_temporal(cx.vm, v) {
@@ -30,61 +19,26 @@ pub(crate) fn to_temporal_dt(cx: &mut JsContext<'_>, v: JsValue, opts_v: JsValue
             TemporalObj::PlainDateTime { dt, cal } => (dt, cal),
             TemporalObj::PlainDate { date, cal } => (IsoDateTime { date, time: IsoTime::default() }, cal),
             TemporalObj::ZonedDateTime { epoch_ns, tz, cal } => {
-                (dt_from_epoch_ns(epoch_ns + tz.offset_ns_at(epoch_ns) as i128), cal)
+                (tz.local_datetime(epoch_ns), cal)
             }
             _ => return Err(cx.vm.type_error("Cannot convert this Temporal object to PlainDateTime")),
         };
-        let opts = get_options_obj(cx, opts_v)?;
-        let _ = get_overflow_option(cx, opts)?;
+        overflow_from_options(cx, opts_v)?;
         return Ok(pair);
     }
     if v.is_string() {
         let s = cx.to_string(v)?;
         let pair = parse_iso_plain_date_time(&s).map_err(|e| cx.vm.range_error(e))?;
-        let opts = get_options_obj(cx, opts_v)?;
-        let _ = get_overflow_option(cx, opts)?;
+        overflow_from_options(cx, opts_v)?;
         return Ok(pair);
     }
     if !v.is_object() {
         return Err(cx.vm.type_error("Temporal.PlainDateTime expects an object or string"));
     }
-    // Alphabetical read order: calendar, day, [era, eraYear], hour, microsecond, millisecond, minute, month, monthCode, nanosecond, second, year
-    let cal_v = cx.get_named(v, "calendar")?;
-    let cal = if cal_v.is_undefined() { CalendarId::Iso8601 } else { to_calendar_id(cx, cal_v)? };
-    let day_v = cx.get_named(v, "day")?;
-    let day = if day_v.is_undefined() { None } else { Some(to_pos_int_trunc(cx, day_v)?) };
-    let (era, era_year) = if cal.has_eras() {
-        let era_v = cx.get_named(v, "era")?;
-        let e = if era_v.is_undefined() { None } else { Some(to_era_prop(cx, era_v)?) };
-        let ey_v = cx.get_named(v, "eraYear")?;
-        let ey = if ey_v.is_undefined() { None } else { Some(to_int_trunc(cx, ey_v)?) };
-        (e, ey)
-    } else {
-        (None, None)
-    };
-    let h_v = cx.get_named(v, "hour")?;
-    let h = if h_v.is_undefined() { 0 } else { to_int_trunc(cx, h_v)? };
-    let us_v = cx.get_named(v, "microsecond")?;
-    let us = if us_v.is_undefined() { 0 } else { to_int_trunc(cx, us_v)? };
-    let ms_v = cx.get_named(v, "millisecond")?;
-    let ms = if ms_v.is_undefined() { 0 } else { to_int_trunc(cx, ms_v)? };
-    let min_v = cx.get_named(v, "minute")?;
-    let min = if min_v.is_undefined() { 0 } else { to_int_trunc(cx, min_v)? };
-    let month_v = cx.get_named(v, "month")?;
-    let m_num = if month_v.is_undefined() { None } else { Some(to_pos_int_trunc(cx, month_v)?) };
-    let mc_v = cx.get_named(v, "monthCode")?;
-    let m_code = if mc_v.is_undefined() { None } else { Some(parse_month_code_prop(cx, mc_v)?) };
-    let ns_v = cx.get_named(v, "nanosecond")?;
-    let ns = if ns_v.is_undefined() { 0 } else { to_int_trunc(cx, ns_v)? };
-    let sec_v = cx.get_named(v, "second")?;
-    let sec = if sec_v.is_undefined() { 0 } else { to_int_trunc(cx, sec_v)? };
-    let year_v = cx.get_named(v, "year")?;
-    let year = if year_v.is_undefined() { None } else { Some(to_int_trunc(cx, year_v)?) };
-    let opts = get_options_obj(cx, opts_v)?;
-    let overflow = get_overflow_option(cx, opts)?;
-    let date = cal_date_from_fields(cal, year, era.as_deref(), era_year, m_num, m_code.as_deref(), day, overflow)
-        .map_err(|e| cal_field_err(cx, e))?;
-    let time = regulate_iso_time(h, min, sec, ms, us, ns, overflow).map_err(|e| cx.vm.range_error(e))?;
+    let (cal, fields) = FieldSet::PlainDateTime.from_bag(cx, v)?;
+    let overflow = overflow_from_options(cx, opts_v)?;
+    let date = fields.date.resolve(cal, overflow).map_err(|e| cal_field_err(cx, e))?;
+    let time = fields.time(cx, IsoTime::default(), overflow)?;
     let dt = IsoDateTime { date, time };
     if !iso_dt_within_limits(dt) {
         return Err(cx.vm.range_error("PlainDateTime out of range"));
@@ -93,10 +47,7 @@ pub(crate) fn to_temporal_dt(cx: &mut JsContext<'_>, v: JsValue, opts_v: JsValue
 }
 
 fn ctor(cx: &mut JsContext<'_>, _: JsValue, args: &[JsValue]) -> JsResult<JsValue> {
-    let nt = cx.vm.native_new_target;
-    if nt.is_undefined() {
-        return Err(cx.vm.type_error("Temporal.PlainDateTime requires 'new'"));
-    }
+    let nt = TemporalKind::PlainDateTime.new_target(cx)?;
     let y = to_int_trunc(cx, arg(args, 0))?;
     let mo = to_int_trunc(cx, arg(args, 1))?;
     let d = to_int_trunc(cx, arg(args, 2))?;
@@ -115,22 +66,18 @@ fn ctor(cx: &mut JsContext<'_>, _: JsValue, args: &[JsValue]) -> JsResult<JsValu
     if !iso_dt_within_limits(dt) {
         return Err(cx.vm.range_error("PlainDateTime out of range"));
     }
-    alloc_temporal(cx, PROTO_PLAIN_DATE_TIME, nt, TemporalObj::PlainDateTime { dt, cal })
+    TemporalObj::PlainDateTime { dt, cal }.construct(cx, nt)
 }
 
 fn from(cx: &mut JsContext<'_>, _: JsValue, args: &[JsValue]) -> JsResult<JsValue> {
     let (dt, cal) = to_temporal_dt(cx, arg(args, 0), arg(args, 1))?;
-    Ok(alloc_temporal_default(cx.vm, PROTO_PLAIN_DATE_TIME, TemporalObj::PlainDateTime { dt, cal }))
+    Ok(TemporalObj::PlainDateTime { dt, cal }.alloc(cx.vm))
 }
 
 fn compare(cx: &mut JsContext<'_>, _: JsValue, args: &[JsValue]) -> JsResult<JsValue> {
     let (a, _) = to_temporal_dt(cx, arg(args, 0), JsValue::UNDEFINED)?;
     let (b, _) = to_temporal_dt(cx, arg(args, 1), JsValue::UNDEFINED)?;
-    Ok(JsValue::from_i32(match a.cmp(&b) {
-        std::cmp::Ordering::Less => -1,
-        std::cmp::Ordering::Equal => 0,
-        std::cmp::Ordering::Greater => 1,
-    }))
+    Ok(JsValue::from_i32(a.cmp(&b) as i32))
 }
 
 fn add_sub(cx: &mut JsContext<'_>, this: JsValue, args: &[JsValue], negate: bool) -> JsResult<JsValue> {
@@ -139,103 +86,23 @@ fn add_sub(cx: &mut JsContext<'_>, this: JsValue, args: &[JsValue], negate: bool
     if negate {
         dur = dur.negated();
     }
-    let opts = get_options_obj(cx, arg(args, 1))?;
-    let overflow = get_overflow_option(cx, opts)?;
+    let overflow = overflow_from_options(cx, arg(args, 1))?;
     let out = add_cal_date_time(cal, dt, dur, overflow).map_err(|e| cx.vm.range_error(e))?;
-    Ok(alloc_temporal_default(cx.vm, PROTO_PLAIN_DATE_TIME, TemporalObj::PlainDateTime { dt: out, cal }))
+    Ok(TemporalObj::PlainDateTime { dt: out, cal }.alloc(cx.vm))
 }
 
 fn with_m(cx: &mut JsContext<'_>, this: JsValue, args: &[JsValue]) -> JsResult<JsValue> {
     let (dt, cal) = require_dt(cx, this)?;
-    let bag = arg(args, 0);
-    if !bag.is_object() {
-        return Err(cx.vm.type_error("PlainDateTime.prototype.with requires an object"));
-    }
-    reject_temporal_like_object(cx, bag)?;
-    // Alphabetical read order: day, [era, eraYear], hour, microsecond, millisecond, minute, month, monthCode, nanosecond, second, year
-    let day_v = cx.get_named(bag, "day")?;
-    let day = if day_v.is_undefined() { None } else { Some(to_pos_int_trunc(cx, day_v)?) };
-    let (era, era_year) = if cal.has_eras() {
-        let era_v = cx.get_named(bag, "era")?;
-        let e = if era_v.is_undefined() { None } else { Some(to_era_prop(cx, era_v)?) };
-        let ey_v = cx.get_named(bag, "eraYear")?;
-        let ey = if ey_v.is_undefined() { None } else { Some(to_int_trunc(cx, ey_v)?) };
-        (e, ey)
-    } else {
-        (None, None)
-    };
-    let h_v = cx.get_named(bag, "hour")?;
-    let h = if h_v.is_undefined() { None } else { Some(to_int_trunc(cx, h_v)?) };
-    let us_v = cx.get_named(bag, "microsecond")?;
-    let us = if us_v.is_undefined() { None } else { Some(to_int_trunc(cx, us_v)?) };
-    let ms_v = cx.get_named(bag, "millisecond")?;
-    let ms = if ms_v.is_undefined() { None } else { Some(to_int_trunc(cx, ms_v)?) };
-    let min_v = cx.get_named(bag, "minute")?;
-    let min = if min_v.is_undefined() { None } else { Some(to_int_trunc(cx, min_v)?) };
-    let month_v = cx.get_named(bag, "month")?;
-    let m_num = if month_v.is_undefined() { None } else { Some(to_pos_int_trunc(cx, month_v)?) };
-    let mc_v = cx.get_named(bag, "monthCode")?;
-    let m_code = if mc_v.is_undefined() { None } else { Some(parse_month_code_prop(cx, mc_v)?) };
-    let ns_v = cx.get_named(bag, "nanosecond")?;
-    let ns = if ns_v.is_undefined() { None } else { Some(to_int_trunc(cx, ns_v)?) };
-    let sec_v = cx.get_named(bag, "second")?;
-    let sec = if sec_v.is_undefined() { None } else { Some(to_int_trunc(cx, sec_v)?) };
-    let year_v = cx.get_named(bag, "year")?;
-    let year = if year_v.is_undefined() { None } else { Some(to_int_trunc(cx, year_v)?) };
-    if day.is_none()
-        && era.is_none()
-        && era_year.is_none()
-        && h.is_none()
-        && us.is_none()
-        && ms.is_none()
-        && min.is_none()
-        && m_num.is_none()
-        && m_code.is_none()
-        && ns.is_none()
-        && sec.is_none()
-        && year.is_none()
-    {
-        return Err(cx.vm.type_error("PlainDateTime.prototype.with requires at least one field"));
-    }
-    let opts = get_options_obj(cx, arg(args, 1))?;
-    let overflow = get_overflow_option(cx, opts)?;
-    let cur = iso_to_cal(cal, dt.date);
-    let (eff_y, eff_era, eff_ey) = if year.is_some() || era.is_some() || era_year.is_some() {
-        (year, era, era_year)
-    } else {
-        (Some(cur.year as i64), None, None)
-    };
-    let (eff_m, eff_mc) = if m_num.is_some() || m_code.is_some() {
-        (m_num, m_code)
-    } else {
-        (None, Some(cur.month_code()))
-    };
-    let date = cal_date_from_fields(
-        cal,
-        eff_y,
-        eff_era.as_deref(),
-        eff_ey,
-        eff_m,
-        eff_mc.as_deref(),
-        Some(day.unwrap_or(cur.day as i64)),
-        overflow,
-    )
-    .map_err(|e| cal_field_err(cx, e))?;
-    let time = regulate_iso_time(
-        h.unwrap_or(dt.time.hour as i64),
-        min.unwrap_or(dt.time.minute as i64),
-        sec.unwrap_or(dt.time.second as i64),
-        ms.unwrap_or(dt.time.ms as i64),
-        us.unwrap_or(dt.time.us as i64),
-        ns.unwrap_or(dt.time.ns as i64),
-        overflow,
-    )
-    .map_err(|e| cx.vm.range_error(e))?;
+    let mut fields = FieldSet::PlainDateTime.partial(cx, arg(args, 0), cal)?;
+    let overflow = overflow_from_options(cx, arg(args, 1))?;
+    fields.date.merge(iso_to_cal(cal, dt.date));
+    let date = fields.date.resolve(cal, overflow).map_err(|e| cal_field_err(cx, e))?;
+    let time = fields.time(cx, dt.time, overflow)?;
     let out = IsoDateTime { date, time };
     if !iso_dt_within_limits(out) {
         return Err(cx.vm.range_error("PlainDateTime out of range"));
     }
-    Ok(alloc_temporal_default(cx.vm, PROTO_PLAIN_DATE_TIME, TemporalObj::PlainDateTime { dt: out, cal }))
+    Ok(TemporalObj::PlainDateTime { dt: out, cal }.alloc(cx.vm))
 }
 
 fn with_plain_time(cx: &mut JsContext<'_>, this: JsValue, args: &[JsValue]) -> JsResult<JsValue> {
@@ -250,13 +117,13 @@ fn with_plain_time(cx: &mut JsContext<'_>, this: JsValue, args: &[JsValue]) -> J
     if !iso_dt_within_limits(out) {
         return Err(cx.vm.range_error("PlainDateTime out of range"));
     }
-    Ok(alloc_temporal_default(cx.vm, PROTO_PLAIN_DATE_TIME, TemporalObj::PlainDateTime { dt: out, cal }))
+    Ok(TemporalObj::PlainDateTime { dt: out, cal }.alloc(cx.vm))
 }
 
 fn with_calendar(cx: &mut JsContext<'_>, this: JsValue, args: &[JsValue]) -> JsResult<JsValue> {
     let (dt, _) = require_dt(cx, this)?;
     let cal = to_calendar_id(cx, arg(args, 0))?;
-    Ok(alloc_temporal_default(cx.vm, PROTO_PLAIN_DATE_TIME, TemporalObj::PlainDateTime { dt, cal }))
+    Ok(TemporalObj::PlainDateTime { dt, cal }.alloc(cx.vm))
 }
 
 fn diff(cx: &mut JsContext<'_>, this: JsValue, args: &[JsValue], is_since: bool) -> JsResult<JsValue> {
@@ -272,39 +139,14 @@ fn diff(cx: &mut JsContext<'_>, this: JsValue, args: &[JsValue], is_since: bool)
     if is_since {
         dur = dur.negated();
     }
-    Ok(alloc_temporal_default(cx.vm, PROTO_DURATION, TemporalObj::Duration(dur)))
+    Ok(TemporalObj::Duration(dur).alloc(cx.vm))
 }
 
 fn round(cx: &mut JsContext<'_>, this: JsValue, args: &[JsValue]) -> JsResult<JsValue> {
     let (dt, cal) = require_dt(cx, this)?;
-    let arg0 = arg(args, 0);
-    let (opts, direct_u) = if arg0.is_string() {
-        (None, Some(arg0))
-    } else if arg0.is_object() {
-        (Some(arg0), None)
-    } else {
-        return Err(cx.vm.type_error("PlainDateTime.prototype.round requires a unit or options object"));
-    };
-    let inc = get_rounding_increment_option(cx, opts)?;
-    let mode = get_rounding_mode_option(cx, opts, RoundingMode::HalfExpand)?;
-    let su = if let Some(uv) = direct_u {
-        let s = cx.to_string(uv)?;
-        Unit::parse(&s).ok_or_else(|| cx.vm.range_error("Invalid smallestUnit"))?
-    } else {
-        get_unit_option(cx, opts, "smallestUnit", UnitGroup::DateTime, false, true)?.unwrap()
-    };
-    if su.is_calendar() {
-        return Err(cx.vm.range_error("Invalid smallestUnit for PlainDateTime.round"));
-    }
-    if su == Unit::Day {
-        if inc != 1 {
-            return Err(cx.vm.range_error("roundingIncrement must be 1 for day"));
-        }
-    } else {
-        validate_rounding_increment(cx, inc, su.max_time_increment().unwrap() as u64, false)?;
-    }
+    let (su, inc, mode) = RoundTarget::PlainDateTime.settings(cx, arg(args, 0))?;
     let out = round_date_time(dt, su, inc as i128, mode).map_err(|e| cx.vm.range_error(e))?;
-    Ok(alloc_temporal_default(cx.vm, PROTO_PLAIN_DATE_TIME, TemporalObj::PlainDateTime { dt: out, cal }))
+    Ok(TemporalObj::PlainDateTime { dt: out, cal }.alloc(cx.vm))
 }
 
 fn equals(cx: &mut JsContext<'_>, this: JsValue, args: &[JsValue]) -> JsResult<JsValue> {
@@ -324,14 +166,14 @@ fn to_zoned_dt(cx: &mut JsContext<'_>, this: JsValue, args: &[JsValue]) -> JsRes
     if !instant_within_limits(epoch_ns) {
         return Err(cx.vm.range_error("ZonedDateTime out of range"));
     }
-    Ok(alloc_temporal_default(cx.vm, PROTO_ZONED_DATE_TIME, TemporalObj::ZonedDateTime { epoch_ns, tz, cal }))
+    Ok(TemporalObj::ZonedDateTime { epoch_ns, tz, cal }.alloc(cx.vm))
 }
 
 fn to_string_m(cx: &mut JsContext<'_>, this: JsValue, args: &[JsValue]) -> JsResult<JsValue> {
     let (dt, cal) = require_dt(cx, this)?;
     let opts = get_options_obj(cx, arg(args, 0))?;
     let show_cal = get_show_calendar_option(cx, opts)?;
-    let (prec, _, mode) = to_string_precision(cx, opts, true)?;
+    let (prec, mode) = to_string_precision(cx, opts, true)?;
     let out = match precision_round_inc_ns(prec) {
         Some(inc) => {
             let (days, time) = round_time(dt.time, Unit::Nanosecond, inc, mode);
@@ -365,14 +207,11 @@ fn to_json(cx: &mut JsContext<'_>, this: JsValue, _: &[JsValue]) -> JsResult<JsV
 }
 
 pub(super) fn install(vm: &mut Vm, ns: ObjId) {
-    define_temporal_type(
+    TemporalKind::PlainDateTime.define(
         vm,
         ns,
-        PROTO_PLAIN_DATE_TIME,
-        "PlainDateTime",
         3,
         ctor,
-        "Temporal.PlainDateTime",
         &[("from", 1, from), ("compare", 2, compare)],
         &[
             ("add", 1, |cx, t, a| add_sub(cx, t, a, false)),
@@ -386,18 +225,15 @@ pub(super) fn install(vm: &mut Vm, ns: ObjId) {
             ("equals", 1, equals),
             ("toPlainDate", 0, |cx, t, _| {
                 let (dt, cal) = require_dt(cx, t)?;
-                Ok(alloc_temporal_default(cx.vm, PROTO_PLAIN_DATE, TemporalObj::PlainDate { date: dt.date, cal }))
+                Ok(TemporalObj::PlainDate { date: dt.date, cal }.alloc(cx.vm))
             }),
             ("toPlainTime", 0, |cx, t, _| {
                 let (dt, _) = require_dt(cx, t)?;
-                Ok(alloc_temporal_default(cx.vm, PROTO_PLAIN_TIME, TemporalObj::PlainTime(dt.time)))
+                Ok(TemporalObj::PlainTime(dt.time).alloc(cx.vm))
             }),
             ("toZonedDateTime", 1, to_zoned_dt),
             ("toString", 0, to_string_m),
-            ("toLocaleString", 0, |cx, t, args| {
-                let (dt, cal) = require_dt(cx, t)?;
-                crate::builtins::intl::datetime::temporal_to_locale_string(cx, &TemporalObj::PlainDateTime { dt, cal }, args)
-            }),
+            ("toLocaleString", 0, |cx, t, args| TemporalKind::PlainDateTime.to_locale_string(cx, t, args)),
             ("toJSON", 0, to_json),
             ("valueOf", 0, value_of_throw),
         ],

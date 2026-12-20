@@ -5,9 +5,9 @@
 //! every descendant that changes none of it, a per-element [`BoxStyle`] and
 //! the element's custom properties.
 
-use crate::layout_props::{AspectRatio, BackgroundClip, BorderCollapse, GridArea, GridAutoFlow, GridLine, JustifyItems, JustifySelf, ObjectFit, ObjectPosition, TableLayout, TrackEntry, TrackSize};
-use crate::transform::{TransformOp, TransformOrigin};
+use crate::layout_props::{BackgroundClip, BorderCollapse};
 pub use crate::bg_parse::{BackgroundImage, BackgroundPosition, BackgroundRepeat, BackgroundSize, BgPicture, RepeatAxis};
+pub use crate::mask_border::{BorderImage, Side as BorderImageSide};
 pub use crate::container::ContainerType;
 pub use crate::counters::ContentItem;
 pub use crate::effects::{ClipPath, Filter, ShapeRadius};
@@ -15,7 +15,9 @@ pub use crate::mask::{MaskComposite, MaskMode, MaskStyle};
 pub use crate::gradient::{Gradient, GradientShape, GradientStopSpec, LinearCorner, RadialExtent};
 pub use crate::text_props::{Hyphens, LineClamp, TabSize, TextShadow, TextWrap, MAX_TAB_STOP, MAX_TEXT_SHADOWS};
 use crate::values::{LengthOrAuto, LengthPercentage};
-use makepad_web_types::{BlendMode, BorderStyle, Color, DecorationStyle, EdgeSizes, FontSpec};
+use makepad_web_types::text::FontFamilies;
+use makepad_web_types::{BlendMode, Color, EdgeSizes, FontSpec};
+pub use crate::style_groups::{EffectsGroup, GridGroup, MiscGroup, PaintGroup, PosGroup, SizeLimits};
 use std::sync::Arc;
 
 pub use crate::prop_id::*;
@@ -38,7 +40,7 @@ impl Default for ViewportCtx {
 
 pub use crate::custom_props::CustomProperties;
 
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, Default)]
 pub struct ComputedStyle {
     pub inherited: Arc<InheritedStyle>,
     pub box_style: BoxStyle,
@@ -49,11 +51,14 @@ impl ComputedStyle {
     /// The style of an anonymous box inside an element with this style:
     /// inherited properties carried over, everything else initial, `display: block`.
     pub fn anonymous_block(&self) -> ComputedStyle {
-        ComputedStyle {
-            inherited: self.inherited.clone(),
-            box_style: BoxStyle { display: Display::Block, ..BoxStyle::default() },
-            custom_properties: self.custom_properties.clone(),
+        let mut box_style = BoxStyle { display: Display::Block, ..BoxStyle::default() };
+        // A bidi override or `plaintext` governs the text, whichever box holds it
+        // (CSS Writing Modes 4 §2.4.2).
+        let bidi = self.box_style.ext.as_deref().and_then(|e| e.extra(crate::PropId::UnicodeBidi));
+        if let Some(bidi @ ("bidi-override" | "isolate-override" | "plaintext")) = bidi {
+            box_style.ext.get_or_insert_with(Default::default).set_extra(crate::PropId::UnicodeBidi, Some(bidi.to_owned()));
         }
+        ComputedStyle { inherited: self.inherited.clone(), box_style, custom_properties: self.custom_properties.clone() }
     }
 
     pub fn has_transform(&self) -> bool {
@@ -392,6 +397,15 @@ pub enum PointerEvents {
     #[default]
     Auto,
     None,
+    VisiblePainted,
+    VisibleFill,
+    VisibleStroke,
+    Visible,
+    Painted,
+    Fill,
+    Stroke,
+    All,
+    BoundingBox,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -404,6 +418,21 @@ pub enum Cursor {
     Move,
     Crosshair,
     NotAllowed,
+}
+
+impl Cursor {
+    /// The cursor drawn for a `cursor` keyword.
+    pub fn for_keyword(kw: &str) -> Self {
+        match kw {
+            "auto" => Cursor::Auto,
+            "pointer" => Cursor::Pointer,
+            "text" | "vertical-text" => Cursor::Text,
+            "move" | "grab" | "grabbing" | "all-scroll" => Cursor::Move,
+            "crosshair" => Cursor::Crosshair,
+            "not-allowed" | "no-drop" => Cursor::NotAllowed,
+            _ => Cursor::Default,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -422,6 +451,10 @@ pub enum ListStyleType {
     Armenian,
     Georgian,
     None,
+    DisclosureOpen,
+    DisclosureClosed,
+    /// A string, anonymous or named marker, by its owning engine’s handle.
+    Custom(u64),
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -446,11 +479,35 @@ pub struct TextDecorationLine {
     pub underline: bool,
     pub overline: bool,
     pub line_through: bool,
+    /// Kept for serialization; nothing is drawn for it.
+    pub blink: bool,
+    /// `spelling-error` or `grammar-error`: drawn only over the errors the UA marks.
+    pub error: Option<DecorationError>,
+}
+
+/// The UA-styled error decorations of `text-decoration-line`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DecorationError {
+    Spelling,
+    Grammar,
 }
 
 impl TextDecorationLine {
+    /// True when no line is drawn.
     pub fn is_none(self) -> bool {
         !self.underline && !self.overline && !self.line_through
+    }
+
+    /// The value in canonical order (`underline overline line-through blink`).
+    pub fn css(self) -> String {
+        let names: Vec<&str> = [(self.underline, "underline"), (self.overline, "overline"), (self.line_through, "line-through"), (self.blink, "blink")]
+            .into_iter().filter(|(on, _)| *on).map(|(_, n)| n).collect();
+        match self.error {
+            Some(DecorationError::Spelling) => "spelling-error".into(),
+            Some(DecorationError::Grammar) => "grammar-error".into(),
+            None if names.is_empty() => "none".into(),
+            None => names.join(" "),
+        }
     }
 }
 
@@ -479,7 +536,8 @@ pub enum Content {
 #[derive(Clone, Debug, PartialEq)]
 pub struct InheritedStyle {
     pub color: Color,
-    pub font_family: Vec<String>,
+    /// Shared with every [`FontSpec`] built from this style.
+    pub font_family: FontFamilies,
     /// In pixels.
     pub font_size: f32,
     /// 100..=900.
@@ -542,13 +600,18 @@ impl InheritedStyle {
     /// The font text of this element is measured and drawn with.
     pub fn font(&self) -> FontSpec {
         FontSpec {
-            families: self.font_family.clone(),
-            size_px: self.font_size,
+            families: Arc::clone(&self.font_family),
+            size_px: self.used_font_size(),
             weight: self.font_weight,
             italic: self.font_italic,
             letter_spacing: self.letter_spacing,
             word_spacing: self.word_spacing,
         }
+    }
+
+    /// The size the font is measured and drawn at (`font-size-adjust`, CSS Fonts 5 §2).
+    pub fn used_font_size(&self) -> f32 {
+        self.font_size * self.ext.as_ref().and_then(|e| e.size_scale).unwrap_or(1.0)
     }
 
     /// The used line height; `normal` is the font's own, given by the caller.
@@ -562,112 +625,23 @@ impl InheritedStyle {
 }
 
 /// Properties that do not inherit.
-#[derive(Clone, Debug, PartialEq)]
+///
+/// The box model and the flow scalars layout reads for every box sit inline;
+/// the rest sit in six shared reset groups ([`crate::style_groups`]) read
+/// through `bs.paint.x` and written through `bs.paint_mut().x`.
+#[derive(Clone, Debug)]
 pub struct BoxStyle {
+    /// A matched declaration can change with the viewport, including
+    /// lengths introduced by substituting a custom property.
+    pub reads_viewport: bool,
     pub inherits_color: bool,
     pub inherits_font_size: bool,
-    pub anim: Option<Box<crate::anim::AnimProps>>,
-    pub grid_template_columns: Vec<TrackEntry>,
-    pub grid_template_rows: Vec<TrackEntry>,
-    pub grid_auto_columns: Vec<TrackSize>,
-    pub grid_auto_rows: Vec<TrackSize>,
-    pub grid_auto_flow: GridAutoFlow,
-    pub grid_column_start: GridLine,
-    pub grid_column_end: GridLine,
-    pub grid_row_start: GridLine,
-    pub grid_row_end: GridLine,
-    pub justify_items: JustifyItems,
-    pub justify_self: JustifySelf,
-    pub table_layout: TableLayout,
-    pub transform: Vec<TransformOp>,
-    pub transform_origin: TransformOrigin,
-    /// `translate`: x, y and z; `None` is `none`.
-    pub translate: Option<(LengthPercentage, LengthPercentage, f32)>,
-    /// `rotate`: the axis and the angle in radians.
-    pub rotate: Option<([f32; 3], f32)>,
-    pub scale: Option<[f32; 3]>,
-    /// `backface-visibility: hidden`.
-    pub backface_hidden: bool,
-    /// The properties `will-change` names, lowercased; empty for `auto`.
-    pub will_change: Vec<String>,
-    /// `-webkit-line-clamp`; `None` is `none`. [`BoxStyle::clamp_lines`] says whether it applies.
-    pub line_clamp: Option<u32>,
-    /// `line-clamp`, the standard property.
-    pub std_line_clamp: Option<crate::text_props::LineClamp>,
-    /// `-webkit-box-orient: vertical`.
-    pub box_orient_vertical: bool,
-    /// `display` was given as `-webkit-box` or `-webkit-inline-box`.
-    pub legacy_box: bool,
-    /// `appearance: none`.
-    pub appearance_none: bool,
-    /// An author declaration won `background-color`, `background-image` or a border width, style
-    /// or colour. Such a button, text field or select loses its native look (CSS UI 4 §7.2).
-    pub author_face: bool,
-    /// The mask properties; `None` when all are initial. [`BoxStyle::mask`] reads it.
-    pub mask: Option<Arc<MaskStyle>>,
-    pub mix_blend_mode: BlendMode,
     pub display: Display,
     pub position: Position,
     pub float: Float,
     pub clear: Clear,
-    pub box_sizing: BoxSizing,
-    pub width: LengthOrAuto,
-    pub height: LengthOrAuto,
-    pub min_width: LengthOrAuto,
-    pub min_height: LengthOrAuto,
-    /// `Auto` is `none`.
-    pub max_width: LengthOrAuto,
-    /// `Auto` is `none`.
-    pub max_height: LengthOrAuto,
-    pub margin: Edges<LengthOrAuto>,
-    pub padding: Edges<LengthPercentage>,
-    /// Used border widths: zero on a side whose style is `none` or `hidden`.
-    pub border_width: EdgeSizes,
-    /// Absolute lengths inherited even from undrawn borders.
-    pub border_width_computed: EdgeSizes,
-    /// Top, right, bottom, left.
-    pub border_style: [BorderStyle; 4],
-    /// Top, right, bottom, left; `currentcolor` is resolved.
-    pub border_color: [Color; 4],
-    /// Bit per side whose computed color is the currentcolor keyword.
-    pub border_color_current: u8,
-    /// Top-left, top-right, bottom-right, bottom-left.
-    pub border_radius: [LengthPercentage; 4],
-    /// `top`, `right`, `bottom`, `left`.
-    pub inset: Edges<LengthOrAuto>,
-    /// `None` is `auto`.
-    pub z_index: Option<i32>,
-    pub opacity: f32,
     pub overflow_x: Overflow,
     pub overflow_y: Overflow,
-    pub background_color: Color,
-    /// One entry per layer, top layer first; empty is a single `none`.
-    pub background_images: Vec<BackgroundImage>,
-    /// Used pictures by layer, populated on layout's copy of the computed style.
-    pub background_pictures: Vec<Option<BgPicture>>,
-    /// The per-layer lists below repeat cyclically over the layers.
-    pub background_sizes: Vec<BackgroundSize>,
-    pub background_positions: Vec<BackgroundPosition>,
-    pub background_repeats: Vec<BackgroundRepeat>,
-    pub background_origins: Vec<BackgroundClip>,
-    pub background_clips: Vec<BackgroundClip>,
-    pub object_fit: ObjectFit,
-    pub object_position: ObjectPosition,
-    pub text_overflow: TextOverflow,
-    pub isolation: Isolation,
-    /// Used width: zero when `outline-style` is `none`.
-    pub outline_width: f32,
-    /// Absolute length inherited even when the outline is undrawn.
-    pub outline_width_computed: f32,
-    pub outline_style: BorderStyle,
-    /// `outline-style: auto`, the UA's own focus look: a solid ring in `outline_style`, except
-    /// on a form control drawn with its native face, which shows focus in that face.
-    pub outline_auto: bool,
-    /// `currentcolor` is resolved.
-    pub outline_color: Color,
-    /// May be negative.
-    pub outline_offset: f32,
-    pub box_shadow: Vec<BoxShadow>,
     pub flex_direction: FlexDirection,
     pub flex_wrap: FlexWrap,
     pub justify_content: JustifyContent,
@@ -676,47 +650,23 @@ pub struct BoxStyle {
     pub align_items: AlignItems,
     pub align_self: AlignSelf,
     pub align_content: AlignContent,
-    pub flex_grow: f32,
-    pub flex_shrink: f32,
-    pub flex_basis: LengthOrAuto,
-    pub order: i32,
-    pub row_gap: LengthPercentage,
-    pub column_gap: LengthPercentage,
-    /// Whether the zero length represents the normal gap.
-    pub row_gap_normal: bool,
-    pub column_gap_normal: bool,
-    pub vertical_align: VerticalAlign,
-    pub text_decoration_line: TextDecorationLine,
-    /// `None` is `currentcolor`.
-    pub text_decoration_color: Option<Color>,
-    pub content: Content,
-    pub aspect_ratio: AspectRatio,
     /// True on a flex or grid container: its children are blockified.
     pub blockify_children: bool,
-    /// True when an out-of-flow or floated box had an inline-level specified `display`
-    /// before blockification (CSS 2.1 §10.3.7 / §10.6.4 static position).
-    pub orig_display_inline: bool,
-    pub grid_template_areas: Vec<GridArea>,
-    pub clip_path: ClipPath,
-    /// CSS 2 `clip: rect(top, right, bottom, left)`: offsets from the top left of the border
-    /// box, `None` for `auto`. It clips an absolutely positioned box only.
-    pub clip: Option<[Option<f32>; 4]>,
-    /// Empty is `none`.
-    pub filter: Vec<Filter>,
-    pub backdrop_filter: Vec<Filter>,
-    pub container_type: ContainerType,
-    pub container_names: Vec<String>,
-    /// `(counter name, value)` pairs, in declaration order.
-    pub counter_reset: Vec<(String, i32)>,
-    pub counter_increment: Vec<(String, i32)>,
-    pub counter_set: Vec<(String, i32)>,
-    pub text_decoration_style: DecorationStyle,
-    /// `None` is `auto`; a percentage is of the font size.
-    pub text_decoration_thickness: Option<LengthPercentage>,
-    /// `None` is `auto`.
-    pub text_underline_offset: Option<f32>,
+    pub width: LengthOrAuto,
+    pub height: LengthOrAuto,
+    pub margin: Edges<LengthOrAuto>,
+    pub padding: Edges<LengthPercentage>,
+    /// Used border widths: zero on a side whose style is `none` or `hidden`.
+    pub border_width: EdgeSizes,
     /// The style of the element's `::first-letter`, when a rule gives it one.
     pub first_letter: Option<Arc<ComputedStyle>>,
+    pub limits: Arc<SizeLimits>,
+    pub pos: Arc<PosGroup>,
+    pub paint: Arc<PaintGroup>,
+    pub fx: Arc<EffectsGroup>,
+    pub grid: Arc<GridGroup>,
+    pub misc: Arc<MiscGroup>,
+    pub anim: Option<Arc<crate::anim::AnimProps>>,
     #[doc(hidden)]
     pub ext: Option<Box<crate::style_ext::StyleExt>>,
 }
@@ -724,17 +674,17 @@ pub struct BoxStyle {
 impl BoxStyle {
     #[inline]
     pub fn row_gap_is_normal(&self) -> bool {
-        self.row_gap_normal && self.row_gap == LengthPercentage::ZERO
+        self.limits.row_gap_normal && self.limits.row_gap == LengthPercentage::ZERO
     }
 
     #[inline]
     pub fn column_gap_is_normal(&self) -> bool {
-        self.column_gap_normal && self.column_gap == LengthPercentage::ZERO
+        self.limits.column_gap_normal && self.limits.column_gap == LengthPercentage::ZERO
     }
 
     /// The CSS 2 `clip` rectangle when it applies: on an absolutely positioned box.
     pub fn legacy_clip(&self) -> Option<[Option<f32>; 4]> {
-        self.clip.filter(|_| matches!(self.position, Position::Absolute | Position::Fixed))
+        self.fx.clip.filter(|_| matches!(self.position, Position::Absolute | Position::Fixed))
     }
 
     /// True when content is clipped to the padding box.
@@ -754,16 +704,33 @@ impl BoxStyle {
     /// `perspective` or `transform-style: preserve-3d` (Transforms 2 §4-5),
     /// or layout or paint containment (Containment 2 §3.2-3.3).
     pub fn establishes_abs_cb(&self) -> bool {
-        self.has_transform() || !self.filter.is_empty() || !self.backdrop_filter.is_empty() || self.will_change(true)
+        self.establishes_root_cb() || !self.fx.filter.is_empty() || !self.fx.backdrop_filter.is_empty()
+            || self.will_change_filter()
+    }
+
+    /// The document root is exempt from the filter containing-block rule.
+    pub fn establishes_root_cb(&self) -> bool {
+        self.has_transform() || self.will_change_fixed_cb_without_filter()
             || self.has_perspective() || self.transform_style_preserve_3d()
             || self.has_paint_containment() || self.has_layout_containment()
     }
 
-    /// True when the box is a query container (Containment 3 §3.1). Such a
-    /// box is an independent formatting context whose intrinsic inline size
-    /// (and, for `size`, block size) is computed as if it were empty.
+    /// True when the box is a query container (Containment 3 §3.1).
     pub fn is_query_container(&self) -> bool {
-        self.container_type != ContainerType::Normal
+        self.is_size_container() || self.fx.scroll_state_container || self.fx.anchored_container
+    }
+
+    /// Whether a style pass lists the box among the query containers: a query container, or,
+    /// while a sheet asks for containers by name alone (`named`), a box with a `container-name`.
+    pub fn holds_query_container(&self, named: bool) -> bool {
+        self.display != Display::None && (self.is_query_container() || named && !self.fx.container_names.is_empty())
+    }
+
+    /// True for `size` and `inline-size` containers: an independent formatting
+    /// context whose intrinsic inline size (and, for `size`, block size) is
+    /// computed as if it were empty. `scroll-state` alone contains nothing.
+    pub fn is_size_container(&self) -> bool {
+        self.fx.container_type != ContainerType::Normal
     }
 
     /// True when overflow makes a scroll container (and so a BFC):
@@ -774,14 +741,21 @@ impl BoxStyle {
     }
 
     pub fn has_background_image(&self) -> bool {
-        self.background_images.iter().any(|img| !matches!(img, BackgroundImage::None))
+        self.paint.background_images.iter().any(|img| !matches!(img, BackgroundImage::None))
+    }
+
+    /// Keep a stacking context through identity samples without changing
+    /// the computed value of either opacity or will-change.
+    pub fn opacity_stacks(&self) -> bool {
+        self.fx.opacity < 1. || self.fx.animated_opacity && self.display != Display::Inline
     }
 
     /// The background clip of the bottom layer, which also clips the colour
     /// (Backgrounds 3 §3.10).
     pub fn background_clip(&self) -> BackgroundClip {
-        let n = self.background_images.len().max(1);
-        self.background_clips.get((n - 1) % self.background_clips.len().max(1)).copied().unwrap_or_default()
+        let paint = &*self.paint;
+        let n = paint.background_images.len().max(1);
+        paint.background_clips.get((n - 1) % paint.background_clips.len().max(1)).copied().unwrap_or_default()
     }
 
     pub fn has_border(&self) -> bool {
@@ -795,20 +769,21 @@ impl BoxStyle {
 /// both.
 pub fn forms_stacking_context(style: &ComputedStyle, is_inline: bool, parent_is_flex_or_grid: bool) -> bool {
     if is_inline {
-        return false;
+        return style.box_style.will_change_inline_context();
     }
     let bs = &style.box_style;
     style.has_transform()
         || bs.will_change(false)
-        || bs.opacity < 1.0
-        || bs.isolation == Isolation::Isolate
-        || bs.clip_path != ClipPath::None
-        || !bs.filter.is_empty()
-        || !bs.backdrop_filter.is_empty()
+        || bs.opacity_stacks()
+        || bs.fx.isolation == Isolation::Isolate
+        || bs.fx.clip_path != ClipPath::None
+        || !bs.fx.filter.is_empty()
+        || !bs.fx.backdrop_filter.is_empty()
         || bs.mask().is_some()
-        || bs.mix_blend_mode != BlendMode::Normal
+        || bs.fx.mix_blend_mode != BlendMode::Normal
         || matches!(bs.position, Position::Fixed | Position::Sticky)
-        || (bs.z_index.is_some() && (bs.position != Position::Static || parent_is_flex_or_grid))
+        || ((bs.position != Position::Static || parent_is_flex_or_grid)
+            && (bs.pos.z_index.is_some() || bs.will_change_any(&["z-index"])))
         || bs.has_perspective()
         || bs.transform_style_preserve_3d()
         || bs.has_paint_containment()
@@ -839,5 +814,37 @@ mod tests {
             assert_eq!(both(css), (true, true), "{css}");
         }
         assert_eq!(both("contain: size"), (false, false), "size containment alone does neither");
+    }
+
+    #[test]
+    fn inherited_font_family_shares_arc_across_color_and_line_height_changes() {
+        let engine = StyleEngine::new();
+        let style = |css: &str, parent: Option<&ComputedStyle>| {
+            engine.compute_style(El("div"), parent, &parse_inline_style(css), Default::default())
+        };
+        let parent = style("font-family: Ahem, serif", None);
+        let child = style("color: red; line-height: 2", Some(&parent));
+        assert!(!Arc::ptr_eq(&parent.inherited, &child.inherited), "colour and line height copy the inherited group");
+        assert!(Arc::ptr_eq(&parent.inherited.font_family, &child.inherited.font_family), "the family list is not copied");
+        assert!(Arc::ptr_eq(&child.inherited.font().families, &parent.inherited.font_family), "a FontSpec shares it too");
+        assert_eq!(child.inherited.font().family_names().collect::<Vec<_>>(), ["Ahem", "serif"]);
+        let same = style("font-family: Ahem, serif", Some(&parent));
+        assert!(Arc::ptr_eq(&parent.inherited.font_family, &same.inherited.font_family), "an equal list keeps the parent's");
+        assert!(Arc::ptr_eq(&style("", None).inherited.font_family, &FontSpec::default().families), "the initial list is shared");
+    }
+
+    #[test]
+    fn cascade_keeps_untouched_reset_groups_shared() {
+        let engine = StyleEngine::new();
+        let style = |css: &str| engine.compute_style(El("div"), None, &parse_inline_style(css), Default::default());
+        let (a, b) = (style("color: red"), style("color: red; width: 10px; margin: 2px"));
+        let bs = &a.box_style;
+        assert!(SizeLimits::is_initial(&bs.limits) && PosGroup::is_initial(&bs.pos) && EffectsGroup::is_initial(&bs.fx)
+            && GridGroup::is_initial(&bs.grid) && MiscGroup::is_initial(&bs.misc), "a div touches no reset group");
+        assert!(Arc::ptr_eq(&bs.paint, &b.box_style.paint), "one text colour shares one paint group");
+        assert_eq!(bs.paint.border_color, [Color::rgb(255, 0, 0); 4], "currentcolor borders take the text colour");
+        assert!(PaintGroup::is_initial(&style("").box_style.paint), "black text keeps the initial group");
+        let bordered = style("color: red; border: 1px solid");
+        assert!(!Arc::ptr_eq(&bordered.box_style.paint, &bs.paint) && bordered.box_style.border_width.top == 1.0);
     }
 }

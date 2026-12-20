@@ -11,7 +11,7 @@ use crate::values::{unit_extras, unit_to_px_f64, LengthCtx};
 
 pub(crate) use crate::calc_parse_units::{
     angle_degrees_f64, parse_angle, parse_angle_ctx, parse_angle_percentage, parse_flex, parse_integer, parse_length,
-    parse_length_percentage, parse_number, parse_number_or_percentage, parse_number_with_pct_base, parse_resolution,
+    parse_length_percentage, parse_number, parse_number_or_percentage, parse_number_with_pct_base, parse_percentage, parse_resolution,
     parse_time, resolution_dppx_f64, time_seconds_f64,
 };
 
@@ -155,148 +155,178 @@ impl Expr {
     }
 }
 
-struct CalcParser<'a> {
-    t: &'a [Token],
-    pos: usize,
+/// Shared grammar for computed calculations and specified-value serialization.
+/// Each mode decides how to combine terms and which dimensions it accepts.
+pub(crate) struct MathParser<'a, M> {
+    pub(crate) t: &'a [Token],
+    pub(crate) pos: usize,
     depth: usize,
-    ctx: &'a LengthCtx,
-    allow_size: bool,
+    pub(crate) mode: M,
 }
 
-impl<'a> CalcParser<'a> {
-    fn skip_ws(&mut self) {
+pub(crate) fn math_constant(lower: &str) -> Option<f64> {
+    Some(match lower {
+        "pi" => std::f64::consts::PI,
+        "e" => std::f64::consts::E,
+        "infinity" => f64::INFINITY,
+        "-infinity" => f64::NEG_INFINITY,
+        "nan" => f64::NAN,
+        _ => return None,
+    })
+}
+
+impl<'a, M> MathParser<'a, M> {
+    pub(crate) fn new(t: &'a [Token], mode: M) -> Self {
+        Self { t, pos: 0, depth: 0, mode }
+    }
+
+    pub(crate) fn skip_ws(&mut self) {
         while let Some(Token::Whitespace) = self.t.get(self.pos) {
             self.pos += 1;
         }
     }
 
+    pub(crate) fn next_token(&mut self) -> Option<&'a Token> {
+        self.skip_ws();
+        let tok = self.t.get(self.pos)?;
+        self.pos += 1;
+        Some(tok)
+    }
+
+    /// Leave unspaced plus/minus tokens unconsumed so the enclosing grammar rejects them.
+    pub(crate) fn sum_op(&mut self) -> Option<char> {
+        self.skip_ws();
+        let Token::Delim(op @ ('+' | '-')) = self.t.get(self.pos)? else { return None };
+        if self.t.get(self.pos.checked_sub(1)?) != Some(&Token::Whitespace)
+            || self.t.get(self.pos + 1) != Some(&Token::Whitespace) {
+            return None;
+        }
+        self.pos += 1;
+        Some(*op)
+    }
+
+    pub(crate) fn product_op(&mut self) -> Option<char> {
+        self.skip_ws();
+        let Token::Delim(op @ ('*' | '/')) = self.t.get(self.pos)? else { return None };
+        self.pos += 1;
+        Some(*op)
+    }
+
+    /// Enter one function or parenthesized expression, retaining the opening
+    /// token's index for source-sensitive random() and anchor() arguments.
+    pub(crate) fn call<T>(&mut self, tok: &Token, parse: impl FnOnce(&mut Self, &str, usize) -> Option<T>) -> Option<T> {
+        if self.depth >= MAX_CALC_DEPTH { return None; }
+        let name = match tok {
+            Token::Function(s) => s.to_ascii_lowercase(),
+            Token::LeftParen => "calc".to_owned(),
+            _ => return None,
+        };
+        let open = self.pos - 1;
+        self.depth += 1;
+        self.skip_ws();
+        let result = parse(self, &name, open);
+        self.depth -= 1;
+        result
+    }
+
+    /// As in CSS Syntax, the end of input implicitly closes a function.
+    pub(crate) fn close(&mut self) -> Option<()> {
+        self.skip_ws();
+        match self.t.get(self.pos) {
+            Some(Token::RightParen) => self.pos += 1,
+            None => {}
+            _ => return None,
+        }
+        Some(())
+    }
+
+    pub(crate) fn args<T>(&mut self, mut parse: impl FnMut(&mut Self) -> Option<T>) -> Option<Vec<T>> {
+        let mut args = Vec::new();
+        loop {
+            args.push(parse(self)?);
+            self.skip_ws();
+            if self.t.get(self.pos) != Some(&Token::Comma) { break; }
+            self.pos += 1;
+        }
+        self.close()?;
+        Some(args)
+    }
+
+    /// Only a standalone "none" is a missing bound, and the middle value is required.
+    pub(crate) fn clamp<T>(&mut self, sum: impl Fn(&mut Self) -> Option<T>) -> Option<(Option<T>, T, Option<T>)> {
+        let mut args = self.args(|p| {
+            p.skip_ws();
+            if matches!(p.t.get(p.pos), Some(Token::Ident(s)) if s.eq_ignore_ascii_case("none")) {
+                let save = p.pos;
+                p.pos += 1;
+                p.skip_ws();
+                if matches!(p.t.get(p.pos), Some(Token::Comma | Token::RightParen) | None) {
+                    return Some(None);
+                }
+                p.pos = save;
+            }
+            Some(Some(sum(p)?))
+        })?;
+        if args.len() != 3 { return None; }
+        let hi = args.pop()?;
+        let mid = args.pop()??;
+        Some((args.pop()?, mid, hi))
+    }
+
+    pub(crate) fn options(&mut self, name: &str) -> Option<(RoundStrategy, bool)> {
+        let mut strategy = RoundStrategy::Nearest;
+        let mut progress_clamp = true;
+        if let Some(Token::Ident(s)) = self.t.get(self.pos) {
+            if name == "round" {
+                strategy = match s.to_ascii_lowercase().as_str() {
+                    "nearest" => RoundStrategy::Nearest,
+                    "up" => RoundStrategy::Up,
+                    "down" => RoundStrategy::Down,
+                    "to-zero" => RoundStrategy::ToZero,
+                    _ => return Some((strategy, progress_clamp)),
+                };
+                self.pos += 1;
+                if self.next_token()? != &Token::Comma { return None; }
+            } else if name == "progress" && s.eq_ignore_ascii_case("no-clamp") {
+                progress_clamp = false;
+                self.pos += 1;
+            }
+        }
+        Some((strategy, progress_clamp))
+    }
+}
+
+struct Computed<'a> {
+    ctx: &'a LengthCtx,
+    allow_size: bool,
+}
+
+impl MathParser<'_, Computed<'_>> {
     fn parse_sum(&mut self) -> Option<Expr> {
         let mut acc = self.parse_product()?;
-        loop {
-            self.skip_ws();
-            let sign = match self.t.get(self.pos) {
-                Some(Token::Delim('+')) => 1.0,
-                Some(Token::Delim('-')) => -1.0,
-                _ => break,
-            };
-            let ws = |i: usize| self.t.get(i) == Some(&Token::Whitespace);
-            if self.pos == 0 || !ws(self.pos - 1) || !ws(self.pos + 1) {
-                return None;
-            }
-            self.pos += 1;
-            let rhs = self.parse_product()?;
-            acc = acc.add(rhs, sign)?;
+        while let Some(op) = self.sum_op() {
+            acc = acc.add(self.parse_product()?, if op == '-' { -1.0 } else { 1.0 })?;
         }
         Some(acc)
     }
 
     fn parse_product(&mut self) -> Option<Expr> {
         let mut acc = self.parse_value()?;
-        loop {
-            self.skip_ws();
-            match self.t.get(self.pos) {
-                Some(Token::Delim(op @ ('*' | '/'))) => {
-                    let div = *op == '/';
-                    self.pos += 1;
-                    acc = acc.product(self.parse_value()?, div)?;
-                }
-                _ => break,
-            }
+        while let Some(op) = self.product_op() {
+            acc = acc.product(self.parse_value()?, op == '/')?;
         }
         Some(acc)
     }
 
-    fn parse_args(&mut self) -> Option<Vec<Expr>> {
-        let mut args = Vec::new();
-        loop {
-            args.push(self.parse_sum()?);
-            self.skip_ws();
-            match self.t.get(self.pos) {
-                Some(Token::Comma) => self.pos += 1,
-                None => return Some(args),
-                Some(Token::RightParen) => {
-                    self.pos += 1;
-                    return Some(args);
-                }
-                _ => return None,
-            }
-        }
-    }
-
-    fn parse_calc_mix_args(&mut self) -> Option<Vec<(Expr, Option<f64>)>> {
-        let mut items = Vec::new();
-        loop {
-            let val = self.parse_sum()?;
-            self.skip_ws();
-            let weight = match self.t.get(self.pos) {
-                Some(Token::Percentage(p)) => {
-                    let w = clean_f64(*p);
-                    if !(0.0..=100.0).contains(&w) { return None; }
-                    self.pos += 1;
-                    Some(w)
-                }
-                Some(Token::Function(_)) => {
-                    let w_expr = self.parse_value()?;
-                    if !w_expr.ty.is_pure_percent() { return None; }
-                    let w = w_expr.magnitude()?;
-                    Some(w.clamp(0.0, 100.0))
-                }
-                _ => None,
-            };
-            items.push((val, weight));
-            self.skip_ws();
-            match self.t.get(self.pos) {
-                Some(Token::Comma) => self.pos += 1,
-                None => return Some(items),
-                Some(Token::RightParen) => {
-                    self.pos += 1;
-                    return Some(items);
-                }
-                _ => return None,
-            }
-        }
-    }
-
-    fn parse_clamp_args(&mut self) -> Option<Vec<Option<Expr>>> {
-        let mut args = Vec::new();
-        loop {
-            self.skip_ws();
-            if matches!(self.t.get(self.pos), Some(Token::Ident(s)) if s.eq_ignore_ascii_case("none")) {
-                let save = self.pos;
-                self.pos += 1;
-                self.skip_ws();
-                if matches!(self.t.get(self.pos), Some(Token::Comma | Token::RightParen) | None) {
-                    args.push(None);
-                } else {
-                    self.pos = save;
-                    args.push(Some(self.parse_sum()?));
-                }
-            } else {
-                args.push(Some(self.parse_sum()?));
-            }
-            self.skip_ws();
-            match self.t.get(self.pos) {
-                Some(Token::Comma) => self.pos += 1,
-                None => return Some(args),
-                Some(Token::RightParen) => {
-                    self.pos += 1;
-                    return Some(args);
-                }
-                _ => return None,
-            }
-        }
-    }
-
     fn parse_value(&mut self) -> Option<Expr> {
-        self.skip_ws();
-        let tok = self.t.get(self.pos)?;
-        self.pos += 1;
+        let tok = self.next_token()?;
         match tok {
+            Token::Integer { value, overflow, .. } => Some(Expr::scalar(Token::integer_number(*value, overflow.as_deref()), CalcType::NUMBER)),
             Token::Number { value, .. } => Some(Expr::scalar(clean_f64(*value), CalcType::NUMBER)),
             Token::Percentage(v) => Some(Expr::scalar(clean_f64(*v), CalcType::PERCENT)),
             Token::Dimension { value, unit, .. } => {
                 let cv = clean_f64(*value);
-                if let Some(px) = unit_to_px_f64(cv, unit, self.ctx) {
+                if let Some(px) = unit_to_px_f64(cv, unit, self.mode.ctx) {
                     Some(Expr::scalar(px, CalcType::LENGTH))
                 } else if let Some(deg) = angle_degrees_f64(cv, unit) {
                     Some(Expr::scalar(deg, CalcType::ANGLE))
@@ -308,106 +338,77 @@ impl<'a> CalcParser<'a> {
                     Some(Expr::scalar(resolution_dppx_f64(cv, unit)?, CalcType::RESOLUTION))
                 }
             }
-            Token::Ident(name) if self.allow_size && name.eq_ignore_ascii_case("size") => {
+            Token::Ident(name) if self.mode.allow_size && name.eq_ignore_ascii_case("size") => {
                 Some(Expr { ty: CalcType::LENGTH, terms: CalcNode::Size, exact: None })
             }
-            Token::Ident(name) => Some(Expr::scalar(match name.to_ascii_lowercase().as_str() {
-                "pi" => std::f64::consts::PI,
-                "e" => std::f64::consts::E,
-                "infinity" => f64::INFINITY,
-                "-infinity" => f64::NEG_INFINITY,
-                "nan" => f64::NAN,
-                _ => return None,
-            }, CalcType::NUMBER)),
-            Token::LeftParen | Token::Function(_) if self.depth < MAX_CALC_DEPTH => {
-                let name = match tok {
-                    Token::Function(s) => s.to_ascii_lowercase(),
-                    _ => "calc".to_owned(),
-                };
-                self.depth += 1;
-                if name == "random" {
-                    let fn_at = self.pos - 1;
-                    self.skip_ws();
-                    let sharing = crate::random_fn::take_sharing(self.t, fn_at, &mut self.pos)?;
-                    let args = self.parse_args()?;
-                    self.depth -= 1;
-                    let anon = || format!("ua-anon-{}", crate::tokenizer::serialize(&self.t[fn_at..self.pos]));
-                    return random_expr(args, &sharing, anon);
-                }
-                self.skip_ws();
-                if matches!(name.as_str(), "sibling-index" | "sibling-count") {
-                    if matches!(self.t.get(self.pos), Some(Token::RightParen)) {
-                        self.pos += 1;
-                    } else if self.t.get(self.pos).is_some() {
-                        return None;
-                    }
-                    self.depth -= 1;
-                    let ex = unit_extras();
+            Token::Ident(name) => Some(Expr::scalar(math_constant(&name.to_ascii_lowercase())?, CalcType::NUMBER)),
+            _ => self.call(tok, Self::parse_function),
+        }
+    }
+
+    fn parse_function(&mut self, name: &str, open: usize) -> Option<Expr> {
+        match name {
+            "random" => {
+                let sharing = crate::random_fn::take_sharing(self.t, open, &mut self.pos)?;
+                let args = self.args(Self::parse_sum)?;
+                let anon = || format!("ua-anon-{}", crate::tokenizer::serialize(&self.t[open..self.pos]));
+                random_expr(args, &sharing, anon)
+            }
+            "sibling-index" | "sibling-count" | "range-index" => {
+                self.close()?;
+                let ex = unit_extras();
+                let value = if name == "range-index" {
+                    f64::from(ex.range_index)
+                } else {
                     let counts = crate::TreeCountCtx {
+                        element_key: None,
                         sibling_index: ex.sibling_index.unwrap_or(1),
                         sibling_count: ex.sibling_count.unwrap_or(1),
                     };
-                    return Some(Expr::scalar(crate::resolve_tree_count_fn(&name, counts)?, CalcType::NUMBER));
+                    crate::resolve_tree_count_fn(name, counts)?
+                };
+                Some(Expr::scalar(value, CalcType::NUMBER))
+            }
+            "calc-mix" => eval_calc_mix(self.args(Self::mix_item)?),
+            "clamp" => {
+                let (lo, mid, hi) = self.clamp(Self::parse_sum)?;
+                match (lo, hi) {
+                    (None, None) => Some(mid),
+                    (None, Some(h)) => aggregate("min", vec![mid, h]),
+                    (Some(l), None) => aggregate("max", vec![l, mid]),
+                    (Some(l), Some(h)) => aggregate("max", vec![l, aggregate("min", vec![mid, h])?]),
                 }
-                if name == "calc-mix" {
-                    let items = self.parse_calc_mix_args()?;
-                    self.depth -= 1;
-                    return eval_calc_mix(items);
-                }
-                if name == "clamp" {
-                    let args = self.parse_clamp_args()?;
-                    self.depth -= 1;
-                    if args.len() != 3 { return None; }
-                    let mut it = args.into_iter();
-                    let lo = it.next()?;
-                    let mid = it.next()??; // middle argument cannot be `none`
-                    let hi = it.next()?;
-                    return match (lo, hi) {
-                        (None, None) => Some(mid),
-                        (None, Some(h)) => aggregate("min", vec![mid, h]),
-                        (Some(l), None) => aggregate("max", vec![l, mid]),
-                        (Some(l), Some(h)) => aggregate("max", vec![l, aggregate("min", vec![mid, h])?]),
-                    };
-                }
-                let mut strategy = RoundStrategy::Nearest;
-                let mut progress_clamp = true;
-                if name == "round" {
-                    if let Some(Token::Ident(s)) = self.t.get(self.pos) {
-                        let keyword = match s.to_ascii_lowercase().as_str() {
-                            "nearest" => Some(RoundStrategy::Nearest),
-                            "up" => Some(RoundStrategy::Up),
-                            "down" => Some(RoundStrategy::Down),
-                            "to-zero" => Some(RoundStrategy::ToZero),
-                            _ => None,
-                        };
-                        if let Some(s) = keyword {
-                            strategy = s;
-                            self.pos += 1;
-                            self.skip_ws();
-                            if self.t.get(self.pos) != Some(&Token::Comma) { return None; }
-                            self.pos += 1;
-                        }
-                    }
-                } else if name == "progress" {
-                    if let Some(Token::Ident(s)) = self.t.get(self.pos) {
-                        if s.eq_ignore_ascii_case("no-clamp") {
-                            progress_clamp = false;
-                            self.pos += 1;
-                            self.skip_ws();
-                        }
-                    }
-                }
-                let args = self.parse_args()?;
-                self.depth -= 1;
-                function(&name, args, strategy, progress_clamp)
+            }
+            _ => {
+                let (strategy, progress_clamp) = self.options(name)?;
+                function(name, self.args(Self::parse_sum)?, strategy, progress_clamp)
+            }
+        }
+    }
+
+    fn mix_item(&mut self) -> Option<(Expr, Option<f64>)> {
+        let val = self.parse_sum()?;
+        self.skip_ws();
+        let weight = match self.t.get(self.pos) {
+            Some(Token::Percentage(p)) => {
+                let w = clean_f64(*p);
+                if !(0.0..=100.0).contains(&w) { return None; }
+                self.pos += 1;
+                Some(w)
+            }
+            Some(Token::Function(_)) => {
+                let w_expr = self.parse_value()?;
+                if !w_expr.ty.is_pure_percent() { return None; }
+                Some(w_expr.magnitude()?.clamp(0.0, 100.0))
             }
             _ => None,
-        }
+        };
+        Some((val, weight))
     }
 }
 
 /// `random( <random-value-sharing>?, min, max, step? )` (CSS Values 5 §10.6).
-fn random_expr(mut args: Vec<Expr>, sharing: &crate::random_fn::RandomSharing, anon: impl FnOnce() -> String) -> Option<Expr> {
+fn random_expr(args: Vec<Expr>, sharing: &crate::random_fn::RandomSharing, anon: impl FnOnce() -> String) -> Option<Expr> {
     if !(2..=3).contains(&args.len()) {
         return None;
     }
@@ -416,16 +417,15 @@ fn random_expr(mut args: Vec<Expr>, sharing: &crate::random_fn::RandomSharing, a
     let ua = matches!(sharing.scope, crate::random_fn::RandomScope::Auto | crate::random_fn::RandomScope::Property
         | crate::random_fn::RandomScope::PropertyIndex).then(anon);
     let u = crate::random_fn::base_value(sharing, unit_extras().random_element, ua.as_deref());
-    let step = if args.len() == 3 { args.pop() } else { None };
-    let (hi, lo) = (args.pop()?, args.pop()?);
-    let step_mag = step.as_ref().map(Expr::magnitude);
-    if let (Some(a), Some(b), false) = (lo.magnitude(), hi.magnitude(), matches!(step_mag, Some(None))) {
-        return Some(Expr::scalar(crate::random_fn::random_value(a, b, step_mag.flatten(), u), ty));
+    if ty.pct_hint.is_none() && !ty.is_pure_percent() && args.iter().all(|arg| arg.magnitude().is_some()) {
+        let v = crate::random_fn::random_value(args[0].magnitude()?, args[1].magnitude()?,
+            args.get(2).and_then(Expr::magnitude), u);
+        return Some(Expr::scalar(v, ty));
     }
-    // Unresolved percentages: interpolate the typed sums (a step needs the used value).
-    let mut out = lo.scale(1.0 - u).add(hi.scale(u), 1.0)?;
-    out.ty = ty;
-    Some(out)
+    let mut args = args.into_iter().map(|arg| arg.terms);
+    let bounds = Box::new((args.next()?, args.next()?, args.next()));
+    let terms = CalcNode::Random { fixed: u, bounds };
+    Some(Expr { ty, terms, exact: None })
 }
 
 fn aggregate(name: &str, mut args: Vec<Expr>) -> Option<Expr> {
@@ -463,17 +463,40 @@ fn aggregate(name: &str, mut args: Vec<Expr>) -> Option<Expr> {
     Some(Expr { ty, terms, exact: None })
 }
 
-fn eval_calc_mix(items: Vec<(Expr, Option<f64>)>) -> Option<Expr> {
-    if items.is_empty() {
-        return None;
+/// Omitted percentages share the remainder. Keep their original order when summing,
+/// including when the weights need normalization or every item has zero weight.
+pub(crate) fn mix_weights<T, W>(
+    items: &[(T, Option<W>)],
+    percentage: impl Fn(&W) -> Option<f64>,
+) -> Option<(Vec<f64>, f64)> {
+    let mut weights = Vec::with_capacity(items.len());
+    let mut omitted = 0;
+    for (_, weight) in items {
+        weights.push(match weight {
+            Some(w) => percentage(w)?,
+            None => {
+                omitted += 1;
+                0.0
+            }
+        });
     }
-    let first_ty = items[0].0.ty;
+    if omitted != 0 {
+        let given: f64 = weights.iter().sum();
+        let fill = (100.0 - given).max(0.0) / omitted as f64;
+        for ((_, weight), w) in items.iter().zip(&mut weights) {
+            if weight.is_none() {
+                *w = fill;
+            }
+        }
+    }
+    let total = weights.iter().sum();
+    Some((weights, total))
+}
+
+fn eval_calc_mix(items: Vec<(Expr, Option<f64>)>) -> Option<Expr> {
+    let first_ty = items.first()?.0.ty;
     let combined_ty = items.iter().try_fold(first_ty, |u, (e, _)| u.combine(e.ty))?;
-    let explicit_sum: f64 = items.iter().filter_map(|(_, w)| *w).sum();
-    let missing_cnt = items.iter().filter(|(_, w)| w.is_none()).count();
-    let default_w = if missing_cnt > 0 { (100.0 - explicit_sum).max(0.0) / missing_cnt as f64 } else { 0.0 };
-    let weights: Vec<f64> = items.iter().map(|(_, w)| w.unwrap_or(default_w)).collect();
-    let total_w: f64 = weights.iter().sum();
+    let (weights, total_w) = mix_weights(&items, |w| Some(*w))?;
     if total_w == 0.0 {
         return Some(Expr::scalar(0.0, first_ty));
     }
@@ -499,9 +522,8 @@ fn eval_calc_mix(items: Vec<(Expr, Option<f64>)>) -> Option<Expr> {
 /// Whether `name` is a math function `function` evaluates.
 pub(crate) fn is_math_function(name: &str) -> bool {
     const NAMES: &[&str] = &["calc", "-webkit-calc", "-moz-calc", "calc-mix", "min", "max", "clamp", "hypot", "abs", "sign", "round", "mod",
-        "rem", "sqrt", "pow", "log", "exp", "sin", "cos", "tan", "asin", "acos", "atan", "atan2", "progress",
-        "sibling-index", "sibling-count", "random"];
-    NAMES.iter().any(|k| name.eq_ignore_ascii_case(k))
+        "rem", "progress", "sibling-index", "sibling-count", "range-index", "random"];
+    NAMES.iter().chain(MathFn::NAMES).any(|k| name.eq_ignore_ascii_case(k))
 }
 
 fn function(name: &str, mut args: Vec<Expr>, strategy: RoundStrategy, progress_clamp: bool) -> Option<Expr> {
@@ -571,12 +593,8 @@ fn function(name: &str, mut args: Vec<Expr>, strategy: RoundStrategy, progress_c
         }
         _ => {}
     }
-    let b = match (name, n) {
-        (_, 2) => args.pop()?,
-        ("log", 1) => Expr::scalar(std::f64::consts::E, CalcType::NUMBER),
-        (_, 1) => Expr::scalar(0.0, CalcType::NUMBER),
-        _ => return None,
-    };
+    let f = MathFn::parse(name, n)?;
+    let b = if n == 2 { args.pop()? } else { Expr::scalar(f.default_rhs(), CalcType::NUMBER) };
     let mut a = args.pop()?;
     let pct_used = a.ty.pct_used || b.ty.pct_used;
     let pct_hint = match (a.ty.pct_hint, b.ty.pct_hint) {
@@ -585,19 +603,14 @@ fn function(name: &str, mut args: Vec<Expr>, strategy: RoundStrategy, progress_c
     };
     let num_ty = CalcType { pct_hint, pct_used, ..CalcType::NUMBER };
     let ang_ty = CalcType { pct_hint, pct_used, ..CalcType::ANGLE };
-    let (f, ty) = match name {
-        "sqrt" if n == 1 && a.ty.is_number() => (MathFn::Sqrt, num_ty),
-        "pow" if n == 2 && a.ty.is_number() && b.ty.is_number() => (MathFn::Pow, num_ty),
-        "log" if (n == 1 || n == 2) && a.ty.is_number() && b.ty.is_number() => (MathFn::Log, num_ty),
-        "exp" if n == 1 && a.ty.is_number() => (MathFn::Exp, num_ty),
-        "sin" | "cos" | "tan" if n == 1 && (a.ty.is_number() || a.ty.is_angle()) => {
+    let ty = match f {
+        MathFn::Sqrt | MathFn::Exp | MathFn::Log | MathFn::Pow if a.ty.is_number() && b.ty.is_number() => num_ty,
+        MathFn::Sin | MathFn::Cos | MathFn::Tan if a.ty.is_number() || a.ty.is_angle() => {
             if a.ty.angle == 1 { a = a.scale(std::f64::consts::PI / 180.0); }
-            (match name { "sin" => MathFn::Sin, "cos" => MathFn::Cos, _ => MathFn::Tan }, num_ty)
+            num_ty
         }
-        "asin" if n == 1 && a.ty.is_number() => (MathFn::Asin, ang_ty),
-        "acos" if n == 1 && a.ty.is_number() => (MathFn::Acos, ang_ty),
-        "atan" if n == 1 && a.ty.is_number() => (MathFn::Atan, ang_ty),
-        "atan2" if n == 2 && a.ty.combine(b.ty).is_some() => (MathFn::Atan2, ang_ty),
+        MathFn::Asin | MathFn::Acos | MathFn::Atan if a.ty.is_number() => ang_ty,
+        MathFn::Atan2 if a.ty.combine(b.ty).is_some() => ang_ty,
         _ => return None,
     };
     if a.ty.pct_hint.is_none() && b.ty.pct_hint.is_none() {
@@ -610,7 +623,7 @@ fn function(name: &str, mut args: Vec<Expr>, strategy: RoundStrategy, progress_c
 
 /// Parse an entire sizing calculation. A bare number (including zero) has the wrong type.
 pub(crate) fn size_sum(t: &[Token], ctx: &LengthCtx, allow_size: bool) -> Option<CalcNode> {
-    let mut parser = CalcParser { t, pos: 0, depth: 0, ctx, allow_size };
+    let mut parser = MathParser::new(t, Computed { ctx, allow_size });
     let value = parser.parse_sum()?;
     parser.skip_ws();
     (parser.pos == t.len() && matches!(value.ty.to_unit()?,
@@ -622,7 +635,7 @@ pub(crate) fn parse_calc(c: &[Token], ctx: &LengthCtx) -> Option<CalcVal> {
     if !matches!(c.first(), Some(Token::Function(_))) {
         return None;
     }
-    let mut p = CalcParser { t: c, pos: 0, depth: 0, ctx, allow_size: false };
+    let mut p = MathParser::new(c, Computed { ctx, allow_size: false });
     let v = p.parse_value()?;
     if p.pos < c.len() {
         return None;
@@ -634,6 +647,26 @@ pub(crate) fn parse_calc(c: &[Token], ctx: &LengthCtx) -> Option<CalcVal> {
 mod tests {
     use super::*;
     use crate::tokenizer::tokenize;
+
+    #[test]
+    fn computed_and_specified_math_share_argument_and_operator_rules() {
+        let ctx = LengthCtx::default();
+        for (css, valid) in [
+            ("calc(1 + 2 * 3)", true), ("calc(1+ 2)", false), ("calc(1 +2)", false),
+            ("round(up, 2.1, 1)", true), ("round(up 2.1, 1)", false),
+            ("clamp(none, 2, none)", true), ("clamp(0, none, 2)", false),
+            ("progress(no-clamp 3, 0, 2)", true), ("progress(no-clamp, 3, 0, 2)", false),
+            ("calc-mix(2 50%, 4 50%)", true), ("min(1,,2)", false),
+            ("mod(13, 5", true), ("sibling-index(1)", false),
+            ("log(e)", true), ("log(27, 3)", true), ("log(2, 3, 5)", false),
+            ("pow(2)", false), ("pow(2, 3)", true), ("sqrt(1, 2)", false),
+            ("sin(pi)", true), ("cos(0, 0)", false), ("exp(1, 2)", false),
+        ] {
+            let tokens = tokenize(css);
+            assert_eq!(parse_number(&tokens, &ctx).is_some(), valid, "{css}");
+            assert_eq!(crate::calc_serialize::serialize_math_fn(&tokens).is_some(), valid, "{css}");
+        }
+    }
 
     #[test]
     fn typed_math_functions() {
@@ -681,6 +714,11 @@ mod tests {
             let lp = parse_length_percentage(&tokenize(css), &ctx).unwrap();
             assert!(lp.has_percent() && (lp.resolve(10.0), lp.resolve(40.0)) == (small, large), "{css}");
         }
+        let mixed = parse_length_percentage(&tokenize("calc(40px + 10% - 20% / 2)"), &ctx).unwrap();
+        assert_eq!(mixed.resolve_opt(None), None);
+        assert_eq!(mixed.resolve_opt(Some(100.0)), Some(40.0));
+        assert_eq!(crate::cascade::non_negative(mixed).resolve_opt(None), None);
+        assert_eq!(parse_length_percentage(&tokenize("calc(40px)"), &ctx).unwrap().resolve_opt(None), Some(40.0));
         for n in [MAX_CALC_DEPTH, MAX_CALC_DEPTH + 1] {
             let css = format!("{}1{}", "calc(".repeat(n), ")".repeat(n));
             assert_eq!(parse_number(&tokenize(&css), &ctx).is_some(), n == MAX_CALC_DEPTH);

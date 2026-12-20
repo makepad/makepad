@@ -25,7 +25,7 @@ pub(crate) fn continues_flow(f: &Frag<'_>) -> bool {
         && !bs.ext.as_ref().and_then(|e| e.display_css).is_some_and(|s| s.contains("flow-root"))
         && !f.is_fieldset
         && !bs.is_scroll_container()
-        && !bs.is_query_container()
+        && !bs.is_size_container()
         && effective_clamp(bs).is_none()
 }
 
@@ -76,7 +76,7 @@ pub(crate) fn hide_frag_hoist<'a>(f: &mut Frag<'a>) -> Vec<AbsPending<'a>> {
             !p.b.inline_cb.is_some_and(|id| hidden_inlines.contains(&id))
         }
     });
-    let op = f.style.box_style.opacity;
+    let op = f.style.box_style.fx.opacity;
     for p in &mut escaped {
         if op < 1.0 { p.inherited_opacity *= op; }
         if p.stacking_parent_order == Some(f.order) { p.stacking_parent_order = None; }
@@ -132,7 +132,7 @@ pub(crate) fn hide_ifc_overflow<'a>(
         let mut cur = p.inline_owner;
         while let Some(ci) = cur {
             if !used[ci] {
-                let op = children[ci].style.box_style.opacity;
+                let op = children[ci].style.box_style.fx.opacity;
                 if op < 1.0 { p.inherited_opacity *= op; }
                 if p.stacking_parent_order == Some(children[ci].order) { p.stacking_parent_order = None; }
             } else if p.stacking_parent_order.is_none()
@@ -181,9 +181,9 @@ pub(crate) fn min_box_height(c: &Frag<'_>) -> f32 {
         return c.size.height;
     }
     let bs = &c.style.box_style;
-    match bs.min_height {
+    match bs.limits.min_height {
         LengthOrAuto::Length(LengthPercentage::Px(v)) => {
-            let extra = if bs.box_sizing == BoxSizing::BorderBox {
+            let extra = if bs.limits.box_sizing == BoxSizing::BorderBox {
                 0.0
             } else {
                 c.padding.vertical() + c.border.vertical()

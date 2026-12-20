@@ -3,7 +3,7 @@ use makepad_web_net::{
 };
 use makepad_web_runtime::{FontHandle, PageSession, ResourceOp, RuntimeConfig, RuntimeEvent};
 use makepad_web_types::{
-    DisplayItem, FixedTextMeasurer, FontMetrics, FontSpec, PageCommand, PageEvent, Size, TextMeasurer,
+    FixedTextMeasurer, FontMetrics, FontSpec, PageCommand, PageEvent, Size, TextMeasurer,
 };
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -33,7 +33,7 @@ impl TextMeasurer for FontAwareMeasurer {
         FixedTextMeasurer.font_metrics(font)
     }
     fn measure_width(&mut self, font: &FontSpec, text: &str) -> f32 {
-        if self.wide.is_some() && font.families.iter().any(|f| f == "WideWebFont") {
+        if self.wide.is_some() && font.families.iter().any(|f| &**f == "WideWebFont") {
             text.chars().count() as f32 * font.size_px * 2.
         } else {
             FixedTextMeasurer.measure_width(font, text)
@@ -139,7 +139,7 @@ fn sfnt() -> Vec<u8> {
 fn woff(woff2: bool) -> Vec<u8> {
     let ttf = sfnt();
     let mut b = vec![0; if woff2 { 48 } else { 64 }];
-    b[..4].copy_from_slice(if woff2 { b"wOF2" } else { b"wOFf" });
+    b[..4].copy_from_slice(if woff2 { b"wOF2" } else { b"wOFF" });
     b[4..8].copy_from_slice(&ttf[..4]);
     b[13] = 1;
     b[19] = 84;
@@ -168,7 +168,7 @@ fn article(url: &str) -> String {
 
 #[test]
 fn m4b_p1_request_signal_gc_rooting_and_abort_timeout_reschedule() {
-    let mut tab = Tab::with(RuntimeConfig { max_timers: 2, ..Default::default() }, Default::default(), None);
+    let mut tab = Tab::with(Default::default(), Default::default(), None);
     tab.page.set_stress_gc(true);
     tab.load("<p>request</p>");
     tab.check(r#"var opts={method:'POST',get signal(){return AbortSignal.abort('ok')},get body(){let a=Array.from([1,2,3]);return 'hi'}};
@@ -229,7 +229,7 @@ fn font_face_data_url_blob_url_and_stylesheet_relative_url() {
         "https://cdn.test/css/app.css",
         200,
         b"@font-face{font-family:Remote;src:url(../fonts/face.ttf)}.r{font-family:Remote}".to_vec(),
-        &[],
+        &[("Content-Type", "text/css")],
     );
     route(&mut mock, "https://cdn.test/fonts/face.ttf", 200, sfnt(), &[("Access-Control-Allow-Origin", "*")]);
     let mut t = Tab::new(
@@ -261,6 +261,21 @@ fn font_face_src_format_filter_and_fallback_cascade() {
     assert_eq!(t.paths(), ["/missing", "/good"]);
 }
 
+/// The weights of one variable font name the same file, as font services serve them: the faces
+/// share one fetch, and a failed one sends them all on to their next source together.
+#[test]
+fn font_faces_naming_one_file_fetch_it_once() {
+    let mut mock = MockTransport::default();
+    route(&mut mock, "/missing", 404, vec![], &[]);
+    route(&mut mock, "/var.woff2", 200, woff(true), &[]);
+    let face = |weight| format!("@font-face{{font-family:Brand;font-weight:{weight};src:url(/missing),url(/var.woff2) format('woff2')}}");
+    let mut t = Tab::new(mock, &format!("<style>{}{}{}p{{font-family:Brand}}b{{font-family:Brand;font-weight:500}}i{{font-family:Brand;font-weight:700}}</style><p>one</p><b>two</b><i>three</i>", face(400), face(500), face(700)));
+    t.idle();
+    assert_eq!(t.paths(), ["/missing", "/var.woff2"]);
+    assert_eq!((t.page.stats().fonts_loaded, t.puts()), (3, 3));
+    t.check("Array.from(document.fonts).every(f=>f.status==='loaded')");
+}
+
 #[test]
 fn font_face_cors_rejection_and_unicode_range_filtering() {
     let mut mock = MockTransport::default();
@@ -274,6 +289,23 @@ fn font_face_cors_rejection_and_unicode_range_filtering() {
     t.eval("document.querySelector('p').textContent='é'");
     t.until("document.fonts.check('16px Latin','é')");
     assert_eq!(t.puts(), 1);
+}
+
+#[test]
+fn font_face_descriptors_read_as_specified_and_setters_validate_and_republish() {
+    let mut mock = MockTransport::default();
+    route(&mut mock, "/f.ttf", 200, sfnt(), &[]);
+    let mut t = Tab::new(mock, "<style>@font-face{font-family:Ranged;src:url(/f.ttf);font-weight:900 100;font-style:oblique 90deg -90deg;font-stretch:200% 50%}@font-face{font-family:Plain;src:url(/f.ttf);font-style:normal 10deg}</style><p>text</p>");
+    t.eval("var faces=Array.from(document.fonts),r=faces[0]");
+    t.check("r.weight==='900 100' && r.style==='oblique 90deg -90deg' && r.stretch==='200% 50%'");
+    t.check("faces[1].weight==='normal' && faces[1].style==='normal'");
+    t.eval(&format!("var f=new FontFace('Set',{}),err='';document.fonts.add(f)", array(&sfnt())));
+    assert_eq!(t.puts(), 1);
+    t.eval("f.weight='BOLD';f.style='oblique 0deg';f.stretch='calc(0% - 10%)'");
+    t.check("f.weight==='bold' && f.style==='normal' && f.stretch==='calc(-10%)'");
+    assert!(t.ops.iter().any(|op| matches!(op, ResourceOp::PutFont { weight_min: 700, weight_max: 700, .. })));
+    t.eval("try{f.weight='1001'}catch(e){err=e.name}");
+    t.check("err==='SyntaxError' && f.weight==='bold'");
 }
 
 #[test]
@@ -311,9 +343,9 @@ fn document_fonts_set_crud_iterators_check_load_and_ready() {
         s.forEach(function(a,b,c){calls.push(a===b && c===s && this===f)},f);
         keys[1]===f && values[1]===f && pairs[1][0]===f && pairs[1][1]===f && calls.join()==='true,true'"#,
     );
-    t.check("var list,ready=false,old=s.ready; s.load('bold 16px MyFont').then(v=>list=v);s.ready.then(v=>ready=v===s);old!==s.ready && s.status==='loading'");
+    t.check("var list,ready=false,old=s.ready; s.load('bold 16px MyFont').then(v=>list=v);f.loaded.then(()=>ev.push('loaded'));s.ready.then(v=>ready=v===s);old!==s.ready && s.status==='loading'");
     t.until("ready && list.length===1 && list[0]===f");
-    t.check("s.check('16px MyFont') && ev.join()==='loading,loadingdone'");
+    t.check("s.check('16px MyFont') && ev.join()==='loading,loaded,loadingdone'");
     t.eval("var failed=false,bad=new FontFace('Bad','url(/absent)');s.add(bad);s.load('16px Bad').catch(e=>failed=e.name==='NetworkError')");
     t.until("failed");
     t.check("ev.includes('loadingerror') && s.delete(f) && !s.has(f)");
@@ -429,5 +461,42 @@ fn integrated_webfont_article_smoke() {
     t.check("ready && document.fonts.size===3");
     assert_eq!(t.paths(), ["/latin"]);
     assert_eq!(t.puts(), 2);
-    assert!(t.page.display_list().unwrap().items.iter().any(|i| matches!(i,DisplayItem::TextRun {text,font,..} if text.contains("News") && font.families.iter().any(|f| f=="Article"))));
+    assert!(t.page.display_list().unwrap().text_runs().any(|run| run.text.contains("News") && run.font.families.iter().any(|f| &**f=="Article")));
+}
+
+#[test]
+fn css_face_set_keeps_lazy_rules_and_uses_local_sources_in_order() {
+    let rules = (0..96).map(|i| format!("@font-face{{font-family:Face{i};src:url(/{i})}}")).collect::<String>();
+    let mut mock = MockTransport::default();
+    route(&mut mock, "/95", 200, sfnt(), &[]);
+    let mut tab = Tab::new(mock, &format!("<style>{rules}p{{font-family:Face95}}</style><p>X</p>"));
+    tab.idle();
+    tab.check("document.fonts.size===96 && Array.from(document.fonts)[95].status==='loaded'");
+    assert_eq!(tab.paths(), ["/95"]);
+    tab.page.register_local_font(&["Test Regular", "Test-Regular"], &sfnt()).unwrap();
+    tab.eval("var f=new FontFace('Alias','local(Missing), local(test-Regular), url(/unused)');document.fonts.add(f);f.load()");
+    tab.check("f.status==='loaded'");
+    assert_eq!(tab.puts(), 2);
+    assert_eq!(tab.paths(), ["/95"]);
+    tab.load("<p>different document</p>");
+    tab.eval("var f=new FontFace('Alias','local(Test-Regular)');document.fonts.add(f);f.load().catch(()=>{})");
+    tab.check("f.status==='error'");
+}
+
+#[test]
+fn font_display_limits_swapping_without_failing_the_load() {
+    for (mode, delay, swaps) in [("optional", 150, false), ("fallback", 3200, false),
+        ("fallback", 200, true), ("block", 3500, true), ("swap", 3500, true)] {
+        let (release, gate) = mpsc::channel();
+        let mut mock = MockTransport::default();
+        route(&mut mock, "/held", 200, sfnt(), &[]);
+        let mut tab = Tab::with(Default::default(), mock, Some(gate));
+        tab.load(&format!("<style>@font-face{{font-family:Wait;src:url(/held);font-display:{mode}}}p{{font-family:Wait}}</style><p>X</p>"));
+        let events = tab.page.advance_time(Duration::from_millis(delay), false, &mut tab.measurer);
+        tab.collect(events);
+        release.send(()).unwrap();
+        tab.idle();
+        tab.check("Array.from(document.fonts)[0].status==='loaded'");
+        assert_eq!(tab.puts(), usize::from(swaps), "{mode} after {delay}ms");
+    }
 }

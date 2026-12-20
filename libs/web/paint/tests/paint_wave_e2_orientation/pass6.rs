@@ -8,10 +8,7 @@ use makepad_web_css::{ClipPath, Edges, LengthPercentage, Position};
 use makepad_web_paint::{hit_test, hit_test_indexed};
 
 fn text_runs(list: &DisplayList) -> Vec<(String, Color, Point, f32, bool)> {
-    runs(list).into_iter().filter_map(|(_, item)| match item {
-        DisplayItem::TextRun { text, color, pos, max_width, decoration, .. } => Some((text, color, pos, max_width, decoration.underline)),
-        _ => None,
-    }).collect()
+    runs(list).into_iter().map(|(_, run)| (run.text.to_owned(), run.color, run.pos, run.max_width, run.decoration.underline)).collect()
 }
 
 /// `tree` with the text item `text` changed by `patch`, as a paint-only style change leaves it.
@@ -61,7 +58,7 @@ fn opacity_items(list: &DisplayList) -> Vec<Vec<String>> {
             DisplayItem::PushOpacity(_) => { depth += 1; if depth == 1 { out.push(Vec::new()); } }
             DisplayItem::PopOpacity => depth -= 1,
             DisplayItem::FillRect { color, .. } if depth > 0 && *color == BLUE => out.last_mut().unwrap().push("bg".into()),
-            DisplayItem::TextRun { text, .. } if depth > 0 => out.last_mut().unwrap().push(text.trim().to_owned()),
+            DisplayItem::TextRun { span, .. } if depth > 0 => out.last_mut().unwrap().push(list.text(*span).trim().to_owned()),
             _ => {}
         }
     }
@@ -71,7 +68,7 @@ fn opacity_items(list: &DisplayList) -> Vec<Vec<String>> {
 #[test]
 fn a_wrapped_padded_span_composites_its_background_and_text_in_one_group() {
     let mut span = faded();
-    span.box_style.background_color = BLUE;
+    span.box_style.paint_mut().background_color = BLUE;
     (span.box_style.padding.left, span.box_style.padding.right) = (LengthPercentage::Px(1.0), LengthPercentage::Px(1.0));
     let tree = layout(Node::element(1, "div", sized(style(Display::Block, 20.0, &[]), 60.0, 40.0),
         vec![Node::element(2, "span", span, vec![Node::text(3, "XX XX")])]));
@@ -93,7 +90,7 @@ fn fade(angle_deg: f32) -> BackgroundImage {
 
 fn masked() -> ComputedStyle {
     let mut s = style(Display::Inline, 20.0, &[]);
-    s.box_style.mask = Some(Arc::new(MaskStyle { images: vec![fade(90.0)], ..Default::default() }));
+    s.box_style.fx_mut().mask = Some(Arc::new(MaskStyle { images: vec![fade(90.0)], ..Default::default() }));
     s
 }
 
@@ -105,7 +102,7 @@ fn masked_texts(list: &DisplayList) -> Vec<Vec<String>> {
             DisplayItem::PushMask { .. } => { open.push((out.len(), true)); out.push(Vec::new()); }
             DisplayItem::MaskSource { .. } => open.last_mut().unwrap().1 = false,
             DisplayItem::PopMask => { open.pop(); }
-            DisplayItem::TextRun { text, .. } => if let Some(&(i, true)) = open.last() { out[i].push(text.clone()) },
+            DisplayItem::TextRun { span, .. } => if let Some(&(i, true)) = open.last() { out[i].push(list.text(*span).to_owned()) },
             _ => {}
         }
     }
@@ -127,7 +124,7 @@ fn masks_position_over_all_their_fragments_and_clip_only_their_own_members() {
     let total = frags[0].width + frags[1].width;
     let (o1, o2) = (Rect::new(frags[0].x, frags[0].y, total, frags[0].height), Rect::new(frags[1].x - frags[0].width, frags[1].y, total, frags[1].height));
     for list in lists(&tree) {
-        let tiles: Vec<Rect> = list.items.iter().filter_map(|i| match i { DisplayItem::FillGradient { tile, .. } => Some(*tile), _ => None }).collect();
+        let tiles: Vec<Rect> = list.items.iter().filter_map(|i| match i { DisplayItem::FillGradient(g) => Some(g.tile), _ => None }).collect();
         assert_eq!(tiles, [o1, o1, o2, o2], "the nested mask stitches its own two fragments");
     }
     // Bidi splits one masked box into two fragments on a line, around an outside letter: each
@@ -167,7 +164,7 @@ fn hoisted_boxes_inside_an_inline_effect_paint_inside_its_group_in_both_walks() 
     relative.box_style.position = Position::Relative;
     let mut tree = layout(Node::element(1, "div", relative, content(abs)));
     let (span, b) = (tree.index_of(LayoutNodeId(2)).unwrap(), tree.index_of(LayoutNodeId(4)).unwrap());
-    tree.nodes[b].stacking_parent = Some(span);
+    tree.nodes[b].set_stacking_parent(Some(span));
     for list in lists(&tree) {
         assert_eq!(nesting(&list), "(ACB)D", "the positioned box is in the group");
     }
@@ -188,7 +185,7 @@ fn hit_testing_follows_the_painted_groups_and_their_clips() {
     };
     // A clipped box inside a faded one: its text is hit only inside its clip.
     let mut clipped = style(Display::Inline, 20.0, &[]);
-    clipped.box_style.clip_path = inset(LengthPercentage::Percent(50.0));
+    clipped.box_style.fx_mut().clip_path = inset(LengthPercentage::Percent(50.0));
     let tree = layout(Node::element(1, "div", sized(style(Display::Block, 20.0, &[]), 100.0, 20.0),
         vec![Node::element(2, "span", faded(), vec![Node::element(3, "b", clipped, vec![Node::text(4, "XX")])]), Node::text(5, "Z")]));
     assert_eq!(text_at(&tree, 10.0, 10.0), Some(LayoutNodeId(4)), "inside the clip");
@@ -196,7 +193,7 @@ fn hit_testing_follows_the_painted_groups_and_their_clips() {
     assert_eq!(text_at(&tree, 50.0, 10.0), Some(LayoutNodeId(5)), "the sibling after both boxes");
     // Down a column the clipped box and the text after it share their x: the text is still outside it.
     let mut clipped = style(Display::Inline, 20.0, &[]);
-    clipped.box_style.clip_path = inset(LengthPercentage::Px(0.0));
+    clipped.box_style.fx_mut().clip_path = inset(LengthPercentage::Px(0.0));
     let tree = layout(Node::element(1, "div", column("vertical-rl", "mixed", 20.0, 100.0),
         vec![Node::element(2, "span", clipped, vec![Node::text(3, "p")]), Node::element(4, "span", style(Display::Inline, 20.0, &[]), vec![Node::text(5, "Z")])]));
     assert_eq!(text_at(&tree, 10.0, 10.0), Some(LayoutNodeId(3)), "the clipped box's own text");

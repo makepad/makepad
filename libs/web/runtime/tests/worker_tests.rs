@@ -3,7 +3,7 @@
 #![forbid(unsafe_code)]
 
 use makepad_web_net::{MockTransport, RawHttpResponse, Url};
-use makepad_web_runtime::{OriginWorkerQuota, PageSession, RuntimeConfig, RuntimeEvent};
+use makepad_web_runtime::{OriginWorkerQuota, PageSession, ResourceOp, RuntimeConfig, RuntimeEvent};
 use makepad_web_types::{FixedTextMeasurer, PageCommand, PageEvent, Size};
 use std::time::{Duration, Instant};
 
@@ -15,7 +15,12 @@ fn page(config: RuntimeConfig, routes: &[(&str, &str, &str)]) -> PageSession {
     let html: &[(&str, &str, &str)] = &[("/", "text/html", "<!doctype html><body></body>")];
     for (path, mime, body) in html.iter().chain(routes) {
         let mut response = RawHttpResponse::new(200, body.as_bytes().to_vec());
-        response.headers = vec![("content-type".into(), mime.to_string())];
+        response.headers = vec![
+            ("content-type".into(), mime.to_string()),
+            ("cross-origin-opener-policy".into(), "same-origin".into()),
+            ("cross-origin-embedder-policy".into(), "require-corp".into()),
+            ("cross-origin-resource-policy".into(), "cross-origin".into()),
+        ];
         let url = if path.starts_with('/') { format!("{ORIGIN}{path}") } else { path.to_string() };
         mock.insert("GET", &Url::parse(&url).unwrap(), response);
     }
@@ -75,6 +80,62 @@ fn worker_blob_url_roundtrip_and_arraybuffer_transfer() {
     wait_for(&mut page, "log.join(';')", "2:4:6:244|4|x!|true,true,true,function,undefined,undefined,blob:,doubler");
     assert_eq!(eval(&mut page, "w.terminate(); w.postMessage('after'); typeof w.onmessage"), "function",
         "posting to a terminated worker is a no-op");
+}
+
+#[test]
+fn transferred_offscreen_canvas_presents_worker_pixels_on_the_document() {
+    let (wake, ready) = std::sync::mpsc::sync_channel(1);
+    let config = RuntimeConfig { wake: Some(std::sync::Arc::new(move || { let _ = wake.try_send(()); })),
+        ..Default::default() };
+    let mut page = page(config, &[("/draw.js", "text/javascript", "
+        onmessage = e => {
+            const ctx = e.data.getContext('2d');
+            ctx.fillStyle = '#112233';
+            ctx.fillRect(1, 0, 1, 1);
+        };")]);
+    let start = page.handle_command(PageCommand::EvalJs { id: 1, source: "
+        const c = document.body.appendChild(document.createElement('canvas'));
+        c.width = 2; c.height = 1;
+        const control = c.transferControlToOffscreen();
+        window.painter = new Worker('/draw.js');
+        painter.postMessage(control, [control]);
+        control.width".into() }, &mut FixedTextMeasurer);
+    assert!(start.iter().any(|e| matches!(e, RuntimeEvent::Page(PageEvent::EvalResult { ok: true, value, .. }) if value == "0")));
+    let deadline = Instant::now() + Duration::from_secs(2);
+    let mut events = start;
+    loop {
+        for event in events {
+            if let RuntimeEvent::Resource(ResourceOp::PutCanvasRgba { width, height, rgba, .. }) = event {
+                assert_eq!((width, height), (2, 1));
+                assert_eq!(rgba, [0, 0, 0, 0, 17, 34, 51, 255]);
+                return;
+            }
+        }
+        ready.recv_timeout(deadline.saturating_duration_since(Instant::now())).expect("worker frame wake");
+        events = page.poll(&mut FixedTextMeasurer);
+    }
+}
+
+#[test]
+fn worker_animation_frames_bitmap_transfer_and_frame_relative_url() {
+    let mut page = page(RuntimeConfig::default(), &[
+        ("/sub/frame.html", "text/html", "<script>new Worker('w.js').onmessage = e => parent.postMessage(e.data, '*');</script>"),
+        ("/sub/w.js", "text/javascript", "postMessage('beside the frame');"),
+    ]);
+    eval(&mut page, &format!(r#"{BLOB_URL}
+        window.got = ''; window.near = '';
+        window.w = new Worker(blobUrl(`onmessage = e => requestAnimationFrame(() => postMessage(e.data, [e.data]));`));
+        w.onmessage = e => {{
+            const g = document.createElement('canvas').getContext('2d');
+            g.drawImage(e.data, 0, 0);
+            got = [e.data.width, g.getImageData(0, 0, 1, 1).data.join(), sent.width].join('|');
+        }};
+        createImageBitmap(new ImageData(new Uint8ClampedArray([7, 11, 13, 255]), 1, 1)).then(b => {{ window.sent = b; w.postMessage(b, [b]); }});
+        window.addEventListener('message', e => near = e.data);
+        document.body.appendChild(Object.assign(document.createElement('iframe'), {{ src: '/sub/frame.html' }}));
+    "#));
+    wait_for(&mut page, "got", "1|7,11,13,255|0");
+    wait_for(&mut page, "near", "beside the frame");
 }
 
 #[test]
@@ -193,5 +254,54 @@ fn worker_terminate_interrupts_infinite_loop_and_atomics_wait() {
     page.handle_command(PageCommand::LoadHtml { base_url: format!("{ORIGIN}/next"), html: "<p>next".into() }, &mut FixedTextMeasurer);
     let took = until_released(&quota);
     assert!(took < Duration::from_millis(200), "navigation teardown took {took:?}");
+}
+
+#[test]
+fn worker_shared_array_buffer_requires_cross_origin_isolation() {
+    // 1. Without COOP + COEP, SharedArrayBuffer is unavailable in Window, Worker, and nested Worker.
+    let mut mock = MockTransport::default();
+    for (path, mime, body) in [
+        ("/", "text/html", "<!doctype html><body></body>"),
+        ("/outer.js", "text/javascript", r#"
+            const inner = new Worker('/inner.js');
+            inner.onmessage = e => postMessage([self.crossOriginIsolated, typeof SharedArrayBuffer, e.data].join('|'));
+        "#),
+        ("/inner.js", "text/javascript", "postMessage([self.crossOriginIsolated, typeof SharedArrayBuffer].join(','));"),
+    ] {
+        let mut res = RawHttpResponse::new(200, body.as_bytes().to_vec());
+        res.headers = vec![("content-type".into(), mime.to_string())];
+        mock.insert("GET", &Url::parse(&format!("{ORIGIN}{path}")).unwrap(), res);
+    }
+    let mut non_iso = PageSession::with_transport(Size::new(800., 600.), RuntimeConfig::default(), mock);
+    non_iso.handle_command(PageCommand::Navigate { url: format!("{ORIGIN}/") }, &mut FixedTextMeasurer);
+    non_iso.poll_until_idle(&mut FixedTextMeasurer, Duration::from_secs(5));
+    assert_eq!(eval(&mut non_iso, "[self.crossOriginIsolated, typeof SharedArrayBuffer].join(',')"), "false,undefined");
+    eval(&mut non_iso, "window.res = ''; new Worker('/outer.js').onmessage = e => res = e.data;");
+    wait_for(&mut non_iso, "res", "false|undefined|false,undefined");
+
+    // 2. With COOP + COEP, SharedArrayBuffer is exposed in Window, Worker, and nested Worker,
+    // and shared memory, growable with its maxByteLength, traverses postMessage across both hops.
+    let mut iso = page(RuntimeConfig::default(), &[
+        ("/outer.js", "text/javascript", r#"
+            onmessage = e => {
+                const inner = new Worker('/inner.js');
+                inner.onmessage = r => postMessage([self.crossOriginIsolated, typeof SharedArrayBuffer, r.data].join('|'));
+                inner.postMessage(e.data);
+            };
+        "#),
+        ("/inner.js", "text/javascript", r#"
+            onmessage = e => {
+                const ia = new Int32Array(e.data);
+                Atomics.store(ia, 0, 99);
+                e.data.grow(8);
+                postMessage([self.crossOriginIsolated, typeof SharedArrayBuffer, e.data.growable, e.data.maxByteLength].join(','));
+            };
+        "#),
+    ]);
+    assert_eq!(eval(&mut iso, "[self.crossOriginIsolated, typeof SharedArrayBuffer].join(',')"), "true,function");
+    eval(&mut iso, "window.sab = new SharedArrayBuffer(4, { maxByteLength: 16 }); window.res = ''; const w = new Worker('/outer.js'); w.onmessage = e => res = e.data; w.postMessage(sab);");
+    wait_for(&mut iso, "res", "true|function|true,function,true,16");
+    assert_eq!(eval(&mut iso, "[new Int32Array(sab)[0], sab.byteLength].join()"), "99,8");
+    assert_eq!(eval(&mut iso, "(c => [c.growable, c.maxByteLength, c.byteLength].join())(structuredClone(sab))"), "true,16,8");
 }
 

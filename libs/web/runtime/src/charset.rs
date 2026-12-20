@@ -1,217 +1,29 @@
 //! Bytes to text: a byte order mark, the `Content-Type` charset, the document's
 //! own declaration (`<meta charset>` or `@charset`, in the first 1,024 bytes),
-//! and UTF-8 when nothing says otherwise. Implements WHATWG Encoding Standard
-//! UTF-8, UTF-16, single-byte encodings (Windows-125x, ISO-8859-x, KOI8-R/U,
-//! IBM866, macintosh, x-mac-cyrillic), and Shift_JIS.
-mod tables;
+//! and UTF-8 when nothing says otherwise. Names every WHATWG Encoding Standard
+//! encoding and decodes UTF-8, UTF-16, the single-byte ones (Windows-125x,
+//! ISO-8859-x, KOI8-R/U, IBM866, macintosh, x-mac-cyrillic, x-user-defined),
+//! the multi-byte ones (Shift_JIS, EUC-JP, ISO-2022-JP, EUC-KR, Big5, GBK,
+//! gb18030) and `replacement`. `encode_form` and `encode_query` are the standard's
+//! encoders, as forms and URLs use them.
+use makepad_web_net::{url::PercentEncodeSet, Url};
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Charset {
-    Utf8,
-    Utf16Le,
-    Utf16Be,
-    Windows1252,
-    Ibm866,
-    Iso8859_2,
-    Iso8859_3,
-    Iso8859_4,
-    Iso8859_5,
-    Iso8859_6,
-    Iso8859_7,
-    Iso8859_8,
-    Iso8859_8I,
-    Iso8859_10,
-    Iso8859_13,
-    Iso8859_14,
-    Iso8859_15,
-    Iso8859_16,
-    Koi8R,
-    Koi8U,
-    Macintosh,
-    Windows874,
-    Windows1250,
-    Windows1251,
-    Windows1253,
-    Windows1254,
-    Windows1255,
-    Windows1256,
-    Windows1257,
-    Windows1258,
-    XMacCyrillic,
-    ShiftJis,
-}
+mod cjk_tables;
+mod multibyte;
+#[cfg(test)]
+mod tests;
 
-impl Charset {
-    /// Canonical WHATWG encoding name (for `document.characterSet`).
-    pub fn name(self) -> &'static str {
-        match self {
-            Self::Utf8 => "UTF-8",
-            Self::Utf16Le => "UTF-16LE",
-            Self::Utf16Be => "UTF-16BE",
-            Self::Windows1252 => "windows-1252",
-            Self::Ibm866 => "IBM866",
-            Self::Iso8859_2 => "ISO-8859-2",
-            Self::Iso8859_3 => "ISO-8859-3",
-            Self::Iso8859_4 => "ISO-8859-4",
-            Self::Iso8859_5 => "ISO-8859-5",
-            Self::Iso8859_6 => "ISO-8859-6",
-            Self::Iso8859_7 => "ISO-8859-7",
-            Self::Iso8859_8 => "ISO-8859-8",
-            Self::Iso8859_8I => "ISO-8859-8-I",
-            Self::Iso8859_10 => "ISO-8859-10",
-            Self::Iso8859_13 => "ISO-8859-13",
-            Self::Iso8859_14 => "ISO-8859-14",
-            Self::Iso8859_15 => "ISO-8859-15",
-            Self::Iso8859_16 => "ISO-8859-16",
-            Self::Koi8R => "KOI8-R",
-            Self::Koi8U => "KOI8-U",
-            Self::Macintosh => "macintosh",
-            Self::Windows874 => "windows-874",
-            Self::Windows1250 => "windows-1250",
-            Self::Windows1251 => "windows-1251",
-            Self::Windows1253 => "windows-1253",
-            Self::Windows1254 => "windows-1254",
-            Self::Windows1255 => "windows-1255",
-            Self::Windows1256 => "windows-1256",
-            Self::Windows1257 => "windows-1257",
-            Self::Windows1258 => "windows-1258",
-            Self::XMacCyrillic => "x-mac-cyrillic",
-            Self::ShiftJis => "Shift_JIS",
-        }
-    }
+pub(crate) use multibyte::{decode_multi_byte, is_multi_byte, Iso2022Jp};
 
-    /// Lowercase encoding name (for `TextDecoder.prototype.encoding`).
-    pub fn encoding_name(self) -> &'static str {
-        match self {
-            Self::Utf8 => "utf-8",
-            Self::Utf16Le => "utf-16le",
-            Self::Utf16Be => "utf-16be",
-            Self::Windows1252 => "windows-1252",
-            Self::Ibm866 => "ibm866",
-            Self::Iso8859_2 => "iso-8859-2",
-            Self::Iso8859_3 => "iso-8859-3",
-            Self::Iso8859_4 => "iso-8859-4",
-            Self::Iso8859_5 => "iso-8859-5",
-            Self::Iso8859_6 => "iso-8859-6",
-            Self::Iso8859_7 => "iso-8859-7",
-            Self::Iso8859_8 => "iso-8859-8",
-            Self::Iso8859_8I => "iso-8859-8-i",
-            Self::Iso8859_10 => "iso-8859-10",
-            Self::Iso8859_13 => "iso-8859-13",
-            Self::Iso8859_14 => "iso-8859-14",
-            Self::Iso8859_15 => "iso-8859-15",
-            Self::Iso8859_16 => "iso-8859-16",
-            Self::Koi8R => "koi8-r",
-            Self::Koi8U => "koi8-u",
-            Self::Macintosh => "macintosh",
-            Self::Windows874 => "windows-874",
-            Self::Windows1250 => "windows-1250",
-            Self::Windows1251 => "windows-1251",
-            Self::Windows1253 => "windows-1253",
-            Self::Windows1254 => "windows-1254",
-            Self::Windows1255 => "windows-1255",
-            Self::Windows1256 => "windows-1256",
-            Self::Windows1257 => "windows-1257",
-            Self::Windows1258 => "windows-1258",
-            Self::XMacCyrillic => "x-mac-cyrillic",
-            Self::ShiftJis => "shift_jis",
-        }
-    }
-
-    pub fn bom(self) -> &'static [u8] {
-        match self {
-            Self::Utf8 => b"\xEF\xBB\xBF",
-            Self::Utf16Le => b"\xFF\xFE",
-            Self::Utf16Be => b"\xFE\xFF",
-            _ => b"",
-        }
-    }
-
-    fn single_byte_table(self) -> Option<&'static [u16; 128]> {
-        Some(match self {
-            Self::Windows1252 => &tables::WINDOWS_1252,
-            Self::Ibm866 => &tables::IBM866,
-            Self::Iso8859_2 => &tables::ISO_8859_2,
-            Self::Iso8859_3 => &tables::ISO_8859_3,
-            Self::Iso8859_4 => &tables::ISO_8859_4,
-            Self::Iso8859_5 => &tables::ISO_8859_5,
-            Self::Iso8859_6 => &tables::ISO_8859_6,
-            Self::Iso8859_7 => &tables::ISO_8859_7,
-            Self::Iso8859_8 | Self::Iso8859_8I => &tables::ISO_8859_8,
-            Self::Iso8859_10 => &tables::ISO_8859_10,
-            Self::Iso8859_13 => &tables::ISO_8859_13,
-            Self::Iso8859_14 => &tables::ISO_8859_14,
-            Self::Iso8859_15 => &tables::ISO_8859_15,
-            Self::Iso8859_16 => &tables::ISO_8859_16,
-            Self::Koi8R => &tables::KOI8_R,
-            Self::Koi8U => &tables::KOI8_U,
-            Self::Macintosh => &tables::MACINTOSH,
-            Self::Windows874 => &tables::WINDOWS_874,
-            Self::Windows1250 => &tables::WINDOWS_1250,
-            Self::Windows1251 => &tables::WINDOWS_1251,
-            Self::Windows1253 => &tables::WINDOWS_1253,
-            Self::Windows1254 => &tables::WINDOWS_1254,
-            Self::Windows1255 => &tables::WINDOWS_1255,
-            Self::Windows1256 => &tables::WINDOWS_1256,
-            Self::Windows1257 => &tables::WINDOWS_1257,
-            Self::Windows1258 => &tables::WINDOWS_1258,
-            Self::XMacCyrillic => &tables::X_MAC_CYRILLIC,
-            _ => return None,
-        })
-    }
-}
+pub use makepad_web_types::charset::Charset;
 
 const PRESCAN: usize = 1024;
 
-/// The encoding a WHATWG charset label names.
+/// The encoding a WHATWG charset label names. Quotes are trimmed with the
+/// ASCII whitespace for headers that quote the label.
 pub fn from_label(label: &str) -> Option<Charset> {
-    let label = label.trim_matches(|c: char| matches!(c, '\t' | '\n' | '\x0C' | '\r' | ' ' | '"' | '\'')).to_ascii_lowercase();
-    Some(match label.as_str() {
-        "unicode-1-1-utf-8" | "unicode11utf8" | "unicode20utf8" | "utf-8" | "utf8" | "x-unicode20utf8" => Charset::Utf8,
-        "utf-16" | "utf-16le" | "csunicode" | "iso-10646-ucs-2" | "ucs-2" | "unicode" | "unicodefeff" => Charset::Utf16Le,
-        "utf-16be" | "unicodefffe" => Charset::Utf16Be,
-        "ansi_x3.4-1968" | "ascii" | "cp1252" | "cp819" | "csisolatin1" | "ibm819" | "iso-8859-1" | "iso-ir-100"
-        | "iso8859-1" | "iso88591" | "iso_8859-1" | "iso_8859-1:1987" | "l1" | "latin1" | "us-ascii"
-        | "windows-1252" | "x-cp1252" => Charset::Windows1252,
-        "866" | "cp866" | "csibm866" | "ibm866" => Charset::Ibm866,
-        "csisolatin2" | "iso-8859-2" | "iso-ir-101" | "iso8859-2" | "iso88592" | "iso_8859-2" | "iso_8859-2:1987"
-        | "l2" | "latin2" => Charset::Iso8859_2,
-        "csisolatin3" | "iso-8859-3" | "iso-ir-109" | "iso8859-3" | "iso88593" | "iso_8859-3" | "iso_8859-3:1988"
-        | "l3" | "latin3" => Charset::Iso8859_3,
-        "csisolatin4" | "iso-8859-4" | "iso-ir-110" | "iso8859-4" | "iso88594" | "iso_8859-4" | "iso_8859-4:1988"
-        | "l4" | "latin4" => Charset::Iso8859_4,
-        "csisolatincyrillic" | "cyrillic" | "iso-8859-5" | "iso-ir-144" | "iso8859-5" | "iso88595" | "iso_8859-5"
-        | "iso_8859-5:1988" => Charset::Iso8859_5,
-        "arabic" | "asmo-708" | "csiso88596e" | "csiso88596i" | "csisolatinarabic" | "ecma-114" | "iso-8859-6"
-        | "iso-8859-6-e" | "iso-8859-6-i" | "iso-ir-127" | "iso8859-6" | "iso88596" | "iso_8859-6"
-        | "iso_8859-6:1987" => Charset::Iso8859_6,
-        "csisolatingreek" | "ecma-118" | "elot_928" | "greek" | "greek8" | "iso-8859-7" | "iso-ir-126"
-        | "iso8859-7" | "iso88597" | "iso_8859-7" | "iso_8859-7:1987" | "sun_eu_greek" => Charset::Iso8859_7,
-        "csiso88598e" | "csisolatinhebrew" | "hebrew" | "iso-8859-8" | "iso-8859-8-e" | "iso-ir-138" | "iso8859-8"
-        | "iso88598" | "iso_8859-8" | "iso_8859-8:1988" | "visual" => Charset::Iso8859_8,
-        "csiso88598i" | "iso-8859-8-i" | "logical" => Charset::Iso8859_8I,
-        "csisolatin6" | "iso-8859-10" | "iso-ir-157" | "iso8859-10" | "iso885910" | "l6" | "latin6" => Charset::Iso8859_10,
-        "iso-8859-13" | "iso8859-13" | "iso885913" => Charset::Iso8859_13,
-        "iso-8859-14" | "iso8859-14" | "iso885914" => Charset::Iso8859_14,
-        "csisolatin9" | "iso-8859-15" | "iso8859-15" | "iso885915" | "iso_8859-15" | "l9" => Charset::Iso8859_15,
-        "iso-8859-16" => Charset::Iso8859_16,
-        "cskoi8r" | "koi" | "koi8" | "koi8-r" | "koi8_r" => Charset::Koi8R,
-        "koi8-ru" | "koi8-u" => Charset::Koi8U,
-        "csmacintosh" | "mac" | "macintosh" | "x-mac-roman" => Charset::Macintosh,
-        "dos-874" | "iso-8859-11" | "iso8859-11" | "iso885911" | "tis-620" | "windows-874" => Charset::Windows874,
-        "cp1250" | "windows-1250" | "x-cp1250" => Charset::Windows1250,
-        "cp1251" | "windows-1251" | "x-cp1251" => Charset::Windows1251,
-        "cp1253" | "windows-1253" | "x-cp1253" => Charset::Windows1253,
-        "cp1254" | "csisolatin5" | "iso-8859-9" | "iso-ir-148" | "iso8859-9" | "iso88599" | "iso_8859-9"
-        | "iso_8859-9:1989" | "l5" | "latin5" | "windows-1254" | "x-cp1254" => Charset::Windows1254,
-        "cp1255" | "windows-1255" | "x-cp1255" => Charset::Windows1255,
-        "cp1256" | "windows-1256" | "x-cp1256" => Charset::Windows1256,
-        "cp1257" | "windows-1257" | "x-cp1257" => Charset::Windows1257,
-        "cp1258" | "windows-1258" | "x-cp1258" => Charset::Windows1258,
-        "x-mac-cyrillic" | "x-mac-ukrainian" => Charset::XMacCyrillic,
-        "csshiftjis" | "ms932" | "ms_kanji" | "shift-jis" | "shift_jis" | "sjis" | "windows-31j" | "x-sjis" => Charset::ShiftJis,
-        _ => return None,
-    })
+    let label = label.trim_matches(|c: char| matches!(c, '\t' | '\n' | '\x0C' | '\r' | ' ' | '"' | '\''));
+    Charset::for_label(label)
 }
 
 /// The value of the `charset=` parameter in a content type.
@@ -285,57 +97,12 @@ pub(crate) fn meta_prescan(bytes: &[u8]) -> Option<Charset> {
         if let Some(found) = label.and_then(from_label) {
             return Some(match found {
                 Charset::Utf16Le | Charset::Utf16Be => Charset::Utf8,
+                Charset::XUserDefined => Charset::Windows1252,
                 other => other,
             });
         }
     }
     None
-}
-
-fn decode_shift_jis(bytes: &[u8], fatal: bool) -> Result<String, ()> {
-    let jis = tables::jis0208();
-    let mut out = String::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        let b = bytes[i];
-        i += 1;
-        if b <= 0x80 {
-            out.push(b as char);
-        } else if (0xA1..=0xDF).contains(&b) {
-            out.push(char::from_u32(0xFF61 + (b - 0xA1) as u32).unwrap());
-        } else if (0x81..=0x9F).contains(&b) || (0xE0..=0xFC).contains(&b) {
-            if i >= bytes.len() {
-                if fatal { return Err(()); }
-                out.push('\u{FFFD}');
-                break;
-            }
-            let trail = bytes[i];
-            i += 1;
-            let cp = if (0x40..=0x7E).contains(&trail) || (0x80..=0xFC).contains(&trail) {
-                let offset = if trail < 0x7F { 0x40 } else { 0x41 };
-                let lead_offset = if b < 0xA0 { 0x81 } else { 0xC1 };
-                let ptr = (b as usize - lead_offset) * 188 + (trail as usize - offset);
-                if (8836..=10715).contains(&ptr) {
-                    (0xE000 + ptr - 8836) as u32
-                } else {
-                    jis.get(ptr).copied().unwrap_or(0) as u32
-                }
-            } else {
-                0
-            };
-            if let Some(ch) = (cp != 0).then(|| char::from_u32(cp)).flatten() {
-                out.push(ch);
-            } else {
-                if fatal { return Err(()); }
-                out.push('\u{FFFD}');
-                if trail < 0x80 { i -= 1; }
-            }
-        } else {
-            if fatal { return Err(()); }
-            out.push('\u{FFFD}');
-        }
-    }
-    Ok(out)
 }
 
 pub fn decode_with_fatal(bytes: &[u8], charset: Charset, fatal: bool) -> Result<String, ()> {
@@ -379,35 +146,206 @@ pub fn decode_with_fatal(bytes: &[u8], charset: Charset, fatal: bool) -> Result<
             }
             if bytes.len() % 2 != 0 {
                 if fatal { return Err(()); }
-                out.push('\u{FFFD}');
+                // A lead surrogate and a lone byte at the end are one error.
+                let lead_surrogate = bytes.len() >= 3 && {
+                    let pair = [bytes[bytes.len() - 3], bytes[bytes.len() - 2]];
+                    let unit = if charset == Charset::Utf16Le { u16::from_le_bytes(pair) } else { u16::from_be_bytes(pair) };
+                    (0xD800..=0xDBFF).contains(&unit)
+                };
+                if !lead_surrogate { out.push('\u{FFFD}'); }
             }
             Ok(out)
         }
-        Charset::ShiftJis => decode_shift_jis(bytes, fatal),
-        _ => unreachable!(),
+        Charset::XUserDefined => Ok(bytes.iter().map(|&b| {
+            if b < 0x80 { b as char } else { char::from_u32(0xF700 + u32::from(b)).unwrap_or('\u{FFFD}') }
+        }).collect()),
+        // The whole of a non-empty input is one error.
+        Charset::Replacement if bytes.is_empty() => Ok(String::new()),
+        Charset::Replacement if fatal => Err(()),
+        Charset::Replacement => Ok('\u{FFFD}'.into()),
+        _ => decode_multi_byte(bytes, charset, &mut Iso2022Jp::default(), true, fatal).map(|(text, _)| text),
     }
 }
 
-pub fn decode_with(bytes: &[u8], charset: Charset) -> String {
-    decode_with_fatal(bytes, charset, false).unwrap_or_default()
+/// The standard's encoder over a whole string: `bytes` receives the output a piece at a
+/// time, `None` first and the code point for each one the encoding cannot write.
+fn encode_each(text: &str, charset: Charset, mut piece: impl FnMut(&[u8], Option<char>)) {
+    let charset = charset.output_encoding();
+    if charset == Charset::Utf8 {
+        return piece(text.as_bytes(), None);
+    }
+    let table = charset.single_byte_table();
+    let mut jis = multibyte::Iso2022JpEncoder::default();
+    let mut out = Vec::with_capacity(16);
+    for ch in text.chars() {
+        out.clear();
+        let error = if charset == Charset::Iso2022Jp {
+            jis.encode(ch, &mut out)
+        } else if ch.is_ascii() {
+            out.push(ch as u8);
+            None
+        } else if let Some(table) = table {
+            match table.iter().position(|&cp| cp != 0 && u32::from(cp) == u32::from(ch)) {
+                Some(at) => { out.push(0x80 + at as u8); None }
+                None => Some(ch),
+            }
+        } else if charset == Charset::XUserDefined {
+            match u32::from(ch) {
+                cp @ 0xF780..=0xF7FF => { out.push(cp as u8); None }
+                _ => Some(ch),
+            }
+        } else {
+            (!multibyte::encode_multi_byte(ch, charset, &mut out)).then_some(ch)
+        };
+        piece(&out, error);
+    }
+    out.clear();
+    jis.finish(&mut out);
+    piece(&out, None);
 }
 
-fn decode(bytes: &[u8], content_type: Option<&str>, declared: fn(&[u8]) -> Option<Charset>) -> String {
-    for (mark, charset) in [
-        (&[0xEF, 0xBB, 0xBF][..], Charset::Utf8),
-        (&[0xFE, 0xFF][..], Charset::Utf16Be),
-        (&[0xFF, 0xFE][..], Charset::Utf16Le),
-    ] {
-        if let Some(rest) = bytes.strip_prefix(mark) {
-            return decode_with(rest, charset);
+/// The bytes a form submits for `text` in a document's encoding: what it cannot write
+/// becomes a decimal character reference (URL Standard, `application/x-www-form-urlencoded`
+/// serializing; HTML form submission).
+pub fn encode_form(text: &str, charset: Charset) -> Vec<u8> {
+    let mut bytes = Vec::with_capacity(text.len());
+    encode_each(text, charset, |out, error| {
+        bytes.extend_from_slice(out);
+        if let Some(ch) = error {
+            bytes.extend_from_slice(format!("&#{};", u32::from(ch)).as_bytes());
         }
+    });
+    bytes
+}
+
+/// The URL Standard's "percent-encode after encoding". The character reference for
+/// an unmappable scalar always escapes `&`, `#` and `;`, even in a query.
+fn append_encoded(out: &mut String, text: &str, charset: Charset, set: PercentEncodeSet) {
+    encode_each(text, charset, |bytes, error| {
+        set.append(out, bytes);
+        if let Some(ch) = error {
+            out.push_str(&format!("%26%23{}%3B", u32::from(ch)));
+        }
+    });
+}
+
+/// Encode a query using the document's charset. Special schemes also escape apostrophes.
+pub fn encode_query(text: &str, charset: Charset, special: bool) -> String {
+    let mut query = String::with_capacity(text.len());
+    let set = if special { PercentEncodeSet::SpecialQuery } else { PercentEncodeSet::Query };
+    append_encoded(&mut query, text, charset, set);
+    query
+}
+
+/// The URL parser's encoding override, for a `url` parsed (as UTF-8) from `input` in a
+/// document encoded as `charset`: a query that came from `input` is encoded again in that
+/// encoding. An inherited query stays, and so does one of a `ws:` or non-special URL.
+pub fn encode_url_query(url: &mut Url, input: &str, charset: Charset) {
+    if charset.output_encoding() == Charset::Utf8 || !matches!(url.scheme(), "http" | "https" | "file" | "ftp") {
+        return;
     }
+    let input = input.trim_matches(|c: char| c <= ' ').replace(['\t', '\n', '\r'], "");
+    let before_fragment = input.split('#').next().unwrap_or("");
+    if let Some((_, query)) = before_fragment.split_once('?') {
+        // The setter drops one leading `?` and leaves what is already encoded.
+        url.set_search(&format!("?{}", encode_query(query, charset, true)));
+    }
+}
+
+/// The encoding a form submits in (HTML "picking an encoding for the form"): the first
+/// `accept-charset` token that names one, UTF-8 if there are tokens but none does, else
+/// the document's.
+pub fn form_encoding(accept_charset: Option<&str>, document: Charset) -> Charset {
+    let mut labels = accept_charset.unwrap_or("").split_ascii_whitespace().peekable();
+    let picked = match labels.peek() {
+        Some(_) => labels.find_map(from_label).unwrap_or(Charset::Utf8),
+        None => document,
+    };
+    picked.output_encoding()
+}
+
+/// The `application/x-www-form-urlencoded` serializer in an encoding.
+pub fn encode_urlencoded(pairs: &[(String, String)], charset: Charset) -> String {
+    let mut out = String::new();
+    for (name, value) in pairs {
+        append_urlencoded_pair(&mut out, name, value, charset);
+    }
+    out
+}
+
+pub(crate) fn append_urlencoded_pair(out: &mut String, name: &str, value: &str, charset: Charset) {
+    if !out.is_empty() { out.push('&'); }
+    append_encoded(out, name, charset, PercentEncodeSet::Form);
+    out.push('=');
+    append_encoded(out, value, charset, PercentEncodeSet::Form);
+}
+
+/// Lossy decoding, for documents and files.
+pub fn decode_with(bytes: &[u8], charset: Charset) -> String {
+    decode_with_fatal(bytes, charset, false).unwrap_or_else(|()| String::from_utf8_lossy(bytes).into_owned())
+}
+
+fn encoding<'a>(bytes: &'a [u8], content_type: Option<&str>, declared: impl FnOnce(&[u8]) -> Option<Charset>) -> (&'a [u8], Charset) {
+    if let Some(tagged) = Charset::strip_bom(bytes) { return tagged; }
     let charset = content_type
         .and_then(charset_parameter)
         .and_then(from_label)
         .or_else(|| declared(bytes))
         .unwrap_or(Charset::Utf8);
+    (bytes, charset)
+}
+
+fn decode(bytes: &[u8], content_type: Option<&str>, declared: impl FnOnce(&[u8]) -> Option<Charset>) -> String {
+    let (bytes, charset) = encoding(bytes, content_type, declared);
     decode_with(bytes, charset)
+}
+
+/// Wait for enough input to disambiguate a split BOM or a partial
+/// encoding declaration before committing a network document.
+pub(crate) fn html_encoding(bytes: &[u8], content_type: &str, last: bool) -> Option<Charset> {
+    if let Some((_, charset)) = Charset::strip_bom(bytes) { return Some(charset); }
+    if bytes.len() < 3 && [Charset::Utf8, Charset::Utf16Le, Charset::Utf16Be].iter().any(|c| c.bom().starts_with(bytes)) {
+        return None;
+    }
+    if let Some(charset) = charset_parameter(content_type).and_then(from_label) { return Some(charset); }
+    if last || bytes.len() >= PRESCAN {
+        return Some(meta_prescan(bytes).unwrap_or(Charset::Utf8));
+    }
+    // A label split inside an attribute is not a declaration yet.
+    let end = bytes.iter().rposition(|&b| b == b'>')?;
+    meta_prescan(&bytes[..=end])
+}
+
+/// Decode only whole code points. The caller retains the suffix and
+/// supplies it with the next chunk, including a final empty flush.
+pub(crate) fn decode_chunk(bytes: &[u8], charset: Charset, jis: &mut Iso2022Jp, last: bool, fatal: bool) -> Result<(String, usize), ()> {
+    if is_multi_byte(charset) {
+        return decode_multi_byte(bytes, charset, jis, last, fatal);
+    }
+    let used = if last { bytes.len() } else { complete_prefix(charset, bytes) };
+    Ok((decode_with_fatal(&bytes[..used], charset, fatal)?, used))
+}
+
+fn complete_prefix(charset: Charset, bytes: &[u8]) -> usize {
+    match charset {
+        Charset::Utf8 => {
+            // A possible incomplete code point starts in the last three bytes.
+            let start = bytes.len().saturating_sub(3);
+            for i in start..bytes.len() {
+                if bytes[i] >= 0xc2 && std::str::from_utf8(&bytes[i..])
+                    .is_err_and(|e| e.valid_up_to() == 0 && e.error_len().is_none()) { return i; }
+            }
+            bytes.len()
+        }
+        Charset::Utf16Le | Charset::Utf16Be => {
+            let n = bytes.len() & !1;
+            if n < 2 { return n; }
+            let pair = [bytes[n-2], bytes[n-1]];
+            let unit = if charset == Charset::Utf16Le { u16::from_le_bytes(pair) } else { u16::from_be_bytes(pair) };
+            if (0xd800..=0xdbff).contains(&unit) { n-2 } else { n }
+        }
+        _ => bytes.len(),
+    }
 }
 
 /// The text of an HTML document.
@@ -435,19 +373,17 @@ pub fn decode_text(bytes: &[u8], content_type: Option<&str>) -> String {
 /// Decodes text using BOM, `Content-Type` charset, an explicit fallback label
 /// (such as `<script charset="...">`), or UTF-8.
 pub fn decode_text_with_fallback(bytes: &[u8], content_type: Option<&str>, fallback: Option<&str>) -> String {
-    for (mark, charset) in [
-        (&[0xEF, 0xBB, 0xBF][..], Charset::Utf8),
-        (&[0xFE, 0xFF][..], Charset::Utf16Be),
-        (&[0xFF, 0xFE][..], Charset::Utf16Le),
-    ] {
-        if let Some(rest) = bytes.strip_prefix(mark) {
-            return decode_with(rest, charset);
-        }
-    }
-    let charset = content_type
-        .and_then(charset_parameter)
-        .and_then(from_label)
-        .or_else(|| fallback.and_then(from_label))
-        .unwrap_or(Charset::Utf8);
-    decode_with(bytes, charset)
+    decode(bytes, content_type, |_| fallback.and_then(from_label))
+}
+
+/// Reuse the network allocation for UTF-8 bundles. Report the actual
+/// encoding so the loader only saves bytecode for the bytes it keyed.
+pub(crate) fn decode_script(bytes: Vec<u8>, content_type: Option<&str>, fallback: Option<&str>) -> (String, Charset) {
+    let (body, charset) = encoding(&bytes, content_type, |_| fallback.and_then(from_label));
+    let source = if charset == Charset::Utf8 && body.len() == bytes.len() {
+        String::from_utf8(bytes).unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned())
+    } else {
+        decode_with(body, charset)
+    };
+    (source, charset)
 }

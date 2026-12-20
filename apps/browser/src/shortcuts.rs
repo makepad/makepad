@@ -1,7 +1,7 @@
 //! The browser's keyboard shortcuts. The command key is Cmd or Ctrl on every platform:
 //! new tab (T, N), close tab (W), location bar (L), reload (R), back and forward ([ ]),
-//! tab N (1-8, 9 the last), zoom (+ / - / 0), find (F), bookmark (D), Settings (,), and the console
-//! (F12, or with Alt+J), inspect elements (Cmd/Ctrl+Alt+I). Ctrl+Tab and Ctrl+Shift+Tab, Cmd/Ctrl+Shift+[ ] cycle tabs.
+//! tab N (1-8, 9 the last), zoom (+ / - / 0), find (F), bookmark (D), print to PDF (P), Settings (,),
+//! and the console (F12, or with Alt+J), inspect elements (Cmd/Ctrl+Alt+I). Ctrl+Tab and Ctrl+Shift+Tab, Cmd/Ctrl+Shift+[ ] cycle tabs.
 //! None of them reaches the page.
 #![forbid(unsafe_code)]
 
@@ -53,6 +53,7 @@ pub fn is_app_shortcut(key_event: &KeyEvent) -> bool {
             || matches!(
                 key_event.key_code,
                 KeyCode::KeyT | KeyCode::KeyW | KeyCode::KeyL | KeyCode::KeyR | KeyCode::KeyN | KeyCode::KeyF | KeyCode::KeyD
+                    | KeyCode::KeyP
                     | KeyCode::LBracket | KeyCode::RBracket
                     | KeyCode::Key1 | KeyCode::Key2 | KeyCode::Key3 | KeyCode::Key4 | KeyCode::Key5
                     | KeyCode::Key6 | KeyCode::Key7 | KeyCode::Key8 | KeyCode::Key9
@@ -114,6 +115,7 @@ impl crate::App {
                 self.ui.text_input(cx, ids!(elements_find)).set_key_focus(cx),
             KeyCode::KeyF => self.open_find(cx),
             KeyCode::KeyD => self.toggle_bookmark(cx),
+            KeyCode::KeyP => self.print_page(cx),
             KeyCode::KeyR => {
                 self.with_webview(cx, |cx, wv| wv.reload(cx));
                 self.refresh_chrome(cx);
@@ -170,7 +172,7 @@ mod tests {
         let key = |key_code, logo, control| KeyEvent {
             key_code, modifiers: KeyModifiers { logo, control, ..KeyModifiers::default() }, ..KeyEvent::default()
         };
-        for code in [KeyCode::KeyT, KeyCode::KeyF, KeyCode::Equals, KeyCode::Minus, KeyCode::Key0, KeyCode::KeyD] {
+        for code in [KeyCode::KeyT, KeyCode::KeyP, KeyCode::KeyF, KeyCode::Equals, KeyCode::Minus, KeyCode::Key0, KeyCode::KeyD] {
             assert!(is_app_shortcut(&key(code, true, false)) && is_app_shortcut(&key(code, false, true)), "{code:?} with Cmd or Ctrl");
             assert!(!is_app_shortcut(&key(code, false, false)), "{code:?} alone is the page's");
         }

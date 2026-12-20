@@ -96,7 +96,7 @@ fn with_proxy_depth<T>(cx: &mut JsContext, proxy: ObjId, name: Atom, key: Option
         return Err(cx.vm.type_error(&format!("Cannot perform '{name}' on a proxy that has been revoked")));
     };
     cx.vm.proxy_depth += 1;
-    let result = cx.with_roots(|cx| {
+    let result = cx.with_temp_roots(|cx| {
         cx.root(JsValue::from_obj(proxy));
         cx.root(JsValue::from_obj(t));
         let handler = cx.root(JsValue::from_obj(h));
@@ -187,12 +187,13 @@ pub(crate) fn proxy_get_own_prop(cx: &mut JsContext, p: ObjId, key: Atom) -> JsR
 }
 
 pub(crate) fn proxy_define_own_prop(cx: &mut JsContext, p: ObjId, key: Atom, d: PropDesc) -> JsResult<bool> {
-    cx.with_roots(|cx| {
+    cx.with_temp_roots(|cx| {
         d.root(cx);
         with_proxy_depth(cx, p, Atom::DEFINE_PROPERTY, Some(key), &[], |cx, t| {
             if t.method.is_none() { return cx.mop_define_own_prop(t.target, key, d); }
             let desc = d.to_js_object(cx.vm);
             if !t.boolean(cx, &[t.target(), t.key, desc])? { return Ok(false); }
+            if cx.vm.is_platform_proxy(p) { return Ok(true); }
             let current = cx.mop_get_own_prop(t.target, key)?;
             if let Some(c) = current { c.root(cx); }
             let extensible = cx.mop_is_extensible(t.target)?;
@@ -393,8 +394,7 @@ pub(super) fn install(vm: &mut Vm) {
     vm.define_value(vm.global, name, JsValue::from_obj(proxy), PropFlags::HIDDEN);
     methods(vm, proxy, &[("revocable", 2, revocable)]);
     let reflect = vm.new_object();
-    let tag = vm.new_string("Reflect");
-    vm.define_value(reflect, Atom::SYM_TO_STRING_TAG, tag, PropFlags(PropFlags::CONFIGURABLE));
+    vm.define_tag(reflect, "Reflect");
     vm.define_value(vm.global, Atom::REFLECT, JsValue::from_obj(reflect), PropFlags::HIDDEN);
     methods(vm, reflect, &[
         ("apply", 3, reflect_apply), ("construct", 2, reflect_construct), ("defineProperty", 3, reflect_define),

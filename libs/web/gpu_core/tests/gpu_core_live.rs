@@ -181,7 +181,7 @@ fn make_depth_stencil_blend_pipeline(
             depth_bias_slope_scale: 0.0,
             depth_bias_clamp: 0.0,
         }),
-        color_targets: vec![GpuColorTargetState {
+        color_targets: vec![Some(GpuColorTargetState {
             format: GpuTextureFormat::Bgra8Unorm,
             blend: Some(GpuBlendState {
                 color: GpuBlendComponent {
@@ -196,11 +196,12 @@ fn make_depth_stencil_blend_pipeline(
                 },
             }),
             write_mask: GpuColorWrite::ALL,
-        }],
+        })],
         sample_count: 1,
         sample_mask: u32::MAX,
         alpha_to_coverage: false,
         is_webgl: true,
+        depth_slots: 0,
         label: None,
     }
 }
@@ -251,6 +252,7 @@ fn gpu_core_headless_and_offscreen_triangle_render() {
         dev.submit(&[GpuCommand::RenderPass {
             label: Some("headless-tri".into()),
             color_attachments: vec![GpuColorAttachment {
+                view_format: None,
                 target: GpuRenderTarget::Canvas(surf),
                 resolve_target: None,
                 load_op: GpuLoadOp::Clear([0.0, 0.0, 0.0, 1.0]),
@@ -349,6 +351,7 @@ fn gpu_core_headless_and_offscreen_triangle_render() {
     dev.submit(&[GpuCommand::RenderPass {
         label: Some("live-red-tri-depth-stencil-blend".into()),
         color_attachments: vec![GpuColorAttachment {
+            view_format: None,
             target: GpuRenderTarget::Canvas(surf),
             resolve_target: None,
             load_op: GpuLoadOp::Clear([0.0, 0.0, 0.0, 1.0]),

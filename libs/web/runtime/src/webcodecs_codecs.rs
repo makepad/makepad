@@ -4,13 +4,13 @@
 
 use crate::events_js::{dispatch, idl, LiveEvent};
 use crate::fetch_js::Capability;
-use crate::js_host::{accessor, arg, internal, method, own, report_throw, with_host, HostClass, WebHost};
+use crate::js_host::{accessor, arg, internal, method, own, report_throw, host_parts, with_host, HostClass, WebHost};
 use crate::messaging_js::{define_interface, new_proto};
 use crate::webcodecs_js::*;
 use crate::webcodecs_media::{self as media, alaw, expand, packet, ulaw, Audio, Chunk, Frame, Media, Sample};
 use makepad_js::{error::JsResult, vm::Vm, JsContext, JsException, JsValue};
 use makepad_opus as opus;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 #[derive(Clone, Copy, PartialEq)]
 pub(super) enum Kind {
@@ -43,14 +43,257 @@ impl Kind {
         }
     }
 }
+#[cfg(feature = "rtc")]
+use makepad_web_rtc::video::{self, StreamVideoCodec as Family};
+
+#[cfg(feature = "rtc")]
+#[derive(Clone)]
+pub(super) struct VideoConfig {
+    family: Family,
+    baseline: bool,
+    annex_b: bool,
+    nal_size: u8,
+    headers: Vec<u8>,
+    fps: u32,
+}
+
+#[cfg(feature = "rtc")]
+impl VideoConfig {
+    pub(super) fn parse(cx: &mut JsContext, init: JsValue, out: makepad_js::ObjId, kind: Kind, codec: &str,
+             width: u32, height: u32, description: &[u8]) -> JsResult<Option<Self>> {
+        let family = match codec.split_once('.').map(|s| s.0) {
+            Some("avc1" | "avc3") => Family::H264,
+            Some("hev1" | "hvc1") => Family::Hevc,
+            Some("vp09") => Family::Vp9,
+            Some("av01") => Family::Av1,
+            _ => return Ok(None),
+        };
+        let acceleration = option(cx, init, "hardwareAcceleration")?;
+        let preference = if acceleration.is_undefined() { String::from("no-preference") }
+            else { cx.to_string(acceleration)?.to_string() };
+        if !matches!(preference.as_str(), "no-preference" | "prefer-software" | "prefer-hardware") {
+            return Err(cx.vm.type_error("Invalid hardwareAcceleration"));
+        }
+        let value = cx.vm.new_string(&preference);
+        crate::js_host::field(cx.vm, out, "hardwareAcceleration", value);
+        // The preference is a hint: every video codec here is the platform's.
+        let mut support = with_host(cx, |_, h| Ok(h.media_playback.codec_support.clone()))?;
+        let baseline = family == Family::H264 && codec.get(5..7) == Some("42");
+        if kind.encode() {
+            if width % 2 != 0 || height % 2 != 0 { return Ok(None); }
+            // The encoder is probed separately on the serial codec worker.
+            support.h264.supported = true;
+            support.hevc.supported = true;
+            support.vp9.supported = true;
+            support.av1.supported = true;
+            for cap in [&mut support.h264, &mut support.hevc, &mut support.vp9, &mut support.av1] { cap.ten_bit = false; }
+        }
+        let mime = format!("video/mp4; codecs=\"{codec}\"");
+        let probe = crate::media_codecs::probe_mime(&mime, &support, true, (width > 0).then_some((width, height)));
+        if !probe.supported || !probe.has_video { return Ok(None); }
+        let mut config = Self { family, baseline, annex_b: false, nal_size: 0, headers: vec![], fps: 30 };
+        if kind.encode() {
+            let frame_rate = option(cx, init, "framerate")?;
+            if !frame_rate.is_undefined() {
+                let rate = cx.to_number(frame_rate)?;
+                if !rate.is_finite() || rate <= 0. || rate > u32::MAX as f64 { return Err(cx.vm.type_error("Invalid framerate")); }
+                config.fps = rate.round().max(1.) as u32;
+                crate::js_host::field(cx.vm, out, "framerate", JsValue::number(rate));
+            }
+            if matches!(family, Family::Vp9 | Family::Av1) { config.annex_b = true; return Ok(Some(config)); }
+            let name = if family == Family::H264 { "avc" } else { "hevc" };
+            let format = option(cx, init, name)?;
+            if !format.is_undefined() {
+                let f = option(cx, format, "format")?;
+                if !f.is_undefined() {
+                    let f = cx.to_string(f)?.to_string();
+                    if f != "annexb" && f != name { return Err(cx.vm.type_error("Invalid video bitstream format")); }
+                    config.annex_b = f == "annexb";
+                    let dict = cx.vm.new_object();
+                    let text = cx.vm.new_string(&f);
+                    crate::js_host::field(cx.vm, dict, "format", text);
+                    crate::js_host::field(cx.vm, out, name, JsValue::from_obj(dict));
+                }
+            }
+        } else if !description.is_empty() {
+            use makepad_mp4_index as mp4;
+            match family {
+                Family::H264 => {
+                    let Ok((sps, pps, nal_length_size)) = mp4::parse_avcc_with(description, codec.starts_with("avc3.")) else { return Ok(None) };
+                    config.headers = mp4::parameter_sets_annex_b(&mp4::VideoCodec::H264 { sps, pps, nal_length_size });
+                    config.nal_size = nal_length_size;
+                }
+                Family::Hevc => {
+                    let Ok(sets @ mp4::VideoCodec::Hevc { nal_length_size, .. }) = mp4::parse_hvcc(description) else { return Ok(None) };
+                    config.headers = mp4::parameter_sets_annex_b(&sets);
+                    config.nal_size = nal_length_size;
+                }
+                Family::Av1 => {
+                    let Ok(record) = mp4::parse_av1c(description) else { return Ok(None) };
+                    config.headers = record.config_obus;
+                }
+                Family::Vp9 => {}
+            }
+        }
+        Ok(Some(config))
+    }
+
+    fn access_unit<'a>(&self, chunk: &'a Chunk) -> Result<std::borrow::Cow<'a, [u8]>, String> {
+        if self.nal_size > 0 {
+            let mut out = if chunk.key { self.headers.clone() } else { Vec::new() };
+            makepad_mp4_index::sample_to_annex_b(&chunk.bytes, self.nal_size, &mut out).map_err(|e| e.to_string())?;
+            return Ok(out.into());
+        }
+        if chunk.key && self.family == Family::Av1 && !self.headers.is_empty() {
+            return Ok(crate::mse_engine::av1_key_unit(&chunk.bytes, &self.headers).into());
+        }
+        Ok(chunk.bytes.as_slice().into())
+    }
+}
+
+#[cfg(feature = "rtc")]
+enum VideoEngine {
+    Decode(video::VideoStreamDecoder),
+    Encode(video::VideoStreamEncoder),
+}
+
+#[cfg(feature = "rtc")]
+impl Config {
+    fn encoder_options(&self, v: &VideoConfig) -> video::VideoStreamEncoderOptions {
+        video::VideoStreamEncoderOptions {
+            width: self.width as u32, height: self.height as u32, codec: v.family,
+            bitrate_kbps: self.bitrate.div_ceil(1000), fps: v.fps,
+            constrained_baseline: v.baseline, low_latency: true, ..Default::default()
+        }
+    }
+
+    fn open_video(&self) -> Result<VideoEngine, String> {
+        let v = self.video.as_ref().ok_or("Unsupported video configuration")?;
+        let (w, h) = (self.width as u32, self.height as u32);
+        if self.kind.encode() {
+            let options = self.encoder_options(v);
+            return video::VideoStreamEncoder::new(options).map(VideoEngine::Encode).map_err(|e| e.to_string());
+        }
+        let decoder = if w == 0 { video::VideoStreamDecoder::new_gpu(v.family) }
+            else { video::VideoStreamDecoder::with_size_hint_gpu(v.family, [w, h]) };
+        decoder.map(VideoEngine::Decode).map_err(|e| e.to_string())
+    }
+
+    fn open_aac_encoder(&self) -> Result<video::AacStreamEncoder, String> {
+        video::AacStreamEncoder::new(self.rate, self.channels as u32, self.bitrate).map_err(|e| e.to_string())
+    }
+
+    pub(super) fn probe(&self) -> Result<(), String> {
+        if !self.supported() { return Err("Invalid configuration".into()); }
+        if self.codec == "mp4a.40.2" {
+            if self.kind.encode() { return self.open_aac_encoder().map(drop); }
+            return video::AudioStreamDecoder::decodes_aac().then_some(()).ok_or_else(|| "No AAC decoder".into());
+        }
+        let v = self.video.as_ref().ok_or("Unsupported video")?;
+        if video::VideoStreamEncoder::encodes(self.encoder_options(v)) { Ok(()) }
+        else { Err("Unsupported platform encoder".into()) }
+    }
+}
+
+#[cfg(feature = "rtc")]
+impl Engine {
+    fn video(&mut self, input: Option<Media>, key: bool) -> Result<Vec<Media>, String> {
+        let cfg = &mut self.cfg;
+        let v = cfg.video.as_ref().ok_or("Unsupported video")?;
+        let draining = input.is_none();
+        let mut frames = Vec::new();
+        let mut packets = Vec::new();
+        let engine = self.video.as_mut().ok_or("Unconfigured video codec")?;
+        match input {
+            Some(Media::Video(frame)) => {
+                let pixels = media::resize(frame.visible_rgba(cfg.limit)?, frame.visible.w, frame.visible.h, cfg.width, cfg.height)?;
+                let mut nv12 = Vec::new();
+                video::nv12::rgba8_to_nv12(&pixels, cfg.width as u32, cfg.height as u32, video::VideoColor::BT709, &mut nv12);
+                let pts = (frame.timestamp * 10.) as i64;
+                self.durations.entry(pts).or_default().push_back(frame.duration);
+                match engine {
+                    VideoEngine::Encode(enc) => {
+                        if key { enc.request_keyframe(); }
+                        packets = enc.push_frame_nv12(&nv12, pts).map_err(|e| e.to_string())?;
+                    }
+                    _ => return Err("Video decoder cannot encode".into()),
+                }
+            }
+            Some(Media::Chunk(c)) => {
+                let data = v.access_unit(&c)?;
+                let pts = (c.timestamp * 10.) as i64;
+                self.durations.entry(pts).or_default().push_back(c.duration);
+                match engine {
+                    VideoEngine::Decode(dec) => frames = dec.push_packet(&data, pts).map_err(|e| e.to_string())?,
+                    _ => return Err("Video encoder cannot decode".into()),
+                }
+            }
+            None => match engine {
+                VideoEngine::Decode(dec) => frames = dec.flush().map_err(|e| e.to_string())?,
+                VideoEngine::Encode(enc) => packets = enc.flush().map_err(|e| e.to_string())?,
+            },
+            _ => return Err("Invalid video codec input".into()),
+        }
+        let mut duration = |pts| {
+            let queue = self.durations.get_mut(&pts)?;
+            let value = queue.pop_front().flatten();
+            if queue.is_empty() { self.durations.remove(&pts); }
+            value
+        };
+        let mut output = Vec::new();
+        for frame in frames {
+            let (w, h) = (frame.width as usize, frame.height as usize);
+            makepad_image_decode::checked_pixel_count_with_limit(w, h, cfg.limit).map_err(|e| e.to_string())?;
+            let (ts, dur) = (frame.pts_100ns as f64 / 10., duration(frame.pts_100ns));
+            let picture = if let Some(gpu) = frame.gpu {
+                Frame::surface(w, h, gpu, ts, dur)
+            } else {
+                let rgb = frame.to_rgb8();
+                if rgb.len() != w * h * 3 { return Err("Invalid decoded video frame".into()); }
+                let rgba = rgb.chunks_exact(3).flat_map(|p| [p[0], p[1], p[2], 255]).collect();
+                Frame::rgba(w, h, Arc::new(rgba), ts, dur)
+            };
+            output.push(Media::Video(picture));
+        }
+        for packet in packets {
+            let bytes = if v.annex_b { packet.data } else if v.family == Family::H264 {
+                let mut sample = Vec::new();
+                let sets = video::annex_b::avc_sample_into(&packet.data, &mut sample);
+                if packet.is_key {
+                    cfg.description = Arc::new(video::annex_b::avc_decoder_config(&sets.sps, &sets.pps).map_err(|e| e.to_string())?);
+                }
+                sample
+            } else {
+                if packet.is_key {
+                    cfg.description = Arc::new(video::hevc_config::hvcc_from_annex_b(&packet.data).ok_or("Missing HEVC headers")?);
+                }
+                video::hevc_config::sample_from_annex_b(&packet.data)
+            };
+            output.push(Media::Chunk(Chunk {
+                video: true, key: packet.is_key, timestamp: packet.pts_100ns as f64 / 10.,
+                duration: duration(packet.pts_100ns), bytes: Arc::new(bytes),
+            }));
+        }
+        if draining { self.durations.clear(); }
+        Ok(output)
+    }
+}
+
 impl Config {
     pub(super) fn supported(&self) -> bool {
         if self.kind.video() {
-            return matches!(self.codec.as_str(), "png" | "mjpeg")
-                && (!self.kind.encode()
-                    || makepad_image_decode::checked_pixel_count_with_limit(self.width, self.height, self.limit).is_ok());
+            if (self.kind.encode() || self.width != 0) &&
+                makepad_image_decode::checked_pixel_count_with_limit(self.width, self.height, self.limit).is_err() { return false; }
+            #[cfg(feature = "rtc")]
+            if self.video.is_some() { return true; }
+            return matches!(self.codec.as_str(), "png" | "mjpeg");
         }
         match self.codec.as_str() {
+            #[cfg(feature = "rtc")]
+            "mp4a.40.2" if self.kind.encode() => (1..=2).contains(&self.channels),
+            #[cfg(feature = "rtc")]
+            "mp4a.40.2" => self.aac && (1..=8).contains(&self.channels)
+                && (self.description.is_empty() || self.description.len() >= 2 && self.description[0] >> 3 == 2),
             "opus" => {
                 self.rate == 48000
                     && matches!(self.channels, 1 | 2)
@@ -76,18 +319,18 @@ pub(super) struct Codec {
     key_required: bool,
     generation: u64,
     dequeue_scheduled: bool,
-    engine: Option<Arc<Mutex<Engine>>>,
+    pub(super) id: u64,
+    supported: bool,
 }
 fn with_codec<R>(cx: &mut JsContext, t: JsValue, f: impl FnOnce(&mut Codec) -> R) -> JsResult<R> {
-    with_host(cx, |vm, h| {
-        let tid = h.receiver_id(vm, t, HostClass::EventTargetObj)?;
-        let token = internal(vm, t, 0);
-        let id = resource_id(vm, h, token).filter(|_| tid != 0);
-        match id.and_then(|id| h.sub.codecs.entries.get_mut(&id)) {
-            Some(Entry::Codec(c)) => Ok(f(c)),
-            _ => Err(vm.type_error("Expected a codec")),
-        }
-    })
+    let (vm, h) = host_parts(cx)?;
+    let tid = h.receiver_id(vm, t, HostClass::EventTargetObj)?;
+    let token = internal(vm, t, 0);
+    let id = resource_id(vm, h, token).filter(|_| tid != 0);
+    match id.and_then(|id| h.sub.codecs.entries.get_mut(&id)) {
+        Some(Entry::Codec(c)) => Ok(f(c)),
+        _ => Err(vm.type_error("Expected a codec")),
+    }
 }
 fn brand(cx: &mut JsContext, t: JsValue, kind: Kind) -> JsResult<()> {
     if with_codec(cx, t, |c| c.kind == kind)? {
@@ -105,21 +348,21 @@ fn new_codec(cx: &mut JsContext, args: &[JsValue], kind: Kind) -> JsResult<JsVal
     if !cx.vm.is_callable(output) || !cx.vm.is_callable(error) {
         return Err(cx.vm.type_error("Expected output and error callbacks"));
     }
-    with_host(cx, |vm, h| {
-        let state = Codec {
-            kind,
-            state: "unconfigured",
-            queue: 0,
-            key_required: true,
-            generation: 0,
-            dequeue_scheduled: false,
-            engine: None,
-        };
-        let token = wrap(vm, h, vm.realm.object_proto, Entry::Codec(state), vec![]);
-        let tid = h.fresh_id();
-        h.host_event_targets.insert(tid, vec![]);
-        Ok(h.alloc_with_proto(vm, HostClass::EventTargetObj, proto, tid, vec![token, output, error]))
-    })
+    let (vm, h) = host_parts(cx)?;
+    let state = Codec {
+        kind,
+        state: "unconfigured",
+        queue: 0,
+        key_required: true,
+        generation: 0,
+        dequeue_scheduled: false,
+        id: h.fresh_id(),
+        supported: false,
+    };
+    let token = wrap(vm, h, vm.realm.object_proto, Entry::Codec(state), vec![]);
+    let tid = h.fresh_id();
+    h.host_event_targets.insert(tid, vec![]);
+    Ok(h.alloc_with_proto(vm, HostClass::EventTargetObj, proto, tid, vec![token, output, error]))
 }
 
 pub(super) fn install(vm: &mut Vm, h: &mut WebHost) {
@@ -150,19 +393,10 @@ pub(super) fn install(vm: &mut Vm, h: &mut WebHost) {
                 }),
                 None,
             );
-            accessor(
-                vm,
-                p,
-                "ondequeue",
-                Some(|cx, t, _| {
-                    brand(cx, t, $kind)?;
-                    idl(cx, t, "dequeue", None)
-                }),
-                Some(|cx, t, a| {
-                    brand(cx, t, $kind)?;
-                    idl(cx, t, "dequeue", Some(arg(a, 0)))
-                }),
-            );
+            crate::events_js::event_handlers!(vm, p, |cx: &mut JsContext, t, event, set| {
+                brand(cx, t, $kind)?;
+                idl(cx, t, event, set)
+            }; "dequeue");
             method(vm, p, "configure", 1, |cx, t, a| {
                 brand(cx, t, $kind)?;
                 configure(cx, t, a)
@@ -197,29 +431,37 @@ fn configure(cx: &mut JsContext, t: JsValue, a: &[JsValue]) -> JsResult<JsValue>
     if with_codec(cx, t, |c| c.state == "closed")? {
         return error(cx, "InvalidStateError", "Codec is closed");
     }
-    if let Some(old) = with_codec(cx, t, |c| c.engine.clone())? {
+    if let Some(old) = with_codec(cx, t, |c| c.supported.then_some(c.id))? {
         // Emit the old encoder's last partial packet ahead of the new configuration.
-        submit(cx, t, Notice::Drain, move || old.lock().map_err(|_| "Codec failed")?.run(None))?;
+        submit_codec(cx, t, Notice::Drain, move |engines| {
+            engines.remove(&old).ok_or("Codec not configured")?.run(None, false)
+        })?;
     }
     let supported = cfg.supported();
-    with_codec(cx, t, |c| {
+    let id = with_codec(cx, t, |c| {
         c.state = "configured";
         c.key_required = true;
-        c.engine = supported.then(|| Arc::new(Mutex::new(Engine::new(cfg.clone()))));
+        c.supported = supported;
+        c.id
     })?;
     if supported {
-        submit(cx, t, Notice::Configure, || Ok(Output::Media(vec![], None)))?;
+        submit_codec(cx, t, Notice::Configure, move |engines| {
+            let mut engine = Engine::new(cfg);
+            let result = engine.configure()?;
+            engines.insert(id, engine);
+            Ok(result)
+        })?;
     } else {
         submit(cx, t, Notice::Unsupported, || Err("Unsupported codec configuration".into()))?;
     }
     Ok(JsValue::UNDEFINED)
 }
 fn process(cx: &mut JsContext, t: JsValue, a: &[JsValue]) -> JsResult<JsValue> {
-    if with_codec(cx, t, |c| c.kind == Kind::VideoEnc)? {
-        // Both video encoders are intra-only. Every output satisfies a key frame request.
-        let _key_frame = option(cx, arg(a, 1), "keyFrame")?;
-    }
-    let (kind, state, engine, guard) = with_codec(cx, t, |c| (c.kind, c.state, c.engine.clone(), c.key_required))?;
+    let key_frame = if with_codec(cx, t, |c| c.kind == Kind::VideoEnc)? {
+        let v = option(cx, arg(a, 1), "keyFrame")?;
+        cx.vm.truthy(v)
+    } else { false };
+    let (kind, state, engine, guard) = with_codec(cx, t, |c| (c.kind, c.state, c.supported.then_some(c.id), c.key_required))?;
     if state != "configured" {
         return error(cx, "InvalidStateError", "Codec is not configured");
     }
@@ -234,7 +476,9 @@ fn process(cx: &mut JsContext, t: JsValue, a: &[JsValue]) -> JsResult<JsValue> {
         c.queue += 1;
         c.key_required = false;
     })?;
-    submit(cx, t, Notice::Process, move || engine.lock().map_err(|_| "Codec failed")?.run(Some(input)))?;
+    submit_codec(cx, t, Notice::Process, move |engines| {
+        engines.get_mut(&engine).ok_or("Codec not configured")?.run(Some(input), key_frame)
+    })?;
     Ok(JsValue::UNDEFINED)
 }
 fn flush(cx: &mut JsContext, t: JsValue, _: &[JsValue]) -> JsResult<JsValue> {
@@ -245,16 +489,16 @@ fn flush(cx: &mut JsContext, t: JsValue, _: &[JsValue]) -> JsResult<JsValue> {
     }
     let engine = with_codec(cx, t, |c| {
         c.key_required = true;
-        c.engine.clone()
+        c.supported.then_some(c.id)
     })?;
-    let r = submit(cx, t, Notice::Flush(cap), move || match engine {
-        Some(e) => e.lock().map_err(|_| "Codec failed")?.run(None),
+    let r = submit_codec(cx, t, Notice::Flush(cap), move |engines| match engine {
+        Some(id) => engines.get_mut(&id).ok_or("Codec not configured")?.run(None, false),
         None => Err("Unsupported configuration".into()),
     });
     if let Err(e) = r {
         return cap.settle(cx, Err(e));
     }
-    Ok(JsValue::from_obj(cap.promise()))
+    Ok(cap.value())
 }
 fn reset(cx: &mut JsContext, t: JsValue, close: bool) -> JsResult<JsValue> {
     if with_codec(cx, t, |c| c.state == "closed")? {
@@ -267,15 +511,16 @@ fn reset(cx: &mut JsContext, t: JsValue, close: bool) -> JsResult<JsValue> {
     Ok(JsValue::UNDEFINED)
 }
 fn clear(cx: &mut JsContext, t: JsValue, close: bool) -> JsResult<()> {
-    let had_queue = with_codec(cx, t, |c| {
+    let (had_queue, id) = with_codec(cx, t, |c| {
         let had_queue = c.queue != 0;
         c.state = if close { "closed" } else { "unconfigured" };
         c.queue = 0;
         c.key_required = true;
-        c.engine = None;
+        c.supported = false;
         c.generation += 1;
-        had_queue
+        (had_queue, c.id)
     })?;
+    with_host(cx, |_, h| { h.sub.codecs.release(id); Ok(()) })?;
     if had_queue {
         notify_dequeue(cx, t)?;
     }
@@ -310,7 +555,7 @@ pub(super) fn completed(cx: &mut JsContext, t: JsValue, n: Notice, r: ResultData
     match r {
         Err(msg) => {
             clear(cx, t, true)?;
-            let name = if matches!(n, Notice::Unsupported) { "NotSupportedError" } else { "EncodingError" };
+            let name = if matches!(n, Notice::Unsupported | Notice::Configure) { "NotSupportedError" } else { "EncodingError" };
             let err = with_host(cx, |vm, h| Ok(h.dom_exception(vm, name, &msg)))?;
             let JsException::Thrown(value) = err else {
                 return Err(err);
@@ -347,12 +592,24 @@ pub(super) fn completed(cx: &mut JsContext, t: JsValue, n: Notice, r: ResultData
                 cap.settle(cx, result)?;
             }
         }
-        Ok(Output::Picture(_) | Output::Bitmap(_)) => unreachable!(),
+        Ok(Output::Picture(_) | Output::Bitmap(_) | Output::Readback(_) | Output::Bytes(_)) => unreachable!(),
     }
     Ok(())
 }
 
-struct Engine {
+pub(super) struct Engine {
+    #[cfg(feature = "rtc")]
+    video: Option<VideoEngine>,
+    #[cfg(feature = "rtc")]
+    durations: std::collections::BTreeMap<i64, std::collections::VecDeque<Option<f64>>>,
+    #[cfg(feature = "rtc")]
+    aac: Option<video::AudioStreamDecoder>,
+    #[cfg(feature = "rtc")]
+    aac_encoder: Option<video::AacStreamEncoder>,
+    #[cfg(feature = "rtc")]
+    aac_samples: usize,
+    #[cfg(feature = "rtc")]
+    audio_times: std::collections::VecDeque<f64>,
     cfg: Config,
     encoder: Option<Box<opus::Encoder>>,
     decoder: Option<Box<opus::Decoder>>,
@@ -377,6 +634,18 @@ impl Engine {
         };
         Self {
             cfg,
+            #[cfg(feature = "rtc")]
+            video: None,
+            #[cfg(feature = "rtc")]
+            durations: Default::default(),
+            #[cfg(feature = "rtc")]
+            aac: None,
+            #[cfg(feature = "rtc")]
+            aac_encoder: None,
+            #[cfg(feature = "rtc")]
+            aac_samples: 0,
+            #[cfg(feature = "rtc")]
+            audio_times: Default::default(),
             announced: false,
             preskip,
             gain,
@@ -388,16 +657,104 @@ impl Engine {
             mp3: Mp3History::default(),
         }
     }
-    fn run(&mut self, input: Option<Media>) -> ResultData {
+    fn configure(&mut self) -> ResultData {
+        #[cfg(feature = "rtc")]
+        if self.cfg.video.is_some() { self.video = Some(self.cfg.open_video()?); }
+        #[cfg(feature = "rtc")]
+        if self.cfg.codec == "mp4a.40.2" {
+            if self.cfg.kind.encode() {
+                let encoder = self.cfg.open_aac_encoder()?;
+                self.cfg.description = Arc::new(encoder.audio_specific_config().to_vec());
+                self.aac_encoder = Some(encoder);
+            } else {
+                self.cfg.probe()?;
+            }
+        }
+        Ok(Output::Media(vec![], None))
+    }
+
+    #[cfg(feature = "rtc")]
+    fn encode_aac(&mut self, audio: Option<&Audio>) -> Result<Vec<Media>, String> {
+        let packets = if let Some(a) = audio {
+            if self.aac_encoder.is_none() { self.aac_encoder = Some(self.cfg.open_aac_encoder()?); }
+            self.samples.clear();
+            for i in 0..a.frames {
+                if self.aac_samples == 0 { self.audio_times.push_back(a.timestamp + i as f64 * 1e6 / a.rate); }
+                for ch in 0..a.channels { self.samples.push(a.pcm(i, ch)); }
+                self.aac_samples = (self.aac_samples + 1) % 1024;
+            }
+            self.aac_encoder.as_mut().unwrap().push(&self.samples)
+        } else if let Some(mut encoder) = self.aac_encoder.take() {
+            encoder.flush()
+        } else { return Ok(Vec::new()); }.map_err(|e| e.to_string())?;
+        let mut output = Vec::with_capacity(packets.len());
+        let step = 1024. * 1e6 / self.cfg.rate as f64;
+        for bytes in packets {
+            let ts = self.audio_times.pop_front().unwrap_or(self.timestamp);
+            self.timestamp = ts + step;
+            output.push(packet(false, ts.round(), Some(self.timestamp.round() - ts.round()), bytes));
+        }
+        if audio.is_none() {
+            self.audio_times.clear();
+            self.aac_samples = 0;
+        }
+        Ok(output)
+    }
+
+    #[cfg(feature = "rtc")]
+    fn aac(&mut self, input: Option<&Chunk>) -> Result<Vec<Media>, String> {
+        let mut pcm = Vec::new();
+        if let Some(c) = input {
+            let (asc, data) = if self.cfg.description.is_empty() {
+                crate::mse_engine::aac_access_unit(&c.bytes)?
+            } else { (self.cfg.description.as_ref().clone(), c.bytes.as_slice()) };
+            if self.aac.is_none() {
+                self.aac = Some(video::AudioStreamDecoder::new_aac(&asc, self.cfg.rate, self.cfg.channels as u8,
+                    video::CloseRequest::default()).map_err(|e| e.to_string())?);
+            }
+            self.audio_times.push_back(c.timestamp);
+            self.aac.as_mut().unwrap().push_packet_into(data, (c.timestamp * 10.) as i64, &mut pcm).map_err(|e| e.to_string())?;
+        } else if let Some(dec) = &mut self.aac {
+            dec.flush_into(&mut pcm).map_err(|e| e.to_string())?;
+        }
+        let (rate, channels) = self.aac.as_ref().and_then(|d| d.output_format()).unwrap_or((self.cfg.rate, self.cfg.channels as u8));
+        if input.is_none() { self.aac = None; }
+        let channels = usize::from(channels);
+        if channels == 0 || rate == 0 || pcm.len() % channels != 0 || pcm.len() > self.cfg.limit / 4 {
+            return Err("Invalid AAC decoder output".into());
+        }
+        let mut out = Vec::new();
+        let frames = if self.cfg.description.get(1).is_some_and(|b| b & 4 != 0) { 960 } else { 1024 };
+        for part in pcm.chunks(frames * channels) {
+            let ts = self.audio_times.pop_front().unwrap_or(self.timestamp);
+            out.push(Media::Audio(decoded_audio(rate, channels, ts, part)));
+            self.timestamp = ts + (part.len() / channels) as f64 * 1e6 / rate as f64;
+        }
+        if input.is_none() { self.audio_times.clear(); }
+        Ok(out)
+    }
+
+    fn run(&mut self, input: Option<Media>, key_frame: bool) -> ResultData {
+        #[cfg(not(feature = "rtc"))]
+        let _ = key_frame;
         let frames = match input {
+            #[cfg(feature = "rtc")]
+            value if self.video.is_some() => self.video(value, key_frame)?,
+            #[cfg(feature = "rtc")]
+            Some(Media::Chunk(c)) if self.cfg.codec == "mp4a.40.2" => self.aac(Some(&c))?,
+            #[cfg(feature = "rtc")]
+            None if self.aac.is_some() => self.aac(None)?,
+            #[cfg(feature = "rtc")]
+            None if self.aac_encoder.is_some() => self.encode_aac(None)?,
             Some(Media::Audio(a)) => {
                 if a.rate != f64::from(self.cfg.rate) || a.channels != self.cfg.channels {
                     return Err("Audio format differs from the encoder configuration".into());
                 }
-                if self.cfg.codec == "opus" {
-                    self.encode_opus(Some(&a))?
-                } else {
-                    vec![self.encode_pcm(&a)?]
+                match self.cfg.codec.as_str() {
+                    "opus" => self.encode_opus(Some(&a))?,
+                    #[cfg(feature = "rtc")]
+                    "mp4a.40.2" => self.encode_aac(Some(&a))?,
+                    _ => vec![self.encode_pcm(&a)?],
                 }
             }
             Some(Media::Video(f)) => {
@@ -531,7 +888,8 @@ impl Engine {
                     return Err("Incomplete PCM frame".into());
                 }
                 let bytes = if size == 1 {
-                    c.bytes.iter().flat_map(|&v| expand(v, cfg.codec == "alaw").to_le_bytes()).collect()
+                    let a_law = cfg.codec == "alaw";
+                    c.bytes.iter().flat_map(|&v| expand(v, a_law).to_le_bytes()).collect()
                 } else {
                     c.bytes.to_vec()
                 };

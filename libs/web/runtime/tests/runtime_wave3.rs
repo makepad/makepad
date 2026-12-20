@@ -66,17 +66,17 @@ fn typed_module_imports_text_and_bytes_and_sri() {
     net.insert(
         "GET",
         &Url::parse("https://page.test/hello.txt").unwrap(),
-        RawHttpResponse { status: 200, headers: vec![("content-type".into(), "text/plain".into())], body: b"Hello typed!".to_vec() },
+        RawHttpResponse { status: 200, status_text: None, headers: vec![("content-type".into(), "text/plain".into())], body: b"Hello typed!".to_vec() },
     );
     net.insert(
         "GET",
         &Url::parse("https://page.test/raw.bin").unwrap(),
-        RawHttpResponse { status: 200, headers: vec![("content-type".into(), "application/octet-stream".into())], body: vec![1, 2, 3, 255] },
+        RawHttpResponse { status: 200, status_text: None, headers: vec![("content-type".into(), "application/octet-stream".into())], body: vec![1, 2, 3, 255] },
     );
     net.insert(
         "GET",
         &Url::parse("https://page.test/bad-sri.js").unwrap(),
-        RawHttpResponse { status: 200, headers: vec![("content-type".into(), "text/javascript".into())], body: b"window.badRan = true;".to_vec() },
+        RawHttpResponse { status: 200, status_text: None, headers: vec![("content-type".into(), "text/javascript".into())], body: b"window.badRan = true;".to_vec() },
     );
     let mut t = Tab::with(
         "<!doctype html><body>\

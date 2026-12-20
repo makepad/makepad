@@ -10,7 +10,7 @@
 use makepad_web_css::{Direction, WritingMode};
 use makepad_web_layout::{LayoutNodeId, LineItem, PaintContent, PaintableTree};
 use makepad_web_types::Rect;
-use std::collections::HashMap;
+use makepad_web_css::FastMap;
 
 /// The inline boxes of one block container's lines.
 pub(crate) struct Ancestry<'a> {
@@ -18,12 +18,12 @@ pub(crate) struct Ancestry<'a> {
     block: usize,
     /// The fragment of each inline box among `block`'s children: a box fragmented across columns
     /// has one per column block, and its items name this block's fragment.
-    boxes: HashMap<LayoutNodeId, usize>,
+    boxes: FastMap<LayoutNodeId, usize>,
 }
 
 impl<'a> Ancestry<'a> {
     pub(crate) fn new(tree: &'a PaintableTree, block: usize) -> Self {
-        let mut boxes = HashMap::new();
+        let mut boxes = FastMap::default();
         for &c in &tree.nodes[block].children {
             let n = &tree.nodes[c];
             if let (true, Some(id)) = (n.content == PaintContent::Inline, n.id) {
@@ -80,9 +80,9 @@ impl<'a> Ancestry<'a> {
     /// outermost first. Each box's chain is built once, from its parent's. The same pass indexes
     /// every box's fragments on the lines ([`Chains::fragments`]).
     pub(crate) fn chains(&self, keep: &dyn Fn(usize) -> bool) -> Chains {
-        let mut memo: HashMap<usize, Vec<usize>> = HashMap::new();
-        let mut frags: HashMap<BoxKey, Vec<(usize, usize, Rect)>> = HashMap::new();
-        let mut first: HashMap<BoxKey, usize> = HashMap::new();
+        let mut memo: FastMap<usize, Vec<usize>> = FastMap::default();
+        let mut frags: FastMap<BoxKey, Vec<(usize, usize, Rect)>> = FastMap::default();
+        let mut first: FastMap<BoxKey, usize> = FastMap::default();
         let limit = self.tree.nodes[self.block].children.len() + 1;
         let lines = &self.tree.nodes[self.block].lines;
         let items = lines.iter().enumerate().map(|(l, line)| line.items.iter().enumerate().map(|(i, it)| {
@@ -109,7 +109,7 @@ impl<'a> Ancestry<'a> {
         Chains { items, frags, origins }
     }
 
-    fn box_chain(&self, x: usize, keep: &dyn Fn(usize) -> bool, memo: &mut HashMap<usize, Vec<usize>>, limit: usize) -> Vec<usize> {
+    fn box_chain(&self, x: usize, keep: &dyn Fn(usize) -> bool, memo: &mut FastMap<usize, Vec<usize>>, limit: usize) -> Vec<usize> {
         let mut path = Vec::new();
         let mut at = Some(x);
         let mut chain = Vec::new();
@@ -140,10 +140,10 @@ impl<'a> Ancestry<'a> {
 #[derive(Default)]
 pub(crate) struct Chains {
     items: Vec<Vec<Vec<usize>>>,
-    frags: HashMap<BoxKey, Vec<(usize, usize, Rect)>>,
+    frags: FastMap<BoxKey, Vec<(usize, usize, Rect)>>,
     /// Per box with a mask over more than one fragment: each fragment's mask positioning box
     /// ([`sliced_origins`]), in the order of its fragments.
-    origins: HashMap<BoxKey, Vec<Rect>>,
+    origins: FastMap<BoxKey, Vec<Rect>>,
 }
 
 #[cfg(test)]
@@ -321,7 +321,7 @@ pub(crate) fn split_nested(chains: &Chains, u: usize, list: &[(usize, usize)], z
 
 fn split_in_order(chains: &Chains, u: usize, list: &[(usize, usize)]) -> Vec<(Option<usize>, Vec<(usize, usize)>)> {
     let mut out: Vec<(Option<usize>, Vec<(usize, usize)>)> = Vec::new();
-    let mut slot: HashMap<usize, usize> = HashMap::new();
+    let mut slot: FastMap<usize, usize> = FastMap::default();
     for &(l, i) in list {
         match chains.get(l).and_then(|c| c.get(i)).and_then(|c| nested_in(c, u)) {
             None => out.push((None, vec![(l, i)])),
@@ -485,7 +485,7 @@ mod tests {
             let fade = BackgroundImage::Gradient(Gradient { shape: GradientShape::Linear { angle_deg: 90.0 }, repeating: false,
                 stops: vec![stop(Color::BLACK), stop(Color::TRANSPARENT)] });
             let mut box_style = BoxStyle { display: Display::Inline, ..Default::default() };
-            box_style.mask = Some(Arc::new(MaskStyle { images: vec![fade], ..Default::default() }));
+            box_style.fx_mut().mask = Some(Arc::new(MaskStyle { images: vec![fade], ..Default::default() }));
             ComputedStyle { box_style, ..Default::default() }
         };
         // A masked span inside another over `n` one-word lines: the outer slices its members by

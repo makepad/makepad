@@ -91,10 +91,48 @@ pub(crate) fn trig_eval_rad(kind: MathFn, rad: f64) -> f64 {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum MathFn { Sqrt, Pow, Log, Exp, Sin, Cos, Tan, Asin, Acos, Atan, Atan2 }
+/// The scalar functions, their CSS names and accepted argument counts.
+macro_rules! math_functions {
+    ($($variant:ident => $name:literal : $arity:pat,)*) => {
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        pub enum MathFn { $($variant,)* }
+
+        impl MathFn {
+            pub(crate) const NAMES: &'static [&'static str] = &[$($name,)*];
+
+            pub(crate) fn prefix(self) -> &'static str {
+                match self { $(Self::$variant => concat!($name, "("),)* }
+            }
+
+            pub(crate) fn parse(name: &str, count: usize) -> Option<Self> {
+                match (name, count) {
+                    $(($name, $arity) => Some(Self::$variant),)*
+                    _ => None,
+                }
+            }
+        }
+    };
+}
+
+math_functions! {
+    Sqrt => "sqrt": 1,
+    Pow => "pow": 2,
+    Log => "log": 1 | 2,
+    Exp => "exp": 1,
+    Sin => "sin": 1,
+    Cos => "cos": 1,
+    Tan => "tan": 1,
+    Asin => "asin": 1,
+    Acos => "acos": 1,
+    Atan => "atan": 1,
+    Atan2 => "atan2": 2,
+}
 
 impl MathFn {
+    pub(crate) fn default_rhs(self) -> f64 {
+        if self == Self::Log { std::f64::consts::E } else { 0.0 }
+    }
+
     pub(crate) fn eval_f64(self, a: f64, b: f64) -> f64 {
         if a.is_nan() || b.is_nan() { return f64::NAN; }
         match self {
@@ -116,7 +154,11 @@ impl MathFn {
 }
 
 pub(crate) fn extremum_f64(a: f64, b: f64, min: bool) -> f64 {
-    if a.is_nan() || b.is_nan() { f64::NAN } else if min { a.min(b) } else { a.max(b) }
+    if a.is_nan() || b.is_nan() {
+        return f64::NAN;
+    }
+    // CSS orders -0 below +0; `f64::min`/`max` leave the sign of a zero tie unspecified.
+    if min == a.total_cmp(&b).is_le() { a } else { b }
 }
 
 pub(crate) fn hypot_f64(a: f64, b: f64) -> f64 {
@@ -143,11 +185,17 @@ pub enum CalcNode {
     /// The used basis in the second argument of calc-size().
     Size,
     Value { px: f32, percent: f32 },
+    /// A mixed length whose percentage terms cancel. Still indefinite
+    /// without a percentage basis, unlike a pure length in calc-size().
+    WithZeroPercent(f32),
     Sum(Vec<CalcNode>),
     Scale(Box<CalcNode>, f32),
     Min(Vec<CalcNode>),
     Max(Vec<CalcNode>),
     Hypot(Vec<CalcNode>),
+    /// The draw is fixed when computing style. Bounds and step still
+    /// depend on the used percentage basis, which can even be negative.
+    Random { fixed: f64, bounds: Box<(CalcNode, CalcNode, Option<CalcNode>)> },
     Abs(Box<CalcNode>),
     Sign(Box<CalcNode>),
     Mod(Box<CalcNode>, Box<CalcNode>),
@@ -171,12 +219,16 @@ impl CalcNode {
         let eval = |n: &Self| n.resolve_with_size(base, size);
         match self {
             Self::Size => size,
+            Self::WithZeroPercent(px) => f64::from(*px),
             Self::Value { px, percent } => f64::from(*px) + base * f64::from(*percent) / 100.0,
             Self::Sum(v) => v.iter().map(|n| eval(n)).sum(),
             Self::Scale(n, k) => eval(n) * f64::from(*k),
             Self::Min(v) => v.iter().fold(f64::INFINITY, |s, n| extremum_f64(s, eval(n), true)),
             Self::Max(v) => v.iter().fold(f64::NEG_INFINITY, |s, n| extremum_f64(s, eval(n), false)),
             Self::Hypot(v) => v.iter().fold(0.0, |h, n| hypot_f64(h, eval(n))),
+            Self::Random { fixed, bounds } => crate::random_fn::random_value(
+                eval(&bounds.0), eval(&bounds.1), bounds.2.as_ref().map(eval), *fixed,
+            ),
             Self::Abs(n) => eval(n).abs(),
             Self::Sign(n) => sign_f64(eval(n)),
             Self::Mod(a, b) => modulo_f64(eval(a), eval(b)),
@@ -192,8 +244,11 @@ impl CalcNode {
     pub fn has_percent(&self) -> bool {
         match self {
             Self::Size => false,
+            Self::WithZeroPercent(_) => true,
             Self::Value { percent, .. } => *percent != 0.0,
             Self::Sum(v) | Self::Min(v) | Self::Max(v) | Self::Hypot(v) => v.iter().any(Self::has_percent),
+            Self::Random { bounds, .. } => bounds.0.has_percent() || bounds.1.has_percent()
+                || bounds.2.as_ref().is_some_and(Self::has_percent),
             Self::Scale(n, _) | Self::Abs(n) | Self::Sign(n) => n.has_percent(),
             Self::Mod(a, b) | Self::Rem(a, b) | Self::Round(_, a, b) | Self::Math(_, a, b) =>
                 a.has_percent() || b.has_percent(),

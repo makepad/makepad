@@ -6,9 +6,10 @@
 //! Hoisting is prepared by the parser (`var` names) and by `lexical_decls`
 //! (block-level `let`/`const`/`class`/`function`).
 
-use crate::ast::{Ast, Stmt, StmtId, VarKind};
+use crate::ast::{Ast, ForInHead, ForInit, FuncNodeId, Stmt, StmtId, VarKind};
 use crate::atom::Atom;
 use crate::bytecode::UpvalueDesc;
+use crate::fast_hash::FastHashMap;
 
 pub use crate::bytecode::BindingKind;
 use crate::bytecode::{DirectEvalSite, DynamicEnv, DynamicVar, EvalBinding, VarFallback};
@@ -32,6 +33,8 @@ pub struct Scope {
     /// lookups, and whether it is a `with` object (else an eval variable
     /// environment).
     pub dynamic_env: Option<(u16, bool)>,
+    /// Slot numbers can differ from indices in `locals` (reserved parameters).
+    dynamic_env_local: u32,
     /// A catch clause with a plain identifier parameter: a `var` of the same
     /// name in the clause is allowed (Annex B.3.5).
     pub is_simple_catch: bool,
@@ -62,17 +65,75 @@ struct FuncScope {
     next_slot: u16,
     max_slot: u16,
     upvalues: Vec<UpvalueRef>,
+    /// Large capture lists need an index both while seeding and on use.
+    by_name: FastHashMap<Atom, u16>,
+    /// Names nested functions capture (`compiler::emit::shared_names`).
+    shared: crate::compiler::SharedNames,
+    /// Per slot: the name declared there last is one other code can write.
+    slot_shared: Vec<bool>,
+    /// Slots a named binding has used, one bit each.
+    named: Vec<u64>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TooManyUpvalues;
+
 impl FuncScope {
-    fn find(&mut self, name: Atom) -> Option<&mut Local> {
-        self.scopes
-            .iter_mut()
-            .rev()
-            .filter(|s| !s.hidden)
-            .flat_map(|s| s.locals.iter_mut().rev())
-            .find(|l| l.name == name && l.kind != BindingKind::Temp)
+    const LINEAR: usize = 16;
+
+    fn mark_named(&mut self, slot: u16) {
+        let (word, bit) = (slot as usize / 64, slot % 64);
+        if self.named.len() <= word {
+            self.named.resize(word + 1, 0);
+        }
+        self.named[word] |= 1 << bit;
     }
+
+    /// A named binding has used `slot` (temporaries never are reachable by name).
+    fn named_slot(&self, slot: u16) -> bool {
+        self.named.get(slot as usize / 64).is_some_and(|w| w >> (slot % 64) & 1 != 0)
+    }
+
+    fn upvalue_index(&self, name: Atom) -> Option<usize> {
+        if self.upvalues.len() <= Self::LINEAR {
+            self.upvalues.iter().position(|u| u.key == UpvalueKey::Name(name))
+        } else {
+            self.by_name.get(&name).copied().map(usize::from)
+        }
+    }
+
+    fn push_upvalue(&mut self, upvalue: UpvalueRef) -> Result<u16, TooManyUpvalues> {
+        let index = self.upvalues.len();
+        if index >= u16::MAX as usize { return Err(TooManyUpvalues); }
+        if index == Self::LINEAR {
+            for (i, u) in self.upvalues.iter().enumerate() {
+                if let UpvalueKey::Name(name) = u.key {
+                    self.by_name.entry(name).or_insert(i as u16);
+                }
+            }
+        }
+        if index >= Self::LINEAR {
+            if let UpvalueKey::Name(name) = upvalue.key {
+                self.by_name.entry(name).or_insert(index as u16);
+            }
+        }
+        self.upvalues.push(upvalue);
+        Ok(index as u16)
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Binding {
+    func: u32,
+    scope: u32,
+    local: u32,
+    /// Previous live declaration of the same name, or `u32::MAX`.
+    shadowed: u32,
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(crate) static SCOPE_PROBES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -86,6 +147,9 @@ pub enum Resolved {
 #[derive(Default)]
 pub struct ScopeChain {
     funcs: Vec<FuncScope>,
+    /// Named locals in declaration order. Both scopes and functions pop LIFO.
+    bindings: Vec<Binding>,
+    head: FastHashMap<Atom, u32>,
     eval_env_count: usize,
     /// The seeded env (of a direct eval's code) that is the caller's own
     /// eval variable environment.
@@ -93,6 +157,27 @@ pub struct ScopeChain {
 }
 
 impl ScopeChain {
+    /// All declarations of one name, innermost first, including hidden scopes.
+    fn bindings_for(&self, name: Atom) -> impl Iterator<Item = Binding> + '_ {
+        #[cfg(test)]
+        SCOPE_PROBES.with(|p| p.set(p.get() + 1));
+        let mut next = self.head.get(&name).copied().unwrap_or(u32::MAX);
+        std::iter::from_fn(move || {
+            if next == u32::MAX { return None; }
+            #[cfg(test)]
+            SCOPE_PROBES.with(|p| p.set(p.get() + 1));
+            let b = self.bindings[next as usize];
+            next = b.shadowed;
+            Some(b)
+        })
+    }
+
+    fn find_in(&self, fi: usize, name: Atom) -> Option<Binding> {
+        self.bindings_for(name)
+            .take_while(|b| b.func as usize >= fi)
+            .find(|b| b.func as usize == fi && !self.funcs[fi].scopes[b.scope as usize].hidden)
+    }
+
     fn top(&mut self) -> &mut FuncScope {
         self.funcs.last_mut().expect("function scope")
     }
@@ -103,8 +188,9 @@ impl ScopeChain {
 
     /// Leaves a function: its local slot count and upvalue descriptors.
     pub fn pop_func(&mut self) -> (u16, Vec<UpvalueDesc>) {
+        while self.scope_depth() != 0 { self.pop_scope(); }
         let f = self.funcs.pop().expect("function scope");
-        self.eval_env_count -= f.scopes.iter().filter(|s| s.dynamic_env.is_some()).count() + f.seeded_eval_envs;
+        self.eval_env_count -= f.seeded_eval_envs;
         (f.max_slot, f.upvalues.into_iter().map(|u| u.desc).collect())
     }
 
@@ -114,6 +200,7 @@ impl ScopeChain {
         f.scopes.push(Scope {
             locals: Vec::new(),
             dynamic_env: None,
+            dynamic_env_local: 0,
             is_simple_catch: false,
             first_slot,
             is_switch,
@@ -131,6 +218,15 @@ impl ScopeChain {
         let f = self.top();
         let scope = f.scopes.pop().expect("block scope");
         f.next_slot = scope.first_slot;
+        for l in scope.locals.iter().rev() {
+            if l.kind == BindingKind::Temp { continue; }
+            let b = self.bindings.pop().expect("named local");
+            if b.shadowed == u32::MAX {
+                self.head.remove(&l.name);
+            } else {
+                self.head.insert(l.name, b.shadowed);
+            }
+        }
         self.eval_env_count -= usize::from(scope.dynamic_env.is_some());
         scope
     }
@@ -155,8 +251,13 @@ impl ScopeChain {
 
     /// The local `name` of the innermost scope, if that scope declares it.
     pub fn declared_here(&self, name: Atom) -> Option<Local> {
-        let scope = self.funcs.last()?.scopes.last()?;
-        scope.locals.iter().find(|l| l.name == name && l.kind != BindingKind::Temp).copied()
+        let fi = self.funcs.len().checked_sub(1)?;
+        let si = self.funcs[fi].scopes.len().checked_sub(1)?;
+        // Declaration checks use the first parameter of a repeated name.
+        let b = self.bindings_for(name)
+            .take_while(|b| b.func as usize == fi && b.scope as usize == si)
+            .last()?;
+        Some(self.funcs[fi].scopes[si].locals[b.local as usize])
     }
 
     /// Declares a local in the innermost scope. `None` when the function has
@@ -166,9 +267,7 @@ impl ScopeChain {
         let slot = f.next_slot;
         f.next_slot = slot.checked_add(1)?;
         f.max_slot = f.max_slot.max(f.next_slot);
-        let initialized = !kind.is_lexical();
-        let scope = f.scopes.last_mut().expect("block scope");
-        scope.locals.push(Local { name, slot, kind, captured: false, initialized });
+        self.declare_at(name, kind, slot);
         Some(slot)
     }
 
@@ -176,8 +275,42 @@ impl ScopeChain {
     /// (a parameter kept at its argument slot under a function-name scope).
     pub fn declare_at(&mut self, name: Atom, kind: BindingKind, slot: u16) {
         let initialized = !kind.is_lexical();
-        let scope = self.top().scopes.last_mut().expect("block scope");
-        scope.locals.push(Local { name, slot, kind, captured: false, initialized });
+        let func = self.funcs.len() - 1;
+        let scope = self.funcs[func].scopes.len() - 1;
+        let locals = &mut self.funcs[func].scopes[scope].locals;
+        if kind != BindingKind::Temp {
+            let shadowed = self.head.insert(name, self.bindings.len() as u32).unwrap_or(u32::MAX);
+            self.bindings.push(Binding { func: func as u32, scope: scope as u32, local: locals.len() as u32, shadowed });
+        }
+        locals.push(Local { name, slot, kind, captured: false, initialized });
+        let f = &mut self.funcs[func];
+        let shared = kind != BindingKind::Temp && f.shared.contains(name);
+        if f.slot_shared.len() <= slot as usize {
+            f.slot_shared.resize(slot as usize + 1, false);
+        }
+        f.slot_shared[slot as usize] = shared;
+        if kind != BindingKind::Temp {
+            f.mark_named(slot);
+        }
+    }
+
+    /// The names the running function's nested functions capture; set
+    /// before its first declaration.
+    pub(crate) fn set_shared_names(&mut self, shared: crate::compiler::SharedNames) {
+        self.top().shared = shared;
+    }
+
+    /// A nested function, a direct `eval` or `with` may write the local in
+    /// `slot` (`dynamic`: the function has `with` or a direct `eval`).
+    pub fn slot_shared(&self, slot: u16, dynamic: bool) -> bool {
+        let Some(f) = self.funcs.last() else { return false };
+        f.slot_shared.get(slot as usize).copied().unwrap_or(false) || (dynamic && f.named_slot(slot))
+    }
+
+    /// Every value the running function gives its local `name` is a
+    /// primitive whose conversions run no code.
+    pub(crate) fn primitive_name(&self, name: Atom) -> bool {
+        self.funcs.last().is_some_and(|f| f.shared.primitive(name))
     }
 
     /// Keeps slots `0..count` out of later allocations.
@@ -192,15 +325,16 @@ impl ScopeChain {
     /// block-level function, in a scope from the body scope (number
     /// `body_scope_depth`) inwards.
     pub fn check_var_collision(&self, name: Atom, body_scope_depth: usize) -> bool {
-        let Some(f) = self.funcs.last() else { return false };
+        let Some(fi) = self.funcs.len().checked_sub(1) else { return false };
         let body = body_scope_depth.saturating_sub(1);
-        f.scopes.iter().enumerate().skip(body).any(|(si, scope)| {
-            !scope.hidden
-                && scope.locals.iter().any(|l| {
-                    l.name == name
-                        && ((l.kind.is_lexical() && !scope.is_simple_catch) || (si > body && l.kind == BindingKind::Function))
-                })
-        })
+        self.bindings_for(name)
+            .take_while(|b| b.func as usize == fi && b.scope as usize >= body)
+            .any(|b| {
+                let si = b.scope as usize;
+                let scope = &self.funcs[fi].scopes[si];
+                let kind = scope.locals[b.local as usize].kind;
+                !scope.hidden && ((kind.is_lexical() && !scope.is_simple_catch) || (si > body && kind == BindingKind::Function))
+            })
     }
 
     pub fn has_with_env(&self, var: &DynamicVar) -> bool {
@@ -223,14 +357,10 @@ impl ScopeChain {
 
     /// Records that the initialiser of `name` has run.
     pub fn mark_initialized(&mut self, name: Atom) {
-        let f = self.top();
-        for scope in f.scopes.iter_mut().rev() {
-            if let Some(l) = scope.locals.iter_mut().rev().find(|l| l.name == name) {
-                if !scope.is_switch {
-                    l.initialized = true;
-                }
-                return;
-            }
+        let Some(b) = self.bindings_for(name).next() else { return };
+        if b.func as usize == self.funcs.len() - 1 {
+            let scope = &mut self.funcs[b.func as usize].scopes[b.scope as usize];
+            if !scope.is_switch { scope.locals[b.local as usize].initialized = true; }
         }
     }
 
@@ -257,26 +387,27 @@ impl ScopeChain {
         }
     }
 
-    pub fn resolve(&mut self, name: Atom) -> Resolved {
+    pub fn resolve(&mut self, name: Atom) -> Result<Resolved, TooManyUpvalues> {
         let top = self.funcs.len() - 1;
-        let static_ref = self.resolve_static(name);
-        if self.eval_env_count == 0 { return static_ref; }
+        let static_ref = self.resolve_static(name)?;
+        if self.eval_env_count == 0 { return Ok(static_ref); }
         self.resolve_envs(name, top, static_ref)
     }
 
-    pub fn resolve_static(&mut self, name: Atom) -> Resolved {
+    pub fn resolve_static(&mut self, name: Atom) -> Result<Resolved, TooManyUpvalues> {
         let top = self.funcs.len() - 1;
-        if let Some(l) = self.funcs[top].find(name) {
-            Resolved::Local { slot: l.slot, kind: l.kind, check_tdz: l.kind.is_lexical() && !l.initialized }
+        if let Some(b) = self.find_in(top, name) {
+            let l = self.funcs[top].scopes[b.scope as usize].locals[b.local as usize];
+            Ok(Resolved::Local { slot: l.slot, kind: l.kind, check_tdz: l.kind.is_lexical() && !l.initialized })
         } else {
-            match self.resolve_upvalue(top, name) {
+            Ok(match self.resolve_upvalue(top, name)? {
                 Some((index, kind)) => Resolved::Upvalue { index, kind },
                 None => Resolved::Global,
-            }
+            })
         }
     }
 
-    fn resolve_envs(&mut self, name: Atom, top: usize, static_ref: Resolved) -> Resolved {
+    fn resolve_envs(&mut self, name: Atom, top: usize, static_ref: Resolved) -> Result<Resolved, TooManyUpvalues> {
         let mut envs = Vec::new();
         let mut found = false;
         'outer: for fi in (0..=top).rev() {
@@ -286,68 +417,69 @@ impl ScopeChain {
                 let binding = scope.locals.iter().rev().find(|l| l.kind != BindingKind::Temp && l.name == name);
                 found = binding.is_some();
                 if binding.is_some_and(|l| l.kind != BindingKind::FuncName) { break 'outer; }
-                if let Some(env) = self.scope_env(fi, si, top) { envs.push(env); }
+                if let Some(env) = self.scope_env(fi, si, top, fi < top)? { envs.push(env); }
                 if found { break 'outer; }
             }
         }
         if !found {
             let root = &self.funcs[0];
-            let end = root.upvalues.iter().position(|u| u.key == UpvalueKey::Name(name))
+            let end = root.upvalue_index(name)
                 .map_or(root.seeded_eval_envs, |i| root.seeded_env_depths[i] as usize);
             for k in 0..end {
                 let is_with = self.funcs[0].seeded_is_with[k];
-                envs.push(DynamicEnv { desc: self.seed_env(k, top), is_with });
+                envs.push(DynamicEnv { desc: self.seed_env(k, top)?, is_with });
             }
         }
-        if envs.is_empty() { return static_ref; }
+        if envs.is_empty() { return Ok(static_ref); }
         let fallback = match static_ref {
             Resolved::Local { slot, kind, .. } => VarFallback::Local { slot, kind },
             Resolved::Upvalue { index, kind } => VarFallback::Upvalue { index, kind },
             Resolved::Global => VarFallback::Global,
             Resolved::Dynamic(_) => unreachable!(),
         };
-        Resolved::Dynamic(DynamicVar { name, envs, fallback })
+        Ok(Resolved::Dynamic(DynamicVar { name, envs, fallback }))
     }
 
     /// Makes the innermost scope add the object in local `slot` to dynamic
     /// name lookups: an eval variable environment, or a `with` object.
     pub fn set_dynamic_env(&mut self, slot: u16, is_with: bool) {
-        self.top().scopes.last_mut().expect("scope").dynamic_env = Some((slot, is_with));
+        let scope = self.top().scopes.last_mut().expect("scope");
+        scope.dynamic_env_local = scope.locals.iter().rposition(|l| l.slot == slot).expect("environment slot") as u32;
+        scope.dynamic_env = Some((slot, is_with));
         self.eval_env_count += 1;
     }
 
-    pub fn seed_module(&mut self, bindings: &[(Atom, BindingKind)]) {
+    pub fn seed_module(&mut self, bindings: &[(Atom, BindingKind)]) -> Result<(), TooManyUpvalues> {
         let root = self.top();
         root.seeded_eval_envs = 0;
         root.seeded_is_with.clear();
         for (i, &(name, kind)) in bindings.iter().enumerate() {
-            root.upvalues.push(UpvalueRef { key: UpvalueKey::Name(name), kind,
-                desc: UpvalueDesc { is_local: false, index: i as u16 }, is_simple_catch: false });
+            root.push_upvalue(UpvalueRef { key: UpvalueKey::Name(name), kind,
+                desc: UpvalueDesc { is_local: false, index: i as u16 }, is_simple_catch: false })?;
             root.seeded_env_depths.push(0);
         }
+        Ok(())
     }
 
     /// Seeds a deferred compile's root (`lazy.rs`) with the upvalues its
-    /// first compile resolved, at the same indices.
-    pub fn seed_upvalues(&mut self, names: &[(Atom, BindingKind)], descs: &[UpvalueDesc]) {
+    /// enclosing compile resolved, at the same indices.
+    pub fn seed_upvalues(&mut self, names: &[(Atom, BindingKind)], descs: &[UpvalueDesc]) -> Result<(), TooManyUpvalues> {
         let root = self.top();
         for (&(name, kind), &desc) in names.iter().zip(descs) {
-            root.upvalues.push(UpvalueRef { key: UpvalueKey::Name(name), kind, desc, is_simple_catch: false });
+            root.push_upvalue(UpvalueRef { key: UpvalueKey::Name(name), kind, desc, is_simple_catch: false })?;
             root.seeded_env_depths.push(0);
         }
+        Ok(())
     }
 
-    /// The innermost function's upvalue names and kinds, in index order;
-    /// `None` when one is an environment rather than a name.
-    pub fn upvalue_names(&self) -> Option<Vec<(Atom, BindingKind)>> {
-        let f = self.funcs.last()?;
-        f.upvalues.iter().map(|u| match u.key { UpvalueKey::Name(n) => Some((n, u.kind)), _ => None }).collect()
+    pub(crate) fn upvalue_count(&self) -> usize {
+        self.funcs.last().map_or(0, |f| f.upvalues.len())
     }
 
     /// Resolves `name` as a free name of the innermost function, the way a
     /// reference to it in the function's own code first does.
-    pub fn replay_capture(&mut self, name: Atom) -> Option<(u16, BindingKind)> {
-        let top = self.funcs.len().checked_sub(1)?;
+    pub fn replay_capture(&mut self, name: Atom) -> Result<Option<(u16, BindingKind)>, TooManyUpvalues> {
+        let Some(top) = self.funcs.len().checked_sub(1) else { return Ok(None) };
         self.resolve_upvalue(top, name)
     }
 
@@ -356,56 +488,55 @@ impl ScopeChain {
         self.eval_env_count != 0
     }
 
-    pub fn seed_eval(&mut self, site: &DirectEvalSite) {
+    pub fn seed_eval(&mut self, site: &DirectEvalSite) -> Result<(), TooManyUpvalues> {
         self.root_own_eval_env = site.own_eval_env_index;
         self.eval_env_count += site.envs.len();
         let root = self.top();
         root.seeded_eval_envs = site.envs.len();
         for (k, env) in site.envs.iter().enumerate() {
-            root.upvalues.push(UpvalueRef { key: UpvalueKey::SeededEvalEnv(k), kind: BindingKind::Temp, desc: env.desc, is_simple_catch: false });
+            root.push_upvalue(UpvalueRef { key: UpvalueKey::SeededEvalEnv(k), kind: BindingKind::Temp, desc: env.desc, is_simple_catch: false })?;
             root.seeded_env_depths.push(0);
             root.seeded_is_with.push(env.is_with);
         }
         for b in &site.bindings {
-            root.upvalues.push(UpvalueRef { key: UpvalueKey::Name(b.name), kind: b.kind,
-                desc: UpvalueDesc { is_local: b.is_local, index: b.index }, is_simple_catch: b.is_simple_catch });
+            root.push_upvalue(UpvalueRef { key: UpvalueKey::Name(b.name), kind: b.kind,
+                desc: UpvalueDesc { is_local: b.is_local, index: b.index }, is_simple_catch: b.is_simple_catch })?;
             root.seeded_env_depths.push(b.env_depth);
         }
+        Ok(())
     }
 
-    fn thread_env(&mut self, key: UpvalueKey, owner: usize, top: usize, mut desc: UpvalueDesc) -> UpvalueDesc {
+    fn thread_env(&mut self, key: UpvalueKey, owner: usize, top: usize, mut desc: UpvalueDesc) -> Result<UpvalueDesc, TooManyUpvalues> {
         for fi in owner + 1..=top {
-            let ups = &mut self.funcs[fi].upvalues;
-            let index = match ups.iter().position(|u| u.key == key) {
-                Some(i) => i,
-                None => {
-                    let i = ups.len();
-                    ups.push(UpvalueRef { key, kind: BindingKind::Temp, desc, is_simple_catch: false });
-                    i
-                }
+            let f = &mut self.funcs[fi];
+            let index = match f.upvalues.iter().position(|u| u.key == key) {
+                Some(i) => i as u16,
+                None => f.push_upvalue(UpvalueRef { key, kind: BindingKind::Temp, desc, is_simple_catch: false })?,
             };
-            desc = UpvalueDesc { is_local: false, index: index as u16 };
+            desc = UpvalueDesc { is_local: false, index };
         }
-        desc
+        Ok(desc)
     }
 
-    fn mark_captured(&mut self, owner: usize, si: usize, slot: u16) {
-        let scope = &mut self.funcs[owner].scopes[si];
-        scope.locals.iter_mut().find(|l| l.slot == slot).expect("captured slot").captured = true;
+    fn mark_captured(&mut self, owner: usize, si: usize, li: usize) -> Local {
+        let l = &mut self.funcs[owner].scopes[si].locals[li];
+        l.captured = true;
+        *l
     }
 
-    fn scope_env(&mut self, owner: usize, si: usize, top: usize) -> Option<DynamicEnv> {
-        let (index, is_with) = self.funcs[owner].scopes[si].dynamic_env?;
-        if owner < top { self.mark_captured(owner, si, index); }
-        let desc = self.thread_env(UpvalueKey::ScopeEvalEnv(owner, si), owner, top, UpvalueDesc { is_local: true, index });
-        Some(DynamicEnv { desc, is_with })
+    fn scope_env(&mut self, owner: usize, si: usize, top: usize, capture: bool) -> Result<Option<DynamicEnv>, TooManyUpvalues> {
+        let scope = &self.funcs[owner].scopes[si];
+        let Some((index, is_with)) = scope.dynamic_env else { return Ok(None) };
+        if capture { self.mark_captured(owner, si, scope.dynamic_env_local as usize); }
+        let desc = self.thread_env(UpvalueKey::ScopeEvalEnv(owner, si), owner, top, UpvalueDesc { is_local: true, index })?;
+        Ok(Some(DynamicEnv { desc, is_with }))
     }
 
-    fn seed_env(&mut self, k: usize, top: usize) -> UpvalueDesc {
+    fn seed_env(&mut self, k: usize, top: usize) -> Result<UpvalueDesc, TooManyUpvalues> {
         self.thread_env(UpvalueKey::SeededEvalEnv(k), 0, top, UpvalueDesc { is_local: false, index: k as u16 })
     }
 
-    pub fn snapshot_eval_bindings(&mut self, in_function: bool, allow_super_call: bool) -> DirectEvalSite {
+    pub fn snapshot_eval_bindings(&mut self, in_function: bool, allow_super_call: bool) -> Result<DirectEvalSite, TooManyUpvalues> {
         let top = self.funcs.len() - 1;
         let mut envs = Vec::new();
         let mut bindings = Vec::new();
@@ -416,8 +547,7 @@ impl ScopeChain {
                 if self.funcs[fi].scopes[si].hidden { continue; }
                 for named_function in [false, true] {
                     if named_function {
-                        if let Some(env) = self.scope_env(fi, si, top) {
-                            if fi == top { self.mark_captured(fi, si, env.desc.index); }
+                        if let Some(env) = self.scope_env(fi, si, top, true)? {
                             if fi == top && !env.is_with && own_eval_env_index.is_none() {
                                 own_eval_env_index = Some(envs.len() as u16);
                             }
@@ -434,56 +564,54 @@ impl ScopeChain {
                                 !s.hidden && !s.is_simple_catch && s.locals.iter().any(|x| x.name == l.name && x.kind.is_lexical())
                             });
                         let index = if fi == top {
-                            self.funcs[fi].scopes[si].locals[li].captured = true;
-                            l.slot
-                        } else { self.resolve_upvalue(top, l.name).expect("visible binding").0 };
+                            self.mark_captured(fi, si, li).slot
+                        } else { self.resolve_upvalue(top, l.name)?.expect("visible binding").0 };
                         bindings.push(EvalBinding { name: l.name, kind: l.kind, is_local: fi == top, index, env_depth: envs.len() as u16, is_simple_catch });
                     }
                 }
             }
         }
+        if envs.len() + self.funcs[0].seeded_eval_envs > u16::MAX as usize { return Err(TooManyUpvalues); }
         let inner_depth = envs.len() as u16;
         if top == 0 && own_eval_env_index.is_none() {
             own_eval_env_index = self.root_own_eval_env.map(|k| inner_depth + k);
         }
         for k in 0..self.funcs[0].seeded_eval_envs {
             let is_with = self.funcs[0].seeded_is_with[k];
-            envs.push(DynamicEnv { desc: self.seed_env(k, top), is_with });
+            envs.push(DynamicEnv { desc: self.seed_env(k, top)?, is_with });
         }
         for i in 0..self.funcs[0].seeded_env_depths.len() {
             let UpvalueKey::Name(name) = self.funcs[0].upvalues[i].key else { continue };
             if name == Atom::ACTIVE_CTOR && !allow_super_call { continue; }
             if seen.insert(name) {
                 let is_simple_catch = top == 0 && self.funcs[0].upvalues[i].is_simple_catch;
-                let (index, kind) = self.resolve_upvalue(top, name).unwrap();
+                let (index, kind) = self.resolve_upvalue(top, name)?.expect("seeded binding");
                 bindings.push(EvalBinding { name, kind, index, is_local: false, env_depth: inner_depth + self.funcs[0].seeded_env_depths[i], is_simple_catch });
             }
         }
-        DirectEvalSite { module_id: None, class_initializer: false, envs, bindings, in_function, allow_super_call,
-            has_own_eval_env: own_eval_env_index.is_some(), own_eval_env_index }
+        Ok(DirectEvalSite { module_id: None, class_initializer: false, envs, bindings, in_function, allow_super_call,
+            has_own_eval_env: own_eval_env_index.is_some(), own_eval_env_index })
     }
 
     /// Finds `name` in the functions enclosing `fi`, threading an upvalue
     /// through every function in between.
-    fn resolve_upvalue(&mut self, fi: usize, name: Atom) -> Option<(u16, BindingKind)> {
-        if let Some(i) = self.funcs[fi].upvalues.iter().position(|u| u.key == UpvalueKey::Name(name)) {
-            return Some((i as u16, self.funcs[fi].upvalues[i].kind));
+    fn resolve_upvalue(&mut self, fi: usize, name: Atom) -> Result<Option<(u16, BindingKind)>, TooManyUpvalues> {
+        if let Some(i) = self.funcs[fi].upvalue_index(name) {
+            return Ok(Some((i as u16, self.funcs[fi].upvalues[i].kind)));
         }
-        if fi == 0 { return None; }
-        let (desc, kind) = match self.funcs[fi - 1].find(name) {
-            Some(l) => {
-                l.captured = true;
+        if fi == 0 { return Ok(None); }
+        let (desc, kind) = match self.find_in(fi - 1, name) {
+            Some(b) => {
+                let l = self.mark_captured(fi - 1, b.scope as usize, b.local as usize);
                 (UpvalueDesc { is_local: true, index: l.slot }, l.kind)
             }
             None => {
-                let (index, kind) = self.resolve_upvalue(fi - 1, name)?;
+                let Some((index, kind)) = self.resolve_upvalue(fi - 1, name)? else { return Ok(None) };
                 (UpvalueDesc { is_local: false, index }, kind)
             }
         };
-        let ups = &mut self.funcs[fi].upvalues;
-        let index = u16::try_from(ups.len()).ok()?;
-        ups.push(UpvalueRef { key: UpvalueKey::Name(name), kind, desc, is_simple_catch: false });
-        Some((index, kind))
+        let index = self.funcs[fi].push_upvalue(UpvalueRef { key: UpvalueKey::Name(name), kind, desc, is_simple_catch: false })?;
+        Ok(Some((index, kind)))
     }
 }
 
@@ -491,13 +619,13 @@ impl ScopeChain {
 /// `const`, `class` and function declarations, in source order.
 pub fn lexical_decls(ast: &Ast, stmts: &[StmtId]) -> Vec<(Atom, BindingKind)> {
     let mut out = Vec::new();
+    let mut names = Vec::new();
     for &s in stmts {
         match ast.stmt(s) {
             Stmt::VarDecl(k, decls) if *k != VarKind::Var => {
                 let kind = if *k == VarKind::Let {BindingKind::Let} else {BindingKind::Const};
-                for (p,_) in decls {
-                    let mut names=Vec::new(); p.names(&mut names);
-                    out.extend(names.into_iter().map(|n|(n,kind)));
+                for (p, _) in decls {
+                    out.extend(p.bound_names(&mut names).iter().map(|&name| (name, kind)));
                 }
             }
             Stmt::ClassDecl(c) => out.extend(ast.class(*c).name.map(|n| (n, BindingKind::Let))),
@@ -514,12 +642,96 @@ pub fn lexical_decls(ast: &Ast, stmts: &[StmtId]) -> Vec<(Atom, BindingKind)> {
 
 /// The function a statement declares: `function f() {}`, also behind labels
 /// (`l: function f() {}`, Annex B.3.2).
-pub fn declared_function(ast: &Ast, mut s: StmtId) -> Option<crate::ast::FuncNodeId> {
+pub fn declared_function(ast: &Ast, s: StmtId) -> Option<FuncNodeId> {
+    declared_function_stmt(ast, s).map(|(_, f)| f)
+}
+
+fn declared_function_stmt(ast: &Ast, mut s: StmtId) -> Option<(StmtId, FuncNodeId)> {
     loop {
         match ast.stmt(s) {
             Stmt::Labeled(_, body) => s = *body,
-            Stmt::FuncDecl(f) => return Some(*f),
+            Stmt::FuncDecl(f) => return Some((s, *f)),
             _ => return None,
         }
     }
+}
+
+/// Annex B.3.3: the plain function declarations nested in blocks of `stmts`
+/// (a function or script body) that also get a function-scoped `var`. One
+/// qualifies when a `var` of its name would hoist without an early error:
+/// no enclosing block, loop head or destructured catch parameter declares
+/// the name lexically, and `enclosing` (the body's own `let`/`const`/`class`
+/// names) does not hold it.
+pub(crate) fn collect_annex_b_functions(ast: &Ast, stmts: &[StmtId], enclosing: &mut Vec<Atom>, nested: bool, out: &mut Vec<(StmtId, Atom)>) {
+    let mark = enclosing.len();
+    if nested {
+        // This block's own `let`/`const`/`class` names shadow its functions;
+        // its functions shadow those of deeper blocks.
+        let decls = lexical_decls(ast, stmts);
+        enclosing.extend(decls.iter().filter_map(|&(n, k)| (k != BindingKind::Function).then_some(n)));
+        for &s in stmts {
+            if let Some((fn_stmt, f)) = declared_function_stmt(ast, s) {
+                let node = ast.func(f);
+                if let Some(name) = node.name.filter(|n| !node.is_async && !node.is_generator && !enclosing.contains(n)) {
+                    out.push((fn_stmt, name));
+                }
+            }
+        }
+        enclosing.extend(decls.into_iter().filter_map(|(n, k)| (k == BindingKind::Function).then_some(n)));
+    }
+    for &s in stmts {
+        collect_annex_b_stmt(ast, s, enclosing, out);
+    }
+    enclosing.truncate(mark);
+}
+
+fn collect_annex_b_stmt(ast: &Ast, mut s: StmtId, enclosing: &mut Vec<Atom>, out: &mut Vec<(StmtId, Atom)>) {
+    while let Stmt::If(_, then, other) = *ast.stmt(s) {
+        collect_annex_b_stmt(ast, then, enclosing, out);
+        let Some(next) = other else { return };
+        s = next;
+    }
+    let mark = enclosing.len();
+    match ast.stmt(s) {
+        Stmt::Block(list) => collect_annex_b_functions(ast, list, enclosing, true, out),
+        Stmt::While(_, body) | Stmt::DoWhile(body, _) | Stmt::Labeled(_, body) | Stmt::With(_, body) => {
+            collect_annex_b_stmt(ast, *body, enclosing, out)
+        }
+        Stmt::For { init, body, .. } => {
+            if let Some(ForInit::Decl(d)) = init {
+                match ast.stmt(*d) {
+                    Stmt::VarDecl(kind, decls) if *kind != VarKind::Var => decls.iter().for_each(|(p, _)| p.names(enclosing)),
+                    _ => {}
+                }
+            }
+            collect_annex_b_stmt(ast, *body, enclosing, out);
+        }
+        Stmt::ForIn { head, body, .. } | Stmt::ForOf { head, body, .. } => {
+            if let ForInHead::Decl(kind, pattern) = head {
+                if *kind != VarKind::Var {
+                    pattern.names(enclosing);
+                }
+            }
+            collect_annex_b_stmt(ast, *body, enclosing, out);
+        }
+        Stmt::Try { block, param, handler, finalizer } => {
+            collect_annex_b_stmt(ast, *block, enclosing, out);
+            if let Some(h) = handler {
+                if let Some(p) = param.as_ref().filter(|p| p.name().is_none()) {
+                    p.names(enclosing);
+                }
+                collect_annex_b_stmt(ast, *h, enclosing, out);
+                enclosing.truncate(mark);
+            }
+            if let Some(f) = finalizer {
+                collect_annex_b_stmt(ast, *f, enclosing, out);
+            }
+        }
+        Stmt::Switch(_, cases) => {
+            let all: Vec<StmtId> = cases.iter().flat_map(|c| c.body.iter().copied()).collect();
+            collect_annex_b_functions(ast, &all, enclosing, true, out);
+        }
+        _ => {}
+    }
+    enclosing.truncate(mark);
 }

@@ -1,3 +1,4 @@
+#![forbid(unsafe_code)]
 use makepad_web_css::{AspectRatio, ComputedStyle, Display, FlexDirection, LengthOrAuto};
 use makepad_web_layout::{compute_layout, LayoutInputNode, LayoutNodeId};
 use makepad_web_types::{FixedTextMeasurer, Size};
@@ -17,14 +18,14 @@ fn row_ratio_minimum_and_basis_use_the_definite_height() {
     };
     let mut item = ComputedStyle::default();
     item.box_style.display = Display::Block;
-    item.box_style.aspect_ratio = AspectRatio { auto: false, ratio: Some((2., 1.)) };
+    item.box_style.limits_mut().aspect_ratio = AspectRatio { auto: false, ratio: Some((2., 1.)) };
     item.box_style.height = px(50.);
     assert_eq!(layout(60., LengthOrAuto::Auto, &item).width, 100., "ratio supplies the automatic minimum");
-    item.box_style.min_width = px(0.);
+    item.box_style.limits_mut().min_width = px(0.);
     assert_eq!(layout(60., LengthOrAuto::Auto, &item).width, 60., "explicit minimum allows shrinkage");
 
     item.box_style.height = LengthOrAuto::Auto;
-    item.box_style.aspect_ratio.ratio = Some((1., 1.));
+    item.box_style.limits_mut().aspect_ratio.ratio = Some((1., 1.));
     let r = layout(300., px(80.), &item);
     assert_eq!((r.width, r.height), (80., 80.), "stretched height supplies the flex basis");
     item.box_style.margin.top = LengthOrAuto::Auto;
@@ -39,13 +40,13 @@ fn ratio_minimum_uses_transferred_size_for_replaced_and_caps_nonreplaced_by_cont
         s.box_style.display = Display::Block;
         s.box_style.height = px(24.);
         let content = LayoutInputNode::element(2, "div", s.clone(), vec![]);
-        s.box_style.aspect_ratio = AspectRatio { auto: true, ratio: Some((2., 1.)) };
+        s.box_style.limits_mut().aspect_ratio = AspectRatio { auto: true, ratio: Some((2., 1.)) };
         s.box_style.width = if replaced { LengthOrAuto::Auto } else { px(100.) };
         s.box_style.height = if replaced { px(80.) } else { LengthOrAuto::Auto };
         let mut item = LayoutInputNode::element(1, "div", s, vec![content]);
         if replaced {
-            if let LayoutInputNode::Element { intrinsic_size, .. } = &mut item {
-                *intrinsic_size = Some(Size::new(30., 20.));
+            if let LayoutInputNode::Element { replaced, .. } = &mut item {
+                replaced.intrinsic_size = Some(Size::new(30., 20.));
             }
         }
         let mut parent = ComputedStyle::default();

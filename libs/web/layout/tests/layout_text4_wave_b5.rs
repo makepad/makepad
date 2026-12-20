@@ -84,11 +84,11 @@ fn word_separator_transform_ignores_paragraph_edges_and_preserves_literal_spaces
 #[test]
 fn number_and_height_clamps_choose_their_own_cut_points() {
     let mut style = block();
-    style.box_style.std_line_clamp = Some(LineClamp { lines: Some(3), ellipsis: Some("…".into()) });
-    style.box_style.max_height = LengthOrAuto::px(24.);
+    style.box_style.misc_mut().std_line_clamp = Some(LineClamp { lines: Some(3), ellipsis: Some("…".into()) });
+    style.box_style.limits_mut().max_height = LengthOrAuto::px(24.);
     Arc::make_mut(&mut style.inherited).white_space = WhiteSpace::Pre;
     assert_eq!(contents(&render(style.clone(), "a\nb\nc\nd", 100.)), ["a", "b", "c…"]);
-    style.box_style.std_line_clamp.as_mut().unwrap().lines = None;
+    style.box_style.misc_mut().std_line_clamp.as_mut().unwrap().lines = None;
     assert_eq!(contents(&render(style, "a\nb\nc\nd", 100.)), ["a", "b…"]);
 }
 
@@ -107,7 +107,7 @@ fn float_padding_is_clipped_before_its_content_at_the_block_clamp_edge() {
     use makepad_web_css::{Float, LengthPercentage};
     use makepad_web_layout::LayoutNodeId;
     let mut style = block();
-    style.box_style.std_line_clamp = Some(LineClamp { lines: Some(1), ellipsis: Some("…".into()) });
+    style.box_style.misc_mut().std_line_clamp = Some(LineClamp { lines: Some(1), ellipsis: Some("…".into()) });
     let mut float = block();
     float.box_style.float = Float::Left;
     float.box_style.width = LengthOrAuto::px(10.);

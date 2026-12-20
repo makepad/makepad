@@ -29,7 +29,7 @@ impl Site {
         let transport = Transport { mock: mock.clone() };
         let config = RuntimeConfig { wake: Some(Arc::new(move || { let _ = wake.send(()); })), ..Default::default() };
         let page = PageSession::with_transport(Size::new(800., 400.), config, transport);
-        Tab { page, wakes, console: Vec::new(), svgs: Vec::new() }
+        Tab { page, wakes, console: Vec::new(), svgs: Vec::new(), mock }
     }
     fn page(self, html: &str) -> Tab {
         let mut tab = self.tab();
@@ -50,6 +50,7 @@ struct Tab {
     wakes: mpsc::Receiver<()>,
     console: Vec<(u8, String)>,
     svgs: Vec<(u64, String)>,
+    mock: Arc<MockTransport>,
 }
 impl Tab {
     fn collect(&mut self, events: Vec<RuntimeEvent>) -> Option<String> {
@@ -100,6 +101,38 @@ impl Tab {
     fn clean(&self) {
         assert_eq!(self.page.stats().js_errors, 0, "console {:?}", self.console);
     }
+}
+
+#[test]
+fn wave5_external_use_sprite_loads_once_and_takes_custom_properties() {
+    let mut site = Site::default();
+    let sprite = br#"<?xml version="1.0"?><svg xmlns="http://www.w3.org/2000/svg">
+        <defs><linearGradient id="g"><stop offset="0" stop-color="var(--col1)"/></linearGradient></defs>
+        <symbol id="save" viewBox="140 220 20 20"><path d="M142 222h16v16z" fill="none" stroke="var(--col2)"/><circle cx="150" cy="230" r="4" fill="url(#g)"/></symbol>
+        <symbol id="open" viewBox="0 0 20 20"><rect width="20" height="20" fill="var(--col1, red)"/></symbol>
+    </svg>"#;
+    site.route("/asset/icons.svg", 200, &[("Content-Type", "image/svg+xml")], sprite);
+    let mut t = site.page(r#"<!doctype html><style>
+        .icon { width: 20px; height: 20px; --col1: rgb(0, 0, 0); --col2: rgb(67, 84, 101); }
+        .alt { --col1: rgb(0, 128, 0); }
+    </style>
+    <svg id="a" class="icon"><use href="/asset/icons.svg#save"/></svg>
+    <svg id="b" class="icon alt"><use href="/asset/icons.svg#open"/></svg>
+    <svg id="c" class="icon"><use xlink:href="/asset/icons.svg#open"/></svg>
+    <svg id="x" class="icon"><use href="https://other.test/icons.svg#open"/></svg>"#);
+    t.idle();
+    let requests = t.mock.requests();
+    assert_eq!(requests.iter().filter(|r| r.url.path() == "/asset/icons.svg").count(), 1, "one fetch serves every use");
+    assert!(!requests.iter().any(|r| r.url.as_str().contains("other.test")), "another origin's document is not used");
+    let source = |id: &str| t.svgs.iter().rev().find(|(_, s)| s.contains(&format!("<svg id=\"{id}\""))).map(|(_, s)| s.clone()).unwrap_or_default();
+    let a = source("a");
+    assert!(a.contains("<use href=\"#__mpu") && a.contains("<symbol id=\"__mpu") && a.contains("viewbox=\"140 220 20 20\""), "{a}");
+    assert!(a.contains("stroke=\"rgb(67, 84, 101)\"") && a.contains("fill=\"url(#__mpu"), "{a}");
+    assert!(a.contains("<lineargradient id=\"__mpu") && a.contains("stop-color=\"rgb(0, 0, 0)\""), "the gradient the symbol names comes along: {a}");
+    assert!(source("b").contains("fill=\"rgb(0, 128, 0)\""), "each use resolves its own custom properties");
+    let c = source("c");
+    assert!(c.contains("xlink:href=\"#__mpu") && c.contains("fill=\"rgb(0, 0, 0)\"") && !c.contains("var("), "{c}");
+    assert!(!source("x").contains("__mpu"));
 }
 
 #[test]

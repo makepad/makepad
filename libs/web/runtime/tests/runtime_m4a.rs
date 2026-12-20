@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 use makepad_web_net::MockTransport;
 use makepad_web_runtime::{PageSession, RuntimeConfig, RuntimeEvent};
 use makepad_web_types::{DisplayItem, FixedTextMeasurer, PageCommand, PageEvent, Size};
@@ -56,6 +58,21 @@ fn css_transition_opacity_color_transform_bezier_and_events() {
         "1|200px|transitionrun:0,transitionstart:0,transitionend:0.4"
     );
     assert!(!p.has_pending_raf());
+}
+
+#[test]
+fn transition_delivery_checks_the_current_path_and_legacy_listeners() {
+    let mut p = tab(r#"<style>i{opacity:0;transition:opacity 40ms linear}</style>
+        <div id=host><i id=item></i></div>"#);
+    eval(&mut p, "var log=[],x=document.getElementById('item'),root=document.getElementById('host').attachShadow({mode:'open'});\
+        root.innerHTML='<slot></slot>';root.firstChild.addEventListener('transitionrun',e=>{\
+        log.push(e.type);Promise.resolve().then(()=>window.addEventListener('transitionstart',e=>log.push(e.type)))},true);\
+        x.addEventListener('webkitTransitionEnd',e=>log.push(e.type));getComputedStyle(x).opacity");
+    tick(&mut p, 0);
+    eval(&mut p, "x.style.opacity=1");
+    tick(&mut p, 0);
+    tick(&mut p, 60);
+    assert_eq!(eval(&mut p, "log.join()"), "transitionrun,transitionstart,webkitTransitionEnd");
 }
 
 #[test]
@@ -155,14 +172,14 @@ fn m3b_p2_fix_forwards_url_search_hash_and_canvas_font() {
             &mut p,
             "var u=new URL('https://a.test/p?x=1#h');u.search='?';var a=u.href;u.hash='#';[a,u.href].join('|')"
         ),
-        "https://a.test/p#h|https://a.test/p"
+        "https://a.test/p?#h|https://a.test/p?#"
     );
     eval(&mut p, "history.replaceState(null,'','/?v=1');location.search='?'");
     tick(&mut p, 0);
-    assert!(!p.url().contains('?'));
+    assert!(p.url().ends_with('?'));
     let mut p = tab("<canvas id=c></canvas>");
     assert_eq!(eval(&mut p,"var g=document.querySelector('#c').getContext('2d'),fonts=[],widths=[];for(const f of ['12px/1.4 sans-serif','bold 10pt monospace','1.5em sans-serif','2rem serif']){g.font=f;fonts.push(g.font);widths.push(g.measureText('xxxx').width)};g.font='12px/bad serif';[fonts.join('|'),g.font,widths[2]>widths[0],widths[3]>widths[2]].join('|')"),
-        "12px/1.4 sans-serif|bold 10pt monospace|1.5em sans-serif|2rem serif|2rem serif|true|true");
+        "12px sans-serif|bold 13.333334px monospace|24px sans-serif|32px serif|32px serif|true|true");
 }
 
 fn server(run: impl FnOnce(TcpStream) + Send + 'static) -> (String, std::thread::JoinHandle<()>) {
@@ -225,12 +242,73 @@ fn until(p: &mut PageSession, rx: &mpsc::Receiver<()>, condition: &str) {
 }
 
 #[test]
+fn host_listener_snapshots_keep_phase_order_and_observe_removals() {
+    let mut p = tab("");
+    assert_eq!(eval(&mut p, r#"
+        function dispatch(t) {
+            const log = [], abort = new AbortController();
+            const later = () => log.push('late');
+            const first = e => {
+                log.push(e.currentTarget === t && e.eventPhase === 2 ? 'first' : 'wrong target');
+                abort.abort();
+                t.addEventListener('check', later);
+                e.preventDefault();
+            };
+            const last = () => log.push('last');
+            t.addEventListener('check', () => log.push('removed'), {signal: abort.signal});
+            t.addEventListener('check', last);
+            t.addEventListener('check', last, {once: true});
+            t.addEventListener('check', first, {capture: true, once: true, passive: true});
+            const event = new Event('check', {cancelable: true});
+            log.push(t.dispatchEvent(event));
+            log.push(t.dispatchEvent(event));
+            return log.join();
+        }
+        [new EventTarget(), new FileReader(), new XMLHttpRequest(), new AbortController().signal,
+            document.fonts, new WebSocket('ws://127.0.0.1:1/path')].map(dispatch).join('|')
+    "#), ["first,last,late,true,last,late,true"; 4].join("|")
+        + "|first,last,true,last,late,true|first,last,true,last,late,true");
+}
+
+#[test]
+fn socket_and_font_handlers_keep_their_callback_and_option_rules() {
+    let mut p = tab("");
+    assert_eq!(eval(&mut p, r#"
+        const ws = new WebSocket('ws://127.0.0.1:1/path'), fonts = document.fonts, log = [];
+        const object = {handleEvent(e) { log.push(e.type); }};
+        ws.onmessage = object;
+        fonts.onloading = object;
+        log.push(ws.onmessage === object, fonts.onloading === null);
+        const options = {
+            get capture() { log.push('capture'); return false; },
+            get once() { log.push('once'); return true; },
+            get passive() { log.push('passive'); return false; },
+            get signal() { log.push('signal'); }
+        };
+        ws.addEventListener('message', object, options);
+        fonts.addEventListener('loading', object, options);
+        ws.addEventListener('message', null, options);
+        fonts.addEventListener('loading', null, options);
+        ws.dispatchEvent(new Event('message'));
+        ws.dispatchEvent(new Event('message'));
+        fonts.dispatchEvent(new Event('loading'));
+        log.join()
+    "#), "true,true,capture,once,passive,signal,capture,once,passive,signal,capture,once,passive,signal,message");
+}
+
+#[test]
 fn websocket_url_mixed_content_and_subprotocol_validation() {
     let mut p = tab("");
     assert_eq!(eval(&mut p,r#"var err=(url,protocols)=>{try{return new WebSocket(url,protocols).url}catch(e){return e.name}};
         [err('ftp://a.test/p'),err('data:,x'),err('/path#'),err('ws://remote.test'),err('/',['x','x']),
         err('/','a b'),err('http://127.0.0.1:8081/path'),err('https://127.0.0.1:8081/path'),err('ws://127.0.0.1:1/path')].join('|')"#),
-        "SyntaxError|SyntaxError|SyntaxError|SecurityError|SyntaxError|SyntaxError|ws://127.0.0.1:8081/path|wss://127.0.0.1:8081/path|NetworkError");
+        "SyntaxError|SyntaxError|SyntaxError|ws://remote.test/|SyntaxError|SyntaxError|ws://127.0.0.1:8081/path|wss://127.0.0.1:8081/path|ws://127.0.0.1:1/path");
+    // Mixed content and a blocked port fail the connection, not the constructor: `error`, then `close`.
+    eval(&mut p, "var failed={};for(const u of ['ws://remote.test','ws://127.0.0.1:1/path']){const w=new WebSocket(u);\
+        w.onerror=()=>failed[u]=w.readyState;w.onclose=e=>failed[u]+=' '+e.code+' '+e.wasClean}");
+    tick(&mut p, 0);
+    assert_eq!(eval(&mut p, "Object.keys(failed).sort().map(u=>u+' '+failed[u]).join()"),
+        "ws://127.0.0.1:1/path 3 1006 false,ws://remote.test 3 1006 false");
     load(&mut p, "http://127.0.0.1:8081/base/", "");
     assert_eq!(
         eval(
@@ -261,10 +339,10 @@ fn websocket_loopback_handshake_text_binary_echo_and_clean_close() {
     });
     let base = url.replace("ws:", "http:");
     let (mut p, rx) = listening(Default::default(), &base, "");
-    eval(&mut p,"document.cookie='theme=dark; Path=/';var w=new WebSocket('/socket','chat'),data=[],closed='';w.binaryType='arraybuffer';w.onopen=()=>{w.send('hello 🚀');w.send(new Uint8Array([1,2,3,4]))};w.onmessage=e=>{data.push([e instanceof MessageEvent,e.origin,e.data instanceof ArrayBuffer?new Uint8Array(e.data).join():e.data].join('/'));if(data.length===2)w.close(1000,'done')};w.onclose=e=>closed=[e instanceof CloseEvent,e.wasClean,e.code,e.reason,w.readyState].join()");
-    until(&mut p, &rx, "closed!==''");
+    eval(&mut p,"document.cookie='theme=dark; Path=/';var w=new WebSocket('/socket','chat'),data=[],done='';w.binaryType='arraybuffer';w.onopen=()=>{w.send('hello 🚀');w.send(new Uint8Array([1,2,3,4]))};w.onmessage=e=>{data.push([e instanceof MessageEvent,e.origin,e.data instanceof ArrayBuffer?new Uint8Array(e.data).join():e.data].join('/'));if(data.length===2)w.close(1000,'done')};w.onclose=e=>done=[e instanceof CloseEvent,e.wasClean,e.code,e.reason,w.readyState].join()");
+    until(&mut p, &rx, "done!==''");
     assert_eq!(
-        eval(&mut p, "[w.protocol,closed,data.join('|')].join('|')"),
+        eval(&mut p, "[w.protocol,done,data.join('|')].join('|')"),
         format!(
             "chat|true,true,1000,done,3|true/{}/hello 🚀|true/{}/1,2,3,4",
             url.trim_end_matches("/socket"),
@@ -372,11 +450,43 @@ fn integrated_live_dashboard_anim_dataset_websocket_canvas() {
     tick(&mut p, 100);
     assert_eq!(
         eval(&mut p, "[getComputedStyle(card).backgroundColor,g.getImageData(0,0,1,1).data.join(),g.font].join('|')"),
-        "rgb(128, 0, 0)|255,0,0,255|bold 10pt/1.2 monospace"
+        "rgb(128, 0, 0)|255,0,0,255|bold 13.333334px monospace"
     );
     assert!(p.display_list().unwrap().items.iter().any(|i| matches!(i,DisplayItem::PushTransform(m) if m[4]==20.)));
     assert_eq!(p.stats().js_errors, 0);
     release.send(()).unwrap();
     until(&mut p, &rx, "w.readyState===3");
+    task.join().unwrap();
+}
+
+#[test]
+fn websocket_counts_message_bytes_across_more_than_4096_fragments() {
+    const BYTES: usize = 4098;
+    let (url, task) = server(|mut s| {
+        handshake(&mut s, "");
+        let mut frames = Vec::new();
+        frames.extend_from_slice(&[2, 1, 21]);
+        for _ in 2..BYTES { frames.extend_from_slice(&[0, 1, 22]); }
+        frames.extend_from_slice(&[128, 1, 23]);
+        s.write_all(&frames).unwrap();
+        let (op, payload) = read_client(&mut s);
+        assert_eq!((op, payload.as_slice()), (8, &b"\x03\xe8"[..]));
+        send_frame(&mut s, 136, &payload);
+    });
+    let config = RuntimeConfig { max_ws_message_bytes: BYTES, ..Default::default() };
+    let (mut p, rx) = listening(config, &url.replace("ws:", "http:"), "");
+    eval(&mut p, r#"
+        var w = new WebSocket('/socket'), log = [];
+        w.binaryType = 'arraybuffer';
+        w.onmessage = e => {
+            const b = new Uint8Array(e.data);
+            log.push(b.length, b[0], b[1], b[b.length - 1]);
+            try { w.send(new Uint8Array(b.length + 1)); } catch (e) { log.push(e.name, w.bufferedAmount); }
+            w.close(1000);
+        };
+        w.onclose = e => log.push(e.wasClean);
+    "#);
+    until(&mut p, &rx, "w.readyState === WebSocket.CLOSED");
+    assert_eq!(eval(&mut p, "log.join()"), "4098,21,22,23,QuotaExceededError,0,true");
     task.join().unwrap();
 }

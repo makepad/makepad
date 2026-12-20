@@ -16,7 +16,7 @@ use crate::nodes_spatial::{PannerNodeState, StereoPannerState};
 use crate::param::AudioParamState;
 use crate::spsc::AudioSampleRing;
 use crate::worklet::{WorkletNodeState, WorkletParameter, WorkletProcessorBridge};
-use crate::{AudioError, AudioLimits, MAX_CHANNELS, RENDER_QUANTUM_FRAMES};
+use crate::{AudioError, AudioLimits, Refusal, MAX_CHANNELS, RENDER_QUANTUM_FRAMES};
 use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 
@@ -37,6 +37,8 @@ pub struct ParamIndex(pub u8);
 pub enum EdgeTarget {
     NodeInput { node: NodeId, input: u8 },
     Param { node: NodeId, param: ParamIndex },
+    /// One of the nine `AudioListener` params (positionX .. upZ).
+    Listener { param: ParamIndex },
 }
 
 /// Directed audio connection from `(src_node, src_output)` to an input port or `AudioParam`.
@@ -121,6 +123,28 @@ pub enum NodeKind {
     MediaStreamDestination(MediaStreamDestinationState),
 }
 
+// The same ordered fields define both a node's parameter count and its ParamIndex mapping.
+macro_rules! node_parameters {
+    ($($kind:ident => [$($field:ident),+]),+ $(,)?) => {
+        pub fn num_params(&self) -> usize {
+            match self {
+                Self::Worklet(w) => w.num_params(),
+                $(Self::$kind(node) => [$(&node.$field),+].len(),)+
+                _ => 0,
+            }
+        }
+
+        pub fn param_mut(&mut self, index: ParamIndex) -> Option<&mut AudioParamState> {
+            let i = index.0 as usize;
+            match self {
+                Self::Worklet(w) => w.param_mut(i),
+                $(Self::$kind(node) => [$(&mut node.$field),+].into_iter().nth(i),)+
+                _ => None,
+            }
+        }
+    };
+}
+
 impl NodeKind {
     pub fn num_inputs(&self) -> usize {
         match self {
@@ -144,49 +168,16 @@ impl NodeKind {
         }
     }
 
-    pub fn num_params(&self) -> usize {
-        match self {
-            Self::Worklet(w) => w.num_params(),
-            Self::Gain(_)
-            | Self::ConstantSource(_)
-            | Self::Delay(_)
-            | Self::StereoPanner(_) => 1,
-            Self::Oscillator(_) | Self::AudioBufferSource(_) => 2,
-            Self::BiquadFilter(_) => 4,
-            Self::DynamicsCompressor(_) => 5,
-            Self::Panner(_) => 6,
-            _ => 0,
-        }
-    }
-
-    pub fn param_mut(&mut self, index: ParamIndex) -> Option<&mut AudioParamState> {
-        match (self, index.0) {
-            (Self::Worklet(w), i) => w.param_mut(i as usize),
-            (Self::Gain(n), 0) => Some(&mut n.gain),
-            (Self::Oscillator(n), 0) => Some(&mut n.frequency),
-            (Self::Oscillator(n), 1) => Some(&mut n.detune),
-            (Self::AudioBufferSource(n), 0) => Some(&mut n.playback_rate),
-            (Self::AudioBufferSource(n), 1) => Some(&mut n.detune),
-            (Self::ConstantSource(n), 0) => Some(&mut n.offset),
-            (Self::BiquadFilter(n), 0) => Some(&mut n.frequency),
-            (Self::BiquadFilter(n), 1) => Some(&mut n.detune),
-            (Self::BiquadFilter(n), 2) => Some(&mut n.q),
-            (Self::BiquadFilter(n), 3) => Some(&mut n.gain),
-            (Self::Delay(n), 0) => Some(&mut n.delay_time),
-            (Self::StereoPanner(n), 0) => Some(&mut n.pan),
-            (Self::Panner(n), 0) => Some(&mut n.position_x),
-            (Self::Panner(n), 1) => Some(&mut n.position_y),
-            (Self::Panner(n), 2) => Some(&mut n.position_z),
-            (Self::Panner(n), 3) => Some(&mut n.orientation_x),
-            (Self::Panner(n), 4) => Some(&mut n.orientation_y),
-            (Self::Panner(n), 5) => Some(&mut n.orientation_z),
-            (Self::DynamicsCompressor(n), 0) => Some(&mut n.threshold),
-            (Self::DynamicsCompressor(n), 1) => Some(&mut n.knee),
-            (Self::DynamicsCompressor(n), 2) => Some(&mut n.ratio),
-            (Self::DynamicsCompressor(n), 3) => Some(&mut n.attack),
-            (Self::DynamicsCompressor(n), 4) => Some(&mut n.release),
-            _ => None,
-        }
+    node_parameters! {
+        Gain => [gain],
+        Oscillator => [frequency, detune],
+        AudioBufferSource => [playback_rate, detune],
+        ConstantSource => [offset],
+        BiquadFilter => [frequency, detune, q, gain],
+        Delay => [delay_time],
+        StereoPanner => [pan],
+        Panner => [position_x, position_y, position_z, orientation_x, orientation_y, orientation_z],
+        DynamicsCompressor => [threshold, knee, ratio, attack, release],
     }
 
     pub fn is_delay(&self) -> bool {
@@ -194,10 +185,10 @@ impl NodeKind {
     }
 
     /// The node's tail once its inputs stop actively processing.
-    pub fn tail(&self, sample_rate: f32) -> Tail {
+    pub fn tail(&self, sample_rate: f32, quantum: usize) -> Tail {
         match self {
             Self::Delay(d) => Tail::Frames(
-                (d.max_delay_time() * sample_rate as f64).ceil() as u64 + RENDER_QUANTUM_FRAMES as u64,
+                (d.max_delay_time() * sample_rate as f64).ceil() as u64 + quantum as u64,
             ),
             Self::Convolver(c) => match c.tail_frames() {
                 0 => Tail::None,
@@ -270,23 +261,8 @@ pub enum Tail {
 impl GraphNode {
     /// Allocate a `Destination` node (always `NodeId::DESTINATION`).
     pub fn new_destination(channels: usize) -> Self {
-        let ch = channels.clamp(1, MAX_CHANNELS);
-        Self {
-            id: NodeId::DESTINATION,
-            kind: NodeKind::Destination { max_channels: ch },
-            channel_count: ch,
-            channel_count_mode: ChannelCountMode::Explicit,
-            channel_interpretation: ChannelInterpretation::Speakers,
-            channel_config_fixed: false,
-            max_channel_count: ch,
-            inputs: vec![AudioBus::new(ch, ch)],
-            outputs: Vec::new(),
-            param_mod: Vec::new(),
-            param_has_mod: Vec::new(),
-            active: false,
-            tail_left: 0,
-            input_active: vec![false],
-        }
+        let max_channels = channels.clamp(1, MAX_CHANNELS);
+        Self::from_kind(NodeId::DESTINATION, NodeKind::Destination { max_channels }, RENDER_QUANTUM_FRAMES)
     }
 
     /// Construct a node from a [`NodeSpec`] on the caller/JS thread (zero audio-thread alloc).
@@ -295,224 +271,111 @@ impl GraphNode {
         spec: NodeSpec,
         sample_rate: f32,
         limits: &AudioLimits,
+        quantum: usize,
     ) -> Result<Self, AudioError> {
         let max_ev = limits.max_automation_events;
-        let (kind, ch_count, ch_mode, ch_interp, fixed, max_in_ch, max_out_ch) = match spec {
-            NodeSpec::Worklet { number_of_inputs, output_channels, parameters, processor } => (
+        let kind = match spec {
+            NodeSpec::Worklet { number_of_inputs, output_channels, parameters, processor } => {
                 NodeKind::Worklet(WorkletNodeState::new(
-                    number_of_inputs, output_channels, parameters, processor, max_ev,
-                )?),
-                2,
-                ChannelCountMode::Max,
-                ChannelInterpretation::Speakers,
-                false,
-                MAX_CHANNELS,
-                MAX_CHANNELS,
-            ),
-            NodeSpec::Gain => (
-                NodeKind::Gain(GainNodeState::new(max_ev)),
-                2,
-                ChannelCountMode::Max,
-                ChannelInterpretation::Speakers,
-                false,
-                MAX_CHANNELS,
-                MAX_CHANNELS,
-            ),
-            NodeSpec::Oscillator => (
-                NodeKind::Oscillator(OscillatorState::new(sample_rate, max_ev)),
-                2,
-                ChannelCountMode::Max,
-                ChannelInterpretation::Speakers,
-                false,
-                1,
-                1,
-            ),
-            NodeSpec::AudioBufferSource => (
-                NodeKind::AudioBufferSource(AudioBufferSourceState::new(max_ev)),
-                2,
-                ChannelCountMode::Max,
-                ChannelInterpretation::Speakers,
-                false,
-                1,
-                MAX_CHANNELS,
-            ),
-            NodeSpec::ConstantSource => (
-                NodeKind::ConstantSource(ConstantSourceState::new(max_ev)),
-                2,
-                ChannelCountMode::Max,
-                ChannelInterpretation::Speakers,
-                false,
-                1,
-                1,
-            ),
-            NodeSpec::BiquadFilter => (
-                NodeKind::BiquadFilter(BiquadFilterState::new(sample_rate, max_ev)),
-                2,
-                ChannelCountMode::Max,
-                ChannelInterpretation::Speakers,
-                false,
-                MAX_CHANNELS,
-                MAX_CHANNELS,
-            ),
-            NodeSpec::IirFilter {
-                feedforward,
-                feedback,
-            } => (
-                NodeKind::IirFilter(IirFilterState::new(&feedforward, &feedback, sample_rate)?),
-                2,
-                ChannelCountMode::Max,
-                ChannelInterpretation::Speakers,
-                false,
-                MAX_CHANNELS,
-                MAX_CHANNELS,
-            ),
-            NodeSpec::Delay { max_delay_time } => (
-                NodeKind::Delay(DelayNodeState::new(
-                    max_delay_time,
-                    limits.max_delay_time_secs,
-                    sample_rate,
-                    max_ev,
-                )?),
-                2,
-                ChannelCountMode::Max,
-                ChannelInterpretation::Speakers,
-                false,
-                MAX_CHANNELS,
-                MAX_CHANNELS,
-            ),
-            NodeSpec::StereoPanner => (
-                NodeKind::StereoPanner(StereoPannerState::new(max_ev)),
-                2,
-                ChannelCountMode::ClampedMax,
-                ChannelInterpretation::Speakers,
-                false,
-                2,
-                2,
-            ),
-            NodeSpec::Panner => (
-                NodeKind::Panner(PannerNodeState::new(max_ev)),
-                2,
-                ChannelCountMode::ClampedMax,
-                ChannelInterpretation::Speakers,
-                false,
-                2,
-                2,
-            ),
-            NodeSpec::DynamicsCompressor => (
-                NodeKind::DynamicsCompressor(DynamicsCompressorState::new(sample_rate, max_ev)),
-                2,
-                ChannelCountMode::ClampedMax,
-                ChannelInterpretation::Speakers,
-                false,
-                2,
-                2,
-            ),
-            NodeSpec::WaveShaper => (
-                NodeKind::WaveShaper(WaveShaperState::new()),
-                2,
-                ChannelCountMode::Max,
-                ChannelInterpretation::Speakers,
-                false,
-                MAX_CHANNELS,
-                MAX_CHANNELS,
-            ),
-            NodeSpec::Convolver => (
-                NodeKind::Convolver(ConvolverNodeState::new()),
-                2,
-                ChannelCountMode::ClampedMax,
-                ChannelInterpretation::Speakers,
-                false,
-                2,
-                2,
-            ),
-            NodeSpec::ChannelSplitter { num_outputs } => (
-                NodeKind::ChannelSplitter(ChannelSplitterState::new(num_outputs)?),
-                num_outputs,
-                ChannelCountMode::Explicit,
-                ChannelInterpretation::Discrete,
-                true,
-                num_outputs,
-                1,
-            ),
-            NodeSpec::ChannelMerger { num_inputs } => (
-                NodeKind::ChannelMerger(ChannelMergerState::new(num_inputs)?),
-                1,
-                ChannelCountMode::Explicit,
-                ChannelInterpretation::Speakers,
-                true,
-                1,
-                num_inputs,
-            ),
-            NodeSpec::Analyser { tap_ring } => (
-                NodeKind::Analyser(AnalyserNodeState::new(tap_ring)),
-                2,
-                ChannelCountMode::Max,
-                ChannelInterpretation::Speakers,
-                false,
-                MAX_CHANNELS,
-                MAX_CHANNELS,
-            ),
-            NodeSpec::MediaElementSource { ring, taint_flag } => (
-                NodeKind::MediaElementSource(MediaElementSourceState::new(ring, taint_flag)),
-                2,
-                ChannelCountMode::Max,
-                ChannelInterpretation::Speakers,
-                false,
-                2,
-                2,
-            ),
-            NodeSpec::MediaStreamSource {
-                ring,
-                enabled,
-                muted,
-                ended,
-            } => (
-                NodeKind::MediaStreamSource(MediaStreamSourceState::new(
-                    ring, enabled, muted, ended,
-                )),
-                2,
-                ChannelCountMode::Max,
-                ChannelInterpretation::Speakers,
-                false,
-                2,
-                2,
-            ),
-            NodeSpec::MediaStreamDestination { ring } => (
-                NodeKind::MediaStreamDestination(MediaStreamDestinationState::new(ring)),
-                2,
-                ChannelCountMode::Explicit,
-                ChannelInterpretation::Speakers,
-                false,
-                2,
-                2,
-            ),
+                    number_of_inputs, output_channels, parameters, processor, max_ev, quantum,
+                )?)
+            }
+            NodeSpec::Gain => NodeKind::Gain(GainNodeState::new(max_ev)),
+            NodeSpec::Oscillator => NodeKind::Oscillator(OscillatorState::new(sample_rate, max_ev)),
+            NodeSpec::AudioBufferSource => NodeKind::AudioBufferSource(AudioBufferSourceState::new(max_ev)),
+            NodeSpec::ConstantSource => NodeKind::ConstantSource(ConstantSourceState::new(max_ev)),
+            NodeSpec::BiquadFilter => NodeKind::BiquadFilter(BiquadFilterState::new(sample_rate, max_ev)),
+            NodeSpec::IirFilter { feedforward, feedback } => {
+                NodeKind::IirFilter(IirFilterState::new(&feedforward, &feedback, sample_rate)?)
+            }
+            NodeSpec::Delay { max_delay_time } => NodeKind::Delay(DelayNodeState::new(
+                max_delay_time, limits.max_delay_time_secs, sample_rate, max_ev,
+            )?),
+            NodeSpec::StereoPanner => NodeKind::StereoPanner(StereoPannerState::new(max_ev)),
+            NodeSpec::Panner => NodeKind::Panner(PannerNodeState::new(max_ev)),
+            NodeSpec::DynamicsCompressor => {
+                NodeKind::DynamicsCompressor(DynamicsCompressorState::new(sample_rate, max_ev))
+            }
+            NodeSpec::WaveShaper => NodeKind::WaveShaper(WaveShaperState::new()),
+            NodeSpec::Convolver => NodeKind::Convolver(ConvolverNodeState::new()),
+            NodeSpec::ChannelSplitter { num_outputs } => {
+                NodeKind::ChannelSplitter(ChannelSplitterState::new(num_outputs)?)
+            }
+            NodeSpec::ChannelMerger { num_inputs } => {
+                NodeKind::ChannelMerger(ChannelMergerState::new(num_inputs)?)
+            }
+            NodeSpec::Analyser { tap_ring } => NodeKind::Analyser(AnalyserNodeState::new(tap_ring)),
+            NodeSpec::MediaElementSource { ring, taint_flag } => {
+                NodeKind::MediaElementSource(MediaElementSourceState::new(ring, taint_flag))
+            }
+            NodeSpec::MediaStreamSource { ring, enabled, muted, ended } => {
+                NodeKind::MediaStreamSource(MediaStreamSourceState::new(ring, enabled, muted, ended))
+            }
+            NodeSpec::MediaStreamDestination { ring } => {
+                NodeKind::MediaStreamDestination(MediaStreamDestinationState::new(ring))
+            }
         };
+        Ok(Self::from_kind(id, kind, quantum))
+    }
 
+    fn from_kind(id: NodeId, mut kind: NodeKind, quantum: usize) -> Self {
+        use ChannelCountMode::{ClampedMax, Explicit, Max};
+
+        // The channelCount attribute is independent of the allocated bus limits.
+        // In particular a mono source still starts with the default channelCount of 2.
+        let (channel_count, channel_count_mode, max_input, max_output) = match &kind {
+            NodeKind::Destination { max_channels } => (*max_channels, Explicit, *max_channels, 0),
+            NodeKind::Oscillator(_) | NodeKind::ConstantSource(_) => (2, Max, 1, 1),
+            NodeKind::AudioBufferSource(_) => (2, Max, 1, MAX_CHANNELS),
+            NodeKind::StereoPanner(_) | NodeKind::Panner(_)
+            | NodeKind::DynamicsCompressor(_) | NodeKind::Convolver(_) => (2, ClampedMax, 2, 2),
+            NodeKind::ChannelSplitter(s) => (s.num_outputs, Explicit, s.num_outputs, 1),
+            NodeKind::ChannelMerger(m) => (1, Explicit, 1, m.num_inputs),
+            NodeKind::MediaElementSource(_) | NodeKind::MediaStreamSource(_) => (2, Max, 2, 2),
+            NodeKind::MediaStreamDestination(_) => (2, Explicit, 2, 2),
+            NodeKind::Worklet(_) | NodeKind::Gain(_) | NodeKind::BiquadFilter(_)
+            | NodeKind::IirFilter(_) | NodeKind::Delay(_) | NodeKind::WaveShaper(_)
+            | NodeKind::Analyser(_) => (2, Max, MAX_CHANNELS, MAX_CHANNELS),
+        };
+        let channel_config_fixed = matches!(kind, NodeKind::ChannelSplitter(_) | NodeKind::ChannelMerger(_));
+        let channel_interpretation = if matches!(kind, NodeKind::ChannelSplitter(_)) {
+            ChannelInterpretation::Discrete
+        } else {
+            ChannelInterpretation::Speakers
+        };
         let n_in = kind.num_inputs();
         let n_out = kind.num_outputs();
         let n_param = kind.num_params();
         let inputs = (0..n_in)
-            .map(|_| AudioBus::new(max_in_ch, ch_count.min(max_in_ch)))
+            .map(|_| AudioBus::new(max_input, channel_count.min(max_input)))
             .collect();
         let outputs = (0..n_out)
             .map(|i| match &kind {
                 NodeKind::Worklet(w) if w.output_channels[i] != 0 => {
                     AudioBus::new(w.output_channels[i], w.output_channels[i])
                 }
-                _ => AudioBus::new(max_out_ch, 1),
+                _ => AudioBus::new(max_output, 1),
             })
             .collect();
         let param_mod = vec![[0.0f32; RENDER_QUANTUM_FRAMES]; n_param];
         let param_has_mod = vec![false; n_param];
+        if let NodeKind::Delay(delay) = &mut kind {
+            delay.set_quantum(quantum);
+        }
+        for index in 0..n_param {
+            if let Some(param) = kind.param_mut(ParamIndex(index as u8)) {
+                param.set_quantum(quantum);
+            }
+        }
 
-        Ok(Self {
+        Self {
             id,
             kind,
-            channel_count: ch_count,
-            channel_count_mode: ch_mode,
-            channel_interpretation: ch_interp,
-            channel_config_fixed: fixed,
-            max_channel_count: max_in_ch,
+            channel_count,
+            channel_count_mode,
+            channel_interpretation,
+            channel_config_fixed,
+            max_channel_count: max_input,
             inputs,
             outputs,
             param_mod,
@@ -520,7 +383,7 @@ impl GraphNode {
             active: false,
             tail_left: 0,
             input_active: vec![false; n_in],
-        })
+        }
     }
 
     pub fn set_channel_config(
@@ -528,37 +391,22 @@ impl GraphNode {
         channel_count: Option<usize>,
         mode: Option<ChannelCountMode>,
         interp: Option<ChannelInterpretation>,
-    ) -> Result<(), AudioError> {
+    ) -> Result<(), Refusal> {
         if self.channel_config_fixed {
-            if let Some(c) = channel_count {
-                if c != self.channel_count {
-                    return Err(AudioError::InvalidState(
-                        "channelCount is fixed on this node".into(),
-                    ));
-                }
+            if channel_count.is_some_and(|count| count != self.channel_count) {
+                return Err(Refusal::InvalidState("channelCount is fixed on this node"));
             }
-            if let Some(m) = mode {
-                if m != self.channel_count_mode {
-                    return Err(AudioError::InvalidState(
-                        "channelCountMode is fixed on this node".into(),
-                    ));
-                }
+            if mode.is_some_and(|mode| mode != self.channel_count_mode) {
+                return Err(Refusal::InvalidState("channelCountMode is fixed on this node"));
             }
-            if let Some(ip) = interp {
-                if ip != self.channel_interpretation {
-                    return Err(AudioError::InvalidState(
-                        "channelInterpretation is fixed on this node".into(),
-                    ));
-                }
+            if interp.is_some_and(|interp| interp != self.channel_interpretation) {
+                return Err(Refusal::InvalidState("channelInterpretation is fixed on this node"));
             }
             return Ok(());
         }
         if let Some(c) = channel_count {
             if c == 0 || c > self.max_channel_count {
-                return Err(AudioError::NotSupported(format!(
-                    "channelCount {c} out of range 1..={}",
-                    self.max_channel_count
-                )));
+                return Err(Refusal::NotSupported("channelCount out of range"));
             }
             self.channel_count = c;
         }

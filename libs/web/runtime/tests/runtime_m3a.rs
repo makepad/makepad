@@ -1,5 +1,6 @@
 //! Offline documents exercised through the same load, input and JavaScript
 //! entry points as a browser tab.
+#![forbid(unsafe_code)]
 
 use makepad_web_css::{AlignItems, AlignSelf, BorderCollapse, GridLine, JustifyItems, JustifySelf, TextAlign, VerticalAlign};
 use makepad_web_dom::NodeId;
@@ -83,12 +84,12 @@ fn hacker_news_table_layout_and_presentational_hints() {
     let news = node(&p, "news");
     near(news.border_box.x, 60.0, "85% table centered");
     near(news.border_box.width, 680.0, "percentage hint resolved against viewport");
-    assert_eq!(news.style.box_style.background_color, Color::rgb(246, 246, 239));
+    assert_eq!(news.style.box_style.paint.background_color, Color::rgb(246, 246, 239));
     let rank = node(&p, "rank");
     let vote = node(&p, "vote");
     let title = node(&p, "title");
     assert_eq!(rank.style.inherited.text_align, TextAlign::Right);
-    assert_eq!(rank.style.box_style.vertical_align, VerticalAlign::Top);
+    assert_eq!(rank.style.box_style.misc.vertical_align, VerticalAlign::Top);
     near(rank.border_box.x, news.content_box.x, "outer border spacing zero");
     near(rank.border_box.right(), vote.border_box.x, "rank followed by vote");
     near(vote.border_box.right(), title.border_box.x, "vote followed by title");
@@ -179,7 +180,7 @@ fn grid_replaced_normal_vs_stretch() {
     check_rect(bcr(&mut p, "plot"), Rect::new(0.0, 0.0, 300.0, 150.0), "normal keeps the canvas's natural size");
     eval(&mut p, "document.getElementById('grid').setAttribute('class','stretch')");
     check_rect(bcr(&mut p, "plot"), Rect::new(0.0, 0.0, 500.0, 552.0), "explicit stretch fills the grid area");
-    assert_eq!(node(&p, "plot").intrinsic_size, Some(Size::new(300.0, 150.0)), "stretch preserves the natural size");
+    assert_eq!(node(&p, "plot").intrinsic_size(), Some(Size::new(300.0, 150.0)), "stretch preserves the natural size");
 }
 
 #[test]
@@ -272,24 +273,24 @@ fn css_shorthand_split_regression_and_cascade_parity() {
     let g = node(&p, "g");
     let i = node(&p, "i");
     let s = &i.style.box_style;
-    assert_eq!((g.style.box_style.align_items, g.style.box_style.justify_items), (AlignItems::Center, JustifyItems::Start));
-    assert_eq!((s.align_self, s.justify_self), (AlignSelf::FlexEnd, JustifySelf::Center));
-    assert_eq!((&s.grid_column_start, &s.grid_column_end), (&GridLine::Line(2), &GridLine::Line(4)), "important column wins");
-    assert_eq!((&s.grid_row_start, &s.grid_row_end), (&GridLine::Line(2), &GridLine::Line(3)), "row overrides area");
-    near(g.style.box_style.column_gap.resolve(0.0), 7.0, "custom property in shorthand");
-    assert_eq!(s.background_color, Color::rgb(18, 52, 86));
-    assert_eq!(s.border_color, [Color::rgb(255, 0, 0); 4]);
+    assert_eq!((g.style.box_style.align_items, g.style.box_style.grid.justify_items), (AlignItems::Center, JustifyItems::Start));
+    assert_eq!((s.align_self, s.grid.justify_self), (AlignSelf::FlexEnd, JustifySelf::Center));
+    assert_eq!((&s.grid.grid_column_start, &s.grid.grid_column_end), (&GridLine::Line(2), &GridLine::Line(4)), "important column wins");
+    assert_eq!((&s.grid.grid_row_start, &s.grid.grid_row_end), (&GridLine::Line(2), &GridLine::Line(3)), "row overrides area");
+    near(g.style.box_style.limits.column_gap.resolve(0.0), 7.0, "custom property in shorthand");
+    assert_eq!(s.paint.background_color, Color::rgb(18, 52, 86));
+    assert_eq!(s.paint.border_color, [Color::rgb(255, 0, 0); 4]);
     near(s.border_width.top, 2.0, "border width");
     assert_eq!(i.style.inherited.font_weight, 700);
     assert!(i.style.inherited.font_italic);
-    assert_eq!(i.style.inherited.font_family, ["serif"]);
-    let shadow = &s.box_shadow[0];
+    assert_eq!(i.style.inherited.font().family_names().collect::<Vec<_>>(), ["serif"]);
+    let shadow = &s.paint.box_shadow[0];
     assert_eq!((shadow.offset_x, shadow.offset_y, shadow.blur), (2.0, 3.0, 4.0));
-    near(s.transform_origin.x.resolve(100.0), 100.0, "right origin");
-    near(s.transform_origin.y.resolve(100.0), 0.0, "top origin");
+    near(s.fx.transform_origin.x.resolve(100.0), 100.0, "right origin");
+    near(s.fx.transform_origin.y.resolve(100.0), 0.0, "top origin");
     assert!(has_matrix(&p, [1.0, 0.0, 0.0, 1.0, i.border_box.width * 0.1, 0.0]));
     let flex = &node(&p, "f").style.box_style;
-    assert_eq!((flex.flex_grow, flex.flex_shrink, flex.flex_basis.resolve(0.0)), (2.0, 0.0, Some(15.0)));
+    assert_eq!((flex.limits.flex_grow, flex.limits.flex_shrink, flex.limits.flex_basis.resolve(0.0)), (2.0, 0.0, Some(15.0)));
     let inherited = &node(&p, "c").style.inherited;
     assert_eq!((inherited.border_spacing_h, inherited.border_spacing_v), (3.0, 5.0));
 }
@@ -310,8 +311,8 @@ fn hostile_grid_table_float_and_singular_transform_safety() {
     let p = load(&html);
     eprintln!("M3a hostile document load: {:?}", start.elapsed());
     let edge = node(&p, "edge");
-    assert_eq!(edge.style.box_style.grid_column_start, GridLine::Line(1000));
-    assert_eq!(edge.style.box_style.grid_column_end, GridLine::Span(1000));
+    assert_eq!(edge.style.box_style.grid.grid_column_start, GridLine::Line(10_000));
+    assert_eq!(edge.style.box_style.grid.grid_column_end, GridLine::Span(10_000));
     assert!(edge.border_box.x.is_finite() && edge.border_box.height > 0.0);
     assert!(node(&p, "span").border_box.width > 0.0, "large table spans retain the cell");
     let last = node(&p, "last").border_box;

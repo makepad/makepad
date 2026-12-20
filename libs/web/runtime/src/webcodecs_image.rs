@@ -2,9 +2,9 @@
 #![forbid(unsafe_code)]
 
 use crate::fetch_js::Capability;
-use crate::js_host::{accessor, arg, field, internal, method, own, with_host, HostClass, WebHost};
+use crate::js_host::{accessor, arg, field, internal, method, own, host_parts, with_host, HostClass, WebHost};
 use crate::messaging_js::{define_interface, illegal, new_proto};
-use crate::transform_stream_js::{bound, promise, then};
+use crate::transform_stream_js::{bound, then};
 use crate::webcodecs_js::*;
 use crate::webcodecs_media::{output, resize, Frame, Media};
 use makepad_js::{error::JsResult, vm::Vm, GcTracer, JsContext, JsException, JsValue, ObjId, PropFlags};
@@ -46,21 +46,19 @@ impl Image {
     }
 }
 fn with_image<R>(cx: &mut JsContext, t: JsValue, f: impl FnOnce(&mut Image) -> R) -> JsResult<R> {
-    with_host(cx, |vm, h| {
-        let id = resource_id(vm, h, t);
-        match id.and_then(|id| h.sub.codecs.entries.get_mut(&id)) {
-            Some(Entry::Image(i)) => Ok(f(i)),
-            _ => Err(vm.type_error("Expected ImageDecoder")),
-        }
-    })
+    let (vm, h) = host_parts(cx)?;
+    let id = resource_id(vm, h, t);
+    match id.and_then(|id| h.sub.codecs.entries.get_mut(&id)) {
+        Some(Entry::Image(i)) => Ok(f(i)),
+        _ => Err(vm.type_error("Expected ImageDecoder")),
+    }
 }
 fn owner(cx: &mut JsContext, t: JsValue) -> JsResult<JsValue> {
-    with_host(cx, |vm, h| {
-        if resource_id(vm, h, t).is_some_and(|id| matches!(h.sub.codecs.entries.get(&id), Some(Entry::ImageLink))) {
-            return Ok(internal(vm, t, 0));
-        }
-        Err(vm.type_error("Expected an image track or track list"))
-    })
+    let (vm, h) = host_parts(cx)?;
+    if resource_id(vm, h, t).is_some_and(|id| matches!(h.sub.codecs.entries.get(&id), Some(Entry::ImageLink))) {
+        return Ok(internal(vm, t, 0));
+    }
+    Err(vm.type_error("Expected an image track or track list"))
 }
 fn format(mime: &str) -> Option<&'static str> {
     Some(match mime {
@@ -79,7 +77,7 @@ pub(super) fn install(vm: &mut Vm, h: &mut WebHost) {
     let ctor = own(vm, p, "constructor").as_obj().unwrap();
     method(vm, ctor, "isTypeSupported", 1, |cx, _, a| {
         let r = cx.to_string(arg(a, 0)).map(|s| JsValue::from_bool(format(&s.to_ascii_lowercase()).is_some()));
-        promise(cx, r)
+        Capability::from_result(cx, r)
     });
     accessor(
         vm,
@@ -92,7 +90,7 @@ pub(super) fn install(vm: &mut Vm, h: &mut WebHost) {
         None,
     );
     accessor(vm, p, "complete", Some(|cx, t, _| with_image(cx, t, |i| JsValue::from_bool(i.complete))), None);
-    accessor(vm, p, "completed", Some(|cx, t, _| with_image(cx, t, |i| JsValue::from_obj(i.completed.promise()))), None);
+    accessor(vm, p, "completed", Some(|cx, t, _| with_image(cx, t, |i| i.completed.value())), None);
     accessor(vm, p, "tracks", Some(|cx, t, _| with_image(cx, t, |i| JsValue::from_obj(i.tracks.unwrap()))), None);
     method(vm, p, "decode", 0, decode);
     method(vm, p, "reset", 0, |cx, t, _| reset(cx, t, false));
@@ -105,7 +103,7 @@ pub(super) fn install(vm: &mut Vm, h: &mut WebHost) {
         "ready",
         Some(|cx, t, _| {
             let v = owner(cx, t)?;
-            with_image(cx, v, |i| JsValue::from_obj(i.ready.promise()))
+            with_image(cx, v, |i| i.ready.value())
         }),
         None,
     );
@@ -177,7 +175,7 @@ fn new_image(cx: &mut JsContext, _: JsValue, args: &[JsValue]) -> JsResult<JsVal
         if with_host(cx, |vm, h| Ok(crate::streams_js::is_locked_or_disturbed(vm, h, data.as_obj().unwrap())))? {
             return Err(cx.vm.type_error("Image stream is locked or disturbed"));
         }
-        let r = stream_method(cx, 0, data, &[])?;
+        let r = stream_method(cx, 0, data)?;
         Some(cx.root(r))
     } else {
         None
@@ -210,7 +208,7 @@ fn new_image(cx: &mut JsContext, _: JsValue, args: &[JsValue]) -> JsResult<JsVal
     let obj = with_host(cx, |vm, h| {
         let v = wrap(vm, h, proto, Entry::Image(state), vec![]);
         vm.temp_roots.push(v);
-        let list = wrap(vm, h, h.protos["ImageTrackList"], Entry::ImageLink, vec![v]);
+        let list = wrap(vm, h, h.proto(vm, "ImageTrackList"), Entry::ImageLink, vec![v]);
         vm.temp_roots.pop();
         let id = resource_id(vm, h, v).unwrap();
         if let Entry::Image(i) = h.sub.codecs.entries.get_mut(&id).unwrap() {
@@ -227,12 +225,12 @@ fn new_image(cx: &mut JsContext, _: JsValue, args: &[JsValue]) -> JsResult<JsVal
     }
     Ok(obj)
 }
-fn stream_method(cx: &mut JsContext, index: usize, target: JsValue, args: &[JsValue]) -> JsResult<JsValue> {
+fn stream_method(cx: &mut JsContext, index: usize, target: JsValue) -> JsResult<JsValue> {
     let f = with_host(cx, |_, h| Ok(h.sub.codecs.reader_methods.unwrap()[index]))?;
-    cx.call(JsValue::from_obj(f), target, args)
+    cx.call(JsValue::from_obj(f), target, &[])
 }
 fn read_chunk(cx: &mut JsContext, t: JsValue, reader: JsValue) -> JsResult<()> {
-    let result = stream_method(cx, 1, reader, &[])?;
+    let result = stream_method(cx, 1, reader)?;
     cx.root(result);
     let ok = bound(cx, stream_ready, &[t]);
     let err = bound(cx, stream_error, &[t]);
@@ -251,7 +249,7 @@ fn stream_ready(cx: &mut JsContext, _: JsValue, a: &[JsValue]) -> JsResult<JsVal
             i.reader = None;
             (i.completed, std::mem::take(&mut i.input))
         })?;
-        stream_method(cx, 3, reader, &[])?;
+        stream_method(cx, 3, reader)?;
         cap.settle(cx, Ok(JsValue::UNDEFINED))?;
         load(cx, t, bytes)?;
     } else {
@@ -411,10 +409,10 @@ fn release_stream(cx: &mut JsContext, t: JsValue) -> JsResult<()> {
     })?;
     if let Some(r) = reader {
         cx.root(r);
-        let done = stream_method(cx, 2, r, &[])?;
+        let done = stream_method(cx, 2, r)?;
         let noop = bound(cx, |_, _, _| Ok(JsValue::UNDEFINED), &[]);
         then(cx, done, JsValue::UNDEFINED, noop)?;
-        stream_method(cx, 3, r, &[])?;
+        stream_method(cx, 3, r)?;
     }
     Ok(())
 }
@@ -430,7 +428,7 @@ pub(super) fn completed(cx: &mut JsContext, t: JsValue, result: ResultData) -> J
     };
     let ready = with_host(cx, |vm, h| {
         let id = resource_id(vm, h, t).unwrap();
-        let tr = wrap(vm, h, h.protos["ImageTrack"], Entry::ImageLink, vec![t]);
+        let tr = wrap(vm, h, h.proto(vm, "ImageTrack"), Entry::ImageLink, vec![t]);
         let track = tr.as_obj().unwrap();
         let Entry::Image(i) = h.sub.codecs.entries.get_mut(&id).unwrap() else { unreachable!() };
         i.track = Some(track);
@@ -486,7 +484,7 @@ fn decode(cx: &mut JsContext, t: JsValue, a: &[JsValue]) -> JsResult<JsValue> {
         let q = with_host(cx, |_, h| Ok(h.intrinsics.unwrap().queue_microtask))?;
         cx.call(JsValue::from_obj(q), JsValue::UNDEFINED, &[f])?;
     }
-    Ok(JsValue::from_obj(cap.promise()))
+    Ok(cap.value())
 }
 fn deliver(cx: &mut JsContext, t: JsValue) -> JsResult<()> {
     let requests = with_image(cx, t, |i| std::mem::take(&mut i.requests))?;

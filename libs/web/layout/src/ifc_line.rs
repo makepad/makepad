@@ -20,6 +20,18 @@ impl<'a, 's> Lines<'a, 's> {
         let (outer, factor) = self.group.map_or((0.0, 0.0),
             |(extent, factor)| ((self.avail - extent).max(0.0), factor));
         let free = self.avail - outer - width.max(0.0);
+        if matches!(self.b.kind, crate::box_tree::BoxKind::RubyLevel(..)) && free > 0.0 {
+            let (shift, extra) = match crate::text_hang::property(&self.b.style, makepad_web_css::PropId::RubyAlign) {
+                Some("start") => (if self.ltr { 0.0 } else { free }, 0.0),
+                Some("center") => (free * 0.5, 0.0),
+                Some("space-between") if gaps > 0 => (0.0, free / gaps as f32),
+                _ => {
+                    let extra = free / (gaps + 1) as f32;
+                    (extra * 0.5, extra)
+                }
+            };
+            return (self.left + shift, extra);
+        }
         let extra = if gaps > 0 { free.max(0.0) / gaps as f32 } else { 0.0 };
         let shift = if free < 0.0 {
             if self.ltr { 0.0 } else { free }
@@ -57,6 +69,7 @@ impl<'a, 's> Lines<'a, 's> {
                 _ => false,
             });
         self.has_content = false;
+        self.atomic_height = 0.0;
         if !visible {
             // No line box: only the open inline boxes carry over and any out-of-flow
             // children anchor at the line's start edge.
@@ -96,7 +109,8 @@ impl<'a, 's> Lines<'a, 's> {
         }
         self.consecutive_hyphens = 0;
         let indent = if self.line_indented { self.indent } else { 0.0 };
-        let available = self.avail - indent + trailing_ls_of(self.segs, &pieces, false);
+        let spaced = self.max_letter_spacing != 0.0;
+        let available = self.avail - indent + if spaced { trailing_ls_of(self.segs, &pieces, false) } else { 0.0 };
         let (content_width, hung_left, _) = crate::ifc_wrap::resolve_line_hang(
             &mut pieces, available, end, !self.ltr);
         let mut width = indent + content_width;
@@ -107,6 +121,7 @@ impl<'a, 's> Lines<'a, 's> {
         let segs = self.segs;
         let fonts = &segs.fonts;
         let (mut up, mut down) = (fonts[self.boxes[0].font].above, fonts[self.boxes[0].font].below);
+        let (mut ruby_over, mut ruby_under) = (0.0f32, 0.0f32);
         let mut sub_bounds = std::mem::take(&mut self.sub_bounds);
         sub_bounds.clear();
         let has_subtrees = self.has_inline_subtrees;
@@ -132,41 +147,81 @@ impl<'a, 's> Lines<'a, 's> {
             }
         }
         for p in &pieces {
+            if let PieceKind::Close(i) = p.kind {
+                self.boxes[i].closed = true;
+                continue;
+            }
             if p.dropped {
                 continue;
             }
-            match p.kind {
-                PieceKind::Text { font, start, end, .. } if start < end && font != self.boxes[p.owner].font => {
-                    let owner_style = if p.owner == 0 {
-                        &self.b.style
-                    } else {
-                        &self.inner.children[self.boxes[p.owner].child].style
-                    };
-                    if owner_style.inherited.line_height == makepad_web_css::LineHeight::Normal {
-                        let ob = &self.boxes[p.owner];
-                        let f = &fonts[font];
-                        if ob.subtree == 0 {
-                            up = up.max(f.above - ob.shift);
-                            down = down.max(f.below + ob.shift);
-                        } else {
-                            extend_sub(ob.subtree, f.above - ob.shift, f.below + ob.shift);
+            let ob = &self.boxes[p.owner];
+            let (mut above, mut below, annotated) = match p.kind {
+                PieceKind::Text { font, item, start, end, .. } if start < end => {
+                    let f = &fonts[font];
+                    if font != ob.font {
+                        let owner_style = if p.owner == 0 { &self.b.style } else { &self.inner.children[ob.child].style };
+                        if owner_style.inherited.line_height == makepad_web_css::LineHeight::Normal {
+                            if ob.subtree == 0 {
+                                up = up.max(f.above - ob.shift);
+                                down = down.max(f.below + ob.shift);
+                            } else {
+                                extend_sub(ob.subtree, f.above - ob.shift, f.below + ob.shift);
+                            }
                         }
                     }
+                    // Ruby rows already have their own annotation geometry.
+                    if matches!(self.b.kind, crate::box_tree::BoxKind::RubyLevel(..)) { continue; }
+                    let InlineItem::Text { style, .. } = &self.b.inline[item] else { continue };
+                    let Some((above, below)) = crate::ruby::emphasis_extents(style, &segs.buf[start..end],
+                        f.font.size_px, f.ascent, f.descent) else { continue };
+                    (above, below, Some(f))
                 }
                 PieceKind::Atomic { above, below, edge: Edge::None, .. } => {
-                    let ob = &self.boxes[p.owner];
-                    if ob.subtree == 0 {
-                        up = up.max(above - ob.shift);
-                        down = down.max(below + ob.shift);
-                    } else {
-                        extend_sub(ob.subtree, above - ob.shift, below + ob.shift);
-                    }
+                    let ruby = matches!(&self.b.inline[segs.segs[p.seg_idx].item], InlineItem::Atomic(column)
+                        if matches!(column.kind, crate::box_tree::BoxKind::RubyColumn(_)));
+                    (above, below, ruby.then_some(&fonts[ob.font]))
                 }
-                _ => {}
+                _ => continue,
+            };
+            // CSS Ruby 1 §3.6: identical lines must fit without overlapping.
+            // Borrow only unused half-leading on the facing edge, keeping
+            // the full ink extent for the next line's collision check.
+            if let Some(base) = annotated {
+                let strut = &fonts[self.boxes[0].font];
+                if above > base.ascent { ruby_over = ruby_over.max(above - ob.shift); }
+                if below > base.descent { ruby_under = ruby_under.max(below + ob.shift); }
+                let free_above = (strut.above - strut.ascent.max(above)).max(0.);
+                let free_below = (strut.below - strut.descent.max(below)).max(0.);
+                above -= free_below;
+                below -= free_above;
+            }
+            if ob.subtree == 0 {
+                up = up.max(above - ob.shift);
+                down = down.max(below + ob.shift);
+            } else {
+                extend_sub(ob.subtree, above - ob.shift, below + ob.shift);
+            }
+        }
+        // A ruby annotation and an emphasis mark can each borrow half-leading,
+        // but two facing annotations cannot occupy the same space.
+        if let Some(edge) = self.ruby_under_edge {
+            up = up.max(edge - self.y + ruby_over);
+        }
+        if let Some((child, _)) = self.initial_letter {
+            let font = &fonts[self.boxes[0].font];
+            let extra = (ruby_over - font.above).max(0.);
+            if extra > 0. {
+                // An over-annotation can occupy the space above a raised
+                // initial's first line. Only the excess shifts the initial.
+                let letter = &mut self.inner.children[child];
+                let absorbed = extra.min(letter.style.initial_letter_raise(font.above + font.below));
+                self.y -= absorbed;
+                letter.pos.y += extra - absorbed;
+                self.floats.adjust_initial(0., extra - absorbed);
             }
         }
         let natural = (up, down);
-        let align_first = self.first_style.filter(|_| self.first_line).map(|fl| fl.pseudo.box_style.vertical_align);
+        let align_first = self.first_style.filter(|_| self.first_line).map(|fl| fl.pseudo.box_style.misc.vertical_align);
         let mut baseline_delta = 0.0;
         if let Some(makepad_web_css::VerticalAlign::Length(value)) = align_first {
             let outer = crate::inline_segs::font_info(ctx, &self.b.style);
@@ -194,7 +249,9 @@ impl<'a, 's> Lines<'a, 's> {
         let line_height = up + down;
         // A tall line box can overlap earlier floats starting below `self.y` (CSS 2.1 §9.5),
         // but must not be pushed down by floats placed below this line during this line itself.
-        if !self.floats.shelves.is_empty() {
+        if !self.floats.exclusions.is_empty() {
+            self.exclusion_band(line_height, width, true);
+        } else if !self.floats.shelves.is_empty() {
             let mut fit_w = width;
             if end != LineEnd::Wrap && self.b.style.inherited.white_space == makepad_web_css::WhiteSpace::Pre {
                 for p in pieces.iter().rev() {
@@ -227,6 +284,7 @@ impl<'a, 's> Lines<'a, 's> {
             Some(makepad_web_css::VerticalAlign::Bottom) => line_height - natural.1,
             _ => up + baseline_delta,
         };
+        self.ruby_under_edge = (ruby_under > 0.).then_some(baseline + ruby_under);
         let box_shift = |boxes: &[InlineBox], idx: usize| -> f32 {
             let ib = &boxes[idx];
             if ib.subtree == 0 || !has_subtrees {
@@ -244,6 +302,12 @@ impl<'a, 's> Lines<'a, 's> {
         };
 
         self.align_line(ctx, &pieces, &mut width, end);
+        if matches!(self.b.kind, crate::box_tree::BoxKind::RubyLevel(..)) {
+            self.align = match crate::text_hang::property(&self.b.style, makepad_web_css::PropId::RubyAlign) {
+                Some("start" | "center") => Align::Left,
+                _ => Align::Justify,
+            };
+        }
         // A block ellipsis can justify even a line ending in a preserved newline.
         // Leave word separators independently positionable for that second alignment.
         let clamp_justify = ctx.clamp.split_spaces && self.b.style.inherited.text_align == makepad_web_css::TextAlign::Justify;
@@ -263,20 +327,20 @@ impl<'a, 's> Lines<'a, 's> {
                 self, ctx, &pieces, bidi, line_y, baseline, line_height, &box_shifts, width, hung_left, &justifiable, clamp_justify,
             )
         } else {
-            let (ls_adj, after_close_ls, trimmed_end_ls) = boundary_ls_adjustments(&self.boxes, segs, &pieces);
+            let (ls_adj, after_close_ls, trimmed_end_ls) = if spaced {
+                boundary_ls_adjustments(&self.boxes, segs, &pieces)
+            } else {
+                (Vec::new(), Vec::new(), false)
+            };
             let adj = ls_adj.iter().sum::<f32>() + after_close_ls.iter().sum::<f32>();
-            let end_ls = if trimmed_end_ls { 0.0 } else { trailing_ls_of(segs, &pieces, true) };
+            let end_ls = if !spaced || trimmed_end_ls { 0.0 } else { trailing_ls_of(segs, &pieces, true) };
             let (offset, extra) = self.line_placement(width + adj - end_ls, justifiable.iter().sum());
             let mut pen = offset + if self.line_indented && self.ltr { self.indent } else { 0.0 };
             let mut non_hung_pen = pen;
             let mut items: Vec<FragItem> = Vec::new();
-            let closed_set: Vec<usize> = pieces
-                .iter()
-                .filter_map(|p| if let PieceKind::Close(k) = p.kind { Some(k) } else { None })
-                .collect();
             let mut stack: Vec<(usize, usize, f32, bool)> = Vec::new();
             for &i in &self.open {
-                let rtl_end = !self.boxes[i].ltr && closed_set.contains(&i);
+                let rtl_end = !self.boxes[i].ltr && self.boxes[i].closed;
                 if rtl_end {
                     pen += self.boxes[i].margin_left;
                 }
@@ -309,14 +373,16 @@ impl<'a, 's> Lines<'a, 's> {
                         seen_inline = true;
                         seen_content = true;
                         let stretch = extra * justifiable.get(idx).copied().unwrap_or(0) as f32;
-                        let w = p.width + stretch + ls_adj[idx];
+                        let spacing = ls_adj.get(idx).copied().unwrap_or(0.0);
+                        let w = p.width + stretch + spacing;
                         if !self.ltr && p.hung {
                             if let Some((_, t)) = run.take() {
                                 items.push(FragItem::Text(t));
                             }
                             continue;
                         }
-                        if p.autospace_before != 0.0 {
+                        // Paint and range geometry need the trimmed cell's own origin and extent.
+                        if p.trimmed || p.autospace_before != 0.0 {
                             if let Some((_, t)) = run.take() { items.push(FragItem::Text(t)); }
                             pen += p.autospace_before;
                         }
@@ -352,6 +418,8 @@ impl<'a, 's> Lines<'a, 's> {
                                             decoration,
                                             logical_idx: 0,
                                             rtl_visual: false,
+                                            combined: false,
+                                            trimmed: p.trimmed,
                                         },
                                     ));
                                 }
@@ -368,7 +436,7 @@ impl<'a, 's> Lines<'a, 's> {
                         if !p.hung {
                             non_hung_pen = pen;
                         }
-                        if stretch > 0.0 || ls_adj[idx] != 0.0 || (space && (p.split == SPLIT_TAB || clamp_justify)) {
+                        if p.trimmed || stretch > 0.0 || spacing != 0.0 || (space && (p.split == SPLIT_TAB || clamp_justify)) {
                             if let Some((_, t)) = run.take() {
                                 items.push(FragItem::Text(t));
                             }
@@ -383,7 +451,7 @@ impl<'a, 's> Lines<'a, 's> {
                         if let Some((_, t)) = run.take() {
                             items.push(FragItem::Text(t));
                         }
-                        let has_left = self.boxes[i].ltr || closed_set.contains(&i);
+                        let has_left = ib.ltr || ib.closed;
                         if has_left {
                             pen += self.boxes[i].margin_left;
                         }
@@ -396,6 +464,7 @@ impl<'a, 's> Lines<'a, 's> {
                         self.open.push(i);
                     }
                     PieceKind::Close(_) => {
+                        let spacing = after_close_ls.get(idx).copied().unwrap_or(0.0);
                         if let Some((_, t)) = run.take() {
                             items.push(FragItem::Text(t));
                         }
@@ -412,10 +481,10 @@ impl<'a, 's> Lines<'a, 's> {
                                 self.boxes[top.0].scroll_max_right = Some(cur.map_or(cap, |v| v.max(cap)));
                             }
                             self.close_fragment((top.0, top.1, top.2), top.3, true, pen, baseline, eff, &mut items);
-                            pen += mr + after_close_ls[idx];
-                            non_hung_pen = non_hung_pen.max(pen.min(non_hung_pen + r_edge + mr + after_close_ls[idx]));
+                            pen += mr + spacing;
+                            non_hung_pen = non_hung_pen.max(pen.min(non_hung_pen + r_edge + mr + spacing));
                         } else {
-                            pen += after_close_ls[idx];
+                            pen += spacing;
                         }
                         self.open.pop();
                     }
@@ -433,7 +502,7 @@ impl<'a, 's> Lines<'a, 's> {
                         let f = &mut self.inner.children[child];
                         f.pos = Point::new(pen + f.margin.left, top + f.margin.top);
                         items.push(FragItem::Atomic { child });
-                        pen += p.width + ls_adj[idx] + extra * justifiable.get(idx).copied().unwrap_or(0) as f32;
+                        pen += p.width + ls_adj.get(idx).copied().unwrap_or(0.0) + extra * justifiable.get(idx).copied().unwrap_or(0) as f32;
                         non_hung_pen = pen;
                     }
                     PieceKind::OutOfFlow(oof) => {
@@ -513,7 +582,23 @@ impl<'a, 's> Lines<'a, 's> {
             self.inner.first_baseline = Some(baseline);
         }
         self.inner.last_baseline = Some(baseline);
-        self.y += line_height;
+        if self.floats.exclusions.is_empty() {
+            self.y += line_height;
+        } else if let Some(next) = self.next_span.filter(|_| end == LineEnd::Wrap) {
+            self.span_index = next;
+            self.span_height = self.span_height.max(line_height);
+        } else {
+            self.y += self.span_height.max(line_height);
+            self.span_height = 0.;
+            self.span_index = 0;
+        }
+        if let Some((child, adjustment)) = self.initial_letter.take() {
+            self.floats.adjust_initial(-adjustment, 0.);
+            let style = &self.inner.children[child].style;
+            if style.inherited.ext.as_ref().and_then(|e| e.extra(makepad_web_css::PropId::InitialLetterWrap)) == Some("first") {
+                self.floats.end_initial_contour();
+            }
+        }
         self.first_line = false;
         let next_forced = end == LineEnd::Forced;
         self.line_indented = (self.indent_each_line && next_forced) ^ self.indent_hanging;
@@ -534,7 +619,7 @@ mod tests {
     use std::sync::Arc;
 
     fn style(display: Display, size: f32, vertical_align: VerticalAlign) -> ComputedStyle {
-        let mut s = ComputedStyle { box_style: BoxStyle { display, vertical_align, ..Default::default() }, ..Default::default() };
+        let mut s = ComputedStyle { box_style: BoxStyle { display, ..Default::default() }.with_misc(|g| g.vertical_align = vertical_align), ..Default::default() };
         let inh = Arc::make_mut(&mut s.inherited);
         (inh.font_size, inh.white_space) = (size, WhiteSpace::Pre);
         s

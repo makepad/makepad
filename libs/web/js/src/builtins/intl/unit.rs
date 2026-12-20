@@ -1,9 +1,11 @@
 //! The `unit` style of `Intl.NumberFormat` and its `formatRange` / `formatRangeToParts`
 //! (ECMA-402 §15.5, §6.6).
 
-use super::number::{format_math_val, layers, NumberFormat};
+use super::data::SUPPORTED_UNITS;
+use super::locales::{form, Locale};
+use super::number::{format_approximately, format_math_val, layers, NumberFormat};
 use super::number_dec::{to_intl_math_value, MathVal};
-use super::{record, text_of, this_data, IntlData, Part, NUMBER};
+use super::{text_of, IntlData, Part, NUMBER};
 use crate::builtins::{arg, methods};
 use crate::error::JsResult;
 use crate::value::JsValue;
@@ -11,57 +13,8 @@ use crate::vm::{JsContext, Vm};
 
 pub type Unit = (u8, Option<u8>);
 
-type Row = (&'static str, &'static str, &'static str, &'static str, &'static str, &'static str, &'static str, &'static str);
-const UNITS: [Row; 45] = [
-    ("acre", "acre", "acres", " ac", " ac", "ac", "", ""),
-    ("bit", "bit", "bits", " bit", " bit", "bit", "", ""),
-    ("byte", "byte", "bytes", " byte", " byte", "B", "", "B"),
-    ("celsius", "degree Celsius", "degrees Celsius", "°C", "°C", "°C", "", ""),
-    ("centimeter", "centimeter", "centimeters", " cm", " cm", "cm", "", ""),
-    ("day", "day", "days", " day", " days", "d", "d", ""),
-    ("degree", "degree", "degrees", " deg", " deg", "°", "", "°"),
-    ("fahrenheit", "degree Fahrenheit", "degrees Fahrenheit", "°F", "°F", "°", "", "°"),
-    ("fluid-ounce", "fluid ounce", "fluid ounces", " fl oz", " fl oz", "fl oz", "", ""),
-    ("foot", "foot", "feet", " ft", " ft", "′", "", ""),
-    ("gallon", "gallon", "gallons", " gal", " gal", "gal", "gal US", "gal"),
-    ("gigabit", "gigabit", "gigabits", " Gb", " Gb", "Gb", "", ""),
-    ("gigabyte", "gigabyte", "gigabytes", " GB", " GB", "GB", "", ""),
-    ("gram", "gram", "grams", " g", " g", "g", "", ""),
-    ("hectare", "hectare", "hectares", " ha", " ha", "ha", "", ""),
-    ("hour", "hour", "hours", " hr", " hr", "h", "h", ""),
-    ("inch", "inch", "inches", " in", " in", "″", "", ""),
-    ("kilobit", "kilobit", "kilobits", " kb", " kb", "kb", "", ""),
-    ("kilobyte", "kilobyte", "kilobytes", " kB", " kB", "kB", "", ""),
-    ("kilogram", "kilogram", "kilograms", " kg", " kg", "kg", "", ""),
-    ("kilometer", "kilometer", "kilometers", " km", " km", "km", "", ""),
-    ("liter", "liter", "liters", " L", " L", "L", "", ""),
-    ("megabit", "megabit", "megabits", " Mb", " Mb", "Mb", "", ""),
-    ("megabyte", "megabyte", "megabytes", " MB", " MB", "MB", "", ""),
-    ("meter", "meter", "meters", " m", " m", "m", "", ""),
-    ("microsecond", "microsecond", "microseconds", " μs", " μs", "μs", "", ""),
-    ("mile", "mile", "miles", " mi", " mi", "mi", "", ""),
-    ("mile-scandinavian", "mile-scandinavian", "miles-scandinavian", " smi", " smi", "smi", "", ""),
-    ("milliliter", "milliliter", "milliliters", " mL", " mL", "mL", "", ""),
-    ("millimeter", "millimeter", "millimeters", " mm", " mm", "mm", "", ""),
-    ("millisecond", "millisecond", "milliseconds", " ms", " ms", "ms", "", ""),
-    ("minute", "minute", "minutes", " min", " min", "m", "", ""),
-    ("month", "month", "months", " mth", " mths", "m", "m", ""),
-    ("nanosecond", "nanosecond", "nanoseconds", " ns", " ns", "ns", "", ""),
-    ("ounce", "ounce", "ounces", " oz", " oz", "oz", "", ""),
-    ("percent", "percent", "percent", "%", "%", "%", "", ""),
-    ("petabyte", "petabyte", "petabytes", " PB", " PB", "PB", "", ""),
-    ("pound", "pound", "pounds", " lb", " lb", "#", "", ""),
-    ("second", "second", "seconds", " sec", " sec", "s", "s", ""),
-    ("stone", "stone", "stones", " st", " st", "st", "", ""),
-    ("terabit", "terabit", "terabits", " Tb", " Tb", "Tb", "", ""),
-    ("terabyte", "terabyte", "terabytes", " TB", " TB", "TB", "", ""),
-    ("week", "week", "weeks", " wk", " wks", "w", "w", ""),
-    ("yard", "yard", "yards", " yd", " yd", "yd", "", ""),
-    ("year", "year", "years", " yr", " yrs", "y", "y", ""),
-];
-
 pub(crate) fn parse(identifier: &str) -> Option<Unit> {
-    let find = |id: &str| UNITS.iter().position(|row| row.0 == id).map(|at| at as u8);
+    let find = |id: &str| SUPPORTED_UNITS.binary_search(&id).ok().map(|at| at as u8);
     match identifier.split_once("-per-") {
         Some((numerator, denominator)) => Some((find(numerator)?, Some(find(denominator)?))),
         None => Some((find(identifier)?, None)),
@@ -69,78 +22,71 @@ pub(crate) fn parse(identifier: &str) -> Option<Unit> {
 }
 
 pub(crate) fn identifier(unit: Unit) -> String {
-    let numerator = UNITS[unit.0 as usize].0;
+    let numerator = SUPPORTED_UNITS[unit.0 as usize];
     match unit.1 {
-        Some(denominator) => format!("{numerator}-per-{}", UNITS[denominator as usize].0),
+        Some(denominator) => format!("{numerator}-per-{}", SUPPORTED_UNITS[denominator as usize]),
         None => numerator.into(),
     }
 }
 
-pub(crate) fn affixes_for_locale(unit: Unit, display: &str, one: bool, lang: &str, region: &str) -> (String, String) {
-    let row = UNITS[unit.0 as usize];
-    let per_opt = unit.1.map(|at| UNITS[at as usize]);
-    if let (Some(_), "kilometer", "hour") = (per_opt, row.0, per_opt.map_or("", |p| p.0)) {
-        match (lang, region, display) {
-            ("de", _, "long") => return (String::new(), " Kilometer pro Stunde".into()),
-            ("de", _, _) => return (String::new(), " km/h".into()),
-            ("ja", _, "long") => return ("時速".into(), "キロメートル".into()),
-            ("ja", _, _) => return (String::new(), " km/h".into()),
-            ("ko", _, "long") => return ("시속 ".into(), "킬로미터".into()),
-            ("ko", _, _) => return (String::new(), "km/h".into()),
-            ("zh", "TW" | "HK", "long") => return ("每小時".into(), " 公里".into()),
-            ("zh", "TW" | "HK", "short") => return (String::new(), " 公里/小時".into()),
-            ("zh", "TW" | "HK", _) => return (String::new(), "公里/小時".into()),
-            _ => {}
-        }
+/// The pattern of `unit` in a width for the `index`-th plural category, with `#` for the number.
+pub(crate) fn pattern(tables: &'static Locale, unit: Unit, display: &str, index: usize) -> String {
+    let width = match display {
+        "long" => "l",
+        "narrow" => "n",
+        _ => "s",
+    };
+    let row = |key: &str| tables.unit(key);
+    // A width the locale has no words for borrows those of the next longer one.
+    let name = |at: u8| {
+        let id = SUPPORTED_UNITS[at as usize];
+        let widths = match width {
+            "n" => &["n", "s", "l"][..],
+            "s" => &["s", "l"],
+            _ => &["l"],
+        };
+        widths.iter().find_map(|w| row(&format!("{id}.{w}"))).unwrap_or("#")
+    };
+    let (numerator, Some(per)) = unit else { return form(name(unit.0), index).into() };
+    if let Some(own) = row(&format!("{}.{width}", identifier(unit))) {
+        return form(own, index).into();
     }
-    let own = match display {
-        "long" => format!(" {}", if one { row.1 } else { row.2 }),
-        "narrow" => row.5.into(),
-        _ => String::from(if one { row.3 } else { row.4 }),
-    };
-    let Some(per) = per_opt else { return (String::new(), own) };
-    let joined = match (row.0, per.0) {
-        ("mile", "hour") => "mph",
-        ("mile", "gallon") => "mpg",
-        _ => "",
-    };
-    let suf = match display {
-        "long" => format!("{own} per {}", per.1),
-        "short" if !joined.is_empty() => format!(" {joined}"),
-        _ if !joined.is_empty() => joined.into(),
-        "narrow" if !per.7.is_empty() => format!("{own}/{}", per.7),
-        _ if !per.6.is_empty() => format!("{own}/{}", per.6),
-        _ => format!("{own}/{}", per.3.trim_start()),
-    };
-    (String::new(), suf)
+    let counted = form(name(numerator), index);
+    let per_id = SUPPORTED_UNITS[per as usize];
+    if let Some(own) = row(&format!("/{per_id}.{width}")) {
+        return own.replace("{0}", counted);
+    }
+    let one = usize::from(super::plural::plural_categories(tables.language(), false)[0] == "zero");
+    let bare = form(name(per), one).replace('#', "");
+    row(&format!("per.{width}")).unwrap_or("{0}/{1}").replace("{0}", counted).replace("{1}", bare.trim())
 }
 
+/// The parts of `x` to `y`, each with the end it comes from. The ends write their signs and symbols
+/// once when those are the same and more than one character; signs left on the first end set the
+/// dash off with spaces.
 fn range_parts(nf: &NumberFormat, x: &MathVal, y: &MathVal) -> Vec<(Part, String, &'static str)> {
     let mut out = Vec::new();
     let mut put = |parts: Vec<(Part, String)>, source| {
         out.extend(parts.into_iter().map(|(kind, text)| (kind, text, source)));
     };
-    let alone = format_math_val(nf, x);
-    if text_of(&alone) == text_of(&format_math_val(nf, y)) {
-        put(vec![("approximatelySign", "~".into())], "shared");
-        put(alone, "shared");
+    let (mut a, b) = (layers(nf, x), layers(nf, y));
+    // Ends that differ in sign are two numbers even where no sign is shown, save for the zeros.
+    let zero = |end: &MathVal| matches!(end, MathVal::Finite(value) if value.is_zero());
+    if (a.negative == b.negative || zero(x) && zero(y)) && text_of(&format_math_val(nf, x)) == text_of(&format_math_val(nf, y)) {
+        put(format_approximately(nf, x), "shared");
         return out;
     }
-    let (a, b) = (layers(nf, x, true), layers(nf, y, true));
-    let lang = nf.data_locale.split('-').next().unwrap_or("en");
+    let category = super::plural::range_category(nf.tables.language(), a.category, b.category);
+    super::number::outer_layer(nf, &mut a, Some(category));
     let affixes: usize = a.prefix.iter().chain(&a.suffix).map(|part| part.1.chars().count()).sum();
-    // Postfix currency locales (like `pt-PT`: `"3 - 5\u{a0}€"`) share postfix currency!
-    let postfix_shared = a.prefix == b.prefix && a.suffix == b.suffix && !a.suffix.is_empty() && a.prefix.is_empty() && nf.style == "currency";
-    let shared = postfix_shared || (a.prefix == b.prefix && a.suffix == b.suffix && affixes > 1);
-    let spaced = (!shared && affixes > 0) || a.exponent || lang == "pt";
-    let dash_str = if lang == "pt" {
-        " - "
-    } else if spaced {
-        " \u{2013} "
-    } else {
-        "\u{2013}"
-    };
-    let dash = vec![("literal", String::from(dash_str))];
+    let same = a.prefix == b.prefix && a.suffix == b.suffix;
+    let shared = same && affixes > 1;
+    let mut dash = String::from(nf.tables.number("rng").unwrap_or("–"));
+    if ((!shared && affixes > 0) || a.exponent) && !dash.contains(char::is_whitespace) {
+        dash = format!(" {dash} ");
+    }
+    let dash = vec![("literal", dash)];
+    put(a.before, "shared");
     if shared {
         put(a.prefix, "shared");
         put(a.number, "startRange");
@@ -156,12 +102,13 @@ fn range_parts(nf: &NumberFormat, x: &MathVal, y: &MathVal) -> Vec<(Part, String
         put(b.number, "endRange");
         put(b.suffix, "endRange");
     }
-    put(b.outer, "shared");
+    put(a.after, "shared");
     out
 }
 
 fn format_range<const PARTS: bool>(cx: &mut JsContext<'_>, this: JsValue, args: &[JsValue]) -> JsResult<JsValue> {
-    let (_, IntlData::Number(nf)) = this_data(cx, this, NUMBER)? else { unreachable!() };
+    let id = super::this_id(cx, this, NUMBER)?;
+    let IntlData::Number(nf) = super::intl_data(cx.vm, id).clone() else { unreachable!() };
     let (start, end) = (arg(args, 0), arg(args, 1));
     if start.is_undefined() || end.is_undefined() {
         return Err(cx.vm.type_error("A range needs a start and an end"));
@@ -172,22 +119,7 @@ fn format_range<const PARTS: bool>(cx: &mut JsContext<'_>, this: JsValue, args: 
         return Err(cx.vm.range_error("A range cannot start or end at NaN"));
     }
     let parts = range_parts(&nf, &x, &y);
-    if !PARTS {
-        let text: String = parts.iter().map(|part| part.1.as_str()).collect();
-        return Ok(cx.vm.new_string(&text));
-    }
-    let list = cx.vm.new_array(Vec::new());
-    cx.root(JsValue::from_obj(list));
-    for (kind, text, source) in parts {
-        let props = [
-            ("type", cx.vm.new_string(kind)),
-            ("value", cx.vm.new_string(&text)),
-            ("source", cx.vm.new_string(source)),
-        ];
-        let part = record(cx.vm, &props);
-        cx.push_literal_item(list, part)?;
-    }
-    Ok(JsValue::from_obj(list))
+    super::range_result::<PARTS>(cx, parts)
 }
 
 pub(super) fn install(vm: &mut Vm) {

@@ -354,6 +354,60 @@ fn iir_filter_stability_and_frequency_response() {
 }
 
 #[test]
+fn varying_stereo_pan_matches_fixed_gains_and_all_listener_timelines_advance() {
+    use makepad_web_audio::{AudioBus, AudioListenerState, StereoPannerState};
+
+    let mut input = AudioBus::new(2, 2);
+    input.channel_mut(0).fill(0.25);
+    input.channel_mut(1).fill(-0.75);
+    let mut output = AudioBus::new(2, 2);
+    let pan = [-1.0, -0.5, 0.0, 0.5, 1.0];
+    output.set_frames(pan.len());
+    StereoPannerState::new(8).process(0, 48_000.0, &input, Some(&pan), &mut output, &mut drop);
+    for (i, &value) in pan.iter().enumerate() {
+        let mut fixed = StereoPannerState::new(8);
+        fixed.pan.set_value(value);
+        let mut reference = AudioBus::new(2, 2);
+        fixed.process(0, 48_000.0, &input, None, &mut reference, &mut drop);
+        assert_eq!(output.channel(0)[i], reference.channel(0)[0]);
+        assert_eq!(output.channel(1)[i], reference.channel(1)[0]);
+    }
+
+    let mut listener = AudioListenerState::new(8);
+    listener.position_x.set_value_at_time(1.0, 32.0 / 48_000.0).unwrap();
+    listener.param_mut(8).unwrap().set_value(0.75);
+    listener.evaluate_quantum(0, 48_000.0, 128, &mut drop);
+    assert!(!listener.q_constant);
+    assert_eq!(listener.q_up_z, [0.75; 128]);
+}
+
+#[test]
+fn fixed_spatial_pan_matches_per_frame_modulation_through_hrtf() {
+    use makepad_web_audio::{AudioBus, AudioListenerState, PannerNodeState, PanningModel};
+
+    let mut listener = AudioListenerState::new(8);
+    listener.evaluate_quantum(0, 48_000.0, 128, &mut drop);
+    for channels in [1, 2] {
+        let mut input = AudioBus::new(2, channels);
+        input.channel_mut(0)[0] = 0.75;
+        input.channel_mut(1)[1] = -0.5;
+        let mut fixed = PannerNodeState::new(8);
+        fixed.config.panning_model = PanningModel::Hrtf;
+        fixed.position_x.set_value(-0.75);
+        fixed.position_z.set_value(-1.0);
+        let mut varying = fixed.clone();
+        let mut a = AudioBus::new(2, 2);
+        let mut b = a.clone();
+        let mut mods = [None; 6];
+        mods[5] = Some(&[0.0; 128][..]);
+        fixed.process(0, 48_000.0, &listener, &input, [None; 6], &mut a, &mut drop);
+        varying.process(0, 48_000.0, &listener, &input, mods, &mut b, &mut drop);
+        assert_eq!(a.channel(0), b.channel(0));
+        assert_eq!(a.channel(1), b.channel(1));
+    }
+}
+
+#[test]
 fn stereo_panner_and_3d_panner_equalpower_distance_cone() {
     let sr = 48_000.0f32;
     let limits = AudioLimits::default();
@@ -530,7 +584,9 @@ fn dynamics_compressor_reduces_loud_signal_and_reports_reduction() {
     let peak_dbfs = 20.0 * peak.max(1e-12).log10();
     let reduction_db = f32::from_bits(red_handle.load(Ordering::Acquire));
 
-    assert!(peak_dbfs < -18.0, "compressed 0 dBFS sine must be < -18 dBFS, got {peak_dbfs:.2}");
+    // A full-scale input lands on the curve at -24 + 24/12 = -22 dB; the automatic makeup gain
+    // gives back 0.6 of that, leaving -8.8 dBFS. The reported reduction excludes the makeup.
+    assert!((peak_dbfs + 8.8).abs() < 0.5, "compressed 0 dBFS sine must settle near -8.8 dBFS, got {peak_dbfs:.2}");
     assert!(reduction_db < -10.0, "reduction_db() must be < -10.0 dB, got {reduction_db:.2}");
 }
 

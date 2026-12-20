@@ -52,6 +52,8 @@ pub(super) struct Realm {
 struct State {
     hub: Arc<PortHub>,
     sample_rate: f32,
+    /// The context's render quantum (`renderQuantumSize`).
+    quantum: usize,
     frame: u64,
     delivery_frame: Option<u64>,
     constructors: HashMap<String, JsValue>,
@@ -71,6 +73,9 @@ struct State {
     dispatch: JsValue,
     map_set: JsValue,
     set_add: JsValue,
+    /// `DOMException` and `QuotaExceededError`, with the former's prototype.
+    exception_ctors: [JsValue; 2],
+    exception_proto: ObjId,
     ports: HashMap<u64, (PortId, ObjId, bool)>,
     next_port: u64,
 }
@@ -86,6 +91,8 @@ impl HostTraceHook for State {
     fn as_any_mut(&mut self) -> Option<&mut dyn std::any::Any> { Some(self) }
     fn mark_host_roots(&mut self, tr: &mut GcTracer<'_>) {
         tr.mark_obj(self.port_proto);
+        tr.mark_obj(self.exception_proto);
+        for v in self.exception_ctors { tr.mark_value(v); }
         for v in [self.dispatch, self.map_set, self.set_add].into_iter()
             .chain(self.constructors.values().copied()).chain(self.pending_port) { tr.mark_value(v); }
         for inst in self.processors.values() {
@@ -114,11 +121,33 @@ fn state<'a>(cx: &'a mut JsContext) -> &'a mut State {
     cx.host.as_deref_mut().and_then(|h| h.as_any_mut()).and_then(|h| h.downcast_mut()).expect("audio worklet host")
 }
 
-fn exception(vm: &mut Vm, name: &str, message: &str) -> JsException {
-    let o = vm.new_error_with_proto(vm.realm.error_protos[0], name, message);
-    let name = vm.new_string(name);
-    vm.define_value(o, Atom::NAME, name, PropFlags::HIDDEN);
-    JsException::Thrown(JsValue::from_obj(o))
+/// Throws a `DOMException` of the worklet scope (`QuotaExceededError` is its derived interface).
+fn exception(cx: &mut JsContext, name: &str, message: &str) -> JsException {
+    match new_exception(cx, name, message) {
+        Ok(value) => JsException::Thrown(value),
+        Err(error) => error,
+    }
+}
+
+fn new_exception(cx: &mut JsContext, name: &str, message: &str) -> JsResult<JsValue> {
+    let quota = name == "QuotaExceededError";
+    let ctor = state(cx).exception_ctors[usize::from(quota)];
+    let message = cx.vm.new_string(message);
+    let message = cx.root(message);
+    let second = if quota { JsValue::UNDEFINED } else { cx.vm.new_string(name) };
+    let second = cx.root(second);
+    cx.construct(ctor, &[message, second], ctor)
+}
+
+/// Whether `o` inherits from the scope's `DOMException`.
+fn is_dom_exception(cx: &mut JsContext, o: ObjId) -> bool {
+    let proto = state(cx).exception_proto;
+    let mut next = cx.vm.object_proto(o);
+    while let Some(p) = next {
+        if p == proto { return true; }
+        next = cx.vm.object_proto(p);
+    }
+    false
 }
 
 // Keep delivery private. Listener records are weakly keyed by their MessagePort; assigning
@@ -127,12 +156,12 @@ const PORT_SCOPE: &str = include_str!("../../audio/src/worklet_global.js");
 
 impl Realm {
     /// `shared` is the realm side of `AudioWorklet.port`: the global `port`.
-    pub(super) fn new(sample_rate: f32, hub: Arc<PortHub>, fuel: u64, faults: FaultSink, wake: Option<crate::WakeFn>,
-        shared: PortId, registry: Registry) -> Result<Self, String> {
-        let mut js = JsRuntime::new();
+    pub(super) fn new(sample_rate: f32, quantum: usize, hub: Arc<PortHub>, fuel: u64, faults: FaultSink, wake: Option<crate::WakeFn>,
+        shared: PortId, registry: Registry, cross_origin_isolated: bool) -> Result<Self, String> {
+        let mut js = JsRuntime::with_budget(JsBudget { enable_shared_array_buffer: cross_origin_isolated, ..JsBudget::default() });
         let dispatch = js.eval(PORT_SCOPE, "audio-worklet-scope").map_err(|e| js.describe_exception(&e))?;
         let port_class = js.register_host_class(HostClassDef { name: "MessagePort".into() });
-        let (port_proto, map_set, set_add) = js.with_context(None, |cx| {
+        let (port_proto, map_set, set_add, exception_ctors, exception_proto) = js.with_context(None, |cx| {
             let vm = &mut *cx.vm;
             let g = vm.global;
             let port = own(vm, g, "MessagePort").as_obj().unwrap();
@@ -162,7 +191,10 @@ impl Realm {
                 Ok(JsValue::number(h.frame as f64 / f64::from(h.sample_rate)))
             }), None);
             accessor(vm, g, "sampleRate", Some(|cx, _, _| Ok(JsValue::number(f64::from(state(cx).sample_rate)))), None);
-            Ok((proto, own(vm, vm.realm.collection_protos[0], "set"), own(vm, vm.realm.collection_protos[1], "add")))
+            accessor(vm, g, "renderQuantumSize", Some(|cx, _, _| Ok(JsValue::number(state(cx).quantum as f64))), None);
+            let exception_ctors = [own(vm, g, "DOMException"), own(vm, g, "QuotaExceededError")];
+            let exception_proto = own(vm, exception_ctors[0].as_obj().unwrap(), "prototype").as_obj().unwrap();
+            Ok((proto, own(vm, vm.realm.collection_protos[0], "set"), own(vm, vm.realm.collection_protos[1], "add"), exception_ctors, exception_proto))
         }).map_err(|e| js.describe_exception(&e))?;
         js.set_module_hooks(Some(ModuleHooks {
             dynamic_import: |cx, _, _| Err(cx.vm.type_error("Dynamic import is unavailable in a worklet")),
@@ -175,9 +207,9 @@ impl Realm {
         }));
         js.set_budget(JsBudget { ops_remaining: fuel, ..js.budget() });
         js.set_console_hook(Some(Box::new(|level, msg| eprintln!("[AudioWorklet {level}] {msg}"))));
-        let host = State { hub, sample_rate, frame: 0, delivery_frame: None, constructors: HashMap::new(), sources: HashMap::new(), faults, registry, loading: false, wake, registrations: Vec::new(),
+        let host = State { hub, sample_rate, quantum, frame: 0, delivery_frame: None, constructors: HashMap::new(), sources: HashMap::new(), faults, registry, loading: false, wake, registrations: Vec::new(),
             processors: HashMap::new(), pending_port: None, port_class, port_proto, ports: HashMap::new(),
-            next_port: 0, dispatch, map_set, set_add };
+            next_port: 0, dispatch, map_set, set_add, exception_ctors, exception_proto };
         let mut realm = Self { js, host, modules: HashMap::new(), stop: None };
         realm.js.with_context(Some(&mut realm.host), |cx| {
             let port = adopt(cx, shared).1;
@@ -286,6 +318,10 @@ impl Realm {
             cx.root(options);
             state(cx).pending_port = Some(wrapper);
             let object = cx.construct(ctor, &[options], ctor)?;
+            let called_base = state(cx).pending_port.is_none();
+            if called_base && state(cx).processors.values().any(|p| p.object == object) {
+                return Err(cx.vm.type_error("the constructor returned another node's processor"));
+            }
             // A constructor may return a processor it built before (a singleton) without calling
             // its base: this instance's port then goes unused.
             let port_token = if state(cx).pending_port.take().is_some() { state(cx).close(port_token); 0 } else { port_token };
@@ -353,8 +389,7 @@ impl Realm {
         }
         self.host.frame = frame;
         let result = self.js.with_context(Some(&mut self.host), |cx| {
-            let mark = cx.root_mark();
-            let result = (|| {
+            cx.with_temp_roots(|cx| {
                 // An errored (or never constructed) processor renders silence.
                 let Some(inst) = state(cx).processors.get_mut(&id) else { return Ok(None) };
                 let object = inst.object;
@@ -381,9 +416,7 @@ impl Realm {
                 }
                 state(cx).processors.get_mut(&id).unwrap().quantum = Some(q);
                 Ok(Some(active))
-            })();
-            cx.root_reset(mark);
-            result
+            })
         });
         match result {
             Ok(Some(active)) => active,
@@ -417,7 +450,7 @@ fn register(cx: &mut JsContext, _: JsValue, args: &[JsValue]) -> JsResult<JsValu
     // W3C registerProcessor(): the name, then the constructor and its prototype. `process` is
     // looked up on the instance at each render quantum, not here.
     if name.is_empty() || state(cx).constructors.contains_key(&name) {
-        return Err(exception(cx.vm, "NotSupportedError", "Processor name is empty or already registered"));
+        return Err(exception(cx, "NotSupportedError", "Processor name is empty or already registered"));
     }
     if !cx.vm.is_constructor(ctor) { return Err(cx.vm.type_error("The processor definition must be a constructor")); }
     let proto = cx.get_v(ctor, Atom::PROTOTYPE)?;
@@ -431,7 +464,7 @@ fn register(cx: &mut JsContext, _: JsValue, args: &[JsValue]) -> JsResult<JsValu
             let v = cx.get_named(d, "name")?;
             if v.is_undefined() { return Err(cx.vm.type_error("Missing AudioParam name")); }
             let name = cx.to_string(v)?.to_string();
-            if !names.insert(name.clone()) { return Err(exception(cx.vm, "NotSupportedError", "Duplicate AudioParam name")); }
+            if !names.insert(name.clone()) { return Err(exception(cx, "NotSupportedError", "Duplicate AudioParam name")); }
             let mut num = |key, fallback| -> JsResult<f32> {
                 let v = cx.get_named(d, key)?;
                 let n = if v.is_undefined() { fallback } else { cx.to_number(v)? as f32 };
@@ -440,7 +473,7 @@ fn register(cx: &mut JsContext, _: JsValue, args: &[JsValue]) -> JsResult<JsValu
             let default_value = num("defaultValue", 0.)?;
             let min_value = num("minValue", f32::MIN)?;
             let max_value = num("maxValue", f32::MAX)?;
-            if !(min_value..=max_value).contains(&default_value) { return Err(exception(cx.vm, "InvalidStateError", "AudioParam default is outside its range")); }
+            if !(min_value..=max_value).contains(&default_value) { return Err(exception(cx, "InvalidStateError", "AudioParam default is outside its range")); }
             let rate = cx.get_named(d, "automationRate")?;
             let automation_rate = if rate.is_undefined() { AutomationRate::ARate } else { match &*cx.to_string(rate)? {
                 "a-rate" => AutomationRate::ARate, "k-rate" => AutomationRate::KRate, _ => return Err(cx.vm.type_error("Invalid automationRate")),
@@ -450,7 +483,7 @@ fn register(cx: &mut JsContext, _: JsValue, args: &[JsValue]) -> JsResult<JsValu
         })?;
     }
     let h = state(cx);
-    if h.constructors.contains_key(&name) { return Err(exception(cx.vm, "NotSupportedError", "Processor already registered")); }
+    if h.constructors.contains_key(&name) { return Err(exception(cx, "NotSupportedError", "Processor already registered")); }
     h.constructors.insert(name.clone(), ctor);
     if h.loading { h.registrations.push((name, params)); }
     else { h.registry.lock().unwrap_or_else(|e| e.into_inner()).insert(name, params); }
@@ -564,7 +597,7 @@ fn deliver_one(cx: &mut JsContext) -> JsResult<bool> {
     Ok(true)
 }
 
-fn clone_error(vm: &mut Vm) -> JsException { exception(vm, "DataCloneError", "Value cannot be cloned into an audio worklet message") }
+fn clone_error(cx: &mut JsContext) -> JsException { exception(cx, "DataCloneError", "Value cannot be cloned into an audio worklet message") }
 #[derive(Default)]
 struct Encoder {
     memo: HashMap<ObjId, u32>, nodes: Vec<WireNode>, bytes: usize,
@@ -579,14 +612,14 @@ fn post_message(cx: &mut JsContext, this: JsValue, a: &[JsValue]) -> JsResult<Js
         let pins = cx.vm.new_array(Vec::new());
         cx.root(JsValue::from_obj(pins));
         for_each_iterable(cx, transfers, |cx, v| {
-            let o = v.as_obj().ok_or_else(|| clone_error(cx.vm))?;
-            if seen.len() >= MAX_WIRE_NODES || !seen.insert(o) { return Err(clone_error(cx.vm)); }
+            let o = v.as_obj().ok_or_else(|| clone_error(cx))?;
+            if seen.len() >= MAX_WIRE_NODES || !seen.insert(o) { return Err(clone_error(cx)); }
             let index = cx.index_key(seen.len() - 1);
             cx.vm.define_value(pins, index, v, PropFlags::DEFAULT);
             if cx.vm.is_transferable_array_buffer(o) { w.buffers.push(o); }
             else {
-                let t = port_token(cx, v).map_err(|_| clone_error(cx.vm))?;
-                let id = state(cx).ports.get(&t).filter(|_| t != token).map(|p| p.0).ok_or_else(|| clone_error(cx.vm))?;
+                let t = port_token(cx, v).map_err(|_| clone_error(cx))?;
+                let id = state(cx).ports.get(&t).filter(|_| t != token).map(|p| p.0).ok_or_else(|| clone_error(cx))?;
                 w.ports.push((o, t, id));
             }
             Ok(())
@@ -594,24 +627,24 @@ fn post_message(cx: &mut JsContext, this: JsValue, a: &[JsValue]) -> JsResult<Js
     }
     let root = w.encode(cx, arg(a, 0), 0)?;
     if w.buffers.iter().any(|o| !cx.vm.is_transferable_array_buffer(*o)) || w.ports.iter().any(|(_,t,_)| !state(cx).ports.contains_key(t)) {
-        return Err(clone_error(cx.vm));
+        return Err(clone_error(cx));
     }
     for o in w.buffers { cx.vm.detach_array_buffer(o); }
     let h = state(cx);
     let Some(&(id, _, _)) = h.ports.get(&token) else { return Ok(JsValue::UNDEFINED); };
     let ports: Vec<_> = w.ports.into_iter().map(|(_,t,pid)| { h.ports.remove(&t); pid }).collect();
-    if !h.hub.post(id, PortEnvelope::new(WirePayload { root, nodes: w.nodes, ports: ports.clone() }, String::new())) {
+    if !h.hub.post(id, PortEnvelope::new(WirePayload { root, nodes: w.nodes, ports: ports.clone(), stream_ports: 0 }, String::new())) {
         for pid in ports { h.hub.close(pid); }
         if h.hub.is_entangled(id) {
-            return Err(exception(cx.vm, "QuotaExceededError", "MessagePort queue is full"));
+            return Err(exception(cx, "QuotaExceededError", "MessagePort queue is full"));
         }
     }
     Ok(JsValue::UNDEFINED)
 }
 impl Encoder {
-    fn charge(&mut self, vm: &mut Vm, n: usize) -> JsResult<()> {
+    fn charge(&mut self, cx: &mut JsContext, n: usize) -> JsResult<()> {
         self.bytes = self.bytes.saturating_add(n);
-        if self.bytes > MAX_WIRE_BYTES { Err(clone_error(vm)) } else { Ok(()) }
+        if self.bytes > MAX_WIRE_BYTES { Err(clone_error(cx)) } else { Ok(()) }
     }
     fn encode(&mut self, cx: &mut JsContext, v: JsValue, depth: usize) -> JsResult<WireValue> {
         cx.vm.tick()?;
@@ -623,7 +656,7 @@ impl Encoder {
         if let Some(n) = v.as_number() { return Ok(V::Float(n)); }
         if let Some(s) = v.as_str_id() {
             let len = cx.vm.str_of(s).len();
-            self.charge(cx.vm, len)?;
+            self.charge(cx, len)?;
             return Ok(V::Str(cx.vm.str_of(s).to_owned()));
         }
         if let Some(b) = v.as_bigint() {
@@ -633,10 +666,10 @@ impl Encoder {
             let digits: Vec<_> = hex.chars().rev().map(|c| c.to_digit(16).unwrap() as u8).collect();
             return Ok(V::BigInt { neg, mag_le: digits.chunks(2).map(|p| p[0] | p.get(1).copied().unwrap_or(0) << 4).collect() });
         }
-        let o = v.as_obj().ok_or_else(|| clone_error(cx.vm))?;
-        if o == cx.vm.global || cx.vm.shared_block(o).is_some() { return Err(clone_error(cx.vm)); }
+        let o = v.as_obj().ok_or_else(|| clone_error(cx))?;
+        if o == cx.vm.global || cx.vm.shared_block(o).is_some() { return Err(clone_error(cx)); }
         if let Some(&i) = self.memo.get(&o) { return Ok(V::NodeRef(i)); }
-        if depth > MAX_WIRE_DEPTH || self.nodes.len() >= MAX_WIRE_NODES { return Err(clone_error(cx.vm)); }
+        if depth > MAX_WIRE_DEPTH || self.nodes.len() >= MAX_WIRE_NODES { return Err(clone_error(cx)); }
         cx.root(v);
         let i = self.nodes.len() as u32;
         self.memo.insert(o, i);
@@ -659,9 +692,9 @@ impl Encoder {
                 if let Some(len) = array { N::Array { len, entries, props } } else { N::PlainObject(props) }
             }
             ObjectClass::ArrayBuffer => {
-                let Some(bytes) = cx.vm.array_buffer_bytes(o) else { return Err(clone_error(cx.vm)) };
+                let Some(bytes) = cx.vm.array_buffer_bytes(o) else { return Err(clone_error(cx)) };
                 let len = bytes.len();
-                self.charge(cx.vm, len)?;
+                self.charge(cx, len)?;
                 N::ArrayBuffer(cx.vm.array_buffer_bytes(o).unwrap().to_vec())
             }
             ObjectClass::TypedArray => {
@@ -684,7 +717,12 @@ impl Encoder {
                 if let Some(n) = p.as_number() { N::BoxedNumber(n) }
                 else if let Some(b) = p.as_bool() { N::BoxedBool(b) }
                 else if p.is_string() { N::BoxedString(cx.vm.str_of(p.as_str_id().unwrap()).to_string()) }
-                else { return Err(clone_error(cx.vm)); }
+                else { return Err(clone_error(cx)); }
+            }
+            ObjectClass::Error if is_dom_exception(cx, o) => {
+                let name = cx.get_named(v,"name")?; let name = cx.to_string(name)?.to_string();
+                let msg = cx.get_named(v,"message")?; let message = cx.to_string(msg)?.to_string();
+                N::DomException { name, message }
             }
             ObjectClass::Error => {
                 let name = cx.get_named(v,"name")?; let name = cx.to_string(name)?.to_string();
@@ -699,8 +737,8 @@ impl Encoder {
                     N::Set(pairs.into_iter().map(|(k,_)| self.encode(cx,k,next)).collect::<JsResult<_>>()?)
                 } else { N::Map(pairs.into_iter().map(|(k,v)| Ok((self.encode(cx,k,next)?, self.encode(cx,v,next)?))).collect::<JsResult<_>>()?) }
             }
-            ObjectClass::Host => N::Port(self.ports.iter().position(|p| p.0 == o).ok_or_else(|| clone_error(cx.vm))?),
-            _ => return Err(clone_error(cx.vm)),
+            ObjectClass::Host => N::Port(self.ports.iter().position(|p| p.0 == o).ok_or_else(|| clone_error(cx))?),
+            _ => return Err(clone_error(cx)),
         };
         self.nodes[i as usize] = n;
         Ok(V::NodeRef(i))
@@ -710,7 +748,7 @@ impl Encoder {
 fn decode(cx: &mut JsContext, payload: WirePayload) -> JsResult<(JsValue, Vec<JsValue>)> {
     use WireNode as N;
     use TypedArrayKind::*;
-    let WirePayload { root, mut nodes, ports } = payload;
+    let WirePayload { root, mut nodes, ports, .. } = payload;
     let ports: Vec<_> = ports.into_iter().map(|id| { let (_,v) = adopt(cx,id); cx.root(v) }).collect();
     cx.vm.check_alloc(nodes.len().saturating_mul(64))?;
     let mut objects = vec![JsValue::UNDEFINED; nodes.len()];
@@ -734,21 +772,32 @@ fn decode(cx: &mut JsContext, payload: WirePayload) -> JsResult<(JsValue, Vec<Js
                 N::Map(_) => cx.vm.alloc_map(Some(r.collection_protos[0])),
                 N::Set(_) => cx.vm.alloc_set(Some(r.collection_protos[1])),
                 N::TypedArray { kind,buffer_node,byte_offset,len } => {
-                    let kind = *types.get(*kind as usize).ok_or_else(|| clone_error(cx.vm))?;
-                    let buffer = objects.get(*buffer_node as usize).and_then(|v| v.as_obj()).ok_or_else(|| clone_error(cx.vm))?;
-                    cx.vm.try_alloc_typed_array(kind, buffer, *byte_offset, *len).ok_or_else(|| clone_error(cx.vm))?
+                    let kind = *types.get(*kind as usize).ok_or_else(|| clone_error(cx))?;
+                    let buffer = objects.get(*buffer_node as usize).and_then(|v| v.as_obj()).ok_or_else(|| clone_error(cx))?;
+                    cx.vm.try_alloc_typed_array(kind, buffer, *byte_offset, *len).ok_or_else(|| clone_error(cx))?
                 }
                 N::DataView { buffer_node,byte_offset,byte_len } => {
-                    let buffer = objects.get(*buffer_node as usize).and_then(|v| v.as_obj()).ok_or_else(|| clone_error(cx.vm))?;
-                    cx.vm.try_alloc_data_view(buffer, *byte_offset, *byte_len).ok_or_else(|| clone_error(cx.vm))?
+                    let buffer = objects.get(*buffer_node as usize).and_then(|v| v.as_obj()).ok_or_else(|| clone_error(cx))?;
+                    cx.vm.try_alloc_data_view(buffer, *byte_offset, *byte_len).ok_or_else(|| clone_error(cx))?
                 }
-                N::ArrayBuffer(data) => {
+                N::ArrayBuffer(data) | N::ResizableArrayBuffer { bytes: data, .. } => {
                     cx.vm.check_alloc(data.len())?;
-                    cx.vm.new_array_buffer(std::mem::take(data))
+                    let buffer = cx.vm.new_array_buffer(std::mem::take(data));
+                    if let N::ResizableArrayBuffer { max_byte_length, .. } = n {
+                        if !cx.vm.make_array_buffer_resizable(buffer, *max_byte_length) { return Err(clone_error(cx)); }
+                    }
+                    buffer
                 }
-                N::Error { name, message,.. } | N::DomException { name, message } => {
-                    let JsException::Thrown(v) = exception(cx.vm,name,message) else { unreachable!() };
+                N::DomException { name, message } => {
+                    let v = new_exception(cx,name,message)?;
                     objects[i] = cx.root(v); continue;
+                }
+                N::Error { name, message,.. } => {
+                    let proto = r.error_protos[0];
+                    let v = cx.vm.new_error_with_proto(proto, name, message);
+                    let name = cx.vm.new_string(name);
+                    cx.vm.define_value(v, Atom::NAME, name, PropFlags::HIDDEN);
+                    objects[i] = cx.root(JsValue::from_obj(v)); continue;
                 }
                 N::RegExp { pattern, flags } => {
                     let ctor = JsValue::from_obj(cx.vm.realm.regexp_ctor);
@@ -756,8 +805,9 @@ fn decode(cx: &mut JsContext, payload: WirePayload) -> JsResult<(JsValue, Vec<Js
                     let v = cx.construct(ctor,&args,ctor)?;
                     objects[i] = cx.root(v); continue;
                 }
-                N::Port(idx) => { objects[i] = *ports.get(*idx).ok_or_else(|| clone_error(cx.vm))?; continue; }
-                N::Blob { .. } => return Err(clone_error(cx.vm)),
+                N::Port(idx) => { objects[i] = *ports.get(*idx).ok_or_else(|| clone_error(cx))?; continue; }
+                // Geometry interfaces and CryptoKey are not exposed to AudioWorkletGlobalScope.
+                N::Blob { .. } | N::ImageBitmap { .. } | N::Geometry { .. } | N::CryptoKey(_) | N::Stream { .. } | N::VideoFrame { .. } | N::OffscreenCanvas { .. } | N::MediaSourceHandle(_) | N::WasmModule(_) | N::ImageData { .. } => return Err(clone_error(cx)),
             };
             objects[i] = cx.root(JsValue::from_obj(obj));
         }
@@ -791,7 +841,7 @@ fn decode_value(cx: &mut JsContext, v: &WireValue, objects: &[JsValue]) -> JsRes
     Ok(match v {
         V::Undefined => JsValue::UNDEFINED, V::Null => JsValue::NULL, V::Bool(b) => JsValue::from_bool(*b),
         V::Int(n) => JsValue::from_i32(*n), V::Float(n) => JsValue::number(*n), V::Str(s) => cx.vm.new_string(s),
-        V::NodeRef(i) => *objects.get(*i as usize).ok_or_else(|| clone_error(cx.vm))?,
+        V::NodeRef(i) => *objects.get(*i as usize).ok_or_else(|| clone_error(cx))?,
         V::BigInt { neg,mag_le } => {
             use makepad_js::bigint::JsBigInt;
             let hex: String = mag_le.iter().rev().map(|b| format!("{b:02x}")).collect();
@@ -809,6 +859,8 @@ pub(super) fn module_requests(cx: &mut JsContext, _: JsValue, args: &[JsValue]) 
     let url = cx.to_string(arg(args, 1))?;
     let mime = cx.to_string(arg(args, 2))?;
     let base = Url::parse(&url).map_err(|e| cx.vm.type_error(&e.to_string()))?;
+    let check = |cx: &mut JsContext, url: &Url| with_host(cx, |vm, h| { let doc = h.script_doc(); h.check_worklet_module(vm, doc, url) });
+    check(cx, &base)?;
     if !crate::modules_js::is_js_mime(Some(&mime), base.scheme()) {
         return with_host(cx, |vm, h| Err(h.dom_exception(vm, "AbortError", "Worklet module requires a JavaScript MIME type")));
     }
@@ -819,6 +871,7 @@ pub(super) fn module_requests(cx: &mut JsContext, _: JsValue, args: &[JsValue]) 
     for (request, attributes) in parsed.requests.iter().zip(&parsed.request_attributes) {
         if !attributes.is_empty() { return Err(cx.vm.type_error("Unsupported worklet module import attributes")); }
         let resolved = map.resolve(request, &base, None).map_err(|msg| cx.vm.type_error(&msg))?;
+        check(cx, &resolved)?;
         let url = cx.vm.new_string(&resolved.to_string());
         urls.push(cx.root(url));
     }

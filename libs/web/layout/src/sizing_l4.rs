@@ -20,6 +20,10 @@ use makepad_web_types::EdgeSizes;
 pub(crate) const ADJOIN_START: u8 = 1;
 /// The box's block-end margin adjoins its parent's content edge.
 pub(crate) const ADJOIN_END: u8 = 2;
+/// The same for the physical left and right margins of a child of a vertical
+/// block container, whose block axis is horizontal.
+pub(crate) const ADJOIN_LEFT: u8 = 4;
+pub(crate) const ADJOIN_RIGHT: u8 = 8;
 
 /// What a block container tells each in-flow child about its block margins:
 /// a margin adjoins the parent's edge when the parent is not a formatting
@@ -60,14 +64,24 @@ pub(crate) fn block_margins(b: &BoxNode<'_>, m: &EdgeSizes) -> AxisMetrics {
     // Replaced boxes size both axes together from their natural dimensions. Internal
     // table boxes and the table grid do not accept size containment.
     let eligible = b.id.is_some() && matches!(b.kind,
-        BoxKind::Block | BoxKind::Fieldset | BoxKind::Flex | BoxKind::Grid);
-    let intrinsic = if eligible && (bs.ext.is_some() || bs.is_query_container())
-        && bs.aspect_ratio.effective(None).is_none() {
+        BoxKind::Block | BoxKind::TableCaption | BoxKind::Fieldset | BoxKind::Flex | BoxKind::Grid)
+        && !crate::sizing::contained_by_tracks(b)[1];
+    let intrinsic = if eligible && (bs.ext.is_some() || bs.is_size_container())
+        && bs.limits.aspect_ratio.effective(None).is_none() {
         contained_axis(bs, false, b.style.inherited.writing_mode().is_vertical())
     } else {
         None
     };
     AxisMetrics { margins: m.vertical(), keyword_margins: top + bottom, intrinsic }
+}
+
+/// Width-axis sizing inputs: [`block_margins`] for a child of a vertical block
+/// container, the plain margin sum everywhere else.
+pub(crate) fn width_margins(b: &BoxNode<'_>, m: &EdgeSizes) -> AxisMetrics {
+    let bits = b.stretch_adjoin.get();
+    let left = if bits & ADJOIN_LEFT != 0 { 0.0 } else { m.left };
+    let right = if bits & ADJOIN_RIGHT != 0 { 0.0 } else { m.right };
+    AxisMetrics { margins: m.horizontal(), keyword_margins: left + right, intrinsic: None }
 }
 
 /// The margin-box size a `stretch` value fills: the containing block's size,

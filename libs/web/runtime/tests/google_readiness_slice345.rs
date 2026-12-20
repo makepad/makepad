@@ -143,6 +143,9 @@ fn textarea_cmd_a_copy_cut_paste_ime_and_enter_no_double_newline() {
     t.key("a", true, false);
     t.input(WebInputEvent::Copy);
     assert_eq!(t.clip.current(), ClipboardPayload::text("q"));
+    t.input(WebInputEvent::Cut);
+    assert_eq!((t.js("p.value"), t.clip.current()), ("private".to_string(), ClipboardPayload::text("q")),
+        "a password's cut copies nothing and so removes nothing");
 }
 
 #[test]
@@ -210,6 +213,7 @@ fn img_srcset_picks_2x_candidate_at_hidpi_and_updates_on_resize() {
     ], None);
     assert_eq!(t.js("i.currentSrc"), "https://page.test/low.svg");
     t.resize(800., 2.);
+    t.wait_for("i.complete && i.naturalWidth>0");
     assert_eq!(t.js("[i.currentSrc,i.complete,i.naturalWidth>0].join()"), "https://page.test/hi.svg,true,true");
     t.resize(800., 1.);
     assert_eq!(t.js("i.currentSrc"), "https://page.test/low.svg");

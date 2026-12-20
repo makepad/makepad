@@ -4,6 +4,8 @@
 #![forbid(unsafe_code)]
 
 use super::*;
+use crate::dom_bindings::validate_change;
+use makepad_web_dom::ChildChange;
 
 /// Snapshot the selected forest before moving any nodes. A boundary inside a
 /// child (even at offset zero or length) makes that child partially selected.
@@ -61,8 +63,7 @@ pub(super) fn clone_node(vm: &mut Vm, h: &mut WebHost, n: NodeId, deep: bool) ->
         .clone_node(n, deep, h.config.max_dom_nodes)
         .map_err(|_| vm.range_error("DOM node limit exceeded"))?;
     h.copy_node_info(n, copy);
-    h.set_owner(copy, h.owner_document(n));
-    h.detached_roots.insert(copy);
+    h.own_detached(copy, h.owner_document(n));
     Ok(copy)
 }
 pub(super) fn apply(
@@ -133,8 +134,7 @@ pub(super) fn contents(vm: &mut Vm, h: &mut WebHost, id: u64, mode: &str) -> JsR
         }
         reserve(vm, h, 1)?;
         let n = h.page.dom.create_fragment();
-        h.set_owner(n, h.owner_document(r.start.node));
-        h.detached_roots.insert(n);
+        h.own_detached(n, h.owner_document(r.start.node));
         Some(n)
     };
     let edit = mode != "cloneContents";
@@ -171,8 +171,9 @@ pub(super) fn insert_node(vm: &mut Vm, h: &mut WebHost, id: u64, n: NodeId) -> J
     } else {
         dom.children(parent).nth(r.start.offset)
     };
+    // Before the split, so a refused insertion leaves the tree untouched.
+    validate_change(vm, h, parent, ChildChange::Insert { node: n, before: reference })?;
     if is_text {
-        crate::dom_bindings::validate_insert(vm, h, parent, n, reference, None)?;
         reference = Some(split(vm, h, start, r.start.offset)?);
     }
     if reference == Some(n) {
@@ -220,6 +221,7 @@ pub(super) fn surround(vm: &mut Vm, h: &mut WebHost, id: u64, n: NodeId) -> JsRe
         detach(h, c);
     }
     insert_node(vm, h, id, n)?;
+    validate_change(vm, h, n, ChildChange::Insert { node: fragment, before: None })?;
     insert(vm, h, n, fragment, None)?;
     h.ranges.insert(
         id,

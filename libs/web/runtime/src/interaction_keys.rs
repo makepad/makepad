@@ -1,7 +1,7 @@
 #![forbid(unsafe_code)]
 //! Keys for [`PageSession`]: `keydown` / `keypress` / `keyup` with their legacy codes, the
-//! text a key types, caret and edit keys in text controls, range and select steps, and the
-//! keyboard scrolling of the viewport.
+//! text a key types, caret and edit keys in text controls, range and select steps, and
+//! keyboard scrolling.
 
 use super::*;
 
@@ -18,6 +18,15 @@ pub(super) fn legacy_key_code(key: &str) -> f64 {
 }
 
 impl PageSession {
+    /// Where keys go: the focused element, else the body of the document last pressed in.
+    fn key_target(&self) -> NodeId {
+        let dom = &self.host.page.dom;
+        let doc = self.host.input.key_doc.filter(|&d| self.host.is_active_doc(d)).unwrap_or(self.host.page.doc);
+        let root = dom.document_element(doc);
+        let body = root.and_then(|root| dom.children(root).find(|&n| dom.is_element(n, Namespace::Html, "body") || dom.is_element(n, Namespace::Html, "frameset")));
+        self.host.input.focus.or(body).or(root).unwrap_or(doc)
+    }
+
     /// A key press or release, or the text it typed.
     pub(super) fn key_input(&mut self, input: &WebInputEvent, events: &mut Events) {
         let document = self.document;
@@ -25,19 +34,22 @@ impl PageSession {
             WebInputEvent::KeyDown {ref key,ref code,shift,ctrl,alt,meta} |
             WebInputEvent::KeyUp {ref key,ref code,shift,ctrl,alt,meta} => {
                 let down = matches!(input,WebInputEvent::KeyDown{..});
-                let key_doc = self.host.input.key_doc.filter(|&d| self.host.is_active_doc(d));
-                let target = self.host.input.focus.or(key_doc).unwrap_or(self.host.page.doc);
+                let target = self.key_target();
                 let kc = legacy_key_code(key);
                 let flags = [("shiftKey",shift),("ctrlKey",ctrl),("altKey",alt),("metaKey",meta)];
                 let init = EventInit { strings:&[("key",key),("code",code)], numbers:&[("keyCode",kc),("which",kc)],
                     flags:&flags,..Default::default() };
                 if down { self.host.input.suppress_text = false; self.host.input.suppress_newline = false; }
+                // A key that is no shortcut or bare modifier brings the focus ring up.
+                if down && !ctrl && !meta && !matches!(key.as_str(), "Shift" | "Control" | "Alt" | "Meta") {
+                    show_focus_ring(&mut self.host);
+                }
                 let mut allowed = self.fire_node(target,if down {"keydown"} else {"keyup"},"KeyboardEvent",true,true,init,events);
                 // The legacy `keypress` of a key that makes a character (UI Events §A.1.2).
                 let printable = key == "Enter" || key.chars().count() == 1;
                 if self.document == document && down && allowed && printable && !ctrl && !meta {
                     let char_code = if key == "Enter" { 13.0 } else { f64::from(key.chars().next().map_or(0, u32::from)) };
-                    let target = self.host.input.focus.or(key_doc).unwrap_or(self.host.page.doc);
+                    let target = self.key_target();
                     let init = EventInit { strings:&[("key",key),("code",code)],
                         numbers:&[("charCode",char_code),("keyCode",char_code),("which",char_code)], flags:&flags,..Default::default() };
                     allowed = self.fire_node(target,"keypress","KeyboardEvent",true,true,init,events);
@@ -48,7 +60,7 @@ impl PageSession {
                     if let Some(node) = field.filter(|_| (ctrl || meta) && !alt && key.eq_ignore_ascii_case("a")) {
                         let value = control_value(&self.host.page.dom, node);
                         select_text(&mut self.host, node, &value, 0, value.encode_utf16().count());
-                        if self.patch_form(node) { self.host.dirty.paint = true; } else { self.host.dirty.layout = true; }
+                        show_control(&mut self.host, node);
                         self.fire_node(node, "select", "Event", true, false, Default::default(), events);
                     } else if !self.edit_key_down(key,shift,ctrl,alt,meta,events) && !ctrl && !meta {
                         self.key(key,shift,events);
@@ -100,29 +112,79 @@ impl PageSession {
                 let multiline = data.is_html("textarea");
                 return self.edit_key(focus, key, multiline, shift, events);
             }
+            if is_list_box(data) {
+                if !self.list_box_key(focus, key, events) && key != " " { self.scroll_by_key(key, shift); }
+                return;
+            }
             if data.is_html("select") && matches!(key, "ArrowUp" | "ArrowDown") {
                 self.step_select(focus, if key == "ArrowUp" { -1 } else { 1 }, false);
                 return self.control_changed(focus,events);
             }
-            if matches!(key, "Enter" | " ") {
+            let controls = || ["button", "input", "select", "summary"].iter().any(|name| data.is_html(name));
+            if key == "Enter" || (key == " " && controls()) {
                 return self.activate(focus, events);
             }
         }
-        let page = self.host.paint_tree.viewport.height * PAGE_STEP;
-        let at = self.host.paint_tree.viewport_scroll;
-        let to = match key {
-            "ArrowUp" => Point::new(at.x, at.y - LINE_STEP),
-            "ArrowDown" => Point::new(at.x, at.y + LINE_STEP),
-            "ArrowLeft" => Point::new(at.x - LINE_STEP, at.y),
-            "ArrowRight" => Point::new(at.x + LINE_STEP, at.y),
-            "PageUp" => Point::new(at.x, at.y - page),
-            "PageDown" => Point::new(at.x, at.y + page),
-            " " => Point::new(at.x, if shift { at.y - page } else { at.y + page }),
-            "Home" => Point::new(at.x, 0.0),
-            "End" => Point::new(at.x, self.host.paint_tree.content_size.height),
+        self.scroll_by_key(key, shift);
+    }
+
+    /// The boxes that scroll around `node` in its document, innermost first.
+    pub(super) fn scrollers_around(&self, node: NodeId) -> Vec<NodeId> {
+        let Some(styles) = self.host.holder_styles(node) else { return Vec::new() };
+        self.flat_ancestors(node).filter(|n| styles.elements.get(n).is_some_and(|s| s.box_style.is_scroll_container())).collect()
+    }
+
+    fn flat_ancestors(&self, node: NodeId) -> impl Iterator<Item = NodeId> + '_ {
+        std::iter::successors(Some(node), |&n| crate::shadow_js::flat_tree_parent(&self.host.page.dom, &self.host.shadow, n))
+    }
+
+    /// Scrolls what the focused element is in, else what was around the last press, else the
+    /// document pressed in, and the documents outside it once it is at its end.
+    fn scroll_by_key(&mut self, key: &str, shift: bool) {
+        use crate::scroll_snap::{Intent, LINE_STEP};
+        let (axis, forward, intent) = match key {
+            "ArrowLeft" | "ArrowRight" => (0, key == "ArrowRight", Intent::Line),
+            "ArrowUp" | "ArrowDown" => (1, key == "ArrowDown", Intent::Line),
+            "PageUp" | "PageDown" => (1, key == "PageDown", Intent::Page),
+            " " => (1, !shift, Intent::Page),
+            "Home" | "End" => (1, key == "End", Intent::End),
             _ => return,
         };
-        self.scroll_viewport(to);
+        let input = &self.host.input;
+        let start = match input.focus {
+            Some(focus) => self.flat_ancestors(focus).find(|&n| self.host.has_box(n)),
+            None => input.key_scrollers.iter().copied().find(|&n| self.host.has_box(n)),
+        };
+        let mut from = start.map(layout_id);
+        let mut frame = match start {
+            Some(node) => self.node_frame(node),
+            None => input.key_doc.and_then(|doc| self.host.frames.frame_of_doc(doc)),
+        };
+        let way = |by: f32| if axis == 0 { Point::new(by, 0.0) } else { Point::new(0.0, by) };
+        let distance = |tree: &makepad_web_layout::PaintableTree, port| {
+            let by = match intent {
+                Intent::Line => LINE_STEP,
+                Intent::Page => crate::scroll::page_step(tree, port, axis).unwrap_or(0.0),
+                _ => f32::MAX,
+            };
+            way(if forward { by } else { -by })
+        };
+        let mut probe = makepad_web_paint::WheelDelta::new(way(if forward { 1.0 } else { -1.0 }));
+        for _ in 0..=crate::frames::MAX_IFRAME_DEPTH {
+            let scrolled = self.host.in_document(frame, |h| {
+                h.interrupt_scrolls(from);
+                let (port, _) = crate::scroll::ScrollChain::new(h, from).next(&h.paint_tree, &mut probe, None)?;
+                h.key_scroll(port, distance(&h.paint_tree, port), intent);
+                Some(())
+            });
+            if scrolled.flatten().is_some() {
+                self.restore = None;
+                return;
+            }
+            let Some(iframe) = frame.filter(|_| probe.remaining() != Point::ZERO) else { return };
+            from = Some(layout_id(iframe));
+            frame = self.parent_frame(iframe);
+        }
     }
 
     /// The text of the focused field, when it takes edits.
@@ -139,12 +201,7 @@ impl PageSession {
         if let Some(form) = self.host.page.dom.form_state_mut(node) {
             form.value = Some(value);
             if synced { self.host.sync_dom_generation(); }
-            if self.patch_form(node) { self.host.dirty.paint = true; }
-            else if self.host.page.dom.element_data(node).is_some_and(|e| e.is_html("textarea")) && !self.host.dirty.style {
-                if !self.host.dirty.local_layout_roots.contains(&node) {
-                    self.host.dirty.local_layout_roots.push(node);
-                }
-            } else { self.host.dirty.layout = true; }
+            show_control(&mut self.host, node);
         }
     }
 
@@ -165,12 +222,7 @@ impl PageSession {
         };
         if let Some(moved) = moved {
             select_text(&mut self.host, node, &value, if shift { anchor } else { moved }, moved);
-            if self.patch_form(node) { self.host.dirty.paint = true; }
-            else if self.host.page.dom.element_data(node).is_some_and(|e| e.is_html("textarea")) && !self.host.dirty.style {
-                if !self.host.dirty.local_layout_roots.contains(&node) {
-                    self.host.dirty.local_layout_roots.push(node);
-                }
-            } else { self.host.dirty.layout = true; }
+            show_control(&mut self.host, node);
             return;
         }
         match key {
@@ -191,6 +243,7 @@ impl PageSession {
                 self.set_value(node, value);
                 self.fire_node(node, "input", "InputEvent", true, false,
                     EventInit { strings: &[("inputType", kind)], ..Default::default() }, events);
+                self.show_typed(node);
             }
             "Enter" if multiline => {
                 self.type_text("\n", events);
@@ -236,6 +289,14 @@ impl PageSession {
         replace_selection(&mut self.host, node, &mut value, &typed);
         self.set_value(node, value);
         self.fire_node(node,"input","InputEvent",true,false,EventInit { strings:&[("data",&typed),("inputType",kind)],..Default::default() },events);
+        self.show_typed(node);
+    }
+
+    /// A field of one line shows all of itself to who types in it.
+    fn show_typed(&mut self, node: NodeId) {
+        if self.host.input.focus == Some(node) && self.host.page.dom.element_data(node).is_some_and(|e| e.is_html("input")) {
+            crate::cssom_runtime::show_typed_field(&mut self.host, node);
+        }
     }
 
     /// The cancelable `beforeinput` before an edit of a text control (Input Events 2 §4.4);

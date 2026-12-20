@@ -9,6 +9,244 @@ fn register(vm: &mut ScriptVm) {
     crate::script_mod(vm);
 }
 
+fn put_picture(store: &mut WebResourceStore, cx: &mut Cx, frame_id: u64, handle: u64, size: [u32; 2], full_chroma: bool) -> (Texture, Texture) {
+    let id = VideoHandle(1);
+    store.put_video_frame(cx, id, VideoFrameSurface {
+        frame_id, pts_ns: frame_id as i64, duration_ns: 1, width: size[0], height: size[1],
+        orientation: Default::default(), color: VideoColorSpace::BT709, layout: VideoPixelLayout::GpuBiplanarNv12,
+        backing: VideoFrameBacking::GpuHandle { handle, full_chroma, scanout_capable: false }, lease: None,
+    });
+    let WebVideoTextures::BiplanarGpu { y, uv, .. } = &store.video(id).unwrap().textures else { panic!("expected planes") };
+    (y.clone(), uv.clone())
+}
+
+#[test]
+fn document_surfaces_pin_recordings_and_retry_after_receipts() {
+    on_test_cx(|| {
+        let mut cx = checkout_test_cx(register);
+        let mut store = WebResourceStore::new();
+        let video = VideoHandle(1);
+        let baseline = WebResourceStore::surface_retirement_stats(&cx);
+        let mut draws = Vec::new();
+        let last = crate::FRAMES_BEHIND as u64 + 1;
+        // Keep both planes of every draw alive without submitting any GPU work.
+        for id in 1..=last {
+            assert!(store.video_admits(&mut cx, video));
+            draws.push(put_picture(&mut store, &mut cx, id, id, [4, 2], false));
+            store.surface_drawn(ExternalSurfaceId::Video(video));
+        }
+        assert_eq!(WebResourceStore::poll_surface_retirement(&mut cx), crate::FRAMES_BEHIND);
+        let counts = store.surface_table_stats();
+        assert_eq!((counts.video_pictures, counts.peak_video_pictures), (last, last));
+        assert_eq!((counts.video_coded_bytes, counts.peak_video_coded_bytes), (last * 12, last * 12));
+        assert!(!store.video_admits(&mut cx, video));
+        assert!(store.video_admits(&mut cx, VideoHandle(2)), "pressure belongs to the stream");
+        let refused = put_picture(&mut store, &mut cx, last + 1, last + 1, [4, 2], false);
+        assert_eq!(refused.0.texture_id(), draws.last().unwrap().0.texture_id());
+        assert_eq!(store.video(video).unwrap().frame_id, last);
+        drop(refused);
+        let (y, uv) = draws.remove(0);
+        drop(y);
+        assert!(!store.video_admits(&mut cx, video), "the chroma draw is still live");
+        drop(uv);
+        assert!(store.video_admits(&mut cx, video));
+        // A superseded picture that never reached a recording goes straight back.
+        drop(put_picture(&mut store, &mut cx, last + 1, last + 1, [4, 2], false));
+        store.remove_video(video);
+        let stats = WebResourceStore::surface_retirement_stats(&cx);
+        assert_eq!(stats.taken - baseline.taken, last + 1);
+        assert_eq!(stats.returned - baseline.returned, 2);
+        assert_eq!(stats.waiting, crate::FRAMES_BEHIND as u64);
+        let counts = store.surface_table_stats();
+        assert_eq!(counts.video_pictures, stats.waiting);
+        assert_eq!((counts.video_coded_bytes, counts.peak_video_coded_bytes), (stats.waiting * 12, last * 12));
+        drop(store);
+        assert_eq!(WebResourceStore::poll_surface_retirement(&mut cx), crate::FRAMES_BEHIND);
+        drop(draws);
+        assert_eq!(WebResourceStore::poll_surface_retirement(&mut cx), 0);
+        let stats = WebResourceStore::surface_retirement_stats(&cx);
+        assert_eq!(stats.returned - baseline.returned, last + 1);
+        assert_eq!((stats.leaked_leases, stats.forced_evictions), (0, 0));
+    });
+}
+
+#[test]
+fn deferred_pictures_charge_the_known_layout_until_superseded() {
+    on_test_cx(|| {
+        let mut cx = checkout_test_cx(register);
+        let mut store = WebResourceStore::new();
+        let video = VideoHandle(1);
+        for (frame_id, width, height, layout, full_chroma, coded) in [
+            (1, 1920, 1080, VideoPixelLayout::GpuBiplanarNv12, false, 3_110_400),
+            (2, 3840, 2160, VideoPixelLayout::GpuBiplanarNv12, false, 12_441_600),
+            (3, 3840, 2160, VideoPixelLayout::GpuBiplanarP010, false, 24_883_200),
+            (4, 3840, 2160, VideoPixelLayout::GpuBiplanarP010, true, 49_766_400),
+            (5, 1920, 1080, VideoPixelLayout::GpuExternalVideo, false, 0),
+        ] {
+            assert!(store.defer_video_frame(&mut cx, video, VideoFrameSurface {
+                frame_id, pts_ns: frame_id as i64, duration_ns: 1, width, height,
+                orientation: Default::default(), color: VideoColorSpace::BT709, layout,
+                backing: VideoFrameBacking::GpuHandle { handle: frame_id, full_chroma, scanout_capable: false }, lease: None,
+            }));
+            let stats = store.surface_table_stats();
+            assert_eq!((stats.video_pictures, stats.peak_video_pictures), (1, 1));
+            assert_eq!((stats.video_coded_bytes, stats.video_unknown_size), (coded, u64::from(coded == 0)));
+        }
+        store.remove_video(video);
+        let stats = store.surface_table_stats();
+        assert_eq!((stats.video_pictures, stats.video_coded_bytes, stats.video_unknown_size), (0, 0, 0));
+        assert_eq!(stats.peak_video_coded_bytes, 49_766_400);
+    });
+}
+
+#[test]
+fn video_transfers_count_real_imports_and_even_failed_readbacks() {
+    use crate::wt::media::FrameRelease;
+    struct Readback(AtomicU64);
+    impl FrameRelease for Readback {
+        fn read_rgba8(&self) -> Option<(u32, u32, Vec<u8>)> {
+            (self.0.fetch_add(1, Ordering::Relaxed) == 0).then(|| (1, 1, vec![30, 66, 94, 255]))
+        }
+    }
+    on_test_cx(|| {
+        let mut cx = checkout_test_cx(register);
+        let mut store = WebResourceStore::new();
+        let id = VideoHandle(1);
+        let actual = Arc::new(Readback(AtomicU64::new(0)));
+        let picture = |frame_id| VideoFrameSurface {
+            frame_id, pts_ns: frame_id as i64, duration_ns: 1, width: 4, height: 2,
+            orientation: Default::default(), color: VideoColorSpace::BT709, layout: VideoPixelLayout::GpuBiplanarNv12,
+            backing: VideoFrameBacking::HostRef(frame_id), lease: Some(FrameLease::new(actual.clone())),
+        };
+        assert!(store.put_video_frame(&mut cx, id, picture(1)));
+        assert!(store.put_video_frame(&mut cx, id, picture(1)), "same picture must not read twice");
+        assert!(!store.put_video_frame(&mut cx, id, picture(2)));
+        assert_eq!(store.video(id).unwrap().frame_id, 1, "an unusable input did not replace the picture");
+        let mut direct = picture(3);
+        direct.backing = VideoFrameBacking::GpuHandle { handle: 3, full_chroma: false, scanout_capable: false };
+        assert!(store.defer_video_frame(&mut cx, id, direct));
+        assert_eq!(store.surface_table_stats().video_gpu_imports, 0);
+        for _ in 0..2 {
+            assert_eq!(store.video_for_paint(&mut cx, id).unwrap().frame_id, 3);
+        }
+        let stats = store.surface_table_stats();
+        assert_eq!((stats.video_gpu_imports, stats.video_cpu_uploads, stats.video_deferred), (1, 1, 1));
+        assert_eq!((stats.video_rejected, stats.backpressured), (1, 0));
+        assert_eq!(stats.video_readback_requests, 2);
+        assert_eq!(stats.video_readback_requests, actual.0.load(Ordering::Relaxed));
+    });
+}
+
+#[test]
+fn shared_canvas_reuses_an_import_only_after_the_recorded_slot_is_returned() {
+    use crate::wt::{GpuFenceToken, GpuSurfaceBroker, GpuTextureFormat, InMemorySurfaceBroker, LeaseError,
+        SurfacePlaneLayout, SurfaceProducerKind, SurfaceSlotSpec, SurfaceSlotState};
+    on_test_cx(|| {
+        let mut cx = checkout_test_cx(register);
+        let mut store = WebResourceStore::new();
+        let canvas = CanvasHandle(20);
+        let broker = Arc::new(InMemorySurfaceBroker::new());
+        let slots = (1..=2).map(|backing_alloc| SurfaceSlotSpec {
+            backing_alloc, vram_bytes: 64, width: 4, height: 4,
+            format: GpuTextureFormat::Bgra8Unorm, layout: SurfacePlaneLayout::Bgra8,
+        }).collect();
+        let (surface, _) = broker.create_surface(9, 7, SurfaceProducerKind::WebGpu, slots).unwrap();
+        let picture = || {
+            let token = broker.acquire_for_producer(surface, 7).unwrap();
+            broker.submit_frame(token, GpuFenceToken(0)).unwrap();
+            let lease = GpuSurfaceLease::acquire(broker.clone(), surface, None).unwrap();
+            GpuCanvasSurface {
+                frame_id: token.frame_seq, width: 4, height: 4, lease: Some(lease),
+                backing: GpuCanvasBacking::SharedNative { handle: token.backing_alloc, flip_y: true },
+            }
+        };
+        assert!(store.put_canvas_gpu(&mut cx, canvas, picture()));
+        store.surface_drawn(ExternalSurfaceId::Canvas(canvas));
+        let first = store.canvas_lease(canvas).unwrap().token().slot;
+        let recording = store.canvas(canvas).unwrap().texture.clone();
+        let imported = recording.texture_id();
+        assert!(store.put_canvas_gpu(&mut cx, canvas, picture()));
+        let queue = cx.global::<SurfaceRetirement<SurfacePicture>>().clone();
+        assert_eq!(queue.poll(FrameSerials { submitted: 5, completed: 5 }), 1);
+        assert_eq!(broker.acquire_for_producer(surface, 7), Err(LeaseError::Backpressure));
+        drop(recording);
+        assert_eq!(queue.poll(FrameSerials { submitted: 8, completed: 7 }), 1);
+        assert!(matches!(broker.state(first), Some(SurfaceSlotState::CompositorOwned { .. })));
+        assert_eq!(queue.poll(FrameSerials { submitted: 9, completed: 8 }), 0);
+        assert_eq!(broker.state(first), Some(SurfaceSlotState::Free));
+        assert!(store.put_canvas_gpu(&mut cx, canvas, picture()));
+        assert_eq!(store.canvas_lease(canvas).unwrap().token().slot, first);
+        assert_eq!(store.canvas(canvas).unwrap().texture.texture_id(), imported);
+        store.shed_background_memory();
+        assert!(store.imports.is_empty());
+        assert_eq!(store.canvas(canvas).unwrap().texture.texture_id(), imported);
+        // A CPU canvas must never treat an imported texture as an upload buffer.
+        store.surface_drawn(ExternalSurfaceId::Canvas(canvas));
+        store.put_rgba(&mut cx, canvas, 4, 4, &[115; 64]);
+        assert_ne!(store.canvas(canvas).unwrap().texture.texture_id(), imported);
+        assert!(store.canvas_lease(canvas).is_none());
+        assert_eq!(queue.poll(FrameSerials { submitted: 9, completed: 9 }), 0);
+        assert_eq!(broker.state(first), Some(SurfaceSlotState::Free));
+
+        let hidden = picture();
+        let hidden_slot = hidden.lease_token().unwrap().slot;
+        store.defer_canvas_gpu(canvas, hidden);
+        assert!(store.canvas(canvas).is_none());
+        assert!(store.imports.is_empty(), "a hidden slot must not be imported");
+        let latest = picture();
+        let slot = latest.lease_token().unwrap().slot;
+        store.defer_canvas_gpu(canvas, latest);
+        assert_eq!(broker.state(hidden_slot), Some(SurfaceSlotState::Free));
+        assert!(store.canvas_for_paint(&mut cx, canvas).is_some());
+        assert_eq!(store.canvas_lease(canvas).unwrap().token().slot, slot);
+        store.remove_canvas(canvas);
+        assert_eq!(broker.state(slot), Some(SurfaceSlotState::Free));
+    });
+}
+
+#[test]
+fn video_pictures_are_imported_for_one_showing_each() {
+    on_test_cx(|| {
+        let mut cx = checkout_test_cx(register);
+        for n in [8, 64] {
+            let mut store = WebResourceStore::new();
+            let mut ids = std::collections::HashSet::new();
+            // A decoder cycles through `n` surfaces: none stays imported after its picture left.
+            for i in 0..10 * n {
+                let (y, uv) = put_picture(&mut store, &mut cx, i + 1, i % n, [4, 2], false);
+                ids.insert(y.texture_id());
+                ids.insert(uv.texture_id());
+            }
+            assert_eq!(ids.len() as u64, 2 * 10 * n);
+        }
+    });
+}
+
+#[test]
+fn video_picture_imports_follow_the_stream_and_its_format() {
+    on_test_cx(|| {
+        let mut cx = checkout_test_cx(register);
+        let mut store = WebResourceStore::new();
+        let mut previous = put_picture(&mut store, &mut cx, 1, 7, [4, 2], false);
+        for (frame, size, full) in [(2, [8, 2], false), (3, [8, 4], false), (4, [8, 4], true)] {
+            let next = put_picture(&mut store, &mut cx, frame, 7, size, full);
+            assert_ne!(previous.0, next.0);
+            assert_ne!(previous.1, next.1);
+            assert_eq!(previous.0.readers(), 1);
+            previous = next;
+        }
+        let id = VideoHandle(1);
+        store.remove_video(id);
+        assert!(store.video(id).is_none());
+        assert_eq!((previous.0.readers(), previous.1.readers()), (1, 1));
+        let (y, uv) = put_picture(&mut store, &mut cx, 5, 7, [8, 4], true);
+        assert_ne!(y, previous.0);
+        assert_ne!(uv, previous.1);
+        store.clear();
+        assert_eq!((y.readers(), uv.readers()), (1, 1));
+    });
+}
+
 /// A QOI file of `width x height` RGBA pixels, each stored whole (`QOI_OP_RGBA`).
 fn encode_qoi(width: u32, height: u32, rgba: &[u8]) -> Vec<u8> {
     let mut out = b"qoif".to_vec();
@@ -33,6 +271,13 @@ fn resident(store: &WebResourceStore, id: u64) -> bool {
 
 fn evicted(store: &WebResourceStore, id: u64) -> bool {
     matches!(store.images.get(&ImageHandle(id)).map(|entry| &entry.state), Some(ImageState::Evicted { .. }))
+}
+
+/// Uploads, as paints do, until the decodes asked of workers are on the GPU.
+fn settle(store: &mut WebResourceStore, cx: &mut Cx) {
+    while { store.upload_decoded_images(cx); store.image_work_stats().pending > 0 } {
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
 }
 
 /// The store's counts against the ones recomputed from its entries.
@@ -89,13 +334,15 @@ fn image_lru_evicts_oldest_textures_within_budget_and_preserves_compressed_backi
 
         // Scrolling back to 2 decodes it again with its generation, evicting the oldest other
         // backed picture (4, as 3 is already off the GPU); 1 stays.
-        let texture = store.ensure_image(&mut cx, ImageHandle(2)).expect("an evicted picture with encoded bytes decodes again");
+        assert!(store.ensure_image_for_paint(&mut cx, ImageHandle(2)).is_none(), "a paint waited for a decode");
+        settle(&mut store, &mut cx);
+        let texture = store.image(ImageHandle(2)).expect("an evicted picture with encoded bytes decodes again");
         assert_eq!((texture.width, texture.height, texture.generation), (4, 4, generation_2));
         assert!([3, 4].iter().all(|&id| evicted(&store, id)) && [1, 2, 5].iter().all(|&id| resident(&store, id)));
         assert_eq!(store.image_memory_stats().evictions, 3);
-        assert!(store.ensure_image(&mut cx, ImageHandle(5)).is_some(), "a resident picture is returned as it is");
-        assert!(store.ensure_image(&mut cx, ImageHandle(1)).is_some(), "a resident picture without encoded bytes is returned as it is");
-        assert!(store.ensure_image(&mut cx, ImageHandle(99)).is_none());
+        assert!(store.ensure_image_for_paint(&mut cx, ImageHandle(5)).is_some(), "a resident picture is returned as it is");
+        assert!(store.ensure_image_for_paint(&mut cx, ImageHandle(1)).is_some(), "a resident picture without encoded bytes is returned as it is");
+        assert!(store.ensure_image_for_paint(&mut cx, ImageHandle(99)).is_none());
         assert_eq!(store.image_memory_stats().evictions, 3, "ensuring resident pictures evicted another");
         assert_accounting(&store, "decoding again");
 
@@ -136,27 +383,96 @@ fn image_lru_evicts_oldest_textures_within_budget_and_preserves_compressed_backi
         assert!(resident(&lru_store, 20) && resident(&lru_store, 22));
         assert_accounting(&lru_store, "discriminating backed recency");
 
-        // Encoded bytes over their budget: an evicted picture without them is gone, a resident
-        // one only loses them; the picture just put keeps its own.
+        // Under pressure an evicted picture keeps its sole copy. Resident
+        // pictures may give up their redundant copies.
         let mut store = WebResourceStore::new();
-        store.lru.compressed_budget_bytes = 2 * qoi_len;
+        store.set_compressed_budget_bytes(2 * qoi_len);
         store.set_image_budget_bytes(PICTURE);
         for id in [10, 11, 12] {
             store.put_encoded_image(&mut cx, ImageHandle(id), &qoi(id as u8)).unwrap();
         }
-        assert!(!store.images.contains_key(&ImageHandle(10)), "an evicted picture outlived its encoded bytes");
-        assert!(evicted(&store, 11) && resident(&store, 12));
+        assert!(evicted(&store, 10) && resident(&store, 11) && resident(&store, 12));
+        assert!(store.images[&ImageHandle(11)].compressed().is_none(), "the oldest resident picture should only lose its encoded bytes");
+        assert_eq!(store.image_memory_stats().compressed_bytes, 2 * qoi_len);
+        assert!(store.ensure_image_for_paint(&mut cx, ImageHandle(10)).is_none());
+        settle(&mut store, &mut cx);
+        assert!(resident(&store, 10));
+        store.remove_image(ImageHandle(10));
         store.set_image_budget_bytes(8 * PICTURE);
-        assert!(store.ensure_image(&mut cx, ImageHandle(11)).is_some());
-        assert!(store.image(ImageHandle(12)).is_some());
+        assert!(store.ensure_image_for_paint(&mut cx, ImageHandle(11)).is_some());
+        assert!(store.ensure_image_for_paint(&mut cx, ImageHandle(12)).is_none());
+        settle(&mut store, &mut cx);
+        assert!(resident(&store, 12));
         store.put_encoded_image(&mut cx, ImageHandle(13), &qoi(13)).unwrap();
-        assert!(resident(&store, 11) && store.images[&ImageHandle(11)].compressed().is_none(), "the oldest resident picture should only lose its encoded bytes");
+        assert!(resident(&store, 11) && store.images[&ImageHandle(11)].compressed().is_none());
         assert!([12, 13].iter().all(|id| store.images[&ImageHandle(*id)].compressed().is_some()));
         assert_accounting(&store, "compressed budget");
-        store.lru.compressed_budget_bytes = qoi_len - 1;
+        store.set_compressed_budget_bytes(qoi_len - 1);
         store.put_encoded_image(&mut cx, ImageHandle(14), &qoi(14)).unwrap();
         assert!(store.images[&ImageHandle(14)].compressed().is_none(), "bytes larger than their whole budget were kept");
         assert_accounting(&store, "bytes over their budget");
+    });
+}
+
+#[test]
+fn image_budgets_follow_the_hardware_until_set_explicitly() {
+    use makepad_widgets::makepad_platform::{GpuDeviceKind, HardwareBudgets, HardwareCaps, PlatformClass};
+    const MIB: usize = 1 << 20;
+    const GIB: u64 = 1 << 30;
+    let machine = |ram: u64, working_set: u64, kind: GpuDeviceKind, unified: bool, cores: usize| HardwareBudgets::from_caps(&HardwareCaps {
+        physical_memory_bytes: ram, gpu_working_set_bytes: working_set, gpu_device_kind: kind,
+        high_bandwidth_unified_gpu: unified, cpu_cores: cores, ..HardwareCaps::unknown(PlatformClass::Desktop)
+    });
+    let mac = machine(64 * GIB, 48 * GIB, GpuDeviceKind::Integrated, true, 12);
+    let low = machine(8 * GIB, 2 * GIB, GpuDeviceKind::Discrete, false, 4);
+    let limits = |store: &WebResourceStore| (store.lru.image_budget_bytes, store.lru.compressed_budget_bytes,
+        store.work.upload_budget() as usize, store.work.decodes_in_flight(), store.work.decoded_waiting_bytes() as usize, store.work.encodes_in_flight());
+
+    // Made before the GPU reported itself, a store holds the fixed budgets; then each paint
+    // takes the hardware's, larger or smaller.
+    let mut store = WebResourceStore::new();
+    assert_eq!(limits(&store), (DEFAULT_IMAGE_BUDGET_BYTES, DEFAULT_COMPRESSED_BUDGET_BYTES, DEFAULT_IMAGE_UPLOAD_BYTES, 4, 32 * MIB, 2));
+    store.follow_hardware(mac);
+    assert_eq!(limits(&store), (512 * MIB, 256 * MIB, 128 * MIB, 8, 256 * MIB, 4), "a unified-memory Mac");
+    store.follow_hardware(low);
+    assert_eq!(limits(&store), (64 * MIB, 32 * MIB, 8 * MIB, 2, 32 * MIB, 1), "a small discrete GPU");
+
+    // A paint frame lifts the image budget and puts the hardware's back, still followed.
+    store.begin_paint_frame();
+    store.follow_hardware(mac);
+    assert_eq!(store.lru.image_budget_bytes, usize::MAX, "the hardware's budget took force inside a frame");
+    store.end_paint_frame();
+    assert_eq!(store.lru.image_budget_bytes, 512 * MIB);
+    store.follow_hardware(low);
+    assert_eq!(store.lru.image_budget_bytes, 64 * MIB, "ending a frame froze the hardware's budget");
+
+    // Explicit budgets win over every later hardware reading; the rest still follow it.
+    store.set_image_budget_bytes(3 * MIB);
+    store.set_compressed_budget_bytes(5 * MIB);
+    store.set_image_upload_bytes(7 * MIB);
+    store.follow_hardware(mac);
+    assert_eq!(limits(&store), (3 * MIB, 5 * MIB, 7 * MIB, 8, 256 * MIB, 4));
+    store.begin_paint_frame();
+    store.end_paint_frame();
+    store.follow_hardware(low);
+    assert_eq!(limits(&store), (3 * MIB, 5 * MIB, 7 * MIB, 2, 32 * MIB, 1));
+
+    on_test_cx(|| {
+        let mut cx = checkout_test_cx(register);
+        const PICTURE: usize = 4 * 4 * 4;
+        let qoi = |shade: u8| encode_qoi(4, 4, &solid(4, 4, [shade, 0, 0, 255]));
+        // A paint reads the Cx's budgets.
+        let mut store = WebResourceStore::new();
+        store.upload_decoded_images(&mut cx);
+        let budgets = cx.hardware_budgets();
+        assert_eq!((store.lru.image_budget_bytes, store.work.upload_budget() as usize), (budgets.texture_cache_bytes, budgets.texture_upload_bytes_per_frame));
+        // A smaller hardware budget evicts now, least recently used first.
+        for id in [1, 2, 3] {
+            store.put_encoded_image(&mut cx, ImageHandle(id), &qoi(id as u8)).unwrap();
+        }
+        store.follow_hardware(HardwareBudgets { texture_cache_bytes: 2 * PICTURE, ..budgets });
+        assert!(evicted(&store, 1) && resident(&store, 2) && resident(&store, 3), "a smaller hardware budget did not evict the oldest picture");
+        assert_accounting(&store, "a smaller hardware budget");
     });
 }
 
@@ -221,7 +537,9 @@ fn shed_background_memory_frees_resident_bytes_and_retains_evicted_stubs() {
         assert_eq!(store.shed_background_memory(), 0, "a second shed freed bytes");
         assert_accounting(&store, "shed");
 
-        let texture = store.ensure_image(&mut cx, ImageHandle(1)).expect("a shed picture decodes again");
+        assert!(store.ensure_image_for_paint(&mut cx, ImageHandle(1)).is_none());
+        settle(&mut store, &mut cx);
+        let texture = store.image(ImageHandle(1)).expect("a shed picture decodes again");
         assert_eq!((texture.width, texture.height), (10, 5), "it decoded again without the bound it was put with");
         assert_eq!(store.image_cache_counter().hits, 1);
         assert_accounting(&store, "decoding a shed picture again");

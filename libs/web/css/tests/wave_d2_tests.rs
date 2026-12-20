@@ -269,7 +269,7 @@ fn registered_length_percentage_keeps_zero_percent_dependency() {
     assert_eq!(s.box_style.height, direct.box_style.height, "the height still depends on its containing block");
     assert!(matches!(s.box_style.height, LengthOrAuto::Length(LengthPercentage::Calc(_))));
     assert_ne!(s.box_style.height, style(&engine, None, "height: 0px").box_style.height);
-    assert_eq!(s.box_style.min_height, direct.box_style.min_height, "a pure length stays a length");
+    assert_eq!(s.box_style.limits.min_height, direct.box_style.limits.min_height, "a pure length stays a length");
 }
 
 #[test]

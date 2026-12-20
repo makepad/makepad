@@ -191,7 +191,7 @@ impl Page {
         let (mut put, mut removed) = (Vec::new(), Vec::new());
         for e in &self.log {
             match e {
-                RuntimeEvent::Resource(ResourceOp::PutVideoFrame { handle, frame }) => put.push((*handle, frame.width, frame.height)),
+                RuntimeEvent::Resource(ResourceOp::PutVideoFrame { handle, frame, .. }) => put.push((*handle, frame.width, frame.height)),
                 RuntimeEvent::Resource(ResourceOp::RemoveVideo { handle }) => removed.push(*handle),
                 _ => {}
             }
@@ -219,11 +219,14 @@ fn default_deny_rejects_get_user_media_without_host() {
     assert!(pg.prompts().is_empty(), "no prompt without a host");
     assert!(pg.capture_states().is_empty(), "nothing was captured");
 
-    // A host alone does not enable WebRTC; PromptPerOrigin without a grant refuses construction.
+    // The enabled transport is independent of capture permission.
     let rtc = RtcPolicyConfig { enable_webrtc: true, webrtc_policy: makepad_web_runtime::WebRtcPolicy::PromptPerOrigin, ..RtcPolicyConfig::default() };
     let mut pg = Page::new(MediaDevicePolicy::DenyByDefault, rtc, true, "<body></body>");
-    assert_eq!(pg.eval("try { new RTCPeerConnection(); 'made' } catch (e) { e.name }"), "NotAllowedError",
-        "PromptPerOrigin refuses a peer connection before any grant");
+    assert_eq!(pg.eval("window.pc = new RTCPeerConnection(); pc.addTransceiver('video', {direction:'recvonly'}).direction"), "recvonly");
+    assert_eq!(pg.eval("pc.createDataChannel('chat').readyState"), "connecting");
+    assert!(pg.prompts().is_empty() && pg.host.0.perms.lock().unwrap().is_empty());
+    assert_eq!(pg.host.0.live_handles(), 0);
+    pg.eval("pc.close()");
 }
 
 #[test]
@@ -334,6 +337,15 @@ fn video_src_object_media_stream_emits_put_video_frame() {
     let handle = put[0].0;
     assert!(put.iter().all(|&(h, w, ht)| h == handle && (w, ht) == (640, 480)), "one handle, 640x480 frames: {put:?}");
     assert!(removed.is_empty());
+    pg.log.extend(pg.p.advance_time(Duration::from_millis(100), true, &mut FixedTextMeasurer));
+    assert_eq!(pg.eval("v.played.length === 1 && v.played.end(0) === v.currentTime"), "true");
+
+    // `autoplay` counts when there is enough to play, not when the stream is set.
+    pg.eval("window.late = document.createElement('video'); window.order = []; late.muted = true;
+        for (const k of ['play', 'canplaythrough', 'playing']) late.addEventListener(k, () => order.push(k));
+        late.srcObject = s; late.autoplay = true;");
+    pg.until("order.includes('playing')");
+    assert_eq!(pg.eval("order.join() + late.paused"), "canplaythrough,play,playingfalse");
 
     // A second element on the same stream shares the handle.
     pg.eval("window.w = document.createElement('video'); w.muted = true; document.body.appendChild(w); w.srcObject = s; w.play();");
@@ -343,6 +355,7 @@ fn video_src_object_media_stream_emits_put_video_frame() {
     assert!(pg.video_ops().0[count..].iter().all(|&(h, ..)| h == handle), "both elements show one handle");
     pg.eval("w.srcObject = null;");
     pg.turns(2);
+    assert_eq!(pg.eval("[w.played.length, v.played.length].join()"), "0,1", "playback history belongs to each element");
     assert!(pg.video_ops().1.is_empty(), "the shared handle stays while another element shows it");
 
     // A disabled track shows one black frame and keeps its size.
@@ -374,13 +387,41 @@ fn peer_connection_counts_a_persisted_allow_origin_grant() {
     let rtc = RtcPolicyConfig { enable_webrtc: true, webrtc_policy: WebRtcPolicy::PromptPerOrigin, ..RtcPolicyConfig::default() };
     let mut pg = Page::new(MediaDevicePolicy::DenyByDefault, rtc, true, "<body></body>");
     let try_pc = "(() => { try { window.pc = new RTCPeerConnection(); return 'ok'; } catch (e) { return e.name; } })()";
-    assert_eq!(pg.eval(try_pc), "NotAllowedError", "no grant: WebRTC stays closed to the origin");
+    assert_eq!(pg.eval(try_pc), "ok", "receive-only and data do not require a grant");
+    pg.eval("pc.close()");
     pg.host.0.perms.lock().unwrap().insert((ORIGIN.into(), MediaDeviceKind::AudioInput), PermissionScope::Denied);
-    assert_eq!(pg.eval(try_pc), "NotAllowedError", "a remembered block is no grant");
+    assert_eq!(pg.eval(try_pc), "ok", "a microphone block does not prohibit transport");
+    pg.eval(&gum("{audio:true}"));
+    pg.until("r.res !== undefined");
+    assert_eq!(pg.eval("r.res"), "NotAllowedError", "the microphone is still blocked");
+    pg.eval("pc.close()");
     pg.host.0.perms.lock().unwrap().insert((ORIGIN.into(), MediaDeviceKind::VideoInput), PermissionScope::AllowOrigin);
     assert_eq!(pg.eval(try_pc), "ok", "a remembered camera grant opens WebRTC at once");
     assert_eq!(pg.eval("pc.connectionState"), "new");
     assert!(pg.prompts().is_empty(), "and nothing was asked");
+}
+
+#[test]
+fn rtp_capabilities_are_what_media_capabilities_support() {
+    let mut pg = Page::new(MediaDevicePolicy::DenyByDefault, RtcPolicyConfig::for_loopback_tests(), false, "<body></body>");
+    assert_eq!(pg.eval("RTCRtpReceiver.getCapabilities('audio').codecs.map(c => [c.mimeType, c.clockRate, c.channels, c.sdpFmtpLine].join()).join('|')"),
+        "audio/opus,48000,2,minptime=10;useinbandfec=1|audio/PCMU,8000,1,|audio/PCMA,8000,1,|audio/telephone-event,48000,1,|audio/telephone-event,8000,1,");
+    let vp8 = makepad_web_rtc::video::vp8_available();
+    let video = if vp8 { "video/H264,video/rtx,video/VP8" } else { "video/H264,video/rtx" };
+    assert_eq!(pg.eval("[...new Set(RTCRtpSender.getCapabilities('video').codecs.map(c => c.mimeType))].join()"), video);
+    assert_eq!(pg.eval("RTCRtpSender.getCapabilities('audio').headerExtensions.every(x => x.uri.startsWith('urn:'))"), "true");
+    assert_eq!(pg.eval("String(RTCRtpSender.getCapabilities('data'))"), "null");
+    pg.eval(r#"
+        window.seen = [];
+        const size = { width: 800, height: 600, bitrate: 3000, framerate: 24 }, caps = navigator.mediaCapabilities;
+        const types = RTCRtpReceiver.getCapabilities('video').codecs.filter(c => c.sdpFmtpLine).map(c => c.mimeType + '; ' + c.sdpFmtpLine);
+        Promise.all([
+            ...[...types, 'video/VP8', 'video/VP9; profile-level="0"', 'video/webm; codecs="vp9"'].map(contentType => caps.decodingInfo({ type: 'webrtc', video: { contentType, ...size } })),
+            caps.encodingInfo({ type: 'webrtc', audio: { contentType: 'audio/opus' } }),
+        ]).then(all => seen = all.map(r => r.supported));
+    "#);
+    pg.until("seen.length > 0");
+    assert_eq!(pg.eval("seen.join()"), format!("true,true,true,true,{vp8},false,false,true"));
 }
 
 #[test]
@@ -442,6 +483,159 @@ fn js_loopback_peer_connection_and_data_channel() {
     pg.until("r.closed === 1 || b.connectionState !== 'connected'");
 }
 
+/// `connect(a, b)` exchanges descriptions; candidates follow as they are found.
+const PAIR: &str = r#"
+    window.r = {};
+    window.pair = () => {
+        const a = new RTCPeerConnection(), b = new RTCPeerConnection();
+        for (const [from, to] of [[a, b], [b, a]]) {
+            const held = [], add = c => to.remoteDescription ? to.addIceCandidate(c) : held.push(c);
+            from.onicecandidate = e => add(e.candidate);
+            to.addEventListener('signalingstatechange', () => { while (to.remoteDescription && held.length) add(held.shift()); });
+        }
+        return [a, b];
+    };
+    window.connect = async (a, b) => {
+        await a.setLocalDescription(); await b.setRemoteDescription(a.localDescription);
+        await b.setLocalDescription(); await a.setRemoteDescription(b.localDescription);
+    };
+"#;
+
+#[test]
+fn a_channel_of_the_peer_is_open_at_once_and_says_so_next() {
+    let mut pg = Page::new(MediaDevicePolicy::DenyByDefault, RtcPolicyConfig::for_loopback_tests(), false, "<body></body>");
+    pg.eval(PAIR);
+    pg.eval(r#"
+        r.log = [];
+        const [a, b] = pair(); window.keep = [a, b];
+        const kept = a.createDataChannel('kept');
+        kept.binaryType = 'blob'; kept.binaryType = 'nonsense'; r.type = kept.binaryType;
+        a.createDataChannel('shut').onclose = () => r.log.push('a closes');
+        b.ondatachannel = ({ channel: c }) => {
+            r.log.push(`${c.label} is ${c.readyState}`);
+            Promise.resolve().then(() => r.log.push(`${c.label} then`));
+            c.onopen = () => r.log.push(`${c.label} opens`);
+            if (c.label === 'shut') c.close();
+        };
+        connect(a, b).catch(e => r.err = String(e));
+    "#);
+    pg.until("r.err !== undefined || r.log.includes('a closes') && r.log.includes('kept opens')");
+    assert_eq!(pg.eval("r.log.filter(l => l !== 'a closes').join()"), "kept is open,kept then,kept opens,shut is open,shut then");
+    assert_eq!(pg.eval("r.type + r.err"), "blobundefined");
+}
+
+#[test]
+fn descriptions_transceivers_and_restarts_follow_the_engine() {
+    let mut pg = Page::new(MediaDevicePolicy::DenyByDefault, RtcPolicyConfig::for_loopback_tests(), false, "<body></body>");
+    pg.eval(PAIR);
+    pg.eval(r#"
+        (async () => {
+            const [a, b] = pair(); window.keep = [a, b];
+            r.trickle = [a.canTrickleIceCandidates];
+            const t = a.addTransceiver('audio', { streams: [new MediaStream()] });
+            const offer = await a.createOffer({ offerToReceiveVideo: true });
+            r.lines = offer.sdp.match(/^m=\w+|^a=msid:\S{36} /gm).map(l => l.slice(0, 7)).join();
+            r.order = [];
+            a.onsignalingstatechange = () => r.order.push(a.signalingState);
+            await a.setLocalDescription();
+            r.order.push('settled');
+            a.onsignalingstatechange = null;
+            const origin = d => d.sdp.match(/^o=.*/m)[0];
+            r.same = origin(a.pendingLocalDescription) === origin(offer) && a.currentLocalDescription === null;
+            await b.setRemoteDescription(offer);
+            r.trickle.push(b.canTrickleIceCandidates);
+            await b.setLocalDescription({ type: 'pranswer' });
+            r.states = [b.signalingState, b.pendingLocalDescription.type];
+            await b.setLocalDescription();
+            r.states.push(b.signalingState, b.currentLocalDescription.type, String(b.pendingLocalDescription));
+            await a.setRemoteDescription(b.localDescription);
+            t.stop();
+            await connect(a, b);
+            r.stopped = [a.getTransceivers().length, b.getTransceivers().length, t.mid, t.currentDirection, t.receiver.track.readyState].join();
+            const ufrag = () => a.localDescription.sdp.match(/a=ice-ufrag:(\S+)/)[1], before = ufrag();
+            const asked = new Promise(done => a.onnegotiationneeded = done);
+            a.restartIce();
+            await asked;
+            await connect(a, b);
+            r.restarted = ufrag() !== before;
+        })().catch(e => r.err = String(e)).then(() => r.done = true);
+    "#);
+    pg.until("r.done");
+    assert_eq!(pg.eval("String(r.err)"), "undefined");
+    assert_eq!(pg.eval("r.lines"), "m=audio,a=msid:,m=video");
+    assert_eq!(pg.eval("r.trickle.map(String).join()"), "null,true");
+    assert_eq!(pg.eval("r.same"), "true", "the offer created last is the one applied");
+    assert_eq!(pg.eval("r.order.join()"), "have-local-offer,settled", "events come before the promise they belong to");
+    assert_eq!(pg.eval("r.states.join()"), "have-local-pranswer,pranswer,stable,answer,null");
+    assert_eq!(pg.eval("r.stopped"), "1,1,,stopped,ended");
+    assert_eq!(pg.eval("r.restarted"), "true");
+}
+
+#[test]
+fn rtc_arguments_convert_and_errors_say_what_failed() {
+    let mut pg = Page::new(MediaDevicePolicy::DenyByDefault, RtcPolicyConfig::for_loopback_tests(), false, "<body></body>");
+    pg.eval(r#"
+        window.pc = new RTCPeerConnection({ iceServers: [{ urls: 'stun:192.0.2.1' }], iceCandidatePoolSize: 2 });
+        window.thrown = f => { try { f(); return 'none'; } catch (e) { return e.name; } };
+    "#);
+    assert_eq!(pg.eval("JSON.stringify(pc.getConfiguration().iceServers) + pc.getConfiguration().iceCandidatePoolSize"), "[{\"urls\":[\"stun:192.0.2.1\"]}]2");
+    for (code, error) in [
+        ("new MediaStream({ length: 1, get 0() { throw new RangeError() } })", "RangeError"),
+        ("pc.setConfiguration({ iceServers: [{ get urls() { throw new RangeError() } }] })", "RangeError"),
+        ("new RTCPeerConnection({ iceCandidatePoolSize: 256 })", "TypeError"), ("new RTCPeerConnection({ bundlePolicy: 'other' })", "TypeError"),
+        ("new RTCPeerConnection({ iceServers: [{ urls: 'turn:192.0.2.1' }] })", "InvalidAccessError"),
+        ("pc.setConfiguration({ bundlePolicy: 'max-bundle' })", "InvalidModificationError"), ("pc.createDataChannel('c', { maxRetransmits: -1 })", "TypeError"),
+        ("pc.addTransceiver('audio', { sendEncodings: [{ scaleResolutionDownBy: NaN }] })", "TypeError"), ("new RTCIceCandidate({})", "TypeError"),
+        ("new RTCSessionDescription({ type: 'other' })", "TypeError"), ("pc.addTrack({})", "TypeError"),
+        ("pc.addTransceiver('audio').receiver.jitterBufferTarget = 4001", "RangeError"), ("pc.getReceivers()[0].jitterBufferTarget = NaN", "TypeError"),
+        ("pc.getSenders()[0].dtmf.insertDTMF('1')", "InvalidStateError"), ("new RTCDTMFToneChangeEvent('tonechange', 1)", "TypeError"),
+    ] { assert_eq!(pg.eval(&format!("thrown(() => {code})")), error, "{code}"); }
+    assert_eq!(pg.eval("pc.getSenders()[0].dtmf === pc.getSenders()[0].dtmf && new RTCDTMFToneChangeEvent('tonechange', { tone: '7' }).tone"), "7");
+    pg.eval(r#"
+        pc.setRemoteDescription({ type: 'offer', sdp: 'v=0\r\nnonsense\r\n' }).catch(e => {
+            window.kind = [e instanceof RTCError, e.name, e.errorDetail, e.sdpLineNumber, new RTCErrorEvent('error', { error: e }).error === e].join();
+        });
+        pc.createOffer(() => {}, 3).catch(e => window.legacy = e.name);
+        pc.createOffer(o => window.offer = o.type, () => {});
+    "#);
+    pg.until("!!(window.kind && window.offer && window.legacy)");
+    assert_eq!(pg.eval("kind"), "true,OperationError,sdp-syntax-error,2,true");
+    assert_eq!(pg.eval("offer + legacy"), "offerTypeError");
+}
+
+#[test]
+fn descriptions_and_transports_are_the_same_objects_while_they_last() {
+    let mut pg = Page::new(MediaDevicePolicy::DenyByDefault, RtcPolicyConfig::for_loopback_tests(), false, "<body></body>");
+    pg.eval(PAIR);
+    pg.eval(r#"
+        (async () => {
+            const [a, b] = pair(); window.keep = [a, b];
+            const sender = a.addTransceiver('audio').sender, channel = a.createDataChannel('c', { maxRetransmits: 3 });
+            r.before = [sender.transport, a.sctp, channel.id].join();
+            await a.setLocalDescription();
+            const pending = a.pendingLocalDescription;
+            r.same = [pending === a.localDescription];
+            await b.setRemoteDescription(pending);
+            await b.setLocalDescription();
+            b.ondatachannel = e => r.remote = [e.channel.maxRetransmits, e.channel.maxPacketLifeTime, e.channel.id === channel.id].join();
+            await a.setRemoteDescription(b.localDescription);
+            r.same.push(a.currentLocalDescription === a.localDescription, a.pendingLocalDescription === null, a.sctp.transport === sender.transport);
+            const dtls = sender.transport, ice = dtls.iceTransport;
+            await new Promise(done => dtls.onstatechange = () => dtls.state === 'connected' && done());
+            const p = sender.getParameters();
+            r.connected = [ice.role, ice.getSelectedCandidatePair() === ice.getSelectedCandidatePair(), dtls.getRemoteCertificates().length, p.codecs[0].mimeType].join();
+            const report = await a.getStats();
+            r.stats = ['transport', 'local-candidate', 'candidate-pair', 'certificate'].every(t => [...report.values()].some(s => s.type === t));
+        })().catch(e => r.err = String(e)).then(() => r.done = true);
+    "#);
+    pg.until("!!(r.done && (r.remote || r.err))");
+    assert_eq!(pg.eval("String(r.err)"), "undefined");
+    assert_eq!(pg.eval("r.before"), ",,", "nothing is there before a description");
+    assert_eq!(pg.eval("r.same.join()"), "true,true,true,true");
+    assert_eq!(pg.eval("r.connected"), "controlling,true,1,audio/opus");
+    assert_eq!(pg.eval("r.stats + r.remote"), "true3,,true");
+}
+
 #[test]
 fn navigation_tears_down_capture_and_peer_connections() {
     let mut pg = Page::new(MediaDevicePolicy::AllowAllForTests, RtcPolicyConfig::for_loopback_tests(), true, "<body><video id=v autoplay muted></video></body>");
@@ -467,8 +661,28 @@ fn navigation_tears_down_capture_and_peer_connections() {
 
 #[test]
 fn rtc_sender_replace_track_swaps_and_mutes_cleanly() {
+    replace_video_track(false);
+}
+
+#[test]
+fn rtc_vp8_preference_matches_the_platform() {
+    if makepad_web_rtc::video::vp8_available() {
+        replace_video_track(true);
+    } else {
+        let mut pg = Page::new(MediaDevicePolicy::DenyByDefault, RtcPolicyConfig::for_loopback_tests(), false, "<body></body>");
+        assert_eq!(pg.eval(r#"
+            const pc = new RTCPeerConnection();
+            const t = pc.addTransceiver('video');
+            try { t.setCodecPreferences([{mimeType:'video/VP8', clockRate:90000}]); 'accepted' } catch (e) { e.name }
+        "#), "InvalidModificationError");
+        pg.eval("pc.close()");
+    }
+}
+
+fn replace_video_track(vp8: bool) {
     let mut pg = Page::new(MediaDevicePolicy::AllowAllForTests, RtcPolicyConfig::for_loopback_tests(), true,
         "<body><video id=v autoplay muted></video></body>");
+    if vp8 { pg.eval("window.wantVp8 = true"); }
     pg.eval(r#"
         window.r = {};
         window.a = new RTCPeerConnection(); window.b = new RTCPeerConnection();
@@ -489,10 +703,19 @@ fn rtc_sender_replace_track_swaps_and_mutes_cleanly() {
             window.second = other.getVideoTracks()[0]; window.audioTrack = s.getAudioTracks()[0];
             window.tx = a.addTrack(s.getVideoTracks()[0], s);
             a.addTrack(audioTrack, s);
+            if (window.wantVp8) {
+                const transceiver = a.getTransceivers().find(t => t.sender === tx);
+                const vp8 = RTCRtpSender.getCapabilities('video').codecs.find(c => c.mimeType === 'video/VP8');
+                transceiver.setCodecPreferences([vp8]);
+            }
             r.width = tx.track.getSettings().width;
             const offer = await a.createOffer(); await a.setLocalDescription(offer); await b.setRemoteDescription(offer);
             for (const c of queue) await b.addIceCandidate(c);
             const answer = await b.createAnswer(); await b.setLocalDescription(answer); await a.setRemoteDescription(answer);
+            if (window.wantVp8) {
+                r.vp8 = [offer, answer].every(d => d.sdp.includes('VP8/90000') && !d.sdp.includes('H264/90000'))
+                    && tx.getParameters().codecs[0].mimeType === 'video/VP8';
+            }
             for (const c of back) await a.addIceCandidate(c);
             const observe = async () => {
                 const report = await a.getStats();
@@ -504,12 +727,13 @@ fn rtc_sender_replace_track_swaps_and_mutes_cleanly() {
     "#);
     pg.until("v.videoWidth === 160 || r.error !== undefined");
     assert_eq!(pg.eval("String(r.error)"), "undefined");
+    if vp8 { assert_eq!(pg.eval("r.vp8"), "true"); }
     assert!(pg.video_ops().0.iter().any(|&(_, w, h)| (w, h) == (160, 128)), "first camera decoded on the receiver");
     pg.eval(r#"
         (async () => {
             r.result = await tx.replaceTrack(null) === undefined && tx.track === null;
             const stats = async () => {
-                const entries = [...(await tx.getStats()).values()].filter(x => x.type === 'outbound-rtp');
+                const entries = [...(await a.getStats()).values()].filter(x => x.type === 'outbound-rtp');
                 return kind => entries.find(x => x.kind === kind).packetsSent;
             };
             const nextSnapshot = async before => {
@@ -526,7 +750,7 @@ fn rtc_sender_replace_track_swaps_and_mutes_cleanly() {
     "#);
     pg.until("(v.videoWidth === 320 && r.mismatch !== undefined) || r.error !== undefined");
     assert_eq!(pg.eval("String(r.error)"), "undefined");
-    assert_eq!(pg.eval("[r.result, r.quiet, tx.track === second, r.mismatch].join()"), "true,true,true,InvalidModificationError");
+    assert_eq!(pg.eval("[r.result, r.quiet, tx.track === second, r.mismatch].join()"), "true,true,true,TypeError");
     assert!(pg.video_ops().0.iter().any(|&(_, w, h)| (w, h) == (320, 192)), "decoded a frame unique to the replacement camera");
     pg.eval("a.close(); b.close(); tx.replaceTrack(null).catch(e => r.closed = e.name);");
     pg.until("r.closed !== undefined");
@@ -544,18 +768,18 @@ fn rtc_transceiver_direction_setter_updates_sdp_and_fires_negotiationneeded() {
     "#);
     pg.until("r.property === 1 && r.listener === 1");
     assert_eq!(pg.eval("tr.direction = 'recvonly'; tr.direction"), "recvonly");
-    pg.until("r.property === 2 && r.listener === 2");
-    pg.eval("tr.direction = 'recvonly'; pc.createOffer().then(o => r.offer = o.sdp);");
+    pg.eval("pc.createOffer().then(o => r.offer = o.sdp);");
     pg.until("r.offer !== undefined");
     let offer = pg.eval("r.offer");
     assert!(offer.lines().any(|line| line == "a=recvonly"), "unexpected offer SDP: {offer}");
     assert_eq!(pg.eval("try { tr.direction = 'stopped'; 'accepted' } catch (e) { e.name }"), "TypeError");
-    assert_eq!(pg.eval("[r.property, r.listener, tr.direction].join()"), "2,2,recvonly");
+    assert_eq!(pg.eval("[r.property, r.listener, tr.direction].join()"), "1,1,recvonly", "one request stands until it is met");
     pg.eval(r#"
         (async () => {
             window.other = new RTCPeerConnection();
-            const t = other.addTransceiver('video');
+            other.addTransceiver('video');
             await other.setRemoteDescription({type:'offer', sdp:r.offer});
+            const t = other.getTransceivers()[1];
             t.direction = 'sendonly';
             r.answer = (await other.createAnswer()).sdp;
         })();
@@ -619,7 +843,92 @@ fn rtc_get_display_media_opt_in_gate_and_stream() {
     pg.command(gesture());
     pg.until("r.res === 'ok'");
     assert_eq!(pg.eval("s.getAudioTracks().length"), "1");
+    pg.command(PageCommand::RevokeMediaCapture { camera: true, mic: false });
+    assert_eq!(pg.host.cached_permission(ORIGIN, MediaDeviceKind::Display), Some(PermissionScope::Denied));
+    assert_eq!(pg.host.0.live_handles(), 0, "display revocation also ends display audio");
+    pg.command(gesture());
+    pg.until("r.res === 'NotAllowedError'");
+    pg.host.set_origin_permission(ORIGIN, MediaDeviceKind::Display, PermissionScope::AllowOnce);
+    pg.command(gesture());
+    pg.until("r.res === 'ok'");
     pg.command(PageCommand::LoadHtml { base_url: "http://insecure.test/".into(), html: "<body></body>".into() });
     assert_eq!(pg.host.0.live_handles(), 0, "navigation closes both display handles");
     assert_eq!(pg.eval("typeof navigator.mediaDevices"), "undefined");
+}
+
+#[test]
+fn frame_display_uses_its_own_permission_and_revocation_clears_the_ledger() {
+    let host = MockHost::default();
+    let frame = "https://frame.test";
+    let display = MediaDeviceKind::Display;
+    host.set_origin_permission(ORIGIN, display, PermissionScope::Denied);
+    host.set_origin_permission(frame, display, PermissionScope::AllowOnce);
+    let mut engine = makepad_web_rtc::RtcEngine::new(ORIGIN.into(), Default::default(), MediaDevicePolicy::DenyByDefault, Some(Arc::new(host.clone())));
+    engine.privacy_mut().record_grant(frame, display, PermissionScope::AllowOnce);
+    let stream = engine.capture_for(frame).open_display_capture(Default::default(), None, Arc::new(|| {})).unwrap();
+    assert_eq!(stream.tracks().len(), 1);
+    assert!(engine.open_display_capture(Default::default(), None, Arc::new(|| {})).is_err());
+    engine.privacy_mut().revoke_origin(frame, true, false);
+    assert!(!engine.privacy().has_grant(frame, display));
+    assert_eq!(host.0.display_requests.load(Ordering::Relaxed), 1);
+}
+
+#[test]
+fn revoked_prompt_cannot_restore_an_old_grant() {
+    let mut pg = Page::new(MediaDevicePolicy::DenyByDefault, Default::default(), true, "<body></body>");
+    pg.eval(&gum("{audio:true}"));
+    pg.poll();
+    let request_id = pg.prompts()[0].0;
+    pg.command(PageCommand::RevokeMediaCapture { camera: false, mic: true });
+    pg.command(PageCommand::MediaPermissionDecision { request_id, audio: PermissionScope::AllowOrigin, video: PermissionScope::Denied });
+    pg.until("r.res !== undefined");
+    assert_eq!(pg.eval("r.res"), "NotAllowedError");
+    assert_eq!(pg.host.cached_permission(ORIGIN, MediaDeviceKind::AudioInput), Some(PermissionScope::Denied));
+    assert_eq!(pg.host.0.live_handles(), 0);
+}
+
+#[test]
+fn detached_frame_releases_peer_quota_even_with_a_live_wrapper() {
+    let config = RtcPolicyConfig { max_peer_connections: 1, ..RtcPolicyConfig::for_loopback_tests() };
+    let mut pg = Page::new(MediaDevicePolicy::DenyByDefault, config, true,
+        r#"<body><iframe id=f srcdoc="<script>parent.peer = new RTCPeerConnection()</script>"></iframe></body>"#);
+    pg.until("!!window.peer");
+    assert_eq!(pg.eval("peer.signalingState"), "stable");
+    assert_eq!(pg.eval("try { new RTCPeerConnection(); 'made' } catch (e) { e.name }"), "QuotaExceededError");
+    pg.eval("document.getElementById('f').remove()");
+    pg.until("peer.signalingState === 'closed'");
+    assert_eq!(pg.eval("new RTCPeerConnection().signalingState"), "stable");
+}
+
+#[test]
+fn twenty_peers_signal_simulcast_without_capture() {
+    let rtc = RtcPolicyConfig { enable_webrtc: true, webrtc_policy: WebRtcPolicy::PromptPerOrigin, max_peer_connections: 20, ..Default::default() };
+    let mut pg = Page::new(MediaDevicePolicy::DenyByDefault, rtc, true, "<body></body>");
+    pg.eval(r#"
+        window.r = {};
+        window.peers = Array.from({length:20}, () => new RTCPeerConnection());
+        Promise.all(peers.map(async pc => {
+            const v = pc.addTransceiver('video', {sendEncodings:[{rid:'l'}, {rid:'h'}]});
+            const audio = pc.addTransceiver('audio', {direction:'recvonly'});
+            const codecs = RTCRtpSender.getCapabilities('video').codecs;
+            v.setCodecPreferences([codecs.find(c => c.mimeType === 'video/H264')]);
+            const p = v.sender.getParameters();
+            p.encodings[0].maxBitrate = 125000;
+            await v.sender.setParameters(p);
+            pc.createDataChannel('meeting');
+            const desc = await pc.createOffer();
+            return desc.sdp.includes('a=simulcast:send l;h') && desc.sdp.includes('m=application')
+                && desc.sdp.includes(' transport-cc') && desc.sdp.includes('transport-wide-cc')
+                && v.sender.getParameters().encodings[0].maxBitrate === 125000
+                && v.receiver.getSynchronizationSources().length === 0 && v.sender.dtmf === null
+                && !audio.sender.dtmf.canInsertDTMF && pc.sctp === null;
+        })).then(xs => r.count = xs.filter(Boolean).length, e => r.error = String(e));
+    "#);
+    pg.until("r.count !== undefined || !!r.error");
+    assert_eq!(pg.eval("String(r.error)"), "undefined");
+    assert_eq!(pg.eval("r.count"), "20");
+    assert_eq!(pg.eval("try { new RTCPeerConnection(); 'made' } catch (e) { e.name }"), "QuotaExceededError");
+    assert_eq!(pg.eval("peers[0].close(); new RTCPeerConnection().connectionState"), "new");
+    assert!(pg.prompts().is_empty() && pg.host.0.perms.lock().unwrap().is_empty());
+    assert_eq!(pg.host.0.live_handles(), 0);
 }

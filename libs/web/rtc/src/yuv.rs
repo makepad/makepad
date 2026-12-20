@@ -5,7 +5,8 @@ use makepad_web_types::media::{
     FrameLease, FrameRelease, VideoColorSpace, VideoFrameBacking, VideoFrameSurface,
     VideoPixelLayout,
 };
-use std::sync::{Arc, Mutex};
+use makepad_lock_free::Slot;
+use std::sync::Arc;
 
 pub const FRAME_POOL_SLOTS: usize = 4;
 
@@ -56,6 +57,53 @@ pub fn synthetic_nv12(width: u32, height: u32, frame_idx: u32) -> Option<Vec<u8>
     Some(buf)
 }
 
+/// The size a picture is sent at when it is scaled down by `scale`: even, and not too small to encode.
+pub(crate) fn scaled_size(width: u32, height: u32, scale: f64) -> (u32, u32) {
+    let side = |n: u32| ((f64::from(n) / scale.max(1.0)) as u32 & !1).max(16).min(n & !1);
+    (side(width), side(height))
+}
+
+/// Scales tightly packed NV12 down. Each pixel is the mean of those it covers.
+pub(crate) fn shrink_nv12(nv12: &[u8], (w, h): (u32, u32), (to_w, to_h): (u32, u32)) -> Option<Vec<u8>> {
+    let total = nv12_byte_len(to_w, to_h)?;
+    if nv12.len() < nv12_byte_len(w, h)? || to_w > w || to_h > h { return None; }
+    let (w, h, to_w, to_h) = (w as usize, h as usize, to_w as usize, to_h as usize);
+    let mut out = Vec::with_capacity(total);
+    // Luma has one value per pixel, chroma two for every two.
+    for (plane, rows, to_rows, step) in [(&nv12[..w * h], h, to_h, 1), (&nv12[w * h..], h / 2, to_h / 2, 2)] {
+        let (columns, to_columns) = (w / step, to_w / step);
+        let mut sums = vec![0u32; to_w];
+        for y in 0..to_rows {
+            let lines = y * rows / to_rows..((y + 1) * rows / to_rows).max(y * rows / to_rows + 1);
+            sums.fill(0);
+            for line in lines.clone() {
+                let line = &plane[line * w..][..w];
+                for x in 0..to_columns {
+                    let cells = &line[x * columns / to_columns * step..((x + 1) * columns / to_columns) * step];
+                    for cell in cells.chunks_exact(step) {
+                        for (sum, v) in sums[x * step..].iter_mut().zip(cell) { *sum += u32::from(*v); }
+                    }
+                }
+            }
+            for x in 0..to_columns {
+                let n = (((x + 1) * columns / to_columns - x * columns / to_columns) * lines.len()) as u32;
+                out.extend(sums[x * step..][..step].iter().map(|sum| ((sum + n / 2) / n) as u8));
+            }
+        }
+    }
+    Some(out)
+}
+
+// Dimensions have already passed nv12_byte_len. Validate each plane before
+// changing the output. The last row need not include its padding.
+fn plane_rows(data: &[u8], stride: usize, width: usize, height: usize) -> Option<impl Iterator<Item = &[u8]>> {
+    if stride < width {
+        return None;
+    }
+    let end = stride.checked_mul(height - 1)?.checked_add(width)?;
+    Some(data.get(..end)?.chunks(stride).map(move |row| &row[..width]))
+}
+
 /// Packs strided NV12 (separate Y and interleaved UV planes) into tightly packed NV12.
 pub fn pack_nv12_strided(
     y_plane: &[u8],
@@ -68,23 +116,12 @@ pub fn pack_nv12_strided(
 ) -> bool {
     let Some(total) = nv12_byte_len(width, height) else { return false; };
     let (w, h) = (width as usize, height as usize);
-    if y_stride < w || uv_stride < w {
-        return false;
-    }
-    let Some(y_needed) = y_stride.checked_mul(h.saturating_sub(1)).and_then(|v| v.checked_add(w)) else { return false; };
-    let Some(uv_needed) = uv_stride.checked_mul((h / 2).saturating_sub(1)).and_then(|v| v.checked_add(w)) else { return false; };
-    if y_plane.len() < y_needed || uv_plane.len() < uv_needed {
-        return false;
-    }
+    let Some(y) = plane_rows(y_plane, y_stride, w, h) else { return false; };
+    let Some(uv) = plane_rows(uv_plane, uv_stride, w, h / 2) else { return false; };
     out.clear();
     out.reserve(total);
-    for row in 0..h {
-        let start = row * y_stride;
-        out.extend_from_slice(&y_plane[start..start + w]);
-    }
-    for row in 0..(h / 2) {
-        let start = row * uv_stride;
-        out.extend_from_slice(&uv_plane[start..start + w]);
+    for row in y.chain(uv) {
+        out.extend_from_slice(row);
     }
     true
 }
@@ -105,27 +142,18 @@ pub fn i420_to_nv12(
     let Some(total) = nv12_byte_len(width, height) else { return false; };
     let (w, h) = (width as usize, height as usize);
     let (cw, ch) = (w / 2, h / 2);
-    if y_stride < w || u_stride < cw || v_stride < cw {
-        return false;
-    }
-    if y_plane.len() < y_stride * (h - 1) + w
-        || u_plane.len() < u_stride * (ch - 1) + cw
-        || v_plane.len() < v_stride * (ch - 1) + cw
-    {
-        return false;
-    }
+    let Some(y) = plane_rows(y_plane, y_stride, w, h) else { return false; };
+    let Some(u) = plane_rows(u_plane, u_stride, cw, ch) else { return false; };
+    let Some(v) = plane_rows(v_plane, v_stride, cw, ch) else { return false; };
     out.clear();
     out.reserve(total);
-    for row in 0..h {
-        let start = row * y_stride;
-        out.extend_from_slice(&y_plane[start..start + w]);
+    for row in y {
+        out.extend_from_slice(row);
     }
-    for row in 0..ch {
-        let u_row = &u_plane[row * u_stride..row * u_stride + cw];
-        let v_row = &v_plane[row * v_stride..row * v_stride + cw];
-        for i in 0..cw {
-            out.push(u_row[i]);
-            out.push(v_row[i]);
+    for (u_row, v_row) in u.zip(v) {
+        for (&u, &v) in u_row.iter().zip(v_row) {
+            out.push(u);
+            out.push(v);
         }
     }
     true
@@ -141,89 +169,65 @@ pub fn yuy2_to_nv12(
 ) -> bool {
     let Some(total) = nv12_byte_len(width, height) else { return false; };
     let (w, h) = (width as usize, height as usize);
-    let row_bytes = w * 2;
-    if stride < row_bytes || yuy2.len() < stride * (h - 1) + row_bytes {
-        return false;
-    }
+    let Some(mut rows) = plane_rows(yuy2, stride, w * 2, h) else { return false; };
     out.clear();
     out.resize(total, 0);
     let (y_dst, uv_dst) = out.split_at_mut(w * h);
-    for row in 0..h {
-        let src = &yuy2[row * stride..row * stride + row_bytes];
-        let dst = &mut y_dst[row * w..(row + 1) * w];
-        for pair in 0..(w / 2) {
-            dst[pair * 2] = src[pair * 4];
-            dst[pair * 2 + 1] = src[pair * 4 + 2];
-        }
-    }
-    for row in 0..(h / 2) {
-        let r0 = &yuy2[(row * 2) * stride..(row * 2) * stride + row_bytes];
-        let r1 = &yuy2[(row * 2 + 1) * stride..(row * 2 + 1) * stride + row_bytes];
-        let dst = &mut uv_dst[row * w..(row + 1) * w];
-        for pair in 0..(w / 2) {
-            let u = ((u16::from(r0[pair * 4 + 1]) + u16::from(r1[pair * 4 + 1]) + 1) / 2) as u8;
-            let v = ((u16::from(r0[pair * 4 + 3]) + u16::from(r1[pair * 4 + 3]) + 1) / 2) as u8;
-            dst[pair * 2] = u;
-            dst[pair * 2 + 1] = v;
+    // Each two-pixel group has alternating U and V in the odd bytes.
+    for (pair, uv) in y_dst.chunks_exact_mut(w * 2).zip(uv_dst.chunks_exact_mut(w)) {
+        let (Some(top), Some(bottom)) = (rows.next(), rows.next()) else { return false; };
+        let (y0, y1) = pair.split_at_mut(w);
+        for x in 0..w {
+            y0[x] = top[x * 2];
+            y1[x] = bottom[x * 2];
+            let sum = u16::from(top[x * 2 + 1]) + u16::from(bottom[x * 2 + 1]);
+            uv[x] = ((sum + 1) / 2) as u8;
         }
     }
     true
 }
 
 /// Bounded 4-slot reusable byte buffer pool for steady-state zero-alloc NV12 capture & decode.
-#[derive(Default)]
+/// A spare that another thread is just taking or giving back is passed over.
 pub struct FramePool {
-    spares: Mutex<Vec<Vec<u8>>>,
+    /// An empty place holds a buffer without memory.
+    spares: [Slot<Vec<u8>>; FRAME_POOL_SLOTS],
 }
 
 impl FramePool {
     pub fn new() -> Arc<Self> {
-        Arc::new(Self {
-            spares: Mutex::new(Vec::with_capacity(FRAME_POOL_SLOTS)),
-        })
+        Arc::new(Self { spares: std::array::from_fn(|_| Slot::new(Some(Vec::new()))) })
     }
 
     pub fn take(&self, capacity: usize) -> Vec<u8> {
-        let mut guard = self.spares.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(mut buf) = guard.pop() {
-            buf.clear();
-            if buf.capacity() < capacity {
-                buf.reserve(capacity - buf.capacity());
-            }
-            buf
-        } else {
-            Vec::with_capacity(capacity)
-        }
+        let spare = self.spares.iter().find_map(|s| s.with(std::mem::take).filter(|buf| buf.capacity() != 0));
+        let mut buf = spare.unwrap_or_default();
+        buf.reserve(capacity);
+        buf
     }
 
     pub fn recycle(&self, mut buf: Vec<u8>) {
-        if buf.capacity() == 0 {
-            return;
-        }
-        let mut guard = self.spares.lock().unwrap_or_else(|e| e.into_inner());
-        if guard.len() < FRAME_POOL_SLOTS {
-            buf.clear();
-            guard.push(buf);
+        buf.clear();
+        for spare in &self.spares {
+            spare.with(|place| if place.capacity() == 0 { std::mem::swap(place, &mut buf); });
+            if buf.capacity() == 0 { return; }
         }
     }
 
     pub fn spare_count(&self) -> usize {
-        self.spares.lock().unwrap_or_else(|e| e.into_inner()).len()
+        self.spares.iter().filter(|s| s.with(|buf| buf.capacity() != 0) == Some(true)).count()
     }
 }
 
 struct PooledNv12Release {
     pool: Arc<FramePool>,
-    buf: Mutex<Option<Arc<Vec<u8>>>>,
+    buf: Option<Arc<Vec<u8>>>,
 }
 
 impl Drop for PooledNv12Release {
     fn drop(&mut self) {
-        let maybe = self.buf.lock().unwrap_or_else(|e| e.into_inner()).take();
-        if let Some(arc) = maybe {
-            if let Ok(vec) = Arc::try_unwrap(arc) {
-                self.pool.recycle(vec);
-            }
+        if let Some(Ok(buf)) = self.buf.take().map(Arc::try_unwrap) {
+            self.pool.recycle(buf);
         }
     }
 }
@@ -243,7 +247,7 @@ pub fn make_cpu_nv12_surface(
     let lease = pool.map(|p| {
         FrameLease::new(Arc::new(PooledNv12Release {
             pool: p,
-            buf: Mutex::new(Some(Arc::clone(&arc))),
+            buf: Some(Arc::clone(&arc)),
         }))
     });
     VideoFrameSurface {
@@ -252,6 +256,7 @@ pub fn make_cpu_nv12_surface(
         duration_ns: 33_333_333,
         width,
         height,
+        orientation: Default::default(),
         layout: VideoPixelLayout::CpuNv12,
         color: VideoColorSpace::guess(width, height),
         backing: VideoFrameBacking::CpuBytes(arc),
@@ -292,5 +297,38 @@ mod tests {
         assert_eq!(pool.spare_count(), 0);
         drop(surf);
         assert_eq!(pool.spare_count(), 1);
+    }
+
+    #[test]
+    fn padded_planes_need_only_the_visible_bytes_of_the_last_row() {
+        let mut out = Vec::new();
+        let yuy2 = [1, 21, 2, 40, 0, 3, 22, 4, 46, 0, 5, 250, 6, 90, 0, 7, 255, 8, 90];
+        let packed = [1, 2, 3, 4, 5, 6, 7, 8, 22, 43, 253, 90];
+        assert!(yuy2_to_nv12(&yuy2, 5, 2, 4, &mut out));
+        assert_eq!(out, packed);
+        let y = [1, 2, 0, 3, 4, 0, 5, 6, 0, 7, 8];
+        assert!(i420_to_nv12(&y, 3, &[22, 0, 253], 2, &[43, 90], 1, 2, 4, &mut out));
+        assert_eq!(out, packed);
+        assert!(pack_nv12_strided(&y, 3, &[22, 43, 0, 253, 90], 3, 2, 4, &mut out));
+        assert_eq!(out, packed);
+        assert!(!pack_nv12_strided(&y, 3, &[22, 43, 0, 253], 3, 2, 4, &mut out));
+        assert!(!i420_to_nv12(&y, 3, &[22, 253], 2, &[43, 90], 1, 2, 4, &mut out));
+        assert!(!yuy2_to_nv12(&yuy2[..18], 5, 2, 4, &mut out));
+        assert_eq!(out, packed);
+    }
+
+    #[test]
+    fn pictures_shrink_to_the_mean_of_what_each_pixel_covers() {
+        assert_eq!([1.0, 0.5, 2.0, 3.0, 100.0].map(|scale| scaled_size(640, 360, scale)), [(640, 360), (640, 360), (320, 180), (212, 120), (16, 16)]);
+        assert_eq!(scaled_size(8, 9, 2.0), (8, 8), "never larger than it was");
+        // Luma by its column, chroma by its row.
+        let (w, h) = (8usize, 4usize);
+        let mut nv12: Vec<u8> = (0..w * h).map(|i| (i % w * 10) as u8).collect();
+        nv12.extend((0..w * h / 2).map(|i| (i / w * 100 + i % 2) as u8));
+        let half = shrink_nv12(&nv12, (8, 4), (4, 2)).unwrap();
+        assert_eq!(half, [5, 25, 45, 65, 5, 25, 45, 65, 50, 51, 50, 51]);
+        assert_eq!(shrink_nv12(&nv12, (8, 4), (8, 4)).as_ref(), Some(&nv12));
+        assert_eq!(shrink_nv12(&nv12, (8, 4), (6, 4)).unwrap()[..6], [0, 10, 25, 40, 50, 65]);
+        assert!(shrink_nv12(&nv12, (8, 4), (16, 4)).is_none() && shrink_nv12(&nv12[1..], (8, 4), (4, 2)).is_none());
     }
 }

@@ -1,381 +1,33 @@
-//! The stack bytecode the compiler emits and the VM runs.
+//! A compiled function: its register bytecode (`reg_bytecode`), constants
+//! and the metadata the VM and the diagnostics read off the dispatch loop.
 
 use crate::atom::Atom;
-use crate::value::{FuncId, StrId};
+use crate::error::BudgetLimit;
+use crate::reg_bytecode::{ExceptionHandler, RegOp};
+use crate::value::{FuncId, JsValue, StrId};
+use crate::vm::Vm;
 
-/// One instruction of the stack VM. A compact enum (`size_of::<Op>() <= 8`)
-/// rather than packed bytes: compiling, patching jumps and running it under
-/// the Relax JIT all stay simple.
-///
-/// Stack effects are written `[before] -> [after]`, top of stack last.
+/// One declaration of a script or sloppy-`eval` global batch
+/// (`ColdFuncMeta::global_decls`), checked and made together.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Op {
-    InitUpvalue(u16),
-    ImportMeta,
-    /// `import(spec)`; true: `import(spec, options)`, the options on top.
-    /// Bit 0: has options argument; bit 1: deferred phase (`import.defer()`).
-    DynamicImport(u8),
-    // Stack and constants.
-    /// Pushes constant pool entry `n`.
-    PushConst(u32),
-    /// `[str] -> [bigint]`: a long decimal literal, converted under fuel.
-    BigIntFromStr,
-    NewRegExp(u32),
-    PushI32(i32),
-    PushUndefined,
-    PushNull,
-    PushTrue,
-    PushFalse,
-    PushHole,
-    PushThis,
-    PushThisRaw,
-    CheckThis,
-    PushNewTarget,
-    /// Pushes the running function object (a named function expression's own
-    /// name).
-    PushClosure,
-    Pop,
-    Dup,
-    /// `[a b] -> [a b a b]`
-    Dup2,
-    Swap,
-    Nop,
-
-    // Locals, upvalues and globals. Every `Set*` leaves the value on the stack.
-    GetLocal(u16),
-    SetLocal(u16),
-    /// As `GetLocal`, throwing a ReferenceError inside the temporal dead zone.
-    GetLocalCheckTdz(u16),
-    SetLocalCheckTdz(u16),
-    GetUpvalue(u16),
-    GetUpvalueRaw(u16),
-    SetUpvalue(u16),
-    /// Closes every open upvalue at local slot `n` or above.
-    CloseUpvalue(u16),
-    GetGlobal(Atom),
-    SetGlobal(Atom),
-    GetGlobalIC(u16),
-    SetGlobalIC(u16),
-    /// `[] -> [bool]`: checks whether a strict-mode global assignment target is
-    /// currently resolvable, before the right-hand side executes.
-    ResolveGlobal(Atom),
-    /// `[bool value] -> [value]`: writes a pre-resolved strict global target,
-    /// throwing `ReferenceError` if the target was unresolvable before RHS.
-    SetGlobalResolved(Atom),
-    DeleteGlobal(Atom),
-    TypeofGlobal(Atom),
-    /// Declares a script-level `let`/`const`/`class` binding, uninitialised.
-    DeclareGlobal(Atom, bool),
-    /// Declares a script-level `var`: a property of the global object.
-    DeclareGlobalVar(Atom, bool),
+pub enum GlobalDecl {
+    /// A script-level `let`/`const`/`class` binding, uninitialised.
+    Lexical { name: Atom, is_const: bool },
+    /// A script-level `var` (or function): a property of the global object.
+    Var { name: Atom, function: bool },
+    /// The `var` of a sloppy `eval`: a configurable global property.
+    EvalVar { name: Atom, function: bool },
     /// Annex B.3.3.2: the script-level `var` of a block function. Declares
     /// nothing when a global lexical binding already has the name.
-    DeclareGlobalAnnexB(Atom),
-    /// `[v] -> [v]`: the Annex B copy of a block function to that `var`.
-    StoreAnnexBGlobal(Atom),
-    /// Initialises a binding made by `DeclareGlobal`.
-    InitGlobal(Atom),
-    /// Pushes the `arguments` object of the running call.
-    BuildArguments(bool),
-
-    // Objects and arrays.
-    NewObject,
-    SetPrototype,
-    /// `[v0 .. vn-1] -> [array]`; a hole value makes a sparse slot.
-    NewArray(u32),
-    /// `[obj] -> [value]`
-    GetProp(Atom),
-    /// `[obj] -> [value]` (inline-cached)
-    GetPropIC(u16),
-    /// `[obj] -> [callee obj]` (inline-cached method load)
-    GetMethodIC(u16),
-    /// `[obj value] -> [value]`
-    SetProp(Atom),
-    /// `[obj value] -> [value]` (inline-cached)
-    SetPropIC(u16),
-    DeleteProp(Atom),
-    /// `[obj key] -> [value]`
-    GetElem,
-    /// `[obj key value] -> [value]`
-    SetElem,
-    DeleteElem,
-    /// `[obj value] -> [obj]`: an own data property with the given flags.
-    DefineProp(Atom, u8),
-    /// `[obj value] -> [obj]` (inline-cached own data property definition).
-    DefinePropIC(u16, u8),
-    /// `[obj fn] -> [obj]`
-    DefineGetter(Atom),
-    DefineSetter(Atom),
-    /// `[target fn] -> [target]`: a class member; kind 0 method, 1 getter,
-    /// 2 setter. Not enumerable, and `fn`'s home object becomes `target`.
-    DefineMethod(Atom, u8),
-    /// `[] -> [value]`: a property of the home object's prototype, read with
-    /// the running `this`.
-    GetSuperProp(Atom),
-    /// `[superclass? ctor] -> [ctor prototype]`
-    MakeClass(Atom, bool),
-    /// `[target_val decorator name init_arr] -> [new_target_val]`
-    ApplyDecorator(u8),
-    /// `[this init_arr] -> []`: calls each initializer function with `this`.
-    RunDecorInitializers,
-
-    // Operators.
-    Add,
-    Sub,
-    Mul,
-    Div,
-    Rem,
-    Pow,
-    Neg,
-    /// Unary plus: `ToNumber`.
-    Pos,
-    Inc,
-    Dec,
-    BitNot,
-    /// `ToNumeric` of the top of the stack: the old value of a postfix
-    /// `x++`, which may be a BigInt.
-    ToNumeric,
-    Not,
-    BitAnd,
-    BitOr,
-    BitXor,
-    Shl,
-    Shr,
-    UShr,
-    Eq,
-    StrictEq,
-    Neq,
-    StrictNeq,
-    Lt,
-    Le,
-    Gt,
-    Ge,
-    Typeof,
-    Instanceof,
-    In,
-
-    // Control flow and exceptions. Conditional jumps pop their operand.
-    Jump(u32),
-    JumpIfFalse(u32),
-    JumpIfNullish(u32),
-    JumpIfNotNullish(u32),
-    JumpIfTrue(u32),
-    /// Enters a protected region whose handler starts at the given pc; the
-    /// handler finds the thrown value on the stack.
-    PushCatch(u32),
-    PushFinally(u32),
-    PopTry,
-    Throw,
-    ThrowInvalidLhs,
-    /// Throws the TypeError of an assignment to a constant.
-    ThrowConstAssign(Atom),
-
-    // Calls and closures.
-    MakeClosure(FuncId),
-    /// `[callee this a0 .. an-1] -> [result]`
-    Call(u16),
-    TailCall(u16),
-    /// `[callee <unused> a0 .. an-1] -> [object]`
-    Construct(u16),
-    /// `[a0 .. an-1] -> [this]`: calls the parent constructor and binds `this`.
-    NewPrivateKey(Atom),
-    DefinePrivate,
-    DefinePrivateAccessor(u8),
-    GetPrivate,
-    SetPrivate,
-    HasPrivate,
-    DefineField(bool),
-    SetHome,
-    AttachFieldInit,
-    GetSuperCtor,
-    BindThisLocal(u16),
-    BindThisUpvalue(u16),
-    InitInstanceFields,
-    SuperCall(u16),
-    /// `SuperCall` with the running call's own arguments (an implicit derived
-    /// constructor).
-    SuperCallForward,
-    Return,
-    /// `[object] -> [keys]`: the enumerable string keys `for-in` visits.
-    ForInInit,
-    DirectEval(u16, u16),
-    DirectEvalSpread(u16),
-    TailDirectEval(u16, u16),
-    TailDirectEvalSpread(u16),
-    InitEvalEnv(u16),
-    DeclareEvalVar(Atom),
-    StoreAnnexBEvalVar(Atom),
-    DeclareEvalGlobalVar(Atom, bool),
-    GetDynamic(u16),
-    SetDynamic(u16),
-    TypeofDynamic(u16),
-    DeleteDynamic(u16),
-    IteratorRest,
-    CheckDefined,
-    PushKey(Atom),
-    JumpIfNotUndefined(u32),
-    RestArgs(u16),
-    CallSpread,
-    TailCallSpread,
-    SuperCallSpread,
-    ConstructSpread,
-    CopyDataProps(u16),
-    ArrayPush,
-    ArrayPushHole,
-    ArraySpread,
-    TaggedTemplate(u32),
-    ToString,
-    ToPropertyKey,
-    DefineComputedProp(u8),
-    DefineComputedMethod(u8),
-    /// `[] -> [proto|null]`: evaluates `GetSuperBase()` before `ToPropertyKey`.
-    GetSuperBase,
-    /// `[this key base] -> [value]` (or `[this key' base value]` when `keep`).
-    GetSuperElem(bool),
-    SetSuperProp(Atom),
-    /// `[this key base value] -> [value]`
-    SetSuperElem,
-    DeleteSuper,
-    SuspendStart,
-    Yield,
-    YieldDelegate,
-    Await,
-    GetAsyncIterator,
-    CheckIteratorObject,
-    MissingDelegateThrow,
-    GetIterator,
-    IteratorNext,
-    IteratorClose(bool),
-    /// `[keys index] -> [key]`, or jumps to the given pc when done.
-    ForInNext(u32),
-    /// `[obj key] -> [obj key']`: `ToPropertyKey(key)` once, after checking
-    /// that `obj` is not null or undefined (`o[k] += v`, `o[k]++`).
-    ToElemKey,
-    /// `[value] -> [object]`: `ToObject` (the object of a `with` statement).
-    ToObject,
-    /// `[] -> [callee this]`: a call of a name that may resolve on a `with`
-    /// object, which is then the call's `this`.
-    GetDynamicCall(u16),
-    /// `[] -> [env|undefined]`: resolves a name once against the `with`
-    /// objects and `eval` variable environments in scope; `undefined` when
-    /// none of them binds it, which leaves the static binding.
-    ResolveWith(u16),
-    /// `[env] -> [env value]`
-    GetResolved(u16),
-    /// `[env value] -> [value]`
-    SetResolved(u16),
-
-    // `using`: the operand is the local slot of the resource list.
-    /// Makes an empty resource list.
-    UsingInit(u16),
-    /// Records the value on top of the stack as a resource (`true`: of an
-    /// `await using`); the value stays.
-    UsingAdd(u16, bool),
-    /// Disposes the last resource and pushes its result and a tag: 0 when
-    /// none was left, 1 to go on, 2 to await the result first.
-    DisposeNext(u16),
-    /// Pops what a disposal threw into the pending completion held in the
-    /// two slots (kind, value).
-    DisposeMerge(u16, u16),
-
-    /// Fuel and garbage collection safepoint: on every loop back-edge and in
-    /// every function prologue.
-    CheckFuel,
-
-    // Superinstructions (Slice 4): fused hot bytecode sequences (`size_of::<Op>() <= 8`).
-    /// `[v] -> []`: `SetLocal(s); Pop`
-    SetLocalPop(u16),
-    /// `[] -> []`: `local[s] = ToNumeric(local[s]) + 1` (in-place, stack untouched)
-    IncLocal(u16),
-    /// `[] -> []`: `local[s] = ToNumeric(local[s]) - 1` (in-place, stack untouched)
-    DecLocal(u16),
-    /// `[] -> [local[a] local[b]]`: `GetLocal(a); GetLocal(b)`
-    GetLocal2(u16, u16),
-    /// `[a] -> [a + k]`: `PushI32(k); Add`
-    AddI32(i32),
-    /// `[a] -> [a - k]`: `PushI32(k); Sub`
-    SubI32(i32),
-    /// `[a] -> [a + local[s]]`: `GetLocal(s); Add`
-    AddLocal(u16),
-    /// `[a] -> [a - local[s]]`: `GetLocal(s); Sub`
-    SubLocal(u16),
-    /// `[old_lhs rhs] -> []`: `local[s] = old_lhs + rhs` (`Add; SetLocal(s); Pop`)
-    AddLocalPop(u16),
-    /// `[] -> [local[s].prop]`: `GetLocal(s); GetPropIC(ic)`
-    GetLocalPropIC(u16, u16),
-    /// `[] -> [local[arr][local[idx]]]`: `GetLocal(arr); GetLocal(idx); GetElem`
-    GetLocalElem(u16, u16),
-    /// `[a b] -> []`: `Lt; JumpIfFalse(target)`
-    LtJumpIfFalse(u32),
-    /// `[a b] -> []`: `Le; JumpIfFalse(target)`
-    LeJumpIfFalse(u32),
-    /// `[a b] -> []`: `Gt; JumpIfFalse(target)`
-    GtJumpIfFalse(u32),
-    /// `[a b] -> []`: `Ge; JumpIfFalse(target)`
-    GeJumpIfFalse(u32),
-    /// `[a b] -> []`: `StrictEq; JumpIfFalse(target)`
-    StrictEqJumpIfFalse(u32),
-    /// `[a b] -> []`: `StrictNeq; JumpIfFalse(target)`
-    StrictNeqJumpIfFalse(u32),
-    /// Backward loop jump with inline fuel decrement & GC safepoint check.
-    JumpBack(u32),
+    AnnexB { name: Atom },
 }
 
-impl Op {
-    /// Property or binding name that must survive with the bytecode.
-    pub const fn atom(self) -> Option<Atom> {
+impl GlobalDecl {
+    pub fn name(self) -> Atom {
         match self {
-            Self::NewPrivateKey(a) | Self::PushKey(a) | Self::SetSuperProp(a) | Self::DeclareEvalVar(a) | Self::StoreAnnexBEvalVar(a) | Self::DeclareEvalGlobalVar(a, _) | Self::GetGlobal(a) | Self::SetGlobal(a) | Self::ResolveGlobal(a) | Self::SetGlobalResolved(a) | Self::DeleteGlobal(a) | Self::TypeofGlobal(a)
-            | Self::DeclareGlobal(a, _) | Self::DeclareGlobalVar(a, _) | Self::DeclareGlobalAnnexB(a) | Self::StoreAnnexBGlobal(a) | Self::InitGlobal(a) | Self::GetProp(a)
-            | Self::SetProp(a) | Self::DeleteProp(a) | Self::DefineProp(a, _) | Self::DefineGetter(a)
-            | Self::DefineSetter(a) | Self::DefineMethod(a, _) | Self::GetSuperProp(a) | Self::MakeClass(a, _)
-            | Self::ThrowConstAssign(a) => Some(a),
-            Self::InitUpvalue(_) | Self::ImportMeta | Self::DynamicImport(_) | Self::CheckDefined | Self::IteratorRest | Self::JumpIfNotUndefined(_) | Self::RestArgs(_) | Self::CallSpread | Self::ConstructSpread | Self::SuperCallSpread | Self::CopyDataProps(_)
-            | Self::ArrayPush | Self::ArrayPushHole | Self::ArraySpread | Self::TaggedTemplate(_) | Self::ToString | Self::ToPropertyKey | Self::DefineComputedProp(_) | Self::DefineComputedMethod(_) | Self::GetSuperBase | Self::GetSuperElem(_)
-            | Self::SetSuperElem | Self::DeleteSuper | Self::DirectEval(_, _) | Self::DirectEvalSpread(_) | Self::InitEvalEnv(_) | Self::GetDynamic(_)
-            | Self::SetDynamic(_) | Self::TypeofDynamic(_) | Self::DeleteDynamic(_) | Self::NewRegExp(_) | Self::PushConst(_) | Self::BigIntFromStr | Self::PushI32(_) | Self::PushUndefined | Self::PushNull | Self::PushTrue
-            | Self::PushFalse | Self::PushHole | Self::PushThis | Self::PushThisRaw | Self::CheckThis
-            | Self::PushNewTarget | Self::PushClosure | Self::Pop | Self::Dup | Self::Dup2 | Self::Swap
-            | Self::Nop | Self::GetLocal(_) | Self::SetLocal(_) | Self::GetLocalCheckTdz(_)
-            | Self::SetLocalCheckTdz(_) | Self::GetUpvalue(_) | Self::GetUpvalueRaw(_) | Self::SetUpvalue(_)
-            | Self::CloseUpvalue(_) | Self::BuildArguments(_) | Self::NewObject | Self::SetPrototype
-            | Self::NewArray(_) | Self::GetElem | Self::SetElem | Self::DeleteElem | Self::Add | Self::Sub
-            | Self::Mul | Self::Div | Self::Rem | Self::Pow | Self::Neg | Self::Pos | Self::ToNumeric | Self::Inc | Self::Dec
-            | Self::BitNot | Self::Not | Self::BitAnd | Self::BitOr | Self::BitXor | Self::Shl | Self::Shr
-            | Self::UShr | Self::Eq | Self::StrictEq | Self::Neq | Self::StrictNeq | Self::Lt | Self::Le
-            | Self::Gt | Self::Ge | Self::Typeof | Self::Instanceof | Self::In | Self::Jump(_)
-            | Self::JumpIfNullish(_) | Self::JumpIfNotNullish(_) | Self::JumpIfFalse(_) | Self::JumpIfTrue(_) | Self::PushCatch(_) | Self::PushFinally(_)
-            | Self::PopTry | Self::Throw | Self::ThrowInvalidLhs | Self::MakeClosure(_) | Self::Call(_) | Self::Construct(_)
-            | Self::DefinePrivate | Self::DefinePrivateAccessor(_) | Self::GetPrivate | Self::SetPrivate | Self::HasPrivate | Self::DefineField(_) | Self::SetHome | Self::AttachFieldInit | Self::GetSuperCtor | Self::BindThisLocal(_) | Self::BindThisUpvalue(_) | Self::InitInstanceFields | Self::SuperCall(_) | Self::SuperCallForward | Self::Return | Self::ForInInit | Self::ForInNext(_)
-            | Self::CheckFuel | Self::SuspendStart | Self::Yield | Self::YieldDelegate | Self::Await | Self::GetAsyncIterator | Self::CheckIteratorObject | Self::MissingDelegateThrow | Self::GetIterator | Self::IteratorNext | Self::IteratorClose(_)
-            | Self::ToElemKey | Self::ToObject | Self::GetDynamicCall(_) | Self::ResolveWith(_) | Self::GetResolved(_)
-            | Self::SetResolved(_) | Self::UsingInit(_) | Self::UsingAdd(..) | Self::DisposeNext(_)
-            | Self::DisposeMerge(..)
-            | Self::ApplyDecorator(_)
-            | Self::RunDecorInitializers
-            | Self::TailCall(_) | Self::TailCallSpread | Self::TailDirectEval(_, _) | Self::TailDirectEvalSpread(_)
-            | Self::GetPropIC(_) | Self::SetPropIC(_) | Self::GetMethodIC(_)
-            | Self::GetGlobalIC(_) | Self::SetGlobalIC(_) | Self::DefinePropIC(_, _)
-            | Self::SetLocalPop(_) | Self::IncLocal(_) | Self::DecLocal(_)
-            | Self::GetLocal2(_, _) | Self::AddI32(_) | Self::SubI32(_)
-            | Self::AddLocal(_) | Self::SubLocal(_) | Self::AddLocalPop(_)
-            | Self::GetLocalPropIC(_, _) | Self::GetLocalElem(_, _)
-            | Self::LtJumpIfFalse(_) | Self::LeJumpIfFalse(_)
-            | Self::GtJumpIfFalse(_) | Self::GeJumpIfFalse(_)
-            | Self::StrictEqJumpIfFalse(_) | Self::StrictNeqJumpIfFalse(_)
-            | Self::JumpBack(_) => None,
+            GlobalDecl::Lexical { name, .. } | GlobalDecl::Var { name, .. } | GlobalDecl::EvalVar { name, .. } | GlobalDecl::AnnexB { name } => name,
         }
     }
-}
-
-const _: () = assert!(std::mem::size_of::<Op>() <= 8);
-
-#[derive(Clone, Debug)]
-pub enum ConstEntry {
-    RegExp(std::rc::Rc<crate::regexp::CompiledRegExp>),
-    Num(f64),
-    Str(StrId),
-    BigInt(crate::value::BigIntId),
 }
 
 /// A function's source text: bytes `start..end` of a string shared by every
@@ -448,7 +100,7 @@ pub struct DynamicEnv {
     pub is_with: bool,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DirectEvalSite {
     pub module_id: Option<crate::module::ModuleId>,
     pub class_initializer: bool,
@@ -476,16 +128,55 @@ pub struct DynamicVar {
     pub fallback: VarFallback,
 }
 
+/// Collects and deduplicates all non-predefined, non-index `Atom`s referenced by
+/// a compiled function so GC marks `FunctionBytecode` without scanning `ops`.
+pub(crate) fn collect_gc_atoms<'a>(
+    name: Atom,
+    cold_atoms: &[Atom],
+    ic_atoms: &[Atom],
+    global_decls: impl Iterator<Item = &'a GlobalDecl>,
+    eval_sites: &[DirectEvalSite],
+    dynamic_vars: &[DynamicVar],
+) -> Box<[Atom]> {
+    let mut atoms = Vec::new();
+    let mut push = |a: Atom| {
+        if a.as_index().is_none() && !crate::atom::AtomTable::is_predefined(a) {
+            atoms.push(a);
+        }
+    };
+    push(name);
+    for &a in cold_atoms.iter().chain(ic_atoms) {
+        push(a);
+    }
+    for decl in global_decls {
+        push(decl.name());
+    }
+    for site in eval_sites {
+        for b in &site.bindings {
+            push(b.name);
+        }
+    }
+    for var in dynamic_vars {
+        push(var.name);
+    }
+    atoms.sort_unstable_by_key(|a| a.0);
+    atoms.dedup();
+    atoms.into_boxed_slice()
+}
+
 /// A compiled function. Hot fields live inline (`<= 128` bytes); what only
 /// cold paths read sits behind `cold`, absent when all of it is empty.
 pub struct FunctionBytecode {
-    pub ops: Box<[Op]>,
-    /// Property/global names indexed by `*IC(u16)` instructions.
+    /// Packed register instructions, checked by `reg_bytecode::verify_reg_bytecode`.
+    pub ops: Box<[RegOp]>,
+    /// Property/global names indexed by the `*IC` instructions.
     pub ic_atoms: Box<[Atom]>,
     /// Precomputed deduplicated dynamic atoms referenced by this function
     /// (excluding predefined & inline-index atoms), for O(unique atoms) GC marking.
     pub gc_atoms: Box<[Atom]>,
-    pub consts: Box<[ConstEntry]>,
+    /// `LoadConst`, `AddK` and `BitAndK` operands: numbers, strings and
+    /// BigInts. The last `const_regs` are the constant registers' values.
+    pub consts: Box<[JsValue]>,
     pub upvalue_descs: Box<[UpvalueDesc]>,
     /// Functions this one instantiates with `MakeClosure`.
     pub children: Box<[FuncId]>,
@@ -496,10 +187,18 @@ pub struct FunctionBytecode {
     pub source_name: StrId,
     pub formal_length: u16,
     pub param_count: u16,
-    pub local_count: u16,
+    /// Registers of a frame: parameters, locals and temporaries, then the
+    /// constant registers, then the operands.
+    pub frame_size: u16,
+    /// The first of the constant registers: loaded when a frame is set up and
+    /// never written, they are constants an instruction reads as operands.
+    pub const_base: u16,
+    pub const_regs: u8,
     pub kind: FuncKind,
     /// `FN_*` bits.
     pub flags: u8,
+    /// `CALL_*` bits; 0 in a stub whose body is not compiled yet.
+    pub call: u8,
 }
 
 const _: () = assert!(std::mem::size_of::<FunctionBytecode>() <= 128);
@@ -513,6 +212,27 @@ pub const FN_ARROW: u8 = 1 << 3;
 pub const FN_USES_ARGUMENTS: u8 = 1 << 4;
 /// A script compiled by direct or indirect `eval`.
 pub const FN_EVAL: u8 = 1 << 5;
+/// Function writes to or captures a formal parameter slot.
+pub const FN_MUTATES_PARAM: u8 = 1 << 6;
+/// The body is a straight-line return a caller can finish without a frame
+/// (`jit::Leaf`).
+pub const FN_LEAF: u8 = 1 << 7;
+
+/// A call runs in a frame pushed over its operands: no generator, async
+/// function or class constructor.
+pub const CALL_INLINE: u8 = 1 << 0;
+/// `new` does too, for an ordinary constructor.
+pub const CALL_CONSTRUCTS: u8 = 1 << 1;
+/// Its frame keeps the arguments, for the `f.arguments` of a sloppy function or a `ForwardCall`.
+pub const CALL_KEEPS_ARGS: u8 = 1 << 2;
+/// Its frame takes the receiver as it is: the function is strict or an arrow.
+pub const CALL_RAW_THIS: u8 = 1 << 3;
+/// Its frame always saves the arguments, as the registers of the parameters can differ from them.
+pub const CALL_SAVES_ARGS: u8 = 1 << 4;
+/// No local captured by a child is subsequently accessed or shared.
+pub(crate) const CALL_PRIVATE_CAPTURES: u8 = 1 << 5;
+/// A closure made before compilation can still own unboxed locals.
+pub(crate) const CALL_CHECK_CAPTURES: u8 = 1 << 6;
 
 /// In a `ColdFuncMeta::callee_spans` end: the span indexes `callee_pool`
 /// rather than the source text `callee_src`.
@@ -522,23 +242,52 @@ pub const CALLEE_IN_POOL: u32 = 1 << 31;
 /// line table, call-site names for errors, and the rarer `RareFuncMeta`.
 #[derive(Default)]
 pub struct ColdFuncMeta {
-    /// What `Function.prototype.toString` returns.
+    /// The span for deferred compilation or `Function.prototype.toString`.
     pub source: Option<FnSourceRef>,
     pub line_table: Box<[(u32, u32)]>,
     /// `(pc, start, end)` of the callee text of each named call instruction,
-    /// ascending by its index in `ops`: what a "not a function" error names.
+    /// ascending by pc (the instruction's last word): what a "not a function"
+    /// error names.
     /// Bytes of `callee_src`, or of `callee_pool` when `end` has
     /// `CALLEE_IN_POOL`.
     pub callee_spans: Box<[(u32, u32, u32)]>,
+    pub(crate) execution: Option<Box<ExecutionMeta>>,
     /// The source text the callee spans index: the callee as written.
     pub callee_src: Option<StrId>,
-    /// Callee names that differ from their source text (`'a'.f` names
-    /// `"a".f`), back to back.
+    /// Rendered callee names for functions without a shared source span.
     pub callee_pool: Box<str>,
     pub module_id: Option<crate::module::ModuleId>,
+    /// The static exception table, innermost region first.
+    pub handlers: Box<[ExceptionHandler]>,
+    /// Names the cold instructions index: globals, uncached properties,
+    /// private names, `super` keys and eval declarations.
+    pub cold_atoms: Box<[Atom]>,
+    /// Compiled patterns `NewRegExp` instantiates.
+    pub regexps: Box<[std::rc::Rc<crate::regexp::CompiledRegExp>]>,
+    /// The batches `DeclareGlobals` makes.
+    pub global_decls: Box<[Box<[GlobalDecl]>]>,
     pub rare: Option<Box<RareFuncMeta>>,
     /// A stub's deferred body (`lazy.rs`); `None` once compiled.
     pub lazy: Option<Box<crate::lazy::LazyBody>>,
+    /// What an `FN_LEAF` body does.
+    pub(crate) leaf: Option<crate::jit::Leaf>,
+}
+
+/// Interpreter plans derived once before publishing the bytecode.
+#[derive(Default)]
+pub(crate) struct ExecutionMeta {
+    argument_aliases: u64,
+    /// Resume PCs where a call's result temporary is immediately dropped.
+    discarded_calls: Box<[u64]>,
+    dense_loops: Box<[crate::vm::DenseLoop]>,
+}
+
+impl ExecutionMeta {
+    pub(crate) fn for_body(ops: &[crate::reg_bytecode::RegOp], discarded: Vec<u64>) -> Option<Box<Self>> {
+        let dense_loops = crate::vm::DenseLoop::recognize(ops);
+        if dense_loops.is_empty() && discarded.is_empty() { return None; }
+        Some(Box::new(Self { argument_aliases: 0, discarded_calls: discarded.into(), dense_loops }))
+    }
 }
 
 /// Metadata few functions have: templates, eval, `with`, mapped
@@ -548,6 +297,9 @@ pub struct RareFuncMeta {
     pub this_slot: Option<u16>,
     pub template_sites: Box<[(Vec<Option<StrId>>, Vec<StrId>)]>,
     pub eval_sites: Box<[DirectEvalSite]>,
+    /// `(pc, site)` of each direct `eval` call instruction, ascending by pc
+    /// (the instruction's last word).
+    pub eval_pcs: Box<[(u32, u16)]>,
     pub dynamic_vars: Box<[DynamicVar]>,
     /// Parameter indices a sloppy mapped `arguments` object aliases.
     pub mapped_params: Box<[u16]>,
@@ -575,6 +327,7 @@ impl RareFuncMeta {
             + size_of_val(&*self.template_sites)
             + self.template_sites.iter().map(|(c, r)| size_of_val(&c[..]) + size_of_val(&r[..])).sum::<usize>()
             + size_of_val(&*self.eval_sites)
+            + size_of_val(&*self.eval_pcs)
             + self.eval_sites.iter().map(|e| size_of_val(&e.bindings[..]) + size_of_val(&e.envs[..])).sum::<usize>()
             + size_of_val(&*self.dynamic_vars)
             + self.dynamic_vars.iter().map(|v| size_of_val(&v.envs[..])).sum::<usize>()
@@ -591,7 +344,12 @@ impl ColdFuncMeta {
         let empty = self.source.is_none()
             && self.line_table.is_empty()
             && self.callee_spans.is_empty()
+            && self.execution.is_none()
             && self.module_id.is_none()
+            && self.handlers.is_empty()
+            && self.cold_atoms.is_empty()
+            && self.regexps.is_empty()
+            && self.global_decls.is_empty()
             && self.rare.is_none()
             && self.lazy.is_none();
         (!empty).then(|| Box::new(self))
@@ -599,6 +357,16 @@ impl ColdFuncMeta {
 }
 
 impl FunctionBytecode {
+    /// The compiler dropped the result in an unaliased temporary. A
+    /// caller still checks its argument window and any open captures.
+    #[inline]
+    pub(crate) fn drops_result(&self, pc: usize, slot: usize) -> bool {
+        slot >= usize::from(self.const_base) + usize::from(self.const_regs)
+            && slot >= usize::from(self.param_count)
+            && self.execution().and_then(|meta| meta.discarded_calls.get(pc / 64))
+                .is_some_and(|word| word & (1 << (pc % 64)) != 0)
+    }
+
     #[inline]
     pub fn is_generator(&self) -> bool {
         self.flags & FN_GENERATOR != 0
@@ -620,8 +388,71 @@ impl FunctionBytecode {
         self.flags & FN_USES_ARGUMENTS != 0
     }
     #[inline]
+    pub fn mutates_param(&self) -> bool {
+        self.flags & FN_MUTATES_PARAM != 0
+    }
+    #[inline]
     pub fn is_eval(&self) -> bool {
         self.flags & FN_EVAL != 0
+    }
+    /// Whether `Call` and `new` can enter the function by pushing its frame.
+    #[inline]
+    pub fn calls_inline(&self) -> bool {
+        self.call & CALL_INLINE != 0
+    }
+    #[inline]
+    pub fn constructs_inline(&self) -> bool {
+        self.call & CALL_CONSTRUCTS != 0
+    }
+    /// Whether a frame of the function keeps its arguments without an `arguments` object.
+    #[inline]
+    pub fn keeps_args(&self) -> bool {
+        self.call & CALL_KEEPS_ARGS != 0
+    }
+    /// Whether a caller can finish the body without a frame.
+    #[inline(always)]
+    pub(crate) fn is_leaf(&self) -> bool {
+        self.flags & FN_LEAF != 0
+    }
+
+    /// The body as a caller can finish it without a frame.
+    #[inline]
+    pub(crate) fn leaf(&self) -> Option<crate::jit::Leaf> {
+        if self.flags & FN_LEAF == 0 {
+            return None;
+        }
+        self.cold.as_deref()?.leaf
+    }
+
+    /// How a call enters this compiled code: `call`, and the `leaf`.
+    pub(crate) fn note_entry(&mut self) {
+        let plain = !self.is_async() && !self.is_generator();
+        let sloppy = plain && !self.strict() && self.kind == FuncKind::Normal && !self.is_arrow();
+        if plain && !matches!(self.kind, FuncKind::ClassConstructor | FuncKind::DerivedConstructor) {
+            self.call |= CALL_INLINE;
+        }
+        if plain && self.kind == FuncKind::Normal && !self.is_arrow() {
+            self.call |= CALL_CONSTRUCTS;
+        }
+        if sloppy {
+            self.call |= CALL_KEEPS_ARGS;
+        }
+        if self.strict() || self.is_arrow() {
+            self.call |= CALL_RAW_THIS;
+        }
+        if self.uses_arguments() || self.keeps_args() && self.mutates_param() {
+            self.call |= CALL_SAVES_ARGS;
+        }
+        if self.is_arrow() && self.upvalue_descs.len() > crate::object_data::INLINE_CAPTURES {
+            self.call |= CALL_CHECK_CAPTURES;
+        }
+        if let Some(mask) = self.argument_aliases() {
+            self.cold.get_or_insert_default().execution.get_or_insert_default().argument_aliases = mask;
+        }
+        if let Some(leaf) = crate::jit::Leaf::recognize(self) {
+            self.flags |= FN_LEAF;
+            self.cold.get_or_insert_default().leaf = Some(leaf);
+        }
     }
 
     #[inline]
@@ -637,6 +468,13 @@ impl FunctionBytecode {
 
     /// What `Function.prototype.toString` returns.
     pub fn source(&self) -> Option<FnSourceRef> {
+        if self.lazy().is_some_and(|body| body.pre.parse.flags & crate::lazy::LP_HIDDEN_SOURCE != 0) {
+            return None;
+        }
+        self.compilation_source()
+    }
+
+    pub(crate) fn compilation_source(&self) -> Option<FnSourceRef> {
         self.cold.as_deref()?.source
     }
     pub fn module_id(&self) -> Option<crate::module::ModuleId> {
@@ -649,6 +487,76 @@ impl FunctionBytecode {
     pub fn callee_src(&self) -> Option<StrId> {
         self.cold.as_deref()?.callee_src
     }
+    fn execution(&self) -> Option<&ExecutionMeta> {
+        self.cold.as_deref()?.execution.as_deref()
+    }
+
+    #[inline]
+    pub(crate) fn dense_loops(&self) -> &[crate::vm::DenseLoop] {
+        self.execution().map_or(&[], |meta| &meta.dense_loops)
+    }
+
+    /// The entry builds `arguments` and can copy it to locals before the first
+    /// branch. Reject any other use of those locals, including use as a key.
+    /// A mapped parameter must still agree with its saved argument. Closures,
+    /// handlers and frame replacement would require tracking more continuations.
+    pub fn argument_aliases(&self) -> Option<u64> {
+        use crate::reg_bytecode::{register_effects, register_span as span, sites, Insn, Opcode::*, MAX_TRACKED_REGS};
+        if !self.uses_arguments() || usize::from(self.frame_size) > MAX_TRACKED_REGS
+            || !self.calls_inline() || !self.eval_sites().is_empty() || !self.dynamic_vars().is_empty()
+            || !self.strict_ranges().is_empty()
+        {
+            return None;
+        }
+        let mut instructions = sites(&self.ops);
+        let Insn { op: BuildArguments, a, b: unmapped, .. } = instructions.next()?.insn else { return None };
+        let local = |r| r >= u32::from(self.param_count) && r < u32::from(self.const_base);
+        if !local(a) || !self.children.is_empty() || !self.handlers().is_empty() || unmapped == 0 && self.mutates_param() {
+            return None;
+        }
+        let mut aliases = span(a, 1);
+        let mut touched = aliases;
+        let mut straight = true;
+        for site in instructions {
+            let Insn { op, a, c, .. } = site.insn;
+            if matches!(op, BuildArguments | TailCall | ForInNext) || site.target() == Some(0) {
+                return None;
+            }
+            straight &= site.target().is_none() && !op.is_terminator();
+            let (reads, writes) = register_effects(&site.insn)?;
+            if writes & aliases != 0 { return None; }
+            if reads & aliases != 0 {
+                match op {
+                    Mov if straight && local(a) && touched & writes == 0 => aliases |= writes,
+                    GetPropIC => {
+                        let key = *self.ic_atoms.get(c as usize)?;
+                        if key != Atom::LENGTH && key.as_index().is_none() { return None; }
+                    }
+                    GetElem if aliases & span(c, 1) == 0 => {}
+                    _ => return None,
+                }
+            }
+            touched |= reads | writes;
+        }
+        Some(aliases)
+    }
+
+    /// Alias mask recognized by interpreter resume and materialization.
+    #[inline]
+    pub fn deferred_arguments(&self) -> u64 {
+        self.execution().map_or(0, |meta| meta.argument_aliases)
+    }
+
+    /// The compiler's discarded-result bitset, by pc (`drops_result`).
+    pub(crate) fn discarded_calls(&self) -> &[u64] {
+        self.execution().map_or(&[], |meta| &meta.discarded_calls)
+    }
+
+    #[inline]
+    pub(crate) fn argument_register(&self, reg: usize) -> bool {
+        reg < u64::BITS as usize && self.deferred_arguments() >> reg & 1 != 0
+    }
+
     pub fn this_slot(&self) -> Option<u16> {
         self.rare()?.this_slot
     }
@@ -657,6 +565,29 @@ impl FunctionBytecode {
     }
     pub fn eval_sites(&self) -> &[DirectEvalSite] {
         self.rare().map_or(&[], |r| &r.eval_sites)
+    }
+    /// The direct `eval` site of the call instruction ending at `pc`.
+    pub fn eval_site_at(&self, pc: usize) -> Option<&DirectEvalSite> {
+        let rare = self.rare()?;
+        let i = rare.eval_pcs.binary_search_by_key(&(pc as u32), |e| e.0).ok()?;
+        rare.eval_sites.get(rare.eval_pcs[i].1 as usize)
+    }
+    pub fn handlers(&self) -> &[ExceptionHandler] {
+        self.cold.as_deref().map_or(&[], |c| &c.handlers)
+    }
+    pub fn cold_atoms(&self) -> &[Atom] {
+        self.cold.as_deref().map_or(&[], |c| &c.cold_atoms)
+    }
+    /// Cold atom `i` (an operand of a cold instruction).
+    #[inline]
+    pub fn cold_atom(&self, i: u32) -> Atom {
+        self.cold_atoms()[i as usize]
+    }
+    pub fn regexps(&self) -> &[std::rc::Rc<crate::regexp::CompiledRegExp>] {
+        self.cold.as_deref().map_or(&[], |c| &c.regexps)
+    }
+    pub fn global_decls(&self) -> &[Box<[GlobalDecl]>] {
+        self.cold.as_deref().map_or(&[], |c| &c.global_decls)
     }
     pub fn dynamic_vars(&self) -> &[DynamicVar] {
         self.rare().map_or(&[], |r| &r.dynamic_vars)
@@ -679,7 +610,16 @@ impl FunctionBytecode {
             std::mem::size_of::<ColdFuncMeta>()
                 + size_of_val(&*c.line_table)
                 + size_of_val(&*c.callee_spans)
+                + c.execution.as_deref().map_or(0, |meta| {
+                    size_of_val(meta) + size_of_val(&*meta.discarded_calls)
+                        + meta.dense_loops.iter().map(crate::vm::DenseLoop::bytes).sum::<usize>()
+                })
                 + c.callee_pool.len()
+                + size_of_val(&*c.handlers)
+                + size_of_val(&*c.cold_atoms)
+                + size_of_val(&*c.regexps)
+                + size_of_val(&*c.global_decls)
+                + c.global_decls.iter().map(|b| size_of_val(&**b)).sum::<usize>()
                 + c.rare.as_deref().map_or(0, RareFuncMeta::bytes)
                 + c.lazy.as_deref().map_or(0, crate::lazy::LazyBody::bytes)
         })
@@ -697,15 +637,52 @@ impl FunctionBytecode {
         line
     }
 
-    /// The source form of the callee of the call instruction at `pc`.
+    /// The source slice of the callee at `pc`, or its pre-rendered name for
+    /// functions without shared source.
     pub fn callee_at<'a>(&'a self, pc: usize, heap: &'a crate::gc::GcHeap) -> Option<&'a str> {
         let cold = self.cold.as_deref()?;
         let i = cold.callee_spans.binary_search_by_key(&(pc as u32), |e| e.0).ok()?;
         let (_, start, end) = cold.callee_spans[i];
-        if end & CALLEE_IN_POOL != 0 {
-            cold.callee_pool.get(start as usize..(end & !CALLEE_IN_POOL) as usize)
+        if let Some(src) = cold.callee_src {
+            heap.str(src).get(start as usize..end as usize)
         } else {
-            heap.str(cold.callee_src?).get(start as usize..end as usize)
+            cold.callee_pool.get(start as usize..(end & !CALLEE_IN_POOL) as usize)
+        }
+    }
+
+    /// Sets the constant registers of a new frame, whose registers `frame` is.
+    #[inline]
+    pub(crate) fn load_const_regs(&self, frame: &mut [JsValue]) {
+        let n = self.const_regs as usize;
+        let at = self.const_base as usize;
+        frame[at..at + n].copy_from_slice(&self.consts[self.consts.len() - n..]);
+    }
+
+    /// The value register `r` holds in every frame, if it is a constant one.
+    pub fn const_reg(&self, r: u32) -> Option<JsValue> {
+        let n = self.const_regs as usize;
+        let i = (r as usize).checked_sub(self.const_base as usize)?;
+        (i < n).then(|| self.consts[self.consts.len() - n + i])
+    }
+
+    /// What `reg_bytecode::verify_reg_bytecode` and the disassembler read.
+    pub fn reg_code(&self) -> crate::reg_bytecode::RegCode<'_> {
+        crate::reg_bytecode::RegCode {
+            ops: &self.ops,
+            handlers: self.handlers(),
+            frame_size: self.frame_size,
+            param_count: self.param_count,
+            tables: crate::reg_bytecode::TableLens {
+                consts: self.consts.len(),
+                ic_atoms: self.ic_atoms.len(),
+                cold_atoms: self.cold_atoms().len(),
+                upvalues: self.upvalue_descs.len(),
+                children: self.children.len(),
+                regexps: self.regexps().len(),
+                templates: self.template_sites().len(),
+                dynamic_vars: self.dynamic_vars().len(),
+                global_decls: self.global_decls().len(),
+            },
         }
     }
 
@@ -720,19 +697,206 @@ pub struct JsBudget {
     /// Safepoints (loop back-edges and calls) one entry from the host may
     /// pass before it is aborted with `JsException::BudgetExceeded`.
     pub ops_remaining: u64,
+    /// Longest one entry from the host may run, polled with the abort flag
+    /// (every few thousand safepoints); `None` puts no limit on time.
+    pub max_run_time: Option<std::time::Duration>,
     pub max_call_depth: usize,
     pub max_heap_bytes: usize,
+    /// Native Rust stack bytes allowed per JS host entry before reporting a stack overflow.
+    pub max_native_stack_bytes: usize,
     /// Instruction and backtracking budget per RegExp execution.
     pub max_regex_steps: u64,
+    /// Exposes `SharedArrayBuffer` on globals when true. Standalone JS / Test262
+    /// runtimes keep this enabled by default; browser documents gate it on
+    /// `crossOriginIsolated` (COOP `same-origin` + COEP).
+    pub enable_shared_array_buffer: bool,
 }
+
+/// Default JS heap limit per runtime: 2 GiB on 64-bit targets (matching modern
+/// desktop browsers for large SPAs/WebGL/media apps), 256 MiB on 32-bit targets.
+#[cfg(target_pointer_width = "64")]
+pub const DEFAULT_MAX_HEAP_BYTES: usize = 2 << 30;
+#[cfg(not(target_pointer_width = "64"))]
+pub const DEFAULT_MAX_HEAP_BYTES: usize = 256 << 20;
 
 impl Default for JsBudget {
     fn default() -> Self {
         JsBudget {
             ops_remaining: 50_000_000,
+            max_run_time: None,
             max_call_depth: 512,
-            max_heap_bytes: 256 * 1024 * 1024,
+            max_heap_bytes: DEFAULT_MAX_HEAP_BYTES,
+            max_native_stack_bytes: crate::vm::MAX_NATIVE_STACK_BYTES,
             max_regex_steps: 2_000_000,
+            enable_shared_array_buffer: true,
         }
+    }
+}
+
+/// Execution policy and the state of the current or most recent host entry.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ExecutionState {
+    pub fuel_limit: u64,
+    pub fuel_remaining: u64,
+    pub max_run_time: Option<std::time::Duration>,
+    pub deadline: Option<std::time::Instant>,
+    /// The host flag can be set before the next safepoint observes it.
+    pub interrupt_requested: bool,
+    /// Which execution limit stopped the entry. Heap failures are separate.
+    pub interrupt_reason: Option<BudgetLimit>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct JsMemoryUsage {
+    /// Bytes charged to the heap, including JIT storage. Garbage remains
+    /// charged until collected.
+    pub live_bytes: usize,
+    /// Charged bytes plus unused capacity of the GC slot arenas.
+    pub reserved_bytes: usize,
+    /// Highest `live_bytes` sampled on this VM. Transient allocations
+    /// reclaimed between snapshots are invisible.
+    pub peak_bytes: usize,
+    pub max_heap_bytes: usize,
+    /// Includes the primary realm and detached realms still held by script.
+    pub realm_count: usize,
+    pub realm_limit: usize,
+}
+
+/// Read-only access to the VM's current counters and policy.
+#[derive(Clone, Copy)]
+pub struct VmBudget<'a>(&'a Vm);
+
+impl<'a> From<&'a Vm> for VmBudget<'a> {
+    fn from(vm: &'a Vm) -> Self { Self(vm) }
+}
+
+impl Vm {
+    pub fn vm_budget(&self) -> VmBudget<'_> { self.into() }
+}
+
+impl crate::JsRuntime {
+    pub fn vm_budget(&self) -> VmBudget<'_> { self.vm.vm_budget() }
+}
+
+impl VmBudget<'_> {
+    pub fn execution_state(&self) -> ExecutionState {
+        let vm = self.0;
+        ExecutionState {
+            fuel_limit: vm.budget.ops_remaining,
+            fuel_remaining: vm.fuel,
+            max_run_time: vm.budget.max_run_time,
+            deadline: vm.run_deadline,
+            interrupt_requested: vm.wait_cancel.as_ref().is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Relaxed)),
+            interrupt_reason: vm.budget_limit.filter(|&limit| limit != BudgetLimit::Heap),
+        }
+    }
+
+    /// O(1). Occupied slots already contribute to the heap charge.
+    pub fn memory_usage(&self) -> JsMemoryUsage {
+        fn vacant<T>(arena: &crate::paged_arena::PagedArena<T>) -> usize {
+            (arena.resident_slots() - arena.live_count()) * std::mem::size_of::<Option<T>>()
+        }
+        fn spare<T>(slots: &Vec<T>, live: usize) -> usize {
+            (slots.capacity() - live) * std::mem::size_of::<T>()
+        }
+
+        let vm = self.0;
+        let heap = &vm.heap;
+        let live_bytes = heap.total_allocated_bytes();
+        let functions = heap.funcs.len() - heap.free_funcs.len();
+        let reserved_bytes = live_bytes
+            .saturating_add(vacant(&heap.objects))
+            .saturating_add(vacant(&heap.strings))
+            .saturating_add(vacant(&heap.ropes))
+            .saturating_add(vacant(&heap.arrays))
+            .saturating_add(vacant(&heap.closures))
+            .saturating_add(spare(&heap.bigints, heap.bigints.len() - heap.free_bigints.len()))
+            .saturating_add(spare(&heap.upvalues, heap.upvalues.len() - heap.free_upvalues.len()))
+            .saturating_add(spare(&heap.accessors, heap.accessors.len() - heap.free_accessors.len()))
+            .saturating_add(spare(&heap.funcs, functions))
+            .saturating_add(spare(&heap.ic_tables, functions));
+        let peak_bytes = vm.realm_slots.peak_heap_bytes.get().max(live_bytes);
+        vm.realm_slots.peak_heap_bytes.set(peak_bytes);
+        JsMemoryUsage {
+            live_bytes, reserved_bytes, peak_bytes,
+            max_heap_bytes: vm.budget.max_heap_bytes,
+            realm_count: vm.realm_count(),
+            realm_limit: vm.realm_limit(),
+        }
+    }
+}
+
+#[cfg(test)]
+mod budget_tests {
+    use super::*;
+    use crate::{JsException, JsRuntime};
+    use std::sync::{atomic::AtomicBool, Arc};
+    use std::time::Duration;
+
+    #[test]
+    fn memory_samples_follow_allocation_and_collection_without_spending_fuel() {
+        let mut rt = JsRuntime::new();
+        rt.collect_garbage(None);
+        let entry = rt.vm_budget().execution_state();
+        let base = rt.vm_budget().memory_usage();
+        assert_eq!(base.realm_count, 1);
+        assert_eq!(base.max_heap_bytes, rt.budget().max_heap_bytes);
+        assert!(base.reserved_bytes >= rt.heap_stats().paged_bytes);
+
+        let bytes = 64 * 1024;
+        rt.vm.new_array_buffer(vec![0; bytes]);
+        let held = rt.vm_budget().memory_usage();
+        assert_eq!(held.live_bytes, rt.heap_stats().allocated_bytes);
+        assert!(held.live_bytes >= base.live_bytes + bytes);
+        assert!(held.reserved_bytes >= base.reserved_bytes + bytes);
+        assert_eq!(held.peak_bytes, held.live_bytes);
+
+        rt.collect_garbage(None);
+        let swept = rt.vm_budget().memory_usage();
+        assert!(swept.live_bytes <= held.live_bytes - bytes);
+        assert_eq!(swept.peak_bytes, held.live_bytes);
+        assert_eq!(rt.vm_budget().execution_state(), entry);
+
+        rt.vm.set_realm_limit(Some(2));
+        let (realm, _) = rt.vm.create_realm_id();
+        let full = rt.vm_budget().memory_usage();
+        assert_eq!((full.realm_count, full.realm_limit), (2, 2));
+        assert!(rt.drop_realm(realm));
+        assert_eq!(rt.vm_budget().memory_usage().realm_count, 2);
+        rt.collect_garbage(None);
+        assert_eq!(rt.vm_budget().memory_usage().realm_count, 1);
+    }
+
+    #[test]
+    fn fuel_deadline_and_host_stop_are_distinct_from_heap_failure() {
+        let mut rt = JsRuntime::with_budget(JsBudget {
+            ops_remaining: crate::vm::SAFEPOINT_POLL_MASK + 1, max_run_time: Some(Duration::ZERO), ..JsBudget::default()
+        });
+        let before = rt.vm_budget().memory_usage();
+        rt.vm.charge_fuel(17).unwrap();
+        let state = rt.vm_budget().execution_state();
+        assert_eq!(state.fuel_remaining, state.fuel_limit - 17);
+        assert_eq!(rt.vm.charge_fuel(state.fuel_limit), Err(JsException::BudgetExceeded));
+        assert_eq!(rt.vm_budget().execution_state().interrupt_reason, Some(BudgetLimit::Operations));
+        assert_eq!(rt.vm_budget().memory_usage(), before);
+
+        let poll = |rt: &mut JsRuntime| rt.with_context(None, |cx| cx.safepoint());
+        assert_eq!(poll(&mut rt), Err(JsException::BudgetExceeded));
+        let timed = rt.vm_budget().execution_state();
+        assert_eq!(timed.max_run_time, Some(Duration::ZERO));
+        assert!(timed.deadline.is_some());
+        assert_eq!(timed.interrupt_reason, Some(BudgetLimit::RunTime));
+        rt.set_budget(JsBudget { max_run_time: None, ..rt.budget() });
+        rt.set_abort_flag(Some(Arc::new(AtomicBool::new(true))));
+        assert!(rt.vm_budget().execution_state().interrupt_requested);
+        assert_eq!(poll(&mut rt), Err(JsException::BudgetExceeded));
+        let stopped = rt.vm_budget().execution_state();
+        assert_eq!(stopped.deadline, None);
+        assert_eq!(stopped.interrupt_reason, Some(BudgetLimit::Stopped));
+
+        rt.set_abort_flag(None);
+        assert_eq!(rt.vm.check_alloc(usize::MAX), Err(JsException::BudgetExceeded));
+        assert_eq!(rt.last_budget_limit(), Some(BudgetLimit::Heap));
+        assert_eq!(rt.vm_budget().execution_state().interrupt_reason, None);
     }
 }

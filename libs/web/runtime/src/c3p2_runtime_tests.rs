@@ -24,12 +24,20 @@ fn c3p2_frame_background_modifiers() {
 
 #[test]
 fn c3p2_top_layer_popover_and_modal_cascade() {
-    let mut page = load("<!doctype html><div id=p popover></div><dialog id=d></dialog>", &[]);
+    let mut page = load("<!doctype html><style>body{margin:0;height:400px} #d::backdrop{background:rgb(0 0 0/.3)}</style>\
+        <div id=p popover>menu</div><dialog id=d style='width:200px;height:100px;padding:0;border:0'><h1>Hi</h1></dialog>", &[]);
     settle(&mut page);
-    assert_eq!(js(&mut page, "function props(e){let s=getComputedStyle(e);return [s.position,s.overlay].join(',')} p.showPopover(); props(p)"), "fixed,auto");
-    assert_eq!(js(&mut page, "p.hidePopover(); props(p)"), "static,none");
-    assert_eq!(js(&mut page, "d.showModal(); props(d)"), "fixed,auto");
-    assert_eq!(js(&mut page, "d.close(); props(d)"), "static,none");
+    // HTML §15.3.14: a closed popover is not rendered, and an open one is fixed in the top layer.
+    assert_eq!(js(&mut page, "function props(e){let s=getComputedStyle(e);return [s.position,s.overlay,s.display].join(',')} props(p)"), "fixed,none,none");
+    assert_eq!(js(&mut page, "p.showPopover(); props(p)"), "fixed,auto,block");
+    assert_eq!(js(&mut page, "p.hidePopover(); props(p)+','+p.getBoundingClientRect().height"), "fixed,none,none,0");
+    // HTML §15.3.3: a modal dialog is centred in the viewport above a backdrop that covers it.
+    assert_eq!(js(&mut page, "d.showModal(); props(d)"), "fixed,auto,block");
+    assert_eq!(js(&mut page, "let r=d.getBoundingClientRect(); [r.width,r.height,r.left*2+r.width==innerWidth,r.top*2+r.height==innerHeight].join(',')"),
+        "200,100,true,true");
+    assert_eq!(js(&mut page, "getComputedStyle(d,'::backdrop').backgroundColor"), "rgba(0, 0, 0, 0.3)");
+    assert_eq!(js(&mut page, "document.elementFromPoint(2,2)===d && document.elementFromPoint(innerWidth/2,innerHeight/2).tagName"), "H1");
+    assert_eq!(js(&mut page, "d.close(); props(d)+','+(document.elementFromPoint(2,2)===d)"), "absolute,none,none,false");
 }
 
 #[test]

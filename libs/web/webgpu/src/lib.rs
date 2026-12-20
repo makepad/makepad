@@ -7,9 +7,14 @@ mod adapter_device;
 mod bind_groups;
 mod buffer;
 mod canvas_context;
+mod device_events;
+mod draw_inputs;
 pub mod constants;
 mod encoders_queue;
+mod format_caps;
 mod helpers;
+mod layout_compat;
+mod limit_checks;
 mod limits;
 mod parse;
 mod passes;
@@ -26,10 +31,13 @@ use makepad_js::error::JsResult;
 use makepad_js::object::SlotValue;
 use makepad_js::vm::Vm;
 use makepad_js::{
-    Atom, GcTracer, HostClassDef, HostClassId, JsContext, JsException, JsValue, NativeCallback,
+    Atom, GcTracer, HostClassId, JsContext, JsException, JsValue, NativeCallback,
     ObjId, PropFlags,
 };
-use makepad_web_types::{GpuBackend, GpuCanvasSurface, GpuError, ReadbackTarget, SanitizedAdapterInfo};
+use makepad_web_types::{
+    GpuBackend, GpuCanvasSurface, GpuColorAttachment, GpuCommand, GpuError, GpuLoadOp, GpuRenderTarget, GpuStoreOp,
+    ReadbackTarget, SanitizedAdapterInfo,
+};
 
 pub use adapter_device::{destroy_origin_devices, poll_devices};
 pub use canvas_context::create_canvas_context;
@@ -44,6 +52,50 @@ use passes::{ComputePassState, RenderPassState};
 use pipelines_bind::{ComputePipelineState, RenderPipelineState};
 use render_bundle::{RenderBundleEncoderState, RenderBundleState};
 use resources::{QuerySetState, SamplerState, ShaderModuleState, TextureState, TextureViewState};
+
+impl HostClass {
+    pub(crate) fn receiver(self, cx: &mut JsContext<'_>, value: JsValue) -> JsResult<u64> {
+        with_state(cx, |vm, state| state.receiver_id(vm, value, self))
+    }
+
+    pub(crate) fn required_descriptor(
+        self,
+        cx: &mut JsContext<'_>,
+        this: JsValue,
+        args: &[JsValue],
+        missing: &str,
+    ) -> JsResult<(u64, JsValue)> {
+        let id = self.receiver(cx, this)?;
+        let desc = helpers::arg(args, 0);
+        if desc.is_nullish() {
+            return Err(cx.vm.type_error(missing));
+        }
+        Ok((id, desc))
+    }
+
+    /// An invalid descriptor still creates an object. Keep its references and
+    /// register its validity before reporting the error to the device.
+    pub(crate) fn create_validated(
+        self, cx: &mut JsContext<'_>, device: u64, refs: Vec<JsValue>, error: Option<String>,
+        register: impl FnOnce(&mut WebGpuHostState, u64, bool),
+    ) -> JsResult<JsValue> {
+        let value = with_state(cx, |vm, state| {
+            let (id, obj) = state.fresh_host(vm, self, refs);
+            register(state, id, error.is_none());
+            Ok(JsValue::from_obj(obj))
+        })?;
+        creation_result(cx, device, value, error.map(GpuError::Validation))
+    }
+}
+
+fn creation_result(cx: &mut JsContext<'_>, device: u64, value: JsValue, error: Option<GpuError>) -> JsResult<JsValue> {
+    if let Some(error) = error {
+        // Reporting an uncaptured error may call into JS.
+        cx.root(value);
+        adapter_device::record_gpu_error(cx, device, error)?;
+    }
+    Ok(value)
+}
 
 /// Decoded RGBA8 image returned by [`ExternalImageProvider`] for `GPUQueue.copyExternalImageToTexture`.
 #[derive(Clone, Debug)]
@@ -110,116 +162,98 @@ impl GpuErrorKind {
             _ => None,
         }
     }
-}
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[repr(usize)]
-pub(crate) enum HostClass {
-    Gpu = 0,
-    GpuAdapter,
-    GpuAdapterInfo,
-    GpuSupportedFeatures,
-    GpuSupportedLimits,
-    GpuDevice,
-    GpuDeviceLostInfo,
-    GpuQueue,
-    GpuCanvasContext,
-    GpuBuffer,
-    GpuTexture,
-    GpuTextureView,
-    GpuSampler,
-    GpuShaderModule,
-    GpuCompilationInfo,
-    GpuCompilationMessage,
-    GpuQuerySet,
-    GpuBindGroupLayout,
-    GpuBindGroup,
-    GpuPipelineLayout,
-    GpuRenderPipeline,
-    GpuComputePipeline,
-    GpuCommandEncoder,
-    GpuRenderPassEncoder,
-    GpuComputePassEncoder,
-    GpuRenderBundleEncoder,
-    GpuRenderBundle,
-    GpuCommandBuffer,
-    GpuError,
-    GpuValidationError,
-    GpuOutOfMemoryError,
-    GpuInternalError,
-    GpuPipelineError,
-    GpuUncapturedErrorEvent,
-}
-
-impl HostClass {
-    pub(crate) const COUNT: usize = 34;
-    pub(crate) const ALL: [(HostClass, &'static str, Option<HostClass>); Self::COUNT] = [
-        (Self::Gpu, "GPU", None),
-        (Self::GpuAdapter, "GPUAdapter", None),
-        (Self::GpuAdapterInfo, "GPUAdapterInfo", None),
-        (Self::GpuSupportedFeatures, "GPUSupportedFeatures", None),
-        (Self::GpuSupportedLimits, "GPUSupportedLimits", None),
-        (Self::GpuDevice, "GPUDevice", None),
-        (Self::GpuDeviceLostInfo, "GPUDeviceLostInfo", None),
-        (Self::GpuQueue, "GPUQueue", None),
-        (Self::GpuCanvasContext, "GPUCanvasContext", None),
-        (Self::GpuBuffer, "GPUBuffer", None),
-        (Self::GpuTexture, "GPUTexture", None),
-        (Self::GpuTextureView, "GPUTextureView", None),
-        (Self::GpuSampler, "GPUSampler", None),
-        (Self::GpuShaderModule, "GPUShaderModule", None),
-        (Self::GpuCompilationInfo, "GPUCompilationInfo", None),
-        (Self::GpuCompilationMessage, "GPUCompilationMessage", None),
-        (Self::GpuQuerySet, "GPUQuerySet", None),
-        (Self::GpuBindGroupLayout, "GPUBindGroupLayout", None),
-        (Self::GpuBindGroup, "GPUBindGroup", None),
-        (Self::GpuPipelineLayout, "GPUPipelineLayout", None),
-        (Self::GpuRenderPipeline, "GPURenderPipeline", None),
-        (Self::GpuComputePipeline, "GPUComputePipeline", None),
-        (Self::GpuCommandEncoder, "GPUCommandEncoder", None),
-        (Self::GpuRenderPassEncoder, "GPURenderPassEncoder", None),
-        (Self::GpuComputePassEncoder, "GPUComputePassEncoder", None),
-        (Self::GpuRenderBundleEncoder, "GPURenderBundleEncoder", None),
-        (Self::GpuRenderBundle, "GPURenderBundle", None),
-        (Self::GpuCommandBuffer, "GPUCommandBuffer", None),
-        (Self::GpuError, "GPUError", None),
-        (Self::GpuValidationError, "GPUValidationError", Some(Self::GpuError)),
-        (Self::GpuOutOfMemoryError, "GPUOutOfMemoryError", Some(Self::GpuError)),
-        (Self::GpuInternalError, "GPUInternalError", Some(Self::GpuError)),
-        (Self::GpuPipelineError, "GPUPipelineError", None),
-        (Self::GpuUncapturedErrorEvent, "GPUUncapturedErrorEvent", None),
-    ];
-}
-
-#[derive(Clone, Copy)]
-pub(crate) struct WebGpuIntrinsics {
-    pub promise_with_resolvers: ObjId,
-    pub promise_resolve: ObjId,
-    pub promise_then: ObjId,
-    pub set_add: ObjId,
-    pub set_has: ObjId,
-    pub set_keys: ObjId,
-    pub set_values: ObjId,
-    pub set_entries: ObjId,
-    pub set_for_each: ObjId,
-    pub set_size_get: ObjId,
-}
-
-impl Default for WebGpuIntrinsics {
-    fn default() -> Self {
-        Self {
-            promise_with_resolvers: ObjId::NONE,
-            promise_resolve: ObjId::NONE,
-            promise_then: ObjId::NONE,
-            set_add: ObjId::NONE,
-            set_has: ObjId::NONE,
-            set_keys: ObjId::NONE,
-            set_values: ObjId::NONE,
-            set_entries: ObjId::NONE,
-            set_for_each: ObjId::NONE,
-            set_size_get: ObjId::NONE,
+    fn class(self) -> HostClass {
+        match self {
+            Self::Validation => HostClass::GpuValidationError,
+            Self::OutOfMemory => HostClass::GpuOutOfMemoryError,
+            Self::Internal => HostClass::GpuInternalError,
         }
     }
+}
+
+// Class discriminants index the constructor, prototype and receiver tables.
+macro_rules! host_classes {
+    ($($class:ident => $name:literal $(: $parent:ident)?,)*) => {
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        #[repr(usize)]
+        pub(crate) enum HostClass {
+            $($class,)*
+        }
+
+        impl HostClass {
+            const ALL: &'static [(Self, &'static str, Option<Self>)] = &[
+                $((Self::$class, $name, host_classes!(@parent $($parent)?)),)*
+            ];
+            const COUNT: usize = Self::ALL.len();
+
+            fn name(self) -> &'static str {
+                Self::ALL[self as usize].1
+            }
+        }
+    };
+    (@parent $parent:ident) => { Some(Self::$parent) };
+    (@parent) => { None };
+}
+
+host_classes! {
+    Gpu => "GPU",
+    GpuAdapter => "GPUAdapter",
+    GpuAdapterInfo => "GPUAdapterInfo",
+    GpuSupportedFeatures => "GPUSupportedFeatures",
+    WgslLanguageFeatures => "WGSLLanguageFeatures",
+    GpuSupportedLimits => "GPUSupportedLimits",
+    GpuDevice => "GPUDevice",
+    GpuDeviceLostInfo => "GPUDeviceLostInfo",
+    GpuQueue => "GPUQueue",
+    GpuCanvasContext => "GPUCanvasContext",
+    GpuBuffer => "GPUBuffer",
+    GpuTexture => "GPUTexture",
+    GpuTextureView => "GPUTextureView",
+    GpuExternalTexture => "GPUExternalTexture",
+    GpuSampler => "GPUSampler",
+    GpuShaderModule => "GPUShaderModule",
+    GpuCompilationInfo => "GPUCompilationInfo",
+    GpuCompilationMessage => "GPUCompilationMessage",
+    GpuQuerySet => "GPUQuerySet",
+    GpuBindGroupLayout => "GPUBindGroupLayout",
+    GpuBindGroup => "GPUBindGroup",
+    GpuPipelineLayout => "GPUPipelineLayout",
+    GpuRenderPipeline => "GPURenderPipeline",
+    GpuComputePipeline => "GPUComputePipeline",
+    GpuCommandEncoder => "GPUCommandEncoder",
+    GpuRenderPassEncoder => "GPURenderPassEncoder",
+    GpuComputePassEncoder => "GPUComputePassEncoder",
+    GpuRenderBundleEncoder => "GPURenderBundleEncoder",
+    GpuRenderBundle => "GPURenderBundle",
+    GpuCommandBuffer => "GPUCommandBuffer",
+    GpuError => "GPUError",
+    GpuValidationError => "GPUValidationError": GpuError,
+    GpuOutOfMemoryError => "GPUOutOfMemoryError": GpuError,
+    GpuInternalError => "GPUInternalError": GpuError,
+    GpuPipelineError => "GPUPipelineError",
+    GpuUncapturedErrorEvent => "GPUUncapturedErrorEvent",
+}
+
+// Every cached realm function must be traced, even when it is replaced in JS.
+macro_rules! intrinsic_slots {
+    ($($slot:ident,)+) => {
+        #[derive(Clone, Copy)]
+        pub(crate) struct WebGpuIntrinsics { $(pub $slot: ObjId,)+ }
+
+        impl WebGpuIntrinsics {
+            const EMPTY: Self = Self { $($slot: ObjId::NONE,)+ };
+
+            fn roots(self) -> impl Iterator<Item = ObjId> {
+                [$(self.$slot,)+].into_iter()
+            }
+        }
+    };
+}
+
+intrinsic_slots! {
+    promise_with_resolvers, promise_resolve, promise_then,
+    set_add, set_has, set_keys, set_values, set_entries, set_size_get,
 }
 
 /// Per-document WebGPU host subsystem stored on the embedder and accessed via
@@ -242,6 +276,9 @@ pub struct WebGpuHostState {
     pub(crate) flush_uncaptured_fn: Option<ObjId>,
     pub(crate) pending_map_completions: Vec<u64>,
     pub(crate) pending_uncaptured_devices: Vec<u64>,
+    /// The events being dispatched, innermost last, each with whether a listener stopped its
+    /// immediate propagation.
+    pub(crate) dispatching: Vec<(ObjId, bool)>,
     pub(crate) adapters: HashMap<u64, AdapterState>,
     pub(crate) adapter_infos: HashMap<u64, SanitizedAdapterInfo>,
     pub(crate) limits_objects: HashMap<u64, ResolvedLimits>,
@@ -280,12 +317,13 @@ impl WebGpuHostState {
             classes: [HostClassId(0); HostClass::COUNT],
             protos: [ObjId::NONE; HostClass::COUNT],
             ctors: [ObjId::NONE; HostClass::COUNT],
-            intrinsics: WebGpuIntrinsics::default(),
+            intrinsics: WebGpuIntrinsics::EMPTY,
             gpu_obj: None,
             complete_map_fn: None,
             flush_uncaptured_fn: None,
             pending_map_completions: Vec::new(),
             pending_uncaptured_devices: Vec::new(),
+            dispatching: Vec::new(),
             adapters: HashMap::new(),
             adapter_infos: HashMap::new(),
             limits_objects: HashMap::new(),
@@ -347,8 +385,17 @@ impl WebGpuHostState {
         id
     }
 
+    pub(crate) fn ctor(&self, class: HostClass) -> ObjId {
+        self.ctors[class as usize]
+    }
+
     pub(crate) fn proto(&self, class: HostClass) -> ObjId {
         self.protos[class as usize]
+    }
+
+    fn fresh_host(&mut self, vm: &mut Vm, class: HostClass, refs: Vec<JsValue>) -> (u64, ObjId) {
+        let id = self.fresh_id();
+        (id, self.alloc_host(vm, class, id, refs))
     }
 
     pub(crate) fn alloc_host(
@@ -369,19 +416,15 @@ impl WebGpuHostState {
 
     pub(crate) fn receiver_id(&self, vm: &mut Vm, value: JsValue, class: HostClass) -> JsResult<u64> {
         self.try_id(vm, value, class)
-            .ok_or_else(|| vm.type_error(&format!("Incompatible {} receiver", HostClass::ALL[class as usize].1)))
+            .ok_or_else(|| vm.type_error(&format!("Incompatible {} receiver", class.name())))
     }
 
     pub(crate) fn host_class_of(&self, id: HostClassId) -> Option<HostClass> {
         if !self.installed {
             return None;
         }
-        for (class, _, _) in HostClass::ALL {
-            if self.classes[class as usize] == id {
-                return Some(class);
-            }
-        }
-        None
+        let index = self.classes.iter().position(|&class_id| class_id == id)?;
+        Some(HostClass::ALL[index].0)
     }
 
     /// Creates a `GPUCanvasContext` host wrapper for a canvas JS object.
@@ -405,6 +448,36 @@ impl WebGpuHostState {
         canvas_context::present_dirty_canvases_inner(self)
     }
 
+    /// A page without an animation callback may still need a device poll
+    /// to settle a mapping or queue submission promise.
+    pub fn has_pending_submissions(&self) -> bool {
+        !self.pending_map_completions.is_empty()
+            || self.devices.values().any(|d| !d.destroyed && !d.lost_settled && !d.pending_work_done.is_empty())
+    }
+
+    /// `OffscreenCanvas.transferToImageBitmap()` took the frame: a configured canvas starts
+    /// again transparent black.
+    pub fn clear_canvas(&mut self, ctx_id: u64) {
+        let Some(ctx) = self.canvas_contexts.get_mut(&ctx_id) else { return };
+        let (Some(dev_id), Some(surf_id)) = (ctx.device_id, ctx.surface_id) else { return };
+        ctx.dirty = true;
+        let Some(dev) = self.devices.get_mut(&dev_id) else { return };
+        let clear = GpuCommand::RenderPass {
+            color_attachments: vec![GpuColorAttachment {
+                view_format: None,
+                target: GpuRenderTarget::Canvas(surf_id), resolve_target: None,
+                load_op: GpuLoadOp::Clear([0.0; 4]), store_op: GpuStoreOp::Store,
+            }],
+            depth_stencil_attachment: None, commands: Vec::new(), label: Some("webgpu-canvas-transfer".into()),
+        };
+        // A failed clear leaves the frame as it was; the device reports its own loss.
+        let _ = dev.backend.submit(&[clear]);
+    }
+
+    pub(crate) fn device_mut(&mut self, dev_id: u64) -> Result<&mut DeviceState, GpuError> {
+        self.devices.get_mut(&dev_id).ok_or_else(|| GpuError::ContextLost("GPUDevice destroyed".into()))
+    }
+
     /// Synchronous RGBA8 readback of a configured `GPUCanvasContext` (for `toDataURL`/`drawImage`).
     pub fn readback_canvas(&mut self, ctx_id: u64, rect: [u32; 4]) -> Result<Vec<u8>, GpuError> {
         let Some(ctx) = self.canvas_contexts.get(&ctx_id) else {
@@ -413,49 +486,32 @@ impl WebGpuHostState {
         let (Some(dev_id), Some(surf_id)) = (ctx.device_id, ctx.surface_id) else {
             return Err(GpuError::Validation("GPUCanvasContext is not configured".into()));
         };
-        let Some(dev) = self.devices.get_mut(&dev_id) else {
-            return Err(GpuError::ContextLost("GPUDevice destroyed".into()));
-        };
-        dev.backend.readback_texture(ReadbackTarget::Canvas(surf_id), rect)
+        self.device_mut(dev_id)?.backend.readback_texture(ReadbackTarget::Canvas(surf_id), rect)
     }
 
     pub fn mark_roots(&mut self, tracer: &mut GcTracer<'_>) {
         if !self.installed {
             return;
         }
-        for &p in &self.protos {
-            if p != ObjId::NONE {
-                tracer.mark_obj(p);
-            }
-        }
-        for &c in &self.ctors {
-            if c != ObjId::NONE {
-                tracer.mark_obj(c);
-            }
-        }
-        for o in [
-            self.intrinsics.promise_with_resolvers,
-            self.intrinsics.promise_resolve,
-            self.intrinsics.promise_then,
-            self.intrinsics.set_add,
-            self.intrinsics.set_has,
-            self.intrinsics.set_keys,
-            self.intrinsics.set_values,
-            self.intrinsics.set_entries,
-            self.intrinsics.set_for_each,
-            self.intrinsics.set_size_get,
-        ] {
-            if o != ObjId::NONE {
-                tracer.mark_obj(o);
+        let classes = self.protos.iter().chain(&self.ctors).copied();
+        for object in classes.chain(self.intrinsics.roots()) {
+            if object != ObjId::NONE {
+                tracer.mark_obj(object);
             }
         }
         for o in [self.gpu_obj, self.complete_map_fn, self.flush_uncaptured_fn].into_iter().flatten() {
             tracer.mark_obj(o);
         }
-        for dev in self.devices.values() {
-            dev.trace(tracer);
+        // A device stays alive while it can still be lost or has work to report; after that only
+        // while scripts reach it. A buffer (and so its device) stays alive while its mapping is
+        // pending.
+        for (id, dev) in &self.devices {
+            if !dev.lost_settled || dev.has_pending_work() || self.pending_uncaptured_devices.contains(id) {
+                dev.trace(tracer);
+            }
         }
-        for buf in self.buffers.values() {
+        for buf in self.buffers.values().filter(|b| b.pending_map.is_some()) {
+            tracer.mark_obj(buf.obj);
             buf.trace(tracer);
         }
         for ctx in self.canvas_contexts.values() {
@@ -502,6 +558,10 @@ impl WebGpuHostState {
         match class {
             HostClass::GpuAdapter => {
                 self.adapters.remove(&data_id);
+            }
+            HostClass::GpuDevice => {
+                self.devices.remove(&data_id);
+                self.pending_uncaptured_devices.retain(|&d| d != data_id);
             }
             HostClass::GpuAdapterInfo => {
                 self.adapter_infos.remove(&data_id);
@@ -556,7 +616,9 @@ impl WebGpuHostState {
                 }
             }
             HostClass::GpuQuerySet => {
-                self.query_sets.remove(&data_id);
+                if let Some(q) = self.query_sets.remove(&data_id).filter(|q| !q.destroyed) {
+                    if let (Some(b), Some(dev)) = (q.buffer, self.devices.get_mut(&q.device_id)) { dev.backend.destroy_buffer(b); }
+                }
             }
             HostClass::GpuBindGroupLayout => {
                 self.bind_group_layouts.remove(&data_id);
@@ -612,41 +674,23 @@ fn illegal_ctor(cx: &mut JsContext<'_>, _: JsValue, _: &[JsValue]) -> JsResult<J
     Err(cx.vm.type_error("Illegal constructor"))
 }
 
+fn construct_error(cx: &mut JsContext<'_>, args: &[JsValue], kind: GpuErrorKind) -> JsResult<JsValue> {
+    let name = kind.class().name();
+    if cx.vm.native_new_target.is_undefined() {
+        return Err(cx.vm.type_error(&format!("{name} requires new")));
+    }
+    let Some(&message) = args.first() else {
+        return Err(cx.vm.type_error(&format!("{name} requires a message")));
+    };
+    let msg = cx.to_string(message)?;
+    with_state(cx, |vm, s| Ok(helpers::gpu_error_object(vm, s, kind, &msg)))
+}
+
 fn error_ctor(class: HostClass) -> NativeCallback {
     match class {
-        HostClass::GpuValidationError => |cx, _, args| {
-            if cx.vm.native_new_target.is_undefined() {
-                return Err(cx.vm.type_error("GPUValidationError requires new"));
-            }
-            let msg = if args.is_empty() {
-                return Err(cx.vm.type_error("GPUValidationError requires a message"));
-            } else {
-                cx.to_string(args[0])?.to_string()
-            };
-            with_state(cx, |vm, s| Ok(helpers::gpu_error_object(vm, s, GpuErrorKind::Validation, &msg)))
-        },
-        HostClass::GpuOutOfMemoryError => |cx, _, args| {
-            if cx.vm.native_new_target.is_undefined() {
-                return Err(cx.vm.type_error("GPUOutOfMemoryError requires new"));
-            }
-            let msg = if args.is_empty() {
-                return Err(cx.vm.type_error("GPUOutOfMemoryError requires a message"));
-            } else {
-                cx.to_string(args[0])?.to_string()
-            };
-            with_state(cx, |vm, s| Ok(helpers::gpu_error_object(vm, s, GpuErrorKind::OutOfMemory, &msg)))
-        },
-        HostClass::GpuInternalError => |cx, _, args| {
-            if cx.vm.native_new_target.is_undefined() {
-                return Err(cx.vm.type_error("GPUInternalError requires new"));
-            }
-            let msg = if args.is_empty() {
-                return Err(cx.vm.type_error("GPUInternalError requires a message"));
-            } else {
-                cx.to_string(args[0])?.to_string()
-            };
-            with_state(cx, |vm, s| Ok(helpers::gpu_error_object(vm, s, GpuErrorKind::Internal, &msg)))
-        },
+        HostClass::GpuValidationError => |cx, _, args| construct_error(cx, args, GpuErrorKind::Validation),
+        HostClass::GpuOutOfMemoryError => |cx, _, args| construct_error(cx, args, GpuErrorKind::OutOfMemory),
+        HostClass::GpuInternalError => |cx, _, args| construct_error(cx, args, GpuErrorKind::Internal),
         HostClass::GpuPipelineError => |cx, _, args| {
             if cx.vm.native_new_target.is_undefined() {
                 return Err(cx.vm.type_error("GPUPipelineError requires new"));
@@ -665,6 +709,7 @@ fn error_ctor(class: HostClass) -> NativeCallback {
             }
             with_state(cx, |vm, s| Ok(helpers::pipeline_error_object(vm, s, &reason, &msg)))
         },
+        HostClass::GpuUncapturedErrorEvent => device_events::uncaptured_event_ctor,
         _ => illegal_ctor,
     }
 }
@@ -685,22 +730,18 @@ pub fn install_webgpu(cx: &mut JsContext<'_>, state: &mut WebGpuHostState) -> Re
         Some((SlotValue::Accessor { get: Some(f), .. }, _)) => f,
         _ => return Err(vm.type_error("Set.prototype.size getter missing")),
     };
+    let mut intrinsic = |obj, owner: &str, name: &str| {
+        own(vm, obj, name).as_obj().ok_or_else(|| vm.type_error(&format!("{owner}.{name} missing")))
+    };
     state.intrinsics = WebGpuIntrinsics {
-        promise_with_resolvers: own(vm, promise_ctor, "withResolvers")
-            .as_obj()
-            .ok_or_else(|| vm.type_error("Promise.withResolvers missing"))?,
-        promise_resolve: own(vm, promise_ctor, "resolve")
-            .as_obj()
-            .ok_or_else(|| vm.type_error("Promise.resolve missing"))?,
-        promise_then: own(vm, promise_proto, "then")
-            .as_obj()
-            .ok_or_else(|| vm.type_error("Promise.prototype.then missing"))?,
-        set_add: own(vm, set_proto, "add").as_obj().ok_or_else(|| vm.type_error("Set.add missing"))?,
-        set_has: own(vm, set_proto, "has").as_obj().ok_or_else(|| vm.type_error("Set.has missing"))?,
-        set_keys: own(vm, set_proto, "keys").as_obj().ok_or_else(|| vm.type_error("Set.keys missing"))?,
-        set_values: own(vm, set_proto, "values").as_obj().ok_or_else(|| vm.type_error("Set.values missing"))?,
-        set_entries: own(vm, set_proto, "entries").as_obj().ok_or_else(|| vm.type_error("Set.entries missing"))?,
-        set_for_each: own(vm, set_proto, "forEach").as_obj().ok_or_else(|| vm.type_error("Set.forEach missing"))?,
+        promise_with_resolvers: intrinsic(promise_ctor, "Promise", "withResolvers")?,
+        promise_resolve: intrinsic(promise_ctor, "Promise", "resolve")?,
+        promise_then: intrinsic(promise_proto, "Promise.prototype", "then")?,
+        set_add: intrinsic(set_proto, "Set", "add")?,
+        set_has: intrinsic(set_proto, "Set", "has")?,
+        set_keys: intrinsic(set_proto, "Set", "keys")?,
+        set_values: intrinsic(set_proto, "Set", "values")?,
+        set_entries: intrinsic(set_proto, "Set", "entries")?,
         set_size_get,
     };
 
@@ -714,13 +755,16 @@ pub fn install_webgpu(cx: &mut JsContext<'_>, state: &mut WebGpuHostState) -> Re
         .as_obj()
         .and_then(|c| own(vm, c, "prototype").as_obj())
         .unwrap_or(vm.realm.object_proto);
+    // GPUDevice is an EventTarget (its own listener methods keep the device's event state)
+    let event_target = own(vm, global, "EventTarget").as_obj();
+    let event_target_proto = event_target.and_then(|c| own(vm, c, "prototype").as_obj());
 
-    for (class, name, parent) in HostClass::ALL {
-        vm.host_classes.push(HostClassDef { name: name.into() });
-        state.classes[class as usize] = HostClassId(vm.host_classes.len() as u32 - 1);
+    for &(class, name, parent) in HostClass::ALL {
+        state.classes[class as usize] = vm.register_host_class(name);
         let base_proto = match class {
             HostClass::GpuPipelineError => dom_exc_proto,
             HostClass::GpuUncapturedErrorEvent => event_proto,
+            HostClass::GpuDevice => event_target_proto.unwrap_or(vm.realm.object_proto),
             _ => parent.map_or(vm.realm.object_proto, |p| state.protos[p as usize]),
         };
         let proto = vm.alloc_ordinary(Some(base_proto));
@@ -731,9 +775,10 @@ pub fn install_webgpu(cx: &mut JsContext<'_>, state: &mut WebGpuHostState) -> Re
         vm.define_value(ctor, Atom::PROTOTYPE, JsValue::from_obj(proto), PropFlags::NONE);
         if let Some(p) = parent {
             vm.set_object_proto(ctor, Some(state.ctors[p as usize]));
+        } else if let (HostClass::GpuDevice, Some(et)) = (class, event_target) {
+            vm.set_object_proto(ctor, Some(et));
         }
-        let tag = vm.new_string(name);
-        vm.define_value(proto, Atom::SYM_TO_STRING_TAG, tag, PropFlags(PropFlags::CONFIGURABLE));
+        vm.define_tag(proto, name);
         vm.define_value(proto, Atom::CONSTRUCTOR, JsValue::from_obj(ctor), PropFlags::HIDDEN);
         let gkey = vm.atoms.intern(name);
         vm.define_value(global, gkey, JsValue::from_obj(ctor), PropFlags::HIDDEN);
@@ -744,6 +789,7 @@ pub fn install_webgpu(cx: &mut JsContext<'_>, state: &mut WebGpuHostState) -> Re
     limits::install(vm, state);
     canvas_context::install(vm, state);
     adapter_device::install(vm, state);
+    device_events::install(vm, state);
     buffer::install(vm, state);
     resources::install(vm, state);
     bind_groups::install(vm, state);
@@ -762,7 +808,7 @@ pub fn install_webgpu(cx: &mut JsContext<'_>, state: &mut WebGpuHostState) -> Re
     state.flush_uncaptured_fn = Some(vm.new_native_fn(
         "__wgpuFlushUncaptured",
         0,
-        adapter_device::flush_uncaptured_errors,
+        device_events::flush_uncaptured_errors,
         false,
     ));
     state.installed = true;

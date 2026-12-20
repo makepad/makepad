@@ -69,6 +69,10 @@ pub struct MulticolStyle {
     /// `column-width` in px; `None` is `auto`.
     pub column_width: Option<f32>,
     pub column_span_all: bool,
+    /// `column-height` in px; `None` is `auto`.
+    pub column_height: Option<f32>,
+    /// `column-wrap`: `wrap`, `nowrap`, or `None` for `auto`.
+    pub column_wrap: Option<bool>,
     /// `column-fill: balance` (or `balance-all`); `false` is `auto`.
     pub column_fill_balance: bool,
     /// The used `column-rule-width`: 0 when the rule style is `none` or `hidden`.
@@ -101,22 +105,19 @@ pub(crate) fn column_width(c: &Comps<'_>, ctx: &LengthCtx) -> Option<Val> {
     Some(Val { spec, comp: crate::cssom_serialize::px(v) })
 }
 
-pub(crate) fn column_span(c: &Comps<'_>, _: &LengthCtx) -> Option<Val> {
-    same(one_of(c, &["none", "all"])?)
-}
-
-pub(crate) fn column_fill(c: &Comps<'_>, _: &LengthCtx) -> Option<Val> {
-    same(one_of(c, &["auto", "balance", "balance-all"])?)
-}
-
+/// `column-wrap` (Multicol 2): `auto | nowrap | wrap`.
 /// `<line-width>`: the keywords compute to 1, 3 and 5 px.
-pub(crate) fn column_rule_width(c: &Comps<'_>, ctx: &LengthCtx) -> Option<Val> {
+pub(crate) fn line_width(c: &Comps<'_>, ctx: &LengthCtx) -> Option<(String, f32)> {
     let [one] = c else { return None };
     if let Some(w) = one_of(c, &["thin", "medium", "thick"]) {
         let px = match w.as_str() { "thin" => 1.0, "medium" => 3.0, _ => 5.0 };
-        return Some(Val { spec: w, comp: crate::cssom_serialize::px(px) });
+        return Some((w, px));
     }
-    let (spec, v) = length(one, ctx, Some(0.0))?;
+    length(one, ctx, Some(0.0))
+}
+
+pub(crate) fn column_rule_width(c: &Comps<'_>, ctx: &LengthCtx) -> Option<Val> {
+    let (spec, v) = line_width(c, ctx)?;
     Some(Val { spec, comp: crate::cssom_serialize::px(v) })
 }
 
@@ -132,12 +133,20 @@ pub(crate) fn break_inside(c: &Comps<'_>, _: &LengthCtx) -> Option<Val> {
     same(one_of(c, &BREAK_INSIDE.map(|(k, _)| k))?)
 }
 
-/// `columns: <'column-width'> || <'column-count'>`; an omitted longhand is `auto`.
+/// `columns: [ <'column-width'> || <'column-count'> ] [ / <'column-height'> ]?`; an omitted
+/// longhand is `auto`.
 pub(crate) fn expand_columns(comps: &[&[Token]], out: &mut Vec<Longhand>) -> bool {
+    let ctx = LengthCtx::default();
+    let (comps, height) = match comps.iter().position(|c| matches!(c, [Token::Delim('/')])) {
+        Some(slash) => match &comps[slash + 1..] {
+            [h] if column_width(&[h], &ctx).is_some() => (&comps[..slash], h.to_vec()),
+            _ => return false,
+        },
+        None => (comps, ident_tok("auto")),
+    };
     if comps.is_empty() || comps.len() > 2 {
         return false;
     }
-    let ctx = LengthCtx::default();
     let (mut width, mut count, mut autos) = (None, None, 0);
     for c in comps {
         if one_of(&[c], &["auto"]).is_some() {
@@ -155,51 +164,21 @@ pub(crate) fn expand_columns(comps: &[&[Token]], out: &mut Vec<Longhand>) -> boo
     }
     out.push((PropId::ColumnWidth, width.unwrap_or_else(|| ident_tok("auto"))));
     out.push((PropId::ColumnCount, count.unwrap_or_else(|| ident_tok("auto"))));
-    true
-}
-
-/// `column-rule: <'column-rule-width'> || <'column-rule-style'> || <'column-rule-color'>`.
-pub(crate) fn expand_column_rule(comps: &[&[Token]], out: &mut Vec<Longhand>) -> bool {
-    let ctx = LengthCtx::default();
-    let (mut width, mut style, mut color) = (None, None, None);
-    for c in comps {
-        if style.is_none() && column_rule_style(&[c], &ctx).is_some() {
-            style = Some(c.to_vec());
-        } else if width.is_none() && column_rule_width(&[c], &ctx).is_some() {
-            width = Some(c.to_vec());
-        } else if color.is_none() && crate::color_serialize::serialize_specified_color(c).is_some() {
-            color = Some(c.to_vec());
-        } else {
-            return false;
-        }
-    }
-    if comps.is_empty() {
-        return false;
-    }
-    out.push((PropId::ColumnRuleWidth, width.unwrap_or_else(|| ident_tok("medium"))));
-    out.push((PropId::ColumnRuleStyle, style.unwrap_or_else(|| ident_tok("none"))));
-    out.push((PropId::ColumnRuleColor, color.unwrap_or_else(|| ident_tok("currentcolor"))));
+    out.push((PropId::ColumnHeight, height));
+    // Not in the syntax: the shorthand only resets it.
+    out.push((PropId::ColumnWrap, ident_tok("auto")));
     true
 }
 
 /// `columns` from its longhands' serializations: the shortest form.
-pub(crate) fn format_columns(width: &str, count: &str) -> String {
-    match (width, count) {
+pub(crate) fn format_columns(width: &str, count: &str, height: &str) -> String {
+    let columns = match (width, count) {
         ("auto", "auto") => "auto".to_owned(),
         (w, "auto") => w.to_owned(),
         ("auto", n) => n.to_owned(),
         (w, n) => format!("{w} {n}"),
-    }
-}
-
-/// `column-rule` from its longhands' serializations, defaults left out.
-pub(crate) fn format_column_rule(width: &str, style: &str, color: &str) -> String {
-    let parts: Vec<&str> = [(width, "medium"), (style, "none"), (color, "currentcolor")]
-        .into_iter()
-        .filter(|(v, initial)| v != initial)
-        .map(|(v, _)| v)
-        .collect();
-    if parts.is_empty() { "medium".to_owned() } else { parts.join(" ") }
+    };
+    if height == "auto" { columns } else { format!("{columns} / {height}") }
 }
 
 pub(crate) fn parse_color_with_current(s: &str, current: Color) -> Option<Color> {
@@ -215,11 +194,17 @@ impl BoxStyle {
         self.multicol_with_current(Color::BLACK)
     }
 
+    /// `box-decoration-break: clone` (CSS Break 4 §box-break): every fragment of a broken
+    /// box has its own border, padding and decorations.
+    pub fn clones_decorations(&self) -> bool {
+        self.ext.as_ref().is_some_and(|e| e.extra(PropId::BoxDecorationBreak) == Some("clone"))
+    }
+
     fn multicol_with_current(&self, current: Color) -> Option<MulticolStyle> {
-        const IDS: [PropId; 10] = [
+        const IDS: [PropId; 12] = [
             PropId::ColumnCount, PropId::ColumnWidth, PropId::ColumnSpan, PropId::ColumnFill, PropId::ColumnRuleWidth,
             PropId::ColumnRuleStyle, PropId::ColumnRuleColor, PropId::BreakBefore, PropId::BreakAfter,
-            PropId::BreakInside,
+            PropId::BreakInside, PropId::ColumnHeight, PropId::ColumnWrap,
         ];
         let ext = self.ext.as_ref()?;
         let get = |id: PropId| ext.extra(id);
@@ -227,14 +212,9 @@ impl BoxStyle {
             return None;
         }
         let px = |s: &str| s.strip_suffix("px").and_then(|v| v.parse::<f32>().ok());
-        let rule_style = match get(PropId::ColumnRuleStyle).unwrap_or("none") {
-            "none" => BorderStyle::None,
-            "hidden" => BorderStyle::Hidden,
-            "dotted" => BorderStyle::Dotted,
-            "dashed" => BorderStyle::Dashed,
-            "double" => BorderStyle::Double,
-            _ => BorderStyle::Solid,
-        };
+        // A rule list paints its first rule.
+        let first = |id: PropId| get(id).map(crate::gaps_props::first_item);
+        let rule_style = crate::gaps_props::rule_style(first(PropId::ColumnRuleStyle).as_deref().unwrap_or("none"));
         let drawn = !matches!(rule_style, BorderStyle::None | BorderStyle::Hidden);
         let between = |id: PropId| {
             let w = get(id).unwrap_or("auto");
@@ -245,12 +225,18 @@ impl BoxStyle {
             column_count: get(PropId::ColumnCount).and_then(|v| v.parse().ok()),
             column_width: get(PropId::ColumnWidth).and_then(px),
             column_span_all: get(PropId::ColumnSpan) == Some("all"),
-            column_fill_balance: get(PropId::ColumnFill).is_some_and(|v| v.starts_with("balance")),
-            rule_width: if drawn { get(PropId::ColumnRuleWidth).and_then(px).unwrap_or(3.0) } else { 0.0 },
+            column_height: get(PropId::ColumnHeight).and_then(px),
+            column_wrap: match get(PropId::ColumnWrap) {
+                Some("wrap") => Some(true),
+                Some("nowrap") => Some(false),
+                _ => None,
+            },
+            column_fill_balance: get(PropId::ColumnFill) != Some("auto"),
+            rule_width: if drawn { first(PropId::ColumnRuleWidth).as_deref().and_then(px).unwrap_or(3.0) } else { 0.0 },
             rule_style,
-            rule_color: get(PropId::ColumnRuleColor)
-                .filter(|v| *v != "currentcolor")
-                .and_then(|v| parse_color_with_current(v, current)),
+            rule_color: first(PropId::ColumnRuleColor)
+                .filter(|v| v != "currentcolor")
+                .and_then(|v| parse_color_with_current(&v, current)),
             break_before: between(PropId::BreakBefore),
             break_after: between(PropId::BreakAfter),
             break_inside: BREAK_INSIDE.iter().find(|(k, _)| *k == inside).map_or(BreakInside::Auto, |(_, v)| *v),
@@ -279,22 +265,25 @@ impl InheritedStyle {
     }
 }
 
-/// `getComputedStyle` for the multi-column longhands whose computed value
-/// depends on another property, and for the shorthands.
+/// Only break values representable by the legacy shorthands round-trip.
+pub(crate) fn page_break(value: &str) -> &str {
+    match value {
+        "page" => "always",
+        "auto" | "avoid" | "left" | "right" => value,
+        _ => "",
+    }
+}
+
+/// `getComputedStyle` for columns and fragmentation shorthands.
 pub(crate) fn serialize_computed(b: &BoxStyle, i: &InheritedStyle, key: &str) -> Option<String> {
     let get = |id| crate::props_ext::computed_str(b, i, id);
-    let rule_width = || {
-        let none = matches!(get(PropId::ColumnRuleStyle), "none" | "hidden");
-        if none { "0px".to_owned() } else { get(PropId::ColumnRuleWidth).to_owned() }
-    };
-    Some(match key {
-        "column-rule-width" => rule_width(),
-        "columns" => format_columns(get(PropId::ColumnWidth), get(PropId::ColumnCount)),
-        "column-rule" => {
-            let color = crate::props_ext::computed_color(b, i, PropId::ColumnRuleColor);
-            format_column_rule(&rule_width(), get(PropId::ColumnRuleStyle), &color)
-        }
-        _ => return None,
+    if key.starts_with("page-break-") {
+        let id = crate::prop_id::shorthand_longhands(key)?[0];
+        return Some(page_break(get(id)).to_owned());
+    }
+    (key == "columns").then(|| match get(PropId::ColumnWrap) {
+        "auto" => format_columns(get(PropId::ColumnWidth), get(PropId::ColumnCount), get(PropId::ColumnHeight)),
+        _ => String::new(),
     })
 }
 
@@ -303,6 +292,28 @@ mod tests {
     use super::*;
     use crate::tokenizer::tokenize;
     use crate::values::split_components;
+
+    #[test]
+    fn legacy_page_break_mapping_and_discrete_column_wrap() {
+        use crate::cssom::{get_inline_property, validate_declaration};
+        use crate::ua::tests::{El, read};
+        assert_eq!(get_inline_property("page-break-before: always", "break-before"), "page");
+        assert_eq!(get_inline_property("break-after: page", "page-break-after"), "always");
+        assert_eq!(get_inline_property("break-after: column", "page-break-after"), "");
+        assert!(validate_declaration("page-break-inside", "left").is_none());
+        assert!(validate_declaration("page-break-before", "page").is_none());
+        let engine = crate::StyleEngine::new();
+        let style = |css| engine.compute_style(El("div"), None, &crate::parse_inline_style(css), Default::default());
+        let a = style("column-wrap: wrap; page-break-after: always");
+        assert_eq!(read(&a, "break-after"), "page");
+        assert_eq!(read(&a, "page-break-after"), "always");
+        let b = style("column-wrap: nowrap");
+        let mut out = b.clone();
+        for (t, want) in [(0.4, "wrap"), (0.5, "nowrap")] {
+            crate::anim::interpolate_property(PropId::ColumnWrap, &a, &b, t, &mut out);
+            assert_eq!(read(&out, "column-wrap"), want);
+        }
+    }
 
     #[test]
     fn column_rule_color_mix_tracks_currentcolor() {
@@ -346,17 +357,13 @@ mod tests {
             f(&split_components(&t), &mut out).then(|| out.iter().map(|(id, v)| (*id, crate::tokenizer::serialize(v))).collect::<Vec<_>>())
         };
         assert_eq!(expand(expand_columns, "3 10em"),
-            Some(vec![(PropId::ColumnWidth, "10em".to_owned()), (PropId::ColumnCount, "3".to_owned())]));
-        assert_eq!(expand(expand_columns, "auto 12px").map(|v| v.len()), Some(2));
+            Some(vec![(PropId::ColumnWidth, "10em".to_owned()), (PropId::ColumnCount, "3".to_owned()), (PropId::ColumnHeight, "auto".to_owned()), (PropId::ColumnWrap, "auto".to_owned())]));
+        assert_eq!(expand(expand_columns, "auto 12px").map(|v| v.len()), Some(4));
+        assert!(expand(expand_columns, "2 /").is_none() && expand(expand_columns, "/ 100px").is_none());
+        assert_eq!(format_columns("10px", "2", "100px"), "10px 2 / 100px");
         assert!(expand(expand_columns, "3 4").is_none() && expand(expand_columns, "1px 2px").is_none());
-        assert_eq!(expand(expand_column_rule, "dotted red 2px"), Some(vec![
-            (PropId::ColumnRuleWidth, "2px".to_owned()), (PropId::ColumnRuleStyle, "dotted".to_owned()),
-            (PropId::ColumnRuleColor, "red".to_owned())]));
-        assert!(expand(expand_column_rule, "solid solid").is_none());
-        assert_eq!(format_columns("auto", "auto"), "auto");
-        assert_eq!(format_columns("10em", "3"), "10em 3");
-        assert_eq!(format_column_rule("medium", "none", "currentcolor"), "medium");
-        assert_eq!(format_column_rule("2px", "dotted", "red"), "2px dotted red");
+        assert_eq!(format_columns("auto", "auto", "auto"), "auto");
+        assert_eq!(format_columns("10em", "3", "auto"), "10em 3");
         let mut bx = BoxStyle::default();
         assert_eq!(bx.multicol(), None, "no multicol properties, no multicol style");
         let ext = bx.ext.get_or_insert_with(Default::default);

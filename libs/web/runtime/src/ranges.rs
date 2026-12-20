@@ -2,14 +2,17 @@
 #![forbid(unsafe_code)]
 use crate::custom_elements_js::mutated;
 use crate::dom_bindings::{detach, insert, reserve};
-use crate::js_host::{accessor, arg, internal, method, own, with_host, HostClass, WebHost};
+use crate::js_host::{accessor, arg, internal, method, own, host_parts, with_host, HostClass, WebHost};
 use makepad_js::error::JsResult;
 use makepad_js::vm::Vm;
-use makepad_js::{JsContext, JsValue, NativeCallback, PropFlags};
+use makepad_js::{JsContext, JsValue, PropFlags};
 use makepad_web_dom::{Dom, NodeData, NodeId};
 use std::cmp::Ordering;
 #[path = "ranges_edit.rs"]
 mod ranges_edit;
+#[path = "selection_js.rs"]
+mod selection_js;
+pub(crate) use selection_js::{enter as enter_selection, selected, selection_doc, within as within_selection, DocSelection, Selections};
 use ranges_edit::*;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -119,6 +122,7 @@ fn points(h: &mut WebHost, mut update: impl FnMut(&Dom, &mut Point)) {
     }
 }
 pub(crate) fn removing(h: &mut WebHost, n: NodeId) {
+    crate::value_range::removing(h, n);
     if h.ranges.is_empty() {
         return;
     }
@@ -185,38 +189,32 @@ fn slice(data: &str, start: usize, end: usize) -> String {
     )
 }
 
-pub(crate) fn constructor(name: &str) -> Option<NativeCallback> {
-    if name == "StaticRange" {
-        return Some(static_range);
+pub(crate) fn new_range(cx: &mut JsContext, _: JsValue, _: &[JsValue]) -> JsResult<JsValue> {
+    if cx.vm.native_new_target.is_undefined() {
+        return Err(cx.vm.type_error("Range requires new"));
     }
-    (name == "Range").then_some(|cx, _, _| {
-        if cx.vm.native_new_target.is_undefined() {
-            return Err(cx.vm.type_error("Range requires new"));
-        }
-        let default = with_host(cx, |_, h| Ok(h.protos["Range"]))?;
-        let proto = cx.prototype_for_new(cx.vm.native_new_target, default)?;
-        with_host(cx, |vm, h| {
-            let p = Point {
-                node: h.page.doc,
-                offset: 0,
-            };
-            let v = alloc(vm, h, LiveRange::collapsed(p));
-            vm.set_object_proto(v.as_obj().unwrap(), Some(proto));
-            Ok(v)
-        })
-    })
+    let default = with_host(cx, |vm, h| Ok(h.proto(vm, "Range")))?;
+    let proto = cx.prototype_for_new(cx.vm.native_new_target, default)?;
+    let (vm, h) = host_parts(cx)?;
+    // At the start of the constructor's window's document.
+    let p = Point {
+        node: crate::frames_nav::realm_doc(vm, h).unwrap_or(h.page.doc),
+        offset: 0,
+    };
+    let v = alloc(vm, h, LiveRange::collapsed(p));
+    vm.set_object_proto(v.as_obj().unwrap(), Some(proto));
+    Ok(v)
 }
-fn static_range(cx: &mut JsContext, _: JsValue, a: &[JsValue]) -> JsResult<JsValue> {
+pub(crate) fn static_range(cx: &mut JsContext, _: JsValue, a: &[JsValue]) -> JsResult<JsValue> {
     let init = arg(a, 0);
     if cx.vm.native_new_target.is_undefined() || !init.is_object() {
         return Err(cx
             .vm
             .type_error("StaticRange requires new and a boundary dictionary"));
     }
-    let default = with_host(cx, |_, h| Ok(h.protos["StaticRange"]))?;
+    let default = with_host(cx, |vm, h| Ok(h.proto(vm, "StaticRange")))?;
     let proto = cx.prototype_for_new(cx.vm.native_new_target, default)?;
-    let mark = cx.root_mark();
-    let result = (|| {
+    cx.with_temp_roots(|cx| {
         let mut slots = Vec::with_capacity(4);
         for (container, offset) in [
             ("endContainer", "endOffset"),
@@ -231,22 +229,19 @@ fn static_range(cx: &mut JsContext, _: JsValue, a: &[JsValue]) -> JsResult<JsVal
             }
             slots.push(JsValue::number(cx.to_uint32(value)? as f64));
         }
-        with_host(cx, |vm, h| {
-            for &value in [slots[0], slots[2]].iter() {
-                let n = h.node(vm, value, HostClass::Node)?;
-                if doctype(&h.page.dom, n) || h.attrs.nodes.contains_key(&n) {
-                    return Err(h.dom_exception(
-                        vm,
-                        "InvalidNodeTypeError",
-                        "Invalid StaticRange container",
-                    ));
-                }
+        let (vm, h) = host_parts(cx)?;
+        for &value in [slots[0], slots[2]].iter() {
+            let n = h.node(vm, value, HostClass::Node)?;
+            if doctype(&h.page.dom, n) || h.attrs.nodes.contains_key(&n) {
+                return Err(h.dom_exception(
+                    vm,
+                    "InvalidNodeTypeError",
+                    "Invalid StaticRange container",
+                ));
             }
-            Ok(h.alloc_with_proto(vm, HostClass::StaticRange, proto, 0, slots))
-        })
-    })();
-    cx.root_reset(mark);
-    result
+        }
+        Ok(h.alloc_with_proto(vm, HostClass::StaticRange, proto, 0, slots))
+    })
 }
 fn alloc(vm: &mut Vm, h: &mut WebHost, r: LiveRange) -> JsValue {
     let id = h.fresh_id();
@@ -254,28 +249,33 @@ fn alloc(vm: &mut Vm, h: &mut WebHost, r: LiveRange) -> JsValue {
     h.alloc(vm, HostClass::Range, id, vec![])
 }
 pub(crate) fn install(vm: &mut Vm, h: &WebHost) {
-    let d = h.protos["Document"];
-    let r = h.protos["Range"];
-    method(vm, d, "createRange", 0, |cx, t, _| {
-        with_host(cx, |vm, h| {
-            let p = Point {
-                node: h.document_receiver(vm, t)?,
-                offset: 0,
-            };
-            Ok(alloc(vm, h, LiveRange::collapsed(p)))
-        })
-    });
+    let d = h.bootstrap_root_proto("Document");
+    let r = h.bootstrap_root_proto("Range");
+    method(vm, d, "createRange", 0, |cx, t, _| crate::js_host::in_receiver_realm(cx, t, |cx| {
+        let (vm, h) = host_parts(cx)?;
+        let p = Point {
+            node: h.document_receiver(vm, t)?,
+            offset: 0,
+        };
+        Ok(alloc(vm, h, LiveRange::collapsed(p)))
+    }));
     macro_rules! props {($obj:expr, $($k:literal),+) => {$(accessor(vm,$obj,$k,Some(|cx,t,_|get(cx,t,$k)),None);)+};}
-    props!(
-        h.protos["AbstractRange"],
-        "startContainer",
-        "endContainer",
-        "startOffset",
-        "endOffset",
-        "collapsed"
-    );
+    // `NodeRange` sits between `AbstractRange` and the ranges over nodes.
+    let abstract_range = h.bootstrap_root_proto("AbstractRange");
+    let node_range = crate::platform_js::interface(vm, "NodeRange");
+    vm.set_object_proto(node_range, Some(abstract_range));
+    let node_range_ctor = own(vm, node_range, "constructor").as_obj().unwrap();
+    let abstract_ctor = own(vm, abstract_range, "constructor").as_obj();
+    vm.set_object_proto(node_range_ctor, abstract_ctor);
+    for proto in [r, h.bootstrap_root_proto("StaticRange")] {
+        vm.set_object_proto(proto, Some(node_range));
+        let ctor = own(vm, proto, "constructor").as_obj().unwrap();
+        vm.set_object_proto(ctor, Some(node_range_ctor));
+    }
+    props!(node_range, "startContainer", "endContainer");
+    props!(abstract_range, "startOffset", "endOffset", "collapsed");
     props!(r, "commonAncestorContainer");
-    macro_rules! methods {($(($k:literal,$len:literal)),+) => {$(method(vm,r,$k,$len,|cx,t,a|operation(cx,t,a,$k));)+};}
+    macro_rules! methods {($(($k:literal,$len:literal)),+) => {$(method(vm,r,$k,$len,|cx,t,a|crate::js_host::in_receiver_realm(cx,t,|cx|operation(cx,t,a,$k)));)+};}
     methods!(
         ("setStart", 2),
         ("setEnd", 2),
@@ -319,11 +319,12 @@ pub(crate) fn install(vm: &mut Vm, h: &WebHost) {
             );
         }
     }
-    method(vm, h.protos["Text"], "splitText", 1, |cx, t, a| {
+    method(vm, h.bootstrap_root_proto("Text"), "splitText", 1, |cx, t, a| {
         if a.is_empty() {
             return Err(cx.vm.type_error("Missing offset"));
         }
         let offset = cx.to_uint32(a[0])? as usize;
+        crate::dom_bindings::maybe_reap_dom(cx, 1)?;
         let v = with_host(cx, |vm, h| {
             let n = h.node(vm, t, HostClass::Node)?;
             let new = split(vm, h, n, offset)?;
@@ -336,65 +337,58 @@ pub(crate) fn install(vm: &mut Vm, h: &WebHost) {
             return Err(cx.vm.type_error("Missing fragment markup"));
         }
         let markup = crate::trusted_types_js::verify_html(cx, a[0], "Range createContextualFragment")?;
+        crate::dom_bindings::maybe_reap_dom(cx, crate::dom_bindings::markup_nodes(&markup))?;
         let result = with_host(cx, |vm, h| {
             let id = h.receiver_id(vm, t, HostClass::Range)?;
             let start = h.ranges[&id].start.node;
             let dom = &h.page.dom;
-            let context = dom
-                .element_data(start)
-                .or_else(|| dom.parent(start).and_then(|p| dom.element_data(p)));
+            let context = if dom.element_data(start).is_some() { Some(start) } else { dom.parent(start) };
+            let context = context.filter(|&n| !dom.is_element(n, makepad_web_dom::Namespace::Html, "html"));
             let doc = h.owner_document(start);
-            let (tag, ns) = context
-                .filter(|e| !e.is_html("html"))
-                .map_or(("body".into(), makepad_web_dom::Namespace::Html), |e| {
-                    (e.tag.clone(), e.ns)
-                });
-            let frag = makepad_web_dom::HtmlParser::parse_fragment_bounded(
-                &mut h.page.dom,
-                &tag,
-                ns,
-                &markup,
-                h.config.max_dom_nodes,
-            )
-            .ok_or_else(|| vm.range_error("DOM node limit exceeded"))?;
+            let frag = crate::dom_bindings::parse_fragment(vm, h, context, doc, &markup)?;
             let scripts: Vec<_> = h.page.dom.descendants(frag)
                 .filter(|&n| h.page.dom.element_data(n).is_some_and(crate::scripts::is_script_el))
                 .collect();
             for s in scripts { h.page.dom.set_script_flags(s, false, false); }
-            h.set_owner(frag, doc);
-            h.detached_roots.insert(frag);
+            h.own_detached(frag, doc);
             crate::custom_elements_js::upgrade_new(h, frag);
             Ok(h.wrap_node(vm, frag))
         })?;
         mutated(cx, result)
     });
-    selection_install(vm, h);
+    selection_js::install(vm, h);
 }
 
 fn get(cx: &mut JsContext, t: JsValue, key: &str) -> JsResult<JsValue> {
-    with_host(cx, |vm, h| {
-        if key != "commonAncestorContainer" && h.try_id(vm, t, HostClass::StaticRange).is_some() {
-            return Ok(match key {
-                "endContainer" => internal(vm, t, 0),
-                "endOffset" => internal(vm, t, 1),
-                "startContainer" => internal(vm, t, 2),
-                "startOffset" => internal(vm, t, 3),
-                _ => JsValue::from_bool(
-                    internal(vm, t, 0) == internal(vm, t, 2)
-                        && internal(vm, t, 1) == internal(vm, t, 3),
-                ),
-            });
-        }
-        let id = h.receiver_id(vm, t, HostClass::Range)?;
-        let r = h.ranges[&id];
-        Ok(match key {
-            "startContainer" => h.wrap_node(vm, r.start.node),
-            "endContainer" => h.wrap_node(vm, r.end.node),
-            "startOffset" => JsValue::number(r.start.offset as f64),
-            "endOffset" => JsValue::number(r.end.offset as f64),
-            "collapsed" => JsValue::from_bool(r.start == r.end),
-            _ => h.wrap_node(vm, common(&h.page.dom, r.start.node, r.end.node)),
-        })
+    let (vm, h) = host_parts(cx)?;
+    if key != "commonAncestorContainer" && h.try_id(vm, t, HostClass::StaticRange).is_some() {
+        return Ok(match key {
+            "endContainer" => internal(vm, t, 0),
+            "endOffset" => internal(vm, t, 1),
+            "startContainer" => internal(vm, t, 2),
+            "startOffset" => internal(vm, t, 3),
+            _ => JsValue::from_bool(
+                internal(vm, t, 0) == internal(vm, t, 2)
+                    && internal(vm, t, 1) == internal(vm, t, 3),
+            ),
+        });
+    }
+    if let Some((start, end)) = crate::value_range::offsets(vm, h, t).filter(|_| matches!(key, "startOffset" | "endOffset" | "collapsed")) {
+        return Ok(match key {
+            "startOffset" => JsValue::number(start as f64),
+            "endOffset" => JsValue::number(end as f64),
+            _ => JsValue::from_bool(start == end),
+        });
+    }
+    let id = h.receiver_id(vm, t, HostClass::Range)?;
+    let r = h.ranges[&id];
+    Ok(match key {
+        "startContainer" => h.wrap_node(vm, r.start.node),
+        "endContainer" => h.wrap_node(vm, r.end.node),
+        "startOffset" => JsValue::number(r.start.offset as f64),
+        "endOffset" => JsValue::number(r.end.offset as f64),
+        "collapsed" => JsValue::from_bool(r.start == r.end),
+        _ => h.wrap_node(vm, common(&h.page.dom, r.start.node, r.end.node)),
     })
 }
 fn operation(cx: &mut JsContext, t: JsValue, a: &[JsValue], op: &str) -> JsResult<JsValue> {
@@ -563,37 +557,41 @@ fn operation(cx: &mut JsContext, t: JsValue, a: &[JsValue], op: &str) -> JsResul
         Ok(result)
     }
 }
-fn stringify(dom: &Dom, r: LiveRange) -> String {
-    if r.start == r.end {
-        return String::new();
-    }
-    let mut out = String::new();
+/// Visit the text of a range in tree order. Only boundary text nodes need UTF-16 slicing.
+pub(crate) fn for_each_text(dom: &Dom, r: LiveRange, mut emit: impl FnMut(NodeId, &str)) {
+    if r.start == r.end { return; }
     let root = common(dom, r.start.node, r.end.node);
-    for n in std::iter::once(root).chain(dom.descendants(root)) {
-        if let NodeData::Text(s) = &dom.node(n).unwrap().data {
-            let end = s.encode_utf16().count();
-            if compare(
-                dom,
-                Point {
-                    node: n,
-                    offset: end,
-                },
-                r.start,
-            )
-            .is_le()
-                || compare(dom, Point { node: n, offset: 0 }, r.end).is_ge()
-            {
-                continue;
-            }
-            out += &slice(
-                s,
-                if n == r.start.node { r.start.offset } else { 0 },
-                if n == r.end.node { r.end.offset } else { end },
-            );
+    // An element offset points to a gap before a child, or past the whole subtree.
+    // Include a boundary text node in the walk, clipping it below.
+    let boundary = |p: Point, start: bool| {
+        if start && dom.node(p.node).is_some_and(|n| n.is_text()) { return Some(p.node); }
+        dom.children(p.node).nth(p.offset).or_else(|| {
+            std::iter::once(p.node).chain(dom.ancestors(p.node))
+                .take_while(|&n| n != root).find_map(|n| dom.next_sibling(n))
+        })
+    };
+    let end = boundary(r.end, false);
+    let mut at = boundary(r.start, true);
+    while let Some(node) = at {
+        if Some(node) == end { break; }
+        at = dom.next_in_tree_order(root, node);
+        let Some(NodeData::Text(text)) = dom.node(node).map(|n| &n.data) else { continue };
+        if node == r.start.node || node == r.end.node {
+            let from = if node == r.start.node { r.start.offset } else { 0 };
+            let to = if node == r.end.node { r.end.offset } else { text.encode_utf16().count() };
+            if from < to { emit(node, &slice(text, from, to)); }
+        } else {
+            emit(node, text);
         }
     }
+}
+
+fn stringify(dom: &Dom, r: LiveRange) -> String {
+    let mut out = String::new();
+    for_each_text(dom, r, |_, text| out.push_str(text));
     out
 }
+
 fn split(vm: &mut Vm, h: &mut WebHost, n: NodeId, offset: usize) -> JsResult<NodeId> {
     if !matches!(h.page.dom.node(n).unwrap().data, NodeData::Text(_)) {
         return Err(vm.type_error("Expected Text"));
@@ -607,8 +605,7 @@ fn split(vm: &mut Vm, h: &mut WebHost, n: NodeId, offset: usize) -> JsResult<Nod
     if h.documents.cdata.contains(&n) {
         h.documents.cdata.insert(new);
     }
-    h.set_owner(new, h.owner_document(n));
-    h.detached_roots.insert(new);
+    h.own_detached(new, h.owner_document(n));
     if let Some(at) = after(&h.page.dom, n) {
         insert(vm, h, at.node, new, h.page.dom.next_sibling(n))?;
         points(h, |_, p| {
@@ -668,63 +665,4 @@ pub(crate) fn normalize(h: &mut WebHost, n: NodeId) {
             detach(h, next);
         }
     }
-}
-
-fn selection_install(vm: &mut Vm, h: &WebHost) {
-    let select = h.protos["Selection"];
-    for proto in [h.protos["Window"], h.protos["Document"]] {
-        method(vm, proto, "getSelection", 0, |cx, t, _| {
-            with_host(cx, |vm, h| {
-                if h.try_id(vm, t, HostClass::Node)
-                    .is_some_and(|id| crate::shadow_js::node_id(id) != h.page.doc)
-                {
-                    return Ok(JsValue::NULL);
-                }
-                let obj = *h.selection.get_or_insert_with(|| {
-                    vm.alloc_ordinary(Some(h.protos["Selection"]))
-                });
-                Ok(JsValue::from_obj(obj))
-            })
-        });
-    }
-    accessor(
-        vm,
-        select,
-        "rangeCount",
-        Some(|cx, _, _| {
-            with_host(cx, |_, h| {
-                Ok(JsValue::from_i32(i32::from(h.selected_range.is_some())))
-            })
-        }),
-        None,
-    );
-    for name in ["empty", "removeAllRanges"] {
-        method(vm, select, name, 0, |cx, _, _| {
-            with_host(cx, |_, h| {
-                h.selected_range = None;
-                Ok(JsValue::UNDEFINED)
-            })
-        });
-    }
-    method(vm, select, "addRange", 1, |cx, _, a| {
-        with_host(cx, |vm, h| {
-            let v = arg(a, 0);
-            let id = h.receiver_id(vm, v, HostClass::Range)?;
-            if h.selected_range.is_none()
-                && h.page.dom.subtree_root(h.ranges[&id].start.node) == h.page.doc
-            {
-                h.selected_range = Some((id, v.as_obj().unwrap()));
-            }
-            Ok(JsValue::UNDEFINED)
-        })
-    });
-    method(vm, select, "getRangeAt", 1, |cx, _, a| {
-        let index = cx.to_uint32(arg(a, 0))?;
-        with_host(cx, |vm, h| {
-            h.selected_range
-                .filter(|_| index == 0)
-                .map(|(_, obj)| JsValue::from_obj(obj))
-                .ok_or_else(|| h.dom_exception(vm, "IndexSizeError", "No range at index"))
-        })
-    });
 }

@@ -60,16 +60,10 @@ fn build(engine: &StyleEngine, n: &N, parent: Option<&ComputedStyle>) -> LayoutI
             LayoutInputNode::Element {
                 id: LayoutNodeId(*id),
                 tag: (*t).into(),
-                style,
+                style: style.into(),
                 children,
                 table_span: TableSpan::ONE,
-                intrinsic_size: None,
-                natural: None,
-                image: None,
-                video: None,
-                svg: None,
-                canvas: None,
-                form: None,
+                replaced: Default::default(),
                 marker: None,
             }
         }
@@ -78,16 +72,14 @@ fn build(engine: &StyleEngine, n: &N, parent: Option<&ComputedStyle>) -> LayoutI
             LayoutInputNode::Element {
                 id: LayoutNodeId(*id),
                 tag: (*t).into(),
-                style,
+                style: style.into(),
                 children: vec![],
                 table_span: TableSpan::ONE,
-                intrinsic_size: Some(*intrinsic),
-                natural: None,
-                image: None,
-                video: None,
-                svg: None,
-                canvas: None,
-                form: Some(kind.clone()),
+                replaced: makepad_web_layout::ReplacedInput {
+                    intrinsic_size: Some(*intrinsic),
+                    content: Some(makepad_web_layout::PaintContent::Form(kind.clone().into())),
+                    ..Default::default()
+                },
                 marker: None,
             }
         }
@@ -257,7 +249,7 @@ fn grid_auto_repeat_bounds_named_lines_and_min_content_fr() {
             ),
         ],
     ));
-    let (cols1, _) = tree.find(LayoutNodeId(1)).unwrap().grid_tracks.as_ref().unwrap();
+    let (cols1, _) = tree.find(LayoutNodeId(1)).unwrap().grid_tracks().unwrap();
     assert_eq!(cols1.len(), 3, "min-width drives auto-fill repeat count");
     let b4 = bbox(&tree, 4);
     assert_near(b4.x, 50.0, "repeat named line `a 2` x");
@@ -403,7 +395,7 @@ fn line_clamp_abspos_inherits_hidden_ancestor_opacity_and_float_ellipsis() {
         ],
     ));
     let abs = tree.find(LayoutNodeId(7)).expect("abspos inside clamped block stays visible");
-    assert_near(abs.style.box_style.opacity, 0.5, "abspos inherits hidden ancestor opacity");
+    assert_near(abs.style.box_style.fx.opacity, 0.5, "abspos inherits hidden ancestor opacity");
     assert_near(bbox(&tree, 10).height, 40.0, "displaced ellipsis pulls beside float at 2-line height");
 }
 

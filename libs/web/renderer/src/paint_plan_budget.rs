@@ -17,6 +17,7 @@ pub(crate) fn reach(stages: &[FxStage], dpi: f32) -> wt::Size {
     let limit = wt::MAX_FILTER_REACH_PX / dpi;
     for stage in stages {
         let (s, off) = match stage {
+            FxStage::Svg(graph) => return graph.reach,
             FxStage::Matrix(_) => continue,
             FxStage::Blur { sigma } => (sigma, wt::Point::ZERO),
             FxStage::DropShadow { sigma, offset, .. } => (sigma, *offset),
@@ -66,7 +67,8 @@ fn layer_cost(l: &LayerDescriptor<IndexedShape>, backdrops: &VecDeque<(usize, Ba
         passes = passes.saturating_add(segments).saturating_add(chain.passes.len() as u64);
         pixels = pixels.saturating_add(segments.saturating_mul(w.saturating_mul(h)));
         for pass in &chain.passes {
-            pixels = pixels.saturating_add((w / pass.scale.0 as u64).saturating_mul(h / pass.scale.1 as u64));
+            pixels = pixels.saturating_add((w / pass.scale.0 as u64).saturating_mul(h / pass.scale.1 as u64))
+                .saturating_add(pass.extra_texels());
         }
         Some(())
     };
@@ -163,7 +165,7 @@ pub(super) fn stages(ops: &[wt::FilterOp], xf: Affine, pool: &mut ScratchPool) -
         }
         _ => None,
     }).filter(|stage| match stage {
-        FxStage::Matrix(_) => true,
+        FxStage::Matrix(_) | FxStage::Svg(_) => true,
         FxStage::Blur { sigma } => sigma.width.is_finite() && sigma.height.is_finite(),
         FxStage::DropShadow { offset, sigma, .. } =>
             offset.x.is_finite() && offset.y.is_finite() && sigma.width.is_finite() && sigma.height.is_finite(),
@@ -190,7 +192,14 @@ impl Scope {
         l.extent = match l.kind {
             LayerKind::Root => self.visible.unwrap_or(wt::Rect::ZERO),
             LayerKind::Mask if self.source_pos.is_some() => l.extent,
-            LayerKind::Filter => clipped(expand(self.ink, self.reach), self.visible.map(|v| expand(v, self.reach))),
+            LayerKind::Filter => {
+                let capture = self.visible.map(|v| expand(v, self.reach));
+                if let Some(FxStage::Svg(graph)) = l.stages.first() {
+                    // A flood (or a matrix with alpha bias) can generate ink on transparent input.
+                    if is_empty(clipped(graph.output, self.visible)) { wt::Rect::ZERO }
+                    else { clipped(union_rect(self.ink, graph.capture), capture) }
+                } else { clipped(expand(self.ink, self.reach), capture) }
+            }
             _ => clipped(self.ink, self.visible),
         };
         if let Some(extra) = self.extras.as_mut().filter(|_| l.kind != LayerKind::Root || self.visible.is_some()) {
@@ -205,9 +214,12 @@ impl Scope {
         self.wants = match l.kind {
             LayerKind::Root => backdrop, // A missing viewport is charged as a fallback.
             _ if is_empty(l.extent) => false,
+            // What is under a plane is not in its space: these draw without their effect.
+            LayerKind::ClipShape | LayerKind::TurnedClip | LayerKind::Mask | LayerKind::Blend(_) | LayerKind::Isolate if self.in_plane => false,
             LayerKind::Opacity => l.opacity < 1. && group,
-            LayerKind::Filter => !l.stages.is_empty() && (group || self.reach != wt::Size::ZERO),
+            LayerKind::Filter => !l.stages.is_empty() && (group || self.mask_child || self.reach != wt::Size::ZERO || matches!(l.stages.first(), Some(FxStage::Svg(_)))),
             LayerKind::ClipShape => true,
+            LayerKind::TurnedClip => !backdrop && self.turned.as_ref().is_some_and(|t| t.leaves && !t.shared),
             LayerKind::Mask => self.source_pos.is_some(),
             LayerKind::Blend(_) => true,
             LayerKind::Isolate => backdrop,
@@ -244,12 +256,18 @@ impl Planner<'_> {
                         scope.wants = match scope.layer.kind {
                             LayerKind::Root | LayerKind::Isolate => false,
                             LayerKind::Opacity => scope.layer.opacity < 1. && scope.draws > 1,
-                            LayerKind::Filter => !scope.layer.stages.is_empty() && (scope.draws > 1 || scope.reach != wt::Size::ZERO),
+                            LayerKind::Filter => !scope.layer.stages.is_empty() && (scope.draws > 1 || scope.mask_child || scope.reach != wt::Size::ZERO || matches!(scope.layer.stages.first(), Some(FxStage::Svg(_)))),
                             _ => scope.wants,
                         };
                     }
                 }
             }
+            if scope.layer.opacity != 1. {
+                // Products of multiple changing values are resolved again from the list.
+                inside.opacity_item = if inside.opacity == 1. { scope.opacity_item } else { None };
+            }
+            // A projected plane counts as one piece of ink but can have many outputs.
+            if scope.in_plane { inside.opacity_item = None; }
             if scope.wants && !inside.hidden {
                 scope.id = Some(next_layer);
                 next_layer += 1;
@@ -263,7 +281,12 @@ impl Planner<'_> {
                         passes -= p;
                         pixels -= t;
                         scope.layer.layered = true;
+                        // A single funded layer is one source-over result. Composite the
+                        // enclosing opacity here, leaving the layer's ink independent of it.
                         scope.layer.opacity *= inside.opacity;
+                        if let Some(item) = inside.opacity_item {
+                            self.plan.opacities.insert(item, OpacityTarget::Layer(scope.id.unwrap()));
+                        }
                         inside = Resolved { layer: scope.id, has_host_backdrop: has_host, ..Default::default() };
                         self.plan.stats.layers += 1;
                         self.plan.stats.layer_passes += p;
@@ -272,7 +295,8 @@ impl Planner<'_> {
                         if inside.matrix.is_some() { scope.layer.stages.pop(); }
                         // A surface requested solely by a blend can disappear. Count the fold at
                         // the blend itself and leave unrelated effects free to use the budget.
-                        if !scope.extras().pending.is_empty() || !matches!(scope.layer.kind, LayerKind::Root | LayerKind::Isolate) {
+                        // A turned clip falls back to the bounds of its box.
+                        if !scope.extras().pending.is_empty() || !matches!(scope.layer.kind, LayerKind::Root | LayerKind::Isolate | LayerKind::TurnedClip) {
                             inside.blocked = true;
                             self.plan.stats.folded_layer();
                         }
@@ -285,8 +309,11 @@ impl Planner<'_> {
             let l = &scope.layer;
             if !l.layered {
                 scope.backdrop_owner = owner;
+                if inside.blocked { inside.opacity_item = None; }
                 inside.opacity *= l.opacity;
                 inside.matrix = fold_matrix(&l.stages, &inside.matrix, &mut self.plan.pool);
+            } else {
+                scope.backdrop_owner = id;
             }
             scope.inside = inside;
         }

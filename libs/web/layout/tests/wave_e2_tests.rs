@@ -189,12 +189,12 @@ fn joining_respects_each_used_edge_and_bidi_isolation() {
         ("margin-right", with(&|s| s.box_style.margin.right = LengthOrAuto::px(3.0)), (true, false)),
         ("negative margin", with(&|s| s.box_style.margin.left = LengthOrAuto::px(-3.0)), (false, true)),
         ("padding-right", with(&|s| s.box_style.padding.right = LengthPercentage::Px(2.0)), (true, false)),
-        ("border-left", with(&|s| { s.box_style.border_width.left = 1.0; s.box_style.border_style[3] = BorderStyle::Solid; }), (false, true)),
+        ("border-left", with(&|s| { s.box_style.border_width.left = 1.0; s.box_style.paint_mut().border_style[3] = BorderStyle::Solid; }), (false, true)),
         ("rtl margin-left ends the box", with(&|s| { Arc::make_mut(&mut s.inherited).direction = Direction::Rtl; s.box_style.margin.left = LengthOrAuto::px(3.0); }), (true, false)),
         ("percentage padding at the used width", with(&|s| s.box_style.padding.left = LengthPercentage::Percent(10.0)), (false, true)),
         ("bdi", with(&|s| extra(s, PropId::UnicodeBidi, "isolate")), (false, false)),
         ("dir=auto", with(&|s| extra(s, PropId::UnicodeBidi, "plaintext")), (false, false)),
-        ("baseline shift", with(&|s| s.box_style.vertical_align = VerticalAlign::Super), (false, false)),
+        ("baseline shift", with(&|s| s.box_style.misc_mut().vertical_align = VerticalAlign::Super), (false, false)),
     ];
     for (name, s, expected) in cases {
         assert_eq!(ain_joins(s), expected, "{name}");
@@ -315,7 +315,7 @@ fn rtl_fragments_keep_marks_source_owners_and_ligature_continuations() {
     clip.box_style.width = LengthOrAuto::px(20.0);
     Arc::make_mut(&mut clip.inherited).white_space = WhiteSpace::NoWrap;
     clip.box_style.overflow_x = Overflow::Hidden;
-    clip.box_style.text_overflow = TextOverflow::Ellipsis;
+    clip.box_style.misc_mut().text_overflow = TextOverflow::Ellipsis;
     let tree = layout(&Node::element(1, "p", clip, vec![Node::text(2, "\u{0639}\u{062A} \u{0628}\u{062A}")]), &mut Shaper::default());
     let got = lines(&tree);
     assert!(got[0].contains(&r("\u{062A}\u{0639}", Some("\u{0639}\u{062A}"), 12.0)), "the whole first word survives: {got:?}");
@@ -327,8 +327,8 @@ fn rtl_fragments_keep_marks_source_owners_and_ligature_continuations() {
     cols.box_style.height = LengthOrAuto::px(12.0);
     extra(&mut cols, PropId::ColumnCount, "2");
     extra(&mut cols, PropId::ColumnFill, "auto");
-    cols.box_style.column_gap = LengthPercentage::Px(0.0);
-    cols.box_style.column_gap_normal = false;
+    cols.box_style.limits_mut().column_gap = LengthPercentage::Px(0.0);
+    cols.box_style.limits_mut().column_gap_normal = false;
     let word = "\u{0639}\u{062A}\u{0639}\u{062A}\u{0639}\u{062A}";
     let tree = layout(&Node::element(1, "div", cols, vec![Node::text(2, &format!("{word} {word}"))]), &mut Shaper::default());
     let shaped: Vec<_> = tree.nodes.iter().flat_map(|n| &n.lines).flat_map(|l| &l.items).filter_map(|i| match i {
@@ -370,13 +370,13 @@ fn rtl_fragments_keep_marks_source_owners_and_ligature_continuations() {
     let got = lines(&tree);
     assert!(got[0].contains(&r(alef, None, 10.0)) && !got[0].iter().any(|r| r.1.as_deref() == Some("")), "ZWNJ: {got:?}");
     let mut face = style(Display::Inline);
-    Arc::make_mut(&mut face.inherited).font_family = vec!["Other".into()];
+    Arc::make_mut(&mut face.inherited).font_family = makepad_web_types::FontSpec::families_from_strs(&["Other"]);
     let tree = ain_lam_alef(face, [ain, lam, alef], &mut Shaper::default());
     assert_eq!(lines(&tree), [[r(alef, Some("\u{200D}\u{0627}"), 8.0), r(lam, Some("\u{200D}\u{0644}\u{200D}"), 5.0),
         r(ain, Some("\u{0639}\u{200D}"), 4.0)]], "different faces");
     // A box that paints as a group, even around the lam's own owner, keeps two glyphs.
     let mut faded = style(Display::Inline);
-    faded.box_style.opacity = 0.5;
+    faded.box_style.fx_mut().opacity = 0.5;
     let tree = layout(&Node::element(1, "p", rtl.clone(), vec![Node::text(2, ain), Node::element(3, "span", faded,
         vec![Node::element(4, "b", style(Display::Inline), vec![Node::text(5, lam)])]), Node::text(6, alef)]), &mut Shaper::default());
     assert_eq!(lines(&tree), [[r(alef, Some("\u{200D}\u{0627}"), 8.0), r(lam, Some("\u{200D}\u{0644}\u{200D}"), 5.0),
@@ -423,7 +423,7 @@ fn vertical(mode: &str, orient: &str, h: f32, w: f32, cols: bool) -> ComputedSty
     if cols {
         extra(&mut s, PropId::ColumnCount, "2");
         extra(&mut s, PropId::ColumnFill, "auto");
-        (s.box_style.column_gap, s.box_style.column_gap_normal) = (LengthPercentage::Px(0.0), false);
+        (s.box_style.limits_mut().column_gap, s.box_style.limits_mut().column_gap_normal) = (LengthPercentage::Px(0.0), false);
     }
     s
 }
@@ -523,13 +523,13 @@ fn units_cut_by_an_ellipsis_or_a_clamp_hand_paint_their_logical_survivors() {
                 Arc::make_mut(&mut s.inherited).direction = Direction::Rtl;
             }
             if clamp {
-                s.box_style.std_line_clamp = Some(LineClamp { lines: Some(1), ellipsis: Some("\u{2026}".into()) });
+                s.box_style.misc_mut().std_line_clamp = Some(LineClamp { lines: Some(1), ellipsis: Some("\u{2026}".into()) });
                 // A block ellipsis on a bidi line cuts at soft wrap opportunities: anywhere, inside the word.
                 inherit(&mut s, PropId::LineBreak, "anywhere");
             } else {
                 Arc::make_mut(&mut s.inherited).white_space = WhiteSpace::NoWrap;
                 s.box_style.overflow_x = Overflow::Hidden;
-                s.box_style.text_overflow = TextOverflow::Ellipsis;
+                s.box_style.misc_mut().text_overflow = TextOverflow::Ellipsis;
             }
             let tree = layout(&Node::element(1, "p", s, vec![Node::text(2, &format!("{LIBRARY} {LIBRARY}"))]), &mut Shaper::default());
             let got = lines(&tree);
@@ -556,10 +556,10 @@ fn units_cut_by_an_ellipsis_or_a_clamp_hand_paint_their_logical_survivors() {
     let marker_text = format!("{LIBRARY} ");
     let mut li = Node::element(1, "li", style(Display::ListItem), vec![Node::text(2, "x")]);
     if let Node::Element { marker, .. } = &mut li {
-        *marker = Some(MarkerInput { text: marker_text.clone().into(), style: None, from_content: true });
+        *marker = Some(Box::new(MarkerInput { text: marker_text.clone().into(), style: None, from_content: true }));
     }
     let tree = layout(&li, &mut Shaper::default());
-    let m = tree.nodes[0].marker.as_ref().expect("the marker");
+    let m = tree.nodes[0].marker().expect("the marker");
     assert_eq!((m.text.as_str(), m.shaping_text.as_deref().unwrap_or(&m.text)), (marker_text.as_str(), marker_text.as_str()), "marker");
 }
 

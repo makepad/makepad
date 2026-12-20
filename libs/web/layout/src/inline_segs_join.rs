@@ -152,8 +152,8 @@ fn edge_barrier(style: &ComputedStyle, open: bool, basis: f32, dependent: &mut b
     if crate::bidi::unicode_bidi(style) != "normal" {
         return true;
     }
-    if !matches!(style.box_style.vertical_align, VerticalAlign::Baseline)
-        && style.box_style.vertical_align != VerticalAlign::Length(0.0)
+    if !matches!(style.box_style.misc.vertical_align, VerticalAlign::Baseline)
+        && style.box_style.misc.vertical_align != VerticalAlign::Length(0.0)
     {
         return true;
     }
@@ -188,13 +188,13 @@ fn bidi_barrier(seg: &Seg) -> bool {
 fn paint_effect(style: &ComputedStyle) -> bool {
     let b = &style.box_style;
     let ext = b.ext.as_deref();
-    let clip = b.clip_path != ClipPath::None || b.legacy_clip().is_some()
+    let clip = b.fx.clip_path != ClipPath::None || b.legacy_clip().is_some()
         || ext.and_then(|e| e.extra(PropId::ClipPath)).is_some_and(|c| c.trim() != "none");
-    let filter = !b.filter.is_empty() || ext.is_some_and(|e| e.filter_css.is_some() || e.extra(PropId::Filter).is_some_and(|f| f.trim() != "none"));
+    let filter = !b.fx.filter.is_empty() || ext.is_some_and(|e| e.filter_css.is_some() || e.extra(PropId::Filter).is_some_and(|f| f.trim() != "none"));
     let text_clip = ext.and_then(|e| e.bg_clips_css.as_deref()).is_some_and(|l| l.iter().any(|c| c.contains("text")));
-    let backdrop = b.background_color.a > 0 || !b.background_images.is_empty() || !b.box_shadow.is_empty();
-    b.opacity < 1.0 || filter || b.mask().is_some() || !b.transform.is_empty() || clip || text_clip || backdrop
-        || b.mix_blend_mode != Default::default() || b.position != Default::default() || b.isolation != Default::default()
+    let backdrop = b.paint.background_color.a > 0 || !b.paint.background_images.is_empty() || !b.paint.box_shadow.is_empty();
+    b.fx.opacity < 1.0 || filter || b.mask().is_some() || !b.fx.transform.is_empty() || clip || text_clip || backdrop
+        || b.fx.mix_blend_mode != Default::default() || b.position != Default::default() || b.fx.isolation != Default::default()
 }
 
 /// Whether the lam unit in segment `from` and the alef in segment `to` ligate, and if so whether
@@ -220,7 +220,7 @@ fn ligates(segs: &Segs, block: &BoxNode<'_>, lam: &str, from: usize, to: usize) 
     // A discretionary hyphen is such an opportunity too: the line breaker takes it only where
     // the pair does not fit, and then gives each letter its own advance.
     let overflow = between[..between.len() - 1].iter()
-        .any(|s| s.ov_break_depth > 0 || s.overflow_min_break_after || s.keep_all_fallback_after || s.hyphen_end > 0);
+        .any(|s| s.ov_break_depth > 0 || s.overflow_min_break_after || s.hyphen_end > 0);
     let paint = |s: &Seg| seg_paint(segs, block, s);
     let lam_paint = paint(&segs.segs[from])?;
     let mut marks = between[1..between.len() - 1].iter().filter(|s| matches!(s.kind, SegKind::Word | SegKind::Space));
@@ -266,7 +266,7 @@ pub(crate) fn plan_joining(segs: &Segs, block: &BoxNode<'_>, inline_basis: f32) 
             SegKind::Word | SegKind::Space => {
                 // Upright text joins nothing; its cursive words measure cluster by cluster.
                 if let InlineItem::Text { style, .. } = &block.inline[seg.item] {
-                    if stands_upright(mode, style) {
+                    if stands_upright(mode, style) && crate::text_combine::of(style).is_none() {
                         prev = None;
                         let text = &segs.buf[seg.start..seg.end];
                         if seg.kind == SegKind::Word && text.chars().any(|c| matches!(joining_type(c), D | C)) {
@@ -547,7 +547,6 @@ fn split_graphemes(ctx: &mut Ctx, segs: &Segs, plan: &JoiningPlan, seg: Seg, out
         if !last {
             piece.break_after = false;
             piece.ov_break_depth = 0;
-            piece.keep_all_fallback_after = false;
             piece.overflow_min_break_after = true;
             piece.hyphen_start = 0;
             piece.hyphen_end = 0;

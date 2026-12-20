@@ -191,3 +191,66 @@ fn svg_view_fragment_and_utf8_embed_safety() {
     );
     assert_eq!(h.page.stats().js_errors, 0);
 }
+
+#[test]
+fn inline_svg_inherits_css_fill_and_skips_defs_only_spritesheets() {
+    let mut h = Harness::new(MockTransport::default());
+    h.load(r#"<!doctype html><style>
+        .wrap { color: rgb(241, 241, 241); fill: currentcolor; stroke: rgb(10, 20, 30); }
+    </style>
+    <svg id="empty"></svg>
+    <svg id="sprite"><defs><g id="ico"><path d="M0 0h10v10z"/></g></defs></svg>
+    <div class="wrap">
+        <svg id="icon" width="24" height="24" viewBox="0 0 24 24"><path d="M2 2h20v20H2z"/></svg>
+    </div>"#);
+    assert_eq!(
+        h.eval("[getComputedStyle(document.getElementById('icon')).fill, getComputedStyle(document.getElementById('icon')).stroke].join('|')"),
+        "rgb(241, 241, 241)|rgb(10, 20, 30)"
+    );
+    // Only #icon (and optional DOC_DEFS) should emit PutSvg; empty and defs-only spritesheets must not.
+    let non_doc_defs: Vec<_> = h.put_svgs.iter().filter(|(handle, _)| *handle != SvgHandle::DOC_DEFS).collect();
+    assert_eq!(non_doc_defs.len(), 1, "expected only #icon PutSvg, got {:?}", non_doc_defs);
+    assert!(
+        non_doc_defs[0].1.contains("color:rgba(241, 241, 241, 1)")
+            && non_doc_defs[0].1.contains("fill:currentcolor")
+            && non_doc_defs[0].1.contains("stroke:rgb(10, 20, 30)"),
+        "expected inherited color/fill/stroke forwarded into inline SVG CSS, got {}",
+        non_doc_defs[0].1
+    );
+    assert_eq!(h.page.stats().js_errors, 0);
+}
+
+#[test]
+fn inline_svg_inherits_ancestor_visibility_hidden_and_updates_on_toggle() {
+    let mut h = Harness::new(MockTransport::default());
+    h.load(r#"<!doctype html><style>
+        .hide { visibility: hidden; }
+        .show { visibility: visible; }
+    </style>
+    <div id="wrap" class="hide">
+        <svg id="hidden-icon" width="24" height="24" viewBox="0 0 24 24"><rect width="24" height="24" fill="red"/></svg>
+        <svg id="partial-icon" width="24" height="24" viewBox="0 0 24 24">
+            <rect width="24" height="24" fill="red"/>
+            <rect class="show" width="12" height="12" fill="lime"/>
+        </svg>
+    </div>"#);
+    let non_doc_defs: Vec<_> = h.put_svgs.iter().filter(|(handle, _)| *handle != SvgHandle::DOC_DEFS).collect();
+    assert_eq!(non_doc_defs.len(), 2, "expected PutSvg for both inline SVGs, got {:?}", non_doc_defs);
+    for (_, src) in &non_doc_defs {
+        assert!(src.contains("visibility:hidden"), "expected inherited visibility:hidden on inline SVG, got {src}");
+    }
+    let hidden_pic = makepad_web_paint::SvgPicture::parse(&non_doc_defs[0].1).expect("parse hidden SVG");
+    let hidden_fb = makepad_web_paint::rasterize_svg_document(&hidden_pic.doc, 24, 24, true);
+    assert!(hidden_fb.rgba.iter().all(|&b| b == 0), "visibility:hidden inline SVG must draw zero opaque pixels");
+    let partial_pic = makepad_web_paint::SvgPicture::parse(&non_doc_defs[1].1).expect("parse partial SVG");
+    let partial_fb = makepad_web_paint::rasterize_svg_document(&partial_pic.doc, 24, 24, true);
+    assert!(partial_fb.rgba.chunks_exact(4).any(|p| p[1] > 200 && p[3] == 255), "visibility:visible descendant must still draw");
+    assert!(partial_fb.rgba.chunks_exact(4).all(|p| p[0] == 0), "hidden sibling rect must stay transparent");
+
+    h.put_svgs.clear();
+    assert_eq!(h.eval("document.getElementById('wrap').className = 'show'; 'ok'"), "ok");
+    let updated: Vec<_> = h.put_svgs.iter().filter(|(handle, _)| *handle != SvgHandle::DOC_DEFS).collect();
+    assert_eq!(updated.len(), 2, "toggling ancestor visibility must re-emit inline SVGs");
+    assert!(!updated[0].1.contains("visibility:hidden"), "visible toggle must clear visibility:hidden, got {}", updated[0].1);
+    assert_eq!(h.page.stats().js_errors, 0);
+}

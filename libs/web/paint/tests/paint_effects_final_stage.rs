@@ -1,8 +1,9 @@
+#![forbid(unsafe_code)]
 //! Pixel checks at the CSS/layout/display-list boundary.
 use makepad_web_css::{parse_inline_style, PseudoState, SelectorElement, StyleEngine, ViewportCtx};
 use makepad_web_layout::{compute_layout, LayoutInputNode, LayoutNodeId, PaintableTree};
 use makepad_web_paint::{build_display_list, rasterize_display_list, RgbaFramebuffer, SoftwareResources};
-use makepad_web_types::{CanvasHandle, Color, DisplayItem, DisplayList, FixedTextMeasurer, ImageHandle, Point, Rect, Size, SvgHandle};
+use makepad_web_types::{CanvasHandle, Color, DisplayItem, DisplayList, FixedTextMeasurer, ImageHandle, Point, Rect, Size, SvgFilterData, SvgHandle};
 
 const VIEW: Size = Size::new(128.0, 128.0);
 const GREEN: Color = Color::rgb(0, 128, 0);
@@ -79,9 +80,9 @@ fn svg_filter_feflood_on_empty_element_and_linear_rgb() {
         </filter></svg>"##);
     let bbox = Rect::new(7., 8., 0., 0.);
     let list = DisplayList { viewport: VIEW, content_size: VIEW, background: Color::WHITE, items: vec![
-        DisplayItem::PushSvgFilter { bounds: bbox, bbox, svg: SvgHandle::DOC_DEFS, filter: "url(#f)".into(), current_color: Color::BLACK },
+        DisplayItem::from(SvgFilterData { bounds: bbox, bbox, svg: SvgHandle::DOC_DEFS, filter: "url(#f)".into(), current_color: Color::BLACK }),
         DisplayItem::PopFilter,
-    ] };
+    ], ..Default::default() };
     let fb = rasterize_display_list(&list, &res);
     assert_eq!(fb.pixel(8,10), GREEN, "green generated from an empty SourceGraphic");
     assert_eq!(fb.pixel(12,10), Color::rgb(188,188,188), "half linear light converted to sRGB");
@@ -126,9 +127,9 @@ fn object_view_box_fill_and_contain_on_canvas_and_img() {
         for fit in ["fill","contain"] {
             let css = format!("display:block; width:24px; height:12px; object-fit:{fit}; object-view-box:inset(0 0 0 50%)");
             let mut node = element(2, tag, &css, vec![]);
-            if let LayoutInputNode::Element { intrinsic_size, canvas, image, .. } = &mut node {
-                *intrinsic_size = Some(Size::new(8.,4.));
-                if tag == "img" { *image = Some(ImageHandle(2)); } else { *canvas = Some(CanvasHandle(2)); }
+            if let LayoutInputNode::Element { replaced, .. } = &mut node {
+                replaced.intrinsic_size = Some(Size::new(8.,4.));
+                if tag == "img" { replaced.content = Some(makepad_web_layout::PaintContent::Image(ImageHandle(2))); } else { replaced.content = Some(makepad_web_layout::PaintContent::Canvas(CanvasHandle(2))); }
             }
             let fb = rasterize_display_list(&build_display_list(&page(node), VIEW), &res);
             assert_eq!(fb.pixel(10,6), GREEN, "{tag} {fit} inside view box");
@@ -162,7 +163,7 @@ fn svg_image_masks_tile_in_the_stroke_box_and_local_references_stay_in_scope() {
     let inline = SvgHandle((1 << 63) | 37);
     let rect = Rect::new(0.,0.,20.,10.);
     let list = |svg| DisplayList { viewport: VIEW, content_size: VIEW, background: Color::WHITE,
-        items: vec![DisplayItem::DrawSvg { rect, svg }] };
+        items: vec![DisplayItem::DrawSvg { rect, svg }], ..Default::default() };
     res.put_svg(external, source);
     let fb = rasterize_display_list(&list(external), &res);
     assert_eq!([1,2,3,4].map(|x| fb.pixel(x,4)), [GREEN, Color::WHITE, GREEN, Color::WHITE]);

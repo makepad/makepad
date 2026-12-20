@@ -14,7 +14,7 @@
 use crate::background::{image_layer, layer_box, Layers};
 use makepad_web_css::{BackgroundImage, MaskMode, MaskStyle};
 use makepad_web_layout::PaintNode;
-use makepad_web_types::{BlendMode, BorderRadii, Color, DisplayItem, Rect, SvgHandle};
+use makepad_web_types::{BlendMode, BorderRadii, Color, DisplayItem, Rect, SvgHandle, SvgMaskData};
 
 #[path = "mask_composite.rs"]
 pub(crate) mod composite;
@@ -23,7 +23,7 @@ use composite::MaskComposite;
 /// Clip-free mask layers and SVG mask references can reveal ink outside layout overflow.
 pub(crate) fn mask_ink_bounds(n: &PaintNode, border: Rect) -> Rect {
     let mut bounds = union(border, n.overflow_rect);
-    for shadow in n.style.box_style.box_shadow.iter().filter(|s| !s.inset && s.color.a != 0) {
+    for shadow in n.style.box_style.paint.box_shadow.iter().filter(|s| !s.inset && s.color.a != 0) {
         let reach = shadow.spread + 3.0 * (shadow.blur.max(0.0) * 0.5).round();
         let ink = Rect::new(border.x + shadow.offset_x - reach, border.y + shadow.offset_y - reach,
             border.width + 2.0 * reach, border.height + 2.0 * reach);
@@ -54,14 +54,14 @@ pub(crate) fn union(a: Rect, b: Rect) -> Rect {
 }
 
 pub(crate) fn mask_group(n: &PaintNode, mask: &MaskStyle) -> MaskGroup {
-    mask_group_in(n, mask, n.border_box, n.content_box, None)
+    mask_group_in(n, mask, n.border_box, n.content_rect(), None)
 }
 
 /// Mask group for one fragment of a multi-line inline box (`box-decoration-break: slice`),
 /// positioned relative to the unbroken virtual box `origin_border` and clipped to `clip_box`.
 pub(crate) fn mask_group_sliced(n: &PaintNode, mask: &MaskStyle, origin_border: Rect, clip_box: Rect) -> MaskGroup {
     let border = n.border_box;
-    let content = n.content_box;
+    let content = n.content_rect();
     let origin_content = Rect::new(
         origin_border.x + (content.x - border.x),
         origin_border.y + (content.y - border.y),
@@ -115,7 +115,7 @@ fn mask_group_in(n: &PaintNode, mask: &MaskStyle, origin_border: Rect, origin_co
                 MaskMode::MatchSource => None,
             };
             let svg = SvgHandle::DOC_DEFS;
-            items.push(DisplayItem::PushSvgMask { bounds: clip, bbox: origin_border, svg, mask_id: mask_id.to_owned(), luminance });
+            items.push(DisplayItem::from(SvgMaskData { bounds: clip, bbox: origin_border, svg, mask_id: mask_id.to_owned(), luminance }));
             items.push(DisplayItem::FillRect { rect: clip, color: Color::WHITE, radii });
             items.push(DisplayItem::PopMask);
             return items;
@@ -207,7 +207,7 @@ mod tests {
 
     /// The items of a 4 by 1 page: black, with `boxes` in it.
     fn page(boxes: Vec<LayoutInputNode>) -> makepad_web_types::DisplayList {
-        let root = element(1, BoxStyle { background_color: Color::BLACK, ..Default::default() }, boxes);
+        let root = element(1, BoxStyle::default().with_paint(|g| g.background_color = Color::BLACK), boxes);
         let size = Size::new(4.0, 1.0);
         build_display_list(&compute_layout(&root, size, &mut FixedTextMeasurer), size)
     }
@@ -219,7 +219,7 @@ mod tests {
             DisplayItem::MaskSource { luminance: true } => "luminance",
             DisplayItem::PopMask => "end",
             DisplayItem::FillRect { .. } => "fill",
-            DisplayItem::FillGradient { .. } => "gradient",
+            DisplayItem::FillGradient(_) => "gradient",
             DisplayItem::PushGroup { blend: BlendMode::Normal, isolate: true } => "isolate",
             DisplayItem::PushGroup { .. } => "blend",
             DisplayItem::PopGroup => "pop",
@@ -231,7 +231,7 @@ mod tests {
     fn masked_box_fades_and_nests_its_layers() {
         let clear = Color::rgba(0, 0, 0, 0);
         let white = |mask: MaskStyle| {
-            let bs = BoxStyle { height: LengthOrAuto::px(1.0), background_color: Color::WHITE, mask: Some(Arc::new(mask)), ..Default::default() };
+            let bs = BoxStyle { height: LengthOrAuto::px(1.0), ..Default::default() }.with_paint(|g| g.background_color = Color::WHITE).with_fx(|g| g.mask = Some(Arc::new(mask)));
             let list = page(vec![element(2, bs, vec![])]);
             let fb = rasterize_display_list(&list, &Default::default());
             (names(&list.items), [0, 1, 2, 3].map(|x| fb.pixel(x, 0).r))
@@ -261,15 +261,10 @@ mod tests {
             ],
         });
         let run_comp = |op: &'static str, top_a: u8, bot_a: u8| {
-            let mut bs = BoxStyle {
-                height: LengthOrAuto::px(1.0),
-                background_color: Color::WHITE,
-                mask: Some(Arc::new(MaskStyle {
+            let mut bs = BoxStyle { height: LengthOrAuto::px(1.0), ..Default::default() }.with_paint(|g| g.background_color = Color::WHITE).with_fx(|g| g.mask = Some(Arc::new(MaskStyle {
                     images: vec![solid(Color::rgba(0, 0, 0, top_a)), solid(Color::rgba(0, 0, 0, bot_a))],
                     ..Default::default()
-                })),
-                ..Default::default()
-            };
+                })));
             bs.ext.get_or_insert_with(Default::default).mask_composites_css = Some(vec![op]);
             let fb = rasterize_display_list(&page(vec![element(2, bs, vec![])]), &Default::default());
             fb.pixel(0, 0).r
@@ -285,11 +280,11 @@ mod tests {
 
     #[test]
     fn blending_box_isolates_its_stacking_context() {
-        let blended = |id| element(id, BoxStyle { height: LengthOrAuto::px(1.0), mix_blend_mode: BlendMode::Multiply, ..Default::default() }, vec![]);
-        let context = element(2, BoxStyle { isolation: Isolation::Isolate, ..Default::default() }, vec![blended(3)]);
+        let blended = |id| element(id, BoxStyle { height: LengthOrAuto::px(1.0), ..Default::default() }.with_fx(|g| g.mix_blend_mode = BlendMode::Multiply), vec![]);
+        let context = element(2, BoxStyle::default().with_fx(|g| g.isolation = Isolation::Isolate), vec![blended(3)]);
         assert_eq!(names(&page(vec![context]).items), "- isolate blend pop pop -", "the context bounds what its box blends with");
         assert_eq!(names(&page(vec![blended(2)]).items), "- blend pop -", "on the root the box blends with the page");
-        let nested = element(2, BoxStyle { mix_blend_mode: BlendMode::Screen, ..Default::default() }, vec![blended(3)]);
+        let nested = element(2, BoxStyle::default().with_fx(|g| g.mix_blend_mode = BlendMode::Screen), vec![blended(3)]);
         assert_eq!(names(&page(vec![nested]).items), "- blend blend pop pop -", "a blending context is its own group");
     }
 }

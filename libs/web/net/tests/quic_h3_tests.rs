@@ -486,6 +486,128 @@ fn alt_svc_upgrade_uses_h3_then_falls_back_when_udp_is_silent() -> io::Result<()
 }
 
 #[test]
+fn chromium_h3_hybrid_handshake_control_stream_and_request_order() -> io::Result<()> {
+    use h3::frame::{self, is_grease_id, ENABLE_CONNECT_PROTOCOL, H3_DATAGRAM};
+    use makepad_os_net::tls13::TlsHelloProfile;
+
+    fn frame_data<'a>(input: &mut &'a [u8]) -> io::Result<(u64, &'a [u8])> {
+        let kind = wire::varint(input)?;
+        let len = wire::varint(input)? as usize;
+        Ok((kind, wire::take(input, len)?))
+    }
+
+    let profile = TlsHelloProfile::Chromium;
+    let (mut cc, sc) = identity();
+    cc.hello_profile = profile;
+    let mut pair = QuicPair::new(cc, sc, TransportParams::browser_for_profile(profile))?;
+    handshake(&mut pair)?;
+    assert!(pair.client.issue_connection_id().is_err(), "zero-length source CID");
+    let mut client = H3Connection::browser_for_profile(NetLimits::default(), profile);
+    client.start(&mut pair.client)?;
+    client.start(&mut pair.client)?;
+    let req = makepad_web_net::RawHttpRequest {
+        method: "GET".into(), url: Url::parse("https://localhost/item").unwrap(),
+        headers: vec![("Priority".into(), "u=0, i".into())], body: vec![],
+    };
+    assert_eq!(client.send_request(&mut pair.client, &req)?, 0);
+    let (mut control, mut request) = (Vec::new(), Vec::new());
+    for _ in 0..100 {
+        pair.step(5)?;
+        while let Some(event) = pair.server.as_mut().unwrap().next_event() {
+            if let quic::Event::Stream { id, data, .. } = event {
+                match id {
+                    0 => request.extend(data),
+                    2 => control.extend(data),
+                    _ => panic!("unexpected stream {id}"),
+                }
+            }
+        }
+    }
+    let mut bytes = control.as_slice();
+    assert_eq!(wire::varint(&mut bytes)?, 0);
+    let (kind, body) = frame_data(&mut bytes)?;
+    assert_eq!(kind, frame::SETTINGS);
+    let settings = frame::decode_settings(body)?;
+    assert_eq!(settings.iter().take(4).map(|(&k, &v)| (k, v)).collect::<Vec<_>>(),
+        [(1, 65_536), (6, 262_144), (7, 100), (H3_DATAGRAM, 1)]);
+    assert!(!settings.contains_key(&ENABLE_CONNECT_PROTOCOL));
+    assert_eq!(settings.keys().filter(|id| **id != H3_DATAGRAM && is_grease_id(**id)).count(), 1);
+    let (kind, grease) = frame_data(&mut bytes)?;
+    assert!(is_grease_id(kind) && grease.len() == 1);
+    let (kind, priority) = frame_data(&mut bytes)?;
+    assert_eq!(kind, 0xf0700);
+    assert_eq!(priority, b"\0u=0, i");
+    assert!(bytes.is_empty());
+    let mut bytes = request.as_slice();
+    let (kind, body) = frame_data(&mut bytes)?;
+    assert_eq!(kind, frame::HEADERS);
+    let fields = h3::qpack::decode(body, &NetLimits::default()).unwrap();
+    assert_eq!(fields.iter().map(|(k, _)| k.as_str()).collect::<Vec<_>>(),
+        [":method", ":authority", ":scheme", ":path", "priority"]);
+    assert_eq!(fields[4].1, "u=0, i");
+    Ok(())
+}
+
+#[test]
+fn chromium_h3_response_waits_for_the_qpack_inserts_it_uses() -> io::Result<()> {
+    use h3::{frame, H3Event};
+    use makepad_os_net::tls13::TlsHelloProfile;
+
+    let profile = TlsHelloProfile::Chromium;
+    let (mut cc, sc) = identity();
+    cc.hello_profile = profile;
+    let mut pair = QuicPair::new(cc, sc, TransportParams::browser_for_profile(profile))?;
+    handshake(&mut pair)?;
+    let mut client = H3Connection::browser_for_profile(NetLimits::default(), profile);
+    client.start(&mut pair.client)?;
+    for path in ["/kept", "/reset"] {
+        let url = Url::parse(&format!("https://localhost{path}")).unwrap();
+        let req = makepad_web_net::RawHttpRequest { method: "GET".into(), url, headers: vec![], body: vec![] };
+        client.send_request(&mut pair.client, &req)?;
+    }
+    for _ in 0..20 { pair.step(5)?; }
+
+    // Both sections need the first insert: static `:status: 200`, then the newest dynamic entry.
+    let section = frame::encode(frame::HEADERS, &[2, 0, 0xd9, 0x80])?;
+    let server = pair.server.as_mut().unwrap();
+    let control = server.open_stream(true)?;
+    server.send_stream(control, &[&[0], frame::settings(false)?.as_slice()].concat(), false)?;
+    server.send_stream(0, &[section.as_slice(), &frame::encode(frame::DATA, b"ok")?].concat(), true)?;
+    server.send_stream(4, &section, false)?;
+    for _ in 0..20 { pair.step(5)?; client.poll(&mut pair.client)?; }
+    assert_eq!(client.next_event(), Some(H3Event::Settings));
+    assert_eq!(client.next_event(), None);
+
+    let server = pair.server.as_mut().unwrap();
+    server.reset_stream(4, 0x10c)?;
+    for _ in 0..20 { pair.step(5)?; client.poll(&mut pair.client)?; }
+    assert_eq!(client.next_event(), Some(H3Event::Reset(4, 0x10c)));
+    let server = pair.server.as_mut().unwrap();
+    let encoder = server.open_stream(true)?;
+    server.send_stream(encoder, b"\x02\x3f\xbd\x01\x4acustom-key\x0ccustom-value", false)?;
+    for _ in 0..20 { pair.step(5)?; client.poll(&mut pair.client)?; }
+    let fields = vec![(":status".into(), "200".into()), ("custom-key".into(), "custom-value".into())];
+    assert_eq!(client.next_event(), Some(H3Event::Headers { id: 0, fields }));
+    assert_eq!(client.next_event(), Some(H3Event::Data { id: 0, bytes: b"ok".to_vec() }));
+    assert_eq!(client.next_event(), Some(H3Event::Finished(0)));
+    assert_eq!(client.next_event(), None);
+
+    // The decoder stream cancels request 4 and acknowledges the section of request 0. The encoder
+    // stream answers the peer's table setting with the capacity of a static encoder.
+    let (mut decoder, mut encoder) = (Vec::new(), Vec::new());
+    while let Some(event) = pair.server.as_mut().unwrap().next_event() {
+        match event {
+            quic::Event::Stream { id: 6, data, .. } => decoder.extend(data),
+            quic::Event::Stream { id: 10, data, .. } => encoder.extend(data),
+            _ => {}
+        }
+    }
+    assert_eq!((decoder.as_slice(), encoder.as_slice()), (&[3, 0x44, 0x80][..], &[2, 0x20][..]));
+    assert!(pair.client.connected());
+    Ok(())
+}
+
+#[test]
 fn h3_settings_omits_draft_webtransport_and_emits_grease_setting_and_stream() -> io::Result<()> {
     use h3::frame::{is_grease_id, ENABLE_WEBTRANSPORT, H3_DATAGRAM, MAX_FIELD_SECTION_SIZE};
     use std::collections::BTreeMap;
@@ -549,6 +671,7 @@ fn h3_post_empty_nonempty_204_and_multiplexed_session() -> io::Result<()> {
     let addr = socket.local_addr()?;
     let timeout = Duration::from_secs(5);
     let mut ep = QuicEndpoint::server(socket, sc, TransportParams::default(), timeout)?;
+    let (received, replies) = std::sync::mpsc::channel();
     let server = std::thread::spawn(move || -> io::Result<Vec<u64>> {
         let deadline = Instant::now() + timeout;
         let mut h3 = H3Connection::default();
@@ -592,8 +715,13 @@ fn h3_post_empty_nonempty_204_and_multiplexed_session() -> io::Result<()> {
                         h3.respond(c, id, status, &fields, response.is_empty())?;
                         if !response.is_empty() { h3.data(c, id, response, true)?; }
                     }
-                    ep.poll()?;
-                    return Ok(ids);
+                    // A single poll can stop at the pacing deadline. Keep
+                    // serving the connection until the clients have read.
+                    while Instant::now() < deadline {
+                        ep.poll()?;
+                        if replies.recv_timeout(Duration::from_millis(1)).is_ok() { return Ok(ids); }
+                    }
+                    return Err(io::Error::new(io::ErrorKind::TimedOut, "responses not received"));
                 }
             }
             std::thread::sleep(Duration::from_millis(1));
@@ -632,6 +760,7 @@ fn h3_post_empty_nonempty_204_and_multiplexed_session() -> io::Result<()> {
         }).collect();
         threads.into_iter().map(|t| t.join().unwrap()).collect::<Vec<_>>()
     });
+    let _ = received.send(());
     assert_eq!(server.join().unwrap()?, [0, 4, 8, 12]);
     assert_eq!(dials.load(Ordering::Relaxed), 1);
     for (result, (_, path, _, status, body)) in results.into_iter().zip(cases) {

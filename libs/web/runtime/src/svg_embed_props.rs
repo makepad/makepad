@@ -12,6 +12,11 @@ use makepad_web_types::Size;
 pub(crate) fn is_picture_element(e: &ElementData) -> bool {
     (e.ns == Namespace::Svg && e.tag == "svg")
         || (e.ns == Namespace::Html && matches!(e.tag.as_str(), "img" | "embed" | "object" | "video"))
+        || is_image_button(e)
+}
+
+pub(crate) fn is_image_button(e: &ElementData) -> bool {
+    e.is_html("input") && e.attr("type").is_some_and(|t| t.trim().eq_ignore_ascii_case("image"))
 }
 
 pub(crate) fn embed_image_url(e: &ElementData, base: &Url) -> Option<Url> {
@@ -19,6 +24,7 @@ pub(crate) fn embed_image_url(e: &ElementData, base: &Url) -> Option<Url> {
     let raw = match e.tag.as_str() {
         "img" => e.attr("src")?,
         "video" => e.attr("poster")?,
+        "input" if is_image_button(e) => e.attr("src")?,
         "embed" if allows_image_type(e.attr("type")) => e.attr("src")?,
         "object" if allows_image_type(e.attr("type")) => e.attr("data")?,
         _ => return None,

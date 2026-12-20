@@ -14,20 +14,108 @@ const CURSORS: &[&str] = &[
     "zoom-in", "zoom-out",
 ];
 
-const POINTER_EVENTS: &[&str] = &[
-    "auto", "none", "visiblepainted", "visiblefill", "visiblestroke", "visible", "painted", "fill", "stroke",
-    "all", "bounding-box",
+pub(crate) const POINTER_EVENTS: &[(&str, PointerEvents)] = &[
+    ("auto", PointerEvents::Auto), ("none", PointerEvents::None), ("visiblepainted", PointerEvents::VisiblePainted),
+    ("visiblefill", PointerEvents::VisibleFill), ("visiblestroke", PointerEvents::VisibleStroke), ("visible", PointerEvents::Visible),
+    ("painted", PointerEvents::Painted), ("fill", PointerEvents::Fill), ("stroke", PointerEvents::Stroke),
+    ("all", PointerEvents::All), ("bounding-box", PointerEvents::BoundingBox),
 ];
+
+/// A cursor image is URL-based. Check both branches of every light-dark(),
+/// writing only the selected leaf for computed style. Each token belongs to
+/// one branch or one resource, regardless of nesting depth.
+fn cursor_image(mut image: &[Token], ctx: &LengthCtx, scheme: Option<bool>) -> Option<String> {
+    let mut css = String::new();
+    let mut branches = Vec::new();
+    let mut active = true;
+    loop {
+        image = trim(image);
+        if matches!(image.first(), Some(Token::Function(n)) if n.eq_ignore_ascii_case("light-dark")) {
+            branches.push((active, false));
+            if scheme.is_none() { css.push_str("light-dark("); }
+            active &= scheme != Some(true);
+            image = &image[1..];
+            continue;
+        }
+        let end = match image.first()? {
+            Token::Url(_) => 1,
+            Token::Function(_) => crate::tokenizer::block_end(image, 0) + 1,
+            _ => return None,
+        };
+        let resource = cursor_resource(image.get(..end)?, ctx, scheme)?;
+        if active { css.push_str(&resource); }
+        image = &image[end..];
+        loop {
+            image = trim(image);
+            let Some((parent, dark)) = branches.pop() else { return image.is_empty().then_some(css) };
+            if !dark {
+                image = image.strip_prefix(&[Token::Comma])?;
+                branches.push((parent, true));
+                active = parent && scheme != Some(false);
+                if scheme.is_none() { css.push_str(", "); }
+                break;
+            }
+            image = image.strip_prefix(&[Token::RightParen])?;
+            if scheme.is_none() { css.push(')'); }
+        }
+    }
+}
+
+fn cursor_resource(image: &[Token], ctx: &LengthCtx, scheme: Option<bool>) -> Option<String> {
+    if let Some(request) = crate::url_mod::parse_url_request(image) { return Some(request.css()); }
+    let (name, args) = comp_function(image)?;
+    if !name.eq_ignore_ascii_case("image-set") && !name.eq_ignore_ascii_case("-webkit-image-set") {
+        return None;
+    }
+    for entry in comma_items(args) {
+        let choices = split_components(entry);
+        let first = *choices.first()?;
+        if !matches!(first, [Token::String(_)]) && crate::url_mod::url_value(first).is_none() {
+            return None;
+        }
+    }
+    let color = ColorCtx { current: makepad_web_types::Color::BLACK, dark_mode: scheme.unwrap_or(false) };
+    crate::bg_parse::parse_image(image, ctx, color)?;
+    crate::extra_props::serialize_image_set(args, ctx, color, scheme.is_some(), false)
+}
+
+pub(crate) fn cursor(v: &[Token], ctx: &LengthCtx, scheme: Option<bool>) -> Option<(Cursor, String)> {
+    let parts = split_commas(v);
+    let (last, images) = parts.split_last()?;
+    let word = comp_ident(trim(last)).filter(|w| CURSORS.iter().any(|k| w.eq_ignore_ascii_case(k)))?;
+    let keyword = word.to_ascii_lowercase();
+    let mut css = String::new();
+    for p in images {
+        let parts = split_components(p);
+        let (image, hotspot) = parts.split_first()?;
+        css.push_str(&cursor_image(image, ctx, scheme)?);
+        if !hotspot.is_empty() {
+            let [x, y] = hotspot else { return None };
+            css.push_str(&format!(" {} {}", parse_number(x, ctx)?, parse_number(y, ctx)?));
+        }
+        css.push_str(", ");
+    }
+    let cursor = Cursor::for_keyword(&keyword);
+    if css.is_empty() { return Some((cursor, keyword)); }
+    css.push_str(&keyword);
+    Some((cursor, css))
+}
 
 impl Builder<'_> {
     pub(crate) fn set_foreground(&mut self, color: makepad_web_types::Color, css: Option<String>, inherits: bool) {
         self.bx.inherits_color = inherits;
         set_inh!(self, color, color);
-        if css.is_some() || self.inherited.ext.as_ref().is_some_and(|e| e.color_css.is_some()) {
-            let mut ext = self.inherited.ext.as_deref().cloned().unwrap_or_default();
-            ext.color_css = css;
-            set_inh!(self, ext, Some(Arc::new(ext)));
-        }
+        set_inh!(self, ext.color_css, css);
+    }
+
+    /// Turns a declared `add()` or `auto-add` into the depth it computes to (MathML Core).
+    pub(crate) fn compute_math_depth(&mut self) {
+        let extra = |i: &crate::style::InheritedStyle, id| i.ext.as_ref().and_then(|e| e.extra(id)).map(str::to_owned);
+        let Some(declared) = extra(&self.inherited, PropId::MathDepth) else { return };
+        let parent = extra(&self.parent.inherited, PropId::MathDepth).and_then(|d| d.parse().ok()).unwrap_or(0);
+        let compact = extra(&self.parent.inherited, PropId::MathStyle).as_deref() == Some("compact");
+        let Some(depth) = crate::props_ext::computed_math_depth(&declared, parent, compact) else { return };
+        self.set_inh_extra(PropId::MathDepth, Some(depth.to_string()));
     }
 
     pub(crate) fn apply_text(&mut self, id: PropId, v: &[Token]) -> bool {
@@ -59,32 +147,24 @@ impl Builder<'_> {
                     [word] if ident_in(word, &["oblique"]) => (true, Some("oblique".to_owned())),
                     [word, angle] if ident_in(word, &["oblique"]) && !matches!(angle, [Token::Number { .. }]) => {
                         let Some(deg) = crate::values::parse_angle_ctx(angle, &ctx) else { return false };
-                        if !(-90.0..=90.0).contains(&deg) { return false }
-                        let s = if deg == 0.0 {
-                            None
-                        } else if (deg - 14.0).abs() < 1e-6 {
-                            Some("oblique".to_owned())
-                        } else {
-                            Some(format!("oblique {}deg", if deg == 0.0 { 0.0 } else { deg }))
-                        };
+                        // A literal angle out of range is invalid; a math function's result clamps.
+                        if !matches!(angle, [Token::Function(_), ..]) && !(-90.0..=90.0).contains(&deg) { return false }
+                        let deg = deg.clamp(-90.0, 90.0);
+                        let s = (deg != 0.0).then(|| format!("oblique {}deg", crate::cssom_serialize::num(deg)));
                         (deg != 0.0, s)
                     }
                     _ => return false,
                 };
                 set_inh!(self, font_italic, i);
-                if ext_css.is_some() || self.inherited.ext.as_ref().is_some_and(|e| e.extra(P::FontStyle).is_some()) {
-                    let mut e = self.inherited.ext.as_deref().cloned().unwrap_or_default();
-                    e.set_extra(P::FontStyle, ext_css);
-                    set_inh!(self, ext, Some(Arc::new(e)));
-                }
+                self.set_inh_extra(id, ext_css);
             }
             P::LineHeight => {
                 let lh = if ident_in(v, &["normal"]) {
                     Some(LineHeight::Normal)
                 } else if let Some(n) = single(v).and_then(|c| crate::calc::parse_number_with_pct_base(c, &ctx, ctx.font_size)) {
-                    (n >= 0.0).then_some(LineHeight::Number(n))
+                    Some(LineHeight::Number(n.max(0.0)))
                 } else {
-                    parse_lp(v, &ctx).map(|l| LineHeight::Px(l.resolve(ctx.font_size)))
+                    parse_lp(v, &ctx).map(|l| LineHeight::Px(l.resolve(ctx.font_size).max(0.0)))
                 };
                 let Some(lh) = lh else { return false };
                 set_inh!(self, line_height, lh);
@@ -104,21 +184,11 @@ impl Builder<'_> {
                     ext_css = Some("justify-all");
                     TextAlign::Justify
                 } else {
-                    let table = [
-                        ("start", TextAlign::Start), ("end", TextAlign::End), ("left", TextAlign::Left),
-                        ("right", TextAlign::Right), ("center", TextAlign::Center), ("justify", TextAlign::Justify),
-                        ("-webkit-center", TextAlign::Center), ("-moz-center", TextAlign::Center),
-                        ("-webkit-left", TextAlign::Left), ("-webkit-right", TextAlign::Right),
-                    ];
-                    let Some(a) = kw(v, &table) else { return false };
+                    let Some(a) = kw(v, crate::prepared_fast::TEXT_ALIGN) else { return false };
                     a
                 };
                 set_inh!(self, text_align, a);
-                if ext_css.is_some() || self.inherited.ext.as_ref().is_some_and(|e| e.text_align_css.is_some()) {
-                    let mut e = self.inherited.ext.as_deref().cloned().unwrap_or_default();
-                    e.text_align_css = ext_css;
-                    set_inh!(self, ext, Some(Arc::new(e)));
-                }
+                set_inh!(self, ext.text_align_css, ext_css);
             }
             P::TextTransform => {
                 let (t, ext_css) = if ident_in(v, &["none"]) {
@@ -127,7 +197,7 @@ impl Builder<'_> {
                     (TextTransform::None, Some("math-auto".to_owned()))
                 } else {
                     let (mut case, mut fw, mut kana) = (None, false, false);
-                    for c in split_components(v) {
+                    for c in components(v) {
                         match comp_ident(c).map(str::to_ascii_lowercase).as_deref() {
                             Some("uppercase") if case.is_none() => case = Some(("uppercase", TextTransform::Uppercase)),
                             Some("lowercase") if case.is_none() => case = Some(("lowercase", TextTransform::Lowercase)),
@@ -147,15 +217,11 @@ impl Builder<'_> {
                     (tt, ext)
                 };
                 set_inh!(self, text_transform, t);
-                if ext_css.is_some() || self.inherited.ext.as_ref().is_some_and(|e| e.text_transform_css.is_some()) {
-                    let mut e = self.inherited.ext.as_deref().cloned().unwrap_or_default();
-                    e.text_transform_css = ext_css;
-                    set_inh!(self, ext, Some(Arc::new(e)));
-                }
+                set_inh!(self, ext.text_transform_css, ext_css);
             }
             P::TextIndent => {
                 let (mut len, mut flags) = (None, 0u8);
-                for c in split_components(v) {
+                for c in components(v) {
                     if ident_in(c, &["hanging"]) && flags & 1 == 0 {
                         flags |= 1;
                     } else if ident_in(c, &["each-line"]) && flags & 2 == 0 {
@@ -169,11 +235,7 @@ impl Builder<'_> {
                 }
                 let Some(l) = len else { return false };
                 set_inh!(self, text_indent, l);
-                if flags != 0 || self.inherited.ext.as_ref().is_some_and(|e| e.text_indent_flags != 0) {
-                    let mut e = self.inherited.ext.as_deref().cloned().unwrap_or_default();
-                    e.text_indent_flags = flags;
-                    set_inh!(self, ext, Some(Arc::new(e)));
-                }
+                set_inh!(self, ext.text_indent_flags, flags);
             }
             P::OverflowWrap => {
                 let Some(w) = kw(v, &[("normal", OverflowWrap::Normal), ("anywhere", OverflowWrap::Anywhere), ("break-word", OverflowWrap::BreakWord)]) else { return false };
@@ -188,71 +250,29 @@ impl Builder<'_> {
                 ];
                 let Some((w, ext_css)) = kw(v, &table) else { return false };
                 set_inh!(self, word_break, w);
-                if ext_css.is_some() || self.inherited.ext.as_ref().is_some_and(|e| e.word_break_css.is_some()) {
-                    let mut e = self.inherited.ext.as_deref().cloned().unwrap_or_default();
-                    e.word_break_css = ext_css;
-                    set_inh!(self, ext, Some(Arc::new(e)));
-                }
+                set_inh!(self, ext.word_break_css, ext_css);
             }
             P::Visibility => {
-                let Some(x) = kw(v, &[("visible", Visibility::Visible), ("hidden", Visibility::Hidden), ("collapse", Visibility::Collapse)]) else { return false };
+                let Some(x) = kw(v, crate::prepared_fast::VISIBILITY) else { return false };
                 set_inh!(self, visibility, x);
             }
             P::Cursor => {
-                // The last component is the keyword; `url()` fallbacks precede it.
-                let parts = crate::values::split_commas(v);
-                let (last, images) = parts.split_last().expect("split_commas is never empty");
-                let mut url_strs = Vec::with_capacity(images.len());
-                for p in images {
-                    match split_components(p).as_slice() {
-                        [url] => {
-                            let Some(u) = crate::bg_parse::url_value(url) else { return false };
-                            url_strs.push(format!("url({})", crate::tokenizer::serialize(&[Token::String(u.to_owned())])));
-                        }
-                        [url, x, y] => {
-                            let Some(u) = crate::bg_parse::url_value(url) else { return false };
-                            let (Some(xv), Some(yv)) = (parse_number(x, &ctx), parse_number(y, &ctx)) else { return false };
-                            url_strs.push(format!("url({}) {xv} {yv}", crate::tokenizer::serialize(&[Token::String(u.to_owned())])));
-                        }
-                        _ => return false,
-                    }
-                }
-                let word = comp_ident(trim(last)).filter(|w| CURSORS.iter().any(|k| w.eq_ignore_ascii_case(k)));
-                let Some(word) = word else { return false };
-                let kw_lower = word.to_ascii_lowercase();
-                let c = match kw_lower.as_str() {
-                    "auto" => Cursor::Auto,
-                    "pointer" => Cursor::Pointer,
-                    "text" | "vertical-text" => Cursor::Text,
-                    "move" | "grab" | "grabbing" | "all-scroll" => Cursor::Move,
-                    "crosshair" => Cursor::Crosshair,
-                    "not-allowed" | "no-drop" => Cursor::NotAllowed,
-                    _ => Cursor::Default,
-                };
+                let Some((c, css)) = cursor(v, &ctx, Some(self.dark_mode)) else { return false };
                 set_inh!(self, cursor, c);
-                let cursor_css = if !url_strs.is_empty() {
-                    url_strs.push(kw_lower);
-                    Some(url_strs.join(", "))
-                } else {
-                    None
-                };
-                if cursor_css.is_some() || self.inherited.ext.as_ref().is_some_and(|e| e.extra(P::Cursor).is_some()) {
-                    let mut e = self.inherited.ext.as_deref().cloned().unwrap_or_default();
-                    e.set_extra(P::Cursor, cursor_css);
-                    Arc::make_mut(&mut self.inherited).ext = Some(Arc::new(e));
-                }
+                let exact = matches!(css.as_str(), "auto" | "default" | "pointer" | "text" | "move" | "crosshair" | "not-allowed");
+                let cursor_css = (!exact).then_some(css);
+                self.set_inh_extra(id, cursor_css);
             }
             P::PointerEvents => {
-                let Some(word) = comp_ident(v).filter(|w| POINTER_EVENTS.iter().any(|k| w.eq_ignore_ascii_case(k))) else { return false };
-                let p = if word.eq_ignore_ascii_case("none") {
-                    PointerEvents::None
-                } else {
-                    PointerEvents::Auto
-                };
+                let Some(p) = kw(v, POINTER_EVENTS) else { return false };
                 set_inh!(self, pointer_events, p);
             }
             P::ListStyleType => {
-                let Some(t) = comp_ident(v).and_then(list_style_type) else { return false };
+                let temporary;
+                let arena = match self.markers { Some(a) => a, None => { temporary = Default::default(); &temporary } };
+                let Some((t, css)) = crate::counters::parse_style_type(v, arena) else { return false };
+                let written = (css != crate::cssom_serialize::keyword(t)).then_some(css);
+                self.set_inh_extra(id, written);
                 set_inh!(self, list_style_type, t);
             }
             P::Direction => {
@@ -260,55 +280,12 @@ impl Builder<'_> {
                 set_inh!(self, direction, d);
             }
             P::VerticalAlign => {
-                let table = [
-                    ("baseline", VerticalAlign::Baseline),
-                    ("top", VerticalAlign::Top),
-                    ("middle", VerticalAlign::Middle),
-                    ("bottom", VerticalAlign::Bottom),
-                    ("text-top", VerticalAlign::TextTop),
-                    ("text-bottom", VerticalAlign::TextBottom),
-                    ("sub", VerticalAlign::Sub),
-                    ("super", VerticalAlign::Super),
-                ];
-                let a = kw(v, &table).or_else(|| {
-                    // A percentage is of the line height.
-                    parse_lp(v, &ctx).map(|l| VerticalAlign::Length(l.resolve(self.inherited.line_height_px(ctx.font_size * 1.2))))
-                });
-                let Some(a) = a else { return false };
-                self.bx.vertical_align = a;
+                let height = self.inherited.line_height_px(ctx.font_size * 1.2);
+                return crate::svg_props::apply_vertical(&mut self.bx, v, &ctx, height);
             }
             P::TextDecorationLine => {
-                let mut line = TextDecorationLine::default();
-                let mut blink = false;
-                for c in split_components(v) {
-                    match comp_ident(c).map(str::to_ascii_lowercase).as_deref() {
-                        Some("none") if ident_in(v, &["none"]) => {}
-                        Some("blink") if !blink => blink = true,
-                        Some("underline") if !line.underline => line.underline = true,
-                        Some("overline") if !line.overline => line.overline = true,
-                        Some("line-through") if !line.line_through => line.line_through = true,
-                        _ => return false,
-                    }
-                }
-                self.bx.text_decoration_line = line;
-            }
-            P::TextDecorationColor => {
-                let has_cc = crate::color_rcs::contains_currentcolor(v);
-                if ident_in(v, &["currentcolor"]) {
-                    self.bx.text_decoration_color = None;
-                    if let Some(ext) = self.bx.ext.as_mut() { ext.set_computed_color(id, None); }
-                    self.bx.ext.get_or_insert_with(Default::default).set_deferred_color(id, Some(Arc::from(v)));
-                } else if let Some(pc) = self.parse_color_origin(v, false) {
-                    self.bx.text_decoration_color = Some(pc.rgba());
-                    let css_opt = (!pc.is_legacy).then(|| pc.serialize_computed());
-                    if css_opt.is_some() || has_cc || self.bx.ext.is_some() {
-                        let ext = self.bx.ext.get_or_insert_with(Default::default);
-                        ext.set_computed_color(id, css_opt);
-                        ext.set_deferred_color(id, has_cc.then(|| Arc::from(v)));
-                    }
-                } else {
-                    return false;
-                }
+                let Some(line) = crate::text_props::decoration_line(v) else { return false };
+                self.bx.paint_mut().text_decoration_line = line;
             }
             _ => return false,
         }

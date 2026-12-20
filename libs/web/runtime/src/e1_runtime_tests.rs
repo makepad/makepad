@@ -221,8 +221,10 @@ fn font_integrity_needs_cross_origin_modifier_cross_origin() {
 fn decoded_raster(page: &mut PageSession, orientation: u8, opaque: bool) -> (usize, makepad_web_types::ImageHandle, Size) {
     use crate::{fetch_worker::DecodedPayload, tree_build::ImageState};
     let idx = page.host.page.pictures.states.len();
-    let payload = DecodedPayload::ImageRgba { width: 2, height: 1, rgba: vec![255,0,0,255, 0,0,255,255],
-        exif_orientation: orientation, opaque };
+    let rgba = vec![255,0,0,255, 0,0,255,255];
+    let encoded = makepad_image_decode::encode_qoi_rgba(2, 1, &rgba).unwrap();
+    let payload = DecodedPayload::ImageRgba { width: 2, height: 1, intrinsic: (2, 1), encoded, rgba,
+        samples: Default::default(), exif_orientation: orientation, opaque };
     let (state, _) = crate::media_js::decoded_picture_state(&mut page.host, idx, payload);
     page.host.page.pictures.states.push(state);
     let ImageState::Raster { handle, size } = state else { panic!("expected raster") };
@@ -247,6 +249,37 @@ fn opaque_pictures_ignore_image_orientation_none() {
 }
 
 #[test]
+fn starting_a_canvas_crossfade_only_repaints() {
+    let mut p = load("<body><canvas id=c style='opacity:0.2'></canvas></body>", RuntimeConfig::default(), MockTransport::default());
+    p.advance_time(Duration::ZERO, true, &mut FixedTextMeasurer);
+    let before = p.render_work().boxes_laid_out;
+    assert_eq!(js(&mut p, "var canvas = document.getElementById('c');
+        var fade = canvas.animate([{opacity:0.3}, {opacity:0.9}], {duration:1000,fill:'forwards'});
+        getComputedStyle(canvas).opacity"), "0.3");
+    p.advance_time(Duration::from_millis(500), true, &mut FixedTextMeasurer);
+    assert_eq!(js(&mut p, "getComputedStyle(canvas).opacity"), "0.6");
+    assert_eq!(p.render_work().boxes_laid_out, before);
+    assert_eq!(js(&mut p, "canvas.animate([{width:'120px'}, {width:'180px'}], 1000); canvas.offsetWidth"), "120");
+    assert!(p.render_work().boxes_laid_out > before);
+}
+
+#[test]
+fn detached_canvas_and_svg_preparation_leave_the_document_alone() {
+    let mut p = load("<body><div>Player</div></body>", RuntimeConfig::default(), MockTransport::default());
+    let before = p.render_work().boxes_laid_out;
+    assert_eq!(js(&mut p, "var canvas = document.createElement('canvas');
+        var ctx = canvas.getContext('2d'); canvas.width = 120; canvas.height = 60;
+        var icon = document.createElementNS('http://www.w3.org/2000/svg', 'use');
+        var link = 'http://www.w3.org/1999/xlink';
+        icon.setAttributeNS(link, 'xlink:href', '#start');
+        icon.setAttributeNS(link, 'xlink:href', '#play');
+        [ctx.canvas.width, ctx.canvas.height, icon.getAttributeNS(link, 'href')].join()"), "120,60,#play");
+    assert_eq!(p.render_work().boxes_laid_out, before);
+    assert_eq!(js(&mut p, "document.body.appendChild(canvas); canvas.offsetWidth"), "120");
+    assert_eq!(js(&mut p, "canvas.width = 210; canvas.offsetWidth"), "210");
+}
+
+#[test]
 fn canvas_draw_image_honours_canvas_image_orientation_none() {
     let mut page = load("<img id='srcPic'><canvas id='dst' width='2' height='2'></canvas>", RuntimeConfig::default(), MockTransport::default());
     let node = page.host.page.dom.get_element_by_id(page.host.page.doc, "srcPic").unwrap();
@@ -263,7 +296,7 @@ fn canvas_draw_image_honours_canvas_image_orientation_none() {
         if !opaque { page.host.page.image_meta.insert(idx, (page.host.page.doc, crate::session_ext::CorsSetting::Anonymous)); }
         page.host.canvases.get_mut(&dst).unwrap().origin_clean = true;
         let read = js(&mut page, &format!("dst.style.imageOrientation='{orientation}'; drawPixels()"));
-        let p = &page.host.canvases[&dst].rgba;
+        let p = &page.host.canvases[&dst].srgb8();
         let drawn: String = [0, 4, 8, 12].iter().map(|&i| if p[i] == 255 { 'R' } else if p[i + 2] == 255 { 'B' } else { '.' }).collect();
         assert_eq!(drawn, expected, "EXIF {exif}, opaque={opaque}, image-orientation={orientation}");
         assert_eq!(read, if opaque { "SecurityError" } else { expected }, "script reads back only what it may read (opaque={opaque})");
@@ -390,7 +423,7 @@ fn ahem_rig_mirrors_font_ops_for_script_layout() {
         italic: false, unicode_ranges: vec![], sfnt_bytes: data.clone() };
     let mut runner = SoftwareTextMeasurer::default();
     assert!(runner.fonts.put(handle.0, "Article", 400, 400, false, &[], &data));
-    let spec = FontSpec { families: vec!["Article".into()], size_px: 20., ..Default::default() };
+    let spec = FontSpec { families: FontSpec::families_from_strs(&["Article"]), size_px: 20., ..Default::default() };
     let expected = runner.measure_width(&spec, "iiii").round();
     assert_ne!(expected, AhemTextMeasurer.measure_width(&spec, "iiii").round());
     assert_eq!(js(&mut page, "target.textContent='iiii'; target.offsetWidth"), expected.to_string(),
@@ -427,4 +460,54 @@ fn remembered_size_forgotten_when_auto_is_lost() {
     let sizes = js(&mut page, "target.classList.add('skip'); var remembered = size(); \
         target.classList.remove('auto'); var basic = size(); target.classList.add('auto'); [remembered,basic,size()].join('|')");
     assert_eq!(sizes, "100,50|0,0|1,2", "remembered, basic containment, then the auto fallback");
+}
+
+/// An inline style's SVG presentation properties read back through `element.style` (three.js
+/// `SVGLoader` takes a path's `fill` from `node.style.fill`), for parsed SVG and HTML alike.
+#[test]
+fn inline_style_reads_back_svg_presentation_properties() {
+    let mut page = load("<div id='d' style='fill: #00ff00; stroke-width: 2'></div>", RuntimeConfig::default(), MockTransport::default());
+    let out = js(&mut page, "const doc = new DOMParser().parseFromString('<svg xmlns=\"http://www.w3.org/2000/svg\">\
+        <g style=\"fill: #ffffff; stroke:#000000; stroke-width:0.172\"><path d=\"M0 0L1 1\" style=\"fill: red; fill: #cc7226\"/></g></svg>', 'image/svg+xml'); \
+        const g = doc.querySelector('g'), p = doc.querySelector('path'); \
+        [g.style.fill, g.style.stroke, g.style.strokeWidth, p.style.fill, p.style.stroke, d.style.fill, d.style.getPropertyValue('stroke-width'), d.style.color].join('|')");
+    assert_eq!(out, "rgb(255, 255, 255)|rgb(0, 0, 0)|0.172|rgb(204, 114, 38)||rgb(0, 255, 0)|2|");
+}
+
+#[test]
+fn iframe_pointer_capture_tracks_drag_inside_and_outside_frame() {
+    let srcdoc = "<style>html,body,#c{margin:0;width:100%;height:100%;display:block}</style><canvas id=c></canvas><script>\
+        window.log = [];\
+        const c = document.getElementById('c');\
+        c.addEventListener('pointerdown', e => {\
+            c.setPointerCapture(e.pointerId);\
+            window.log.push('down:' + e.clientX + ',' + e.clientY);\
+            const onMove = m => window.log.push('move:' + m.clientX + ',' + m.clientY);\
+            const onUp = u => {\
+                window.log.push('up:' + u.clientX + ',' + u.clientY);\
+                c.releasePointerCapture(u.pointerId);\
+                c.ownerDocument.removeEventListener('pointermove', onMove);\
+                c.ownerDocument.removeEventListener('pointerup', onUp);\
+            };\
+            c.ownerDocument.addEventListener('pointermove', onMove);\
+            c.ownerDocument.addEventListener('pointerup', onUp);\
+        });\
+    </script>";
+    let html = format!(
+        "<!doctype html><style>html,body{{margin:0}}iframe{{position:fixed;left:100px;top:50px;width:200px;height:150px;border:0}}</style>\
+         <iframe id=f srcdoc=\"{srcdoc}\"></iframe>"
+    );
+    let mut page = load(&html, RuntimeConfig::default(), MockTransport::default());
+    page.poll_until_idle(&mut FixedTextMeasurer, Duration::from_secs(2));
+    frame(&mut page);
+    let mut send = |ev| {
+        page.handle_command(PageCommand::Input(ev), &mut FixedTextMeasurer);
+        frame(&mut page);
+    };
+    send(makepad_web_types::WebInputEvent::MouseDown { x: 150.0, y: 100.0, button: 0, clicks: 1 });
+    send(makepad_web_types::WebInputEvent::MouseMove { x: 180.0, y: 110.0 });
+    send(makepad_web_types::WebInputEvent::MouseMove { x: 20.0, y: 30.0 });
+    send(makepad_web_types::WebInputEvent::MouseUp { x: 20.0, y: 30.0, button: 0 });
+    assert_eq!(js(&mut page, "document.getElementById('f').contentWindow.log.join('|')"),
+        "down:50,50|move:80,60|move:-80,-20|up:-80,-20");
 }

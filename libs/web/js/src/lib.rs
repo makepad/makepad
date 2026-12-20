@@ -16,7 +16,13 @@ pub mod atom;
 pub mod bench;
 pub mod bigint;
 mod builtins;
+/// UAX #15, for hosts that need the engine's Unicode data (IDNA).
+pub use builtins::normalize::normalized;
 pub mod bytecode;
+pub mod code_cache;
+pub use code_cache::{
+    code_cache_stats, process_code_cache, set_code_cache_dir, CachedScript, CodeCache, CodeCacheChoice, CodeCacheStats,
+};
 pub mod compiler;
 pub mod conformance;
 pub mod error;
@@ -54,6 +60,8 @@ pub use module::{
 pub mod object;
 pub(crate) mod object_slots;
 pub mod parser;
+pub mod reg_alloc;
+pub mod reg_bytecode;
 pub mod regexp;
 pub mod scope;
 pub mod shape;
@@ -65,15 +73,98 @@ pub(crate) mod wtf16;
 pub use atom::Atom;
 pub use builtins::shared_buffer::SharedBlock;
 pub use bytecode::JsBudget;
-pub use error::{ErrorKind, JsException};
+pub use error::{BudgetLimit, ErrorKind, JsException};
 pub use gc::{GcTracer, HeapStats, HostTraceHook};
 pub use object::{DataViewInfo, HostClassDef, HostClassId, ObjectKind, PropFlags, ProxyInfo, TypedArrayInfo};
 pub use object_class::ObjectClass;
 pub use value::{JsValue, ObjId, StrId, SymId};
 pub use vm::snapshot::VmTemplate;
-pub use vm::{ClockHook, CompileStringsHook, ConsoleHook, GlobalLexTable, JsContext, NativeCallback};
+pub use vm::{ClockHook, CompileStringsHook, ConsoleHook, GlobalLexTable, JsContext, NativeCallback, RealmId};
 
 use vm::Vm;
+
+/// Plain wasm targets have no system monotonic clock. Keep counting work
+/// there without making script execution depend on a host timer.
+struct StatsTimer(Option<std::time::Instant>);
+
+impl StatsTimer {
+    fn start() -> Self {
+        Self((!cfg!(all(target_family = "wasm", target_os = "unknown"))).then(std::time::Instant::now))
+    }
+
+    fn elapsed(self) -> std::time::Duration {
+        self.0.map_or(std::time::Duration::ZERO, |t| t.elapsed())
+    }
+}
+
+/// Cumulative work in a runtime. Parse and compile cover scripts, modules,
+/// eval and Function constructors. First calls (including their reparse)
+/// and garbage collection are separate, non-overlapping intervals.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ParseStats {
+    pub parse_ns: u64,
+    pub compile_ns: u64,
+    pub lazy_compile_ns: u64,
+    pub lazy_compiles: u64,
+    /// Bytes reparsed on first calls, excluding child spans skipped by seeking.
+    pub lazy_reparsed_bytes: u64,
+    pub stubs_made: u64,
+    /// High-water mark of live expression, statement, class and function nodes.
+    pub peak_ast_nodes: usize,
+    /// Bodies for which bytecode was emitted, including first calls and
+    /// bodies taken from the code cache.
+    pub funcs_compiled: u64,
+    pub gc_ns: u64,
+    /// Scripts taken from the code cache (`code_cache.rs`) instead of
+    /// parsed and compiled, and the time making them in this runtime.
+    pub cache_hits: u64,
+    pub cache_hydrate_ns: u64,
+}
+
+impl ParseStats {
+    /// Work between two snapshots. The AST peak remains a lifetime high-water mark.
+    pub fn since(self, before: Self) -> Self {
+        Self {
+            parse_ns: self.parse_ns - before.parse_ns,
+            compile_ns: self.compile_ns - before.compile_ns,
+            lazy_compile_ns: self.lazy_compile_ns - before.lazy_compile_ns,
+            lazy_compiles: self.lazy_compiles - before.lazy_compiles,
+            lazy_reparsed_bytes: self.lazy_reparsed_bytes - before.lazy_reparsed_bytes,
+            stubs_made: self.stubs_made - before.stubs_made,
+            peak_ast_nodes: self.peak_ast_nodes,
+            funcs_compiled: self.funcs_compiled - before.funcs_compiled,
+            gc_ns: self.gc_ns - before.gc_ns,
+            cache_hits: self.cache_hits - before.cache_hits,
+            cache_hydrate_ns: self.cache_hydrate_ns - before.cache_hydrate_ns,
+        }
+    }
+}
+
+impl Vm {
+    fn parse_and_compile<T, U>(
+        &mut self,
+        parse: impl FnOnce(&mut atom::AtomTable) -> Result<T, token::ParseError>,
+        compile: impl FnOnce(T, &atom::AtomTable, &mut gc::GcHeap) -> Result<U, token::ParseError>,
+    ) -> Result<U, token::ParseError> {
+        let start = StatsTimer::start();
+        let parsed = parse(&mut self.atoms);
+        self.heap.parse_stats.parse_ns += start.elapsed().as_nanos() as u64;
+        let parsed = parsed?;
+        let start = StatsTimer::start();
+        let result = compile(parsed, &self.atoms, &mut self.heap);
+        self.heap.parse_stats.compile_ns += start.elapsed().as_nanos() as u64;
+        result
+    }
+
+    /// Parses and compiles script code, bypassing the code cache.
+    pub(crate) fn compile_script_fresh(&mut self, source: &str, filename: StrId) -> Result<value::FuncId, token::ParseError> {
+        let lazy = self.heap.lazy_functions;
+        self.parse_and_compile(
+            |atoms| parser::parse_script_with_lazy(source, atoms, lazy),
+            |(ast, root), atoms, heap| compiler::compile_script(&ast, root, atoms, heap, filename),
+        )
+    }
+}
 
 /// The phase in which a script or module failed: an early (parse or
 /// compile) error, a module linking error, or an exception while running.
@@ -88,8 +179,7 @@ pub enum EvalPhase {
 /// early error is thrown as a `SyntaxError` (and kept as `last_exception`).
 pub(crate) fn compile_script_closure(vm: &mut Vm, source: &str, filename: &str) -> Result<ObjId, JsException> {
     let source_name = vm.heap.alloc_string(std::rc::Rc::from(filename));
-    let compiled = parser::parse_script(source, &mut vm.atoms)
-        .and_then(|(ast, root)| compiler::compile_script(&ast, root, &vm.atoms, &mut vm.heap, source_name));
+    let compiled = vm.compile_script(source, source_name);
     vm.charge_atoms();
     let func = match compiled {
         Ok(f) => f,
@@ -102,10 +192,7 @@ pub(crate) fn compile_script_closure(vm: &mut Vm, source: &str, filename: &str) 
             return Err(exc);
         }
     };
-    Ok(vm.alloc_object(
-        Some(vm.realm.function_proto),
-        ObjectKind::Closure { func, extra: object::ClosureId::NONE, is_arrow: false },
-    ))
+    Ok(vm.alloc_script_closure(func))
 }
 
 /// The error type name of a thrown value: its `name`, else its
@@ -144,6 +231,11 @@ impl Vm {
     /// its bytes are dropped and every view over it reads as detached.
     pub fn detach_array_buffer(&mut self, obj: ObjId) -> bool {
         detach_buffer(self, obj)
+    }
+
+    /// Promise brand check without observing a user-supplied then property.
+    pub fn is_promise(&self, value: JsValue) -> bool {
+        value.as_obj().is_some_and(|id| matches!(self.heap.obj(id).kind, crate::object::ObjectKind::Promise(_)))
     }
 
     /// Allocates an attached buffer with an embedder-owned detach key.
@@ -281,8 +373,10 @@ impl JsRuntime {
         self.collect_at_boundary(host.as_mut().map(|h| &mut **h));
         let vm = &mut self.vm;
         vm.fuel = vm.budget.ops_remaining;
+        vm.run_deadline = vm.budget.max_run_time.map(|limit| std::time::Instant::now() + limit);
+        vm.budget_limit = None;
         let script = compile_script_closure(vm, source, filename).map_err(|e| (EvalPhase::Parse, e))?;
-        let this = JsValue::from_obj(vm.global);
+        let this = JsValue::from_obj(vm.global_this());
         self.enter(host, |cx| cx.call(JsValue::from_obj(script), this, &[])).map_err(|e| (EvalPhase::Runtime, e))
     }
 
@@ -434,11 +528,24 @@ impl JsRuntime {
         let marker = 0u8;
         if frames == 0 {
             vm.fuel = vm.budget.ops_remaining;
+            vm.run_deadline = vm.budget.max_run_time.map(|limit| std::time::Instant::now() + limit);
+            vm.budget_limit = None;
             vm.last_exception = JsValue::UNDEFINED;
             vm.native_stack_base = std::ptr::addr_of!(marker) as usize;
         }
         let mut cx = JsContext::new(vm, host);
-        let result = f(&mut cx);
+        // Native callbacks can panic after publishing nested frames. Restore
+        // the host entry boundary before propagating the original payload.
+        let target = cx.vm.native_new_target;
+        let result = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(&mut cx))) {
+            Ok(result) => result,
+            Err(payload) => {
+                cx.vm.reset_to(frames, stack);
+                cx.vm.native_new_target = target;
+                if frames == 0 { cx.vm.kept_alive.clear(); }
+                std::panic::resume_unwind(payload)
+            }
+        };
         if frames == 0 {
             // The job is over: what it kept alive for `WeakRef` is weak again.
             cx.vm.kept_alive.clear();
@@ -489,7 +596,7 @@ impl JsRuntime {
     }
 
     pub fn has_pending_rejections(&self) -> bool {
-        !self.vm.unhandled_rejections.is_empty() || !self.vm.handled_rejections.is_empty()
+        self.vm.unhandled_rejections.len() > self.vm.stale_rejections || !self.vm.handled_rejections.is_empty()
     }
 
     /// Drains at most `max_jobs` in one execution budget. Each popped job,
@@ -512,6 +619,11 @@ impl JsRuntime {
         self.vm.microtasks.clear();
     }
 
+    /// A constant-time snapshot, including nested work and failed parses.
+    pub fn parse_stats(&self) -> ParseStats {
+        self.vm.heap.parse_stats
+    }
+
     /// Safepoint operations consumed by the last top-level host entry.
     pub fn last_ops_used(&self) -> u64 {
         self.vm.budget.ops_remaining.saturating_sub(self.vm.fuel)
@@ -522,9 +634,7 @@ impl JsRuntime {
     }
 
     pub fn create_promise(&mut self) -> (ObjId,ObjId,ObjId) {
-        let p=self.vm.pending_promise(self.vm.realm.promise_proto);
-        let (resolve,reject)=self.vm.resolving_functions(p);
-        (p,resolve,reject)
+        self.vm.create_promise()
     }
 
     /// Runs `f` with a context, as a native function would get one. For
@@ -544,8 +654,7 @@ impl JsRuntime {
     }
 
     pub fn register_host_class(&mut self, class: HostClassDef) -> HostClassId {
-        self.vm.host_classes.push(class);
-        HostClassId(self.vm.host_classes.len() as u32 - 1)
+        self.vm.register_host_class(class)
     }
 
     /// A wrapper for the host object `data_id` of class `class_id`. The
@@ -601,6 +710,12 @@ impl JsRuntime {
         }
     }
 
+    /// Releases the host's permanent root for a detached secondary realm.
+    /// Its slot can be reused after GC. Discard the realm ID on success.
+    pub fn drop_realm(&mut self, realm: RealmId) -> bool {
+        self.vm.drop_realm(realm)
+    }
+
     pub fn collect_garbage(&mut self, host: Option<&mut dyn HostTraceHook>) {
         let mut cx = JsContext::new(&mut self.vm, host);
         cx.collect_garbage();
@@ -610,6 +725,13 @@ impl JsRuntime {
     pub fn set_stress_gc(&mut self, on: bool) {
         self.vm.stress_gc = on;
         if on { self.vm.heap.safepoint_threshold.set(u32::MAX); }
+    }
+
+    /// Bytes the heap budget has left, what is garbage by now not given back.
+    /// Running script is held to it; a host that loads code without running
+    /// any has to ask.
+    pub fn heap_room(&self) -> usize {
+        self.vm.budget.max_heap_bytes.saturating_sub(self.vm.heap.total_allocated_bytes())
     }
 
     pub fn heap_stats(&self) -> HeapStats {
@@ -626,6 +748,12 @@ impl JsRuntime {
     /// until their first call (on by default).
     pub fn set_lazy_functions(&mut self, on: bool) {
         self.vm.heap.lazy_functions = on;
+    }
+
+    /// The compiled-script cache scripts of this runtime go through (the
+    /// process cache by default).
+    pub fn set_code_cache(&mut self, choice: CodeCacheChoice) {
+        self.vm.heap.code_cache = choice;
     }
 
     /// A collection at a moment the host chooses (an idle frame, the end of
@@ -647,6 +775,11 @@ impl JsRuntime {
         self.vm.budget
     }
 
+    /// The limit behind the last `JsException::BudgetExceeded`, until the next entry from the host.
+    pub fn last_budget_limit(&self) -> Option<BudgetLimit> {
+        self.vm.budget_limit
+    }
+
     pub fn set_budget(&mut self, budget: JsBudget) {
         self.vm.budget = budget;
         self.vm.heap.update_gc_threshold(budget.max_heap_bytes);
@@ -655,6 +788,15 @@ impl JsRuntime {
     /// Supplies the current time to the realm.
     pub fn set_clock_hook(&mut self, hook: Option<ClockHook>) {
         self.vm.clock_hook = hook;
+    }
+
+    /// Sets the default locale for Intl and locale-aware string methods in
+    /// every realm of this VM. Invalid or unsupported tags leave it unchanged.
+    pub fn set_default_locale(&mut self, tag: &str) -> bool {
+        use crate::builtins::intl::locale_tag::{best_available_locale, canonical_tag};
+        let Some(locale) = canonical_tag(tag).and_then(|tag| best_available_locale(&tag)) else { return false };
+        self.vm.default_locale = locale;
+        true
     }
 
     pub fn set_timezone_iana(&mut self, name: &str) -> bool {
@@ -693,12 +835,16 @@ impl JsRuntime {
 /// does not parse throws a SyntaxError naming `url`.
 pub(crate) fn compile_module_in(vm: &mut vm::Vm, source: &str, url: &str) -> Result<ModuleId, JsException> {
     let id = ModuleId(vm.modules.len() as u32);
-    let compiled = parser::parse_module(source, &mut vm.atoms)
-        .and_then(|p| compiler::compile_module(p, id, url.into(), &vm.atoms, &mut vm.heap));
+    let lazy = vm.heap.lazy_functions;
+    let compiled = vm.parse_and_compile(
+        |atoms| parser::parse_module_with_lazy(source, atoms, lazy),
+        |p, atoms, heap| compiler::compile_module(p, id, url.into(), atoms, heap),
+    );
     vm.charge_atoms();
     match compiled {
         Ok(module) => {
             vm.modules.push(module);
+            vm.heap.note_alloc(std::mem::size_of::<module::ModuleRecord>());
             Ok(id)
         }
         Err(e) => {

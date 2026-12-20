@@ -7,12 +7,15 @@
 
 mod modes_body;
 mod modes_table;
+mod patching;
+mod preload;
 mod tables;
 
 use crate::node::{is_form_associated, AttrNamespace, Namespace, NodeId};
 use crate::tokenizer::{State, Tag, Token, Tokenizer};
 use crate::tree::Dom;
 
+pub use preload::{PreloadHint, PreloadKind};
 use tables::*;
 use Namespace::{Html, MathMl, Svg};
 
@@ -21,6 +24,10 @@ use Namespace::{Html, MathMl, Svg};
 /// their trees. No element is dropped; code that recurses over the tree can
 /// rely on the bound.
 pub const MAX_TREE_DEPTH: usize = 512;
+
+/// Keep room for html, head/body and the current element even if every
+/// other entry is a template boundary.
+const MAX_OPEN_ELEMENTS: usize = MAX_TREE_DEPTH + 3;
 
 /// What [`HtmlParser::step`] stopped for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -95,6 +102,9 @@ pub struct HtmlParser {
     mode: Mode,
     orig_mode: Mode,
     template_modes: Vec<Mode>,
+    /// Further nested templates share the last inert scope at the depth guard.
+    folded_templates: usize,
+    flattened_elements: usize,
     /// The stack of open elements, the root first.
     open: Vec<NodeId>,
     /// How many HTML `p` elements `open` holds: with none, the "p in button
@@ -118,24 +128,35 @@ pub struct HtmlParser {
     max_nodes: Option<usize>,
     node_limit_exceeded: bool,
     detached_body: Option<NodeId>,
-    /// True once the first non-empty input chunk has been fed (for single BOM strip).
-    seen_input: bool,
+    /// Optional read-ahead for network documents only.
+    preload: Option<Box<preload::PreloadScanner>>,
     /// Whether `<template shadowrootmode>` attaches declarative shadow roots.
     allow_declarative_shadow_roots: bool,
     /// Open declarative-shadow `<template>` placeholder nodes mapped to their
     /// attached `ShadowRoot` nodes.
     dsd_templates: Vec<(NodeId, NodeId)>,
+    /// Open `<template for>` elements whose content patches a marker's place.
+    patches: Vec<patching::Patch>,
+    /// A streaming fragment parser's live target: what goes into its root
+    /// lands in this parent, before this node.
+    stream: Option<(NodeId, NodeId, Option<NodeId>)>,
+    /// Comment nodes that are processing instructions, with their targets.
+    instruction_nodes: Vec<(NodeId, String)>,
 }
 
 impl HtmlParser {
     /// A parser that builds into the (empty) document `doc`.
     pub fn new(doc: NodeId) -> Self {
+        let mut tkz = Tokenizer::new();
+        tkz.strip_bom = true;
         HtmlParser {
-            tkz: Tokenizer::new(),
+            tkz,
             doc,
             mode: Mode::Initial,
             orig_mode: Mode::Initial,
             template_modes: Vec::new(),
+            folded_templates: 0,
+            flattened_elements: 0,
             open: Vec::new(),
             open_p: 0,
             afe: Vec::new(),
@@ -151,19 +172,45 @@ impl HtmlParser {
             max_nodes: None,
             node_limit_exceeded: false,
             detached_body: None,
-            seen_input: false,
+            preload: None,
             allow_declarative_shadow_roots: true,
             dsd_templates: Vec::new(),
+            patches: Vec::new(),
+            stream: None,
+            instruction_nodes: Vec::new(),
         }
+    }
+
+    /// Reads `<?target data?>` as a processing instruction rather than a bogus
+    /// comment. The DOM holds it as a comment node; the caller learns each
+    /// target from [`Self::take_processing_instructions`]. The marker targets
+    /// `<template for>` patches are read so either way, and the [`Dom`] keeps
+    /// their targets itself.
+    pub fn enable_processing_instructions(&mut self) {
+        self.tkz.all_instructions = true;
+    }
+
+    /// The processing instructions inserted since the last call.
+    pub fn take_processing_instructions(&mut self) -> Vec<(NodeId, String)> {
+        std::mem::take(&mut self.instruction_nodes)
     }
 
     /// Visits every DOM node retained by the parser between steps.
     pub fn visit_retained_nodes(&self, mut f: impl FnMut(NodeId)) {
         f(self.doc);
         for &id in &self.open { f(id); }
+        if let Some((_, parent, before)) = self.stream {
+            f(parent);
+            if let Some(before) = before { f(before); }
+        }
         for &(tmpl, shadow) in &self.dsd_templates {
             f(tmpl);
             f(shadow);
+        }
+        for patch in &self.patches {
+            for node in [Some(patch.template), Some(patch.parent), Some(patch.start), patch.end].into_iter().flatten() {
+                f(node);
+            }
         }
         for entry in &self.afe {
             if let FormatEntry::Element(id, _) = entry { f(*id); }
@@ -173,7 +220,8 @@ impl HtmlParser {
         if let Some(id) = self.context { f(id); }
     }
 
-    /// Stops parsing when the number of live arena nodes exceeds the limit.
+    /// Optional live-node policy. Without a limit, parsing can use all
+    /// addressable slots for which the arena can reserve storage.
     pub fn set_max_nodes(&mut self, max_nodes: Option<usize>) {
         self.max_nodes = max_nodes;
     }
@@ -190,21 +238,36 @@ impl HtmlParser {
         self.scripting = enabled;
     }
 
-    /// Appends a chunk of input. For document parsing, strips one leading
-    /// UTF-8 BOM (U+FEFF) on the first non-empty chunk per WHATWG Encoding
-    /// §10.1 / HTML §13.2.3.5.
+    /// Enables speculative resource discovery. Call before feeding the
+    /// first network chunk. Fragments and script writes are never scanned.
+    pub fn enable_preload_scanner(&mut self) {
+        if self.context.is_none() {
+            self.preload.get_or_insert_with(Default::default);
+        }
+    }
+
+    /// Drains the untrusted hints found since the last call, even while
+    /// tree construction is paused at [`ParseStep::ExecuteScript`].
+    pub fn take_preloads(&mut self) -> Vec<PreloadHint> {
+        self.preload.as_mut().map_or_else(Vec::new, |s| std::mem::take(&mut s.hints))
+    }
+
+    /// Appends a decoded chunk, stripping one initial BOM for documents.
     pub fn feed(&mut self, input: &str) {
-        let input = if !self.seen_input && !input.is_empty() {
-            self.seen_input = true;
-            if self.context.is_none() {
-                input.strip_prefix('\u{feff}').unwrap_or(input)
-            } else {
-                input
-            }
-        } else {
-            input
-        };
         self.tkz.feed(input);
+        if let Some(scanner) = &mut self.preload {
+            scanner.push_bytes(input.as_bytes(), self.scripting);
+        }
+    }
+
+    /// Appends a UTF-8 chunk. Drive [`Self::step`] until it yields
+    /// [`ParseStep::NeedInput`] to paint the current DOM before EOF. A
+    /// script pause still goes through the host's normal authorization.
+    pub fn push_bytes(&mut self, input: &[u8]) {
+        self.tkz.push_bytes(input);
+        if let Some(scanner) = &mut self.preload {
+            scanner.push_bytes(input, self.scripting);
+        }
     }
 
     /// Inserts input at the cursor of the script that is running, as
@@ -214,9 +277,14 @@ impl HtmlParser {
         self.tkz.insert_at_cursor(input);
     }
 
-    /// Declares the end of the input.
+    /// Ends the byte stream. Continue calling [`Self::step`] until
+    /// [`ParseStep::Done`], honoring intervening script pauses.
+    pub fn finish(&mut self) {
+        self.tkz.finish();
+    }
+
     pub fn set_eof(&mut self) {
-        self.tkz.set_eof();
+        self.finish();
     }
 
     /// Parses as far as the input reaches. Calling it again after
@@ -249,9 +317,7 @@ impl HtmlParser {
     pub fn parse_document(html: &str) -> (Dom, NodeId) {
         let (mut dom, doc) = Dom::new_document();
         let mut parser = HtmlParser::new(doc);
-        parser.feed(html);
-        parser.set_eof();
-        while parser.step(&mut dom) != ParseStep::Done {}
+        parser.parse_inert(&mut dom, html);
         // A new document has no styles to invalidate (merged `<html>`/`<body>` attributes).
         dom.clear_element_snapshots_unobserved();
         (dom, doc)
@@ -261,7 +327,7 @@ impl HtmlParser {
     /// namespace (the fragment parsing algorithm behind `innerHTML`) and
     /// returns a new document fragment holding the nodes.
     pub fn parse_fragment(dom: &mut Dom, context_tag: &str, context_ns: Namespace, html: &str) -> NodeId {
-        Self::parse_fragment_inner(dom, context_tag, context_ns, html, None, false)
+        Self::parse_fragment_inner(dom, context_tag, context_ns, html, None, false, true, None)
             .expect("unbounded fragment")
     }
 
@@ -270,7 +336,17 @@ impl HtmlParser {
     pub fn parse_fragment_bounded(
         dom: &mut Dom, context_tag: &str, context_ns: Namespace, html: &str, max_nodes: usize,
     ) -> Option<NodeId> {
-        Self::parse_fragment_inner(dom, context_tag, context_ns, html, Some(max_nodes), false)
+        Self::parse_fragment_inner(dom, context_tag, context_ns, html, Some(max_nodes), false, true, None)
+    }
+
+    /// [`Self::parse_fragment_bounded`] with processing instructions on; their
+    /// nodes and targets are appended to `instructions`. `scripting` is the flag of
+    /// the context's document ([`Self::set_scripting`]).
+    pub fn parse_fragment_with_instructions(
+        dom: &mut Dom, context_tag: &str, context_ns: Namespace, html: &str, max_nodes: usize,
+        scripting: bool, instructions: &mut Vec<(NodeId, String)>,
+    ) -> Option<NodeId> {
+        Self::parse_fragment_inner(dom, context_tag, context_ns, html, Some(max_nodes), false, scripting, Some(instructions))
     }
 
     /// Like [`Self::parse_fragment_bounded`], enabling declarative shadow DOM
@@ -278,7 +354,7 @@ impl HtmlParser {
     pub fn parse_fragment_with_declarative_shadow_roots(
         dom: &mut Dom, context_tag: &str, context_ns: Namespace, html: &str, max_nodes: Option<usize>,
     ) -> Option<NodeId> {
-        Self::parse_fragment_inner(dom, context_tag, context_ns, html, max_nodes, true)
+        Self::parse_fragment_inner(dom, context_tag, context_ns, html, max_nodes, true, true, None)
     }
 
     fn parse_fragment_inner(
@@ -288,19 +364,73 @@ impl HtmlParser {
         html: &str,
         max_nodes: Option<usize>,
         allow_dsd: bool,
+        scripting: bool,
+        instructions: Option<&mut Vec<(NodeId, String)>>,
     ) -> Option<NodeId> {
-        if html.is_empty() { return Some(dom.create_fragment()); }
+        if html.is_empty() {
+            dom.try_reserve_nodes(1, None).ok()?;
+            return Some(dom.create_fragment());
+        }
+        // Holder, context (possibly with template contents) and root.
+        dom.try_reserve_nodes(3 + usize::from(context_ns == Html && context_tag == "template"), None).ok()?;
         let dirty_snap = dom.snapshot_dirty();
+        // These private nodes cannot have observers. In particular, appending
+        // successive text runs must not copy their growing old value.
+        let events = std::mem::take(&mut dom.events);
         let start = dom.node_count();
+        let (mut parser, holder, context, root) = Self::fragment_parser(dom, context_tag, context_ns);
+        parser.allow_declarative_shadow_roots = allow_dsd;
+        parser.set_scripting(scripting);
+        if instructions.is_some() {
+            parser.enable_processing_instructions();
+        }
+        let scaffold = dom.node_count() - start;
+        parser.set_max_nodes(max_nodes.map(|max| max.saturating_add(scaffold)));
+        parser.parse_inert(dom, html);
+        let fragment = if parser.node_limit_exceeded() || dom.try_reserve_nodes(1, None).is_err() {
+            None
+        } else {
+            let fragment = dom.create_fragment();
+            while let Some(child) = dom.first_child(root) {
+                dom.unlink(child);
+                dom.link(fragment, child, None);
+            }
+            if let Some(out) = instructions {
+                out.append(&mut parser.instruction_nodes);
+            }
+            Some(fragment)
+        };
+        dom.free_subtree(holder);
+        dom.free_subtree(context);
+        if let Some(body) = parser.detached_body { dom.free_subtree(body); }
+        dom.events = events;
+        dom.restore_dirty(dirty_snap);
+        fragment
+    }
+
+    /// Inert document and fragment callers need only a window of input,
+    /// even when the complete source string is available.
+    fn parse_inert(&mut self, dom: &mut Dom, html: &str) {
+        for chunk in html.as_bytes().chunks(16 * 1024) {
+            self.push_bytes(chunk);
+            let mut step = self.step(dom);
+            while matches!(step, ParseStep::ExecuteScript(_)) { step = self.step(dom); }
+            if step == ParseStep::Done { return; }
+        }
+        self.finish();
+        while self.step(dom) != ParseStep::Done {}
+    }
+
+    /// A parser for the content of a `context_tag` element, with the holder
+    /// document, context element and root it parses into.
+    fn fragment_parser(dom: &mut Dom, context_tag: &str, context_ns: Namespace) -> (HtmlParser, NodeId, NodeId, NodeId) {
         let holder = dom.create_document();
         let context = dom.create_element(context_ns, context_tag);
         let root = dom.create_element(Html, "html");
         let _ = dom.append_child(holder, root);
         let mut parser = HtmlParser::new(holder);
-        parser.allow_declarative_shadow_roots = allow_dsd;
-        let scaffold = dom.node_count() - start;
-        parser.set_max_nodes(max_nodes.map(|max| max.saturating_add(scaffold)));
         parser.context = Some(context);
+        parser.tkz.strip_bom = false;
         if context_ns == Html {
             let state = match context_tag {
                 "title" | "textarea" => State::Rcdata,
@@ -319,35 +449,26 @@ impl HtmlParser {
         }
         parser.open.push(root);
         parser.reset_insertion_mode(dom);
-        let mut rest = html;
-        while !rest.is_empty() {
-            let mut end = rest.len().min(16 * 1024);
-            while !rest.is_char_boundary(end) { end -= 1; }
-            parser.feed(&rest[..end]);
-            rest = &rest[end..];
-            let mut step = parser.step(dom);
-            while matches!(step, ParseStep::ExecuteScript(_)) { step = parser.step(dom); }
-            if parser.node_limit_exceeded() || step == ParseStep::Done { break; }
-        }
-        if !parser.node_limit_exceeded() {
-            parser.set_eof();
-            while parser.step(dom) != ParseStep::Done {}
-        }
-        let fragment = if parser.node_limit_exceeded() {
-            None
-        } else {
-            let fragment = dom.create_fragment();
-            let children: Vec<NodeId> = dom.children(root).collect();
-            for child in children {
-                let _ = dom.append_child(fragment, child);
-            }
-            Some(fragment)
-        };
+        (parser, holder, context, root)
+    }
+
+    /// A fragment parser fed in chunks that inserts into `parent` before
+    /// `before` as it goes (the `streamHTMLUnsafe` methods). Also returns the
+    /// holder document and context element, for [`Self::end_stream`].
+    pub fn stream_fragment(
+        dom: &mut Dom, context_tag: &str, context_ns: Namespace, parent: NodeId, before: Option<NodeId>,
+    ) -> (HtmlParser, NodeId, NodeId) {
+        let (mut parser, holder, context, root) = Self::fragment_parser(dom, context_tag, context_ns);
+        parser.stream = Some((root, parent, before));
+        parser.enable_processing_instructions();
+        (parser, holder, context)
+    }
+
+    /// Frees what [`Self::stream_fragment`] made beside the parser.
+    pub fn end_stream(mut self, dom: &mut Dom, holder: NodeId, context: NodeId) {
         dom.free_subtree(holder);
         dom.free_subtree(context);
-        if let Some(body) = parser.detached_body { dom.free_subtree(body); }
-        dom.restore_dirty(dirty_snap);
-        fragment
+        if let Some(body) = self.detached_body.take() { dom.free_subtree(body); }
     }
 
     fn run(&mut self, d: &mut Dom) -> ParseStep {
@@ -396,11 +517,19 @@ impl HtmlParser {
             }
         }
         loop {
+            // A declarative shadow root plus its template and contents is
+            // the largest single insertion. Repeating algorithms reserve
+            // their own additional slots at each iteration.
+            if d.try_reserve_nodes(3, None).is_err() {
+                self.node_limit_exceeded = true;
+                return None;
+            }
             let step = if self.html_rules_apply(d, &token) {
                 self.html_step(d, self.mode, token)
             } else {
                 self.foreign_content(d, token)
             };
+            self.guard_open_elements(d);
             match step {
                 Step::Done => return None,
                 Step::Script(node) => return Some(node),
@@ -469,6 +598,31 @@ impl HtmlParser {
     }
 
     // ----- the stack of open elements -----
+
+    /// Number of nesting levels elided to keep parser state bounded.
+    pub fn flattened_elements(&self) -> usize {
+        self.flattened_elements
+    }
+
+    /// Retire old ancestors only between insertion-mode transitions. The
+    /// adoption agency and formatting reconstruction hold indices while
+    /// running. A transition reconstructs at most one bounded formatting
+    /// list before we trim again. Never discard an inert template boundary.
+    fn guard_open_elements(&mut self, d: &Dom) {
+        while self.open.len() > MAX_OPEN_ELEMENTS {
+            let ancestors = &self.open[2..self.open.len() - 1];
+            let index = 2 + ancestors.iter().rposition(|&n| !is_html(d, n, "template"))
+                .expect("template scopes are bounded");
+            if let Some(i) = self.afe_index(self.open[index]) {
+                self.afe.remove(i);
+            }
+            self.remove_open_at(d, index);
+            self.flattened_elements += 1;
+        }
+        if self.afe.len() > MAX_OPEN_ELEMENTS {
+            self.afe.drain(..self.afe.len() - MAX_OPEN_ELEMENTS);
+        }
+    }
 
     fn current(&self) -> Option<NodeId> {
         self.open.last().copied()
@@ -539,9 +693,34 @@ impl HtmlParser {
         self.dsd_templates.iter().rev().find(|&&(t, _)| t == template).map(|&(_, s)| s)
     }
 
-    /// True when an inert (non-declarative-shadow-DOM) `<template>` is open.
+    /// Only this handoff can request script execution. HTML streams defer
+    /// authorization to the host. Ordinary fragments stay inert, as do
+    /// scripts inside template contents until moved to an active document.
+    fn script_closed(&self, d: &mut Dom, script: NodeId) -> Step {
+        let svg = d.is_element(script, Svg, "script");
+        if self.context.is_some() && (svg || self.stream.is_none()) {
+            return Step::Done;
+        }
+        if self.has_inert_template(d) {
+            d.set_script_flags(script, false, false);
+            return Step::Done;
+        }
+        // SVG 2 §15.2: an explicitly empty href prevents execution.
+        if svg && d.element_data(script).and_then(|e| {
+            e.attr_ns(AttrNamespace::None, "href").or_else(|| e.attr_ns(AttrNamespace::XLink, "xlink:href"))
+        }) == Some("") {
+            d.set_script_flags(script, true, true);
+            return Step::Done;
+        }
+        Step::Script(script)
+    }
+
+    /// True when an inert `<template>` is open: one that is neither a
+    /// declarative shadow root nor patching the document.
     pub(super) fn has_inert_template(&self, d: &Dom) -> bool {
-        self.open.iter().any(|&n| is_html(d, n, "template") && self.dsd_shadow(n).is_none())
+        self.open
+            .iter()
+            .any(|&n| is_html(d, n, "template") && self.dsd_shadow(n).is_none() && !self.is_patch_template(n))
     }
 
     pub(super) fn finish_dsd_template(&mut self, d: &mut Dom, template: NodeId) {
@@ -630,8 +809,21 @@ impl HtmlParser {
         for (tmpl, _) in self.dsd_templates.drain(..) {
             d.free_subtree(tmpl);
         }
+        for patch in self.patches.drain(..) {
+            d.free_subtree(patch.template);
+        }
+        if self.context.is_none() {
+            for &open in &self.open {
+                if d.element_data(open).is_some_and(|e| e.is_html("select")) {
+                    d.set_closed_by_eof(open);
+                }
+            }
+        }
         self.open.clear();
         self.open_p = 0;
+        self.afe.clear();
+        self.template_modes.clear();
+        self.folded_templates = 0;
         self.stopped = true;
     }
 
@@ -701,7 +893,8 @@ impl HtmlParser {
             first -= 1;
         }
         for i in first..self.afe.len() {
-            if self.over_node_limit(d) {
+            // One reconstructed element and the insertion following it.
+            if self.over_node_limit(d) || d.try_reserve_nodes(2, None).is_err() {
                 self.node_limit_exceeded = true;
                 return;
             }
@@ -741,7 +934,9 @@ impl HtmlParser {
                     }
                 }
             }
-        } else if self.open.len() > MAX_TREE_DEPTH && override_target.is_none() {
+        } else if self.open.len() > MAX_TREE_DEPTH && override_target.is_none()
+            && self.mode != Mode::Text && !is_html(d, target, "template") && !d.is_element(target, Svg, "script")
+        {
             if let Some(above) = d.parent(target).filter(|&p| d.element_data(p).is_some()) {
                 parent = above;
             }
@@ -749,6 +944,8 @@ impl HtmlParser {
         if before.is_none() {
             if let Some(shadow) = self.dsd_shadow(parent) {
                 parent = shadow;
+            } else if let Some(place) = self.patch_place(d, parent) {
+                (parent, before) = place;
             } else if let Some(content) = d.template_content(parent) {
                 parent = content;
             }
@@ -785,9 +982,7 @@ impl HtmlParser {
                     && !(listed && tag.attr("form").is_some())
                     && d.subtree_root(intended_parent) == d.subtree_root(form)
                 {
-                    if let Some(state) = d.form_state_mut(el) {
-                        state.owner = Some(form);
-                    }
+                    d.set_form_owner(el, Some(form));
                 }
             }
         }
@@ -824,14 +1019,28 @@ impl HtmlParser {
         }
     }
 
+    /// The comment node for `data`, noted when its token was a processing instruction.
+    fn create_comment_node(&mut self, d: &mut Dom, data: &str) -> NodeId {
+        let node = d.create_comment(data);
+        let found = &mut self.tkz.instructions;
+        if found.front().is_some_and(|(text, _)| text == data) {
+            let (_, target) = found.pop_front().unwrap();
+            d.set_marker_target(node, &target);
+            if self.tkz.all_instructions {
+                self.instruction_nodes.push((node, target));
+            }
+        }
+        node
+    }
+
     fn insert_comment(&mut self, d: &mut Dom, data: &str) {
         let place = self.appropriate_place(d, None);
-        let node = d.create_comment(data);
+        let node = self.create_comment_node(d, data);
         self.insert_at(d, node, place);
     }
 
     fn append_comment(&mut self, d: &mut Dom, parent: NodeId, data: &str) {
-        let node = d.create_comment(data);
+        let node = self.create_comment_node(d, data);
         self.insert_at(d, node, (parent, None));
     }
 

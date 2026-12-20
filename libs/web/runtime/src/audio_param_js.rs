@@ -1,9 +1,9 @@
 //! `AudioParam`: the value and the seven automation methods, validated as W3C §1.6 asks and
 //! sent to the context's graph; plus the typed-array helpers the WebAudio bindings share.
 
-use crate::audio_host::{audio, audio_err};
+use crate::audio_host::{audio, audio_err, slot_attributes};
 use crate::audio_nodes_js::Kind;
-use crate::js_host::{accessor, arg, method, with_host, WebHost};
+use crate::js_host::{accessor, arg, idl_num, method, restricted, host_parts, with_host, WebHost};
 use crate::messaging_js::{define_interface, illegal};
 use makepad_js::error::JsResult;
 use makepad_js::vm::Vm;
@@ -38,7 +38,7 @@ pub(crate) fn descs(kind: Kind, sample_rate: f32, max_delay: f64) -> Vec<ParamDe
         Kind::Oscillator => vec![d("frequency", 440.0, -nyq, nyq), d("detune", 0.0, -153_600.0, 153_600.0)],
         Kind::BufferSource => vec![k("playbackRate", 1.0, -M, M), k("detune", 0.0, -M, M)],
         Kind::Constant => vec![d("offset", 1.0, -M, M)],
-        Kind::Biquad => vec![d("frequency", 350.0, 0.0, nyq), d("detune", 0.0, -153_600.0, 153_600.0), d("Q", 1.0, -M, M), d("gain", 0.0, -M, M)],
+        Kind::Biquad => vec![d("frequency", 350.0, 0.0, nyq), d("detune", 0.0, -153_600.0, 153_600.0), d("Q", 1.0, -M, M), d("gain", 0.0, -M, makepad_web_audio::BIQUAD_GAIN_MAX)],
         Kind::Delay => vec![d("delayTime", 0.0, 0.0, max_delay as f32)],
         Kind::StereoPanner => vec![d("pan", 0.0, -1.0, 1.0)],
         Kind::Panner => vec![
@@ -59,7 +59,7 @@ pub(crate) fn new_param(vm: &mut Vm, h: &mut WebHost, ctx: u64, target: ParamTar
     let a = audio(h);
     a.params.insert(id, ParamRec { ctx, target, desc, value: desc.default, k_rate: desc.k_rate });
     let class_id = a.classes.expect("audio installed").param;
-    let proto = h.protos["AudioParam"];
+    let proto = h.proto(vm, "AudioParam");
     JsValue::from_obj(vm.alloc_host_object(Some(proto), class_id, id, vec![]))
 }
 
@@ -142,29 +142,27 @@ fn this_param(cx: &mut JsContext, t: JsValue) -> JsResult<u64> {
 
 fn schedule(cx: &mut JsContext, t: JsValue, event: ParamEvent) -> JsResult<JsValue> {
     let id = this_param(cx, t)?;
-    with_host(cx, |vm, h| {
-        let set_now = match &event {
-            ParamEvent::SetValue { value, time } => {
-                let now = h.sub.audio.ctxs.get(&h.sub.audio.params[&id].ctx).map_or(0.0, |c| c.current_time());
-                (*time <= now).then_some(*value)
-            }
-            _ => None,
-        };
-        match offline_param(h, id, |p, now| p.schedule_event(event.clone(), now)) {
-            Some(res) => res.map_err(|e| audio_err(vm, h, e))?,
-            None => send(vm, h, id, |tg| schedule_cmd(tg, event))?,
+    let (vm, h) = host_parts(cx)?;
+    let set_now = match &event {
+        ParamEvent::SetValue { value, time } => {
+            let now = h.sub.audio.ctxs.get(&h.sub.audio.params[&id].ctx).map_or(0.0, |c| c.current_time());
+            (*time <= now).then_some(*value)
         }
-        if let Some(v) = set_now { audio(h).params.get_mut(&id).unwrap().value = v; }
-        Ok(t)
-    })
+        _ => None,
+    };
+    match offline_param(h, id, |p, now| p.schedule_event(event.clone(), now)) {
+        Some(res) => res.map_err(|e| audio_err(vm, h, e))?,
+        None => send(vm, h, id, |tg| schedule_cmd(tg, event))?,
+    }
+    if let Some(v) = set_now { audio(h).params.get_mut(&id).unwrap().value = v; }
+    Ok(t)
 }
 
 /// A `sequence<double>` / `sequence<float>` or any typed array as `f64`s, unchecked.
 pub(crate) fn f64s(cx: &mut JsContext, v: JsValue) -> JsResult<Vec<f64>> {
     const MAX_SEQ_LEN: usize = 1 << 20;
-    let mark = cx.root_mark();
-    cx.root(v);
-    let res = (|| {
+    cx.with_temp_roots(|cx| {
+        cx.root(v);
         let Some(o) = v.as_obj() else { return Err(cx.vm.type_error("expected an array of numbers")); };
         if let Some(makepad_js::TypedArrayInfo { kind, len, .. }) = cx.vm.typed_array_info(o) {
             if matches!(kind, TypedArrayKind::BigInt64 | TypedArrayKind::BigUint64) {
@@ -216,9 +214,7 @@ pub(crate) fn f64s(cx: &mut JsContext, v: JsValue) -> JsResult<Vec<f64>> {
             return Ok(out);
         }
         Err(cx.vm.type_error("expected an array of numbers"))
-    })();
-    cx.root_reset(mark);
-    res
+    })
 }
 
 /// A `sequence<float>` or any typed array as `f32`s, unchecked.
@@ -226,18 +222,6 @@ pub(crate) fn f32s(cx: &mut JsContext, v: JsValue) -> JsResult<Vec<f32>> {
     Ok(f64s(cx, v)?.into_iter().map(|x| x as f32).collect())
 }
 
-/// WebIDL restricted `float` (`single`) or `double`: NaN, an infinity, or a value beyond `f32`
-/// for a `float`, is a `TypeError`.
-pub(crate) fn restricted(cx: &mut JsContext, n: f64, single: bool, what: &str) -> JsResult<f64> {
-    let ok = if single { (n as f32).is_finite() } else { n.is_finite() };
-    if ok { Ok(n) } else { Err(cx.vm.type_error(&format!("{what} is not a finite floating-point value"))) }
-}
-
-/// `v` as a WebIDL restricted `float` (`single`) or `double`.
-pub(crate) fn idl_num(cx: &mut JsContext, v: JsValue, single: bool, what: &str) -> JsResult<f64> {
-    let n = cx.to_number(v)?;
-    restricted(cx, n, single, what)
-}
 
 /// A restricted `sequence<float>` (`single`) or `sequence<double>`.
 pub(crate) fn idl_seq(cx: &mut JsContext, v: JsValue, single: bool, what: &str) -> JsResult<Vec<f64>> {
@@ -320,19 +304,18 @@ pub(crate) fn install(vm: &mut Vm, h: &mut WebHost) {
     }), Some(|cx, t, a| {
         let id = this_param(cx, t)?;
         let rate = match &*cx.to_string(arg(a, 0))? { "a-rate" => AutomationRate::ARate, "k-rate" => AutomationRate::KRate, _ => return Ok(JsValue::UNDEFINED) };
-        with_host(cx, |vm, h| {
-            let p = audio(h).params.get_mut(&id).unwrap();
-            let target_k = rate == AutomationRate::KRate;
-            if p.desc.fixed && target_k != p.k_rate {
-                return Err(h.dom_exception(vm, "InvalidStateError", "this AudioParam's automationRate is fixed"));
-            }
-            send(vm, h, id, |tg| match tg {
-                ParamTarget::Node(node, param) => GraphCommand::ParamSetRate { node, param, rate },
-                ParamTarget::Listener(param) => GraphCommand::ListenerParamSetRate { param, rate },
-            })?;
-            audio(h).params.get_mut(&id).unwrap().k_rate = target_k;
-            Ok(JsValue::UNDEFINED)
-        })
+        let (vm, h) = host_parts(cx)?;
+        let p = audio(h).params.get_mut(&id).unwrap();
+        let target_k = rate == AutomationRate::KRate;
+        if p.desc.fixed && target_k != p.k_rate {
+            return Err(h.dom_exception(vm, "InvalidStateError", "this AudioParam's automationRate is fixed"));
+        }
+        send(vm, h, id, |tg| match tg {
+            ParamTarget::Node(node, param) => GraphCommand::ParamSetRate { node, param, rate },
+            ParamTarget::Listener(param) => GraphCommand::ListenerParamSetRate { param, rate },
+        })?;
+        audio(h).params.get_mut(&id).unwrap().k_rate = target_k;
+        Ok(JsValue::UNDEFINED)
     }));
     method(vm, proto, "setValueAtTime", 2, |cx, t, a| {
         let value = float(cx, arg(a, 0), "value")?;
@@ -371,24 +354,22 @@ pub(crate) fn install(vm: &mut Vm, h: &mut WebHost) {
     method(vm, proto, "cancelScheduledValues", 1, |cx, t, a| {
         let cancel_time = time_arg(cx, arg(a, 0))?;
         let id = this_param(cx, t)?;
-        with_host(cx, |vm, h| {
-            send(vm, h, id, |tg| match tg {
-                ParamTarget::Node(node, param) => GraphCommand::ParamCancel { node, param, cancel_time },
-                ParamTarget::Listener(param) => GraphCommand::ListenerParamCancel { param, cancel_time },
-            })?;
-            Ok(t)
-        })
+        let (vm, h) = host_parts(cx)?;
+        send(vm, h, id, |tg| match tg {
+            ParamTarget::Node(node, param) => GraphCommand::ParamCancel { node, param, cancel_time },
+            ParamTarget::Listener(param) => GraphCommand::ListenerParamCancel { param, cancel_time },
+        })?;
+        Ok(t)
     });
     method(vm, proto, "cancelAndHoldAtTime", 1, |cx, t, a| {
         let cancel_time = time_arg(cx, arg(a, 0))?;
         let id = this_param(cx, t)?;
-        with_host(cx, |vm, h| {
-            send(vm, h, id, |tg| match tg {
-                ParamTarget::Node(node, param) => GraphCommand::ParamCancelAndHold { node, param, cancel_time },
-                ParamTarget::Listener(param) => GraphCommand::ListenerParamCancelAndHold { param, cancel_time },
-            })?;
-            Ok(t)
-        })
+        let (vm, h) = host_parts(cx)?;
+        send(vm, h, id, |tg| match tg {
+            ParamTarget::Node(node, param) => GraphCommand::ParamCancelAndHold { node, param, cancel_time },
+            ParamTarget::Listener(param) => GraphCommand::ListenerParamCancelAndHold { param, cancel_time },
+        })?;
+        Ok(t)
     });
 }
 
@@ -403,5 +384,27 @@ mod tests {
         let v = js.eval("const b = new ArrayBuffer(32, { maxByteLength: 64 }); const v = new Uint8Array(b, 16, 8); b.resize(8); v", "test").unwrap();
         let written = js.with_context(None, |cx| Ok(write_typed(cx.vm, v, &[], &[1, 2, 3, 4]))).unwrap();
         assert_eq!(written, 0);
+    }
+}
+
+/// The nodes' and the listener's `AudioParam` attributes, on their interface prototypes as WebIDL
+/// attributes are. Each instance holds its params in slots, which the getter answers.
+pub(crate) fn install_param_attributes(vm: &mut Vm, h: &mut WebHost) {
+    macro_rules! attributes {
+        ($($interface:literal: $($name:literal)+;)+) => {$(
+            slot_attributes!(vm, h.bootstrap_root_proto($interface), $($name)+);
+        )+};
+    }
+    attributes! {
+        "GainNode": "gain";
+        "OscillatorNode": "frequency" "detune";
+        "AudioBufferSourceNode": "playbackRate" "detune";
+        "ConstantSourceNode": "offset";
+        "BiquadFilterNode": "frequency" "detune" "Q" "gain";
+        "DelayNode": "delayTime";
+        "StereoPannerNode": "pan";
+        "PannerNode": "positionX" "positionY" "positionZ" "orientationX" "orientationY" "orientationZ";
+        "DynamicsCompressorNode": "threshold" "knee" "ratio" "attack" "release";
+        "AudioListener": "positionX" "positionY" "positionZ" "forwardX" "forwardY" "forwardZ" "upX" "upY" "upZ";
     }
 }

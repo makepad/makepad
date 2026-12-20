@@ -12,6 +12,18 @@ use crate::gc::BIGINT_BYTES;
 use crate::value::Hint;
 use std::cmp::Ordering;
 
+/// The numeric unary operators' slow paths.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum UnaryOp {
+    Neg,
+    Inc,
+    Dec,
+    BitNot,
+    Pos,
+    /// The old value of a postfix update.
+    ToNumeric,
+}
+
 pub(crate) enum Numeric {
     Num(f64),
     Big(JsValue),
@@ -94,55 +106,48 @@ impl JsContext<'_> {
 
     /// A binary operator whose operands are not both numbers: both go
     /// through `ToNumeric`, left first.
-    pub(crate) fn binary_slow(&mut self, op: Op, a: JsValue, b: JsValue) -> JsResult<JsValue> {
+    pub(crate) fn binary_slow(&mut self, op: Opcode, a: JsValue, b: JsValue) -> JsResult<JsValue> {
         let x = self.to_numeric(a)?;
         // The left result is not on the stack: root it while the right
         // operand's `valueOf` runs.
-        let mark = self.root_mark();
-        if let Numeric::Big(v) = x {
-            self.root(v);
-        }
-        let y = self.to_numeric(b);
-        self.root_reset(mark);
-        match (x, y?) {
+        let y = self.with_temp_roots(|cx| {
+            if let Numeric::Big(v) = x {
+                cx.root(v);
+            }
+            cx.to_numeric(b)
+        })?;
+        match (x, y) {
             (Numeric::Num(x), Numeric::Num(y)) => Ok(float_binop(op, x, y)),
             (Numeric::Big(x), Numeric::Big(y)) => self.vm.bigint_binop(op, x, y),
             _ => Err(self.vm.type_error(MIX_MESSAGE)),
         }
     }
 
-    /// `-x`, `++x`, `--x`, `~x`, `+x` and the postfix `ToNumeric` on an
-    /// operand that is not a number.
-    pub(super) fn unary_numeric(&mut self, op: Op) -> JsResult<()> {
-        let v = *self.vm.stack.last().expect("operand");
-        let r = match self.to_numeric(v)? {
+    /// `-v`, `++v`, `--v`, `~v`, `+v` and the postfix `ToNumeric` of an
+    /// operand that is not a number; the caller keeps `v` rooted.
+    pub(super) fn unary_numeric_val(&mut self, op: UnaryOp, v: JsValue) -> JsResult<JsValue> {
+        Ok(match self.to_numeric(v)? {
             Numeric::Num(n) => match op {
-                Op::Neg => JsValue::number(-n),
-                Op::Inc => JsValue::number(n + 1.0),
-                Op::Dec => JsValue::number(n - 1.0),
-                Op::BitNot => JsValue::from_i32(!f64_to_int32(n)),
-                _ => JsValue::number(n),
+                UnaryOp::Neg => JsValue::number(-n),
+                UnaryOp::Inc => JsValue::number(n + 1.0),
+                UnaryOp::Dec => JsValue::number(n - 1.0),
+                UnaryOp::BitNot => JsValue::from_i32(!f64_to_int32(n)),
+                UnaryOp::Pos | UnaryOp::ToNumeric => JsValue::number(n),
             },
             Numeric::Big(big) => {
                 let x = self.vm.bigint_of(big).expect("bigint");
                 let one = JsBigInt::from_u64(1);
                 let r = match op {
-                    Op::Neg => x.neg(),
-                    Op::Inc => x.add(&one),
-                    Op::Dec => x.sub(&one),
-                    Op::BitNot => x.bit_not(),
-                    Op::Pos => return Err(self.vm.type_error("Cannot convert a BigInt value to a number")),
-                    _ => return self.replace_top(big),
+                    UnaryOp::Neg => x.neg(),
+                    UnaryOp::Inc => x.add(&one),
+                    UnaryOp::Dec => x.sub(&one),
+                    UnaryOp::BitNot => x.bit_not(),
+                    UnaryOp::Pos => return Err(self.vm.type_error("Cannot convert a BigInt value to a number")),
+                    UnaryOp::ToNumeric => return Ok(big),
                 };
                 self.vm.new_bigint(r)?
             }
-        };
-        self.replace_top(r)
-    }
-
-    fn replace_top(&mut self, v: JsValue) -> JsResult<()> {
-        *self.vm.stack.last_mut().expect("operand") = v;
-        Ok(())
+        })
     }
 
     /// How BigInt `big` orders against the primitive `other`; `None` when
@@ -184,7 +189,7 @@ impl Vm {
     /// A binary operator on two BigInts. The quadratic ones are charged
     /// before they run, and a result that could not fit the heap fails
     /// before it is built.
-    fn bigint_binop(&mut self, op: Op, a: JsValue, b: JsValue) -> JsResult<JsValue> {
+    fn bigint_binop(&mut self, op: Opcode, a: JsValue, b: JsValue) -> JsResult<JsValue> {
         let (x, y) = (self.bigint_of(a).expect("bigint"), self.bigint_of(b).expect("bigint"));
         let (n, m) = (x.limbs(), y.limbs());
         // The shift count's magnitude; past 64 bits every count acts alike.
@@ -198,17 +203,17 @@ impl Vm {
         // Fuel for an operator that walks its operands once.
         let linear = limb_units(n.max(m), 1);
         let (units, result_bits) = match op {
-            Op::Mul => (limb_units(n, m), x.bit_len() + y.bit_len()),
-            Op::Div | Op::Rem => (limb_units(n, m), 0),
-            Op::Pow => {
+            Opcode::Mul => (limb_units(n, m), x.bit_len() + y.bit_len()),
+            Opcode::Div | Opcode::Rem => (limb_units(n, m), 0),
+            Opcode::Pow => {
                 let bits = if y.is_negative() || y.bit_len() > 32 { u64::MAX } else { x.bit_len().saturating_mul(amount) };
                 // Square and multiply is dominated by its last squarings.
                 let limbs = if bits > MAX_BIGINT_BITS || x.bit_len() <= 1 { 0 } else { (bits / 32) as usize };
                 (limb_units(limbs, limbs).saturating_mul(2), if limbs == 0 { 0 } else { bits })
             }
-            Op::Shl if !y.is_negative() && !x.is_zero() => (linear, x.bit_len().saturating_add(amount)),
-            Op::Shr if y.is_negative() && !x.is_zero() => (linear, x.bit_len().saturating_add(amount)),
-            Op::UShr => return Err(self.type_error("BigInts have no unsigned right shift, use >> instead")),
+            Opcode::Shl if !y.is_negative() && !x.is_zero() => (linear, x.bit_len().saturating_add(amount)),
+            Opcode::Shr if y.is_negative() && !x.is_zero() => (linear, x.bit_len().saturating_add(amount)),
+            Opcode::UShr => return Err(self.type_error("BigInts have no unsigned right shift, use >> instead")),
             _ => (linear, 0),
         };
         self.charge_fuel(units)?;
@@ -218,16 +223,16 @@ impl Vm {
         let (x, y) = (self.bigint_of(a).expect("bigint"), self.bigint_of(b).expect("bigint"));
         let shift = |left: bool| if left { x.shl(amount) } else { Ok(x.shr(amount)) };
         let r = match op {
-            Op::Add => Ok(x.add(y)),
-            Op::Sub => Ok(x.sub(y)),
-            Op::Mul => x.mul(y),
-            Op::Div => x.div_rem(y).map(|(q, _)| q),
-            Op::Rem => x.div_rem(y).map(|(_, r)| r),
-            Op::Pow => x.pow(y),
-            Op::BitAnd => Ok(x.bit_and(y)),
-            Op::BitOr => Ok(x.bit_or(y)),
-            Op::BitXor => Ok(x.bit_xor(y)),
-            Op::Shl => shift(!y.is_negative()),
+            Opcode::Add => Ok(x.add(y)),
+            Opcode::Sub => Ok(x.sub(y)),
+            Opcode::Mul => x.mul(y),
+            Opcode::Div => x.div_rem(y).map(|(q, _)| q),
+            Opcode::Rem => x.div_rem(y).map(|(_, r)| r),
+            Opcode::Pow => x.pow(y),
+            Opcode::BitAnd => Ok(x.bit_and(y)),
+            Opcode::BitOr => Ok(x.bit_or(y)),
+            Opcode::BitXor => Ok(x.bit_xor(y)),
+            Opcode::Shl => shift(!y.is_negative()),
             _ => shift(y.is_negative()),
         };
         match r {

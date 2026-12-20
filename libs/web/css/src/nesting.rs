@@ -9,14 +9,14 @@
 //! Cost: one pass over the block's tokens per nesting level; a nested
 //! selector is copied once with the parent's prelude spliced in.
 
+use crate::mixin::{Context, Frame};
 use crate::parser::{
-    layer_name, parse_declaration, parse_declaration_list_in, Source, parse_keyframes, parse_media_query_list,
-    parse_scope_prelude, trim_ws, ContainerRule, CssRule, Declaration, FontFaceRule, LayerBlockRule,
-    LayerStatementRule, MediaRule, ScopeRule, StyleRule, SupportsRule,
+    definition_rule, group_rule, items, layer_statement, parse_declaration, parse_scope_prelude,
+    scope_bounds, scope_prelude_in, trim_ws, CssRule, Declaration, List, Source, StyleRule,
 };
 use crate::selector::{parse_selector_list, SelectorList};
-use crate::tokenizer::{block_end, Token};
-use crate::values::split_commas;
+use crate::tokenizer::{component_end, Token};
+use crate::values::comma_items;
 
 /// Deepest nesting of style rules and conditional rules inside them.
 pub const MAX_NEST_DEPTH: usize = 32;
@@ -39,7 +39,7 @@ pub(crate) fn desugar_scope_selector(tokens: &[Token], for_end: bool) -> Vec<Tok
         }
     };
     let mut out = Vec::with_capacity(tokens.len() + 8);
-    for (i, arm) in split_commas(tokens).into_iter().enumerate() {
+    for (i, arm) in comma_items(tokens).enumerate() {
         if i > 0 {
             out.push(Token::Comma);
         }
@@ -59,138 +59,30 @@ pub(crate) fn desugar_scope_selector(tokens: &[Token], for_end: bool) -> Vec<Tok
     out
 }
 
-/// Parses the body of an `@scope` rule (which allows both style/at-rules AND direct declarations).
-pub(crate) fn parse_scoped_block(parent: &[Token], selectors: &SelectorList, block: &[Token], out: &mut Vec<CssRule>, src: Option<Source>) {
-    let mut decls = Vec::new();
-    let mut i = 0;
-    while i < block.len() {
-        match &block[i] {
-            Token::Whitespace | Token::Semicolon => i += 1,
-            Token::AtKeyword(name) => {
-                let name = name.to_ascii_lowercase();
-                let prelude_end = find(block, i + 1, |t| matches!(t, Token::LeftBrace | Token::Semicolon));
-                let prelude = &block[i + 1..prelude_end];
-                if block.get(prelude_end) != Some(&Token::LeftBrace) {
-                    if name == "layer" {
-                        let names: Option<Vec<_>> = split_commas(prelude).into_iter().map(|n| layer_name(trim_ws(n))).collect();
-                        if let Some(names) = names {
-                            flush(selectors, &mut decls, out);
-                            out.push(CssRule::LayerStatement(LayerStatementRule { names }));
-                        }
-                    }
-                    i = (prelude_end + 1).min(block.len());
-                    continue;
-                }
-                let (inner, next) = block_at(block, prelude_end);
-                i = next;
-                // Name-defining at-rules inside `@scope` apply globally, unaffected by the scope.
-                match name.as_str() {
-                    "keyframes" | "-webkit-keyframes" | "-moz-keyframes" => {
-                        flush(selectors, &mut decls, out);
-                        out.push(CssRule::Keyframes(parse_keyframes(prelude, inner, src)));
-                        continue;
-                    }
-                    "property" => {
-                        if let Some(rule) = crate::registered::parse_property_rule(prelude, inner) {
-                            flush(selectors, &mut decls, out);
-                            out.push(CssRule::Property(rule));
-                        }
-                        continue;
-                    }
-                    "font-face" => {
-                        flush(selectors, &mut decls, out);
-                        out.push(CssRule::FontFace(FontFaceRule {
-                            declarations: parse_declaration_list_in(inner, src),
-                        }));
-                        continue;
-                    }
-                    _ => {}
-                }
-                let mut rules = Vec::new();
-                let wrap = match name.as_str() {
-                    "media" => Some(CssRule::Media(MediaRule { query: parse_media_query_list(prelude), rules: Vec::new() })),
-                    "container" => ContainerRule::parse(prelude).map(CssRule::Container),
-                    "supports" => Some(CssRule::Supports(SupportsRule {
-                        supported: crate::cssom::eval_supports_tokens(prelude),
-                        rules: Vec::new(),
-                    })),
-                    "layer" => {
-                        let p = trim_ws(prelude);
-                        let lname = if p.is_empty() { Some(Vec::new()) } else { layer_name(p) };
-                        lname.map(|name| CssRule::LayerBlock(LayerBlockRule { name, rules: Vec::new() }))
-                    }
-                    "scope" => parse_scope_prelude(prelude).map(|(start, end)| CssRule::Scope(ScopeRule { start, end, rules: Vec::new() })),
-                    _ => None,
-                };
-                let Some(mut wrap) = wrap else { continue };
-                flush(selectors, &mut decls, out);
-                parse_scoped_block(parent, selectors, inner, &mut rules, src);
-                match &mut wrap {
-                    CssRule::Media(m) => m.rules = rules,
-                    CssRule::Supports(s) => s.rules = rules,
-                    CssRule::Container(c) => c.rules = rules,
-                    CssRule::LayerBlock(l) => l.rules = rules,
-                    CssRule::Scope(sc) => sc.rules = rules,
-                    _ => {}
-                }
-                out.push(wrap);
-            }
-            _ => {
-                let semi = find(block, i, |t| *t == Token::Semicolon);
-                if is_declaration(&block[i..semi]) {
-                    if let Some(d) = parse_declaration(&block[i..semi], src) {
-                        decls.push(d);
-                    }
-                    i = (semi + 1).min(block.len());
-                    continue;
-                }
-                let open = find(block, i, |t| matches!(t, Token::LeftBrace | Token::Semicolon));
-                if block.get(open) != Some(&Token::LeftBrace) {
-                    i = (open + 1).min(block.len());
-                    continue;
-                }
-                let prelude = desugar_scope_selector(&block[i..open], false);
-                let (inner, next) = block_at(block, open);
-                i = next;
-                if let Ok(sel) = parse_selector_list(&prelude) {
-                    flush(selectors, &mut decls, out);
-                    style_block(trim_ws(&prelude), &sel, inner, 0, out, src);
-                }
-            }
-        }
-    }
-    flush(selectors, &mut decls, out);
-}
-
-/// Parses a top-level style rule and everything nested in it into `out`.
-pub(crate) fn parse_style_rule(prelude: &[Token], block: &[Token], out: &mut Vec<CssRule>, src: Option<Source>) {
-    let expanded;
-    let prelude = if prelude.contains(&Token::Delim('&')) {
-        expanded = desugar_scope_selector(prelude, false);
-        &expanded
-    } else { prelude };
-    if let Ok(selectors) = parse_selector_list(prelude) {
-        style_block(trim_ws(prelude), &selectors, block, 0, out, src);
+/// Declarations and `&` in an `@scope` body refer to `:where(:scope)`.
+pub(crate) fn parse_scoped_block<'a>(block: &'a [Token], depth: usize, out: &mut Vec<CssRule>,
+    src: Option<Source>, frame: &mut Frame<'a>) {
+    let root = desugar_scope_selector(&[Token::Delim('&')], false);
+    if let Ok(scope) = parse_selector_list(&root) {
+        contents(None, &scope, block, depth, out, src, frame);
     }
 }
 
-/// The end (exclusive) of the component value at `i`.
-fn skip(t: &[Token], i: usize) -> usize {
-    if t[i].is_open() { (block_end(t, i) + 1).min(t.len()) } else { i + 1 }
-}
-
-/// The index of the first top-level token at or after `i` matching `stop`, or the end.
-fn find(t: &[Token], mut i: usize, stop: impl Fn(&Token) -> bool) -> usize {
-    while i < t.len() && !stop(&t[i]) {
-        i = skip(t, i);
+/// Parses a top-level style rule and its nested rules. Even an empty rule with valid
+/// selectors ends the stylesheet's import prefix.
+pub(crate) fn parse_style_rule(prelude: &[Token], block: &[Token], out: &mut Vec<CssRule>, src: Option<Source>, mixins: Context) -> bool {
+    let Ok(selectors) = parse_selector_list(prelude) else { return false };
+    if !looks_like_custom_property(prelude) {
+        style_block(trim_ws(prelude), &selectors, block, 0, out, src, &mut Frame::new(mixins));
     }
-    i
+    true
 }
 
-/// The contents of the `{}` block at `open` and the index after it.
-fn block_at(t: &[Token], open: usize) -> (&[Token], usize) {
-    let end = block_end(t, open);
-    (&t[(open + 1).min(end)..end], (end + 1).min(t.len()))
+/// `--name:` opening a rule's prelude: the rule is ignored (CSS Syntax 3 §5.4.3), since
+/// the same text in a style block is a declaration.
+pub(crate) fn looks_like_custom_property(prelude: &[Token]) -> bool {
+    matches!(trim_ws(prelude), [Token::Ident(name), rest @ ..]
+        if name.starts_with("--") && matches!(rest.iter().find(|t| **t != Token::Whitespace), Some(Token::Colon)))
 }
 
 /// True when `item` (up to a `;`) reads as a declaration rather than a
@@ -208,8 +100,51 @@ fn is_declaration(item: &[Token]) -> bool {
     }
     let value = trim_ws(&rest[1..]);
     let has_block = value.iter().any(|tok| *tok == Token::LeftBrace);
-    let others = value.iter().filter(|tok| **tok != Token::Whitespace).count();
-    !has_block || (value.first() == Some(&Token::LeftBrace) && skip(value, 0) >= value.len() && others > 0)
+    !has_block || (value.first() == Some(&Token::LeftBrace) && component_end(value, 0) >= value.len())
+}
+
+/// `tokens` with every `&` replaced by `:is(<parent>)`; `None` past the size limit.
+fn substitute_parent(tokens: &[Token], parent: &[Token]) -> Option<Vec<Token>> {
+    let amps = tokens.iter().filter(|t| **t == Token::Delim('&')).count();
+    if (parent.len() + 3).checked_mul(amps)?.checked_add(tokens.len())? > MAX_NESTED_PRELUDE_TOKENS {
+        return None;
+    }
+    let mut out = Vec::with_capacity(tokens.len());
+    for tok in tokens {
+        if *tok == Token::Delim('&') {
+            out.push(Token::Colon);
+            out.push(Token::Function("is".into()));
+            out.extend_from_slice(parent);
+            out.push(Token::RightParen);
+        } else {
+            out.push(tok.clone());
+        }
+    }
+    Some(out)
+}
+
+/// An `@scope` inside a style rule (CSS Nesting 1 §3.3): the `<scope-start>` is a nested
+/// selector, so one without `&` selects descendants of the parent rule.
+fn nested_scope_prelude(prelude: &[Token], parent: &[Token]) -> Option<(Option<SelectorList>, Option<SelectorList>)> {
+    let (start, end) = scope_bounds(prelude)?;
+    let mut out = Vec::new();
+    let mut group = |tokens: Vec<Token>| {
+        out.push(Token::LeftParen);
+        out.extend(tokens);
+        out.push(Token::RightParen);
+    };
+    if let Some(start) = start {
+        group(desugar(start, parent)?);
+    }
+    if let Some(end) = end {
+        let end = substitute_parent(end, parent)?;
+        out.push(Token::Ident("to".into()));
+        out.push(Token::LeftParen);
+        out.extend(end);
+        out.push(Token::RightParen);
+    }
+    // The parent rule anchors the start, not an outer `:scope`.
+    scope_prelude_in(&out, false)
 }
 
 /// Make the selector absolute, checking the size before copying each arm.
@@ -221,12 +156,14 @@ fn desugar(nested: &[Token], parent: &[Token]) -> Option<Vec<Token>> {
         out.extend_from_slice(parent);
         out.push(Token::RightParen);
     };
-    for (i, part) in split_commas(nested).into_iter().enumerate() {
+    for (i, part) in comma_items(nested).enumerate() {
         let part = trim_ws(part);
         let amps = part.iter().filter(|t| **t == Token::Delim('&')).count();
         let comma = usize::from(i > 0);
-        let implicit = usize::from(amps == 0);
-        let added = (parent.len() + 3).checked_mul(amps.max(1))?
+        // A relative selector keeps its implicit `&` even when it also writes one.
+        let relative = amps == 0 || matches!(part.first(), Some(Token::Delim('>' | '+' | '~')));
+        let implicit = usize::from(relative);
+        let added = (parent.len() + 3).checked_mul(amps + implicit)?
             .checked_add(part.len() - amps + implicit + comma)?;
         if added > MAX_NESTED_PRELUDE_TOKENS - out.len() {
             return None;
@@ -234,7 +171,7 @@ fn desugar(nested: &[Token], parent: &[Token]) -> Option<Vec<Token>> {
         if i > 0 {
             out.push(Token::Comma);
         }
-        if amps == 0 {
+        if relative {
             append_parent(&mut out);
             out.push(Token::Whitespace);
         }
@@ -251,93 +188,193 @@ fn desugar(nested: &[Token], parent: &[Token]) -> Option<Vec<Token>> {
 
 fn flush(selectors: &SelectorList, decls: &mut Vec<Declaration>, out: &mut Vec<CssRule>) {
     if !decls.is_empty() {
-        out.push(CssRule::Style(StyleRule { selectors: selectors.clone(), declarations: std::mem::take(decls) }));
+        out.push(CssRule::Style(StyleRule { selectors: selectors.clone(), declarations: std::mem::take(decls), custom_urls: None }));
     }
 }
 
 /// Parses the contents of a style block whose selector is `parent` (as
 /// tokens) / `selectors` (parsed), pushing the rules it yields in order.
-fn style_block(parent: &[Token], selectors: &SelectorList, block: &[Token], depth: usize, out: &mut Vec<CssRule>, src: Option<Source>) {
-    let mut decls = Vec::new();
-    let mut i = 0;
-    while i < block.len() {
-        match &block[i] {
-            Token::Whitespace | Token::Semicolon => i += 1,
-            Token::AtKeyword(name) => {
+fn style_block<'a>(parent: &[Token], selectors: &SelectorList, block: &'a [Token], depth: usize,
+    out: &mut Vec<CssRule>, src: Option<Source>, frame: &mut Frame<'a>) {
+    let saved = frame.private(block);
+    contents(Some(parent), selectors, block, depth, out, src, frame);
+    frame.restore(saved);
+}
+
+/// A style rule has parent selector tokens. A scope body has no parent and can
+/// contain global definitions. Groups inherit this context until a new scope.
+fn contents<'a>(parent: Option<&[Token]>, selectors: &SelectorList, block: &'a [Token], depth: usize,
+    out: &mut Vec<CssRule>, src: Option<Source>, frame: &mut Frame<'a>) {
+    let mut decls = if parent.is_some() {
+        out.extend(frame.parameter_types.drain(..).map(CssRule::Property));
+        std::mem::take(&mut frame.parameters)
+    } else {
+        Vec::new()
+    };
+    for item in items(block, List::Nested) {
+        match item.head {
+            [Token::AtKeyword(name), prelude @ ..] => {
                 let name = name.to_ascii_lowercase();
-                let prelude_end = find(block, i + 1, |t| matches!(t, Token::LeftBrace | Token::Semicolon));
-                let prelude = &block[i + 1..prelude_end];
-                if block.get(prelude_end) != Some(&Token::LeftBrace) {
-                    i = prelude_end + 1;
-                    continue;
-                }
-                let (inner, next) = block_at(block, prelude_end);
-                i = next;
-                if depth + 1 >= MAX_NEST_DEPTH {
-                    continue;
-                }
-                let mut rules = Vec::new();
-                let wrap = match name.as_str() {
-                    "media" => Some(CssRule::Media(MediaRule { query: parse_media_query_list(prelude), rules: Vec::new() })),
-                    "container" => ContainerRule::parse(prelude).map(CssRule::Container),
-                    "supports" => Some(CssRule::Supports(SupportsRule {
-                        supported: crate::cssom::eval_supports_tokens(prelude),
-                        rules: Vec::new(),
-                    })),
-                    "layer" => {
-                        let p = trim_ws(prelude);
-                        let name = if p.is_empty() { Some(Vec::new()) } else { layer_name(p) };
-                        name.map(|name| CssRule::LayerBlock(LayerBlockRule { name, rules: Vec::new() }))
+                let body = item.body;
+                if let Some(parent) = parent.filter(|_| matches!(name.as_str(), "apply" | "contents")) {
+                    if depth + 1 >= MAX_NEST_DEPTH { continue }
+                    flush(selectors, &mut decls, out);
+                    if name == "apply" {
+                        if let Some((inner, mut call)) = frame.enter(prelude, body) {
+                            style_block(parent, selectors, inner, depth + 1, out, src, &mut call);
+                            frame.leave(&call);
+                        } else if frame.unresolved(prelude) {
+                            out.push(frame.defer(parent, item.full));
+                        }
+                    } else if trim_ws(prelude).is_empty() {
+                        frame.contents(body, |inner, caller| {
+                            style_block(parent, selectors, inner, depth + 1, out, src, caller);
+                        });
                     }
-                    "scope" => parse_scope_prelude(prelude).map(|(start, end)| CssRule::Scope(ScopeRule { start, end, rules: Vec::new() })),
-                    _ => None,
+                    continue;
+                }
+                let Some(inner) = body else {
+                    if parent.is_none() && name == "layer" {
+                        if let Some(rule) = layer_statement(prelude) {
+                            flush(selectors, &mut decls, out);
+                            out.push(rule);
+                        }
+                    }
+                    continue;
                 };
-                let Some(mut wrap) = wrap else { continue };
-                flush(selectors, &mut decls, out);
-                style_block(parent, selectors, inner, depth + 1, &mut rules, src);
-                match &mut wrap {
-                    CssRule::Media(m) => m.rules = rules,
-                    CssRule::Supports(s) => s.rules = rules,
-                    CssRule::Container(c) => c.rules = rules,
-                    CssRule::LayerBlock(l) => l.rules = rules,
-                    CssRule::Scope(sc) => sc.rules = rules,
-                    _ => {}
-                }
-                out.push(wrap);
-            }
-            _ => {
-                let semi = find(block, i, |t| *t == Token::Semicolon);
-                if is_declaration(&block[i..semi]) {
-                    if let Some(d) = parse_declaration(&block[i..semi], src) {
-                        decls.push(d);
+                if parent.is_some() {
+                    if name == "private" && trim_ws(prelude).is_empty() {
+                        frame.emit_private(inner, &mut decls);
+                        continue;
                     }
-                    i = semi + 1;
+                    if depth + 1 >= MAX_NEST_DEPTH { continue; }
+                } else if let Some(rule) = definition_rule(&name, prelude, inner, src) {
+                    flush(selectors, &mut decls, out);
+                    out.push(rule);
                     continue;
                 }
-                let open = find(block, i, |t| matches!(t, Token::LeftBrace | Token::Semicolon));
-                if block.get(open) != Some(&Token::LeftBrace) {
-                    // A rule prelude ended by `;` is dropped up to it.
-                    i = open + 1;
-                    continue;
+                let scope = || match parent {
+                    Some(tokens) => nested_scope_prelude(prelude, tokens),
+                    None => parse_scope_prelude(prelude),
+                };
+                let Some(mut rule) = group_rule(&name, prelude, src, scope) else { continue };
+                flush(selectors, &mut decls, out);
+                let Some(rules) = rule.children_mut() else { continue };
+                if parent.is_none() {
+                    // Scoped groups don't expand selectors but create recursive
+                    // parser, cascade and drop frames. Count those separately.
+                    if frame.scope_groups >= 128 { continue; }
+                    frame.scope_groups += 1;
+                    contents(None, selectors, inner, depth, rules, src, frame);
+                    frame.scope_groups -= 1;
+                } else if name == "scope" {
+                    parse_scoped_block(inner, depth + 1, rules, src, frame);
+                } else {
+                    contents(parent, selectors, inner, depth + 1, rules, src, frame);
                 }
-                let prelude = &block[i..open];
-                let (inner, next) = block_at(block, open);
-                i = next;
-                // A nested rule with an empty prelude (`{}`) is invalid, not `&`.
-                if depth + 1 >= MAX_NEST_DEPTH || trim_ws(prelude).is_empty() {
+                out.push(rule);
+            }
+            prelude => {
+                let Some(inner) = item.body else {
+                    if is_declaration(prelude) {
+                        if let Some(mut d) = parse_declaration(prelude, src) {
+                            if parent.is_some() { frame.bind(&mut d); }
+                            decls.push(d);
+                        }
+                    }
                     continue;
-                }
-                let Some(tokens) = desugar(prelude, parent) else {
-                    static WARN: std::sync::Once = std::sync::Once::new();
-                    WARN.call_once(|| eprintln!("CSS nesting: expanded selector exceeds {MAX_NESTED_PRELUDE_TOKENS} tokens"));
-                    continue;
+                };
+                let (tokens, child_depth) = if let Some(parent) = parent {
+                    // An empty prelude (`{}`) is invalid, not `&`.
+                    if depth + 1 >= MAX_NEST_DEPTH || trim_ws(prelude).is_empty() {
+                        continue;
+                    }
+                    let Some(tokens) = desugar(prelude, parent) else {
+                        static WARN: std::sync::Once = std::sync::Once::new();
+                        WARN.call_once(|| eprintln!("CSS nesting: expanded selector exceeds {MAX_NESTED_PRELUDE_TOKENS} tokens"));
+                        continue;
+                    };
+                    (tokens, depth + 1)
+                } else {
+                    (desugar_scope_selector(prelude, false), depth)
                 };
                 if let Ok(nested) = parse_selector_list(&tokens) {
                     flush(selectors, &mut decls, out);
-                    style_block(&tokens, &nested, inner, depth + 1, out, src);
+                    style_block(trim_ws(&tokens), &nested, inner, child_depth, out, src, frame);
                 }
             }
         }
     }
     flush(selectors, &mut decls, out);
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::parser::{parse_stylesheet, CssRule};
+    use crate::selector::Specificity;
+
+    fn style_specificities(rules: &[CssRule]) -> Vec<Specificity> {
+        rules.iter().flat_map(|r| match r {
+            CssRule::Style(s) => s.selectors.selectors.iter().map(|s| s.specificity).collect(),
+            CssRule::Scope(s) => style_specificities(&s.rules),
+            _ => Vec::new(),
+        }).collect()
+    }
+
+    #[test]
+    fn excessive_nesting_recovers_at_the_next_rule() {
+        for open in ["@media all {", "@scope (.s) {", ".x {"] {
+            let css = format!("{} * {{ color:red }} {} #ok {{ color:green }}", open.repeat(5000), "}".repeat(5000));
+            let sheet = parse_stylesheet(&css);
+            assert!(matches!(sheet.rules.last(), Some(CssRule::Style(s)) if s.selectors.selectors[0].specificity == Specificity(1, 0, 0)));
+        }
+        let selector = format!("{}x{}", ":not(".repeat(5000), ")".repeat(5000));
+        assert!(crate::parse_selector_str(&selector).is_err());
+    }
+
+    #[test]
+    fn scoped_groups_order_declarations_and_global_definitions() {
+        let sheet = parse_stylesheet("@scope (.a) { @media all { color: red; @layer x, y;
+            @font-face { font-family: x } @-webkit-keyframes k { from { top: 0 } }
+            &.b { @font-face { font-family: ignored } color: blue } color: green } }");
+        let [CssRule::Scope(scope)] = sheet.rules.as_slice() else { panic!() };
+        let [CssRule::Media(media)] = scope.rules.as_slice() else { panic!() };
+        assert!(matches!(media.rules.as_slice(), [CssRule::Style(_), CssRule::LayerStatement(_),
+            CssRule::FontFace(_), CssRule::Keyframes(_), CssRule::Style(_), CssRule::Style(_)]));
+        assert_eq!(style_specificities(&media.rules), [Specificity(0, 0, 0), Specificity(0, 1, 0), Specificity(0, 0, 0)]);
+    }
+
+    #[test]
+    fn empty_valid_rules_close_the_import_prefix() {
+        for prefix in ["a {}", "@scope {}", "@property bad {}", "@supports (foo: bar) {}"] {
+            assert!(parse_stylesheet(&format!("{prefix} @import 'late.css';")).imports().next().is_none());
+        }
+        let sheet = parse_stylesheet("@starting-style bad {} @layer a; @import 'ok.css';");
+        assert_eq!(sheet.imports().count(), 1);
+    }
+
+    #[test]
+    fn relative_selector_keeps_its_implicit_parent() {
+        let sheet = parse_stylesheet("#a { > .b & { color: red } }");
+        assert_eq!(style_specificities(&sheet.rules), [Specificity(2, 1, 0)]);
+    }
+
+    #[test]
+    fn nested_scope_body_has_scope_specificity() {
+        let sheet = parse_stylesheet(".a { @scope (&) { color: red; .b { color: red } } }");
+        assert_eq!(style_specificities(&sheet.rules), [Specificity(0, 0, 0), Specificity(0, 1, 0)]);
+    }
+
+    #[test]
+    fn scopes_nest_past_the_style_rule_limit() {
+        let depth = super::MAX_NEST_DEPTH * 3;
+        let css = format!("{}span {{ color: green }}{}", "@scope (.s) { ".repeat(depth), "}".repeat(depth));
+        assert_eq!(style_specificities(&parse_stylesheet(&css).rules), [Specificity(0, 0, 1)]);
+    }
+
+    #[test]
+    fn top_level_nesting_selector_keeps_its_rules() {
+        let sheet = parse_stylesheet("& { @media screen { &.b { color: green } } }");
+        assert_eq!(sheet.rules.len(), 1);
+    }
 }

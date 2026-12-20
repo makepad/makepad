@@ -1,6 +1,8 @@
+#![forbid(unsafe_code)]
 //! Filter passes in list order, and the shader that runs them. Scales are relative to the
 //! original device-pixel grid.
 use crate::{affine::ColorMatrix, draw_web_calls::premultiplied, paint_plan::FxStage, wt};
+use makepad_svg::filter::{ColorInterp, CompOp, TransferFunc};
 use makepad_widgets::*;
 use std::sync::Arc;
 
@@ -18,6 +20,78 @@ script_mod! {
         filter_color: mod.draw.DrawWebLayer.filter_color
         texel: mod.draw.DrawWebLayer.texel
         bilinear: mod.draw.DrawWebLayer.bilinear
+        lum: mod.draw.DrawWebBlend.lum
+        sat: mod.draw.DrawWebBlend.sat
+        set_sat: mod.draw.DrawWebBlend.set_sat
+        clip_color: mod.draw.DrawWebBlend.clip_color
+        set_lum: mod.draw.DrawWebBlend.set_lum
+        hard_light: mod.draw.DrawWebBlend.hard_light
+        soft_light: mod.draw.DrawWebBlend.soft_light
+        dodge: mod.draw.DrawWebBlend.dodge
+        burn: mod.draw.DrawWebBlend.burn
+        blend: mod.draw.DrawWebBlend.blend
+        convert: fn(v: float) -> float {
+            let x = clamp(v, 0.0, 1.0)
+            if self.mode > 0.5 {
+                if x <= 0.04045 { return x / 12.92 }
+                return pow((x + 0.055) / 1.055, 2.4)
+            }
+            if x <= 0.0031308 { return x * 12.92 }
+            return 1.055 * pow(x, 1.0 / 2.4) - 0.055
+        }
+        // A gamma curve (including linear and identity), or a row of table entries.
+        transfer: fn(v: float, curve: vec4) -> float {
+            let x = clamp(v, 0.0, 1.0)
+            if curve.w == 0.0 {
+                if curve.y == 0.0 { return curve.x + curve.z }
+                return curve.x * pow(x, curve.y) + curve.z
+            }
+            let n = abs(curve.w)
+            let width = self.content.size().x
+            if curve.w < 0.0 {
+                let i = min(floor(x * n), n - 1.0)
+                return self.content.sample_lod(vec2((i + 0.5) / width, curve.x), 0.0).x
+            }
+            let t = x * (n - 1.0)
+            let lo = floor(t)
+            let a = self.content.sample_lod(vec2((lo + 0.5) / width, curve.x), 0.0).x
+            let b = self.content.sample_lod(vec2((min(lo + 1.0, n - 1.0) + 0.5) / width, curve.x), 0.0).x
+            return mix(a, b, t - lo)
+        }
+        svg_pixel: fn(p: vec2) -> vec4 {
+            if self.svg_mode == 1.0 { return self.shadow_color }
+            if self.svg_mode == 2.0 { return self.bilinear(p - self.step) }
+            let a = self.texel(floor(p))
+            if self.svg_mode == 3.0 { return vec4(0.0, 0.0, 0.0, a.w) }
+            var s = vec3(0.0)
+            if a.w > 0.0 { s = a.xyz / a.w }
+            if self.svg_mode == 4.0 {
+                return vec4(vec3(self.convert(s.x), self.convert(s.y), self.convert(s.z)) * a.w, a.w)
+            }
+            if self.svg_mode == 5.0 {
+                let rgb = vec3(self.transfer(s.x, self.filter_r), self.transfer(s.y, self.filter_g), self.transfer(s.z, self.filter_b))
+                let alpha = clamp(self.transfer(a.w, self.filter_a), 0.0, 1.0)
+                return vec4(clamp(rgb, vec3(0.0), vec3(1.0)) * alpha, alpha)
+            }
+            let b = self.content.sample_lod(self.pos, 0.0)
+            if self.svg_mode == 6.0 {
+                if a.w <= 0.0 { return b }
+                if b.w <= 0.0 { return a }
+                let mixed = clamp(self.blend(b.xyz / b.w, s), vec3(0.0), vec3(1.0))
+                let rgb = (1.0 - b.w) * a.xyz + (1.0 - a.w) * b.xyz + (a.w * b.w) * mixed
+                return vec4(rgb, a.w + b.w - a.w * b.w)
+            }
+            // Porter-Duff or arithmetic feComposite. Both inputs are premultiplied.
+            if self.mode == 0.0 { return a + b * (1.0 - a.w) }
+            if self.mode == 1.0 { return a * b.w }
+            if self.mode == 2.0 { return a * (1.0 - b.w) }
+            if self.mode == 3.0 { return a * b.w + b * (1.0 - a.w) }
+            if self.mode == 4.0 { return a * (1.0 - b.w) + b * (1.0 - a.w) }
+            if self.mode == 5.0 { return min(a + b, vec4(1.0)) }
+            let k = self.filter_bias
+            let q = clamp(k.x * a * b + k.y * a + k.z * b + vec4(k.w), vec4(0.0), vec4(1.0))
+            return vec4(min(q.xyz, vec3(q.w)), q.w)
+        }
         tap: fn(p: vec2) -> vec4 {
             if self.direct > 0.5 { return self.texel(floor(p)) }
             return self.bilinear(p)
@@ -32,6 +106,7 @@ script_mod! {
         pixel: fn() {
             // This pixel's centre in source texels.
             let p = self.pos * self.dst_dev / self.src_scale + self.src_off
+            if self.svg_mode > 0.5 { return self.svg_pixel(p) }
             var acc = vec4(0.0)
             if self.mode < 0.5 {
                 acc = self.tap(p)
@@ -74,6 +149,7 @@ script_mod! {
 pub struct DrawWebFx {
     #[deref] pub draw_super: DrawQuad,
     #[live] pub mode: f32,
+    #[live] pub svg_mode: f32,
     /// 1 when a tap falls on a source texel centre.
     #[live] pub direct: f32,
     /// Device pixels per source texel.
@@ -108,6 +184,8 @@ impl DrawWebFx {
         self.dst_dev = vec2((px.0 as f64 * pass.scale.0) as f32, (px.1 as f64 * pass.scale.1) as f32);
         (self.step, self.taps, self.kernel, self.shadow_color) = (ratio, vec2(1.0, 1.0), 0.0, Vec4f::default());
         self.direct = if ratio == vec2(1.0, 1.0) { 1.0 } else { 0.0 };
+        self.svg_mode = 0.0;
+        let mut table = None;
         self.mode = match &pass.kind {
             FxPassKind::Copy => 0.0,
             FxPassKind::Down => {
@@ -121,6 +199,44 @@ impl DrawWebFx {
                 self.shadow_color = premultiplied(*color, 1.0);
                 3.0
             }
+            FxPassKind::Svg(op) => match op {
+                SvgOp::Flood([r, g, b, a]) => {
+                    self.svg_mode = 1.0;
+                    self.shadow_color = vec4(*r, *g, *b, *a);
+                    0.0
+                }
+                SvgOp::Offset(offset) => {
+                    self.svg_mode = 2.0;
+                    self.step = vec2(offset.x, offset.y);
+                    0.0
+                }
+                SvgOp::Alpha => { self.svg_mode = 3.0; 0.0 }
+                SvgOp::Convert(space) => {
+                    self.svg_mode = 4.0;
+                    if *space == ColorInterp::LinearRgb { 1.0 } else { 0.0 }
+                }
+                SvgOp::Transfer(funcs) => {
+                    self.svg_mode = 5.0;
+                    let (rows, texture) = transfer_curves(cx, funcs);
+                    [self.filter_r, self.filter_g, self.filter_b, self.filter_a] = rows;
+                    table = texture;
+                    0.0
+                }
+                SvgOp::Blend(mode) => { self.svg_mode = 6.0; *mode as u8 as f32 }
+                SvgOp::Composite(op) => {
+                    self.svg_mode = 7.0;
+                    match *op {
+                        CompOp::Over => 0.0, CompOp::In => 1.0, CompOp::Out => 2.0,
+                        CompOp::Atop => 3.0, CompOp::Xor => 4.0, CompOp::Lighter => 5.0,
+                        CompOp::Arithmetic(a, b, c, d) => { self.filter_bias = vec4(a, b, c, d); 6.0 }
+                    }
+                }
+                SvgOp::Shadow(offset, [r, g, b, a]) => {
+                    self.step = vec2(offset.x / self.src_scale.x, offset.y / self.src_scale.y);
+                    self.shadow_color = vec4(*r, *g, *b, *a);
+                    3.0
+                }
+            }
         };
         let matrix = pass.pre.as_deref().or(pass.post.as_deref());
         self.filter_enabled = if matrix.is_some() { 1.0 } else { 0.0 };
@@ -128,10 +244,38 @@ impl DrawWebFx {
             [self.filter_r, self.filter_g, self.filter_b, self.filter_a, self.filter_bias] = matrix.shader_rows();
         }
         self.draw_vars.set_texture(0, src);
-        self.draw_vars.set_texture(1, content);
+        self.draw_vars.set_texture(1, table.as_ref().unwrap_or(content));
         self.new_draw_call(cx);
         self.draw_abs(cx, Rect { pos: dvec2(0.0, 0.0), size: dvec2(px.0 as f64 / dpi, px.1 as f64 / dpi) });
     }
+}
+
+pub(crate) fn transfer_width(funcs: &[TransferFunc; 4]) -> usize {
+    funcs.iter().map(|f| match f {
+        TransferFunc::Table(v) | TransferFunc::Discrete(v) => v.len(),
+        _ => 0,
+    }).max().unwrap_or(0)
+}
+
+/// Each lookup table occupies one row of the unused second input. Analytic curves
+/// need no texture and use the colour matrix's four rows as their parameters.
+fn transfer_curves(cx: &mut Cx, funcs: &[TransferFunc; 4]) -> ([Vec4f; 4], Option<Texture>) {
+    let width = transfer_width(funcs);
+    let mut data = vec![0.; width * 4];
+    let rows = std::array::from_fn(|i| match &funcs[i] {
+        TransferFunc::Gamma { amp, exp, offset } => vec4(*amp, *exp, *offset, 0.),
+        TransferFunc::Linear { slope, intercept } => vec4(*slope, 1., *intercept, 0.),
+        TransferFunc::Table(v) | TransferFunc::Discrete(v) if !v.is_empty() => {
+            data[i * width..i * width + v.len()].copy_from_slice(v);
+            let n = v.len() as f32;
+            let discrete = matches!(funcs[i], TransferFunc::Discrete(_));
+            vec4((i as f32 + 0.5) / 4., 0., 0., if discrete { -n } else { n })
+        }
+        _ => vec4(1., 1., 0., 0.),
+    });
+    (rows, (width > 0).then(|| Texture::new_with_format(cx, TextureFormat::VecRf32 {
+        width, height: 4, data: Some(data), updated: TextureUpdated::Full,
+    })))
 }
 
 fn diameter(sigma: f64) -> u32 {
@@ -168,9 +312,17 @@ pub(crate) fn kernel_weight(n: i32, d: u32) -> f32 {
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) enum FxPassKind {
     Copy, Down, BlurH { d: u32 }, BlurV { d: u32 }, Shadow { offset: wt::Point, color: wt::Color },
+    Svg(SvgOp),
 }
 
-#[derive(Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum SvgOp {
+    Flood([f32; 4]), Offset(wt::Point), Alpha, Convert(ColorInterp),
+    Transfer(Arc<[TransferFunc; 4]>), Blend(wt::BlendMode), Composite(CompOp),
+    Shadow(wt::Point, [f32; 4]),
+}
+
+#[derive(Clone, Debug, PartialEq)]
 pub(crate) struct FxPass {
     pub kind: FxPassKind,
     /// A pass applies one matrix to what it writes: a `Copy` its `pre`, any other its `post`.
@@ -179,11 +331,22 @@ pub(crate) struct FxPass {
     pub scale: (f64, f64),
     /// The stage this pass is of; a shadow is drawn behind what its stage's first pass reads.
     pub stage: usize,
+    /// SVG inputs name the source texture (zero) or a previous pass (one-based).
+    pub inputs: Option<[usize; 2]>,
+    /// Primitive subregion in viewport pixels, applied to this pass's output.
+    pub region: Option<wt::Rect>,
 }
 
 impl FxPass {
-    fn new(kind: FxPassKind, scale: (f64, f64)) -> Self {
-        Self { kind, pre: None, post: None, scale, stage: usize::MAX }
+    pub(crate) fn new(kind: FxPassKind, scale: (f64, f64)) -> Self {
+        Self { kind, pre: None, post: None, scale, stage: usize::MAX, inputs: None, region: None }
+    }
+
+    pub(crate) fn extra_texels(&self) -> u64 {
+        match &self.kind {
+            FxPassKind::Svg(SvgOp::Transfer(funcs)) => 4 * transfer_width(funcs) as u64,
+            _ => 0,
+        }
     }
 }
 
@@ -216,9 +379,14 @@ pub(crate) fn fx_passes_into(stages: &[FxStage], dpi: f32, chain: &mut FxChain) 
         }
         let first = chain.passes.len();
         match stage {
+            FxStage::Svg(graph) => {
+                if graph.unsupported { chain.too_large = true; return; }
+                debug_assert!(chain.passes.is_empty());
+                chain.passes.extend_from_slice(&graph.passes);
+            }
             FxStage::Matrix(matrix) => {
                 // The software reference applies a matrix at full resolution, after any resampling.
-                let fits = |pass: &&mut FxPass| pass.pre.is_none() && pass.post.is_none() && pass.scale == (1.0, 1.0);
+                let fits = |pass: &&mut FxPass| pass.inputs.is_none() && pass.pre.is_none() && pass.post.is_none() && pass.scale == (1.0, 1.0);
                 if let Some(last) = chain.passes.last_mut().filter(fits) {
                     last.post = Some(matrix.clone());
                 } else {

@@ -4,20 +4,22 @@
 //! Captures a clean, idle `Vm` (post-`builtins::install`, or post-harness in
 //! Test262 workers) and clones it into completely isolated `Vm` instances with
 //! **zero shared mutable state** (`ic_tables`, `objects`, `shapes`, `atoms`,
-//! `global_lex` are deep-cloned; only immutable `Rc<str>`, `Rc<[u16]>`,
-//! `Rc<FunctionBytecode>`, and `Rc<CompiledRegExp>` are shared).
+//! `global_lex` are isolated). The frozen shape table and atom storage
+//! detach on write. Immutable strings, bytecode and regular expressions
+//! may also be shared.
 
-use crate::atom::AtomTable;
+use crate::atom::{Atom, AtomTable};
 use crate::bigint::JsBigInt;
 use crate::bytecode::{FunctionBytecode, JsBudget};
 use crate::fast_hash::{FastHashMap, FastHashSet};
-use crate::gc::{AccessorPair, BitSet, GcHeap, GcScratch, Marks, Upvalue, ROPE_NODE_BYTES};
-use crate::ic::{IcSite, MegaCache};
+use crate::gc::{AccessorPair, BitSet, GcHeap, Upvalue, ROPE_NODE_BYTES};
+use crate::ic::IcSite;
 use crate::js_string::JsString;
-use crate::object::{ArrayData, ClosureData, HostClassDef, JsObject, ObjectKind};
+use crate::object_data::ArrayStorage;
+use crate::object::{ClosureData, HostClassDef, JsObject, ObjectKind};
 use crate::paged_arena::PagedArena;
 use crate::shape::ShapeTable;
-use crate::value::{FuncId, JsValue, ObjId, StrId};
+use crate::value::{FuncId, ObjId, StrId};
 use crate::vm::realm::{GlobalLexTable, RealmId};
 use crate::vm::{NativeCallback, Realm, Vm};
 use std::cell::RefCell;
@@ -37,7 +39,7 @@ fn clone_object_kind(kind: &ObjectKind) -> Option<ObjectKind> {
             length: *length,
             is_ctor: *is_ctor,
         },
-        ObjectKind::Closure { func, extra, is_arrow } => ObjectKind::Closure { func: *func, extra: *extra, is_arrow: *is_arrow },
+        ObjectKind::Closure { inline, func, slots } => ObjectKind::Closure { inline: *inline, func: *func, slots: *slots },
         ObjectKind::BoundFn(b) => ObjectKind::BoundFn(b.clone()),
         ObjectKind::Arguments(map) => ObjectKind::Arguments(map.clone()),
         ObjectKind::BoxedPrimitive(v) => ObjectKind::BoxedPrimitive(*v),
@@ -103,7 +105,7 @@ pub struct VmTemplate {
     /// Flat strings only: the template keeps no rope nodes.
     strings: PagedArena<JsString>,
     alloc_strings: BitSet,
-    arrays: PagedArena<ArrayData>,
+    arrays: PagedArena<ArrayStorage>,
     closures: PagedArena<ClosureData>,
     bigints: Vec<Option<JsBigInt>>,
     free_bigints: Vec<u32>,
@@ -126,23 +128,29 @@ pub struct VmTemplate {
     charged_atom_bytes: usize,
     template_cache: FastHashMap<(FuncId, u32), ObjId>,
     global: ObjId,
+    immutable_protos: FastHashSet<ObjId>,
+    always_extensible: FastHashSet<ObjId>,
     global_lex: GlobalLexTable,
+    default_locale: &'static str,
     proto_epoch: u64,
-    global_lex_epoch: u32,
+    global_epoch: u64,
+    error_stack_key: Atom,
     realm: Realm,
     natives: Vec<NativeCallback>,
     host_classes: Vec<HostClassDef>,
     has_proxies: bool,
+    has_proxy_proto: bool,
     has_deferred_ns: bool,
     index_guards: bool,
     empty_str: StrId,
     ascii_chars: [StrId; 128],
     small_int_strs: [StrId; 256],
-    /// The source heap's pacing (`gc_pacing.rs`) and lazy-function setting.
+    /// The source heap's pacing (`gc_pacing.rs`), lazy-function and code-cache settings.
     live_after_gc: usize,
     next_gc_threshold: usize,
     gc_needed: bool,
     lazy_functions: bool,
+    code_cache: crate::code_cache::CodeCacheChoice,
 }
 
 impl VmTemplate {
@@ -180,18 +188,18 @@ impl VmTemplate {
             .iter()
             .filter_map(|(_, s)| matches!(s, JsString::Rope { .. }).then(|| s.byte_len().saturating_sub(ROPE_NODE_BYTES)))
             .sum();
-        let shapes = vm.heap.shapes.clone();
+        let shapes = vm.heap.shapes.snapshot();
         // `Shape::clone` drops lazy lookup maps so the template starts lean;
         // keep `allocated_bytes` and `table_bytes` honest to the cloned tables.
-        let shape_diff = vm.heap.shapes.live_bytes().saturating_sub(shapes.live_bytes());
-        let table_bytes = vm.heap.table_bytes.saturating_sub(shape_diff);
-        let allocated_bytes = vm.heap.allocated_bytes.saturating_sub(shape_diff).saturating_add(rope_growth);
+        let omitted = vm.heap.shapes.live_bytes().saturating_sub(shapes.live_bytes()) + heap.ctor_cache.bytes();
+        let table_bytes = vm.heap.table_bytes.saturating_sub(omitted);
+        let allocated_bytes = vm.heap.allocated_bytes.saturating_sub(omitted).saturating_add(rope_growth);
         if rope_growth > 0 && allocated_bytes > vm.budget.max_heap_bytes {
             return None;
         }
         let objects = clone_objects(&vm.heap.objects)?;
         let strings = heap.strings.clone_with(|s| {
-            let _ = s.as_str(&heap.strings, &heap.ropes);
+            let _ = s.as_str(heap);
             s.flattened_clone(&heap.ropes)
         });
         Some(VmTemplate {
@@ -199,7 +207,7 @@ impl VmTemplate {
             alloc_objects: vm.heap.alloc_objects.clone(),
             strings,
             alloc_strings: vm.heap.alloc_strings.clone(),
-            arrays: heap.arrays.clone_with(ArrayData::clone),
+            arrays: heap.arrays.clone_with(ArrayStorage::clone),
             closures: heap.closures.clone_with(ClosureData::clone),
             bigints: vm.heap.bigints.clone(),
             free_bigints: vm.heap.free_bigints.clone(),
@@ -222,13 +230,18 @@ impl VmTemplate {
             charged_atom_bytes: vm.charged_atom_bytes,
             template_cache: vm.template_cache.clone(),
             global: vm.global,
+            immutable_protos: vm.immutable_protos.clone(),
+            always_extensible: vm.always_extensible.clone(),
             global_lex: vm.global_lex.clone(),
+            default_locale: vm.default_locale,
             proto_epoch: vm.proto_epoch,
-            global_lex_epoch: vm.global_lex_epoch,
+            global_epoch: vm.global_epoch,
+            error_stack_key: vm.error_stack_key,
             realm: vm.realm.clone(),
             natives: vm.natives.clone(),
             host_classes: vm.host_classes.clone(),
             has_proxies: vm.has_proxies,
+            has_proxy_proto: vm.has_proxy_proto,
             has_deferred_ns: vm.has_deferred_ns,
             index_guards: vm.index_guards,
             empty_str: vm.empty_str,
@@ -241,36 +254,25 @@ impl VmTemplate {
             next_gc_threshold: vm.heap.next_gc_threshold.saturating_add(rope_growth),
             gc_needed: vm.heap.gc_needed,
             lazy_functions: vm.heap.lazy_functions,
+            code_cache: vm.heap.code_cache.clone(),
         })
     }
 
     /// Instantiates a fresh, completely isolated `Vm` from this template.
     pub(crate) fn instantiate(&self, budget: JsBudget) -> Vm {
-        let mut atoms = self.atoms.clone();
-        // Each runtime owns its interrupt state, including clones of the realm template.
-        atoms.safepoint_threshold = Default::default();
         let mut heap = GcHeap {
-            buffer_flags: 0,
-            safepoint_threshold: atoms.safepoint_threshold.clone(),
-            objects: clone_objects(&self.objects).expect("template objects are clonable"),
+            objects: clone_objects(&self.objects).expect("template objects are clonable").into(),
             alloc_objects: self.alloc_objects.clone(),
             strings: self.strings.clone_with(JsString::clone),
             alloc_strings: self.alloc_strings.clone(),
-            ropes: PagedArena::new(),
-            has_ropes: false,
-            arrays: self.arrays.clone_with(ArrayData::clone),
-            closures: self.closures.clone_with(ClosureData::clone),
+            arrays: self.arrays.clone_with(ArrayStorage::clone).into(),
+            closures: self.closures.clone_with(ClosureData::clone).into(),
             bigints: self.bigints.clone(),
             free_bigints: self.free_bigints.clone(),
             alloc_bigints: self.alloc_bigints.clone(),
             upvalues: self.upvalues.clone(),
             free_upvalues: self.free_upvalues.clone(),
             alloc_upvalues: self.alloc_upvalues.clone(),
-            jit_bytes: 0,
-            jit_slots: Vec::new(),
-            jit_ic_caches: Vec::new(),
-            jit_ic_row_bytes: 0,
-            jit_mappings: Default::default(),
             funcs: self.funcs.clone(),
             free_funcs: self.free_funcs.clone(),
             alloc_funcs: self.alloc_funcs.clone(),
@@ -278,24 +280,13 @@ impl VmTemplate {
             accessors: self.accessors.clone(),
             free_accessors: self.free_accessors.clone(),
             alloc_accessors: self.alloc_accessors.clone(),
-            shapes: self.shapes.clone(),
-            marks: Marks::default(),
-            worklist: Vec::new(),
-            scratch: GcScratch::default(),
             allocated_bytes: self.allocated_bytes,
             table_bytes: self.table_bytes,
-            next_gc_threshold: 0,
-            gc_needed: false,
-            gc_runs: 0,
             live_after_gc: self.live_after_gc,
             lazy_functions: self.lazy_functions,
-            lazy_compiled: 0,
-            pending_registries: Vec::new(),
-            resizable: Default::default(),
-            immutable: Default::default(),
-            shared: Default::default(),
-            detach_keys: Default::default(),
+            code_cache: self.code_cache.clone(),
             ill_formed: self.ill_formed.clone(),
+            ..GcHeap::with_shapes(self.shapes.instantiate())
         };
         // The source's garbage is the clone's too: the clone collects it
         // when the source would have, within its own budget.
@@ -305,74 +296,29 @@ impl VmTemplate {
         if heap.gc_needed {
             heap.safepoint_threshold.set(u32::MAX);
         }
-        Vm {
-            jit_backend: None,
-            modules: Vec::new(),
-            module_hooks: None,
-            typed_import_hook: None,
-            deferred_import_hook: None,
-            source_import_hook: None,
-            attributed_import_hook: None,
-            module_eval_cb: None,
-            async_eval_seq: 0,
-            microtasks: Default::default(),
-            unhandled_rejections: Vec::new(),
-            handled_rejections: Vec::new(),
+        let mut vm = Vm {
             template_cache: self.template_cache.clone(),
-            heap,
-            atoms,
             charged_atom_bytes: self.charged_atom_bytes,
-            stack: Vec::with_capacity(256),
-            frames: Vec::new(),
-            try_stack: Vec::new(),
-            saved_args: Vec::new(),
-            open_upvalues: Vec::new(),
-            global: self.global,
             global_lex: self.global_lex.clone(),
             proto_epoch: self.proto_epoch,
-            global_lex_epoch: self.global_lex_epoch,
-            mega_cache: MegaCache::new(),
-            temp_roots: Vec::new(),
-            kept_alive: FastHashSet::default(),
-            realm: self.realm.clone(),
-            current_realm: RealmId(0),
-            realms: Vec::new(),
-            realm_globals: Vec::new(),
-            realm_global_lex: Vec::new(),
-            fn_realms: FastHashMap::default(),
-            atomic_waiters: Vec::new(),
-            can_block: false,
-            wait_cancel: None,
+            global_epoch: self.global_epoch,
+            error_stack_key: self.error_stack_key,
+            immutable_protos: self.immutable_protos.clone(),
+            always_extensible: self.always_extensible.clone(),
             natives: self.natives.clone(),
             host_classes: self.host_classes.clone(),
-            budget,
-            fuel: budget.ops_remaining,
-            stress_gc: false,
             has_proxies: self.has_proxies,
+            has_proxy_proto: self.has_proxy_proto,
             has_deferred_ns: self.has_deferred_ns,
             index_guards: self.index_guards,
-            proxy_depth: 0,
-            native_depth: 0,
-            native_stack_base: 0,
-            native_new_target: JsValue::UNDEFINED,
-            typed_length_once: None,
-            last_exception: JsValue::UNDEFINED,
-            compile_strings_hook: None,
-            clock_hook: None,
-            timezone_offset_east_minutes: 0,
-            timezone_iana: None,
-            safari_compat: false,
-            console_hook: None,
-            console_lines: Vec::new(),
-            rng_state: 0x9E37_79B9_7F4A_7C15,
-            join_stack: Vec::new(),
-            empty_str: self.empty_str,
-            ascii_chars: self.ascii_chars,
-            small_int_strs: self.small_int_strs,
-            json_no_tojson_epoch: 0,
-            json_no_tojson_realm: RealmId(0),
-            regexp_scratch: Default::default(),
+            default_locale: self.default_locale,
+            ..Vm::from_realm(heap, self.atoms.clone(), self.global, self.realm.clone(),
+                (self.empty_str, self.ascii_chars, self.small_int_strs), budget)
+        };
+        if !budget.enable_shared_array_buffer {
+            vm.set_shared_array_buffer_exposed(false);
         }
+        vm
     }
 }
 

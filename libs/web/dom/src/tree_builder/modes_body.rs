@@ -115,14 +115,28 @@ impl HtmlParser {
                 }
                 "script" => {
                     let el = self.insert_html(d, t);
-                    d.set_script_flags(el, true, self.context.is_some());
+                    d.set_script_flags(el, true, self.context.is_some() && self.stream.is_none());
                     self.tkz.set_state(State::ScriptData);
                     self.orig_mode = self.mode;
                     self.mode = Mode::Text;
                     return Step::Done;
                 }
                 "template" => {
-                    if let Some(tmpl) = self.try_open_declarative_shadow_root(d, t) {
+                    if self.template_modes.len() >= super::MAX_TREE_DEPTH {
+                        // Keep the node, but fold this scope into the last
+                        // inert template. Match its end tag before resuming.
+                        self.insert_html(d, t);
+                        self.pop(d);
+                        self.folded_templates += 1;
+                        self.flattened_elements += 1;
+                        return Step::Done;
+                    }
+                    let detached = if self.template_modes.len() + 1 == super::MAX_TREE_DEPTH {
+                        None
+                    } else {
+                        self.try_open_declarative_shadow_root(d, t).or_else(|| self.try_open_patch(d, t))
+                    };
+                    if let Some(tmpl) = detached {
                         self.push(d, tmpl);
                     } else {
                         self.insert_html(d, t);
@@ -143,6 +157,10 @@ impl HtmlParser {
                     return Step::Done;
                 }
                 "template" => {
+                    if self.folded_templates > 0 {
+                        self.folded_templates -= 1;
+                        return Step::Done;
+                    }
                     if self.has_open(d, "template") {
                         self.generate_all_implied_end_tags_thoroughly(d);
                         let template = self.open.iter().rev().copied().find(|&n| is_html(d, n, "template"));
@@ -152,6 +170,7 @@ impl HtmlParser {
                         self.reset_insertion_mode(d);
                         if let Some(template) = template {
                             self.finish_dsd_template(d, template);
+                            self.finish_patch(d, template);
                         }
                     }
                     return Step::Done;
@@ -650,7 +669,9 @@ impl HtmlParser {
             }
         }
         for _ in 0..8 {
-            if self.over_node_limit(d) {
+            // At most three inner replacements, the formatting element
+            // itself and the start tag that triggered adoption.
+            if self.over_node_limit(d) || d.try_reserve_nodes(5, None).is_err() {
                 self.node_limit_exceeded = true;
                 return true;
             }
@@ -755,6 +776,9 @@ impl HtmlParser {
                     if is_html(d, current, "script") {
                         d.set_script_flags(current, true, true);
                     }
+                    if self.context.is_none() && is_html(d, current, "textarea") {
+                        d.set_closed_by_eof(current);
+                    }
                 }
                 self.pop(d);
                 self.mode = self.orig_mode;
@@ -764,22 +788,8 @@ impl HtmlParser {
                 let node = self.pop(d);
                 self.mode = self.orig_mode;
                 match node {
-                    // A script inside an inert template never runs during parsing, but per
-                    // WHATWG HTML §4.12.1.1 steps 3 & 13 ("prepare the script element"),
-                    // its `parser_inserted` flag is cleared without setting `already_started`
-                    // so moving `template.content` into an active document executes it.
-                    // A script inside declarative shadow DOM (outside any inert template) runs now.
                     Some(script) if tag.name == "script" && is_html(d, script, "script") => {
-                        if self.context.is_none() {
-                            if self.has_inert_template(d) {
-                                d.set_script_flags(script, false, false);
-                                Step::Done
-                            } else {
-                                Step::Script(script)
-                            }
-                        } else {
-                            Step::Done
-                        }
+                        self.script_closed(d, script)
                     }
                     _ => Step::Done,
                 }

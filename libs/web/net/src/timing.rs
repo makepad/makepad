@@ -1,27 +1,29 @@
 #![forbid(unsafe_code)]
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum HttpProtocol {
-    #[default]
-    Unknown,
-    Http10,
-    Http11,
-    Http2,
-    Http3,
-    Local, // data:, file:, blob:, service-worker
+crate::http::http_tokens! {
+    HttpProtocol {
+        #[default]
+        Unknown => "",
+        Http10 => "http/1.0",
+        Http11 => "http/1.1",
+        Http2 => "h2",
+        Http3 => "h3",
+        Local => "local", // data:, file:, blob:, service-worker
+    }
 }
 
 impl HttpProtocol {
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Http10 => "http/1.0",
-            Self::Http11 => "http/1.1",
-            Self::Http2 => "h2",
-            Self::Http3 => "h3",
-            Self::Local => "local",
-            Self::Unknown => "",
-        }
+    pub(crate) fn from_bytes(bytes: &[u8]) -> Option<Self> {
+        Self::TOKENS.iter().find_map(|&(name, value)| (name.as_bytes() == bytes).then_some(value))
     }
+}
+
+/// Connection details for one response, including the peer actually selected by
+/// the transport. Local responses and transports without peer information use None.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ResponseMetadata {
+    pub timing: NetTiming,
+    pub peer_ip: Option<std::net::IpAddr>,
 }
 
 /// Microsecond phase durations for one wire round trip (0 when reused or N/A).
@@ -98,6 +100,21 @@ mod tests {
     use std::net::TcpListener;
 
     #[test]
+    fn protocol_labels_round_trip_exact_cassette_bytes() {
+        use HttpProtocol::*;
+        for (protocol, label) in [
+            (Unknown, ""), (Http10, "http/1.0"), (Http11, "http/1.1"),
+            (Http2, "h2"), (Http3, "h3"), (Local, "local"),
+        ] {
+            assert_eq!(protocol.as_str(), label);
+            assert_eq!(HttpProtocol::from_bytes(label.as_bytes()), Some(protocol));
+        }
+        for invalid in [b"H2".as_slice(), b"h3 ", b"http/2", b"\xff"] {
+            assert_eq!(HttpProtocol::from_bytes(invalid), None);
+        }
+    }
+
+    #[test]
     fn net_timing_h1_reused_vs_fresh_and_protocol() {
         let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
         let port = listener.local_addr().unwrap().port();
@@ -118,11 +135,12 @@ mod tests {
         let get = |path: &str| {
             let url = Url::parse(&format!("http://127.0.0.1:{port}/{path}")).unwrap();
             let req = RawHttpRequest { method: "GET".into(), url, headers: vec![], body: vec![] };
-            transport.round_trip_timed(&req, &NetLimits::default()).unwrap()
+            transport.round_trip_with_metadata(&req, &NetLimits::default()).unwrap()
         };
-        let (res, fresh) = get("a");
+        let (res, ResponseMetadata { timing: fresh, peer_ip }) = get("a");
         assert_eq!(res.body, b"first");
         assert_eq!(fresh.protocol, HttpProtocol::Http11);
+        assert_eq!(peer_ip, Some(std::net::Ipv4Addr::LOCALHOST.into()));
         assert_eq!(fresh.protocol.as_str(), "http/1.1");
         assert!(!fresh.connection_reused, "the first request dials");
         assert_eq!(fresh.tls_us, 0, "plain http has no TLS phase");
@@ -131,13 +149,68 @@ mod tests {
         // "HTTP/1.1 200 OK\r\n" + "Content-Length: 5\r\n" + "\r\n" + the body.
         assert_eq!(fresh.transfer_bytes, 17 + 19 + 2 + 5);
 
-        let (res, reused) = get("b");
+        let (res, ResponseMetadata { timing: reused, peer_ip: reused_peer }) = get("b");
         assert_eq!(res.body, b"second!");
         assert!(reused.connection_reused, "the second request rides the kept-alive connection");
         assert_eq!((reused.dns_us, reused.tcp_us, reused.tls_us), (0, 0, 0));
         assert_eq!(reused.protocol, HttpProtocol::Http11);
+        assert_eq!(reused_peer, peer_ip);
         assert!(reused.ttfb_us + reused.download_us <= reused.total_us, "phases exceed the total: {reused:?}");
         peer.join().unwrap();
+    }
+
+    #[test]
+    fn redirect_metadata_tracks_the_last_peer_only() {
+        struct Redirect;
+        impl NetTransport for Redirect {
+            fn round_trip(&self, req: &RawHttpRequest, limits: &NetLimits) -> Result<RawHttpResponse, crate::NetError> {
+                self.round_trip_with_metadata(req, limits).map(|(response, _)| response)
+            }
+            fn round_trip_with_metadata(
+                &self, req: &RawHttpRequest, _: &NetLimits,
+            ) -> Result<(RawHttpResponse, ResponseMetadata), crate::NetError> {
+                let mut response = RawHttpResponse::new(200, []);
+                let mut meta = ResponseMetadata::default();
+                if req.url.path() == "/start" {
+                    response.status = 302;
+                    response.headers.push(("Location".into(), "/end".into()));
+                    meta.peer_ip = Some(std::net::Ipv4Addr::LOCALHOST.into());
+                } else {
+                    meta.peer_ip = Some(std::net::Ipv6Addr::LOCALHOST.into());
+                }
+                Ok((response, meta))
+            }
+        }
+        let client = SharedFetchClient::new(Redirect, NetLimits::default());
+        let req = FetchRequest::get(Url::parse("https://example.test/start").unwrap());
+        let meta = FetchMetadata::default_for(&req);
+        let detail = client.fetch_with_meta_detailed(req, meta).unwrap();
+        assert_eq!(detail.redirect_count, 1);
+        assert_eq!(detail.peer_ip, Some(std::net::Ipv6Addr::LOCALHOST.into()));
+    }
+
+    #[test]
+    fn redirect_timing_checks_every_hop_and_uses_the_tainted_origin() {
+        let source = Url::parse("https://app.test/").unwrap();
+        let start = Url::parse("https://other.test/start").unwrap();
+        for (first, last, failed) in [
+            ("", "*", true), ("*", "", true), ("*", "https://app.test", true),
+            ("https://other.test, https://app.test", "null", false), ("*", "*", false),
+        ] {
+            let mut mock = MockTransport::default();
+            let mut hop = RawHttpResponse::new(302, []);
+            hop.headers = vec![("Location".into(), source.to_string()), ("Timing-Allow-Origin".into(), first.into())];
+            mock.insert("GET", &start, hop);
+            let mut end = RawHttpResponse::new(200, []);
+            end.headers.push(("Timing-Allow-Origin".into(), last.into()));
+            mock.insert("GET", &source, end);
+            let client = SharedFetchClient::new(mock, NetLimits::default());
+            let req = FetchRequest::no_cors(start.clone(), source.origin());
+            let meta = FetchMetadata::default_for(&req);
+            let detail = client.fetch_with_meta_detailed(req, meta).unwrap();
+            assert_eq!(detail.timing_allow_failed, failed, "{first} then {last}");
+            assert_eq!(detail.redirect_count, 1);
+        }
     }
 
     #[test]
@@ -178,6 +251,7 @@ mod tests {
         assert!(detailed.timing.ttfb_us <= detailed.timing.total_us);
 
         let local = fetch(&Url::parse("data:text/plain,hi").unwrap());
+        assert_eq!(local.peer_ip, None);
         assert_eq!(local.timing.protocol, HttpProtocol::Local);
         assert_eq!((local.response.body.as_slice(), local.timing.transfer_bytes, local.redirect_count), (&b"hi"[..], 2, 0));
     }

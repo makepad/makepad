@@ -22,8 +22,8 @@ pub(crate) fn axis(s: &BoxStyle) -> Option<usize> {
     }
     // A subgridded axis also has a template; its tracks are supplied by the
     // parent, so the style carries its line names separately.
-    let cols = !s.grid_template_columns.is_empty() || ext.extra(PropId::GridTemplateColumns).is_some();
-    let rows = !s.grid_template_rows.is_empty() || ext.extra(PropId::GridTemplateRows).is_some();
+    let cols = !s.grid.grid_template_columns.is_empty() || ext.extra(PropId::GridTemplateColumns).is_some();
+    let rows = !s.grid.grid_template_rows.is_empty() || ext.extra(PropId::GridTemplateRows).is_some();
     Some(usize::from(!cols && rows))
 }
 
@@ -75,7 +75,7 @@ pub(crate) fn prepare_tracks(ctx: &mut Ctx, tracks: &mut [Track], _auto: &[Track
 
 fn definite_breadth(s: &TrackSize, available: Option<f32>) -> Option<f32> {
     let size = |b: &TrackBreadth| match b {
-        TrackBreadth::Length(v) => crate::grid_size::lp_resolve_opt(v, available),
+        TrackBreadth::Length(v) => v.resolve_opt(available),
         _ => None,
     };
     match s {
@@ -92,9 +92,9 @@ fn definite_breadth(s: &TrackSize, available: Option<f32>) -> Option<f32> {
 /// With no explicit tracks yet, named lines cannot determine that span.
 fn item_span(s: &BoxStyle, axis: usize) -> usize {
     let (start, end) = if axis == 0 {
-        (&s.grid_column_start, &s.grid_column_end)
+        (&s.grid.grid_column_start, &s.grid.grid_column_end)
     } else {
-        (&s.grid_row_start, &s.grid_row_end)
+        (&s.grid.grid_row_start, &s.grid.grid_row_end)
     };
     let span = match (start, end) {
         // Placement conflict handling removes the end span first. Without
@@ -117,7 +117,7 @@ pub(crate) fn contribution(
     let (min, max, pb, margin, size, min_size, overflow) = if axis == 0 {
         let (lo, hi) = crate::grid_wm::orthogonal_width(ctx, node, available[1], None).map_or_else(
             || crate::sizing::outer_intrinsic_widths_with_height(ctx, node, available[1], None), |w| (w, w));
-        (lo, hi, e.pb_width(), e.margin.horizontal(), &s.width, &s.min_width, s.overflow_x)
+        (lo, hi, e.pb_width(), e.margin.horizontal(), &s.width, &s.limits.min_width, s.overflow_x)
     } else {
         let w = available[0].unwrap_or_else(|| crate::bfc::outer_intrinsic_widths(ctx, node).1);
         let mut c = Constraint { cb_width: w, cb_height: None, width: WidthMode::FitContent, forced_height: None, independent: true };
@@ -128,23 +128,23 @@ pub(crate) fn contribution(
         let h = f.size.height + e.margin.vertical();
         let (min, max) = match vertical.filter(|_| s.height.is_auto()) {
             Some(v) => {
-                let (lo, hi) = crate::bfc::min_max(&s.min_height, &s.max_height, None, e.pb_height(), s.box_sizing);
+                let (lo, hi) = crate::bfc::min_max(&s.limits.min_height, &s.limits.max_height, None, e.pb_height(), s.limits.box_sizing);
                 let outer = e.pb_height() + e.margin.vertical();
                 (crate::bfc::clamp(v.min_inline, lo, hi) + outer, crate::bfc::clamp(v.max_inline, lo, hi) + outer)
             }
             None => (h, h),
         };
-        (min, max, e.pb_height(), e.margin.vertical(), &s.height, &s.min_height, s.overflow_y)
+        (min, max, e.pb_height(), e.margin.vertical(), &s.height, &s.limits.min_height, s.overflow_y)
     };
     let outer_pb = pb + margin;
     let auto = min_size.is_auto() && !scrolls_axis(overflow);
-    let definite = content_size(size, None, pb, s.box_sizing).is_some()
+    let definite = content_size(size, None, pb, s.limits.box_sizing).is_some()
         || matches!(size, makepad_web_css::LengthOrAuto::MinContent | makepad_web_css::LengthOrAuto::MaxContent);
     let auto_min = if auto || definite {
         min
     } else {
         let mut intr = || ((min - outer_pb).max(0.0), (max - outer_pb).max(0.0));
-        resolve_width_value(min_size, None, f32::INFINITY, pb, margin, s.box_sizing, &mut intr).unwrap_or(0.0) + outer_pb
+        resolve_width_value(min_size, None, f32::INFINITY, pb, margin, s.limits.box_sizing, &mut intr).unwrap_or(0.0) + outer_pb
     };
     (Contribution { span: 0..1, min, max, auto_min, outer_pb, is_auto_min: auto && !definite }, baselines)
 }
@@ -172,7 +172,7 @@ fn collect_repeat_groups(
                 (e.margin.vertical() + e.pb_height(), &s.width, e.pb_width())
             };
             let mut child_available = if child_vertical == vertical { available } else { [available[1], available[0]] };
-            child_available[1 - child_axis] = content_size(cross, available[1 - axis], pb, s.box_sizing)
+            child_available[1 - child_axis] = content_size(cross, available[1 - axis], pb, s.limits.box_sizing)
                 .or(available[1 - axis]);
             let outer = outer + edges;
             if !collect_repeat_groups(ctx, n, child_axis, child_available, span, outer, largest, groups) {

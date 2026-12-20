@@ -9,6 +9,7 @@ pub(crate) fn compile_module(
 ) -> CResult<ModuleRecord> {
     let ParsedModule { ast, root, requests, request_types, request_attributes, request_phases, imports, exports } = parsed;
     let node = ast.func(root);
+    let (_, body, var_names) = node.parsed();
     let mut bindings = Vec::new();
     let mut slot_kinds = Vec::new();
     let mut slots = HashMap::<Atom, u16>::new();
@@ -33,11 +34,11 @@ pub(crate) fn compile_module(
         let slot = add(spec.local, BindingKind::Const, ModuleSlotKind::Import)?;
         import_entries.push(ImportEntry { module_req: spec.request, import_name: spec.name, local_name: spec.local, slot });
     }
-    for &name in &node.var_names { add(name, BindingKind::Var, ModuleSlotKind::Var)?; }
-    for (name, kind) in lexical_decls(&ast, &node.body) {
+    for &name in var_names { add(name, BindingKind::Var, ModuleSlotKind::Var)?; }
+    for (name, kind) in lexical_decls(&ast, body) {
         add(name, kind, if kind == BindingKind::Function { ModuleSlotKind::HoistedFn } else { ModuleSlotKind::Lexical })?;
     }
-    for &stmt in &node.body {
+    for &stmt in body {
         match ast.stmt(stmt) {
             Stmt::ExportDefault(_) => { add(Atom::STAR_DEFAULT, BindingKind::Const, ModuleSlotKind::Lexical)?; }
             Stmt::FuncDecl(f) if ast.func(*f).name.is_none() => {

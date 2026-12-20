@@ -35,6 +35,62 @@ fn invoke(s:&mut WasmStore, i:usize, args:&[Val], budget:u64) -> Result<Vec<Val>
 }
 const I:u8=0x7f;
 use Val::I32;
+
+#[test]
+fn gc_reuses_only_swept_ids_and_rolls_back_recycled_and_fresh_slots() {
+    let bytes = wast::wat_to_wasm(r#"(module
+        (type $s (struct (field i32)))
+        (func (param i32) (result (ref $s)) local.get 0 struct.new $s)
+        (func (param (ref $s)) (result i32) local.get 0 struct.get $s 0))"#).unwrap();
+    let mut store = load(&bytes);
+    let live = invoke(&mut store, 0, &[I32(42)], 100).unwrap();
+    let size = store.gc_stats().bytes;
+    let dead = invoke(&mut store, 0, &[I32(17)], 100).unwrap();
+    store.collect_garbage(&live);
+    let bytes = wast::wat_to_wasm(r#"(module
+        (type $s (struct (field i32)))
+        (global (ref $s) (struct.new $s (i32.const 1)))
+        (global (ref $s) (struct.new $s (i32.const 2)))
+        (global (ref $s) (struct.new $s (i32.const 3))))"#).unwrap();
+    store.limits.max_gc_bytes = size * 3;
+    let module = compile(&bytes, store.limits).unwrap();
+    assert_eq!(store.instantiate(Arc::new(module), &[]), Err(WasmError::Trap(TrapKind::BudgetExceeded)));
+    assert_eq!((store.gc_stats().live, store.gc_stats().bytes), (1, size));
+    for n in 0..100 {
+        let recycled = invoke(&mut store, 0, &[I32(n)], 100).unwrap();
+        assert_eq!(recycled, dead);
+        assert_eq!(invoke(&mut store, 1, &recycled, 100).unwrap(), [I32(n)]);
+        assert_eq!(invoke(&mut store, 1, &live, 100).unwrap(), [I32(42)]);
+        store.collect_garbage(&live);
+    }
+    assert_eq!(store.gc_stats().collected, 101);
+}
+
+#[test]
+fn host_exceptions_validate_payload_types_and_keep_the_uncaught_graph_alive() {
+    let bytes = wast::wat_to_wasm(r#"(module
+        (type $record (struct (field i32)))
+        (tag $event (export "event") (param (ref $record)))
+        (func (export "raise") i32.const 77 struct.new $record throw $event)
+        (func (export "read") (param (ref $record)) (result i32) local.get 0 struct.get $record 0))"#).unwrap();
+    let mut store = load(&bytes);
+    let tag = store.instances[0].export_tag("event").unwrap();
+    for bad in [Val::ExternRef(None), Val::ExternRef(Some(1)), I32(7)] {
+        assert_eq!(store.new_exception(tag.clone(), vec![bad]), Err(WasmError::Trap(TrapKind::HostException)));
+    }
+    let mut call = Invocation::new(&store, store.instances[0].funcs[0], &[]).unwrap();
+    assert!(matches!(call.run(&mut store, &mut 100, |_| true), Err(WasmError::Trap(TrapKind::UncaughtException))));
+    let mut roots = vec![];
+    call.visit_references(|v| roots.push(v));
+    store.collect_garbage(&roots);
+    let (actual, values) = store.exception(call.uncaught().unwrap()).unwrap();
+    assert!(Arc::ptr_eq(actual, &tag));
+    let payload = values.to_vec();
+    assert_eq!(invoke(&mut store, 1, &payload, 100).unwrap(), [I32(77)]);
+    store.collect_garbage(&[]);
+    assert_eq!(store.gc_stats().live, 0);
+}
+
 #[test]
 fn wasm_core_arithmetic_control_memory_and_multivalue() {
     let types=[3,0x60,1,I,1,I,0x60,2,I,I,2,I,I,0x60,0,1,I];
@@ -156,7 +212,63 @@ fn wasm_validator_rejects_malformed_and_fuel_stops_loop() {
     let mut s=load(&make(vec![3,0x40,12,0,11]));
     assert_eq!(invoke(&mut s,0,&[],20),Err(WasmError::Trap(TrapKind::BudgetExceeded)));
     let mut s=load(&make(vec![0x10,0]));
-    assert_eq!(invoke(&mut s,0,&[],10000),Err(WasmError::Trap(TrapKind::CallStackExhausted)));
+    let fuel = 3 * s.limits.max_call_depth as u64;
+    assert_eq!(invoke(&mut s,0,&[],fuel),Err(WasmError::Trap(TrapKind::CallStackExhausted)));
+}
+
+#[test]
+fn memory64_limits_and_growth_do_not_narrow_to_u32() {
+    let limits = WasmLimits::default();
+    assert_eq!(limits.max_memory_pages, 65_536u64);
+    let narrow = wast::wat_to_wasm("(module (memory 65536 65536))").unwrap();
+    assert_eq!(compile(&narrow, limits).unwrap().memory_types()[0].min, 65_536);
+    let invalid = wast::wat_to_wasm("(module (memory 0 65537))").unwrap();
+    assert_eq!(compile_fault(&compile(&invalid, limits).unwrap_err()), Some(CompileFault::Invalid));
+
+    let wide = wast::wat_to_wasm("(module (memory i64 1 0x1_0000_0000_0000)
+        (func (param i64) (result i64) local.get 0 memory.grow))").unwrap();
+    let mut store = load(&wide);
+    let addr = store.instances[0].memories[0];
+    assert_eq!(store.memories[addr].limits, AddressLimits { addr: ValType::I64, min: 1, max: Some(1 << 48) });
+    store.limits.max_memory_pages = 1 << 48;
+    let mut call = Invocation::new(&store, store.instances[0].funcs[0], &[Val::I64(1 << 32)]).unwrap();
+    let mut attempted = None;
+    let step = call.run(&mut store, &mut 100, |extra| { attempted = Some(extra); false }).unwrap();
+    assert!(matches!(step, Step::Done(values) if values == [Val::I64(-1)]));
+    assert_eq!(attempted, usize::try_from(1u64 << 48).ok(), "host sees the full growth or a host-size overflow");
+    // At 2^47 pages the byte count exceeds isize::MAX even on a 64-bit host.
+    // Vec::try_reserve_exact rejects the request without touching physical pages.
+    let huge = AddressLimits { addr: ValType::I64, min: 1 << 47, max: None };
+    assert!(matches!(store.new_memory(huge), Err(WasmError::LinkError(_))));
+    assert_eq!(store.grow_memory(addr, (1u64 << 47) - 1, |_| true), None);
+    assert_eq!(store.grow_memory(addr, u64::MAX, |_| panic!("overflow reached allocator")), None);
+    assert_eq!(store.memories[addr].bytes.len(), PAGE_SIZE);
+    assert_eq!(store.native_memory_bytes(), PAGE_SIZE);
+}
+
+#[test]
+fn table_budget_covers_growth_rollback_and_release() {
+    let bytes = wast::wat_to_wasm("(module (table 100001 funcref) (memory 1)
+        (func (result i32) ref.null func i32.const 5 table.grow))").unwrap();
+    let module = Arc::new(compile(&bytes, WasmLimits::default()).unwrap());
+    let size = std::mem::size_of::<Val>();
+    assert_eq!(module.initial_table_bytes(), 100_001 * size);
+    let mut store = WasmStore::default();
+    store.limits.max_memory_pages = 0;
+    assert!(store.instantiate(module.clone(), &[]).is_err());
+    assert_eq!(store.table_bytes(), 0, "rolled back");
+    store.limits.max_memory_pages = 1;
+    let id = store.instantiate(module, &[]).unwrap();
+    let table = store.instances[id].tables[0];
+    let mut call = Invocation::new(&store, store.instances[id].funcs[0], &[]).unwrap();
+    let step = call.run(&mut store, &mut 100, |extra| { assert_eq!(extra, 5 * size); false }).unwrap();
+    assert!(matches!(step, Step::Done(values) if values == [Val::I32(-1)]));
+    assert_eq!(store.table_bytes(), 100_001 * size);
+    assert_eq!(store.grow_table(table, 5, Val::FuncRef(None)), Some(100_001));
+    assert_eq!(store.table_bytes(), 100_006 * size);
+    store.release_instance(id);
+    store.release_external(ExternVal::Table(table));
+    assert_eq!(store.table_bytes(), 0);
 }
 
 #[test]
@@ -262,6 +374,41 @@ fn wasm_fuel_budget_traps_deterministically_in_tight_loop() {
             assert_eq!(store.globals[0].value, I32(updates), "side effects at fuel {budget}");
         }
     }
+}
+
+#[test]
+fn wasm_fuel_follows_taken_branches_and_traps() {
+    let mut store = load(&wast::wat_to_wasm(r#"(module
+        (func (param i32 i32) (result i32)
+            i32.const 1 local.set 0 local.get 1 local.get 0 br_if 0 unreachable)
+    )"#).unwrap());
+    // Entry, five instructions, and the implicit return. The branch skips the trap.
+    let args = [I32(0), I32(42)];
+    assert_eq!(invoke(&mut store, 0, &args, 6), Err(TrapKind::BudgetExceeded.into()));
+    assert_eq!(invoke(&mut store, 0, &args, 7).unwrap(), [I32(42)]);
+
+    // Two locals and only one operand fit. Entering the second get traps.
+    store.limits.max_value_stack = 3;
+    let mut call = Invocation::new(&store, store.instances[0].funcs[0], &args).unwrap();
+    let mut fuel = 8;
+    assert!(matches!(call.run(&mut store, &mut fuel, |_| true), Err(WasmError::Trap(TrapKind::CallStackExhausted))));
+    assert_eq!(fuel, 3);
+}
+
+#[test]
+fn passive_data_drop_is_local_to_one_instance() {
+    let bytes = wast::wat_to_wasm(r#"(module (memory 1) (data $d "x")
+        (func (result i32) (memory.init $d (i32.const 0) (i32.const 0) (i32.const 1))
+            (i32.load8_u (i32.const 0)))
+        (func (data.drop $d)))"#).unwrap();
+    let mut store = load(&bytes);
+    let module = store.instances[0].module.clone();
+    let second = store.instantiate(module, &[]).unwrap();
+    assert_eq!(invoke(&mut store, 0, &[], 100).unwrap(), [I32(120)]);
+    for _ in 0..2 { invoke(&mut store, 1, &[], 100).unwrap(); }
+    assert_eq!(invoke(&mut store, 0, &[], 100), Err(TrapKind::MemoryOutOfBounds.into()));
+    let mut call = Invocation::new(&store, store.instances[second].funcs[0], &[]).unwrap();
+    assert!(matches!(call.run(&mut store, &mut 100, |_| true), Ok(Step::Done(values)) if values == [I32(120)]));
 }
 
 #[test]

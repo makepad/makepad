@@ -3,89 +3,65 @@
 use crate::atom::Atom;
 use std::rc::Rc;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Kw {
-    Var,
-    Const,
-    Function,
-    Return,
-    If,
-    Else,
-    For,
-    While,
-    Do,
-    Break,
-    Continue,
-    Switch,
-    Case,
-    Default,
-    Throw,
-    Try,
-    Catch,
-    Finally,
-    New,
-    Delete,
-    Typeof,
-    Instanceof,
-    In,
-    Void,
-    This,
-    Null,
-    True,
-    False,
-    Class,
-    Extends,
-    Super,
-    Debugger,
-    Import,
-    Export,
-    With,
-    /// Reserved words without statement grammar.
-    Reserved,
+// The lexer and the atom table must agree on every keyword's spelling and index.
+macro_rules! keywords {
+    ($($(#[$attr:meta])* $variant:ident => $word:literal,)*) => {
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        pub enum Kw {
+            $($(#[$attr])* $variant,)*
+        }
+
+        impl Kw {
+            pub(crate) const WORDS: &[&str] = &[$($word,)*];
+
+            pub fn from_str(s: &str) -> Option<Kw> {
+                match s {
+                    $($word => Some(Kw::$variant),)*
+                    _ => None,
+                }
+            }
+        }
+    };
 }
 
-impl Kw {
-    pub fn from_str(s: &str) -> Option<Kw> {
-        Some(match s {
-            "var" => Kw::Var,
-            "const" => Kw::Const,
-            "function" => Kw::Function,
-            "return" => Kw::Return,
-            "if" => Kw::If,
-            "else" => Kw::Else,
-            "for" => Kw::For,
-            "while" => Kw::While,
-            "do" => Kw::Do,
-            "break" => Kw::Break,
-            "continue" => Kw::Continue,
-            "switch" => Kw::Switch,
-            "case" => Kw::Case,
-            "default" => Kw::Default,
-            "throw" => Kw::Throw,
-            "try" => Kw::Try,
-            "catch" => Kw::Catch,
-            "finally" => Kw::Finally,
-            "new" => Kw::New,
-            "delete" => Kw::Delete,
-            "typeof" => Kw::Typeof,
-            "instanceof" => Kw::Instanceof,
-            "in" => Kw::In,
-            "void" => Kw::Void,
-            "this" => Kw::This,
-            "null" => Kw::Null,
-            "true" => Kw::True,
-            "false" => Kw::False,
-            "class" => Kw::Class,
-            "extends" => Kw::Extends,
-            "super" => Kw::Super,
-            "debugger" => Kw::Debugger,
-            "import" => Kw::Import,
-            "export" => Kw::Export,
-            "with" => Kw::With,
-            "enum" => Kw::Reserved,
-            _ => return None,
-        })
-    }
+keywords! {
+    Var => "var",
+    Const => "const",
+    Function => "function",
+    Return => "return",
+    If => "if",
+    Else => "else",
+    For => "for",
+    While => "while",
+    Do => "do",
+    Break => "break",
+    Continue => "continue",
+    Switch => "switch",
+    Case => "case",
+    Default => "default",
+    Throw => "throw",
+    Try => "try",
+    Catch => "catch",
+    Finally => "finally",
+    New => "new",
+    Delete => "delete",
+    Typeof => "typeof",
+    Instanceof => "instanceof",
+    In => "in",
+    Void => "void",
+    This => "this",
+    Null => "null",
+    True => "true",
+    False => "false",
+    Class => "class",
+    Extends => "extends",
+    Super => "super",
+    Debugger => "debugger",
+    Import => "import",
+    Export => "export",
+    With => "with",
+    /// Reserved words without statement grammar.
+    Reserved => "enum",
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -176,6 +152,7 @@ pub struct Token {
     pub strict_error: Option<&'static str>,
     pub tok: Tok,
     pub line: u32,
+    pub end_line: u32,
     /// A line terminator sits between the previous token and this one (for
     /// automatic semicolon insertion).
     pub nl_before: bool,

@@ -214,8 +214,8 @@ fn w4_intl_number_format_matrix() {
          "1000|10,000|-0|NaN|-∞|+5|0"),
         // Digits: fraction and significant limits, padding, exact ties.
         ("[f({ maximumSignificantDigits: 3 }, 123456), f({ minimumSignificantDigits: 3 }, 1), f({ minimumSignificantDigits: 3 }, 0), f({ maximumSignificantDigits: 2 }, 0.001234), f({ minimumFractionDigits: 2 }, 1),
-           f({ minimumIntegerDigits: 3 }, 7), f({ maximumSignificantDigits: 1 }, 0.96), f({}, 0.1 + 0.2), f({}, 1e21), f({}, 1e-7), f({}, 0.0005), f({}, 999.9995), f({ maximumFractionDigits: 1 }, 0.25), f({ maximumFractionDigits: 20, useGrouping: false }, 0.1) === (0.1).toFixed(20)].join('|')",
-         "123,000|1.00|0.00|0.0012|1.00|007|1|0.3|1,000,000,000,000,000,000,000|0|0.001|1,000|0.3|true"),
+           f({ minimumIntegerDigits: 3 }, 7), f({ maximumSignificantDigits: 1 }, 0.96), f({}, 0.1 + 0.2), f({}, 1e21), f({}, 1e-7), f({}, 0.0005), f({}, 999.9995), f({ maximumFractionDigits: 1 }, 0.25), f({ maximumFractionDigits: 20 }, 0.1)].join('|')",
+         "123,000|1.00|0.00|0.0012|1.00|007|1|0.3|1,000,000,000,000,000,000,000|0|0.001|1,000|0.3|0.1"),
         ("[f({ useGrouping: false }, 1234567), f({ useGrouping: 'always' }, 1000), f({ useGrouping: true }, 1000), f({ useGrouping: 'false' }, 1000), f({ useGrouping: '' }, 1000), f({}, 999), f({}, 1000), f({}, 123456789012)].join('|')",
          "1234567|1,000|1,000|1,000|1000|999|1,000|123,456,789,012"),
         // Sign display.
@@ -249,7 +249,7 @@ fn w4_intl_number_format_matrix() {
            Intl.NumberFormat().format(1e3), Intl.NumberFormat.length, Object.prototype.toString.call(nf), nf instanceof Intl.NumberFormat].join('|')",
          "true|1||1,234.5 0.5|function|1,000|0|[object Intl.NumberFormat]|true"),
         ("JSON.stringify(new Intl.NumberFormat('de', { style: 'currency', currency: 'jpy', notation: 'compact' }).resolvedOptions())",
-         "{\"locale\":\"de\",\"numberingSystem\":\"latn\",\"style\":\"currency\",\"currency\":\"JPY\",\"currencyDisplay\":\"symbol\",\"currencySign\":\"standard\",\"minimumIntegerDigits\":1,\"minimumFractionDigits\":0,\"maximumFractionDigits\":0,\"useGrouping\":\"min2\",\"notation\":\"compact\",\"compactDisplay\":\"short\",\"signDisplay\":\"auto\",\"roundingIncrement\":1,\"roundingMode\":\"halfExpand\",\"roundingPriority\":\"auto\",\"trailingZeroDisplay\":\"auto\"}"),
+         "{\"locale\":\"de\",\"numberingSystem\":\"latn\",\"style\":\"currency\",\"currency\":\"JPY\",\"currencyDisplay\":\"symbol\",\"currencySign\":\"standard\",\"minimumIntegerDigits\":1,\"minimumFractionDigits\":0,\"maximumFractionDigits\":0,\"minimumSignificantDigits\":1,\"maximumSignificantDigits\":2,\"useGrouping\":\"min2\",\"notation\":\"compact\",\"compactDisplay\":\"short\",\"signDisplay\":\"auto\",\"roundingIncrement\":1,\"roundingMode\":\"halfExpand\",\"roundingPriority\":\"morePrecision\",\"trailingZeroDisplay\":\"auto\"}"),
         ("var r = new Intl.NumberFormat('en', { maximumSignificantDigits: 3, useGrouping: false }).resolvedOptions(); var d = new Intl.NumberFormat().resolvedOptions();
           [r.minimumSignificantDigits, r.maximumSignificantDigits, 'maximumFractionDigits' in r, r.useGrouping, d.minimumFractionDigits, d.maximumFractionDigits, d.useGrouping, d.style, 'currency' in d,
            new Intl.NumberFormat('en', usd()).resolvedOptions().minimumFractionDigits, new Intl.NumberFormat('en', { style: 'percent' }).resolvedOptions().maximumFractionDigits,
@@ -291,7 +291,7 @@ fn w4_intl_plural_relative_list_collator() {
          "this minute|this hour|last week|this quarter|next year|in 2 days|today|tomorrow|in 1 second|1 hour ago|in 0.5 days|this month|last year"),
         ("var s = { style: 'short' }; [rel(s, -2, 'quarter'), rel(s, 1, 'quarter'), rel(s, 5, 'year'), rel(s, -1, 'week'), rel(s, 2, 'hour'), rel(s, 2, 'minute'), rel(s, 2, 'second'), rel(s, 2, 'day'),
            rel({ style: 'short', numeric: 'auto' }, -1, 'month'), rel({ style: 'short', numeric: 'auto' }, 1, 'year'), rel({ style: 'narrow' }, 3, 'month')].join('|')",
-         "2 qtrs. ago|in 1 qtr.|in 5 yr.|1 wk. ago|in 2 hr.|in 2 min.|in 2 sec.|in 2 days|last mo.|next yr.|in 3 mo."),
+         "2 qtrs. ago|in 1 qtr.|in 5 yr.|1 wk. ago|in 2 hr.|in 2 min.|in 2 sec.|in 2 days|last mo.|next yr.|in 3mo"),
         ("var rtf = new Intl.RelativeTimeFormat('en-US'); [JSON.stringify(rtf.formatToParts(-1234, 'day')), JSON.stringify(new Intl.RelativeTimeFormat('en', { numeric: 'auto' }).formatToParts(1, 'day')), JSON.stringify(rtf.formatToParts(2, 'hours')), JSON.stringify(rtf.resolvedOptions())].join(' ')",
          "[{\"type\":\"integer\",\"value\":\"1\",\"unit\":\"day\"},{\"type\":\"group\",\"value\":\",\",\"unit\":\"day\"},{\"type\":\"integer\",\"value\":\"234\",\"unit\":\"day\"},{\"type\":\"literal\",\"value\":\" days ago\"}] [{\"type\":\"literal\",\"value\":\"tomorrow\"}] [{\"type\":\"literal\",\"value\":\"in \"},{\"type\":\"integer\",\"value\":\"2\",\"unit\":\"hour\"},{\"type\":\"literal\",\"value\":\" hours\"}] {\"locale\":\"en-US\",\"style\":\"long\",\"numeric\":\"always\",\"numberingSystem\":\"latn\"}"),
         ("[names(function (u) { rel({}, 1, u); }, 'fortnight', 'dayss', 's', '', undefined, 'Day'), names(function (v) { rel({}, v, 'day'); }, NaN, Infinity, undefined, 1n), names(function (o) { new Intl.RelativeTimeFormat('en', o); }, { style: 'x' }, { numeric: 'x' }, null, 1, 'str'),

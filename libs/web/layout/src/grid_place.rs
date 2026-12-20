@@ -4,7 +4,7 @@
 use crate::box_tree::BoxNode;
 use makepad_web_css::{GridAutoFlow, GridLine, MAX_GRID_LINE, MAX_GRID_TRACKS};
 use makepad_web_types::{EdgeSizes, Rect};
-use std::collections::HashMap;
+use makepad_web_css::FastMap;
 use std::ops::Range;
 
 /// Track geometry cached on a grid container fragment so any out-of-flow descendant
@@ -41,8 +41,8 @@ impl GridAbsInfo {
         let span = |axis: usize, start, end| {
             abspos_span(start, end, self.explicit[axis].len(), self.explicit[axis].start, lines(axis).0.len(), &self.names[axis])
         };
-        let col = span(0, &cs.grid_column_start, &cs.grid_column_end);
-        let row = span(1, &cs.grid_row_start, &cs.grid_row_end);
+        let col = span(0, &cs.grid.grid_column_start, &cs.grid.grid_column_end);
+        let row = span(1, &cs.grid.grid_row_start, &cs.grid.grid_row_end);
         let (xs, ys, x_rev, y_rev) = match self.vertical {
             Some(block_rev) => (row, col, block_rev, self.rtl),
             None => (col, row, self.rtl, false),
@@ -198,6 +198,8 @@ pub(crate) fn abspos_span(
 pub(crate) struct Item<'a> {
     pub(crate) node: &'a BoxNode<'a>,
     pub(crate) inline_baseline: Option<bool>,
+    /// `align-content` baseline sharing, along the item's own block axis.
+    pub(crate) content_baseline: Option<bool>,
     pub(crate) request: [Request; 2],
     pub(crate) area: [Range<usize>; 2], // columns, rows
 }
@@ -215,7 +217,7 @@ pub(crate) fn inline_baseline_mode(item: &makepad_web_css::BoxStyle, parent: &ma
 // stays one entry per row even when implicit tracks extend the grid past it.
 #[derive(Default)]
 pub(crate) struct Slots {
-    pub(crate) used: HashMap<(usize, usize), usize>,
+    pub(crate) used: FastMap<(usize, usize), usize>,
 }
 
 impl Slots {
@@ -262,8 +264,8 @@ pub(crate) fn place(items: &mut [Item<'_>], mut extent: [usize; 2], flow: GridAu
     let mut cursor = (0, 0);
     // For a fixed span, slots rejected by an earlier dense search stay
     // occupied. Resume there until an implicit column widens the search.
-    let mut dense_starts = HashMap::new();
-    let mut sparse_lines = HashMap::new();
+    let mut dense_starts = FastMap::default();
+    let mut sparse_lines = FastMap::default();
     let mut last_occupied = None;
     // Slow-axis auto items share one cursor in order, even with a definite fast axis.
     for phase in [2, 1, 0] {

@@ -1,17 +1,15 @@
 //! `Intl.Segmenter` (ECMA-402 §19): pure-Rust UAX #29 grapheme, word, and sentence
 //! segmentation with UTF-16 code unit indexing (`Segments`, `%SegmentIteratorPrototype%`).
 
-use super::locale_tag::{locale_list, resolve_locale};
-use super::{
-    get_option, options_object, record, supported_locales_of, this_data, IntlData, IntlObject,
-    SEGMENTER, SEGMENTS, SEGMENT_ITER,
-};
+use super::locale_tag::resolve_locale;
+use super::{alloc_intl, get_option, record, this_data, IntlData, SEGMENTER, SEGMENTS, SEGMENT_ITER};
 use crate::atom::Atom;
 use crate::builtins::{arg, methods};
 use crate::error::JsResult;
 use crate::object::{ObjectKind, PropFlags};
-use crate::value::{JsValue, ObjId};
+use crate::value::{JsValue, ObjId, StrId};
 use crate::vm::{JsContext, Vm};
+use crate::wtf16::JsStr;
 use std::rc::Rc;
 
 #[derive(Clone)]
@@ -22,45 +20,35 @@ pub struct Segmenter {
 
 #[derive(Clone, Debug)]
 pub(crate) struct SegmentSpan {
-    /// UTF-8 byte start and end in `input`.
-    pub byte_start: usize,
-    pub byte_end: usize,
+    /// UTF-8 byte start and end in `input`; unused when it is ill-formed.
+    pub byte_start: u32,
+    pub byte_end: u32,
     /// UTF-16 code unit start and end in `input`.
-    pub utf16_start: usize,
-    pub utf16_end: usize,
+    pub utf16_start: u32,
+    pub utf16_end: u32,
     pub is_word_like: bool,
 }
 
 #[derive(Clone)]
 pub struct SegmentsData {
     pub granularity: &'static str,
-    pub input: Rc<str>,
-    pub ill_formed: Option<Rc<[u16]>>,
-    pub utf16_len: usize,
-    pub(crate) spans: Rc<Vec<SegmentSpan>>,
+    /// The segmented string. Every segment data object has it as `input`.
+    pub input: StrId,
+    pub(crate) spans: Rc<[SegmentSpan]>,
 }
 
 #[derive(Clone)]
 pub struct SegmentIteratorData {
     pub granularity: &'static str,
-    pub input: Rc<str>,
-    pub ill_formed: Option<Rc<[u16]>>,
-    pub(crate) spans: Rc<Vec<SegmentSpan>>,
+    pub input: StrId,
+    pub(crate) spans: Rc<[SegmentSpan]>,
     pub cursor: usize,
 }
 
 pub(super) fn install(vm: &mut Vm, intl: ObjId) {
-    let proto = vm.new_object();
-    vm.realm.intl_protos[SEGMENTER] = proto;
-    let ctor = vm.new_native_fn("Segmenter", 0, construct, true);
-    vm.define_value(ctor, Atom::PROTOTYPE, JsValue::from_obj(proto), PropFlags::NONE);
-    vm.define_value(proto, Atom::CONSTRUCTOR, JsValue::from_obj(ctor), PropFlags::HIDDEN);
-    let key = vm.atoms.intern("Segmenter");
-    vm.define_value(intl, key, JsValue::from_obj(ctor), PropFlags::HIDDEN);
-    methods(vm, ctor, &[("supportedLocalesOf", 1, supported_locales_of)]);
+    let proto = super::install_ctor::<SEGMENTER>(vm, intl, 0);
     methods(vm, proto, &[("segment", 1, segment_method), ("resolvedOptions", 0, resolved_options)]);
-    let tag = vm.new_string("Intl.Segmenter");
-    vm.define_value(proto, Atom::SYM_TO_STRING_TAG, tag, PropFlags(PropFlags::CONFIGURABLE));
+    vm.define_tag(proto, "Intl.Segmenter");
 
     // %SegmentsPrototype%
     let segs_proto = vm.new_object();
@@ -73,35 +61,19 @@ pub(super) fn install(vm: &mut Vm, intl: ObjId) {
     let iter_proto = vm.alloc_object(Some(vm.realm.iterator_proto), ObjectKind::Ordinary);
     vm.realm.intl_protos[SEGMENT_ITER] = iter_proto;
     methods(vm, iter_proto, &[("next", 0, segment_iter_next)]);
-    let it_tag = vm.new_string("Segmenter String Iterator");
-    vm.define_value(iter_proto, Atom::SYM_TO_STRING_TAG, it_tag, PropFlags(PropFlags::CONFIGURABLE));
+    vm.define_tag(iter_proto, "Segmenter String Iterator");
 }
 
-fn construct(cx: &mut JsContext<'_>, _: JsValue, args: &[JsValue]) -> JsResult<JsValue> {
-    let nt = cx.vm.native_new_target;
-    if nt.is_undefined() {
-        return Err(cx.vm.type_error("Intl.Segmenter requires new"));
-    }
-    let default = cx.vm.realm.intl_protos[SEGMENTER];
-    let proto = cx.prototype_for_new(nt, default)?;
-    cx.root(JsValue::from_obj(proto));
-
-    let requested = locale_list(cx, arg(args, 0))?;
-    let o = options_object(cx, arg(args, 1), true)?;
-    get_option(cx, o, "localeMatcher", &["lookup", "best fit"], Some("best fit"))?;
+pub(super) fn options(cx: &mut JsContext<'_>, requested: &[String], o: Option<ObjId>) -> JsResult<Segmenter> {
     let granularity =
         get_option(cx, o, "granularity", &["grapheme", "word", "sentence"], Some("grapheme"))?.unwrap();
 
-    let res = resolve_locale(&requested, &[]);
-    let data = IntlData::Segmenter(Segmenter { locale: res.locale, granularity });
-    cx.vm.heap.note_alloc(std::mem::size_of::<IntlObject>());
-    Ok(JsValue::from_obj(
-        cx.vm.alloc_object(Some(proto), ObjectKind::Intl(Box::new(IntlObject { data, bound: None }))),
-    ))
+    let res = resolve_locale(cx.vm.default_locale, requested, &[]);
+    Ok(Segmenter { locale: res.locale, granularity })
 }
 
 fn resolved_options(cx: &mut JsContext<'_>, this: JsValue, _: &[JsValue]) -> JsResult<JsValue> {
-    let (_, IntlData::Segmenter(seg)) = this_data(cx, this, SEGMENTER)? else { unreachable!() };
+    let IntlData::Segmenter(seg) = this_data(cx, this, SEGMENTER)? else { unreachable!() };
     let props = [
         ("locale", cx.vm.new_string(&seg.locale)),
         ("granularity", cx.vm.new_string(seg.granularity)),
@@ -110,44 +82,36 @@ fn resolved_options(cx: &mut JsContext<'_>, this: JsValue, _: &[JsValue]) -> JsR
 }
 
 fn segment_method(cx: &mut JsContext<'_>, this: JsValue, args: &[JsValue]) -> JsResult<JsValue> {
-    let (_, IntlData::Segmenter(seg)) = this_data(cx, this, SEGMENTER)? else { unreachable!() };
+    let IntlData::Segmenter(seg) = this_data(cx, this, SEGMENTER)? else { unreachable!() };
     let str_id = cx.to_str_id(arg(args, 0))?;
-    let ill_formed = cx.vm.heap.ill_formed.get(&str_id.0).cloned();
-    let input = cx.vm.heap.str_rc(str_id);
-    let (spans, utf16_len) = if let Some(ref u16s) = ill_formed {
-        compute_segments_u16(u16s, seg.granularity)
-    } else {
-        compute_segments(&input, seg.granularity)
+    cx.root(JsValue::from_str_id(str_id));
+    // One segment per unit at most.
+    let units = cx.vm.heap.str_entry(str_id).utf16_len();
+    cx.reserve_alloc(units.saturating_mul(std::mem::size_of::<SegmentSpan>()), "Invalid string length")?;
+    cx.vm.charge_fuel(units as u64 / 8 + 1)?;
+    let spans = match cx.vm.js_str(str_id) {
+        JsStr::Utf16(units) => compute_segments_u16(units, seg.granularity),
+        JsStr::Utf8(text) => compute_segments(text, seg.granularity),
     };
+    cx.vm.heap.note_alloc(std::mem::size_of_val(&spans[..]));
     let data = IntlData::Segments(SegmentsData {
         granularity: seg.granularity,
-        input,
-        ill_formed,
-        utf16_len,
-        spans: Rc::new(spans),
+        input: str_id,
+        spans: spans.into(),
     });
     let proto = cx.vm.realm.intl_protos[SEGMENTS];
-    cx.vm.heap.note_alloc(std::mem::size_of::<IntlObject>());
-    Ok(JsValue::from_obj(
-        cx.vm.alloc_object(Some(proto), ObjectKind::Intl(Box::new(IntlObject { data, bound: None }))),
-    ))
+    Ok(JsValue::from_obj(alloc_intl(cx.vm, proto, data)))
 }
 
-fn make_segment_data(
-    vm: &mut Vm,
-    granularity: &str,
-    input: &str,
-    ill_formed: Option<&[u16]>,
-    span: &SegmentSpan,
-) -> JsValue {
-    let (seg_str, inp_val) = if let Some(u16s) = ill_formed {
-        (
-            vm.new_string_utf16(&u16s[span.utf16_start..span.utf16_end]),
-            vm.new_string_utf16(u16s),
-        )
+/// O(the segment), whatever the length of `input`.
+fn make_segment_data(vm: &mut Vm, granularity: &str, input: StrId, span: &SegmentSpan) -> JsValue {
+    let seg_str = if let Some(units) = vm.heap.ill_formed.get(&input.0).cloned() {
+        vm.new_string_utf16(&units[span.utf16_start as usize..span.utf16_end as usize])
     } else {
-        (vm.new_string(&input[span.byte_start..span.byte_end]), vm.new_string(input))
+        let text = vm.heap.str_buf(input);
+        vm.new_string(&text[span.byte_start as usize..span.byte_end as usize])
     };
+    let inp_val = JsValue::from_str_id(input);
     let idx_val = JsValue::from_f64(span.utf16_start as f64);
     if granularity == "word" {
         record(
@@ -165,37 +129,33 @@ fn make_segment_data(
 }
 
 fn segments_containing(cx: &mut JsContext<'_>, this: JsValue, args: &[JsValue]) -> JsResult<JsValue> {
-    let (_, IntlData::Segments(segs)) = this_data(cx, this, SEGMENTS)? else { unreachable!() };
+    let IntlData::Segments(segs) = this_data(cx, this, SEGMENTS)? else { unreachable!() };
     let n = cx.to_integer(arg(args, 0))?;
-    if !n.is_finite() || n < 0.0 || n >= segs.utf16_len as f64 {
+    if !n.is_finite() || n < 0.0 || n >= cx.vm.heap.str_entry(segs.input).utf16_len() as f64 {
         return Ok(JsValue::UNDEFINED);
     }
-    let idx = n as usize;
+    let idx = n as u32;
     let pos = segs.spans.partition_point(|s| s.utf16_end <= idx);
     let Some(span) = segs.spans.get(pos) else {
         return Ok(JsValue::UNDEFINED);
     };
-    Ok(make_segment_data(cx.vm, segs.granularity, &segs.input, segs.ill_formed.as_deref(), span))
+    Ok(make_segment_data(cx.vm, segs.granularity, segs.input, span))
 }
 
 fn segments_iterator(cx: &mut JsContext<'_>, this: JsValue, _: &[JsValue]) -> JsResult<JsValue> {
-    let (_, IntlData::Segments(segs)) = this_data(cx, this, SEGMENTS)? else { unreachable!() };
+    let IntlData::Segments(segs) = this_data(cx, this, SEGMENTS)? else { unreachable!() };
     let data = IntlData::SegmentIterator(SegmentIteratorData {
         granularity: segs.granularity,
         input: segs.input,
-        ill_formed: segs.ill_formed,
         spans: segs.spans,
         cursor: 0,
     });
     let proto = cx.vm.realm.intl_protos[SEGMENT_ITER];
-    cx.vm.heap.note_alloc(std::mem::size_of::<IntlObject>());
-    Ok(JsValue::from_obj(
-        cx.vm.alloc_object(Some(proto), ObjectKind::Intl(Box::new(IntlObject { data, bound: None }))),
-    ))
+    Ok(JsValue::from_obj(alloc_intl(cx.vm, proto, data)))
 }
 
 fn segment_iter_next(cx: &mut JsContext<'_>, this: JsValue, _: &[JsValue]) -> JsResult<JsValue> {
-    let (id, _) = this_data(cx, this, SEGMENT_ITER)?;
+    let id = super::this_id(cx, this, SEGMENT_ITER)?;
     let next_item = {
         let ObjectKind::Intl(obj) = &mut cx.vm.heap.obj_mut(id).kind else { unreachable!() };
         let IntlData::SegmentIterator(it) = &mut obj.data else { unreachable!() };
@@ -204,20 +164,18 @@ fn segment_iter_next(cx: &mut JsContext<'_>, this: JsValue, _: &[JsValue]) -> Js
         } else {
             let span = it.spans[it.cursor].clone();
             it.cursor += 1;
-            Some((it.granularity, it.input.clone(), it.ill_formed.clone(), span))
+            Some((it.granularity, it.input, span))
         }
     };
     let (value, done) = match next_item {
-        Some((gran, input, ill, span)) => {
-            (make_segment_data(cx.vm, gran, &input, ill.as_deref(), &span), false)
-        }
+        Some((gran, input, span)) => (make_segment_data(cx.vm, gran, input, &span), false),
         None => (JsValue::UNDEFINED, true),
     };
     Ok(record(cx.vm, &[("value", value), ("done", JsValue::from_bool(done))]))
 }
 
 /// Fallback segmentation over ill-formed UTF-16 code units (lone surrogates stay intact as 1-unit segments).
-fn compute_segments_u16(units: &[u16], granularity: &str) -> (Vec<SegmentSpan>, usize) {
+fn compute_segments_u16(units: &[u16], granularity: &str) -> Vec<SegmentSpan> {
     let mut spans = Vec::new();
     let mut i = 0;
     while i < units.len() {
@@ -234,13 +192,13 @@ fn compute_segments_u16(units: &[u16], granularity: &str) -> (Vec<SegmentSpan>, 
         spans.push(SegmentSpan {
             byte_start: 0,
             byte_end: 0,
-            utf16_start: i,
-            utf16_end: i + len,
+            utf16_start: i as u32,
+            utf16_end: (i + len) as u32,
             is_word_like: is_word,
         });
         i += len;
     }
-    (spans, units.len())
+    spans
 }
 
 // ============================================================================
@@ -290,24 +248,18 @@ fn gcb_class(c: char) -> Gcb {
     }
 }
 
-fn grapheme_boundaries(s: &str) -> (Vec<(usize, usize)>, usize) {
-    let mut chars: Vec<(usize, usize, char, Gcb)> = Vec::new();
-    let mut u16_pos = 0usize;
-    for (b, c) in s.char_indices() {
-        chars.push((b, u16_pos, c, gcb_class(c)));
-        u16_pos += c.len_utf16();
-    }
-    let mut bounds: Vec<(usize, usize)> = Vec::new();
-    if chars.is_empty() {
-        return (bounds, 0);
-    }
-    bounds.push((0, 0));
-    let mut ri_count = usize::from(chars[0].3 == Gcb::Ri);
-    let mut in_ext_pict = chars[0].3 == Gcb::ExtPict;
+/// The (byte, UTF-16 unit) position of every grapheme cluster boundary.
+fn grapheme_boundaries(s: &str) -> Vec<(u32, u32)> {
+    let mut chars = s.char_indices();
+    let Some((_, first)) = chars.next() else { return Vec::new() };
+    let mut bounds: Vec<(u32, u32)> = vec![(0, 0)];
+    let mut u16_pos = first.len_utf16() as u32;
+    let mut prev = gcb_class(first);
+    let mut ri_count = usize::from(prev == Gcb::Ri);
+    let mut in_ext_pict = prev == Gcb::ExtPict;
 
-    for i in 1..chars.len() {
-        let prev = chars[i - 1].3;
-        let curr = chars[i].3;
+    for (byte, c) in chars {
+        let curr = gcb_class(c);
         let no_break = match (prev, curr) {
             (Gcb::Cr, Gcb::Lf) => true,
             (Gcb::Cr | Gcb::Lf | Gcb::Control, _) | (_, Gcb::Cr | Gcb::Lf | Gcb::Control) => false,
@@ -320,7 +272,7 @@ fn grapheme_boundaries(s: &str) -> (Vec<(usize, usize)>, usize) {
             _ => false,
         };
         if !no_break {
-            bounds.push((chars[i].0, chars[i].1));
+            bounds.push((byte as u32, u16_pos));
             ri_count = usize::from(curr == Gcb::Ri);
             in_ext_pict = curr == Gcb::ExtPict;
         } else {
@@ -335,9 +287,11 @@ fn grapheme_boundaries(s: &str) -> (Vec<(usize, usize)>, usize) {
                 in_ext_pict = false;
             }
         }
+        prev = curr;
+        u16_pos += c.len_utf16() as u32;
     }
-    bounds.push((s.len(), u16_pos));
-    (bounds, u16_pos)
+    bounds.push((s.len() as u32, u16_pos));
+    bounds
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -378,13 +332,13 @@ fn is_word_like_segment(s: &str) -> bool {
     s.chars().any(|c| c.is_alphanumeric() || is_cjk(c as u32))
 }
 
-fn compute_segments(s: &str, granularity: &str) -> (Vec<SegmentSpan>, usize) {
-    let (gbounds, utf16_len) = grapheme_boundaries(s);
-    if gbounds.len() < 2 {
-        return (Vec::new(), utf16_len);
+fn compute_segments(s: &str, granularity: &str) -> Vec<SegmentSpan> {
+    let gbounds = grapheme_boundaries(s);
+    if gbounds.is_empty() {
+        return Vec::new();
     }
     if granularity == "grapheme" {
-        let spans = gbounds
+        return gbounds
             .windows(2)
             .map(|w| SegmentSpan {
                 byte_start: w[0].0,
@@ -394,14 +348,13 @@ fn compute_segments(s: &str, granularity: &str) -> (Vec<SegmentSpan>, usize) {
                 is_word_like: false,
             })
             .collect();
-        return (spans, utf16_len);
     }
 
     // Build grapheme cluster units with primary char class
-    let clusters: Vec<(usize, usize, usize, usize, char)> = gbounds
+    let clusters: Vec<(u32, u32, u32, u32, char)> = gbounds
         .windows(2)
         .map(|w| {
-            let ch = s[w[0].0..w[1].0].chars().next().unwrap_or(' ');
+            let ch = s[w[0].0 as usize..].chars().next().unwrap_or(' ');
             (w[0].0, w[1].0, w[0].1, w[1].1, ch)
         })
         .collect();
@@ -441,7 +394,7 @@ fn compute_segments(s: &str, granularity: &str) -> (Vec<SegmentSpan>, usize) {
                     byte_end: be,
                     utf16_start: clusters[start].2,
                     utf16_end: clusters[i - 1].3,
-                    is_word_like: is_word_like_segment(&s[bs..be]),
+                    is_word_like: is_word_like_segment(&s[bs as usize..be as usize]),
                 });
                 start = i;
             }
@@ -453,9 +406,9 @@ fn compute_segments(s: &str, granularity: &str) -> (Vec<SegmentSpan>, usize) {
             byte_end: be,
             utf16_start: clusters[start].2,
             utf16_end: clusters[clusters.len() - 1].3,
-            is_word_like: is_word_like_segment(&s[bs..be]),
+            is_word_like: is_word_like_segment(&s[bs as usize..be as usize]),
         });
-        return (out, utf16_len);
+        return out;
     }
 
     // Sentence granularity (UAX #29 SB rules)
@@ -519,5 +472,5 @@ fn compute_segments(s: &str, granularity: &str) -> (Vec<SegmentSpan>, usize) {
             is_word_like: false,
         });
     }
-    (out, utf16_len)
+    out
 }

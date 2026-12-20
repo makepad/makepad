@@ -82,6 +82,17 @@ pub const RIGHT: usize = 1;
 pub const BOTTOM: usize = 2;
 pub const LEFT: usize = 3;
 
+/// A physical side name in the same clockwise order as `EdgeSizes::sides`.
+pub fn side_index(name: &str) -> Option<usize> {
+    match name {
+        "top" => Some(TOP),
+        "right" => Some(RIGHT),
+        "bottom" => Some(BOTTOM),
+        "left" => Some(LEFT),
+        _ => None,
+    }
+}
+
 /// The zero-cost logical↔physical mapper shared by the cascade and layout.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct WritingSpace {

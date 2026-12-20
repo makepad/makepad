@@ -17,42 +17,26 @@ use makepad_shader::shader_ir::*;
 use makepad_web_types::GpuError;
 
 use crate::glsl_ast::*;
-use crate::glsl_check::{eval_const_i64, resolve_base_type, resolve_type_spec, GlslSamplerKind, GlslType};
-use crate::glsl_lower::{glsl_to_ir_ty, LowerCtx, VarRef};
+use crate::glsl_check::{eval_const_i64, resolve_type_spec, GlslSamplerKind, GlslType};
+use crate::glsl_lower::{glsl_to_ir_ty, LowerCtx, StageGlobal, VarRef};
 use crate::{shader_ident_id, ShaderCompileLimits};
 
 /// A concrete sampler: texture global, sampler slot, kind and texture type.
 pub(crate) type SamplerRef = (GlobalId, u32, GlslSamplerKind, TyId);
 
-/// How a parameter of a sampler helper binds.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum ParamBind {
-    Value,
-    Sampler(GlslSamplerKind),
-    SamplerArray(GlslSamplerKind),
+/// Both interpretations of an argument. An array name may also denote its first sampler.
+struct SamplerArg {
+    one: Result<SamplerRef, GpuError>,
+    many: Result<Vec<SamplerRef>, GpuError>,
 }
 
-/// A helper function with sampler parameters, lowered per call site's samplers.
-pub(crate) struct SamplerFn<'f> {
-    pub(crate) func: &'f GlslFunction,
-    /// Positions of its sampler (and sampler array) parameters.
-    pub(crate) sampler_params: Vec<usize>,
-    binds: Vec<ParamBind>,
-}
-
-impl<'f> SamplerFn<'f> {
-    pub(crate) fn of(func: &'f GlslFunction) -> Option<Self> {
-        let binds: Vec<ParamBind> = func
-            .params
-            .iter()
-            .map(|p| match resolve_base_type(&p.ty.base, &HashMap::new()) {
-                Ok(GlslType::Sampler(k)) if p.ty.array_len.is_some() || p.ty.unsized_array => ParamBind::SamplerArray(k),
-                Ok(GlslType::Sampler(k)) => ParamBind::Sampler(k),
-                _ => ParamBind::Value,
-            })
-            .collect();
-        let sampler_params: Vec<usize> = (0..binds.len()).filter(|&i| binds[i] != ParamBind::Value).collect();
-        (!sampler_params.is_empty()).then_some(Self { func, sampler_params, binds })
+impl SamplerArg {
+    fn refs(&self, param: &GlslParam) -> Result<&[SamplerRef], &GpuError> {
+        if param.ty.is_array() {
+            self.many.as_deref()
+        } else {
+            self.one.as_ref().map(std::slice::from_ref)
+        }
     }
 }
 
@@ -74,15 +58,12 @@ impl LowerBudget {
         Self { limits: *limits, started, exprs: Cell::new(0), active: RefCell::default() }
     }
 
-    /// No limits: for lowering that neither unrolls nor specializes (private initializers).
-    pub(crate) fn unbounded() -> Self {
-        let limits = ShaderCompileLimits {
-            max_ir_functions: usize::MAX,
-            max_ir_exprs: usize::MAX,
-            max_compile_ms: u64::MAX,
-            ..ShaderCompileLimits::DEFAULT
-        };
-        Self::new(&limits, Instant::now())
+    /// Checks combined expression count and deadline while lowering UBO aggregates.
+    pub(crate) fn step(&self, cur_exprs: usize) -> Result<(), GpuError> {
+        if self.exprs.get().saturating_add(cur_exprs) > self.limits.max_ir_exprs {
+            return Err(err(format!("shader exceeds max_ir_exprs ({})", self.limits.max_ir_exprs)));
+        }
+        self.check_deadline()
     }
 
     /// Adds the expressions of a finished function.
@@ -111,57 +92,6 @@ const MAX_UNROLL_ITERATIONS: usize = 65_536;
 
 fn err(msg: String) -> GpuError {
     GpuError::ShaderCompile(msg)
-}
-
-/// Whether `pred` holds for `e` or any expression nested in it.
-fn any_expr(e: &GlslExpr, pred: &mut dyn FnMut(&GlslExpr) -> bool) -> bool {
-    if pred(e) {
-        return true;
-    }
-    match &e.kind {
-        GlslExprKind::Unary(_, a) | GlslExprKind::Field(a, _) => any_expr(a, pred),
-        GlslExprKind::Binary(_, a, b)
-        | GlslExprKind::Assign(_, a, b)
-        | GlslExprKind::Comma(a, b)
-        | GlslExprKind::Index(a, b) => any_expr(a, pred) || any_expr(b, pred),
-        GlslExprKind::Ternary(a, b, c) => any_expr(a, pred) || any_expr(b, pred) || any_expr(c, pred),
-        GlslExprKind::Call { args, .. } => args.iter().any(|a| any_expr(a, pred)),
-        GlslExprKind::ArrayCtor { len, args, .. } => {
-            len.as_deref().is_some_and(|l| any_expr(l, pred)) || args.iter().any(|a| any_expr(a, pred))
-        }
-        GlslExprKind::MethodCall { receiver, args, .. } => {
-            any_expr(receiver, pred) || args.iter().any(|a| any_expr(a, pred))
-        }
-        _ => false,
-    }
-}
-
-/// Whether `pred` holds for any expression of `s`.
-fn any_expr_in(s: &GlslStmt, pred: &mut dyn FnMut(&GlslExpr) -> bool) -> bool {
-    match s {
-        GlslStmt::Block(list) => list.iter().any(|s| any_expr_in(s, pred)),
-        GlslStmt::VarDecl(vars) => vars.iter().any(|v| v.init.as_ref().is_some_and(|e| any_expr(e, pred))),
-        GlslStmt::Expr(e) | GlslStmt::Return(Some(e)) => any_expr(e, pred),
-        GlslStmt::If { cond, then_br, else_br } => {
-            any_expr(cond, pred) || any_expr_in(then_br, pred) || else_br.as_deref().is_some_and(|s| any_expr_in(s, pred))
-        }
-        GlslStmt::For { init, cond, step, body } => {
-            init.as_deref().is_some_and(|s| any_expr_in(s, pred))
-                || cond.as_ref().is_some_and(|e| any_expr(e, pred))
-                || step.as_ref().is_some_and(|e| any_expr(e, pred))
-                || any_expr_in(body, pred)
-        }
-        GlslStmt::While { cond, body } | GlslStmt::DoWhile { body, cond } => {
-            any_expr(cond, pred) || any_expr_in(body, pred)
-        }
-        GlslStmt::Switch { expr, cases } => {
-            any_expr(expr, pred)
-                || cases.iter().any(|c| {
-                    c.label.as_ref().is_some_and(|e| any_expr(e, pred)) || c.stmts.iter().any(|s| any_expr_in(s, pred))
-                })
-        }
-        _ => false,
-    }
 }
 
 fn is_ident(e: &GlslExpr, name: &str) -> bool {
@@ -237,16 +167,23 @@ impl<'a, 'b> LowerCtx<'a, 'b> {
                 && (builtin_out_args(callee).contains(&i)
                     || self.fn_sigs.iter().any(|s| s.name == *callee && s.params.get(i).is_some_and(|p| p.1))
                     || self.sampler_fns.iter().any(|f| {
-                        f.func.name == *callee
-                            && f.func.params.get(i).is_some_and(|p| matches!(p.dir, GlslParamDir::Out | GlslParamDir::InOut))
+                        f.name == *callee
+                            && f.params.get(i).is_some_and(|p| matches!(p.dir, GlslParamDir::Out | GlslParamDir::InOut))
                     }))
         })
     }
 
+    /// Whether `path` names a sampler uniform this stage declares, not hidden by a local
+    /// variable of its root's name.
+    fn stage_sampler(&self, path: &str) -> bool {
+        let root = path.split(['.', '[']).next().unwrap_or(path);
+        self.lookup_var(root).is_none() && matches!(self.globals.get(path), Some(StageGlobal::Sampler))
+    }
+
     /// The elements of the sampler array `n`: a sampler array parameter of the specialization
-    /// being lowered, else a sampler uniform (array).
+    /// being lowered, else a sampler uniform (array) of this stage.
     fn sampler_array(&self, n: &str) -> Option<&Vec<SamplerRef>> {
-        self.sampler_params.get(n).or_else(|| self.env.sampler_elems.get(n))
+        self.sampler_params.get(n).or_else(|| self.env.sampler_elems.get(n).filter(|_| self.stage_sampler(n)))
     }
 
     /// `e` as a constant, with the indices of the loops being unrolled as constants.
@@ -259,21 +196,42 @@ impl<'a, 'b> LowerCtx<'a, 'b> {
         eval_const_i64(e, &consts)
     }
 
+    /// The name a sampler access path has as a binding: `u.s`, `u[1].s`, with indices
+    /// that are constants here. Samplers held in structs are bound under these names.
+    fn sampler_path(&self, e: &GlslExpr) -> Option<String> {
+        match &e.kind {
+            GlslExprKind::Ident(n) => Some(n.clone()),
+            GlslExprKind::Field(base, field) => Some(format!("{}.{field}", self.sampler_path(base)?)),
+            GlslExprKind::Index(base, idx) => Some(format!("{}[{}]", self.sampler_path(base)?, self.const_index(idx)?)),
+            _ => None,
+        }
+    }
+
+    /// Whether a sampler binding lives under the variable `root` (itself, or in the struct
+    /// or array it names).
+    fn holds_samplers(&self, root: &str) -> bool {
+        let under = |n: &String| n.strip_prefix(root).is_some_and(|rest| rest.is_empty() || rest.starts_with(['.', '[']));
+        self.sampler_params.keys().any(under)
+            || (self.lookup_var(root).is_none()
+                && self.globals.iter().any(|(n, g)| matches!(g, StageGlobal::Sampler) && under(n)))
+    }
+
     /// The concrete sampler `expr` names: a sampler uniform, a sampler parameter of the
     /// specialization being lowered, or a sampler array element at a constant index.
     pub(super) fn resolve_sampler(&self, expr: &GlslExpr) -> Result<SamplerRef, GpuError> {
-        match &expr.kind {
-            GlslExprKind::Ident(n) => {
-                if let Some(s) = self.sampler_params.get(n) {
-                    return s.first().copied().ok_or_else(|| err(format!("empty GLSL sampler array '{n}'")));
-                }
-                self.env.sampler_map.get(n).copied().ok_or_else(|| err(format!("unknown GLSL sampler '{n}'")))
+        if let Some(n) = self.sampler_path(expr) {
+            if let Some(s) = self.sampler_params.get(&n) {
+                return s.first().copied().ok_or_else(|| err(format!("empty GLSL sampler array '{n}'")));
             }
+            if let Some(s) = self.env.sampler_map.get(&n).filter(|_| self.stage_sampler(&n)) {
+                return Ok(*s);
+            }
+        }
+        match &expr.kind {
+            GlslExprKind::Ident(n) => Err(err(format!("unknown GLSL sampler '{n}'"))),
             GlslExprKind::Index(base, idx) => {
-                let GlslExprKind::Ident(n) = &base.kind else {
-                    return Err(err("GLSL sampler arrays are indexed by name".into()));
-                };
-                let elems = self.sampler_array(n).ok_or_else(|| err(format!("unknown GLSL sampler array '{n}'")))?;
+                let n = self.sampler_path(base).ok_or_else(|| err("GLSL sampler arrays are indexed by name".into()))?;
+                let elems = self.sampler_array(&n).ok_or_else(|| err(format!("unknown GLSL sampler array '{n}'")))?;
                 let i = self.const_index(idx).ok_or_else(|| {
                     err(format!(
                         "GLSL sampler array '{n}' must be indexed by a constant expression or the index of a constant-bound loop"
@@ -289,12 +247,66 @@ impl<'a, 'b> LowerCtx<'a, 'b> {
 
     /// The elements of the sampler array an argument names (a whole array, by name).
     fn resolve_sampler_array(&self, expr: &GlslExpr) -> Result<Vec<SamplerRef>, GpuError> {
-        match &expr.kind {
-            GlslExprKind::Ident(n) => {
-                self.sampler_array(n).cloned().ok_or_else(|| err(format!("unknown GLSL sampler array '{n}'")))
-            }
-            _ => Err(err("a GLSL sampler array argument must name a sampler array".into())),
+        let n = self.sampler_path(expr).ok_or_else(|| err("a GLSL sampler array argument must name a sampler array".into()))?;
+        self.sampler_array(&n).cloned().ok_or_else(|| err(format!("unknown GLSL sampler array '{n}'")))
+    }
+
+    /// The elements and index of a sampler array element whose index is not a constant here.
+    fn dynamic_sampler<'e>(&self, expr: &'e GlslExpr) -> Option<(Vec<SamplerRef>, &'e GlslExpr)> {
+        let GlslExprKind::Index(base, idx) = &expr.kind else { return None };
+        if self.const_index(idx).is_some() {
+            return None;
         }
+        let elems = self.sampler_array(&self.sampler_path(base)?)?;
+        (!elems.is_empty()).then(|| (elems.clone(), &**idx))
+    }
+
+    /// A texture builtin call. A sampler array element picked by a run-time index samples
+    /// in the branch of its element; an index past the array takes the last element.
+    pub(super) fn lower_texture_builtin(&mut self, name: &str, args: &[GlslExpr]) -> Result<ExprId, GpuError> {
+        let s_arg = args.first().ok_or_else(|| err(format!("missing sampler arg for '{name}'")))?;
+        let Some((elems, idx)) = self.dynamic_sampler(s_arg) else {
+            let sampler = self.resolve_sampler(s_arg)?;
+            return self.lower_texture_sample(sampler, name, args);
+        };
+        let i = self.lower_expr(idx)?;
+        let i = self.coerce(i, TY_I32);
+        let pick = self.f.local(shader_ident_id("smp_i"), 0, TY_I32, false, LocalKind::Temp);
+        self.stmts.push(Stmt::Local(pick, i));
+        let saved = std::mem::take(&mut self.stmts);
+        let mut branches = Vec::with_capacity(elems.len());
+        for s in elems {
+            self.charge()?;
+            let r = self.lower_texture_sample(s, name, args);
+            let stmts = std::mem::take(&mut self.stmts);
+            match r {
+                Ok(e) => branches.push((e, stmts)),
+                Err(e) => {
+                    self.stmts = saved;
+                    return Err(e);
+                }
+            }
+        }
+        self.stmts = saved;
+        let ty = self.f.ty_of(branches[0].0);
+        let res = self.f.local(shader_ident_id("smp"), 0, ty, true, LocalKind::Temp);
+        let zero = self.zero_lit(ty);
+        self.stmts.push(Stmt::Local(res, zero));
+        let mut chain = Vec::new();
+        for (k, (e, mut stmts)) in branches.into_iter().enumerate().rev() {
+            let dst = self.f.expr(ExprKind::Local(res), ty);
+            stmts.push(Stmt::Assign(dst, e));
+            if chain.is_empty() {
+                chain = stmts;
+            } else {
+                let at = self.f.expr(ExprKind::Local(pick), TY_I32);
+                let lit = self.f.expr(ExprKind::Lit(IrLit::I32(k as i32)), TY_I32);
+                let is_k = self.f.expr(ExprKind::Binary(BinOp::Eq, at, lit), TY_BOOL);
+                chain = vec![Stmt::If(is_k, stmts, chain)];
+            }
+        }
+        self.stmts.extend(chain);
+        Ok(self.f.expr(ExprKind::Local(res), ty))
     }
 
     /// Unrolls `for (int i = A; cond(i); i++ / i-- / i += c / i -= c) body` with constant
@@ -317,18 +329,16 @@ impl<'a, 'b> LowerCtx<'a, 'b> {
         };
         let name = var.name.as_str();
         let mut indexes = |e: &GlslExpr| match &e.kind {
-            GlslExprKind::Index(base, idx) => {
-                matches!(&base.kind, GlslExprKind::Ident(n) if self.sampler_array(n).is_some())
-                    && any_expr(idx, &mut |x| is_ident(x, name))
-            }
+            GlslExprKind::Index(base, idx) => base.root_ident().is_some_and(|n| self.holds_samplers(n)) && ExprScope::All.any(idx, &mut |x| is_ident(x, name)),
             _ => false,
         };
-        if var.ty.array_len.is_some() || !any_expr_in(body, &mut indexes) {
+        if var.ty.array_len.is_some() || !ExprScope::All.any_in(body, &mut indexes) {
             return Ok(false);
         }
+        let mut modifies = |e: &GlslExpr| writes(e, name) || self.passes_as_out(e, name);
         if jumps_or_shadows(body, name, false, false)
-            || any_expr_in(body, &mut |e| writes(e, name) || self.passes_as_out(e, name))
-            || any_expr(cond, &mut |e| writes(e, name) || self.passes_as_out(e, name))
+            || ExprScope::All.any_in(body, &mut modifies)
+            || ExprScope::All.any(cond, &mut modifies)
         {
             return Ok(false);
         }
@@ -392,13 +402,13 @@ impl<'a, 'b> LowerCtx<'a, 'b> {
 
     /// The IR type of a value parameter.
     fn param_ty(&mut self, p: &GlslParam) -> Result<TyId, GpuError> {
-        let g = resolve_type_spec(&p.ty, &self.env.checked.struct_map, self.consts)?;
+        let g = resolve_type_spec(&p.ty, self.struct_map(), self.consts)?;
         Ok(glsl_to_ir_ty(self.m, &g, &self.env.struct_tys))
     }
 
     /// The declared length of an array parameter, when it is a constant.
     fn array_len_of(&self, p: &GlslParam) -> Option<u32> {
-        match resolve_type_spec(&p.ty, &self.env.checked.struct_map, self.consts) {
+        match resolve_type_spec(&p.ty, self.struct_map(), self.consts) {
             Ok(GlslType::Array(_, n)) => Some(n),
             _ => None,
         }
@@ -412,42 +422,39 @@ impl<'a, 'b> LowerCtx<'a, 'b> {
     /// arity without sampler parameters may take the call instead.
     pub(super) fn lower_sampler_fn_call(&mut self, callee: &str, args: &[GlslExpr]) -> Result<Option<ExprId>, GpuError> {
         let fns = self.sampler_fns;
-        let cands: Vec<usize> =
-            (0..fns.len()).filter(|&i| fns[i].func.name == callee && fns[i].binds.len() == args.len()).collect();
-        if cands.is_empty() {
+        let mut candidates = fns.iter().enumerate()
+            .filter(|(_, f)| f.name == callee && f.params.len() == args.len())
+            .peekable();
+        if candidates.peek().is_none() {
             return Ok(None);
         }
-        // What each argument names as a sampler and as a sampler array (resolving has no effects).
-        let one: Vec<Result<SamplerRef, GpuError>> = args.iter().map(|a| self.resolve_sampler(a)).collect();
-        let many: Vec<Result<Vec<SamplerRef>, GpuError>> = args.iter().map(|a| self.resolve_sampler_array(a)).collect();
+        // Resolution has no side effects. Keep the first error in overload and parameter order.
+        let resolved: Vec<_> = args.iter().map(|arg| SamplerArg {
+            one: self.resolve_sampler(arg),
+            many: self.resolve_sampler_array(arg),
+        }).collect();
         let mut first_err = None;
         let mut fits = Vec::new();
-        for &c in &cands {
+        for (index, func) in candidates {
             let mut fit = true;
-            for (p, bind) in fns[c].binds.iter().enumerate() {
-                fit &= match *bind {
-                    ParamBind::Value => one[p].is_err() && many[p].is_err(),
-                    ParamBind::Sampler(k) => match &one[p] {
-                        Ok(s) => s.2 == k,
-                        Err(e) => {
-                            first_err.get_or_insert_with(|| e.clone());
-                            false
-                        }
-                    },
-                    ParamBind::SamplerArray(k) => match &many[p] {
-                        Ok(v) => {
-                            v.first().is_some_and(|s| s.2 == k)
-                                && self.array_len_of(&fns[c].func.params[p]).is_none_or(|n| n as usize == v.len())
-                        }
-                        Err(e) => {
-                            first_err.get_or_insert_with(|| e.clone());
-                            false
-                        }
-                    },
+            for (p, arg) in func.params.iter().zip(&resolved) {
+                let Some(kind) = p.ty.base.sampler_kind() else {
+                    fit &= arg.one.is_err() && arg.many.is_err();
+                    continue;
                 };
+                match arg.refs(p) {
+                    Ok(samplers) => {
+                        fit &= samplers.first().is_some_and(|s| s.2 == kind)
+                            && (!p.ty.is_array() || self.array_len_of(p).is_none_or(|n| n as usize == samplers.len()));
+                    }
+                    Err(e) => {
+                        first_err.get_or_insert_with(|| e.clone());
+                        fit = false;
+                    }
+                }
             }
             if fit {
-                fits.push(c);
+                fits.push(index);
             }
         }
         if fits.is_empty() {
@@ -461,14 +468,14 @@ impl<'a, 'b> LowerCtx<'a, 'b> {
         // Value arguments sit at the same positions in every candidate; lower each once.
         let mut values: Vec<Option<ExprId>> = vec![None; args.len()];
         for (p, a) in args.iter().enumerate() {
-            if fns[fits[0]].binds[p] == ParamBind::Value {
+            if !fns[fits[0]].params[p].ty.base.is_sampler() {
                 values[p] = Some(self.lower_expr(a)?);
             }
         }
         let mut best = (fits[0], -1i64);
         for &c in &fits {
             let mut score = 0i64;
-            for (p, param) in fns[c].func.params.iter().enumerate() {
+            for (p, param) in fns[c].params.iter().enumerate() {
                 if let Some(e) = values[p] {
                     score += if self.param_ty(param)? == self.f.ty_of(e) { 2 } else { 1 };
                 }
@@ -481,20 +488,17 @@ impl<'a, 'b> LowerCtx<'a, 'b> {
         if self.budget.active.borrow().contains(&fi) {
             return Err(err(format!("GLSL function '{callee}' calls itself; recursion is not allowed")));
         }
-        let sf = &fns[fi];
-        let bound: Vec<Vec<SamplerRef>> = sf
-            .sampler_params
-            .iter()
-            .map(|&p| match sf.binds[p] {
-                ParamBind::SamplerArray(_) => many[p].as_ref().map_or_else(|_| Vec::new(), Clone::clone),
-                _ => one[p].as_ref().map_or_else(|_| Vec::new(), |s| vec![*s]),
-            })
-            .collect();
-        let key = (fi, bound.iter().flatten().map(|s| s.0).collect::<Vec<_>>());
+        let mut globals = Vec::new();
+        for (param, arg) in fns[fi].params.iter().zip(&resolved) {
+            if param.ty.base.is_sampler() {
+                globals.extend(arg.refs(param).map_err(Clone::clone)?.iter().map(|s| s.0));
+            }
+        }
+        let key = (fi, globals);
         let cached = self.spec_cache.borrow().get(&key).copied();
         let fid = match cached {
             Some(fid) => fid,
-            None => self.specialize(fi, &bound, key)?,
+            None => self.specialize(fi, resolved, key)?,
         };
         let params: Vec<(TyId, bool)> = self.m.functions[fid as usize].params.iter().map(|p| (p.ty, p.inout)).collect();
         let ret = self.m.functions[fid as usize].ret;
@@ -505,30 +509,27 @@ impl<'a, 'b> LowerCtx<'a, 'b> {
         Ok(Some(self.f.expr(ExprKind::Call(fid, call_args), ret)))
     }
 
-    /// Lowers sampler helper `fi` with its sampler (array) parameters bound to `samplers`.
-    fn specialize(&mut self, fi: usize, samplers: &[Vec<SamplerRef>], key: (usize, Vec<GlobalId>)) -> Result<FuncId, GpuError> {
-        let fns = self.sampler_fns;
-        let sf = &fns[fi];
-        let func = sf.func;
-        let struct_map = &self.env.checked.struct_map;
+    /// Lower the selected helper, moving the samplers into its parameter scope.
+    fn specialize(&mut self, fi: usize, args: Vec<SamplerArg>, key: (usize, Vec<GlobalId>)) -> Result<FuncId, GpuError> {
+        let func = self.sampler_fns[fi];
+        let struct_map = self.struct_map();
         let ret_g = resolve_type_spec(&func.ret, struct_map, self.consts)?;
         let ret = glsl_to_ir_ty(self.m, &ret_g, &self.env.struct_tys);
         let mut ir_f = IrFunction::new(String::new(), ret);
         let mut scope = HashMap::new();
+        let mut stmts = Vec::new();
         let mut sampler_params = HashMap::new();
-        for (pi, p) in func.params.iter().enumerate() {
-            if let Some(si) = sf.sampler_params.iter().position(|&x| x == pi) {
-                sampler_params.insert(p.name.clone(), samplers[si].clone());
+        for (pi, (p, arg)) in func.params.iter().zip(args).enumerate() {
+            if p.ty.base.is_sampler() {
+                let samplers = if p.ty.is_array() { arg.many? } else { vec![arg.one?] };
+                sampler_params.insert(p.name.clone(), samplers);
                 continue;
             }
-            let pt_g = resolve_type_spec(&p.ty, struct_map, self.consts)?;
-            let pt = glsl_to_ir_ty(self.m, &pt_g, &self.env.struct_tys);
-            let inout = matches!(p.dir, GlslParamDir::Out | GlslParamDir::InOut);
+            let index = ir_f.params.len();
+            ir_f.params.push(p.ir_param(pi, self.param_ty(p)?));
             if !p.name.is_empty() {
-                scope.insert(p.name.clone(), VarRef::Param(ir_f.params.len() as u32, pt, inout));
+                scope.insert(p.name.clone(), VarRef::parameter(&mut ir_f, &mut stmts, index, p.is_const));
             }
-            let pname = if p.name.is_empty() { format!("arg{pi}") } else { p.name.clone() };
-            ir_f.params.push(IrParam { name: shader_ident_id(&pname), shadow: 0, ty: pt, inout });
         }
         let prefix = if self.stage == GlslStage::Vertex { "vs" } else { "fs" };
         let mut n = self.spec_cache.borrow().len();
@@ -553,10 +554,10 @@ impl<'a, 'b> LowerCtx<'a, 'b> {
             env: self.env,
             stage: self.stage,
             consts: self.consts,
-            priv_vars: self.priv_vars,
+            globals: self.globals,
             fn_sigs: self.fn_sigs,
             scopes: vec![scope],
-            stmts: Vec::new(),
+            stmts,
             sampler_params,
             loop_consts: Vec::new(),
             sampler_fns: self.sampler_fns,

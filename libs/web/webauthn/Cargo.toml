@@ -1,0 +1,20 @@
+[package]
+name = "makepad-web-webauthn"
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+description = "WebAuthn client, CTAP2 authenticator and relying-party verification"
+
+[dependencies]
+makepad-base64 = { path = "../../base64" }
+makepad-os-net = { path = "../../../os/net" }
+makepad-strict-json = { path = "../../strict_json" }
+makepad-web-crypto = { path = "../crypto" }
+makepad-web-net = { path = "../net" }
+makepad-web-runtime = { path = "../runtime", default-features = false, features = ["wasm"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+makepad-apple-sys = { path = "../../apple_sys" }
+
+[dev-dependencies]
+makepad-web-types = { path = "../types" }

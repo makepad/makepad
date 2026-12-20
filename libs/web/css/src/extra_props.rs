@@ -9,202 +9,166 @@
 
 use crate::bg_parse::{layer_list, parse_position, BackgroundPosition};
 use crate::color::ColorCtx;
-use crate::color_rcs::{contains_currentcolor, parse_parsed_color};
+use crate::color_rcs::contains_currentcolor;
 use crate::color_serialize::serialize_specified_color;
 use crate::cssom_specified::ser_position;
 use crate::prop_id::PropId;
-use crate::shorthand::{ident_in, ident_tok, single, trim, Builder, Longhand};
-use crate::style::{BoxStyle, InheritedStyle, TextWrap, WhiteSpace};
-use crate::tokenizer::{serialize, tokenize, Token};
-use crate::values::{comp_function, comp_ident, split_commas, split_components, LengthCtx, LengthPercentage};
-use makepad_web_types::{Color, Rect};
+use crate::props_ext::{any_order, join_keywords};
+use crate::shorthand::{ident_in, ident_tok, keyword_in, keyword_pair, keyword_tokens, single, trim, Builder, Longhand};
+use crate::style::{BoxStyle, FlexWrap, InheritedStyle, TextWrap, WhiteSpace};
+use crate::tokenizer::{quoted_function, serialize, tokenize, Token};
+use crate::values::{comp_function, comp_ident, comma_items, split_commas, split_components, LengthCtx, LengthPercentage};
+use makepad_web_types::Rect;
 use std::sync::Arc;
 
-/// True when `id` is handled by `extra_props`.
+const COLLAPSE: &[&str] = &["collapse", "discard", "preserve", "preserve-breaks", "preserve-spaces", "break-spaces"];
+const WRAP_MODE: &[&str] = &["wrap", "nowrap"];
+const WRAP_STYLE: &[&str] = &["auto", "balance", "stable", "pretty"];
+const TRIM: [&[&str]; 3] = [&["discard-before"], &["discard-after"], &["discard-inner"]];
+
+impl PropId {
+    /// Extra longhands that accept a single keyword. The first is the
+    /// initial value, so the common case needs no sparse storage.
+    pub(crate) fn extra_keywords(self) -> &'static [&'static str] {
+        use PropId as P;
+        match self {
+            P::WhiteSpaceCollapse => COLLAPSE,
+            P::TextWrapMode => WRAP_MODE,
+            P::TextWrapStyle => WRAP_STYLE,
+            P::ReadingFlow => &[
+                "normal", "flex-visual", "flex-flow", "grid-rows", "grid-columns", "grid-order",
+                "source-order", "grid-lanes-flow", "grid-lanes-track", "grid-lanes-order",
+            ],
+            P::TextJustify => &["auto", "none", "inter-word", "inter-character", "distribute"],
+            P::TransformBox => &["view-box", "content-box", "border-box", "fill-box", "stroke-box"],
+            P::ClipRule => &["nonzero", "evenodd"],
+            P::MaskType => &["luminance", "alpha"],
+            P::ColorInterpolationFilters => &["linearrgb", "auto", "srgb"],
+            P::ImageRendering => &["auto", "smooth", "high-quality", "crisp-edges", "pixelated"],
+            _ => &[],
+        }
+    }
+}
+
 pub(crate) fn is_extra_prop(id: PropId) -> bool {
     use PropId as P;
-    matches!(
-        id,
-        P::BackgroundAttachment | P::WhiteSpaceCollapse | P::TextWrapMode | P::TextWrapStyle
-            | P::WhiteSpaceTrim | P::ReadingFlow | P::PerspectiveOrigin | P::TextJustify
-            | P::TransformBox | P::ClipRule | P::MaskType | P::FloodColor | P::LightingColor
-            | P::ColorInterpolationFilters | P::ImageRendering
-    ) || crate::props_ext::def(id).is_some()
+    matches!(id, P::BackgroundAttachment | P::WhiteSpaceTrim | P::PerspectiveOrigin | P::FloodColor | P::LightingColor)
+        || !id.extra_keywords().is_empty() || crate::props_ext::def(id).is_some()
 }
 
 fn parse_white_space_trim(v: &[Token]) -> Option<String> {
     if ident_in(v, &["none"]) {
         return Some("none".to_owned());
     }
-    let (mut before, mut after, mut inner) = (false, false, false);
-    for c in split_components(v) {
-        match comp_ident(c)?.to_ascii_lowercase().as_str() {
-            "discard-before" if !before => before = true,
-            "discard-after" if !after => after = true,
-            "discard-inner" if !inner => inner = true,
-            _ => return None,
-        }
-    }
-    let mut parts = Vec::new();
-    if before { parts.push("discard-before"); }
-    if after { parts.push("discard-after"); }
-    if inner { parts.push("discard-inner"); }
-    (!parts.is_empty()).then(|| parts.join(" "))
+    let parts = any_order(crate::values::components(v), &TRIM)?;
+    parts.iter().any(Option::is_some).then(|| join_keywords(parts))
 }
 
-/// CSS Flexbox 2 `flex-wrap`: `nowrap | [ [ wrap | wrap-reverse ] || balance ]`.
-pub(crate) fn parse_flex_wrap(v: &[Token]) -> Option<(crate::style::FlexWrap, Option<&'static str>)> {
-    use crate::style::FlexWrap as F;
-    let comps = split_components(v);
-    match comps.as_slice() {
-        [a] => match comp_ident(a)?.to_ascii_lowercase().as_str() {
-            "nowrap" => Some((F::NoWrap, None)),
-            "wrap" => Some((F::Wrap, None)),
-            "wrap-reverse" => Some((F::WrapReverse, None)),
-            "balance" => Some((F::Wrap, Some("balance"))),
-            _ => None,
-        },
-        [a, b] => {
-            let (wa, wb) = (comp_ident(a)?.to_ascii_lowercase(), comp_ident(b)?.to_ascii_lowercase());
-            match (wa.as_str(), wb.as_str()) {
-                ("wrap", "balance") | ("balance", "wrap") => Some((F::Wrap, Some("balance"))),
-                ("wrap-reverse", "balance") | ("balance", "wrap-reverse") => Some((F::WrapReverse, Some("wrap-reverse balance"))),
-                _ => None,
-            }
-        }
-        _ => None,
-    }
+/// CSS Flexbox 2: balance implies wrap and can combine with wrap-reverse.
+pub(crate) fn parse_flex_wrap(c: &[&[Token]]) -> Option<(FlexWrap, Option<&'static str>)> {
+    use FlexWrap as F;
+    Some(match c {
+        [one] if ident_in(one, &["balance"]) => (F::Wrap, Some("balance")),
+        [one] => (crate::shorthand::kw(one, crate::prepared_fast::FLEX_WRAP)?, None),
+        pair if keyword_pair(pair, "wrap", "balance") => (F::Wrap, Some("balance")),
+        pair if keyword_pair(pair, "wrap-reverse", "balance") => (F::WrapReverse, Some("wrap-reverse balance")),
+        _ => return None,
+    })
 }
 
-/// Expands CSS Flexbox 2 `flex-flow` shorthand (including `balance`) into `[FlexDirection, FlexWrap]`.
-pub(crate) fn expand_flex_flow(comps: &[&[Token]], out: &mut Vec<Longhand>) -> bool {
-    use PropId as P;
-    let (mut direction, mut dir_idx, mut mode, mut balance) = (None::<&'static str>, None::<usize>, None::<&'static str>, false);
-    for (i, c) in comps.iter().enumerate() {
-        let Some(w) = comp_ident(c).map(str::to_ascii_lowercase) else { return false };
-        match w.as_str() {
-            "row" | "row-reverse" | "column" | "column-reverse" if direction.is_none() => {
-                direction = Some(match w.as_str() {
-                    "row" => "row", "row-reverse" => "row-reverse", "column" => "column", _ => "column-reverse",
-                });
-                dir_idx = Some(i);
-            }
-            "nowrap" | "wrap" | "wrap-reverse" if mode.is_none() => {
-                mode = Some(match w.as_str() { "nowrap" => "nowrap", "wrap" => "wrap", _ => "wrap-reverse" });
-            }
-            "balance" if !balance => balance = true,
-            _ => return false,
-        }
-    }
-    if (balance && mode == Some("nowrap")) || dir_idx.is_some_and(|i| i != 0 && i + 1 != comps.len()) {
-        return false;
-    }
-    let dir_tok = ident_tok(direction.unwrap_or("row"));
-    let wrap_tok = match (mode, balance) {
-        (None, false) => ident_tok("nowrap"),
-        (Some(m), false) => ident_tok(m),
-        (None | Some("wrap"), true) => ident_tok("balance"),
-        (Some("wrap-reverse"), true) => vec![Token::Ident("wrap-reverse".into()), Token::Whitespace, Token::Ident("balance".into())],
-        _ => return false,
+pub(crate) fn flex_wrap_css(mode: FlexWrap, extra: Option<&str>) -> &str {
+    extra.unwrap_or(match mode {
+        FlexWrap::NoWrap => "nowrap",
+        FlexWrap::Wrap => "wrap",
+        FlexWrap::WrapReverse => "wrap-reverse",
+    })
+}
+
+/// The direction can precede or follow a complete wrap value.
+pub(crate) fn flex_flow(comps: &[&[Token]]) -> Option<(&'static str, &'static str)> {
+    let direction = |c: &&[Token]| {
+        let w = comp_ident(c)?;
+        crate::prepared_fast::FLEX_DIRECTION.iter().find(|(k, _)| w.eq_ignore_ascii_case(k)).map(|&(k, _)| k)
     };
-    out.push((P::FlexDirection, dir_tok));
-    out.push((P::FlexWrap, wrap_tok));
-    true
-}
-
-/// Expands CSS Text 4 `white-space` shorthand into `white-space-collapse`,
-/// `text-wrap-mode`, and `white-space-trim`.
-pub(crate) fn expand_white_space(comps: &[&[Token]], out: &mut Vec<Longhand>) -> bool {
-    use PropId as P;
-    let (collapse, mode, trim_str): (&str, &str, String) = if comps.len() == 1 {
-        let Some(w) = comp_ident(comps[0]).map(str::to_ascii_lowercase) else { return false };
-        match w.as_str() {
-            "normal" => ("collapse", "wrap", "none".to_owned()),
-            "pre" => ("preserve", "nowrap", "none".to_owned()),
-            "pre-wrap" => ("preserve", "wrap", "none".to_owned()),
-            "pre-line" => ("preserve-breaks", "wrap", "none".to_owned()),
-            "nowrap" => ("collapse", "nowrap", "none".to_owned()),
-            "break-spaces" => ("break-spaces", "wrap", "none".to_owned()),
-            "collapse" => ("collapse", "wrap", "none".to_owned()),
-            "preserve" => ("preserve", "wrap", "none".to_owned()),
-            "preserve-breaks" => ("preserve-breaks", "wrap", "none".to_owned()),
-            "wrap" => ("collapse", "wrap", "none".to_owned()),
-            "discard-before" | "discard-after" | "discard-inner" => ("collapse", "wrap", w),
-            _ => return false,
-        }
+    let (dir, wrap) = if let Some(d) = comps.first().and_then(direction) {
+        (d, &comps[1..])
+    } else if let Some(d) = comps.last().and_then(direction) {
+        (d, &comps[..comps.len() - 1])
     } else {
-        let (mut col, mut md, mut tb, mut ta, mut ti) = (None, None, false, false, false);
-        for c in comps {
-            let Some(w) = comp_ident(c).map(str::to_ascii_lowercase) else { return false };
-            match w.as_str() {
-                "collapse" | "preserve" | "preserve-breaks" | "break-spaces" if col.is_none() => {
-                    col = Some(match w.as_str() {
-                        "collapse" => "collapse", "preserve" => "preserve",
-                        "preserve-breaks" => "preserve-breaks", _ => "break-spaces",
-                    });
-                }
-                "wrap" | "nowrap" if md.is_none() => md = Some(if w == "wrap" { "wrap" } else { "nowrap" }),
-                "discard-before" if !tb => tb = true,
-                "discard-after" if !ta => ta = true,
-                "discard-inner" if !ti => ti = true,
-                _ => return false,
-            }
-        }
-        let mut tparts = Vec::new();
-        if tb { tparts.push("discard-before"); }
-        if ta { tparts.push("discard-after"); }
-        if ti { tparts.push("discard-inner"); }
-        let ts = if tparts.is_empty() { "none".to_owned() } else { tparts.join(" ") };
-        (col.unwrap_or("collapse"), md.unwrap_or("wrap"), ts)
+        ("row", comps)
     };
-    out.push((P::WhiteSpaceCollapse, ident_tok(collapse)));
-    out.push((P::TextWrapMode, ident_tok(mode)));
-    let trim_toks: Vec<Token> = trim_str.split(' ').enumerate().flat_map(|(i, s)| {
-        let mut v = Vec::new();
-        if i > 0 { v.push(Token::Whitespace); }
-        v.push(Token::Ident(s.to_owned()));
-        v
-    }).collect();
-    out.push((P::WhiteSpaceTrim, trim_toks));
+    if wrap.is_empty() { return Some((dir, "nowrap")); }
+    let (mode, extra) = parse_flex_wrap(wrap)?;
+    Some((dir, flex_wrap_css(mode, extra)))
+}
+
+pub(crate) fn expand_flex_flow(comps: &[&[Token]], out: &mut Vec<Longhand>) -> bool {
+    let Some((direction, wrap)) = flex_flow(comps) else { return false };
+    out.push((PropId::FlexDirection, ident_tok(direction)));
+    out.push((PropId::FlexWrap, keyword_tokens(wrap)));
     true
 }
 
-/// Expands CSS Text 4 `text-wrap` shorthand into `text-wrap-mode` + `text-wrap-style`.
-pub(crate) fn expand_text_wrap(comps: &[&[Token]], out: &mut Vec<Longhand>) -> bool {
-    use PropId as P;
-    let (mut mode, mut style) = (None, None);
-    for c in comps {
-        let Some(w) = comp_ident(c).map(str::to_ascii_lowercase) else { return false };
-        match w.as_str() {
-            "wrap" | "nowrap" if mode.is_none() => mode = Some(if w == "wrap" { "wrap" } else { "nowrap" }),
-            "auto" | "balance" | "stable" | "pretty" if style.is_none() => {
-                style = Some(match w.as_str() {
-                    "auto" => "auto", "balance" => "balance", "stable" => "stable", _ => "pretty",
-                });
-            }
-            _ => return false,
+pub(crate) fn format_flex_flow(direction: &str, wrap: &str) -> String {
+    match (direction, wrap) {
+        (d, "nowrap") => d.to_owned(),
+        ("row", w) => w.to_owned(),
+        (d, w) => format!("{d} {w}"),
+    }
+}
+
+/// Single-keyword forms shared by shorthand parsing and serialization.
+const WHITE_SPACE: &[(&str, &str, &str)] = &[
+    ("normal", "collapse", "wrap"),
+    ("pre", "preserve", "nowrap"),
+    ("nowrap", "collapse", "nowrap"),
+    ("pre-wrap", "preserve", "wrap"),
+    ("pre-line", "preserve-breaks", "wrap"),
+    ("preserve-spaces", "preserve-spaces", "wrap"),
+    ("break-spaces", "break-spaces", "wrap"),
+];
+
+fn white_space(c: &[&[Token]]) -> Option<(&'static str, &'static str, String)> {
+    if let [one] = c {
+        let w = comp_ident(one)?;
+        if let Some(&(_, collapse, mode)) = WHITE_SPACE.iter().find(|(name, ..)| w.eq_ignore_ascii_case(name)) {
+            return Some((collapse, mode, "none".into()));
         }
     }
-    if mode.is_none() && style.is_none() {
-        return false;
-    }
-    out.push((P::TextWrapMode, ident_tok(mode.unwrap_or("wrap"))));
-    out.push((P::TextWrapStyle, ident_tok(style.unwrap_or("auto"))));
+    let [collapse, mode, before, after, inner] = any_order(c, &[COLLAPSE, WRAP_MODE, TRIM[0], TRIM[1], TRIM[2]])?;
+    // The collapse longhand accepts discard, but the shorthand does not.
+    if collapse == Some("discard") { return None; }
+    let trim = join_keywords([before, after, inner]);
+    let trim = if trim.is_empty() { "none".into() } else { trim };
+    Some((collapse.unwrap_or(COLLAPSE[0]), mode.unwrap_or(WRAP_MODE[0]), trim))
+}
+
+pub(crate) fn expand_white_space(comps: &[&[Token]], out: &mut Vec<Longhand>) -> bool {
+    let Some((collapse, mode, trim)) = white_space(comps) else { return false };
+    out.push((PropId::WhiteSpaceCollapse, ident_tok(collapse)));
+    out.push((PropId::TextWrapMode, ident_tok(mode)));
+    out.push((PropId::WhiteSpaceTrim, keyword_tokens(&trim)));
+    true
+}
+
+fn text_wrap(c: &[&[Token]]) -> Option<(&'static str, &'static str)> {
+    c.first()?;
+    let [mode, style] = any_order(c, &[WRAP_MODE, WRAP_STYLE])?;
+    Some((mode.unwrap_or(WRAP_MODE[0]), style.unwrap_or(WRAP_STYLE[0])))
+}
+
+pub(crate) fn expand_text_wrap(comps: &[&[Token]], out: &mut Vec<Longhand>) -> bool {
+    let Some((mode, style)) = text_wrap(comps) else { return false };
+    out.push((PropId::TextWrapMode, ident_tok(mode)));
+    out.push((PropId::TextWrapStyle, ident_tok(style)));
     true
 }
 
 /// Canonical serialization for `white-space` from `(collapse, mode, trim)`.
 pub(crate) fn format_white_space_shorthand(collapse: &str, mode: &str, trim_s: &str) -> String {
     if trim_s == "none" {
-        return match (collapse, mode) {
-            ("collapse", "wrap") => "normal".to_owned(),
-            ("preserve", "nowrap") => "pre".to_owned(),
-            ("collapse", "nowrap") => "nowrap".to_owned(),
-            ("preserve", "wrap") => "pre-wrap".to_owned(),
-            ("preserve-breaks", "wrap") => "pre-line".to_owned(),
-            ("break-spaces", "wrap") => "break-spaces".to_owned(),
-            _ => format!("{collapse} {mode}"),
-        };
+        return WHITE_SPACE.iter().find(|(_, c, m)| *c == collapse && *m == mode)
+            .map_or_else(|| format!("{collapse} {mode}"), |(name, ..)| (*name).to_owned());
     }
     let mut parts = Vec::new();
     if collapse != "collapse" { parts.push(collapse); }
@@ -233,8 +197,8 @@ pub(crate) fn sync_white_space_fields(inh: &mut Arc<InheritedStyle>) {
     let ws = match (col, mode) {
         ("collapse", "wrap") => WhiteSpace::Normal,
         ("collapse", "nowrap") => WhiteSpace::NoWrap,
-        ("preserve", "nowrap") => WhiteSpace::Pre,
-        ("preserve", "wrap") => WhiteSpace::PreWrap,
+        ("preserve" | "preserve-spaces", "nowrap") => WhiteSpace::Pre,
+        ("preserve" | "preserve-spaces", "wrap") => WhiteSpace::PreWrap,
         ("preserve-breaks", "wrap") => WhiteSpace::PreLine,
         ("break-spaces", "wrap") => WhiteSpace::BreakSpaces,
         ("preserve-breaks", "nowrap") => WhiteSpace::Pre,
@@ -252,99 +216,45 @@ pub(crate) fn sync_white_space_fields(inh: &mut Arc<InheritedStyle>) {
     }
 }
 
-fn parse_kw<'a>(v: &[Token], allowed: &'a [&'a str]) -> Option<&'a str> {
-    let w = comp_ident(v)?;
-    allowed.iter().copied().find(|k| w.eq_ignore_ascii_case(k))
-}
-
 impl Builder<'_> {
-    /// `white-space-collapse` or `text-wrap-mode` set to its lowercase keyword `w`; the
-    /// property's `initial` keyword is stored as no extra.
-    pub(crate) fn set_white_space_keyword(&mut self, id: PropId, w: &str, initial: &str) {
-        let val = (w != initial).then(|| w.to_owned());
-        if val.is_some() || self.inherited.ext.as_ref().is_some_and(|e| e.extra(id).is_some()) {
-            let mut e = self.inherited.ext.as_deref().cloned().unwrap_or_default();
-            e.set_extra(id, val);
-            Arc::make_mut(&mut self.inherited).ext = Some(Arc::new(e));
+    pub(crate) fn set_extra_keyword(&mut self, id: PropId, word: &str) {
+        use PropId as P;
+        let word = if id == P::TextJustify && word == "distribute" { "inter-character" } else { word };
+        let value = (word != id.extra_keywords()[0]).then(|| word.to_owned());
+        if id.is_inherited() {
+            self.set_inh_extra(id, value);
+            if matches!(id, P::WhiteSpaceCollapse | P::TextWrapMode | P::TextWrapStyle) {
+                sync_white_space_fields(&mut self.inherited);
+            }
+        } else {
+            self.bx.set_extra(id, value);
         }
-        sync_white_space_fields(&mut self.inherited);
     }
 
     pub(crate) fn apply_extra_prop(&mut self, id: PropId, v: &[Token]) -> bool {
         use PropId as P;
-        let set_box_extra = |bx: &mut BoxStyle, val: Option<String>| {
-            if val.is_some() || bx.ext.as_ref().is_some_and(|e| e.extra(id).is_some()) {
-                bx.ext.get_or_insert_with(Default::default).set_extra(id, val);
-            }
-        };
-        let set_inh_extra = |inh: &mut Arc<InheritedStyle>, val: Option<String>| {
-            if val.is_some() || inh.ext.as_ref().is_some_and(|e| e.extra(id).is_some()) {
-                let mut e = inh.ext.as_deref().cloned().unwrap_or_default();
-                e.set_extra(id, val);
-                Arc::make_mut(inh).ext = Some(Arc::new(e));
-            }
-        };
+        let keywords = id.extra_keywords();
+        if !keywords.is_empty() {
+            let Some(word) = keyword_in(v, keywords) else { return false };
+            self.set_extra_keyword(id, word);
+            return true;
+        }
         match id {
             P::BackgroundAttachment => {
                 let Some(list) = layer_list(v, |c| match c {
-                    [one] => parse_kw(one, &["scroll", "fixed", "local"]),
+                    [one] => keyword_in(one, &["scroll", "fixed", "local"]),
                     _ => None,
                 }) else { return false };
                 let s = list.join(", ");
-                set_box_extra(&mut self.bx, (s != "scroll").then_some(s));
-            }
-            P::WhiteSpaceCollapse => {
-                let Some(w) = parse_kw(v, &["collapse", "discard", "preserve", "preserve-breaks", "break-spaces"]) else { return false };
-                self.set_white_space_keyword(id, w, "collapse");
-            }
-            P::TextWrapMode => {
-                let Some(w) = parse_kw(v, &["wrap", "nowrap"]) else { return false };
-                self.set_white_space_keyword(id, w, "wrap");
-            }
-            P::TextWrapStyle => {
-                let Some(w) = parse_kw(v, &["auto", "balance", "stable", "pretty"]) else { return false };
-                set_inh_extra(&mut self.inherited, (w != "auto").then(|| w.to_owned()));
-                sync_white_space_fields(&mut self.inherited);
+                self.bx.set_extra(id, (s != "scroll").then_some(s));
             }
             P::WhiteSpaceTrim => {
                 let Some(s) = parse_white_space_trim(v) else { return false };
-                set_box_extra(&mut self.bx, (s != "none").then_some(s));
-            }
-            P::ReadingFlow => {
-                let Some(w) = parse_kw(v, &[
-                    "normal", "flex-visual", "flex-flow", "grid-rows", "grid-columns", "grid-order",
-                    "source-order", "grid-lanes-flow", "grid-lanes-track", "grid-lanes-order",
-                ]) else { return false };
-                set_box_extra(&mut self.bx, (w != "normal").then(|| w.to_owned()));
+                self.bx.set_extra(id, (s != "none").then_some(s));
             }
             P::PerspectiveOrigin => {
                 let Some(p) = parse_position(&split_components(v), &self.ctx, false) else { return false };
                 self.bx.ext.get_or_insert_with(Default::default).perspective_origin = Some(p);
-            }
-            P::TextJustify => {
-                let Some(w) = parse_kw(v, &["auto", "none", "inter-word", "inter-character", "distribute"]) else { return false };
-                let canon = if w == "distribute" { "inter-character" } else { w };
-                set_inh_extra(&mut self.inherited, (canon != "auto").then(|| canon.to_owned()));
-            }
-            P::TransformBox => {
-                let Some(w) = parse_kw(v, &["content-box", "border-box", "fill-box", "stroke-box", "view-box"]) else { return false };
-                set_box_extra(&mut self.bx, (w != "view-box").then(|| w.to_owned()));
-            }
-            P::ClipRule => {
-                let Some(w) = parse_kw(v, &["nonzero", "evenodd"]) else { return false };
-                set_inh_extra(&mut self.inherited, (w != "nonzero").then(|| w.to_owned()));
-            }
-            P::MaskType => {
-                let Some(w) = parse_kw(v, &["luminance", "alpha"]) else { return false };
-                set_box_extra(&mut self.bx, (w != "luminance").then(|| w.to_owned()));
-            }
-            P::ColorInterpolationFilters => {
-                let Some(w) = parse_kw(v, &["auto", "srgb", "linearrgb"]) else { return false };
-                set_inh_extra(&mut self.inherited, (w != "linearrgb").then(|| w.to_owned()));
-            }
-            P::ImageRendering => {
-                let Some(w) = parse_kw(v, &["auto", "smooth", "high-quality", "crisp-edges", "pixelated"]) else { return false };
-                set_inh_extra(&mut self.inherited, (w != "auto").then(|| w.to_owned()));
             }
             P::FloodColor | P::LightingColor => {
                 let has_cc = contains_currentcolor(v);
@@ -357,9 +267,27 @@ impl Builder<'_> {
             _ => {
                 let Some(d) = crate::props_ext::def(id) else { return false };
                 let cc = ColorCtx { current: self.inherited.color, dark_mode: self.dark_mode };
-                let Some(val) = crate::props_ext::parse_computed(d, v, &self.ctx, cc) else { return false };
-                let keep = (val.comp != d.initial || id == P::TextAutospace).then_some(val.comp);
-                if id.is_inherited() { set_inh_extra(&mut self.inherited, keep) } else { set_box_extra(&mut self.bx, keep) }
+                let parsed = match id {
+                    P::ColumnRuleWidth | P::RowRuleWidth => crate::gaps_props::computed_widths(v, self),
+                    _ => crate::props_ext::parse_computed(d, v, &self.ctx, cc),
+                };
+                let Some(val) = parsed else { return false };
+                if crate::shadow_props::COMPONENTS.contains(&id) {
+                    self.set_shadow_component(id, val.comp);
+                    return true;
+                }
+                let val = if id == P::TextEmphasisStyle {
+                    let vertical = self.inherited.writing_mode().is_vertical();
+                    crate::decor_props::computed_emphasis_shape(val.comp, vertical)
+                } else {
+                    val.comp
+                };
+                if id == P::Appearance {
+                    self.bx.paint_mut().appearance_none = matches!(val.as_str(), "none" | "base" | "base-select");
+                }
+                let keep = (val != d.initial || id == P::TextAutospace).then_some(val);
+                crate::svg_props::override_vertical(&mut self.bx, id);
+                if id.is_inherited() { self.set_inh_extra(id, keep) } else { self.bx.set_extra(id, keep) }
             }
         }
         true
@@ -368,15 +296,16 @@ impl Builder<'_> {
     pub(crate) fn copy_extra_prop(&mut self, id: PropId, sb: &BoxStyle, si: &InheritedStyle, inherit: bool) {
         use PropId as P;
         if id.is_inherited() {
-            let val = si.ext.as_ref().and_then(|e| e.extra(id)).map(str::to_owned);
-            if val.is_some() || self.inherited.ext.as_ref().is_some_and(|e| e.extra(id).is_some()) {
-                let mut e = self.inherited.ext.as_deref().cloned().unwrap_or_default();
-                e.set_extra(id, val);
-                Arc::make_mut(&mut self.inherited).ext = Some(Arc::new(e));
-            }
+            self.copy_inh_extra(id, si);
             if matches!(id, P::WhiteSpaceCollapse | P::TextWrapMode | P::TextWrapStyle) {
                 sync_white_space_fields(&mut self.inherited);
             }
+            return;
+        }
+        if crate::shadow_props::COMPONENTS.contains(&id) {
+            let css = crate::shadow_props::component(sb, id)
+                .unwrap_or_else(|| crate::props_ext::def(id).unwrap().initial.to_owned());
+            self.set_shadow_component(id, css);
             return;
         }
         if id == P::PerspectiveOrigin {
@@ -392,7 +321,16 @@ impl Builder<'_> {
                 return;
             }
         }
-        let val = sb.ext.as_ref().and_then(|e| e.extra(id)).map(str::to_owned);
+        let val = if matches!(id, P::BaselineShift | P::AlignmentBaseline) {
+            crate::svg_props::override_vertical(&mut self.bx, id);
+            let component = crate::svg_props::vertical_component(sb, id);
+            (component != crate::props_ext::def(id).unwrap().initial).then_some(component)
+        } else {
+            sb.ext.as_ref().and_then(|e| e.extra(id)).map(str::to_owned)
+        };
+        if id == P::Appearance {
+            self.bx.paint_mut().appearance_none = matches!(val.as_deref(), None | Some("base" | "base-select"));
+        }
         if val.is_some() || self.bx.ext.as_ref().is_some_and(|e| e.extra(id).is_some()) {
             let ext = self.bx.ext.get_or_insert_with(Default::default);
             ext.set_extra(id, val);
@@ -412,41 +350,34 @@ pub(crate) fn serialize_computed_extra(
     key: &str,
 ) -> Option<String> {
     use PropId as P;
-    let be = |id: PropId, def: &str| b.ext.as_ref().and_then(|e| e.extra(id)).unwrap_or(def).to_owned();
-    let ie = |id: PropId, def: &str| i.ext.as_ref().and_then(|e| e.extra(id)).unwrap_or(def).to_owned();
+    let stored = |id: PropId| {
+        if id.is_inherited() {
+            i.ext.as_ref().and_then(|e| e.extra(id))
+        } else {
+            b.ext.as_ref().and_then(|e| e.extra(id))
+        }
+    };
+    let keyword = |id: PropId| stored(id).unwrap_or_else(|| id.extra_keywords()[0]);
     let px = |v: f32| format!("{}px", if v == 0.0 { 0.0 } else { v });
     Some(match key {
-        "background-attachment" => be(P::BackgroundAttachment, "scroll"),
-        "white-space-collapse" => ie(P::WhiteSpaceCollapse, "collapse"),
-        "text-wrap-mode" => ie(P::TextWrapMode, "wrap"),
-        "text-wrap-style" => ie(P::TextWrapStyle, "auto"),
-        "white-space-trim" => be(P::WhiteSpaceTrim, "none"),
+        "background-attachment" => stored(P::BackgroundAttachment).unwrap_or("scroll").to_owned(),
+        "white-space-collapse" | "text-wrap-mode" | "text-wrap-style" | "reading-flow" | "text-justify"
+        | "transform-box" | "clip-rule" | "mask-type" | "color-interpolation-filters" | "image-rendering" => {
+            keyword(P::from_name(key)?).to_owned()
+        }
+        "white-space-trim" => stored(P::WhiteSpaceTrim).unwrap_or("none").to_owned(),
         "white-space" => format_white_space_shorthand(
-            &ie(P::WhiteSpaceCollapse, "collapse"),
-            &ie(P::TextWrapMode, "wrap"),
-            &be(P::WhiteSpaceTrim, "none"),
+            keyword(P::WhiteSpaceCollapse), keyword(P::TextWrapMode), stored(P::WhiteSpaceTrim).unwrap_or("none"),
         ),
-        "text-wrap" => format_text_wrap_shorthand(
-            &ie(P::TextWrapMode, "wrap"),
-            &ie(P::TextWrapStyle, "auto"),
-        ),
-        "reading-flow" => be(P::ReadingFlow, "normal"),
+        "text-wrap" => format_text_wrap_shorthand(keyword(P::TextWrapMode), keyword(P::TextWrapStyle)),
         "perspective-origin" => {
             let default = BackgroundPosition { x: LengthPercentage::Percent(50.0), y: LengthPercentage::Percent(50.0) };
             let p = b.ext.as_ref().and_then(|e| e.perspective_origin.as_ref()).unwrap_or(&default);
             let (bw, bh) = border_box.map_or((0.0, 0.0), |r| (r.width, r.height));
             format!("{} {}", px(p.x.resolve(bw)), px(p.y.resolve(bh)))
         }
-        "text-justify" => ie(P::TextJustify, "auto"),
-        "transform-box" => be(P::TransformBox, "view-box"),
-        "clip-rule" => ie(P::ClipRule, "nonzero"),
-        "mask-type" => be(P::MaskType, "luminance"),
-        "flood-color" => b.ext.as_ref().and_then(|e| e.extra(P::FloodColor))
-            .map(str::to_owned).unwrap_or_else(|| "rgb(0, 0, 0)".to_owned()),
-        "lighting-color" => b.ext.as_ref().and_then(|e| e.extra(P::LightingColor))
-            .map(str::to_owned).unwrap_or_else(|| "rgb(255, 255, 255)".to_owned()),
-        "color-interpolation-filters" => ie(P::ColorInterpolationFilters, "linearrgb"),
-        "image-rendering" => ie(P::ImageRendering, "auto"),
+        "flood-color" => stored(P::FloodColor).unwrap_or("rgb(0, 0, 0)").to_owned(),
+        "lighting-color" => stored(P::LightingColor).unwrap_or("rgb(255, 255, 255)").to_owned(),
         other => return crate::props_ext::serialize_computed(b, i, other),
     })
 }
@@ -455,8 +386,7 @@ pub(crate) fn serialize_computed_extra(
 pub(crate) fn serialize_specified_extra(canon: &str, toks: &[Token]) -> Option<String> {
     match canon {
         "background-attachment" => {
-            let list: Vec<String> = split_commas(toks)
-                .into_iter()
+            let list: Vec<String> = comma_items(toks)
                 .map(|p| comp_ident(crate::shorthand::trim(p)).map(str::to_ascii_lowercase))
                 .collect::<Option<_>>()?;
             Some(list.join(", "))
@@ -474,29 +404,16 @@ pub(crate) fn serialize_specified_extra(canon: &str, toks: &[Token]) -> Option<S
         "perspective-origin" => ser_position(&split_components(toks), false),
         "flood-color" | "lighting-color" => serialize_specified_color(toks),
         "white-space" => {
-            let mut out = Vec::new();
-            if !expand_white_space(&split_components(toks), &mut out) || out.len() != 3 {
-                return None;
-            }
-            let c = crate::tokenizer::serialize(&out[0].1);
-            let m = crate::tokenizer::serialize(&out[1].1);
-            let t = crate::tokenizer::serialize(&out[2].1);
-            Some(format_white_space_shorthand(c.trim(), m.trim(), t.trim()))
+            let (collapse, mode, trim) = white_space(&split_components(toks))?;
+            Some(format_white_space_shorthand(collapse, mode, &trim))
         }
         "text-wrap" => {
-            let mut out = Vec::new();
-            if !expand_text_wrap(&split_components(toks), &mut out) || out.len() != 2 {
-                return None;
-            }
-            let m = serialize(&out[0].1);
-            let s = serialize(&out[1].1);
-            Some(format_text_wrap_shorthand(m.trim(), s.trim()))
+            let (mode, style) = text_wrap(&split_components(toks))?;
+            Some(format_text_wrap_shorthand(mode, style))
         }
-        "background" => {
+        "background" | "mask" => {
             let mut out = Vec::new();
-            if !crate::bg_parse::expand_background(toks, &mut out) || out.len() != 9 {
-                return None;
-            }
+            crate::bg_parse::expand_layers(toks, canon == "mask", &mut out)?;
             let vals: Vec<String> = out
                 .iter()
                 .map(|(id, v)| {
@@ -508,37 +425,11 @@ pub(crate) fn serialize_specified_extra(canon: &str, toks: &[Token]) -> Option<S
                         .to_owned()
                 })
                 .collect();
-            let s = rebuild_background(&vals);
+            let s = rebuild_layers(canon, &vals);
             (!s.is_empty()).then_some(s)
         }
-        "mask" => {
-            let mut out = Vec::new();
-            if !crate::bg_parse::expand_mask(toks, &mut out) || out.len() != 14 {
-                return None;
-            }
-            let vals: Vec<String> = out
-                .iter()
-                .map(|(id, v)| {
-                    let vt = trim(v);
-                    crate::cssom_specified::serialize_specified_property(id.name(), vt)
-                        .or_else(|| crate::calc_serialize::canonicalize_math_in_tokens(vt))
-                        .unwrap_or_else(|| serialize(vt))
-                        .trim()
-                        .to_owned()
-                })
-                .collect();
-            let s = crate::mask::rebuild_mask(&vals);
-            (!s.is_empty()).then_some(s)
-        }
-        "content" => {
-            let c = single(toks)?;
-            let (name, args) = comp_function(c)?;
-            if matches!(name.to_ascii_lowercase().as_str(), "image-set" | "-webkit-image-set") {
-                serialize_image_set_specified(args)
-            } else {
-                None
-            }
-        }
+        "content" => crate::counters::parse_content(toks, &Default::default(), None)?.css,
+        "quotes" if comp_ident(toks).is_some() => Some(comp_ident(toks)?.to_ascii_lowercase()),
         other => crate::props_ext::serialize_specified(other, toks),
     }
 }
@@ -562,7 +453,7 @@ pub(crate) fn serialize_image_set(args: &[Token], ctx: &LengthCtx, cc: ColorCtx,
         let comps = split_components(part);
         let (first, rest) = comps.split_first()?;
         let img_str = if let [Token::String(s)] = *first {
-            format!("url({})", serialize(&[Token::String(s.clone())]))
+            quoted_function("url", s)
         } else if let Some(request) = crate::url_mod::parse_url_request(first) {
             request.css()
         } else if computed {
@@ -575,7 +466,7 @@ pub(crate) fn serialize_image_set(args: &[Token], ctx: &LengthCtx, cc: ColorCtx,
         for opt in rest {
             if let Some((_, fargs)) = comp_function(opt).filter(|(n, _)| n.eq_ignore_ascii_case("type")) {
                 let [Token::String(mime)] = trim(fargs) else { return None };
-                type_str = Some(format!("type({})", serialize(&[Token::String(mime.clone())])));
+                type_str = Some(quoted_function("type", mime));
             } else if res_str.is_none() {
                 res_str = Some(if computed {
                     let r = crate::calc::parse_resolution(opt, ctx)?.max(0.0);
@@ -600,10 +491,6 @@ pub(crate) fn serialize_image_set(args: &[Token], ctx: &LengthCtx, cc: ColorCtx,
     Some(format!("image-set({})", items.join(", ")))
 }
 
-pub(crate) fn serialize_image_set_specified(args: &[Token]) -> Option<String> {
-    serialize_image_set(args, &LengthCtx::default(), ColorCtx { current: Color::BLACK, dark_mode: false }, false, false)
-}
-
 /// Returns a computed CSS string for `background-image` / `mask-image` when any layer uses
 /// `image-set()`, `image()`, `light-dark()`, `cross-fade()`, or a gradient (preserving exact
 /// CSS Images 4 `<color-interpolation-method>`, wide-gamut stops, and corner keywords).
@@ -625,18 +512,17 @@ fn images_computed(v: &[Token], ctx: &LengthCtx, cc: ColorCtx, force: bool, keep
     let has_special = v.iter().any(|t| {
         matches!(t, Token::Function(n) if {
             let ln = n.to_ascii_lowercase();
-            matches!(ln.as_str(), "image-set" | "-webkit-image-set" | "image" | "light-dark" | "cross-fade" | "filter")
-                || ln.ends_with("-gradient")
+            matches!(ln.as_str(), "light-dark" | "filter") || crate::gradient_serialize::ImageCss::handles(&ln)
         })
     });
-    let has_modifiers = || split_commas(v).into_iter()
+    let has_modifiers = || comma_items(v)
         .any(|layer| crate::url_mod::parse_url_request(layer).is_some_and(|r| r.has_modifiers()));
     if !has_special && !has_modifiers() {
         return None;
     }
     let mut needs_override = false;
     let mut out = Vec::new();
-    for layer in split_commas(v) {
+    for layer in comma_items(v) {
         let (s, overridden) = serialize_image_layer_computed_flag(trim(layer), ctx, cc, false, keep_current)?;
         needs_override |= overridden;
         out.push(s);
@@ -663,20 +549,9 @@ fn serialize_image_layer_computed_flag(
         if ln == "light-dark" {
             let parts = split_commas(args);
             let [light, dark] = parts.as_slice() else { return None };
-            let (lc, dc) = (split_components(light), split_components(dark));
-            let ([l], [d]) = (lc.as_slice(), dc.as_slice()) else { return None };
             crate::bg_parse::parse_image(lt, ctx, cc)?;
-            let chosen = if cc.dark_mode { d } else { l };
+            let chosen = crate::values::only_component(if cc.dark_mode { dark } else { light })?;
             return serialize_image_layer_computed_flag(chosen, ctx, cc, true, keep_current).map(|(s, _)| (s, true));
-        }
-        if matches!(ln.as_str(), "image-set" | "-webkit-image-set") {
-            return serialize_image_set(args, ctx, cc, true, keep_current).map(|s| (s, true));
-        }
-        if ln == "image" {
-            return serialize_image_fn_computed(args, ctx, cc, keep_current).map(|s| (s, true));
-        }
-        if ln == "cross-fade" {
-            return crate::gradient_serialize::serialize_cross_fade(args, ctx, cc, None, true, keep_current).map(|s| (s, true));
         }
         if ln == "filter" {
             crate::bg_parse::parse_image(lt, ctx, cc)?;
@@ -688,11 +563,12 @@ fn serialize_image_layer_computed_flag(
             let list = with_url.unwrap_or_else(|| crate::cssom_serialize_fx::filters(&list));
             return Some((format!("filter({image}, {list})"), true));
         }
-        if ln.ends_with("-gradient") {
-            let s = crate::gradient_serialize::serialize_gradient_computed(&ln, args, ctx, cc, None, keep_current)?;
-            let fallback = crate::bg_parse::parse_image(lt, ctx, cc).map(|img| crate::cssom_serialize::image(&img));
-            let overridden = fallback.as_deref() != Some(s.as_str());
-            return Some((s, overridden));
+        if crate::gradient_serialize::ImageCss::handles(&ln) {
+            let css = crate::gradient_serialize::ImageCss::computed(ctx, cc, keep_current);
+            let text = css.function(&ln, args, 0)?;
+            let overridden = !ln.ends_with("-gradient") || crate::bg_parse::parse_image(lt, ctx, cc)
+                .is_none_or(|img| crate::cssom_serialize::image(&img) != text);
+            return Some((text, overridden));
         }
     }
     if let Some(request) = crate::url_mod::parse_url_request(lt).filter(|r| r.has_modifiers()) {
@@ -703,121 +579,161 @@ fn serialize_image_layer_computed_flag(
 }
 
 pub(crate) fn serialize_image_fn_computed(args: &[Token], ctx: &LengthCtx, cc: ColorCtx, keep_current: bool) -> Option<String> {
-    let parts = split_commas(args);
-    let mut items = Vec::with_capacity(parts.len());
-    for (idx, part) in parts.iter().enumerate() {
-        let comps = split_components(part);
-        let last = idx + 1 == parts.len();
-        match comps.as_slice() {
-            [one] if last && parse_parsed_color(one, cc).is_some() => {
-                items.push(crate::gradient_serialize::image_color(one, cc, None, keep_current)?.0);
+    let mut parts = comma_items(args).peekable();
+    let mut items = Vec::new();
+    while let Some(part) = parts.next() {
+        let one = crate::values::only_component(part)?;
+        if parts.peek().is_none() {
+            if let Some((color, _)) = crate::gradient_serialize::image_color(one, cc, keep_current) {
+                items.push(color);
+                break;
             }
-            [[Token::String(s)]] => {
-                items.push(format!("url({})", serialize(&[Token::String(s.clone())])));
-            }
-            [one] => {
-                items.push(serialize_image_layer_computed(one, ctx, cc, false, keep_current)?);
-            }
-            _ => return None,
         }
+        items.push(match one {
+            [Token::String(_)] => format!("url({})", serialize(one)),
+            _ => serialize_image_layer_computed(one, ctx, cc, false, keep_current)?,
+        });
     }
     Some(format!("image({})", items.join(", ")))
 }
 
-/// Compute a single replacement image. A URL may carry a string-only alternative.
+/// Compute a single image in a generated content list.
 pub(crate) fn parse_content_image_set(v: &[Token], ctx: &LengthCtx, cc: ColorCtx) -> Option<String> {
-    let parts = split_components(v);
-    let (&c, alt) = parts.split_first()?;
-    if matches!(c, [Token::Url(_)]) || comp_function(c).is_some_and(|(name, args)|
-        (name.eq_ignore_ascii_case("url") || name.eq_ignore_ascii_case("src")) && matches!(trim(args), [Token::String(_)])) {
-        if alt.is_empty() || matches!(alt, [[Token::Delim('/')], strings @ ..] if !strings.is_empty()
-            && strings.iter().all(|s| matches!(*s, [Token::String(_)]))) {
-            return serialize_image_layer_computed(c, ctx, cc, false, false);
-        }
-        return None;
+    let c = single(v)?;
+    if comp_function(c).is_some_and(|(n, _)| matches!(n.to_ascii_lowercase().as_str(), "image-set" | "-webkit-image-set")) {
+        crate::bg_parse::parse_image(c, ctx, cc)?;
     }
-    if !alt.is_empty() { return None; }
-    let (name, args) = comp_function(c)?;
-    if name.eq_ignore_ascii_case("light-dark") {
-        return serialize_image_layer_computed(c, ctx, cc, false, false);
-    }
-    if !matches!(name.to_ascii_lowercase().as_str(), "image-set" | "-webkit-image-set") {
-        return None;
-    }
-    crate::bg_parse::parse_image(c, ctx, cc)?;
-    serialize_image_set(args, ctx, cc, true, false)
+    serialize_image_layer_computed(c, ctx, cc, false, false)
 }
 
-fn split_layer_strings(s: &str) -> Vec<String> {
+pub(crate) fn split_layer_strings(s: &str) -> Vec<String> {
     let toks = tokenize(s);
-    split_commas(&toks).into_iter().map(|p| serialize(trim(p)).trim().to_owned()).collect()
+    comma_items(&toks).map(|p| serialize(trim(p)).trim().to_owned()).collect()
 }
 
-/// Reconstructs the canonical `background` shorthand from its 9 longhands:
-/// `[color, image, position-x, position-y, size, repeat, attachment, origin, clip]`.
-pub(crate) fn rebuild_background(values: &[String]) -> String {
-    let wide = ["inherit", "initial", "unset", "revert", "revert-layer", "revert-rule"];
-    if values.len() != 9 || values.iter().any(|v| wide.iter().any(|k| v.eq_ignore_ascii_case(k))) {
+/// Background and mask shorthands need equally long lists for every layer.
+/// The background color is last. A mask can only reset its border to the initial values.
+pub(crate) fn rebuild_layers(name: &str, values: &[String]) -> String {
+    enum Extras<'a> {
+        Background { color: &'a str, attachments: Vec<String> },
+        Mask { composites: Vec<String>, modes: Vec<String> },
+    }
+
+    if values.iter().any(|v| crate::shorthand::is_css_wide(v)) {
         return String::new();
     }
-    let color = values[0].trim();
-    let imgs = split_layer_strings(&values[1]);
-    let paired = crate::cssom_specified_fx::pair_position_axes(&values[2], &values[3]);
-    if paired.is_empty() {
+    let paired;
+    let (common, extras) = match (name, values) {
+        ("background", [color, image, x, y, size, repeat, attachment, origin, clip]) => {
+            paired = crate::cssom_specified_fx::pair_position_axes(x, y);
+            if paired.is_empty() { return String::new(); }
+            let extras = Extras::Background { color: color.trim(), attachments: split_layer_strings(attachment) };
+            ([image, &paired, size, repeat, origin, clip], extras)
+        }
+        ("mask", [image, position, size, repeat, origin, clip, composite, mode, border @ ..])
+            if *border == crate::mask_border::INITIAL => {
+            let extras = Extras::Mask { composites: split_layer_strings(composite), modes: split_layer_strings(mode) };
+            ([image, position, size, repeat, origin, clip], extras)
+        }
+        _ => return String::new(),
+    };
+    let columns = common.map(|s| split_layer_strings(s));
+    let n = columns[0].len();
+    let aligned = match &extras {
+        Extras::Background { attachments, .. } => attachments.len() == n,
+        Extras::Mask { composites, modes } => composites.len() == n && modes.len() == n,
+    };
+    if !aligned || columns.iter().any(|column| column.len() != n) {
         return String::new();
     }
-    let poss = split_layer_strings(&paired);
-    let sizes = split_layer_strings(&values[4]);
-    let reps = split_layer_strings(&values[5]);
-    let atts = split_layer_strings(&values[6]);
-    let origs = split_layer_strings(&values[7]);
-    let clips = split_layer_strings(&values[8]);
-    let n = imgs.len();
-    if n == 0 || poss.len() != n || sizes.len() != n || reps.len() != n || atts.len() != n || origs.len() != n || clips.len() != n {
-        return String::new();
-    }
-    let mut layers = Vec::with_capacity(n);
+
+    let mut out = String::new();
     for i in 0..n {
-        let mut parts: Vec<String> = Vec::new();
-        if imgs[i] != "none" {
-            parts.push(imgs[i].clone());
+        let [image, pos, size, repeat, origin, clip] = columns.each_ref().map(|column| column[i].as_str());
+        if i > 0 { out.push_str(", "); }
+        let mut empty = true;
+        let mut push = |part: &str| {
+            if !empty { out.push(' '); }
+            out.push_str(part);
+            empty = false;
+        };
+        if image != "none" { push(image); }
+        if !matches!(size, "auto" | "auto auto") {
+            push(pos);
+            push("/");
+            push(size);
+        } else if pos != "0% 0%" {
+            push(pos);
         }
-        let has_pos = poss[i] != "0% 0%";
-        let has_size = sizes[i] != "auto" && sizes[i] != "auto auto";
-        if has_size {
-            parts.push(format!("{} / {}", poss[i], sizes[i]));
-        } else if has_pos {
-            parts.push(poss[i].clone());
-        }
-        if reps[i] != "repeat" {
-            parts.push(reps[i].clone());
-        }
-        if atts[i] != "scroll" {
-            parts.push(atts[i].clone());
-        }
-        let (o, c) = (origs[i].as_str(), clips[i].as_str());
-        if o == "padding-box" && c == "border-box" {
-            // initial pair: omit both
-        } else if matches!(c, "border-area" | "border-area text") {
-            if o == "border-box" {
-                parts.push(c.to_owned());
-            } else {
-                parts.push(format!("{o} {c}"));
+        if repeat != "repeat" { push(repeat); }
+        let (initial_origin, single_clip) = match &extras {
+            Extras::Background { attachments, .. } => {
+                if attachments[i] != "scroll" { push(&attachments[i]); }
+                let implied = if matches!(clip, "border-area" | "border-area text") { "border-box" } else { clip };
+                ("padding-box", origin == implied)
             }
-        } else if o == c {
-            parts.push(o.to_owned());
-        } else {
-            parts.push(format!("{o} {c}"));
+            Extras::Mask { .. } => ("border-box", origin == clip || (origin == "border-box" && clip == "no-clip")),
+        };
+        if origin != initial_origin || clip != "border-box" {
+            if !single_clip { push(origin); }
+            push(clip);
         }
-        if i + 1 == n && color != "transparent" {
-            parts.push(color.to_owned());
+        match &extras {
+            Extras::Background { color, .. } => {
+                if i + 1 == n && *color != "transparent" { push(color); }
+            }
+            Extras::Mask { composites, modes } => {
+                if composites[i] != "add" { push(&composites[i]); }
+                if modes[i] != "match-source" { push(&modes[i]); }
+            }
         }
-        if parts.is_empty() {
-            parts.push("none".to_owned());
-        }
-        layers.push(parts.join(" "));
+        if empty { out.push_str("none"); }
     }
-    layers.join(", ")
+    out
+}
+
+#[cfg(test)]
+#[test]
+fn white_space_and_wrap_preserve_aliases_and_exclusive_groups() {
+    use crate::cssom::{get_inline_property, validate_declaration};
+    for &(alias, collapse, mode) in WHITE_SPACE {
+        let css = format!("white-space:{alias}");
+        assert_eq!(get_inline_property(&css, "white-space-collapse"), collapse);
+        assert_eq!(get_inline_property(&css, "text-wrap-mode"), mode);
+        assert_eq!(get_inline_property(&css, "white-space"), alias);
+    }
+    let css = "white-space:discard-inner nowrap discard-before preserve";
+    assert_eq!(get_inline_property(css, "white-space"), "preserve nowrap discard-before discard-inner");
+    assert_eq!(get_inline_property("text-wrap:balance NOWRAP", "text-wrap"), "nowrap balance");
+    assert!(validate_declaration("white-space-collapse", "discard").is_some());
+    assert_eq!(get_inline_property("flex-flow: balance wrap-reverse column", "flex-flow"), "column wrap-reverse balance");
+    assert_eq!(get_inline_property("flex-flow: row wrap balance", "flex-flow"), "balance");
+    assert!(validate_declaration("flex-flow", "wrap row balance").is_none());
+    assert!(validate_declaration("flex-flow", "nowrap balance").is_none());
+    for invalid in ["discard", "pre-line wrap", "discard-after discard-after", "nowrap wrap"] {
+        assert!(validate_declaration("white-space", invalid).is_none());
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn layer_shorthands_keep_box_defaults_and_match_lists() {
+    let mut bg = [
+        "red", "linear-gradient(red, blue), none", "0%, 0%", "0%, 0%", "auto, cover",
+        "repeat, repeat", "scroll, fixed", "padding-box, border-box", "border-box, border-area text",
+    ].map(str::to_owned);
+    assert_eq!(rebuild_layers("background", &bg), "linear-gradient(red, blue), 0% 0% / cover fixed border-area text red");
+    bg[3] = "0%".to_owned();
+    assert_eq!(rebuild_layers("background", &bg), "");
+
+    let mut mask = [
+        "none, none", "0% 0%, 0% 0%", "auto, auto auto", "repeat, repeat", "border-box, content-box",
+        "border-box, no-clip", "add, exclude", "match-source, luminance",
+    ].map(str::to_owned).to_vec();
+    mask.extend(crate::mask_border::INITIAL.map(str::to_owned));
+    assert_eq!(rebuild_layers("mask", &mask), "none, content-box no-clip exclude luminance");
+    mask[9] = "20%".to_owned();
+    assert_eq!(rebuild_layers("mask", &mask), "");
 }
 
 #[cfg(test)]
@@ -828,10 +744,19 @@ fn content_url_parses_as_replacement() {
         let style = crate::StyleEngine::new().compute_style(crate::ua::tests::El("div"), None, &css, Default::default());
         crate::ua::tests::read(&style, "content")
     };
-    for css in ["url(a.png)", r#"url(a.png) / "alt""#, r#"src("a.png") / "one" "two""#] {
-        assert_eq!(computed(css), r#"url("a.png")"#, "{css}");
+    for (css, expected) in [
+        ("url(a.png)", r#"url("a.png")"#),
+        (r#"url(a.png) / "alt""#, r#"url("a.png") / "alt""#),
+        (r#"src("a.png") / "one" "two""#, r#"url("a.png") / "one" "two""#),
+        ("url(a.png) / counter(i)", r#"url("a.png") / counter(i)"#),
+    ] {
+        assert_eq!(computed(css), expected, "{css}");
+        let style = crate::StyleEngine::new().compute_style(crate::ua::tests::El("div"), None,
+            &crate::parse_inline_style(&format!("content:{css}")), Default::default());
+        assert_eq!(style.box_style.ext.as_ref().unwrap().extra(PropId::Content), Some(r#"url("a.png")"#));
     }
-    for css in [r#""x" url(a.png)"#, "url(a.png) /", "url(a.png) / 42px", "url(a.png) / counter(i)"] {
+    assert_eq!(computed(r#""x" url(a.png)"#), r#""x" url("a.png")"#);
+    for css in ["url(a.png) /", "url(a.png) / 42px", "url(a.png) / open-quote", "url(a.png) / counter()"] {
         assert_eq!(computed(css), "normal", "{css}");
     }
     assert_eq!(computed(r#"image-set("a.png" 1x)"#), r#"image-set(url("a.png") 1dppx)"#);

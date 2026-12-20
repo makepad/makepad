@@ -20,15 +20,22 @@ use makepad_web_net::{FetchMetadata, ReferrerPolicy, RequestMode, Url};
 pub(crate) enum ResourceOverrideKey {
     Image(u64),
     Font(u64),
+    Module(u64),
+    Script(u64),
     Stylesheet(usize, u8, String),
+    /// A script's `fetch()`, by its promise's id.
+    JsFetch(u64),
 }
 
 impl ResourceOverrideKey {
     pub(crate) fn of(kind: ResourceKind, url: &Url) -> Option<Self> {
         match kind {
-            ResourceKind::Image { key } => Some(Self::Image(key)),
+            ResourceKind::Image { key, .. } => Some(Self::Image(key)),
             ResourceKind::Font { face_id } => Some(Self::Font(face_id)),
+            ResourceKind::Script { script_id } => Some(Self::Script(script_id)),
+            ResourceKind::Module { url_id, .. } => Some(Self::Module(url_id)),
             ResourceKind::Stylesheet { slot, depth } => Some(Self::Stylesheet(slot, depth, url.to_string())),
+            ResourceKind::JsFetch { fetch_id, .. } => Some(Self::JsFetch(fetch_id.0)),
             _ => None,
         }
     }
@@ -61,6 +68,17 @@ impl IntegrityCheck {
 }
 
 impl ResourceFetchOverride {
+    pub(crate) fn for_link(e: &makepad_web_dom::ElementData) -> Option<Self> {
+        if !e.is_html("link") { return None; }
+        let modifiers = Self {
+            cors: e.attr("crossorigin").map(|v| CorsSetting::from_attr(Some(v))),
+            referrer_policy: e.attr("referrerpolicy").and_then(ReferrerPolicy::parse_token),
+            integrity: e.attr("integrity").filter(|s| !s.trim().is_empty()).map(str::to_owned),
+            ..Self::default()
+        };
+        (!modifiers.is_empty()).then_some(modifiers)
+    }
+
     /// The request a `url()` with `spec`'s modifiers makes, written in a sheet whose URL is
     /// `referrer_url` (`None` for the document's own sheets and inline styles).
     pub(crate) fn from_spec(spec: Option<&UrlRequestSpec>, referrer_url: Option<Url>) -> Self {
@@ -124,27 +142,4 @@ fn cors_index(cors: CorsSetting) -> u8 {
     }
 }
 
-/// True when `integrity` names at least one hash this engine supports (W3C SRI §3.3.3): any
-/// other metadata, the empty string included, checks nothing.
-pub(crate) fn has_supported_hash(integrity: &str) -> bool {
-    integrity.split_ascii_whitespace().any(|token| {
-        let core = token.split('?').next().unwrap_or(token);
-        core.split_once('-').is_some_and(|(alg, digest)| matches!(alg, "sha256" | "sha384" | "sha512") && !digest.is_empty())
-    })
-}
-
-/// W3C SRI §3.3.5 on a response's bytes before they are decoded: an opaque response (a
-/// no-CORS request that left the origin) is never eligible for a check that has a hash, and
-/// eligible bytes must match one of the strongest hashes.
-pub(crate) fn check_integrity(integrity: &str, mode: RequestMode, same_origin_chain: bool, bytes: &[u8]) -> Result<(), String> {
-    if !has_supported_hash(integrity) {
-        return Ok(());
-    }
-    if !same_origin_chain && mode == RequestMode::NoCors {
-        return Err("SRI requires CORS-eligible response".into());
-    }
-    if !crate::sri::matches_integrity(integrity, bytes) {
-        return Err("Subresource Integrity check failed".into());
-    }
-    Ok(())
-}
+pub(crate) use crate::sri::check_integrity;

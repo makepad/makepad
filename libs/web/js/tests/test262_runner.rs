@@ -430,6 +430,31 @@ assert.sameValue(eval("{ function fromEval() { return 5; } } fromEval()"), 5); a
 }
 
 #[test]
+fn nested_binding_patterns_shadow_annex_b_functions() {
+    check(r#"
+        function nested({x}, [y], z) {
+            let [a, {b}] = [1, {b: 2}], c = 3;
+            let seen = [];
+            try { throw {k: 4} } catch ({k}) {
+                { function k() {} }
+                seen.push(k);
+            }
+            for (let [n] of [[5]]) {
+                { function n() {} }
+                seen.push(n);
+            }
+            if (false) {} else if (false) {} else {
+                function x() {} function y() {} function z() {}
+                function a() {} function b() {} function c() {}
+                function last() { return 6 }
+            }
+            return [x, y, z, a, b, c, seen, typeof k, typeof n, last()].join();
+        }
+        assert.sameValue(nested({x: 7}, [8], 9), "7,8,9,1,2,3,4,5,undefined,undefined,6");
+    "#);
+}
+
+#[test]
 fn wave2_mapped_arguments_and_nonsimple_callee() {
     let body = r#"function two(a, b) { arguments[0] = 1; b = 2; return [a, arguments[1], arguments.length].join(); }
 assert.sameValue(two(0, 0), "1,2,2");

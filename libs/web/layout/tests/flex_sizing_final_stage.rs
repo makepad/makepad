@@ -40,8 +40,8 @@ fn rect(tree: &PaintableTree, id: u32) -> Rect {
 
 fn image(id: u32, style: ComputedStyle) -> LayoutInputNode {
     let mut node = LayoutInputNode::element(id, "img", style, vec![]);
-    if let LayoutInputNode::Element { intrinsic_size, .. } = &mut node {
-        *intrinsic_size = Some(Size::new(30., 10.));
+    if let LayoutInputNode::Element { replaced, .. } = &mut node {
+        replaced.intrinsic_size = Some(Size::new(30., 10.));
     }
     node
 }

@@ -64,7 +64,7 @@ pub(crate) fn sniff_mime(content_type: Option<&str>, url: &Url) -> String {
     }
 }
 
-/// Discovers `<img>` elements inside an iframe document, starts fetching them,
+/// Discovers `<img>` elements and image buttons inside an iframe document, starts fetching them,
 /// and returns `true` when the iframe must wait for pending images before firing `load`.
 pub(crate) fn discover_frame_images(
     session: &mut crate::session::PageSession,
@@ -81,7 +81,7 @@ pub(crate) fn discover_frame_images(
         .descendants(doc)
         .filter_map(|n| {
             let e = session.host.page.dom.element_data(n)?;
-            if !e.is_html("img") {
+            if !e.is_html("img") && !crate::svg_embed::is_image_button(e) {
                 return None;
             }
             let src = e.attr("src")?.to_owned();
@@ -121,6 +121,58 @@ pub(crate) fn discover_frame_images(
     session.host.frames.pending_images.insert(iframe, (load_id, pending));
     session.after_turn(events);
     true
+}
+
+/// The pictures a frame document's inline CSS names also hold its `load` event: styles the
+/// frame before its first layout, which asks for them. Costs one scan of the frame's
+/// elements, and the style pass only when one of them writes a `url(`.
+pub(crate) fn hold_load_for_css_images(
+    session: &mut crate::session::PageSession,
+    iframe: NodeId,
+    doc: NodeId,
+    load_id: u64,
+    events: &mut Events,
+) {
+    let dom = &session.host.page.dom;
+    let names_url = dom.descendants(doc).any(|n| dom.element_data(n).is_some_and(|e| {
+        e.attr("style").is_some_and(|css| css.contains("url("))
+            || e.is_html("style") && dom.text_content(n).contains("url(")
+    }));
+    if !names_url { return; }
+    let size = session.host.frame_viewport_size(iframe);
+    let now = session.host.clock.now();
+    session.host.sync_frame_styles(iframe, size, now);
+    request_unpainted_images(&mut session.host, iframe, doc);
+    let page = &session.host.page;
+    let waiting: Vec<usize> = page.image_meta.iter()
+        .filter(|&(&i, &(of, _))| of == doc && matches!(page.pictures.states[i], crate::tree_build::ImageState::Pending))
+        .map(|(&i, _)| i)
+        .collect();
+    if waiting.is_empty() { return; }
+    let pending = session.host.frames.pending_images.entry(iframe).or_insert_with(|| (load_id, Default::default()));
+    pending.1.extend(waiting);
+    session.after_turn(events);
+}
+
+/// `list-style-image` and `cursor` pictures, which layout reads from no image layer.
+fn request_unpainted_images(host: &mut crate::js_host::WebHost, iframe: NodeId, doc: NodeId) {
+    let Some(frame) = host.frames.by_iframe.get(&iframe) else { return };
+    let raws: Vec<String> = frame.render.styles.elements.values()
+        .flat_map(|style| {
+            let cursor = style.inherited.ext.as_deref().and_then(|e| e.extra(makepad_web_css::PropId::Cursor));
+            [crate::tree_build::carousel::list_style_image(style), cursor]
+        })
+        .flatten()
+        .filter(|css| css.contains("url("))
+        .flat_map(|css| crate::tree_build::build_images::image_list_sources(css).into_iter().flatten().map(|s| s.url))
+        .collect();
+    let base = host.document_base(doc);
+    for raw in raws {
+        if raw.trim().is_empty() || host.page.pictures.background_urls.contains_key(&raw) { continue; }
+        let Ok(url) = Url::parse_with_base(&raw, &base) else { continue };
+        let index = host.request_css_image_in(doc, url, None);
+        host.page.pictures.background_urls.insert(raw, index);
+    }
 }
 
 /// Notifies iframes waiting on `image_idx` when that image finishes decoding or fails.

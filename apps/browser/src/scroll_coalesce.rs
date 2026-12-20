@@ -3,11 +3,13 @@
 //! A 120 Hz trackpad delivers several scroll events between two frames; each
 //! used to scroll, lay out and paint the page. [`WheelCoalescer`] sums them and
 //! hands the page one wheel a frame. Trackpad gestures and smooth mouse-wheel
-//! coasts defer `:hover` until scrolling settles. With smoothing disabled,
-//! discrete wheel input scrolls in one step.
+//! coasts defer `:hover` until scrolling settles. A wheel the site has to
+//! hear stays one event even with smooth scrolling enabled; one its passive
+//! listeners only observe glides, and they hear each notch once, whole.
 #![forbid(unsafe_code)]
 
-use makepad_web_renderer::SurfaceScrollPhase;
+use makepad_web_renderer::{wt, SurfaceScrollPhase};
+use wt::input::WheelCoalescing;
 
 /// The scrolling gathered since the last flush, at the pointer's latest place.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -19,16 +21,44 @@ pub(crate) struct PendingWheel {
 }
 
 /// What a flush hands the page, in this order: the gesture's start, the
-/// wheel, the gesture's end (`Some(true)` starts it, `Some(false)` ends it).
+/// wheel, the held pointer move, the gesture's end. The move goes ahead of the
+/// end, so the page settles hover once, where the pointer rests.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct CoalescedFlush {
     pub wheel: Option<PendingWheel>,
-    pub gesture_transition: Option<bool>,
+    /// The physical delta the page's wheel listeners hear with `wheel`, at its place: all of a
+    /// wheel scrolled in one go, the notches a glide's step takes in, nothing of a later step.
+    pub heard: Option<(f32, f32)>,
+    pub pointer: Option<(f32, f32)>,
+    pub gesture_transition: Option<GestureTransition>,
+}
+
+/// The scroll gesture edges a flush hands the page.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum GestureTransition {
+    Start,
+    End,
+    /// A gesture that began and ended since the last flush, holding a pointer move back:
+    /// it starts ahead of the wheel and ends after the move.
+    StartAndEnd,
+}
+
+impl GestureTransition {
+    pub(crate) fn starts(self) -> bool {
+        matches!(self, Self::Start | Self::StartAndEnd)
+    }
+
+    pub(crate) fn ends(self) -> bool {
+        matches!(self, Self::End | Self::StartAndEnd)
+    }
 }
 
 #[derive(Debug)]
 pub(crate) struct WheelCoalescer {
     pending: Option<PendingWheel>,
+    sent_this_frame: bool,
+    /// An unphased trackpad event can look just like a mouse notch.
+    last_mouse: bool,
     /// The trackpad says a gesture (or its coast) is under way.
     trackpad_gesture_active: bool,
     /// The gesture ended; the next flush ends it unless the coast takes over first.
@@ -36,24 +66,36 @@ pub(crate) struct WheelCoalescer {
     /// What the page was last told.
     runtime_gesture_active: bool,
     smooth_scroll: bool,
-    smooth_x: f32,
-    smooth_y: f32,
-    smooth_dx: f32,
-    smooth_dy: f32,
+    /// Gathered physical input. Only this delta can go to a listener.
+    notch: Option<PendingWheel>,
+    /// Unanimated remainder of previously accepted compositor wheels.
+    coast: Option<PendingWheel>,
+    coast_retargeted: bool,
     last_smooth_time: Option<f64>,
+    /// The latest pointer move not yet handed to the page.
+    held_pointer: Option<(f32, f32)>,
+    sent_pointer_this_frame: bool,
+    /// The mouse buttons held down over the page, one bit per DOM `button`.
+    buttons_down: [u64; 4],
 }
 
 impl Default for WheelCoalescer {
     fn default() -> Self {
         Self {
             pending: None,
+            sent_this_frame: false,
+            last_mouse: false,
             trackpad_gesture_active: false,
             pending_gesture_end: false,
             runtime_gesture_active: false,
             smooth_scroll: true,
-            smooth_x: 0.0, smooth_y: 0.0,
-            smooth_dx: 0.0, smooth_dy: 0.0,
+            notch: None,
+            coast: None,
+            coast_retargeted: false,
             last_smooth_time: None,
+            held_pointer: None,
+            sent_pointer_this_frame: false,
+            buttons_down: [0; 4],
         }
     }
 }
@@ -71,40 +113,146 @@ impl WheelCoalescer {
     }
 
     fn stop_coast(&mut self) {
-        self.smooth_dx = 0.0;
-        self.smooth_dy = 0.0;
+        // A press or a device change before vsync still delivers the
+        // physical wheel. Only the animation already in flight ends.
+        if self.pending.is_none() { self.pending = self.notch.take(); }
+        self.coast = None;
+        self.coast_retargeted = false;
         self.last_smooth_time = None;
     }
 
     fn coasting(&self) -> bool {
-        self.smooth_dx != 0.0 || self.smooth_dy != 0.0
+        self.coast.is_some() || self.notch.is_some()
     }
 
     pub(crate) fn update_smooth_pointer(&mut self, x: f32, y: f32) {
-        if self.coasting() {
-            (self.smooth_x, self.smooth_y) = (x, y);
+        for w in [&mut self.notch, &mut self.coast].into_iter().flatten() {
+            self.coast_retargeted |= (w.x, w.y) != (x, y);
+            (w.x, w.y) = (x, y);
         }
+    }
+
+    /// A different hit point, reversal at a possible limit, or change of
+    /// device must not absorb a wheel still awaiting its frame.
+    fn separates_wheel(&self, x: f32, y: f32, dx: f32, dy: f32, phase: SurfaceScrollPhase, is_mouse: bool, mode: WheelCoalescing) -> bool {
+        let phased = !is_mouse && phase != SurfaceScrollPhase::None;
+        if self.last_mouse != is_mouse || self.trackpad_gesture_active != phased {
+            return self.has_pending() || self.is_gesture_active();
+        }
+        (dx != 0. || dy != 0.) && self.notch.or(self.pending)
+            .is_some_and(|w| (w.x, w.y) != (x, y) || !mode.can_sum(wt::Point::new(w.dx, w.dy), wt::Point::new(dx, dy)))
+    }
+
+    pub(crate) fn before_wheel(&mut self, x: f32, y: f32, dx: f32, dy: f32, phase: SurfaceScrollPhase, is_mouse: bool, mode: WheelCoalescing) -> Option<CoalescedFlush> {
+        if !self.separates_wheel(x, y, dx, dy, phase, is_mouse, mode) { return None; }
+        // A change of direction or target during the same trackpad gesture
+        // delivers the previous movement without releasing deferred hover.
+        if self.trackpad_gesture_active && !is_mouse && phase != SurfaceScrollPhase::None {
+            self.take_pending()
+        } else {
+            self.cancel_all()
+        }
+    }
+
+    pub(crate) fn pending_notch(&self) -> Option<PendingWheel> {
+        self.notch
+    }
+
+    pub(crate) fn begin_frame(&mut self) {
+        self.sent_this_frame = false;
+        self.sent_pointer_this_frame = false;
+    }
+
+    /// An established cancelable target already owns this wheel. Give its
+    /// listener the rest of the frame to react. Gather any further deltas
+    /// for the next tick, preserving trackpad and coast transitions.
+    pub(crate) fn take_site_wheel(&mut self, owns: impl FnOnce(PendingWheel) -> bool) -> Option<CoalescedFlush> {
+        if self.sent_this_frame || self.trackpad_gesture_active || self.runtime_gesture_active
+            || self.pending_gesture_end || self.coast.is_some() {
+            return None;
+        }
+        let ((Some(wheel), None) | (None, Some(wheel))) = (self.notch, self.pending) else { return None };
+        if !owns(wheel) { return None; }
+        self.stop_coast();
+        self.take_pending()
+    }
+
+    /// A scroll gesture is under way: the trackpad's, a coast, or the page's not yet told it ended.
+    pub(crate) fn is_gesture_active(&self) -> bool {
+        self.trackpad_gesture_active || self.runtime_gesture_active || self.coasting()
+    }
+
+    /// Follows the mouse buttons pressed and released over the page: while one is held,
+    /// pointer moves are a drag.
+    pub(crate) fn track_buttons(&mut self, input: &wt::WebInputEvent) {
+        let (button, down) = match *input {
+            wt::WebInputEvent::MouseDown { button, .. } => (button, true),
+            wt::WebInputEvent::MouseUp { button, .. } => (button, false),
+            _ => return,
+        };
+        let (word, bit) = (usize::from(button / 64), 1u64 << (button % 64));
+        if down { self.buttons_down[word] |= bit } else { self.buttons_down[word] &= !bit }
+    }
+
+    /// Keeps only the latest pointer move; the coast follows it.
+    pub(crate) fn hold_pointer(&mut self, x: f32, y: f32) {
+        self.update_smooth_pointer(x, y);
+        self.held_pointer = Some((x, y));
+    }
+
+    #[cfg(test)]
+    pub(crate) fn has_held_pointer(&self) -> bool {
+        self.held_pointer.is_some()
+    }
+
+    /// Whether a held pointer move may go: no scroll gesture keeps it back, or a button is held
+    /// (a drag). One the gesture kept back goes with the flush that ends it.
+    pub(crate) fn pointer_due(&self) -> bool {
+        self.held_pointer.is_some() && (self.buttons_down != [0; 4] || !self.is_gesture_active())
+    }
+
+    /// Let a drag listener work before the next animation frame. A move
+    /// already delivered by that frame's flush uses the same slot.
+    pub(crate) fn take_drag(&mut self) -> Option<CoalescedFlush> {
+        if self.buttons_down == [0; 4] || self.sent_pointer_this_frame || self.has_pending() || self.is_gesture_active() {
+            return None;
+        }
+        self.release_pointer(false)
+    }
+
+    /// Hands over the held pointer move when it is due, or always when `force` is set by
+    /// non-scroll input: after the gathered wheel and ahead of the trackpad gesture's end.
+    pub(crate) fn release_pointer(&mut self, force: bool) -> Option<CoalescedFlush> {
+        if self.held_pointer.is_none() || (!force && !self.pointer_due()) {
+            return None;
+        }
+        if self.notch.is_some() { self.stop_coast(); }
+        // A gesture's end takes the move itself; otherwise it goes after the wheel.
+        let mut flush = self.cancel_gesture().unwrap_or(CoalescedFlush { wheel: None, heard: None, pointer: None, gesture_transition: None });
+        flush.pointer = flush.pointer.or(self.held_pointer.take());
+        self.sent_pointer_this_frame = true;
+        Some(flush)
+    }
+
+    pub(crate) fn clear_held_pointer(&mut self) {
+        self.held_pointer = None;
     }
 
     /// Takes one wheel event. Returns whether a flush is due at the next frame.
     pub(crate) fn push(&mut self, x: f32, y: f32, dx: f32, dy: f32, phase: SurfaceScrollPhase, is_mouse: bool) -> bool {
+        self.last_mouse = is_mouse;
         let dx = if dx.is_finite() { dx } else { 0.0 };
         let dy = if dy.is_finite() { dy } else { 0.0 };
         if !is_mouse && matches!(phase, SurfaceScrollPhase::Touched | SurfaceScrollPhase::Began) {
             self.stop_coast();
         }
-        if self.smooth_scroll && (is_mouse || phase == SurfaceScrollPhase::None) {
-            fn accumulate(rem: f32, delta: f32) -> f32 {
-                if rem * delta < 0.0 { delta } else { (rem + delta).clamp(f32::MIN, f32::MAX) }
-            }
-            self.smooth_dx = accumulate(self.smooth_dx, dx);
-            self.smooth_dy = accumulate(self.smooth_dy, dy);
-            self.update_smooth_pointer(x, y);
-        } else if dx != 0.0 || dy != 0.0 {
-            let wheel = self.pending.get_or_insert(PendingWheel { x, y, dx: 0.0, dy: 0.0 });
+        if dx != 0.0 || dy != 0.0 {
+            let smooth = self.smooth_scroll && (is_mouse || phase == SurfaceScrollPhase::None);
+            let gathered = if smooth { &mut self.notch } else { &mut self.pending };
+            let wheel = gathered.get_or_insert(PendingWheel { x, y, dx: 0.0, dy: 0.0 });
             (wheel.x, wheel.y) = (x, y);
-            wheel.dx += dx;
-            wheel.dy += dy;
+            wheel.dx = (wheel.dx + dx).clamp(f32::MIN, f32::MAX);
+            wheel.dy = (wheel.dy + dy).clamp(f32::MIN, f32::MAX);
         }
         if !is_mouse {
             match phase {
@@ -142,16 +290,40 @@ impl WheelCoalescer {
         self.take_flush_at(self.last_smooth_time.unwrap_or(0.0) + 1.0 / 60.0)
     }
 
-    pub(crate) fn take_flush_at(&mut self, now_secs: f64) -> Option<CoalescedFlush> {
+    #[cfg(test)]
+    fn take_flush_at(&mut self, now_secs: f64) -> Option<CoalescedFlush> {
+        self.take_flush_when(now_secs, false, |_| true)
+    }
+
+    fn remaining(&self) -> Option<PendingWheel> {
+        let Some(mut wheel) = self.notch else { return self.coast };
+        if let Some(prev) = self.coast {
+            let accumulate = |rem: f32, delta: f32| if rem * delta < 0.0 { delta } else { (rem + delta).clamp(f32::MIN, f32::MAX) };
+            wheel.dx = accumulate(prev.dx, wheel.dx);
+            wheel.dy = accumulate(prev.dy, wheel.dy);
+        }
+        Some(wheel)
+    }
+
+    /// Check once for the gathered input, before starting the coast or
+    /// sending a gesture edge. Site-bound wheels must not generate a
+    /// stream of synthetic events while the page answers the first one.
+    pub(crate) fn take_flush_when(&mut self, now_secs: f64, recheck: bool, may_coast: impl FnOnce(PendingWheel) -> bool) -> Option<CoalescedFlush> {
         // Keep OS wheel deltas and their pointer/gesture intact on a mixed-device frame.
-        if self.has_pending_os_event() || !self.coasting() {
-            return self.take_pending();
+        if self.has_pending_os_event() { return self.take_pending(); }
+        let Some(mut rem) = self.remaining() else { return self.take_pending() };
+        let notch = self.notch.take();
+        let moved = std::mem::take(&mut self.coast_retargeted);
+        if (notch.is_some() || moved || recheck) && !may_coast(rem) {
+            self.stop_coast();
+            let transition = self.gesture_transition(false);
+            return self.flush(notch, notch, transition);
         }
         let dt = match self.last_smooth_time {
             Some(prev) if now_secs.is_finite() => (now_secs - prev).clamp(1.0 / 240.0, 1.0 / 20.0),
             _ => 1.0 / 60.0,
         };
-        let alpha = (1.0 - (-dt / 0.055_f64).exp()) as f32;
+        let alpha = -(-dt / 0.055_f64).exp_m1() as f32;
         fn step(rem: &mut f32, alpha: f32) -> f32 {
             let step = *rem * alpha;
             if (*rem - step).abs() < 0.25 {
@@ -162,38 +334,45 @@ impl WheelCoalescer {
             }
         }
         let wheel = PendingWheel {
-            x: self.smooth_x, y: self.smooth_y,
-            dx: step(&mut self.smooth_dx, alpha), dy: step(&mut self.smooth_dy, alpha),
+            x: rem.x, y: rem.y,
+            dx: step(&mut rem.dx, alpha), dy: step(&mut rem.dy, alpha),
         };
+        self.coast = (rem.dx != 0. || rem.dy != 0.).then_some(rem);
         if !self.coasting() {
             self.last_smooth_time = None;
         } else if now_secs.is_finite() {
             self.last_smooth_time = Some(now_secs);
         }
         let transition = self.gesture_transition(self.coasting());
-        Self::flush(Some(wheel), transition)
+        self.flush(Some(wheel), notch, transition)
     }
 
-    fn gesture_transition(&mut self, coast_active: bool) -> Option<bool> {
-        if std::mem::take(&mut self.pending_gesture_end) {
-            self.trackpad_gesture_active = false;
-        }
+    fn gesture_transition(&mut self, coast_active: bool) -> Option<GestureTransition> {
+        let ended = std::mem::take(&mut self.pending_gesture_end) && std::mem::take(&mut self.trackpad_gesture_active);
         let active = self.trackpad_gesture_active || coast_active;
         let previous = std::mem::replace(&mut self.runtime_gesture_active, active);
-        (active != previous).then_some(active)
+        match (previous, active) {
+            (false, true) => Some(GestureTransition::Start),
+            (true, false) => Some(GestureTransition::End),
+            // Began and ended unseen: the page hears both around a move the gesture held, so
+            // the wheel defers hover to where the pointer rests. Without one it only scrolls.
+            (false, false) if ended && self.held_pointer.is_some() => Some(GestureTransition::StartAndEnd),
+            _ => None,
+        }
     }
 
     /// An intervening input can drain gathered OS events without advancing the animation clock.
     pub(crate) fn take_pending(&mut self) -> Option<CoalescedFlush> {
         // Only a coast step can start deferral. OS input may preserve an ongoing coast.
         let transition = self.gesture_transition(self.coasting() && self.runtime_gesture_active);
-        Self::flush(self.pending.take(), transition)
+        let wheel = self.pending.take();
+        self.flush(wheel, wheel, transition)
     }
 
     /// Deliver gathered OS wheel input and end trackpad ownership before a pointer
     /// move. A smooth wheel coast can keep deferring hover until its final frame.
     pub(crate) fn cancel_gesture(&mut self) -> Option<CoalescedFlush> {
-        (self.trackpad_gesture_active, self.pending_gesture_end) = (false, false);
+        self.pending_gesture_end = true;
         self.take_pending()
     }
 
@@ -202,18 +381,54 @@ impl WheelCoalescer {
         self.cancel_gesture()
     }
 
-    fn flush(wheel: Option<PendingWheel>, gesture_transition: Option<bool>) -> Option<CoalescedFlush> {
-        (wheel.is_some() || gesture_transition.is_some()).then_some(CoalescedFlush { wheel, gesture_transition })
+    /// The flush of `wheel`, with the physical input of `heard`, and `gesture_transition`; a
+    /// gesture's end takes the move it held.
+    fn flush(&mut self, wheel: Option<PendingWheel>, heard: Option<PendingWheel>, gesture_transition: Option<GestureTransition>) -> Option<CoalescedFlush> {
+        self.sent_this_frame |= wheel.is_some();
+        let heard = heard.map(|w| (w.dx, w.dy));
+        let pointer = if gesture_transition.is_some_and(GestureTransition::ends) { self.held_pointer.take() } else { None };
+        self.sent_pointer_this_frame |= pointer.is_some();
+        (wheel.is_some() || gesture_transition.is_some()).then_some(CoalescedFlush { wheel, heard, pointer, gesture_transition })
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use GestureTransition as G;
     use SurfaceScrollPhase as P;
+    use WheelCoalescing::*;
 
     fn trackpad(c: &mut WheelCoalescer, dy: f32, phase: SurfaceScrollPhase) -> bool {
         c.push(10.0, 20.0 + dy, 0.0, dy, phase, false)
+    }
+
+    #[test]
+    fn site_wheel_can_lead_a_frame_without_bypassing_coalescing() {
+        for smooth in [true, false] {
+            let mut c = WheelCoalescer::default();
+            c.set_smooth_scroll(smooth);
+            c.push(1., 2., 0., 3., P::None, true);
+            assert!(c.take_site_wheel(|_| false).is_none());
+            let first = c.take_site_wheel(|w| (w.x, w.y) == (1., 2.)).unwrap();
+            assert_eq!(first.wheel.unwrap().dy, 3.);
+            assert_eq!(first.gesture_transition, None);
+            assert!(!c.has_pending());
+            for dy in [4., 5.] {
+                c.push(1., 2., 0., dy, P::None, true);
+                assert!(c.take_site_wheel(|_| true).is_none());
+            }
+            c.begin_frame();
+            assert_eq!(c.take_flush_when(1., true, |_| false).unwrap().wheel.unwrap().dy, 9.);
+            c.push(1., 2., 0., 6., P::None, true);
+            assert!(c.take_site_wheel(|_| true).is_none());
+            c.begin_frame();
+            assert_eq!(c.take_site_wheel(|_| true).unwrap().wheel.unwrap().dy, 6.);
+            c.begin_frame();
+            trackpad(&mut c, 2., P::Began);
+            assert!(c.take_site_wheel(|_| true).is_none());
+            assert_eq!(c.take_flush().unwrap().gesture_transition, Some(G::Start));
+        }
     }
 
     #[test]
@@ -222,34 +437,60 @@ mod tests {
         assert!(trackpad(&mut c, 3.0, P::Began) && trackpad(&mut c, 4.0, P::Changed) && trackpad(&mut c, 5.0, P::Changed));
         let flush = c.take_flush().expect("a flush");
         assert_eq!(flush.wheel, Some(PendingWheel { x: 10.0, y: 25.0, dx: 0.0, dy: 12.0 }), "one summed wheel at the latest place");
-        assert_eq!(flush.gesture_transition, Some(true), "the page hears the gesture start");
+        assert_eq!(flush.gesture_transition, Some(G::Start), "the page hears the gesture start");
         assert!(!c.has_pending() && c.take_flush().is_none(), "nothing more until the next event");
         trackpad(&mut c, 2.0, P::Changed);
         assert_eq!(c.take_flush().map(|f| f.gesture_transition), Some(None), "the gesture starts once");
+    }
+
+    /// A trackpad gesture opens with a still `Began`: it asks for a frame (the display link runs
+    /// again before the first move) and starts the gesture there, so the first move scrolls on
+    /// the very next frame.
+    #[test]
+    fn still_began_starts_the_gesture_a_frame_ahead_of_its_first_move() {
+        let mut c = WheelCoalescer::default();
+        assert!(trackpad(&mut c, 0.0, P::Began), "a still Began asks for the next frame");
+        let start = c.take_flush().expect("the start frame");
+        assert_eq!((start.wheel, start.gesture_transition), (None, Some(G::Start)), "it starts the gesture, with no scroll");
+        assert!(!c.has_pending(), "no frames while the finger rests");
+        assert!(trackpad(&mut c, 6.0, P::Changed), "the first move asks for the next frame");
+        let first = c.take_flush().expect("the first move's frame");
+        assert_eq!((first.wheel.map(|w| w.dy), first.gesture_transition), (Some(6.0), None), "that frame scrolls it");
     }
 
     #[test]
     fn ended_then_momentum_does_not_flush_premature_gesture_end() {
         let mut c = WheelCoalescer::default();
         trackpad(&mut c, 4.0, P::Changed);
-        assert_eq!(c.take_flush().and_then(|f| f.gesture_transition), Some(true));
+        assert_eq!(c.take_flush().and_then(|f| f.gesture_transition), Some(G::Start));
         trackpad(&mut c, 1.0, P::Ended);
         trackpad(&mut c, 6.0, P::Momentum);
         let flush = c.take_flush().expect("the coast scrolls");
         assert_eq!((flush.wheel.map(|w| w.dy), flush.gesture_transition), (Some(7.0), None), "the coast continues the gesture");
         trackpad(&mut c, 0.0, P::MomentumEnded);
         assert!(c.has_pending(), "the coast's end is due");
-        assert_eq!(c.take_flush(), Some(CoalescedFlush { wheel: None, gesture_transition: Some(false) }));
+        assert_eq!(c.take_flush(), Some(CoalescedFlush { wheel: None, heard: None, pointer: None, gesture_transition: Some(G::End) }));
         // A finger catching a coast ends it too, and a touch outside a gesture is nothing.
         trackpad(&mut c, 3.0, P::Momentum);
         c.take_flush();
         assert!(c.push(10.0, 20.0, 0.0, 0.0, P::Touched, false));
-        assert_eq!(c.take_flush(), Some(CoalescedFlush { wheel: None, gesture_transition: Some(false) }));
+        assert_eq!(c.take_flush(), Some(CoalescedFlush { wheel: None, heard: None, pointer: None, gesture_transition: Some(G::End) }));
         assert!(!c.push(10.0, 20.0, 0.0, 0.0, P::Touched, false) && !c.has_pending());
         // A gesture that begins and ends within one frame only scrolls.
         trackpad(&mut c, 2.0, P::Began);
         trackpad(&mut c, 0.0, P::Ended);
         assert_eq!(c.take_flush().map(|f| f.gesture_transition), Some(None));
+        // With a move it held, the page hears both edges: the wheel defers hover to the move.
+        for release in [false, true] {
+            trackpad(&mut c, 2.0, P::Began);
+            c.hold_pointer(5.0, 6.0);
+            trackpad(&mut c, 0.0, P::Ended);
+            let flush = if release { c.release_pointer(true) } else { c.take_flush() };
+            let flush = flush.expect("the scroll and the move");
+            assert_eq!((flush.wheel.map(|w| w.dy), flush.pointer, flush.gesture_transition),
+                (Some(2.0), Some((5.0, 6.0)), Some(G::StartAndEnd)), "released by other input: {release}");
+            assert!(!c.is_gesture_active() && !c.has_pending() && !c.has_held_pointer());
+        }
     }
 
     #[test]
@@ -258,10 +499,99 @@ mod tests {
         c.set_smooth_scroll(false);
         assert!(c.push(5.0, 5.0, 0.0, 40.0, P::None, true));
         assert!(c.push(6.0, 6.0, 0.0, 40.0, P::Changed, true), "a phase on a mouse wheel opens no gesture");
-        assert_eq!(c.take_flush(), Some(CoalescedFlush { wheel: Some(PendingWheel { x: 6.0, y: 6.0, dx: 0.0, dy: 80.0 }), gesture_transition: None }));
+        assert_eq!(c.take_flush(), Some(CoalescedFlush {
+            wheel: Some(PendingWheel { x: 6.0, y: 6.0, dx: 0.0, dy: 80.0 }), heard: Some((0.0, 80.0)), pointer: None, gesture_transition: None,
+        }));
         assert!(!c.has_pending());
         c.push(6.0, 6.0, 0.0, 40.0, P::None, false);
         assert_eq!(c.take_flush().map(|f| f.gesture_transition), Some(None), "no phase is no gesture");
+    }
+
+    #[test]
+    fn phased_wheels_split_on_device_changes_without_losing_unsmoothed_input() {
+        let mut c = WheelCoalescer::default();
+        c.set_smooth_scroll(false);
+        c.push(20., 30., 0., 4., P::None, true);
+        let first = c.before_wheel(20., 30., 0., 5., P::Began, false, Axes).unwrap();
+        assert_eq!((first.wheel.unwrap().dy, first.gesture_transition), (4., None));
+        c.push(20., 30., 0., 5., P::Began, false);
+        assert!(c.before_wheel(20., 30., 0., 6., P::Changed, false, Axes).is_none());
+        c.push(20., 30., 0., 6., P::Changed, false);
+        let first = c.before_wheel(20., 30., 0., -3., P::Changed, false, Axes).unwrap();
+        assert_eq!((first.wheel.unwrap().dy, first.gesture_transition), (11., Some(G::Start)));
+        c.push(20., 30., 0., -3., P::Changed, false);
+        let last = c.before_wheel(20., 30., 0., -5., P::None, true, Axes).unwrap();
+        assert_eq!((last.wheel.unwrap().dy, last.gesture_transition), (-3., Some(G::End)));
+        assert!(!c.is_gesture_active() && !c.has_pending());
+    }
+
+    #[test]
+    fn turning_through_a_rotated_scrollport_keeps_each_leg_at_an_edge() {
+        for mode in [Axes, Parallel] {
+            let mut c = WheelCoalescer::default();
+            c.push(20., 30., 5., 0., P::Began, false);
+            assert!(c.before_wheel(20., 30., 5., 0., P::Changed, false, mode).is_none());
+            c.push(20., 30., 5., 0., P::Changed, false);
+            let first = c.before_wheel(20., 30., 0., 10., P::Changed, false, mode);
+            c.push(20., 30., 0., 10., P::Changed, false);
+            let last = c.take_flush().unwrap().wheel.unwrap();
+            if mode == Parallel {
+                let w = first.unwrap().wheel.unwrap();
+                assert_eq!((w.dx, w.dy, last.dx, last.dy), (10., 0., 0., 10.));
+            } else {
+                assert!(first.is_none());
+                assert_eq!((last.dx, last.dy), (10., 10.));
+            }
+        }
+    }
+
+    #[test]
+    fn projected_handoffs_keep_even_identical_wheel_steps() {
+        for (mouse, phase) in [(true, P::None), (false, P::Changed)] {
+            let mut c = WheelCoalescer::default();
+            c.push(20., 30., 0., 10., phase, mouse);
+            let first = c.before_wheel(20., 30., 0., 10., phase, mouse, Separate).unwrap();
+            assert_eq!(first.wheel.unwrap().dy, 10.);
+            c.push(20., 30., 0., 10., phase, mouse);
+            assert_eq!(c.cancel_all().unwrap().wheel.unwrap().dy, 10.);
+        }
+    }
+
+    #[test]
+    fn site_bound_notches_flush_once_on_the_first_frame() {
+        let mut c = WheelCoalescer::default();
+        for _ in 0..16 { c.push(10., 20., 0.25, 2., P::None, true); }
+        let wheel = PendingWheel { x: 10., y: 20., dx: 4., dy: 32. };
+        let first = c.take_flush_when(1., false, |w| { assert_eq!(w, wheel); false });
+        assert_eq!(first, Some(CoalescedFlush { wheel: Some(wheel), heard: Some((4., 32.)), pointer: None, gesture_transition: None }));
+        assert!(!c.has_pending() && !c.is_gesture_active());
+
+        c.push(10., 20., 0., 32., P::None, true);
+        let a = c.take_flush_when(2., false, |_| true).unwrap();
+        assert_eq!(a.gesture_transition, Some(G::Start));
+        let b = c.take_flush_when(2.01, false, |_| panic!("no new input")).unwrap();
+        c.hold_pointer(30., 40.);
+        let last = c.take_flush_when(2.02, false, |w| { assert_eq!((w.x, w.y), (30., 40.)); false }).unwrap();
+        assert_eq!((last.gesture_transition, last.pointer), (Some(G::End), Some((30., 40.))));
+        assert!(a.wheel.unwrap().dy > 0. && b.wheel.unwrap().dy > 0.);
+        assert!(last.wheel.is_none() && !c.has_pending(), "an old coast never sends a synthetic wheel to another listener");
+        c.push(10., 20., 4., 32., P::None, true);
+        assert_eq!(c.cancel_all().unwrap().wheel, Some(wheel), "a press before vsync preserves the physical wheel");
+        c.push(10., 20., 4., 32., P::None, true);
+        c.hold_pointer(10., 20.);
+        let before_press = c.release_pointer(true).unwrap();
+        assert_eq!((before_press.wheel, before_press.pointer), (Some(wheel), Some((10., 20.))));
+        c.push(10., 20., 0., 32., P::None, true);
+        c.take_flush();
+        c.push(30., 40., 0., 8., P::None, true);
+        assert!(c.separates_wheel(30., 40., 0., -1., P::None, true, Axes));
+        assert!(c.separates_wheel(10., 20., 0., 1., P::None, true, Axes));
+        let last = c.take_flush_when(3., false, |_| false).unwrap();
+        assert_eq!(last.wheel.unwrap().dy, 8., "the new listener only hears its own input");
+        c.push(30., 40., 0., 80., P::None, true);
+        c.take_flush();
+        let last = c.take_flush_when(4., true, |_| false).unwrap();
+        assert_eq!((last.gesture_transition, last.wheel), (Some(G::End), None), "a listener moved under the pointer");
     }
 
     #[test]
@@ -270,7 +600,7 @@ mod tests {
         assert!(c.smooth_scroll());
         c.push(1., 2., 12., 40., P::None, false);
         let flush = c.take_flush().unwrap();
-        assert_eq!(flush.gesture_transition, Some(true), "defer hover before the first wheel");
+        assert_eq!(flush.gesture_transition, Some(G::Start), "defer hover before the first wheel");
         let first = flush.wheel.unwrap();
         assert!(first.dy > 0. && first.dy < 40.);
         c.push(3., 4., 8., 40., P::Changed, true);
@@ -286,7 +616,7 @@ mod tests {
         for _ in 0..120 {
             let Some(flush) = c.take_flush() else { break };
             let w = flush.wheel.unwrap();
-            assert_eq!(flush.gesture_transition, (!c.coasting()).then_some(false),
+            assert_eq!(flush.gesture_transition, (!c.coasting()).then_some(G::End),
                 "end deferral with the last wheel");
             assert_eq!((w.x, w.y), (15., 25.));
             total.0 += f64::from(w.dx);
@@ -299,6 +629,26 @@ mod tests {
         assert_eq!(tiny.wheel.unwrap().dy, 0.1);
         assert_eq!(tiny.gesture_transition, None, "a single-step coast needs no deferral");
         assert!(!c.has_pending());
+    }
+
+    #[test]
+    fn a_glide_is_heard_once_per_notch_and_a_whole_wheel_as_itself() {
+        let mut c = WheelCoalescer::default();
+        c.push(1., 2., 0., 30., P::None, true);
+        c.push(1., 2., 0., 10., P::None, true);
+        let first = c.take_flush().unwrap();
+        assert_eq!(first.heard, Some((0., 40.)), "the frame's notch, whole");
+        assert!(first.wheel.unwrap().dy < 40.);
+        let step = c.take_flush().unwrap();
+        assert!(step.wheel.is_some() && step.heard.is_none(), "a later step is not heard again");
+        c.push(1., 2., 0., 20., P::None, true);
+        assert_eq!(c.take_flush().unwrap().heard, Some((0., 20.)), "a notch joining the glide is heard alone");
+        c.push(1., 2., 0., 8., P::None, true);
+        let site = c.take_flush_when(10., false, |_| false).unwrap();
+        assert_eq!((site.wheel.map(|w| w.dy), site.heard), (Some(8.), Some((0., 8.))), "the site places it whole");
+        trackpad(&mut c, 5., P::Changed);
+        let pad = c.take_flush().unwrap();
+        assert_eq!((pad.wheel.map(|w| w.dy), pad.heard), (Some(5.), Some((0., 5.))));
     }
 
     #[test]
@@ -326,7 +676,7 @@ mod tests {
             trackpad(&mut c, raw, phase);
             let flush = c.take_flush().unwrap();
             assert_eq!(flush.wheel.map(|w| w.dy), (raw != 0.).then_some(raw));
-            assert_eq!(flush.gesture_transition, (phase == P::Touched).then_some(false),
+            assert_eq!(flush.gesture_transition, (phase == P::Touched).then_some(G::End),
                 "a touch ends the coast and a new trackpad gesture keeps hover deferred");
             assert!(!c.has_pending());
             c.cancel_all();
@@ -336,17 +686,29 @@ mod tests {
         trackpad(&mut c, 4., P::Changed);
         let cancelled = c.cancel_all().unwrap();
         assert_eq!(cancelled.wheel.unwrap().dy, 4.);
-        assert_eq!(cancelled.gesture_transition, Some(false));
+        assert_eq!(cancelled.gesture_transition, Some(G::End));
         assert!(!c.has_pending());
         c.push(0., 0., 0., 100., P::None, true);
-        assert_eq!(c.take_flush().unwrap().gesture_transition, Some(true));
+        assert_eq!(c.take_flush().unwrap().gesture_transition, Some(G::Start));
+        c.hold_pointer(2., 3.);
         c.set_smooth_scroll(false);
-        assert!(c.has_pending_os_event() && c.has_pending());
-        assert_eq!(c.take_flush(), Some(CoalescedFlush { wheel: None, gesture_transition: Some(false) }));
+        assert!(c.has_pending_os_event() && c.has_pending() && !c.pointer_due());
+        assert_eq!(c.take_flush(), Some(CoalescedFlush { wheel: None, heard: None, pointer: Some((2., 3.)), gesture_transition: Some(G::End) }));
         assert!(!c.has_pending());
         c.push(0., 0., 0., 80., P::None, true);
         assert_eq!(c.take_flush().unwrap().wheel.unwrap().dy, 80.);
         assert!(!c.has_pending());
+    }
+
+    #[test]
+    fn coasting_distance_tracks_elapsed_time_at_120_hz() {
+        let distance = |hz: u32| {
+            let mut c = WheelCoalescer::default();
+            c.push(0., 0., 0., 300., P::None, true);
+            c.take_flush_at(0.);
+            (1..=hz / 10).map(|i| c.take_flush_at(i as f64 / hz as f64).unwrap().wheel.unwrap().dy).sum::<f32>()
+        };
+        assert!((distance(120) - distance(60)).abs() < 0.001);
     }
 
     #[test]
@@ -356,7 +718,7 @@ mod tests {
         for (now, dt) in [(50., 1./60.), (50.001, 1./240.), (51., 1./20.),
                           (51.+1./120., 1./120.), (f64::NAN, 1./60.)] {
             if !c.has_pending() { c.push(0., 0., 0., 100., P::None, true); }
-            let remaining = c.smooth_dy;
+            let remaining = c.remaining().unwrap().dy;
             let w = c.take_flush_at(now).unwrap().wheel.unwrap();
             assert!((w.dy - remaining * fraction(dt)).abs() < 0.00001);
         }
@@ -369,11 +731,70 @@ mod tests {
     fn non_wheel_input_flushes_pending_scroll_first() {
         let mut c = WheelCoalescer::default();
         trackpad(&mut c, 4.0, P::Changed);
-        assert_eq!(c.take_flush().and_then(|f| f.gesture_transition), Some(true));
+        assert_eq!(c.take_flush().and_then(|f| f.gesture_transition), Some(G::Start));
         trackpad(&mut c, 9.0, P::Changed);
         let flush = c.cancel_gesture().expect("the scroll so far and the gesture's end");
         assert_eq!(flush.wheel.map(|w| w.dy), Some(9.0));
-        assert_eq!(flush.gesture_transition, Some(false));
+        assert_eq!(flush.gesture_transition, Some(G::End));
         assert!(!c.has_pending() && c.cancel_gesture().is_none(), "nothing left");
+    }
+
+    #[test]
+    fn pointer_move_waits_for_the_end_of_a_scroll_gesture() {
+        let mut c = WheelCoalescer::default();
+        trackpad(&mut c, 4.0, P::Changed);
+        c.take_flush();
+        c.hold_pointer(1.0, 2.0);
+        c.hold_pointer(3.0, 4.0);
+        assert!(c.is_gesture_active() && !c.pointer_due());
+        assert_eq!(c.release_pointer(false), None, "held during the gesture");
+        trackpad(&mut c, 2.0, P::Changed);
+        assert_eq!(c.take_flush().map(|f| f.pointer), Some(None), "the gesture goes on without it");
+        trackpad(&mut c, 0.0, P::Ended);
+        assert_eq!(c.release_pointer(false), None, "the page has not heard the end yet");
+        let end = CoalescedFlush { wheel: None, heard: None, pointer: Some((3.0, 4.0)), gesture_transition: Some(G::End) };
+        assert_eq!(c.take_flush(), Some(end), "only the latest move, ahead of the end");
+        assert_eq!(c.release_pointer(true), None, "sent once");
+    }
+
+    #[test]
+    fn pointer_move_is_held_during_a_coast_and_free_without_a_gesture() {
+        let mut c = WheelCoalescer::default();
+        c.hold_pointer(5.0, 6.0);
+        let free = CoalescedFlush { wheel: None, heard: None, pointer: Some((5.0, 6.0)), gesture_transition: None };
+        assert_eq!(c.release_pointer(false), Some(free), "no gesture, no wait");
+        c.push(0., 0., 0., 100., P::None, true);
+        c.take_flush();
+        c.hold_pointer(7.0, 8.0);
+        assert!(c.is_gesture_active() && c.release_pointer(false).is_none());
+        let mut last = None;
+        while let Some(flush) = c.take_flush() {
+            last = Some(flush);
+        }
+        assert!(!c.is_gesture_active() && !c.pointer_due());
+        assert_eq!(last.map(|f| (f.pointer, f.gesture_transition)), Some((Some((7.0, 8.0)), Some(G::End))),
+            "the coast's last step carries the move ahead of its end");
+    }
+
+    #[test]
+    fn held_buttons_and_other_input_release_the_pointer_move() {
+        let press = |button, down| if down {
+            wt::WebInputEvent::MouseDown { x: 0., y: 0., button, clicks: 1 }
+        } else {
+            wt::WebInputEvent::MouseUp { x: 0., y: 0., button }
+        };
+        let mut c = WheelCoalescer::default();
+        trackpad(&mut c, 4.0, P::Changed);
+        c.take_flush();
+        c.track_buttons(&press(0, true));
+        c.track_buttons(&press(2, true));
+        c.track_buttons(&press(0, false));
+        c.hold_pointer(1.0, 2.0);
+        assert!(c.is_gesture_active() && c.pointer_due(), "a drag on the button still held is never delayed");
+        c.track_buttons(&press(2, false));
+        assert!(!c.pointer_due(), "with every button up the move waits");
+        let flush = c.release_pointer(true).expect("other input does not wait");
+        assert_eq!((flush.pointer, flush.gesture_transition), (Some((1.0, 2.0)), Some(G::End)), "the move goes ahead of the end");
+        assert!(!c.is_gesture_active() && c.release_pointer(true).is_none());
     }
 }

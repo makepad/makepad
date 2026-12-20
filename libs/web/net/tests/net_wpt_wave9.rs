@@ -9,6 +9,8 @@
 //! - WHATWG URL §3.5 / UTS #46 IDNA rejection of non-canonical Punycode labels and
 //!   WHATWG URL §4.3 `file slash state` drive-letter inheritance vs non-empty base host.
 //! - W3C Secure Contexts §3.2 `is_potentially_trustworthy` for `wss:` & loopback `ws:`.
+//! - WHATWG Fetch URL credentials: subresources (`fetch/security/embedded-credentials`) and
+//!   CORS redirects (`fetch/security/redirect-to-url-with-credentials`).
 //! - RFC 7578 / RFC 6266 `FormData` `Content-Disposition` valueless parameters before
 //!   `name`/`filename`.
 
@@ -148,6 +150,7 @@ fn w9_fetch_client_blocks_bad_ports_initial_and_redirect_before_transport() {
     // Redirect hop from allowed port to bad port is blocked before hitting the bad port.
     let redirect = RawHttpResponse {
         status: 302,
+        status_text: None,
         headers: headers(&[("Location", "http://evil.example:25/smtp")]),
         body: vec![],
     };
@@ -226,6 +229,7 @@ fn w9_cors_preflight_referrer_policy_and_expose_headers_token_filtering() {
     for &(policy, target, expected_referer) in cases {
         let preflight_res = RawHttpResponse {
             status: 204,
+            status_text: None,
             headers: headers(&[
                 ("Access-Control-Allow-Origin", "https://app.example"),
                 ("Access-Control-Allow-Methods", "PUT"),
@@ -235,9 +239,10 @@ fn w9_cors_preflight_referrer_policy_and_expose_headers_token_filtering() {
         };
         let actual_res = RawHttpResponse {
             status: 200,
+            status_text: None,
             headers: headers(&[
                 ("Access-Control-Allow-Origin", "https://app.example"),
-                ("Access-Control-Expose-Headers", "X-Good, \"X-Quoted\", bad name, , X-Also-Good"),
+                ("Access-Control-Expose-Headers", "X-Good, , X-Also-Good"),
                 ("X-Good", "yes"),
                 ("X-Quoted", "no"),
                 ("X-Also-Good", "ok"),
@@ -256,6 +261,7 @@ fn w9_cors_preflight_referrer_policy_and_expose_headers_token_filtering() {
             referrer: Some(doc_url.clone()),
             referrer_policy: policy,
             user_activated: false,
+            ..Default::default()
         };
         let res = client.fetch_with_meta(req, meta).unwrap();
         let reqs = sent.lock().unwrap();
@@ -271,7 +277,7 @@ fn w9_cors_preflight_referrer_policy_and_expose_headers_token_filtering() {
             "preflight Referer mismatch for {policy:?} -> {target}"
         );
 
-        // Fetch §4.4 step 4.6: valid header-name tokens are exposed; invalid items are skipped.
+        // Fetch §4.4 step 4.6: empty elements between valid names are ignored.
         assert_eq!(res.header("x-good"), Some("yes"));
         assert_eq!(res.header("x-also-good"), Some("ok"));
         assert_eq!(res.header("x-quoted"), None);
@@ -279,9 +285,26 @@ fn w9_cors_preflight_referrer_policy_and_expose_headers_token_filtering() {
         assert_eq!(res.header("set-cookie"), None);
     }
 
+    for invalid in ["bad name", "\"X-Quoted\"", "X-Bad\x0b"] {
+        let mut malformed = RawHttpResponse::new(200, []);
+        malformed.headers = headers(&[
+            ("Access-Control-Allow-Origin", "*"),
+            ("Access-Control-Expose-Headers", "X-Good, *"),
+            ("Access-Control-Expose-Headers", invalid),
+            ("X-Good", "hidden"),
+            ("Content-Language", "en"),
+        ]);
+        let (transport, _, _) = RecordingTransport::new(vec![malformed]);
+        let mut client = FetchClient::new(transport);
+        let res = client.fetch(FetchRequest::cors(target_https.clone(), doc_url.origin())).unwrap();
+        assert_eq!(res.header("x-good"), None);
+        assert_eq!(res.header("content-language"), Some("en"));
+    }
+
     // Wildcard `*` stays exposed as a valid token (except with credentials: include).
     let actual_star = RawHttpResponse {
         status: 200,
+        status_text: None,
         headers: headers(&[
             ("Access-Control-Allow-Origin", "*"),
             ("Access-Control-Expose-Headers", "*"),
@@ -337,8 +360,8 @@ fn w9_blob_url_response_includes_exact_content_length_and_type() {
 
 #[test]
 fn w9_url_idna_non_canonical_punycode_and_file_drive_inheritance() {
-    // Non-canonical Punycode labels whose decoded Unicode changes under UTS #46 mapping
-    // MUST be rejected (e.g., uppercase Ä = xn--7ba, À = xn--3ba, soft hyphen = xn--a-vca,
+    // In a domain that needs UTS #46 processing (here: one with a non-ASCII label),
+    // Punycode labels whose decoded Unicode changes under the mapping are rejected (e.g., uppercase Ä = xn--7ba, À = xn--3ba, soft hyphen = xn--a-vca,
     // ideographic dot U+3002 = xn--a-93t, fullwidth 'A' U+FF21 = xn--a-5o0i,
     // halfwidth ideographic stop U+FF61 = xn--a-ts0i).
     for bad in [
@@ -351,9 +374,12 @@ fn w9_url_idna_non_canonical_punycode_and_file_drive_inheritance() {
         "https://xn--a-5o0i.example/",     // decodes to "a\u{ff21}" (fullwidth 'A' -> 'a')
         "https://xn--a-ts0i.example/",     // decodes to "a\u{ff61}" (halfwidth ideographic stop -> '.')
     ] {
+        // An all-ASCII domain is only lowercased.
+        assert_eq!(Url::parse(bad).unwrap().as_str(), bad);
+        let processed = bad.replace(".example", ".\u{e4}");
         assert!(
-            Url::parse(bad).is_err(),
-            "non-canonical punycode URL {bad} must fail to parse"
+            Url::parse(&processed).is_err(),
+            "non-canonical punycode URL {processed} must fail to parse"
         );
     }
 
@@ -369,11 +395,11 @@ fn w9_url_idna_non_canonical_punycode_and_file_drive_inheritance() {
     }
 
     // WHATWG URL §4.3 `file slash state`:
-    // `file:/x` against `file://host/C:/a/b` MUST clear host and NOT inherit `C:`.
+    // `file:/x` against `file://host/C:/a/b` keeps the host and inherits `C:`.
     let base_with_host = url("file://host/C:/a/b");
     assert_eq!(
         Url::parse_with_base("file:/x", &base_with_host).unwrap().as_str(),
-        "file:///x"
+        "file://host/C:/x"
     );
     // Relative `/x` against `file://host/C:/a/b` keeps host AND inherits `C:`.
     assert_eq!(
@@ -457,4 +483,47 @@ fn w9_secure_contexts_ws_and_form_data_valueless_disposition_params() {
             bytes: b"file-bytes".to_vec(),
         }
     );
+}
+
+#[test]
+fn w9_url_credentials_in_subresources_and_cors_redirects() {
+    let ok = || {
+        let mut res = RawHttpResponse::new(200, b"ok".to_vec());
+        res.headers = headers(&[("Access-Control-Allow-Origin", "*")]);
+        res
+    };
+    let load = |target: &str, page: Option<&str>, mode, destination| {
+        let (transport, calls, _) = RecordingTransport::new(vec![ok()]);
+        let mut req = FetchRequest::no_cors(url(target), url("http://app.example/").origin());
+        req.mode = mode;
+        let result = FetchClient::new(transport).fetch_with_meta(
+            req,
+            FetchMetadata { destination, referrer: page.map(url), ..Default::default() },
+        );
+        assert_eq!(result.is_ok(), calls.load(Ordering::SeqCst) == 1, "a blocked load never reaches the network");
+        result.is_ok()
+    };
+    let image = |target: &str, page: &str| load(target, Some(page), RequestMode::NoCors, RequestDestination::Image);
+    assert!(!image("http://user:pass@app.example/a.png", "http://app.example/"));
+    assert!(!image("http://user@other.example/a.png", "http://app.example/"));
+    assert!(image("http://user:pass@app.example/a.png", "http://user:pass@app.example/"));
+    // A popup navigates like a frame does.
+    assert!(load("http://user:pass@app.example/", Some("http://app.example/"), RequestMode::Navigate, RequestDestination::Iframe));
+    assert!(load("http://user:pass@app.example/a.png", None, RequestMode::NoCors, RequestDestination::Image));
+
+    let redirected = |start: &str, location: &str| {
+        let mut redirect = ok();
+        redirect.status = 302;
+        redirect.headers.push(("Location".into(), location.into()));
+        let (transport, ..) = RecordingTransport::new(vec![redirect, ok()]);
+        FetchClient::new(transport).fetch(FetchRequest::cors(url(start), url("http://app.example/").origin()))
+    };
+    assert!(redirected("http://app.example/a", "http://user:pass@app.example/b").is_ok());
+    for (start, location) in [
+        ("http://app.example/a", "http://user:pass@api.example/b"),
+        ("http://api.example/a", "http://user:pass@api.example/b"),
+        ("http://api.example/a", "http://user:pass@app.example/b"),
+    ] {
+        assert!(matches!(redirected(start, location), Err(NetError::Cors)), "{start} to {location}");
+    }
 }

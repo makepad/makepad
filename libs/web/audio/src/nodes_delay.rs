@@ -2,9 +2,8 @@
 //! the channel count its delayed input had, with the split read/write a cycle-breaking delay uses.
 
 use crate::buffer::AudioBus;
-use crate::param::{AudioParamState, AutomationRate};
+use crate::param::{AudioParamState, AutomationRate, CurveSink};
 use crate::{AudioError, MAX_CHANNELS, MAX_DELAY_TIME_SECS, RENDER_QUANTUM_FRAMES as Q};
-use std::sync::Arc;
 
 /// W3C `DelayNode` DSP state.
 #[derive(Clone, Debug)]
@@ -76,29 +75,32 @@ impl DelayNodeState {
         start_frame: u64,
         sample_rate: f32,
         input: &AudioBus,
-        delay_mod: Option<&[f32; Q]>,
+        delay_mod: Option<&[f32]>,
         out: &mut AudioBus,
-        retire_curve: &mut impl FnMut(Arc<[f32]>),
+        retire_curve: &mut impl CurveSink,
     ) {
-        let delays = self.delays(start_frame, sample_rate, delay_mod, 0.0, retire_curve);
+        let n = out.frames();
+        let delays = self.delays(start_frame, sample_rate, delay_mod, 0.0, n, retire_curve);
         let base = self.written;
         let pos = self.write_pos;
         self.write(input);
-        self.read(base, pos, &delays, out);
+        self.read(base, pos, &delays[..n], out);
     }
 
-    /// Cycle-breaking Phase 1: emit 128 delayed samples strictly from prior quanta
-    /// (`delayTime` clamped to `>= 128 / sample_rate`).
+    /// Cycle-breaking Phase 1: emit a block of delayed samples strictly from prior quanta
+    /// (`delayTime` clamped to at least one render quantum of `quantum` frames).
     pub fn read_cycle_output(
         &mut self,
         start_frame: u64,
         sample_rate: f32,
-        delay_mod: Option<&[f32; Q]>,
+        delay_mod: Option<&[f32]>,
+        quantum: usize,
         out: &mut AudioBus,
-        retire_curve: &mut impl FnMut(Arc<[f32]>),
+        retire_curve: &mut impl CurveSink,
     ) {
-        let delays = self.delays(start_frame, sample_rate, delay_mod, Q as f64, retire_curve);
-        self.read(self.written, self.write_pos, &delays, out);
+        let n = out.frames();
+        let delays = self.delays(start_frame, sample_rate, delay_mod, quantum as f64, n, retire_curve);
+        self.read(self.written, self.write_pos, &delays[..n], out);
     }
 
     /// Cycle-breaking Phase 2: write this quantum's input into the delay ring.
@@ -111,44 +113,65 @@ impl DelayNodeState {
         &mut self,
         start_frame: u64,
         sample_rate: f32,
-        delay_mod: Option<&[f32; Q]>,
+        delay_mod: Option<&[f32]>,
         min: f64,
-        retire_curve: &mut impl FnMut(Arc<[f32]>),
+        frames: usize,
+        retire_curve: &mut impl CurveSink,
     ) -> [f64; Q] {
         let mut d_buf = [0.0f32; Q];
         self.delay_time
-            .compute_quantum(start_frame, sample_rate, delay_mod, &mut d_buf, retire_curve);
+            .compute_quantum(start_frame, sample_rate, delay_mod, &mut d_buf[..frames], retire_curve);
         let sr = sample_rate as f64;
         let max = (self.max_delay_time * sr).max(min);
         d_buf.map(|d| (d as f64 * sr).clamp(min, max))
     }
 
-    /// Append one quantum of input at the write head and record its channel count.
+    /// Set the render quantum: a cycle-breaking delay is at least this long, so the line
+    /// must hold that much however short `maxDelayTime` is. Call before rendering.
+    pub(crate) fn set_quantum(&mut self, frames: usize) {
+        let needed = frames + Q + 4;
+        if needed <= self.ring_len {
+            return;
+        }
+        self.ring_len = needed;
+        self.max_channels = (16 * 1024 * 1024 / (needed * 4)).clamp(1, MAX_CHANNELS);
+        self.ring = vec![0.0f32; self.max_channels * needed].into_boxed_slice();
+        self.history = vec![1u8; needed / Q + 3].into_boxed_slice();
+    }
+
+    /// Append one block of input at the write head and record its channel count, kept per
+    /// `Q` frames of the stream.
     fn write(&mut self, input: &AudioBus) {
         let ch = input.channels().min(self.max_channels);
+        let n = input.frames();
         let rlen = self.ring_len;
         // Channels the input lacks are written as silence so a later read of them is exact.
         let dirty = self.dirty_channels.max(ch);
         for c in 0..dirty {
             let ring = &mut self.ring[c * rlen..(c + 1) * rlen];
-            for i in 0..Q {
+            for i in 0..n {
                 ring[(self.write_pos + i) % rlen] = if c < ch { input.channel(c)[i] } else { 0.0 };
             }
         }
         self.dirty_channels = dirty;
-        let slot = (self.written / Q as u64) as usize % self.history.len();
-        self.history[slot] = ch as u8;
-        self.write_pos = (self.write_pos + Q) % rlen;
-        self.written += Q as u64;
+        let (first, last) = (self.written / Q as u64, (self.written + n as u64 - 1) / Q as u64);
+        let len = self.history.len();
+        for slot in first..=last {
+            let entry = &mut self.history[slot as usize % len];
+            // A slot's first frame starts its count afresh.
+            *entry = if slot * Q as u64 >= self.written { ch as u8 } else { (*entry).max(ch as u8) };
+        }
+        self.write_pos = (self.write_pos + n) % rlen;
+        self.written += n as u64;
     }
 
-    /// Read the quantum whose first frame is absolute frame `base` (ring position `pos`). The
+    /// Read the block whose first frame is absolute frame `base` (ring position `pos`). The
     /// output has the most channels any frame it reads had; frames before the first write are
     /// one channel of silence.
-    fn read(&self, base: u64, pos: usize, delays: &[f64; Q], out: &mut AudioBus) {
+    fn read(&self, base: u64, pos: usize, delays: &[f64], out: &mut AudioBus) {
         let (lo, hi) = delays.iter().fold((f64::MAX, 0.0f64), |(lo, hi), &d| (lo.min(d), hi.max(d)));
         let first = base as i64 - hi.ceil() as i64;
-        let last = base as i64 + Q as i64 - 1 - lo.floor() as i64;
+        let last = base as i64 + delays.len() as i64 - 1 - lo.floor() as i64;
         let mut ch = 1usize;
         if last >= 0 {
             let (q0, q1) = (first.max(0) as u64 / Q as u64, last as u64 / Q as u64);

@@ -150,39 +150,40 @@ pub struct StylesPane {
 }
 
 impl StylesPane {
-    pub fn refresh(&mut self, cx: &mut Cx, w: &WebView, key: Option<(TabId, u64, u32)>) {
-        if self.key.map(|(t, d, _)| (t, d)) != key.map(|(t, d, _)| (t, d)) {
+    /// Shows the node once the page described it: until then, and after an edit, the pane stays
+    /// on what it shows.
+    pub fn refresh(&mut self, cx: &mut Cx, w: &mut WebView, key: Option<(TabId, u64, u32)>) {
+        if self.key.map(|(t, d, _)| (t, d)) != key.map(|(t, d, _)| (t, d)) && self.key.is_some() {
+            (self.key, self.model, self.matched) = (None, None, Default::default());
+            self.computed.clear();
             self.editors.clear();
+            self.rebuild(cx);
         }
+        let Some((_, _, n)) = key else { return };
+        let (styles, matched) = (w.devtools_node_styles(cx, n), w.devtools_matched_rules(cx, n));
+        let (Some((computed, model)), Some(matched)) = (styles, matched) else { return };
         if self.key != key {
             self.edit = None;
             self.view.text_input(cx, ids!(property)).set_text(cx, "");
             self.view.text_input(cx, ids!(value)).set_text(cx, "");
             self.view.portal_list(cx, ids!(declarations)).set_first_id_and_scroll(0, 0.);
+        } else if self.computed == computed && self.model == model && self.matched == matched {
+            return;
         }
-        self.key = key;
-        if let Some((_, _, n)) = key {
-            (self.computed, self.model) = w.devtools_node_styles(n);
-            self.matched = w.devtools_matched_rules(n);
-            if !self.editors.get(&n).is_some_and(|e| e.attr == self.matched.inline_attr) {
-                let items = self
-                    .matched
-                    .inline_decls
-                    .iter()
-                    .map(|d| InlineItem {
-                        name: d.name.clone(),
-                        value: d.value.clone(),
-                        important: d.important,
-                        enabled: true,
-                    })
-                    .collect();
-                self.editors.insert(n, Editor { attr: self.matched.inline_attr.clone(), items });
-            }
-        } else {
-            self.model = None;
-            self.computed.clear();
-            self.matched = Default::default();
+        if !self.editors.get(&n).is_some_and(|e| e.attr == matched.inline_attr) {
+            let items = matched
+                .inline_decls
+                .iter()
+                .map(|d| InlineItem {
+                    name: d.name.clone(),
+                    value: d.value.clone(),
+                    important: d.important,
+                    enabled: true,
+                })
+                .collect();
+            self.editors.insert(n, Editor { attr: matched.inline_attr.clone(), items });
         }
+        (self.key, self.computed, self.model, self.matched) = (key, computed, model, matched);
         self.rebuild(cx);
     }
     fn rebuild(&mut self, cx: &mut Cx) {
@@ -209,7 +210,7 @@ impl StylesPane {
         }
         self.redraw(cx);
     }
-    pub fn actions(&mut self, cx: &mut Cx, a: &Actions, w: &mut WebView) -> bool {
+    pub fn actions(&mut self, cx: &mut Cx, a: &Actions, w: &mut WebView) {
         let computed = self.view.button(cx, ids!(computed_tab)).clicked(a);
         if computed || self.view.button(cx, ids!(styles_tab)).clicked(a) {
             self.show_computed = computed;
@@ -224,7 +225,7 @@ impl StylesPane {
             self.filter = q.to_lowercase();
             self.rebuild(cx);
         }
-        let Some((_, _, n)) = self.key else { return false };
+        let Some((_, _, n)) = self.key else { return };
         let editor = self.editors.get_mut(&n).unwrap();
         let name = self.view.text_input(cx, ids!(property));
         let value = self.view.text_input(cx, ids!(value));
@@ -256,7 +257,6 @@ impl StylesPane {
             w.set_inline_style(cx, n, &editor.attr);
             self.rebuild(cx);
         }
-        changed
     }
 }
 

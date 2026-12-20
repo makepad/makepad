@@ -143,7 +143,7 @@ fn inline_stacking_context_backdrop_root_and_non_viewport_fixed() {
     let (span_i, abs_i) = (index(&tree, 2), index(&tree, 4));
     // Layout hands an out-of-flow box to the stacking context it sits in; set that by hand here,
     // since layout does not yet treat an inline as one.
-    tree.nodes[abs_i].stacking_parent = Some(span_i);
+    tree.nodes[abs_i].set_stacking_parent(Some(span_i));
     let fb = pixels(&tree);
     // Four 9.6px characters: the inline's background covers x < 38.4 on the first line.
     let yellow = Color::rgb(255, 255, 0);
@@ -185,6 +185,7 @@ fn foreign_object_selector_names_the_element_around_its_content() {
         content_size: Size::ZERO,
         background: Color::WHITE,
         items: vec![DisplayItem::DrawSvg { rect: Rect::new(0.0, 0.0, 40.0, 40.0), svg: handle }],
+        ..Default::default()
     };
     let fb = rasterize_display_list(&list, &res);
     assert_eq!(fb.pixel(10, 10), GREEN, "`foreignObject.mask > div.content` matches the content");

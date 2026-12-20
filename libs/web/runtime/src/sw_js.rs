@@ -10,10 +10,11 @@
 //! getters read the registry, and `statechange`, `updatefound` and `controllerchange` fire when a
 //! change note arrives.
 use crate::cache_js::CacheJsState;
-use crate::events_js::{idl, LiveEvent};
+use crate::csp::{Destination, Request};
+use crate::events_js::{event_handlers, LiveEvent};
 use crate::fetch_js::{option, Capability};
-use crate::js_host::{accessor, arg, method, own, with_host, HostClass, WebHost};
-use crate::messaging_js::{define_interface, illegal};
+use crate::js_host::{accessor, arg, method, own, host_parts, with_host, HostClass, WebHost};
+use crate::messaging_js::{define_interface, illegal, transfer_arg};
 use crate::session::{Events, PageSession};
 use crate::sw_registry::{ClientNote, RegShared, SwState, VerInfo};
 use crate::sw_thread::SwScope;
@@ -79,6 +80,10 @@ impl SwCacheState {
 
 fn page(h: &mut WebHost) -> Option<&mut PageSw> { h.sub.sw_cache.page.as_mut() }
 
+/// Whether the calling realm may use the page's client and its objects: the page and its frames
+/// are one client here, so a frame of another origin has no service workers.
+fn is_client(vm: &Vm, h: &WebHost) -> bool { crate::frames_nav::realm_origin(vm, h).same_origin(&h.page.origin) }
+
 fn target(vm: &Vm, h: &mut WebHost, t: JsValue) -> Option<Target> {
     let tid = h.try_id(vm, t, HostClass::EventTargetObj)?;
     page(h)?.targets.get(&tid).copied()
@@ -115,13 +120,13 @@ fn reg_of(vm: &mut Vm, h: &mut WebHost, t: JsValue) -> JsResult<u64> {
 
 /// A URL of this document's origin, resolved against its base.
 fn same_origin_url(vm: &mut Vm, h: &WebHost, raw: &str, base: &Url, what: &str) -> JsResult<Url> {
-    let url = Url::parse_with_base(raw, base).map_err(|_| vm.type_error(&format!("Invalid {what} URL")))?;
+    let mut url = Url::parse_with_base(raw, base).map_err(|_| vm.type_error(&format!("Invalid {what} URL")))?;
     if !matches!(url.scheme(), "http" | "https") { return Err(vm.type_error(&format!("The {what} URL must be http or https"))); }
-    if !url.origin().same_origin(&h.page.origin) {
+    if !url.origin().same_origin(&crate::frames_nav::realm_origin(vm, h)) {
         return Err(h.dom_exception(vm, "SecurityError", &format!("The {what} URL must be of the document's origin")));
     }
-    let bare = url.to_string().split('#').next().unwrap_or_default().to_owned();
-    Ok(Url::parse(&bare).unwrap_or(url))
+    url.set_hash("");
+    Ok(url)
 }
 
 /// Starts an update job for `script` and `scope`; `cap` resolves with the registration.
@@ -134,24 +139,32 @@ fn start_job(h: &mut WebHost, cap: Capability, script: Url, scope: Url) {
 }
 
 fn register(cx: &mut JsContext, _: JsValue, a: &[JsValue]) -> JsResult<JsValue> {
-    let cap = Capability::new(cx)?;
-    let r = (|| {
-        let raw = cx.to_string(arg(a, 0))?.to_string();
+    Capability::start(cx, |cx, cap| {
+        let raw = crate::trusted_types_js::verify_trusted_sink(cx, crate::trusted_types_js::TrustedKind::ScriptUrl, arg(a, 0), "ServiceWorkerContainer register")?;
         let scope = option(cx, arg(a, 1), "scope")?;
         let scope = if scope.is_undefined() { None } else { Some(cx.to_string(scope)?.to_string()) };
         let ty = option(cx, arg(a, 1), "type")?;
         if !ty.is_undefined() && &*cx.to_string(ty)? != "classic" {
             return Err(cx.vm.type_error("Module service workers are not supported"));
         }
-        with_host(cx, |vm, h| {
-            let base = h.page.base.clone();
-            let script = same_origin_url(vm, h, &raw, &base, "script")?;
-            let scope = same_origin_url(vm, h, scope.as_deref().unwrap_or("./"), if scope.is_some() { &base } else { &script }, "scope")?;
-            start_job(h, cap, script, scope);
-            Ok(())
-        })
-    })();
-    match r { Ok(()) => Ok(JsValue::from_obj(cap.promise())), Err(e) => cap.settle(cx, Err(e)) }
+        let (vm, h) = host_parts(cx)?;
+        if !is_client(vm, h) { return Err(h.dom_exception(vm, "SecurityError", "A frame of another origin has no service workers")); }
+        let base = realm_base(vm, h);
+        let script = same_origin_url(vm, h, &raw, &base, "script")?;
+        let scope = same_origin_url(vm, h, scope.as_deref().unwrap_or("./"), if scope.is_some() { &base } else { &script }, "scope")?;
+        let doc = crate::frames_nav::realm_doc(vm, h).unwrap_or(h.page.doc);
+        h.settle_meta_policies(doc);
+        if !h.csp_allows_request(doc, &Request::new(&script, Destination::Worker), Some(vm)) {
+            return Err(h.dom_exception(vm, "SecurityError", "Content-Security-Policy refused the service worker"));
+        }
+        start_job(h, cap, script, scope);
+        Ok(())
+    })
+}
+
+/// The base URL of the calling realm's document.
+fn realm_base(vm: &Vm, h: &WebHost) -> Url {
+    crate::frames_nav::realm_doc(vm, h).map_or_else(|| h.page.base.clone(), |doc| h.document_base(doc))
 }
 
 /// `getRegistration(url)` (`list` false) or `getRegistrations()`.
@@ -159,10 +172,12 @@ fn get_registrations(cx: &mut JsContext, a: &[JsValue], list: bool) -> JsResult<
     let cap = Capability::new(cx)?;
     let raw = if list || arg(a, 0).is_undefined() { None } else { Some(cx.to_string(a[0])?.to_string()) };
     let r = with_host(cx, |vm, h| {
-        let url = match &raw { Some(raw) => same_origin_url(vm, h, raw, &h.page.base.clone(), "client")?, None => h.page.url.clone() };
-        let origin = h.page.origin.clone();
+        let own = crate::frames_nav::realm_doc(vm, h).map_or_else(|| h.page.url.clone(), |doc| h.document_url(doc));
+        let url = match &raw { Some(raw) => same_origin_url(vm, h, raw, &realm_base(vm, h), "client")?, None => own };
+        let origin = crate::frames_nav::realm_origin(vm, h);
+        let client = is_client(vm, h);
         let Some(p) = page(h) else { return Ok(JsValue::UNDEFINED) };
-        let ids = p.registry.lookup(&origin, (!list).then_some(&url));
+        let ids = if client { p.registry.lookup(&origin, (!list).then_some(&url)) } else { Vec::new() };
         let objs: Vec<JsValue> = ids.into_iter().map(|id| reg_obj(vm, h, id)).collect();
         Ok(if list { JsValue::from_obj(vm.new_array(objs)) } else { objs.first().copied().unwrap_or(JsValue::UNDEFINED) })
     });
@@ -179,6 +194,11 @@ fn ready_registration(vm: &mut Vm, h: &mut WebHost) -> Option<JsValue> {
 }
 
 fn ready(cx: &mut JsContext, _: JsValue, _: &[JsValue]) -> JsResult<JsValue> {
+    // It never settles for a frame that no worker can control.
+    if !with_host(cx, |vm, h| Ok(is_client(vm, h)))? {
+        let cap = Capability::new(cx)?;
+        return Ok(JsValue::from_obj(with_host(cx, |vm, h| Ok(crate::frames_nav::window_object(vm, h, "serviceWorker ready", |_, _| cap.promise())))?));
+    }
     if let Some(promise) = with_host(cx, |_, h| Ok(page(h).and_then(|p| p.ready.as_ref()).map(|(c, _)| c.promise())))? {
         return Ok(JsValue::from_obj(promise));
     }
@@ -191,29 +211,34 @@ fn ready(cx: &mut JsContext, _: JsValue, _: &[JsValue]) -> JsResult<JsValue> {
         with_host(cx, |_, h| { if let Some((_, done)) = page(h).and_then(|p| p.ready.as_mut()) { *done = true; } Ok(()) })?;
         cap.settle(cx, Ok(reg))?;
     }
-    Ok(JsValue::from_obj(cap.promise()))
+    Ok(cap.value())
+}
+
+/// A frozen client stays registered, but only the currently visible realm
+/// supplies the fetch pool's active controller.
+pub(crate) fn bind_client(h: &WebHost) {
+    h.config.shared_sw_registry.bind(h.sub.sw_cache.page.as_ref().map(|p| p.client_id.clone()));
 }
 
 pub(crate) fn install(vm: &mut Vm, h: &mut WebHost) {
     if h.config.worker_scope.is_some() || h.config.skip_service_worker { return; }
+    h.config.shared_sw_registry.bind(None);
     let secure = own(vm, vm.global, "isSecureContext");
     if !vm.truthy(secure) || !matches!(h.page.url.scheme(), "http" | "https") || matches!(h.page.origin, Origin::Opaque(_)) { return; }
     if h.navigator_obj.is_none() { return; }
     let container = define_interface(vm, h, "ServiceWorkerContainer", "EventTarget", illegal);
     let reg = define_interface(vm, h, "ServiceWorkerRegistration", "EventTarget", illegal);
     let worker = define_interface(vm, h, "ServiceWorker", "EventTarget", illegal);
-    macro_rules! handlers { ($proto:expr, $($kind:literal),+) => {$(
-        accessor(vm, $proto, concat!("on", $kind), Some(|cx, t, _| idl(cx, t, $kind, None)), Some(|cx, t, a| idl(cx, t, $kind, Some(arg(a, 0)))));
-    )+} }
-    handlers!(container, "controllerchange", "message", "messageerror");
-    handlers!(reg, "updatefound");
-    handlers!(worker, "statechange", "error");
+    event_handlers!(vm, container; "controllerchange", "message", "messageerror");
+    event_handlers!(vm, reg; "updatefound");
+    event_handlers!(vm, worker; "statechange", "error");
     method(vm, container, "register", 1, register);
     method(vm, container, "getRegistration", 0, |cx, _, a| get_registrations(cx, a, false));
     method(vm, container, "getRegistrations", 0, |cx, _, a| get_registrations(cx, a, true));
     method(vm, container, "startMessages", 0, |_, _, _| Ok(JsValue::UNDEFINED));
     accessor(vm, container, "ready", Some(ready), None);
     accessor(vm, container, "controller", Some(|cx, _, _| with_host(cx, |vm, h| {
+        if !is_client(vm, h) { return Ok(JsValue::NULL); }
         let v = page(h).and_then(|p| p.registry.controller_of(&p.client_id));
         Ok(worker_obj(vm, h, v))
     })), None);
@@ -232,23 +257,22 @@ pub(crate) fn install(vm: &mut Vm, h: &mut WebHost) {
     versions!("installing" installing, "waiting" waiting, "active" active);
     accessor(vm, reg, "updateViaCache", Some(|cx, _, _| Ok(cx.vm.new_string("imports"))), None);
     method(vm, reg, "update", 0, |cx, t, _| {
-        let cap = Capability::new(cx)?;
-        let r = with_host(cx, |vm, h| {
+        Capability::start(cx, |cx, cap| {
+            let (vm, h) = host_parts(cx)?;
             let r = reg_of(vm, h, t)?;
             let Some((script, scope)) = page(h).and_then(|p| p.registry.update_target(r)) else {
                 return Err(h.dom_exception(vm, "InvalidStateError", "The registration was unregistered"));
             };
             start_job(h, cap, script, scope);
             Ok(())
-        });
-        match r { Ok(()) => Ok(JsValue::from_obj(cap.promise())), Err(e) => cap.settle(cx, Err(e)) }
+        })
     });
     method(vm, reg, "unregister", 0, |cx, t, _| {
         let r = with_host(cx, |vm, h| {
             let r = reg_of(vm, h, t)?;
             Ok(JsValue::from_bool(page(h).is_some_and(|p| p.registry.unregister(r))))
         });
-        Capability::new(cx)?.settle(cx, r)
+        Capability::from_result(cx, r)
     });
     accessor(vm, worker, "scriptURL", Some(|cx, t, _| with_host(cx, |vm, h| {
         let url = match target(vm, h, t) {
@@ -264,17 +288,16 @@ pub(crate) fn install(vm: &mut Vm, h: &mut WebHost) {
     })), None);
     method(vm, worker, "postMessage", 1, |cx, t, a| {
         let Some(Target::Worker(v)) = with_host(cx, |vm, h| Ok(target(vm, h, t)))? else { return Err(cx.vm.type_error("Illegal invocation")) };
-        let payload = crate::structured_wire::serialize_with_transfer(cx, arg(a, 0), JsValue::UNDEFINED, None)?;
-        with_host(cx, |_, h| {
-            if let Some(p) = page(h) { p.registry.post_to_worker(v, &p.client_id, payload); }
-            Ok(JsValue::UNDEFINED)
-        })
+        let transfer = transfer_arg(cx, arg(a, 1))?;
+        let payload = crate::structured_wire::serialize_with_transfer(cx, arg(a, 0), transfer, None)?;
+        let (_, h) = host_parts(cx)?;
+        if let Some(p) = page(h) { p.registry.post_to_worker(v, &p.client_id, payload); }
+        Ok(JsValue::UNDEFINED)
     });
     let mut id = [0u8; 16];
     if (h.config.random_bytes)(&mut id).is_err() { id = h.fresh_id().to_le_bytes().repeat(2).try_into().unwrap_or_default(); }
-    let client_id: String = id.iter().map(|b| format!("{b:02x}")).collect();
     let registry = h.config.shared_sw_registry.shared.clone();
-    registry.add_client(&client_id, &h.page.url, h.config.wake.clone(), h.worker.worker_client().for_service_worker());
+    let client_id = registry.add_client(id, &h.page.url, h.config.wake.clone(), h.worker.worker_client().for_service_worker());
     let tid = h.fresh_id();
     let obj = crate::idb_js::alloc_target(vm, h, "ServiceWorkerContainer", tid).as_obj().unwrap();
     crate::navigator_js::navigator_getter(vm, h, "serviceWorker", JsValue::from_obj(obj));
@@ -283,6 +306,7 @@ pub(crate) fn install(vm: &mut Vm, h: &mut WebHost) {
         registry, client_id, container: obj, regs: HashMap::new(), workers: HashMap::new(), targets: HashMap::new(),
         jobs: HashMap::new(), ready: None, controller,
     });
+    bind_client(h);
 }
 
 /// Fires a plain `kind` event at `target`.
@@ -344,29 +368,28 @@ impl PageSession {
                 ClientNote::Changed => changed = true,
             }
         }
-        self.set_fuel(self.config.turn_ops_budget);
-        if let Some(js) = self.js.as_mut() {
-            let result = js.with_context(Some(&mut self.host), |cx| {
-                for (job, result) in jobs {
-                    let Some(cap) = with_host(cx, |_, h| Ok(page(h).and_then(|p| p.jobs.remove(&job))))? else { continue };
-                    let mark = cx.root_mark();
-                    cap.root(cx);
+        self.run_js_task(events, |cx| {
+            for (job, result) in jobs {
+                let Some(cap) = with_host(cx, |_, h| Ok(page(h).and_then(|p| p.jobs.remove(&job))))? else { continue };
+                // In the window that asked; once its document is gone the promise never settles.
+                let owner = cap.owner();
+                if !with_host(cx, |_, h| Ok(h.frame_task_live(owner)))? { continue; }
+                let mark = cx.root_mark();
+                cap.root(cx);
+                let settled = crate::frames::with_frame(cx, Some(owner.frame), |cx| {
                     let value = with_host(cx, |vm, h| match result {
                         Ok(reg) => Ok(reg_obj(vm, h, reg)),
                         Err((name, message)) if name == "TypeError" => Err(vm.type_error(&message)),
                         Err((name, message)) => Err(h.dom_exception(vm, &name, &message)),
                     });
-                    let settled = cap.settle(cx, value);
-                    cx.root_reset(mark);
-                    settled?;
-                }
-                if changed { state_changes(cx)?; }
-                Ok(())
-            });
-            self.record_ops();
-            if let Err(e) = result { self.report_error(e); }
-            self.microtasks(events);
-        }
+                    cap.settle(cx, value)
+                });
+                cx.root_reset(mark);
+                settled?;
+            }
+            if changed { state_changes(cx)?; }
+            Ok(())
+        });
         let origin = self.host.page.origin.to_string();
         for payload in messages { self.deliver_message(container, payload, &origin, events); }
     }

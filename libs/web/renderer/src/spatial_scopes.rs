@@ -110,23 +110,18 @@ fn clip_spans(items: &[wt::DisplayItem], start: usize, end: usize) -> Vec<(usize
                 stack.push((Tag::Clip, slot));
                 continue;
             }
-            PushClipShape(_) => Tag::Clip,
+            PushClipShape(_) | PushSvgClipPath(_) => Tag::Clip,
             PushOpacity(_) => Tag::Opacity,
             PushTransform(_) => Tag::Transform,
+            PushScene3D => Tag::Scene3D,
+            BeginPlane3D(_) => Tag::Plane3D,
+            PushTransform3D(_) => Tag::Transform3D,
             PushScroll { .. } => Tag::Scroll,
-            PushFilter { .. } => Tag::Filter,
-            PushMask { .. } => Tag::Mask,
+            PushFilter(_) | PushSvgFilter(_) => Tag::Filter,
+            PushMask { .. } | PushSvgMask(_) => Tag::Mask,
             PushGroup { .. } => Tag::Group,
-            PopClip | PopOpacity | PopTransform | PopScroll | PopFilter | PopMask | PopGroup => {
-                let expected = match item {
-                    PopClip => Tag::Clip,
-                    PopOpacity => Tag::Opacity,
-                    PopTransform => Tag::Transform,
-                    PopScroll => Tag::Scroll,
-                    PopFilter => Tag::Filter,
-                    PopMask => Tag::Mask,
-                    _ => Tag::Group,
-                };
+            _ => {
+                let Some(expected) = Tag::closing(item) else { continue };
                 match stack.pop() {
                     Some((tag, slot)) if tag == expected => {
                         if let Some(slot) = slot {
@@ -140,9 +135,6 @@ fn clip_spans(items: &[wt::DisplayItem], start: usize, end: usize) -> Vec<(usize
                 }
                 continue;
             }
-            PushSvgMask { .. } | PushSvgFilter { .. } | PushSvgClipPath { .. } | PushScene3D | PushTransform3D { .. }
-            | BeginPlane3D { .. } | EndPlane3D | PopTransform3D | PopScene3D => return Vec::new(),
-            _ => continue,
         };
         if push != Tag::Clip {
             non_clip += 1;

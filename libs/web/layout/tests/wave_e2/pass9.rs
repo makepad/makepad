@@ -12,7 +12,7 @@ fn a_cursive_custom_marker_reserves_the_width_it_draws_at() {
     Arc::make_mut(&mut s.inherited).direction = Direction::Rtl;
     Arc::make_mut(&mut s.inherited).white_space = WhiteSpace::NoWrap;
     (s.box_style.overflow_x, s.box_style.overflow_y) = (Overflow::Hidden, Overflow::Hidden);
-    s.box_style.text_overflow = TextOverflow::Ellipsis;
+    s.box_style.misc_mut().text_overflow = TextOverflow::Ellipsis;
     s.box_style.ext.get_or_insert_with(Default::default).text_overflow_str = Some("\u{0644}\u{0627}".into());
     let mut shaper = Shaper::default();
     let root = Node::element(1, "p", s, vec![Node::text(2, "abcdefghijklmnop")]);

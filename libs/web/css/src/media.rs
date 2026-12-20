@@ -5,7 +5,8 @@
 use crate::parser::trim_ws;
 use crate::style::ViewportCtx;
 use crate::tokenizer::{block_end, Token};
-use crate::values::{unit_to_px, LengthCtx};
+use crate::tree_count::needs_element;
+use crate::values::{unit_to_px, LengthCtx, RelativeUnit};
 
 /// A boolean expression over leaves `L`: the shape shared by media
 /// conditions and `@supports` conditions.
@@ -17,42 +18,73 @@ pub enum Condition<L> {
     Or(Vec<Condition<L>>),
     /// Unparseable; makes the whole condition false.
     Invalid,
+    /// `<general-enclosed>`: parses, and always evaluates to unknown (Media Queries 4 §3.2).
+    Unknown,
 }
 
 impl<L> Condition<L> {
-    /// `None` when any part is invalid.
+    /// Kleene three-valued evaluation (Media Queries 4 §3.2): `None` is unknown.
     pub fn eval(&self, leaf: &dyn Fn(&L) -> Option<bool>) -> Option<bool> {
         match self {
             Condition::Leaf(l) => leaf(l),
             Condition::Not(c) => c.eval(leaf).map(|v| !v),
             Condition::And(cs) => {
-                let mut all = true;
+                let mut all = Some(true);
                 for c in cs {
-                    all &= c.eval(leaf)?;
+                    match c.eval(leaf) {
+                        Some(false) => return Some(false),
+                        Some(true) => {}
+                        None => all = None,
+                    }
                 }
-                Some(all)
+                all
             }
             Condition::Or(cs) => {
-                let mut any = false;
+                let mut any = Some(false);
                 for c in cs {
-                    any |= c.eval(leaf)?;
+                    match c.eval(leaf) {
+                        Some(true) => return Some(true),
+                        Some(false) => {}
+                        None => any = None,
+                    }
                 }
-                Some(any)
+                any
             }
-            Condition::Invalid => None,
+            Condition::Invalid | Condition::Unknown => None,
+        }
+    }
+
+    /// Two-valued evaluation: `None` when any part is unknown (container queries never match then).
+    pub(crate) fn eval_strict(&self, leaf: &dyn Fn(&L) -> Option<bool>) -> Option<bool> {
+        match self {
+            Condition::Leaf(l) => leaf(l),
+            Condition::Not(c) => c.eval_strict(leaf).map(|v| !v),
+            Condition::And(cs) => cs.iter().try_fold(true, |all, c| Some(c.eval_strict(leaf)? && all)),
+            Condition::Or(cs) => cs.iter().try_fold(false, |any, c| Some(c.eval_strict(leaf)? || any)),
+            Condition::Invalid | Condition::Unknown => None,
         }
     }
 }
 
 /// What a condition leaf was written as.
-enum LeafSource<'a> {
+pub(crate) enum LeafSource<'a> {
     Parens(&'a [Token]),
-    Function,
+    /// A function's name and arguments.
+    Function(&'a str, &'a [Token]),
 }
 
-fn parse_condition<L>(
+pub(crate) fn parse_condition<L>(
     tokens: &[Token],
     leaf: &dyn Fn(LeafSource) -> Option<Condition<L>>,
+) -> Condition<L> {
+    condition(tokens, leaf, true)
+}
+
+/// A `<media-condition>`, or with `allow_or` false a `<media-condition-without-or>`.
+fn condition<L>(
+    tokens: &[Token],
+    leaf: &dyn Fn(LeafSource) -> Option<Condition<L>>,
+    allow_or: bool,
 ) -> Condition<L> {
     let t = trim_ws(tokens);
     if let [Token::Ident(n), rest @ ..] = t {
@@ -75,7 +107,7 @@ fn parse_condition<L>(
         };
         let and = if op.eq_ignore_ascii_case("and") {
             true
-        } else if op.eq_ignore_ascii_case("or") {
+        } else if op.eq_ignore_ascii_case("or") && allow_or {
             false
         } else {
             return Condition::Invalid;
@@ -118,15 +150,22 @@ fn parse_condition_term<'a, L>(
                 }
                 _ => false,
             };
-            let cond = if nested {
-                parse_condition(inner, leaf)
-            } else {
-                leaf(LeafSource::Parens(inner)).unwrap_or(Condition::Invalid)
+            // A condition may also start with a function (`style()`); a function can
+            // equally start a feature (`calc() < width`), so that stays a leaf.
+            let from_function = matches!(inner.first(), Some(Token::Function(_)))
+                .then(|| parse_condition(inner, leaf))
+                .filter(|c| !matches!(c, Condition::Invalid));
+            // Anything else in parentheses is `<general-enclosed>`.
+            let cond = match from_function.or_else(|| nested.then(|| parse_condition(inner, leaf))) {
+                Some(Condition::Invalid) => Condition::Unknown,
+                Some(c) => c,
+                None => leaf(LeafSource::Parens(inner)).unwrap_or(Condition::Unknown),
             };
             Some((cond, rest))
         }
-        Token::Function(_) => {
-            let cond = leaf(LeafSource::Function).unwrap_or(Condition::Invalid);
+        Token::Function(name) => {
+            let args = &t[1..end.min(t.len())];
+            let cond = leaf(LeafSource::Function(name, args)).unwrap_or(Condition::Unknown);
             Some((cond, rest))
         }
         _ => None,
@@ -190,25 +229,24 @@ pub struct MediaFeature {
 }
 
 pub fn parse_media_query_list(tokens: &[Token]) -> MediaQueryList {
-    let mut queries = Vec::new();
-    let mut start = 0;
-    let mut i = 0;
     let t = trim_ws(tokens);
     if t.is_empty() {
         return MediaQueryList::default();
     }
-    while i <= t.len() {
-        if i == t.len() || t[i] == Token::Comma {
-            queries.push(parse_media_query(&t[start..i]));
-            start = i + 1;
-            i += 1;
-        } else if t[i].is_open() {
-            i = block_end(t, i) + 1;
-        } else {
-            i += 1;
-        }
+    // An unclosed block ends with the list (CSS Syntax 3 §5.4.8).
+    MediaQueryList { queries: crate::values::comma_items(t).map(parse_media_query).collect() }
+}
+
+/// Media Queries 5 §8: a dashed identifier and either a boolean or a query list.
+pub(crate) fn custom_media(tokens: &[Token]) -> Option<(&str, &[Token])> {
+    let [Token::Ident(name), tail @ ..] = trim_ws(tokens) else { return None };
+    if !name.starts_with("--") { return None; }
+    let query = trim_ws(tail);
+    if !crate::shorthand::ident_in(query, &["true", "false"])
+        && parse_media_query_list(query).queries.iter().any(|q| matches!(q.condition, Some(Condition::Invalid))) {
+        return None;
     }
-    MediaQueryList { queries }
+    Some((name, query))
 }
 
 fn parse_media_query(tokens: &[Token]) -> MediaQuery {
@@ -225,7 +263,7 @@ fn parse_media_query(tokens: &[Token]) -> MediaQuery {
         let mut word = first;
         let mut tail = rest;
         let starts_condition = first.eq_ignore_ascii_case("not")
-            && matches!(trim_ws(rest).first(), Some(Token::LeftParen));
+            && matches!(trim_ws(rest).first(), Some(Token::LeftParen | Token::Function(_)));
         if !starts_condition {
             if first.eq_ignore_ascii_case("not") || first.eq_ignore_ascii_case("only") {
                 negated = first.eq_ignore_ascii_case("not");
@@ -243,6 +281,10 @@ fn parse_media_query(tokens: &[Token]) -> MediaQuery {
                 "print" => MediaType::Print,
                 _ => MediaType::Unknown,
             };
+            // Media Queries 4 §3: the grammar's keywords are no media types.
+            if ["only", "not", "and", "or", "layer"].iter().any(|k| word.eq_ignore_ascii_case(k)) {
+                return invalid;
+            }
             has_type = true;
             t = trim_ws(tail);
         }
@@ -254,43 +296,29 @@ fn parse_media_query(tokens: &[Token]) -> MediaQuery {
             _ => return invalid,
         }
     }
-    MediaQuery { negated, media_type, condition: Some(parse_feature_condition(t)) }
+    let condition = condition(t, &|src| match src {
+        LeafSource::Parens(inner) => parse_media_range(inner, false),
+        LeafSource::Function(..) => None,
+    }, !has_type);
+    MediaQuery { negated, media_type, condition: Some(condition) }
 }
 
 pub(crate) fn parse_feature_condition(tokens: &[Token]) -> Condition<MediaFeature> {
     feature_condition(tokens, false)
 }
 
-pub(crate) fn parse_container_condition(tokens: &[Token]) -> Condition<MediaFeature> {
-    feature_condition(tokens, true)
-}
 
 fn feature_condition(tokens: &[Token], in_container: bool) -> Condition<MediaFeature> {
     parse_condition(tokens, &|src| match src {
         LeafSource::Parens(inner) => parse_media_range(inner, in_container),
-        LeafSource::Function => None,
+        LeafSource::Function(..) => None,
     })
-}
-
-pub(crate) fn has_viewport_unit(tokens: &[Token]) -> bool {
-    const VP: [&str; 24] = [
-        "vw", "vh", "vi", "vb", "vmin", "vmax",
-        "svw", "svh", "svi", "svb", "svmin", "svmax",
-        "lvw", "lvh", "lvi", "lvb", "lvmin", "lvmax",
-        "dvw", "dvh", "dvi", "dvb", "dvmin", "dvmax",
-    ];
-    tokens.iter().any(|t| matches!(t, Token::Dimension { unit, .. } if VP.iter().any(|u| unit.eq_ignore_ascii_case(u))))
-}
-
-/// CSS Values 5 §8.1, §10: tree-counting and random functions need an element,
-/// so a media feature value holding one is invalid (the query is unknown).
-fn needs_element(tokens: &[Token]) -> bool {
-    tokens.iter().any(|t| matches!(t, Token::Function(n)
-        if ["sibling-index", "sibling-count", "random", "random-item"].iter().any(|f| n.eq_ignore_ascii_case(f))))
 }
 
 fn eval_media_value(tokens: &[Token], ctx: &LengthCtx) -> Option<MediaValue> {
     if needs_element(tokens) { return None; }
+    // Media queries have no query container, even inside a style's if().
+    let _units = crate::values::UnitExtrasGuard::push(Default::default());
     eval_value(tokens, ctx)
 }
 
@@ -298,13 +326,18 @@ pub(crate) fn eval_value(tokens: &[Token], ctx: &LengthCtx) -> Option<MediaValue
     let comps = crate::values::split_components(trim_ws(tokens));
     match comps.as_slice() {
         [a, [Token::Delim('/')], b] => {
-            let na = crate::calc::parse_number(a, ctx)?;
-            let nb = crate::calc::parse_number(b, ctx)?;
+            // A `<number [0,inf]>`: a negative literal is invalid, a negative calc() clamps.
+            let part = |t: &[Token]| match t {
+                [Token::Number { value, .. }] => (*value >= 0.0).then_some(*value),
+                _ => crate::calc::parse_number(t, ctx).map(|v| v.max(0.0)),
+            };
+            let na = part(a)?;
+            let nb = part(b)?;
             Some(MediaValue::Ratio(if nb != 0.0 { na / nb } else { f32::INFINITY }))
         }
         [one] => match *one {
             [Token::Number { value, .. }] => Some(MediaValue::Number(*value)),
-            [Token::Dimension { value, unit, .. }] => match unit.to_ascii_lowercase().as_str() {
+            [Token::Dimension { value, unit, .. }] => match crate::values::lowercase(unit).as_ref() {
                 "dppx" | "x" => Some(MediaValue::Resolution(*value)),
                 "dpi" => Some(MediaValue::Resolution(*value / 96.0)),
                 "dpcm" => Some(MediaValue::Resolution(*value * 2.54 / 96.0)),
@@ -324,138 +357,207 @@ pub(crate) fn eval_value(tokens: &[Token], ctx: &LengthCtx) -> Option<MediaValue
 }
 
 fn media_value(tokens: &[Token], in_container: bool) -> Option<MediaValue> {
-    if needs_element(tokens) {
+    if needs_element(tokens) || in_container && crate::values::contains_var(tokens) {
         let random = tokens.iter().any(|t| matches!(t, Token::Function(n) if n.eq_ignore_ascii_case("random") || n.eq_ignore_ascii_case("random-item")));
         return (in_container && !random).then(|| MediaValue::Dynamic(trim_ws(tokens).to_vec()));
     }
     let ctx = LengthCtx { viewport_width: 800.0, viewport_height: 600.0, ..LengthCtx::default() };
     let val = eval_media_value(tokens, &ctx)?;
-    if has_viewport_unit(tokens) {
+    // Viewport and container lengths need the live viewport. Only a query
+    // container also resolves lengths against its own font.
+    if tokens.iter().filter_map(RelativeUnit::of_token).any(|unit| in_container || unit != RelativeUnit::Font) {
         Some(MediaValue::Dynamic(trim_ws(tokens).to_vec()))
     } else {
         Some(val)
     }
 }
 
-/// Reads a comparison operator at the start of `t`; returns it as "the left
-/// side is <cmp> the right side" and the number of tokens it took.
-fn media_op(t: &[&Token]) -> Option<(MediaCmp, usize)> {
-    match t {
-        [Token::Delim('<'), Token::Delim('='), ..] => Some((MediaCmp::Le, 2)),
-        [Token::Delim('>'), Token::Delim('='), ..] => Some((MediaCmp::Ge, 2)),
-        [Token::Delim('<'), ..] => Some((MediaCmp::Lt, 1)),
-        [Token::Delim('>'), ..] => Some((MediaCmp::Gt, 1)),
-        [Token::Delim('='), ..] => Some((MediaCmp::Eq, 1)),
-        _ => None,
+/// The value of the feature `name`, held to the feature's range.
+fn feature_value(name: &str, tokens: &[Token], in_container: bool) -> Option<MediaValue> {
+    if matches!(name, "color" | "monochrome" | "color-index" | "grid") {
+        if needs_element(tokens) { return None; }
+        let value = crate::calc::parse_integer(trim_ws(tokens), &LengthCtx::default())?;
+        if name == "grid" && !matches!(value, 0 | 1) { return None; }
+        return Some(MediaValue::Number(value as f32));
+    }
+    let value = media_value(tokens, in_container)?;
+    let literal = matches!(trim_ws(tokens), [Token::Number { .. } | Token::Dimension { .. }]);
+    match value {
+        MediaValue::Number(v) if v < 0.0 && name.ends_with("aspect-ratio") => (!literal).then_some(MediaValue::Number(0.0)),
+        MediaValue::Resolution(v) if v < 0.0 && literal => None,
+        value => Some(value),
     }
 }
 
-fn flip(cmp: MediaCmp) -> MediaCmp {
-    match cmp {
-        MediaCmp::Le => MediaCmp::Ge,
-        MediaCmp::Ge => MediaCmp::Le,
-        MediaCmp::Lt => MediaCmp::Gt,
-        MediaCmp::Gt => MediaCmp::Lt,
-        other => other,
-    }
+/// The discrete features: name, the keywords it takes, the one that holds on this
+/// screen, and whether the boolean context is true.
+const DISCRETE: [(&str, &[&str], &str, bool); 24] = [
+    ("prefers-reduced-motion", &["no-preference", "reduce"], "no-preference", false),
+    ("prefers-reduced-transparency", &["no-preference", "reduce"], "no-preference", false),
+    ("prefers-reduced-data", &["no-preference", "reduce"], "no-preference", false),
+    ("prefers-contrast", &["no-preference", "more", "less", "custom"], "no-preference", false),
+    ("prefers-bold-text", &["no-preference", "bold"], "no-preference", false),
+    ("forced-colors", &["none", "active"], "none", false),
+    ("inverted-colors", &["none", "inverted"], "none", false),
+    ("navigation-controls", &["none", "back-button"], "none", false),
+    ("hover", &["none", "hover"], "hover", true),
+    ("any-hover", &["none", "hover"], "hover", true),
+    ("pointer", &["none", "coarse", "fine"], "fine", true),
+    ("any-pointer", &["none", "coarse", "fine"], "fine", true),
+    ("color-gamut", &["srgb", "p3", "rec2020"], "srgb", true),
+    ("dynamic-range", &["standard", "high"], "standard", true),
+    ("video-dynamic-range", &["standard", "high"], "standard", true),
+    ("update", &["none", "slow", "fast"], "fast", true),
+    ("scripting", &["none", "initial-only", "enabled"], "enabled", true),
+    ("overflow-inline", &["none", "scroll"], "scroll", true),
+    ("overflow-block", &["none", "scroll", "paged"], "scroll", true),
+    ("scan", &["interlace", "progressive"], "", false),
+    ("display-mode", &["fullscreen", "standalone", "minimal-ui", "browser", "picture-in-picture",
+        "window-controls-overlay", "unframed"], "browser", true),
+    ("display-state", &["normal", "minimized", "maximized", "fullscreen"], "normal", true),
+    ("resizable", &["true", "false"], "true", true),
+    ("environment-blending", &["opaque", "additive", "subtractive"], "opaque", true),
+];
+
+/// A feature of keywords, which takes no range syntax.
+fn is_discrete(name: &str) -> bool {
+    matches!(name, "orientation" | "prefers-color-scheme" | "grid") || DISCRETE.iter().any(|d| d.0 == name)
 }
 
-/// Top-level non-whitespace token indices (skipping inside function/paren blocks).
-fn top_tokens(inner: &[Token]) -> Vec<usize> {
-    let mut out = Vec::new();
-    let mut i = 0;
-    while i < inner.len() {
-        match inner[i] {
-            Token::Whitespace => i += 1,
-            Token::Function(_) | Token::LeftParen => {
-                out.push(i);
-                i = (block_end(inner, i) + 1).min(inner.len());
-            }
-            _ => {
-                out.push(i);
-                i += 1;
-            }
+impl MediaCmp {
+    /// The two characters of <= and >= must touch.
+    pub(crate) fn read(t: &[Token]) -> Option<(Self, usize)> {
+        Some(match t {
+            [Token::Delim('<'), Token::Delim('='), ..] => (Self::Le, 2),
+            [Token::Delim('>'), Token::Delim('='), ..] => (Self::Ge, 2),
+            [Token::Delim('<'), ..] => (Self::Lt, 1),
+            [Token::Delim('>'), ..] => (Self::Gt, 1),
+            [Token::Delim('='), ..] => (Self::Eq, 1),
+            _ => return None,
+        })
+    }
+
+    pub(crate) fn symbol(self) -> &'static str {
+        match self {
+            Self::Bool => "",
+            Self::Eq => "=",
+            Self::Le => "<=",
+            Self::Ge => ">=",
+            Self::Lt => "<",
+            Self::Gt => ">",
         }
     }
-    out
+
+    pub(crate) fn same_direction(self, other: Self) -> bool {
+        matches!((self, other), (Self::Lt | Self::Le, Self::Lt | Self::Le) | (Self::Gt | Self::Ge, Self::Gt | Self::Ge))
+    }
+
+    fn flipped(self) -> Self {
+        match self {
+            Self::Le => Self::Ge,
+            Self::Ge => Self::Le,
+            Self::Lt => Self::Gt,
+            Self::Gt => Self::Lt,
+            other => other,
+        }
+    }
 }
 
-/// One parenthesised media feature, or a Media Queries 4 double-sided
-/// range `(400px <= width < 800px)`: both operators point the same way and
-/// it desugars to two single-sided features joined by `and`.
-fn parse_media_range(inner: &[Token], in_container: bool) -> Option<Condition<MediaFeature>> {
-    if let Some(f) = parse_media_feature(inner, in_container) {
-        return Some(Condition::Leaf(f));
-    }
-    let idx = top_tokens(inner);
-    let t: Vec<&Token> = idx.iter().map(|&i| &inner[i]).collect();
-    let name_at = t.iter().position(|t| matches!(t, Token::Ident(_)))?;
-    let Token::Ident(raw) = t[name_at] else { return None };
-    let op_at = t[..name_at].iter().position(|t| matches!(t, Token::Delim('<' | '>' | '=')))?;
-    let (left, n1) = media_op(&t[op_at..name_at])?;
-    let (right, n2) = media_op(&t[name_at + 1..])?;
-    if op_at + n1 != name_at {
-        return None;
-    }
-    let less = |c: MediaCmp| matches!(c, MediaCmp::Lt | MediaCmp::Le);
-    let more = |c: MediaCmp| matches!(c, MediaCmp::Gt | MediaCmp::Ge);
-    if !(less(left) && less(right) || more(left) && more(right)) {
-        return None;
-    }
-    let name = raw.to_ascii_lowercase();
-    let low = MediaFeature { name: name.clone(), cmp: flip(left), value: media_value(&inner[..idx[op_at]], in_container)? };
-    let hi_start = *idx.get(name_at + 1 + n2)?;
-    let high = MediaFeature { name, cmp: right, value: media_value(&inner[hi_start..], in_container)? };
-    Some(Condition::And(vec![Condition::Leaf(low), Condition::Leaf(high)]))
+/// A style range keeps all operands as token slices until substitution.
+/// Check for empty operands before evaluating any of their dependencies.
+pub(crate) struct StyleRange<'a> {
+    pub(crate) first: &'a [Token],
+    pub(crate) rest: Vec<(MediaCmp, &'a [Token])>,
 }
 
-fn parse_media_feature(inner: &[Token], in_container: bool) -> Option<MediaFeature> {
-    let idx = top_tokens(inner);
-    let t: Vec<&Token> = idx.iter().map(|&i| &inner[i]).collect();
-    // `name`, `name: value` or `name <op> value`.
-    if let Some(Token::Ident(raw)) = t.first().copied() {
+impl<'a> StyleRange<'a> {
+    pub(crate) fn parse(mut t: &'a [Token]) -> Option<Self> {
+        let operator = |token: &Token| matches!(token, Token::Delim('<' | '>' | '='));
+        let end = crate::tokenizer::find_top_level(t, 0, operator);
+        let first = trim_ws(&t[..end]);
+        if first.is_empty() || end == t.len() { return None; }
+        t = &t[end..];
+        let mut rest = Vec::new();
+        while !t.is_empty() {
+            let (cmp, n) = MediaCmp::read(t)?;
+            let end = crate::tokenizer::find_top_level(t, n, operator);
+            let operand = trim_ws(&t[n..end]);
+            if operand.is_empty() { return None; }
+            rest.push((cmp, operand));
+            t = &t[end..];
+        }
+        Some(Self { first, rest })
+    }
+}
+
+/// A range comparison followed by a nonempty media operand. Reject a
+/// separated equals sign even when the operand awaits variable substitution.
+fn media_operand(t: &[Token]) -> Option<(MediaCmp, &[Token])> {
+    let (cmp, n) = MediaCmp::read(t)?;
+    let operand = trim_ws(&t[n..]);
+    if operand.is_empty() || matches!(cmp, MediaCmp::Lt | MediaCmp::Gt) && operand.first() == Some(&Token::Delim('=')) {
+        return None;
+    }
+    Some((cmp, operand))
+}
+
+/// One media feature or a double-sided range. A feature between two
+/// comparisons is equivalent to two single-sided features joined by and.
+pub(crate) fn parse_media_range(inner: &[Token], in_container: bool) -> Option<Condition<MediaFeature>> {
+    let t = trim_ws(inner);
+    if let [Token::Ident(raw), tail @ ..] = t {
+        if tail.is_empty() {
+            let name = if raw.starts_with("--") { raw.clone() } else { raw.to_ascii_lowercase() };
+            return Some(Condition::Leaf(MediaFeature { name, cmp: MediaCmp::Bool, value: MediaValue::None }));
+        }
         let lower = raw.to_ascii_lowercase();
-        if t.len() == 1 {
-            return Some(MediaFeature { name: lower, cmp: MediaCmp::Bool, value: MediaValue::None });
-        }
-        if *t[1] == Token::Colon {
-            let (name, cmp) = if let Some(n) = lower.strip_prefix("min-") {
-                (n.to_string(), MediaCmp::Ge)
-            } else if let Some(n) = lower.strip_prefix("max-") {
-                (n.to_string(), MediaCmp::Le)
+        let tail = trim_ws(tail);
+        let (name, cmp, operand) = if let [Token::Colon, value @ ..] = tail {
+            let (name, cmp) = if let Some(name) = lower.strip_prefix("min-") {
+                (name.to_owned(), MediaCmp::Ge)
+            } else if let Some(name) = lower.strip_prefix("max-") {
+                (name.to_owned(), MediaCmp::Le)
             } else {
                 (lower, MediaCmp::Eq)
             };
-            let val_start = *idx.get(2)?;
-            return Some(MediaFeature { name, cmp, value: media_value(&inner[val_start..], in_container)? });
-        }
-        if let Some((cmp, n)) = media_op(&t[1..]) {
-            let val_start = *idx.get(1 + n)?;
-            return Some(MediaFeature {
-                name: lower,
-                cmp,
-                value: media_value(&inner[val_start..], in_container)?,
-            });
-        }
-        return None;
+            if value.is_empty() || cmp != MediaCmp::Eq && is_discrete(&name) { return None; }
+            (name, cmp, trim_ws(value))
+        } else {
+            if lower.starts_with("min-") || lower.starts_with("max-") || is_discrete(&lower) { return None; }
+            let (cmp, operand) = media_operand(tail)?;
+            (lower, cmp, operand)
+        };
+        let value = feature_value(&name, operand, in_container)?;
+        return Some(Condition::Leaf(MediaFeature { name, cmp, value }));
     }
-    // `value <op> name`; the double-sided form is `parse_media_range`'s.
-    let name_at = t.iter().position(|t| matches!(t, Token::Ident(_)))?;
-    let Token::Ident(raw) = t[name_at] else {
-        return None;
+
+    // Value first. A function or parenthesized expression is one operand.
+    let mut i = 0;
+    loop {
+        match t.get(i)? {
+            Token::Function(_) | Token::LeftParen => i = block_end(t, i) + 1,
+            Token::Ident(_) => return None,
+            Token::Delim('<' | '>' | '=') => break,
+            _ => i += 1,
+        }
+    }
+    let (left, rest) = media_operand(&t[i..])?;
+    let [Token::Ident(raw), tail @ ..] = rest else { return None };
+    let name = raw.to_ascii_lowercase();
+    if is_discrete(&name) { return None; }
+    let bound = if tail.is_empty() {
+        None
+    } else {
+        let (right, high) = media_operand(trim_ws(tail))?;
+        if !left.same_direction(right) { return None; }
+        Some((right, high))
     };
-    let op_at = t[..name_at]
-        .iter()
-        .position(|t| matches!(t, Token::Delim('<') | Token::Delim('>') | Token::Delim('=')))?;
-    let (cmp, n) = media_op(&t[op_at..name_at])?;
-    if op_at + n != name_at || name_at + 1 != t.len() {
-        return None;
-    }
-    Some(MediaFeature {
-        name: raw.to_ascii_lowercase(),
-        cmp: flip(cmp),
-        value: media_value(&inner[..idx[op_at]], in_container)?,
-    })
+    let value = feature_value(&name, &t[..i], in_container)?;
+    let low = MediaFeature { name, cmp: left.flipped(), value };
+    let Some((cmp, high)) = bound else { return Some(Condition::Leaf(low)) };
+    let value = feature_value(&low.name, high, in_container)?;
+    let high = MediaFeature { name: low.name.clone(), cmp, value };
+    Some(Condition::And(vec![Condition::Leaf(low), Condition::Leaf(high)]))
 }
 
 pub(crate) fn compare(actual: f32, cmp: MediaCmp, wanted: f32) -> bool {
@@ -469,6 +571,14 @@ pub(crate) fn compare(actual: f32, cmp: MediaCmp, wanted: f32) -> bool {
     }
 }
 
+impl ViewportCtx {
+    /// Dimensions in CSS pixels of the virtual screen exposed by Window.screen.
+    /// The screen contains the viewport, including when a window is enlarged.
+    pub fn screen_size(&self) -> (f32, f32) {
+        (self.width.max(1440.0), self.height.max(900.0))
+    }
+}
+
 impl MediaFeature {
     /// `None` for a feature this engine does not know (the query is then false).
     pub fn matches(&self, vp: &ViewportCtx) -> Option<bool> {
@@ -479,13 +589,16 @@ impl MediaFeature {
             }
             other => other.clone(),
         };
-        let ident = |wanted: &str, default: bool| -> Option<bool> {
+        let ident = |allowed: &[&str], wanted: &str, default: bool| -> Option<bool> {
             match (&self.cmp, &resolved) {
                 (MediaCmp::Bool, _) => Some(default),
-                (MediaCmp::Eq, MediaValue::Ident(v)) => Some(v == wanted),
+                (MediaCmp::Eq, MediaValue::Ident(v)) if allowed.contains(&v.as_str()) => Some(v == wanted),
                 _ => None,
             }
         };
+        if let Some((_, allowed, current, boolean)) = DISCRETE.iter().find(|d| d.0 == self.name) {
+            return ident(allowed, current, *boolean);
+        }
         let numeric = |actual: f32| -> Option<bool> {
             match (&self.cmp, &resolved) {
                 (MediaCmp::Bool, _) => Some(actual != 0.0),
@@ -497,30 +610,32 @@ impl MediaFeature {
             }
         };
         match self.name.as_str() {
-            "width" | "device-width" => numeric(vp.width),
-            "height" | "device-height" => numeric(vp.height),
+            "width" => numeric(vp.width),
+            "height" => numeric(vp.height),
+            "device-width" => numeric(vp.screen_size().0),
+            "device-height" => numeric(vp.screen_size().1),
             "aspect-ratio" | "device-aspect-ratio" => {
-                numeric(if vp.height > 0.0 { vp.width / vp.height } else { 0.0 })
+                let (w, h) = if self.name == "device-aspect-ratio" { vp.screen_size() } else { (vp.width, vp.height) };
+                let actual = if h > 0.0 { w / h } else { 0.0 };
+                // Ratios are exact: the tolerance of lengths would equate 59/81 with 0.72.
+                match (&self.cmp, &resolved) {
+                    (MediaCmp::Eq, MediaValue::Ratio(v) | MediaValue::Number(v)) => {
+                        Some((actual - v).abs() <= actual.abs() * 1e-6)
+                    }
+                    _ => numeric(actual),
+                }
             }
             "orientation" => ident(
+                &["portrait", "landscape"],
                 if vp.height >= vp.width { "portrait" } else { "landscape" },
                 true,
             ),
-            "prefers-color-scheme" => ident(if vp.dark_mode { "dark" } else { "light" }, true),
-            "prefers-reduced-motion" | "prefers-contrast" | "prefers-reduced-transparency" => {
-                ident("no-preference", false)
-            }
+            "prefers-color-scheme" => ident(&["light", "dark"], if vp.dark_mode { "dark" } else { "light" }, true),
             "resolution" | "-webkit-device-pixel-ratio" | "device-pixel-ratio" => {
                 numeric(vp.dpi)
             }
-            "hover" | "any-hover" => ident("hover", true),
-            "pointer" | "any-pointer" => ident("fine", true),
             "color" => numeric(8.0),
-            "monochrome" => numeric(0.0),
-            "color-gamut" => ident("srgb", true),
-            "update" => ident("fast", true),
-            "scripting" => ident("enabled", true),
-            "display-mode" => ident("browser", true),
+            "color-index" | "monochrome" | "grid" => numeric(0.0),
             _ => None,
         }
     }
@@ -528,10 +643,14 @@ impl MediaFeature {
 
 impl MediaQuery {
     pub fn matches(&self, vp: &ViewportCtx) -> bool {
+        self.matches_with(&|f| f.matches(vp))
+    }
+
+    pub(crate) fn matches_with(&self, feature: &dyn Fn(&MediaFeature) -> Option<bool>) -> bool {
         let type_ok = matches!(self.media_type, MediaType::All | MediaType::Screen);
         let cond = match &self.condition {
             None => Some(true),
-            Some(c) => c.eval(&|f| f.matches(vp)),
+            Some(c) => c.eval(feature),
         };
         match cond {
             // An unknown or malformed query is `not all`, negated or not.
@@ -544,5 +663,124 @@ impl MediaQuery {
 impl MediaQueryList {
     pub fn matches(&self, vp: &ViewportCtx) -> bool {
         self.queries.is_empty() || self.queries.iter().any(|q| q.matches(vp))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tokenizer::tokenize;
+
+    fn query(q: &str) -> Option<bool> {
+        let list = parse_media_query_list(&tokenize(q));
+        let [one] = &list.queries[..] else { return None };
+        let vp = ViewportCtx { width: 117.0, height: 76.0, ..ViewportCtx::default() };
+        (!matches!(one.condition, Some(Condition::Invalid))).then(|| one.matches(&vp))
+    }
+
+    #[test]
+    fn ranges_respect_operand_order_adjacency_and_nested_blocks() {
+        for valid in ["width <= 117px", "117px >= width", "200px > width >= 117px", "calc(58px + 59px) <= width < 118px"] {
+            assert_eq!(query(&format!("({valid})")), Some(true), "{valid}");
+        }
+        for invalid in ["width < = 118px", "1px < width > 0", "300px > width =", "0 < min-width <= 40px < 80px"] {
+            assert!(parse_media_range(&tokenize(invalid), false).is_none(), "{invalid}");
+        }
+        let tokens = tokenize("0 <= var(--width, if(style(--x = 2): 5px)) < 10px");
+        let range = StyleRange::parse(&tokens).unwrap();
+        assert_eq!(range.rest.len(), 2);
+        assert_eq!(range.rest[0].0, MediaCmp::Le);
+        assert_eq!(range.rest[1].0, MediaCmp::Lt);
+        assert!(StyleRange::parse(&tokenize("--a < = 1px")).is_none());
+    }
+
+    #[test]
+    fn custom_media_follows_sheet_order_case_and_live_viewports() {
+        use crate::ua::tests::{El, read};
+        let mut engine = crate::StyleEngine::new();
+        engine.add_author_stylesheet(crate::parse_stylesheet("
+            @custom-media --wide (--Width) and (color);
+            @custom-media --width false;
+            @media (--wide) { p { width: 10px } }
+            @media (--width) { p { width: 20px } }
+            @custom-media --a (--b), (color);
+            @custom-media --b (--a);
+            @media (--a) { p { width: 30px } }"));
+        let width = |engine: &crate::StyleEngine, width| {
+            read(&engine.compute_style(El("p"), None, &[], ViewportCtx { width, ..Default::default() }), "width")
+        };
+        assert_eq!(width(&engine, 500.), "auto");
+        engine.add_author_stylesheet(crate::parse_stylesheet("@custom-media --Width (width > 400px), print;"));
+        assert_eq!(width(&engine, 500.), "10px");
+        assert_eq!(width(&engine, 400.), "auto");
+        engine.add_author_stylesheet(crate::parse_stylesheet("@custom-media --Width true;"));
+        assert_eq!(width(&engine, 400.), "10px");
+    }
+
+    #[test]
+    fn custom_media_cssom_validates_preludes() {
+        use crate::parser::{cssom_rules, RuleContext};
+        let rules = cssom_rules("@custom-media --A/**/(color), print; @custom-media -- false;
+            @custom-media no true; @custom-media --bad(color); @custom-media --bad false true;
+            @custom-media --bad true!; @custom-media --bad {} @custom-media --empty", RuleContext::Sheet, true);
+        assert_eq!(rules.len(), 3);
+        assert_eq!(rules[0].text, "@custom-media --A (color), print;");
+        assert_eq!(rules[1].text, "@custom-media -- false;");
+        assert_eq!(rules[2].text, "@custom-media --empty;");
+    }
+
+    #[test]
+    fn media_container_units_use_the_live_viewport_without_element_axes() {
+        let _units = crate::values::UnitExtrasGuard::push(crate::values::UnitExtras {
+            cq_width: Some(20.), cq_height: Some(30.), vertical: true, ..Default::default()
+        });
+        for (axis, unit) in [("width", "cqw"), ("width", "cqi"), ("width", "cqmax"),
+            ("height", "cqh"), ("height", "cqb"), ("height", "cqmin")] {
+            assert_eq!(query(&format!("({axis}: 100{unit})")), Some(true));
+            assert_eq!(query(&format!("({axis}: 90{unit})")), Some(false));
+        }
+    }
+
+    #[test]
+    fn screen_features_are_distinct_from_viewport_and_integer_features_reject_ratios() {
+        assert_eq!(query("(width:117px) and (device-width > 117px)"), Some(true));
+        assert_eq!(query("(height:76px) and (device-height > 76px)"), Some(true));
+        assert_eq!(query("(device-aspect-ratio:8/5) and (aspect-ratio:117/76)"), Some(true));
+        for q in ["not (color: 1.0)", "not (min-color-index: 1/1)", "not (monochrome: 1px)",
+            "not (min-grid: 1)", "not (grid:2)", "not (grid = 1)"] {
+            assert_eq!(query(q), Some(false), "{q}");
+        }
+        assert_eq!(query("(grid:0) and (color >= 8) and (monochrome:0)"), Some(true));
+    }
+
+    #[test]
+    fn general_enclosed_parses_as_unknown_and_logic_is_three_valued() {
+        // `None`: does not parse; `Some(matches)` otherwise.
+        for q in ["(0px : width : 0px)", "(min-width > -0)", "(width > = 0px)", "not unknown(width)", "(min-orientation)"] {
+            assert_eq!(query(q), Some(false), "{q}");
+        }
+        for q in ["all and (orientation) or (orientation)", "screen and (width) or (height)", "(orientation) and not (orientation)", "not not (orientation)"] {
+            assert_eq!(query(q), None, "{q}");
+        }
+        assert_eq!(query("(unknown) or (width)"), Some(true));
+        assert_eq!(query("not ((unknown) and (height: 1px))"), Some(true));
+        assert_eq!(query("not ((unknown) or (width))"), Some(false));
+        assert_eq!(query("not (unknown)"), Some(false));
+        assert_eq!(query("(min-width: -1px)"), Some(true));
+        assert_eq!(query("(0px < width <= 117px)"), Some(true));
+        assert_eq!(query("(min-width: 1px"), Some(true));
+
+        // A discrete feature takes its own keywords only; others are unknown under `not` too.
+        for q in ["(color-gamut: dci-p3)", "not (color-gamut: dci-p3)", "not (prefers-color-scheme: none)",
+            "not (hover >= hover)", "not (aspect-ratio > -1)", "not (min-resolution: -3dpi)"] {
+            assert_eq!(query(q), Some(false), "{q}");
+        }
+        for q in ["(forced-colors: none)", "(overflow-block: scroll)", "not (scan: progressive)", "(grid: 0)",
+            "(max-aspect-ratio: 2/calc(-1))", "(aspect-ratio: 117/76)", "not (aspect-ratio: 59/38)"] {
+            assert_eq!(query(q), Some(true), "{q}");
+        }
+        for q in ["not and", "only layer", "and"] {
+            assert_eq!(query(q), None, "{q}");
+        }
     }
 }

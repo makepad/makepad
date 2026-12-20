@@ -51,6 +51,11 @@ impl Affine {
         Affine { a: m[0], b: m[1], c: m[2], d: m[3], tx: m[4], ty: m[5] }
     }
 
+    /// `[a, b, c, d, tx, ty]`, as `from_array` takes it.
+    pub fn to_array(&self) -> [f32; 6] {
+        [self.a, self.b, self.c, self.d, self.tx, self.ty]
+    }
+
     pub fn translation(x: f32, y: f32) -> Affine {
         Affine { tx: x, ty: y, ..Affine::IDENTITY }
     }

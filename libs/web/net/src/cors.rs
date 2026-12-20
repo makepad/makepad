@@ -1,11 +1,12 @@
 #![forbid(unsafe_code)]
 
 use crate::client::is_potentially_trustworthy;
-use crate::http::{single, split_header_values, token, values, Headers};
+use crate::http::{header_items, header_name_in, single, token, values, Headers};
 use crate::mime::MimeType;
 use crate::{ClientProfile, NetError, NetLimits, NetTransport, Origin, RawHttpRequest};
 use std::{
-    collections::HashMap,
+    collections::{BTreeMap, HashMap},
+    sync::Arc,
     time::{Duration, Instant},
 };
 
@@ -56,83 +57,59 @@ fn cmp_decimal_str(a: &str, b: &str) -> std::cmp::Ordering {
 
 /// True if `(name, value)` is a WHATWG Fetch §2.2.2 CORS-safelisted request header.
 pub fn is_cors_safelisted_request_header(name: &str, value: &str) -> bool {
-    safelisted(&name.to_ascii_lowercase(), trim_http_ws(value))
+    safelisted(name, trim_http_ws(value))
 }
 
 /// True if `(name, value)` is a WHATWG Fetch §2.2.2 no-CORS-safelisted request header
 /// (`Accept`, `Accept-Language`, `Content-Language`, `Content-Type` — excluding `Range`).
 pub fn is_no_cors_safelisted_request_header(name: &str, value: &str) -> bool {
-    let lower = name.to_ascii_lowercase();
-    matches!(
-        lower.as_str(),
-        "accept" | "accept-language" | "content-language" | "content-type"
-    ) && safelisted(&lower, trim_http_ws(value))
+    !name.eq_ignore_ascii_case("range") && is_cors_safelisted_request_header(name, value)
 }
 
 /// True if `name` is a WHATWG Fetch §2.2.2 CORS-safelisted response-header name.
 pub fn is_cors_safelisted_response_header(name: &str) -> bool {
-    matches!(
-        name.to_ascii_lowercase().as_str(),
-        "cache-control"
-            | "content-language"
-            | "content-length"
-            | "content-type"
-            | "expires"
-            | "last-modified"
-            | "pragma"
-    )
+    header_name_in(name, &[
+        "cache-control",
+        "content-language",
+        "content-length",
+        "content-type",
+        "expires",
+        "last-modified",
+        "pragma",
+    ])
 }
 
 fn safelisted(name: &str, value: &str) -> bool {
-    if value.chars().count() > 128 {
+    if value.len() > 128 && value.chars().count() > 128 {
         return false;
     }
+    // A Fetch byte string is Latin-1. Tab is the only allowed control byte.
     let safe_bytes = || {
-        value.chars().all(|c| {
-            let b = c as u32;
-            b <= 0xFF
-                && !(b < 32 && b != 9
-                    || b == 127
-                    || matches!(
-                        b,
-                        0x22 | 0x28
-                            | 0x29
-                            | 0x3A
-                            | 0x3C
-                            | 0x3E
-                            | 0x3F
-                            | 0x40
-                            | 0x5B
-                            | 0x5C
-                            | 0x5D
-                            | 0x7B
-                            | 0x7D
-                    ))
-        })
+        value.chars().all(|c| u8::try_from(c).is_ok_and(|b| {
+            (b == b'\t' || !b.is_ascii_control()) && !br#""():<>?@[\]{}"#.contains(&b)
+        }))
     };
-    match name {
-        "accept" => safe_bytes(),
-        "accept-language" | "content-language" => value
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b" *,-.;=".contains(&b)),
-        "content-type" => {
-            safe_bytes()
-                && MimeType::parse(value).is_some_and(|m| {
-                    matches!(
-                        m.essence().as_str(),
-                        "application/x-www-form-urlencoded" | "multipart/form-data" | "text/plain"
-                    )
-                })
-        }
-        "range" => value
-            .strip_prefix("bytes=")
+    if name.eq_ignore_ascii_case("accept") {
+        safe_bytes()
+    } else if header_name_in(name, &["accept-language", "content-language"]) {
+        value.bytes().all(|b| b.is_ascii_alphanumeric() || b" *,-.;=".contains(&b))
+    } else if name.eq_ignore_ascii_case("content-type") {
+        safe_bytes() && MimeType::parse(value).is_some_and(|m| {
+            matches!(
+                (m.type_.as_str(), m.subtype.as_str()),
+                ("application", "x-www-form-urlencoded") | ("multipart", "form-data") | ("text", "plain")
+            )
+        })
+    } else if name.eq_ignore_ascii_case("range") {
+        value.strip_prefix("bytes=")
             .and_then(|v| v.split_once('-'))
             .is_some_and(|(a, b)| {
                 !a.is_empty()
                     && a.bytes().chain(b.bytes()).all(|n| n.is_ascii_digit())
                     && (b.is_empty() || cmp_decimal_str(a, b) != std::cmp::Ordering::Greater)
-            }),
-        _ => false,
+            })
+    } else {
+        false
     }
 }
 /// Upper bound for `Access-Control-Max-Age` caching (24 hours, matching
@@ -143,43 +120,50 @@ fn trim_http_ws(s: &str) -> &str {
     s.trim_matches([' ', '\t'])
 }
 
-fn unsafe_names(headers: &Headers) -> Vec<String> {
-    // Combine duplicate headers of the same name per Fetch's header list `get`
-    // (HTTP tab/space trimmed, joined by ", ") before evaluating CORS-safelisted limits.
-    let mut combined: Vec<(String, String)> = Vec::new();
-    for (name, value) in headers {
-        let lower = name.to_ascii_lowercase();
-        let trimmed = trim_http_ws(value);
-        if let Some((_, existing)) = combined.iter_mut().find(|(k, _)| *k == lower) {
-            existing.push_str(", ");
-            existing.push_str(trimmed);
-        } else {
-            combined.push((lower, trimmed.to_owned()));
-        }
+/// The client hints Chromium lets a script set on a simple request.
+fn safelisted_hint(name: &str, value: &str) -> bool {
+    let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+    if name.eq_ignore_ascii_case("save-data") {
+        value.eq_ignore_ascii_case("on")
+    } else if header_name_in(name, &["width", "viewport-width", "rtt"]) {
+        digits(value)
+    } else if header_name_in(name, &["device-memory", "dpr", "downlink"]) {
+        let (whole, fraction) = value.split_once('.').unwrap_or((value, "0"));
+        digits(whole) && digits(fraction)
+    } else {
+        name.eq_ignore_ascii_case("ect") && matches!(value, "slow-2g" | "2g" | "3g" | "4g")
     }
-    let mut unsafe_fields = Vec::new();
-    let mut safe_fields = Vec::new();
+}
+
+fn unsafe_names(headers: &Headers, wire: crate::WireProfile) -> Vec<String> {
+    // Fetch checks each header list entry before combining fields for transport.
+    // The aggregate byte budget excludes separators added on the wire.
+    let mut names = Vec::new();
     let mut safe_size = 0usize;
-    for (name, value) in combined {
-        if safelisted(&name, &value) {
+    for (name, value) in headers {
+        let value = trim_http_ws(value);
+        if safelisted(name, value) || wire == crate::WireProfile::ChromiumMacOs && safelisted_hint(name, value) {
             safe_size += value.chars().count();
-            safe_fields.push(name);
+            if safe_size > 1024 {
+                // All fields now require preflight, including the rest of the list.
+                names = headers.iter().map(|(name, _)| name.to_ascii_lowercase()).collect();
+                break;
+            }
         } else {
-            unsafe_fields.push(name);
+            names.push(name.to_ascii_lowercase());
         }
     }
-    if safe_size > 1024 {
-        unsafe_fields.extend(safe_fields);
-    }
-    unsafe_fields.sort_unstable();
-    unsafe_fields.dedup();
-    unsafe_fields
+    names.sort_unstable();
+    names.dedup();
+    names
 }
 fn simple_method(method: &str) -> bool {
     matches!(method, "GET" | "POST" | "HEAD")
 }
-const MAX_PREFLIGHT_CACHE_ENTRIES: usize = 1024;
+const MAX_PREFLIGHT_CACHE_ENTRIES: usize = 4096;
 
+/// What a grant is good for. A grant to one origin, or without credentials, says nothing about
+/// another origin or a credentialed request.
 #[derive(Hash, Eq, PartialEq, Clone)]
 struct CacheBucketKey {
     origin: Origin,
@@ -191,6 +175,8 @@ struct CacheBucketKey {
 struct CacheBucket {
     methods: HashMap<String, Instant>,
     headers: HashMap<String, Instant>,
+    /// When it was last used: its place in [`Preflights::by_use`].
+    used: u64,
 }
 
 pub(crate) struct PreflightPlan {
@@ -206,16 +192,37 @@ pub(crate) struct PreflightResult {
     expiry: Option<Instant>,
 }
 
+/// The grants of one client, at most `MAX_PREFLIGHT_CACHE_ENTRIES` buckets of them. The least
+/// recently used bucket makes room for a new one.
 #[derive(Default)]
-pub(crate) struct Preflights(HashMap<CacheBucketKey, CacheBucket>);
+pub(crate) struct Preflights {
+    buckets: HashMap<Arc<CacheBucketKey>, CacheBucket>,
+    by_use: BTreeMap<u64, Arc<CacheBucketKey>>,
+    clock: u64,
+}
 
 impl Preflights {
-    fn prune(&mut self, now: Instant) {
-        self.0.retain(|_, bucket| {
-            bucket.methods.retain(|_, exp| *exp > now);
-            bucket.headers.retain(|_, exp| *exp > now);
-            !bucket.methods.is_empty() || !bucket.headers.is_empty()
-        });
+    fn remove(&mut self, key: &CacheBucketKey) {
+        if let Some(bucket) = self.buckets.remove(key) {
+            self.by_use.remove(&bucket.used);
+        }
+    }
+
+    /// The unexpired grants of `key`, now the most recently used ones.
+    fn fresh(&mut self, key: &CacheBucketKey, now: Instant) -> Option<&CacheBucket> {
+        let bucket = self.buckets.get_mut(key)?;
+        bucket.methods.retain(|_, expiry| *expiry > now);
+        bucket.headers.retain(|_, expiry| *expiry > now);
+        if bucket.methods.is_empty() && bucket.headers.is_empty() {
+            self.remove(key);
+            return None;
+        }
+        self.clock += 1;
+        let bucket = self.buckets.get_mut(key)?;
+        let key = self.by_use.remove(&bucket.used)?;
+        self.by_use.insert(self.clock, key);
+        bucket.used = self.clock;
+        Some(bucket)
     }
 
     pub(crate) fn missing(
@@ -223,32 +230,32 @@ impl Preflights {
         req: &RawHttpRequest,
         origin: &Origin,
         credentials: CredentialsMode,
+        wire: crate::WireProfile,
     ) -> Option<PreflightPlan> {
-        let names = unsafe_names(&req.headers);
+        let names = unsafe_names(&req.headers, wire);
         if names.is_empty() && simple_method(&req.method) {
             return None;
         }
         let now = Instant::now();
-        self.prune(now);
-        let bucket_key = CacheBucketKey {
+        let include = credentials == CredentialsMode::Include;
+        let mut bucket_key = CacheBucketKey {
             origin: origin.clone(),
             url: req.url.without_fragment(),
-            credentials: credentials == CredentialsMode::Include,
+            credentials: true,
         };
-        if let Some(bucket) = self.0.get(&bucket_key) {
-            let method_ok = simple_method(&req.method)
-                || bucket.methods.get(&req.method).is_some_and(|e| *e > now)
-                || (!bucket_key.credentials
-                    && bucket.methods.get("*").is_some_and(|e| *e > now));
-            let headers_ok = names.iter().all(|h| {
-                bucket.headers.get(h).is_some_and(|e| *e > now)
-                    || (!bucket_key.credentials
-                        && h != "authorization"
-                        && bucket.headers.get("*").is_some_and(|e| *e > now))
-            });
-            if method_ok && headers_ok {
-                return None;
-            }
+        // A credentialed grant can also serve an anonymous request. Each
+        // method and header is a separate entry, possibly in either bucket.
+        let mut method_ok = simple_method(&req.method);
+        let mut missing: Vec<&String> = names.iter().collect();
+        for credentialed in [true, include] {
+            bucket_key.credentials = credentialed;
+            let Some(bucket) = self.fresh(&bucket_key, now) else { continue };
+            method_ok |= bucket.methods.contains_key(&req.method) || (!include && bucket.methods.contains_key("*"));
+            let any_header = !include && bucket.headers.contains_key("*");
+            missing.retain(|name| !(bucket.headers.contains_key(*name) || any_header && *name != "authorization"));
+        }
+        if method_ok && missing.is_empty() {
+            return None;
         }
         Some(PreflightPlan {
             bucket: bucket_key,
@@ -261,7 +268,7 @@ impl Preflights {
         let now = Instant::now();
         match result.expiry.filter(|&exp| exp > now) {
             None => {
-                if let Some(bucket) = self.0.get_mut(&result.bucket) {
+                if let Some(bucket) = self.buckets.get_mut(&result.bucket) {
                     for m in &result.allowed_methods {
                         bucket.methods.remove(m);
                     }
@@ -269,19 +276,22 @@ impl Preflights {
                         bucket.headers.remove(&h.to_ascii_lowercase());
                     }
                     if bucket.methods.is_empty() && bucket.headers.is_empty() {
-                        self.0.remove(&result.bucket);
+                        self.remove(&result.bucket);
                     }
                 }
             }
             Some(expiry) => {
-                if !self.0.contains_key(&result.bucket) && self.0.len() >= MAX_PREFLIGHT_CACHE_ENTRIES
-                {
-                    self.prune(now);
-                    if self.0.len() >= MAX_PREFLIGHT_CACHE_ENTRIES {
-                        self.0.clear();
+                if self.buckets.len() >= MAX_PREFLIGHT_CACHE_ENTRIES && !self.buckets.contains_key(&result.bucket) {
+                    if let Some((_, coldest)) = self.by_use.pop_first() {
+                        self.buckets.remove(&coldest);
                     }
                 }
-                let bucket = self.0.entry(result.bucket).or_default();
+                self.clock += 1;
+                let key = Arc::new(result.bucket);
+                let bucket = self.buckets.entry(key.clone()).or_default();
+                self.by_use.remove(&bucket.used);
+                bucket.used = self.clock;
+                self.by_use.insert(self.clock, key);
                 for m in result.allowed_methods {
                     bucket.methods.insert(m, expiry);
                 }
@@ -294,34 +304,20 @@ impl Preflights {
 
     /// WHATWG Fetch §4.9.1 CORS-preflight cache clear for `(origin, url)`.
     pub(crate) fn clear(&mut self, origin: &Origin, url: &str) {
-        self.0.retain(|k, _| !(k.origin == *origin && k.url == url));
+        let mut key = CacheBucketKey { origin: origin.clone(), url: url.to_owned(), credentials: true };
+        self.remove(&key);
+        key.credentials = false;
+        self.remove(&key);
     }
 }
 
 fn parse_cors_token_list(headers: &Headers, name: &str) -> Result<Vec<String>, NetError> {
-    let mut combined = String::new();
-    let mut any = false;
-    for v in values(headers, name) {
-        if any {
-            combined.push_str(", ");
-        }
-        combined.push_str(v);
-        any = true;
-    }
-    if !any {
-        return Ok(Vec::new());
-    }
-    let mut out = Vec::new();
-    for item in split_header_values(&combined) {
-        if item.is_empty() {
-            continue;
-        }
-        if !token(&item) {
-            return Err(NetError::Cors);
-        }
-        out.push(item);
-    }
-    Ok(out)
+    // A quote anywhere makes this token list invalid, so fields can be read separately.
+    values(headers, name)
+        .flat_map(header_items)
+        .filter(|item| !item.is_empty())
+        .map(|item| token(item).then(|| item.to_owned()).ok_or(NetError::Cors))
+        .collect()
 }
 
 impl PreflightPlan {
@@ -339,36 +335,36 @@ impl PreflightPlan {
         sec_fetch_site: &str,
         referer: Option<&str>,
     ) -> Result<PreflightResult, NetError> {
-        let now = Instant::now();
-        let mut headers = vec![
-            ("Origin".into(), origin.to_string()),
-            ("Access-Control-Request-Method".into(), self.method.clone()),
-        ];
-        if !self.names.is_empty() {
-            // WHATWG Fetch §4.9 step 3: byte-lowercased, sorted, comma-joined without spaces.
-            headers.push(("Access-Control-Request-Headers".into(), self.names.join(",")));
-        }
-        if let Some(referer) = referer {
-            headers.push(("Referer".into(), referer.into()));
-        }
-        if !profile.user_agent.is_empty() {
-            headers.push(("User-Agent".into(), profile.user_agent.clone()));
-        }
-        headers.push(("Accept".into(), "*/*".into()));
-        if !profile.accept_language.is_empty() {
-            headers.push(("Accept-Language".into(), profile.accept_language.clone()));
-        }
-        if profile.send_fetch_metadata && is_potentially_trustworthy(&req.url) {
-            let dest = ("Sec-Fetch-Dest".into(), "empty".into());
-            let mode = ("Sec-Fetch-Mode".into(), "cors".into());
-            let site = ("Sec-Fetch-Site".into(), sec_fetch_site.into());
-            headers.extend(match profile.wire_profile {
-                crate::WireProfile::SafariMacOs => [dest, mode, site],
-                crate::WireProfile::ChromiumMacOs => [site, mode, dest],
-            });
-        }
-        headers.push(("Accept-Encoding".into(), crate::client::accept_encoding(&req.url, profile.wire_profile).into()));
-        headers.push(("Priority".into(), "u=1, i".into()));
+        let metadata = profile.send_fetch_metadata && is_potentially_trustworthy(&req.url);
+        let requested = ("Access-Control-Request-Method", Some(self.method.as_str()));
+        // WHATWG Fetch §4.9 step 3: byte-lowercased, sorted, comma-joined without spaces.
+        let names = (!self.names.is_empty()).then(|| self.names.join(","));
+        let names = ("Access-Control-Request-Headers", names.as_deref());
+        let origin_value = origin.to_string();
+        let from = ("Origin", Some(origin_value.as_str()));
+        let user_agent = ("User-Agent", (!profile.user_agent.is_empty()).then_some(profile.user_agent.as_str()));
+        let accept = ("Accept", Some("*/*"));
+        let language = ("Accept-Language", (!profile.accept_language.is_empty()).then_some(profile.accept_language.as_str()));
+        let encoding = ("Accept-Encoding", Some(crate::client::accept_encoding(&req.url, profile.wire_profile)));
+        let site = ("Sec-Fetch-Site", metadata.then_some(sec_fetch_site));
+        let dest = ("Sec-Fetch-Dest", metadata.then_some("empty"));
+        let priority = ("Priority", Some("u=1, i"));
+        let referer = ("Referer", referer);
+        let fields = match profile.wire_profile {
+            crate::WireProfile::SafariMacOs => [
+                from, requested, names, referer, user_agent, accept, language, dest,
+                ("Sec-Fetch-Mode", metadata.then_some("cors")), site, encoding, priority,
+            ],
+            // Chrome names the mode on insecure targets as well.
+            crate::WireProfile::ChromiumMacOs => [
+                accept, requested, names, from, user_agent,
+                ("Sec-Fetch-Mode", profile.send_fetch_metadata.then_some("cors")), site, dest,
+                referer, encoding, language, priority,
+            ],
+        };
+        let headers = fields.into_iter()
+            .filter_map(|(name, value)| value.map(|value| (name.into(), value.into())))
+            .collect();
         let request = RawHttpRequest {
             method: "OPTIONS".into(),
             url: req.url.clone(),
@@ -403,10 +399,13 @@ impl PreflightPlan {
                     s.parse::<u64>()
                         .unwrap_or(MAX_PREFLIGHT_AGE_SECS)
                         .min(MAX_PREFLIGHT_AGE_SECS)
+                } else if s.is_empty() {
+                    5
                 } else {
                     0
                 }
             });
+        let now = Instant::now();
         let expiry = now
             .checked_add(Duration::from_secs(age))
             .filter(|exp| *exp > now);
@@ -420,32 +419,17 @@ impl PreflightPlan {
 }
 
 pub(crate) fn filter_response(headers: &mut Headers, cors: bool, credentials: CredentialsMode) {
-    let mut combined = String::new();
-    let mut any = false;
-    for v in values(headers, "access-control-expose-headers") {
-        if any {
-            combined.push_str(", ");
-        }
-        combined.push_str(v);
-        any = true;
-    }
-    let exposed: Vec<String> = if any {
-        split_header_values(&combined)
-            .into_iter()
-            .filter(|s| token(s))
-            .map(|s| s.to_ascii_lowercase())
-            .collect()
+    // A malformed member invalidates the whole list, including any wildcard.
+    let exposed = if cors {
+        parse_cors_token_list(headers, "access-control-expose-headers").unwrap_or_default()
     } else {
         Vec::new()
     };
+    let all = !cors || credentials != CredentialsMode::Include && exposed.iter().any(|s| s == "*");
     headers.retain(|(k, _)| {
-        let k = k.to_ascii_lowercase();
-        !matches!(k.as_str(), "set-cookie" | "set-cookie2")
-            && (!cors
-                || is_cors_safelisted_response_header(&k)
-                || exposed
-                    .iter()
-                    .any(|s| *s == k || (s == "*" && credentials != CredentialsMode::Include)))
+        !crate::fetch::is_forbidden_response_header(k)
+            && (all || is_cors_safelisted_response_header(k)
+                || exposed.iter().any(|s| s.eq_ignore_ascii_case(k)))
     });
 }
 
@@ -453,6 +437,30 @@ pub(crate) fn filter_response(headers: &mut Headers, cors: bool, credentials: Cr
 mod fetch_tests {
     use crate::{CredentialsMode, FetchClient, FetchRequest, MockTransport, NetError, RawHttpResponse, Url};
     use crate::http::values;
+
+    #[test]
+    fn safelisted_bytes_and_aggregate_preflight_budget() {
+        use super::{is_cors_safelisted_request_header as allowed, is_no_cors_safelisted_request_header};
+        use crate::WireProfile::{ChromiumMacOs, SafariMacOs};
+        for byte in 0..=u8::MAX {
+            let value = format!("a{}b", char::from(byte));
+            let forbidden = matches!(
+                byte, 0..=8 | 10..=31 | 34 | 40 | 41 | 58 | 60 | 62..=64 | 91..=93 | 123 | 125 | 127
+            );
+            assert_eq!(allowed("AcCePt", &value), !forbidden, "byte {byte}");
+        }
+        assert!(!allowed("accept", "\u{100}"));
+        assert!(allowed("rAnGe", "bytes=3-"));
+        assert!(!is_no_cors_safelisted_request_header("rAnGe", "bytes=3-"));
+
+        let mut fields = vec![("AcCePt".into(), "é".repeat(128)); 8];
+        fields.push(("X-Key".into(), "value".into()));
+        assert_eq!(super::unsafe_names(&fields, ChromiumMacOs), ["x-key"]);
+        fields.push(("rTT".into(), " 1\t".into()));
+        fields.push(("X-SeConD".into(), "value".into()));
+        assert_eq!(super::unsafe_names(&fields, SafariMacOs), ["rtt", "x-key", "x-second"]);
+        assert_eq!(super::unsafe_names(&fields, ChromiumMacOs), ["accept", "rtt", "x-key", "x-second"]);
+    }
 
     #[test]
     fn cors_credentials_include_vs_anonymous_cookie_and_acao_enforcement() {
@@ -477,6 +485,53 @@ mod fetch_tests {
             if allowed { response.unwrap(); } else { assert!(matches!(response, Err(NetError::Cors))); }
             let requests = client.transport.requests();
             assert_eq!(values(&requests.last().unwrap().headers, "cookie").next(), cookie.then_some("session=1"));
+        }
+    }
+
+    #[test]
+    fn preflight_credentials_and_blank_age() {
+        let source = Url::parse("https://source.test/").unwrap();
+        let target = Url::parse("https://target.test/api").unwrap();
+        for (first, second, count) in [
+            (CredentialsMode::Include, CredentialsMode::Omit, 1),
+            (CredentialsMode::Omit, CredentialsMode::Include, 2),
+        ] {
+            let mut client = FetchClient::new(MockTransport::default());
+            let mut res = RawHttpResponse::new(204, []);
+            res.headers = [
+                ("Access-Control-Allow-Origin", "https://source.test"),
+                ("Access-Control-Allow-Credentials", "true"),
+                ("Access-Control-Allow-Methods", "PUT"),
+                ("Access-Control-Allow-Headers", "X-Test"),
+                ("Access-Control-Max-Age", ""),
+            ].map(|(k, v)| (k.into(), v.into())).to_vec();
+            client.transport.insert("OPTIONS", &target, res.clone());
+            client.transport.insert("PUT", &target, res);
+            let mut req = FetchRequest::cors(target.clone(), source.origin());
+            req.method = "PUT".into();
+            req.headers.push(("X-Test".into(), "1".into()));
+            for mode in [first, second] {
+                req.credentials = mode;
+                client.fetch(req.clone()).unwrap();
+            }
+            assert_eq!(client.transport.requests().iter().filter(|r| r.method == "OPTIONS").count(), count);
+        }
+    }
+
+    /// `cors/client-hint-request-headers` and `client-hint-request-headers-2`.
+    #[test]
+    fn chromium_safelists_client_hints_with_valid_values() {
+        use super::unsafe_names;
+        use crate::WireProfile::{ChromiumMacOs, SafariMacOs};
+        for (name, good, bad) in [
+            ("Save-Data", ["on", "ON"], ["", "off"]), ("Device-Memory", ["1.0", "8"], ["", "1."]),
+            ("DPR", ["2.0", "2"], ["", "-1"]), ("Width", ["35", "0"], ["", "3.5"]),
+            ("Viewport-Width", ["42", "1"], ["", "x"]), ("RTT", ["1", "300"], ["", "-1"]),
+            ("Downlink", ["1.0", "10"], ["", "-1.0"]), ("ECT", ["slow-2g", "4g"], ["", "6g"]),
+        ] {
+            let names = |value: &str, wire| unsafe_names(&vec![(name.into(), value.into())], wire).len();
+            assert_eq!(good.map(|v| (names(v, ChromiumMacOs), names(v, SafariMacOs))), [(0, 1); 2], "{name}");
+            assert_eq!(bad.map(|v| names(v, ChromiumMacOs)), [1; 2], "{name}");
         }
     }
 

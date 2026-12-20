@@ -56,6 +56,10 @@ impl QuicEndpoint {
     pub fn local_addr(&self) -> Result<SocketAddr> {
         self.socket.local_addr()
     }
+
+    pub(crate) fn peer_addr(&self) -> Option<SocketAddr> {
+        self.peer
+    }
     pub fn poll(&mut self) -> Result<()> {
         if self.conn.as_ref().is_some_and(|c| !c.connected() && !c.closed())
             && self.start.elapsed() >= self.handshake_timeout

@@ -103,6 +103,7 @@ enum AtomKind {
         fragment: usize,
         space: bool,
         is_tab: bool,
+        trimmed: bool,
         hung: bool,
         soft_hyphen: Option<char>,
         /// A cursive unit: emitted alone, its logical text kept beside the line.
@@ -184,6 +185,8 @@ pub(crate) fn emit_bidi_line<'a>(
     // Step 2: Expand pieces into uniform-level visual atoms with ancestor inline-box stacks.
     let mut cur_stack: Vec<usize> = st.open.clone();
     let mut atoms: Vec<LineAtom> = Vec::new();
+    // `(atom index, level)` of each isolate edge in the line.
+    let mut barriers: Vec<(usize, u8)> = Vec::new();
     let mut seen_inline = !cur_stack.is_empty();
     let mut seen_content = false;
     let mut next_logical = 0u32;
@@ -294,6 +297,7 @@ pub(crate) fn emit_bidi_line<'a>(
                                 gaps: if is_last_sub && last { gaps } else { 0 },
                                 space,
                                 is_tab: p.split == SPLIT_TAB,
+                                trimmed: p.trimmed,
                                 hung: p.hung,
                                 soft_hyphen: if is_last_sub && last { soft_ch } else { None },
                                 shaping,
@@ -308,6 +312,7 @@ pub(crate) fn emit_bidi_line<'a>(
                 }
             }
             PieceKind::Open(i) => {
+                if bidi.isolate_edges[p.seg_idx] { barriers.push((atoms.len(), p.bidi_level)); }
                 seen_inline = true;
                 let ib = &st.boxes[i];
                 if if ib.ltr { ib.left > 0.0 || ib.margin_left != 0.0 } else { ib.right > 0.0 || ib.margin_right != 0.0 } {
@@ -337,6 +342,7 @@ pub(crate) fn emit_bidi_line<'a>(
                 } else if let Some(pos) = cur_stack.iter().rposition(|&x| x == i) {
                     cur_stack.remove(pos);
                 }
+                if bidi.isolate_edges[p.seg_idx] { barriers.push((atoms.len(), p.bidi_level)); }
             }
             PieceKind::Atomic { child, above, height, edge, .. } => {
                 seen_inline = true;
@@ -365,10 +371,15 @@ pub(crate) fn emit_bidi_line<'a>(
                     abs.inline_owner = (p.owner > 0).then(|| st.boxes[p.owner].child);
                     abs.stacking_parent_order = st.inline_stacking_parent(p.owner);
                     st.inner.abs.push(abs);
-                } else if (!seen_inline && p.owner == 0)
-                    || !child.style.box_style.inset.left.is_auto()
-                    || !child.style.box_style.inset.right.is_auto()
-                {
+                } else if (!seen_inline && p.owner == 0) || {
+                    // The line axis is the height of a vertical box.
+                    let inset = &child.style.box_style.pos.inset;
+                    if st.b.style.inherited.writing_mode().is_vertical() {
+                        !inset.top.is_auto() || !inset.bottom.is_auto()
+                    } else {
+                        !inset.left.is_auto() || !inset.right.is_auto()
+                    }
+                } {
                     // A specified inline-axis inset resolves x against the containing
                     // block. Its out-of-flow anchor needs only the line's y and must
                     // not split a visual bidi run or its enclosing inline fragments.
@@ -418,8 +429,21 @@ pub(crate) fn emit_bidi_line<'a>(
     }
     st.open = cur_stack;
 
-    // Step 3: UAX #9 Rule L2 visual reordering.
-    reorder_by_levels(&mut atoms, |a| a.level);
+    // Step 3: UAX #9 Rule L2 visual reordering. The isolate controls make no atoms, so their
+    // levels stand in for them, or an isolate's content would reverse with the text beside it.
+    if barriers.is_empty() {
+        reorder_by_levels(&mut atoms, |a| a.level);
+    } else {
+        let mut barriers = barriers.into_iter().peekable();
+        let mut order = Vec::new();
+        let count = atoms.len();
+        for (i, atom) in atoms.drain(..).enumerate().map(|(i, a)| (i, Some(a))).chain([(count, None)]) {
+            while let Some((_, level)) = barriers.next_if(|b| b.0 <= i) { order.push((level, None)); }
+            if let Some(atom) = atom { order.push((atom.level, Some(atom))); }
+        }
+        reorder_by_levels(&mut order, |a| a.0);
+        atoms.extend(order.into_iter().filter_map(|a| a.1));
+    }
 
     // Step 4: Locate the outermost visual runs per inline box and compute
     // visual-order CSS Text 3 §8.2 letter-spacing boundary adjustments.
@@ -608,11 +632,11 @@ pub(crate) fn emit_bidi_line<'a>(
 
         let ls_adj = atom_ls_adj[atom_i];
         match atom.kind {
-            AtomKind::Text { item, text, font, width, gaps, space, is_tab, hung, soft_hyphen, shaping, .. } => {
+            AtomKind::Text { item, text, font, width, gaps, space, is_tab, trimmed, hung, soft_hyphen, shaping, .. } => {
                 let stretch = extra * gaps as f32;
                 let w = width + stretch + ls_adj;
                 let cur_rtl = atom.level % 2 == 1;
-                let unit = shaping.is_some();
+                let unit = trimmed || shaping.is_some();
                 match &mut run {
                     Some((of, prev_rtl, t)) if !unit && *of == item && *prev_rtl == cur_rtl && t.font_id == fonts[font].font_id && !is_tab => {
                         t.text.push_str(&text);
@@ -645,6 +669,8 @@ pub(crate) fn emit_bidi_line<'a>(
                                     decoration,
                                     logical_idx: atom.logical_idx | para_bit,
                                     rtl_visual: cur_rtl,
+                                    combined: false,
+                                    trimmed,
                                 },
                             ));
                         }

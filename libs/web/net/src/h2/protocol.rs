@@ -1,46 +1,46 @@
 //! HTTP/2 state owned by one socket worker. Each direction has its own HPACK
 //! context and its own connection and per-stream flow-control windows.
 mod headers;
-pub(crate) use headers::request as request_fields;
+mod tunnel;
+pub(crate) use tunnel::Tunnel;
+pub(crate) use headers::request_for_profile as request_fields;
 
-use super::{Failure, H2Profile};
+use super::{Failure, H2Profile, Reply};
 use crate::hpack::{Decoder, Encoder};
 use crate::{NetError, NetLimits, RawHttpRequest, RawHttpResponse};
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{self, Write};
-use std::sync::mpsc::Sender;
 
-const DATA: u8 = 0;
-const HEADERS: u8 = 1;
+pub(super) const DATA: u8 = 0;
+pub(super) const HEADERS: u8 = 1;
 const PRIORITY: u8 = 2;
-const RST_STREAM: u8 = 3;
+pub(super) const RST_STREAM: u8 = 3;
 const SETTINGS: u8 = 4;
-const PUSH_PROMISE: u8 = 5;
+pub(super) const PUSH_PROMISE: u8 = 5;
 const PING: u8 = 6;
 const GOAWAY: u8 = 7;
 const WINDOW_UPDATE: u8 = 8;
-const CONTINUATION: u8 = 9;
-const END_STREAM: u8 = 1;
+pub(super) const CONTINUATION: u8 = 9;
+pub(super) const END_STREAM: u8 = 1;
 const ACK: u8 = 1;
-const END_HEADERS: u8 = 4;
+pub(super) const END_HEADERS: u8 = 4;
 const PADDED: u8 = 8;
 const PRIORITY_FLAG: u8 = 32;
+const SETTINGS_ENABLE_CONNECT_PROTOCOL: u16 = 0x08;
 
 const PROTOCOL_ERROR: u32 = 1;
 const FLOW_CONTROL_ERROR: u32 = 3;
-const FRAME_SIZE_ERROR: u32 = 6;
+pub(super) const FRAME_SIZE_ERROR: u32 = 6;
 const REFUSED_STREAM: u32 = 7;
-const CANCEL: u32 = 8;
+pub(super) const CANCEL: u32 = 8;
 const COMPRESSION_ERROR: u32 = 9;
 const ENHANCE_YOUR_CALM: u32 = 11;
-const MAX_ID: u32 = 0x7fff_ffff;
+pub(super) const MAX_ID: u32 = 0x7fff_ffff;
 const INITIAL_WINDOW: u32 = 65535;
-const FRAME_SIZE: usize = 16384;
+pub(super) const FRAME_SIZE: usize = 16384;
 // Batch credit for multiple frames while returning it well before the peer
 // could exhaust either receive window.
-const CREDIT_BATCH: u32 = 4 * FRAME_SIZE as u32;
-
-type Reply = Sender<Result<RawHttpResponse, Failure>>;
+pub(super) const CREDIT_BATCH: u32 = 4 * FRAME_SIZE as u32;
 
 struct Stream {
     reply: Reply,
@@ -49,10 +49,13 @@ struct Stream {
     sent: usize,
     received_credit: u32,
     head_request: bool,
+    preflight: bool,
+    weight: u8,
     limits: NetLimits,
     content_length: Option<u64>,
     response: Option<RawHttpResponse>,
     saw_response_frame: bool,
+    remote_end: bool,
 }
 
 struct Block {
@@ -73,7 +76,7 @@ impl From<io::Error> for Fault {
 }
 type WireResult = Result<(), Fault>;
 
-fn write_frame(w: &mut impl Write, kind: u8, flags: u8, id: u32, payload: &[u8]) -> io::Result<()> {
+pub(super) fn write_frame(w: &mut impl Write, kind: u8, flags: u8, id: u32, payload: &[u8]) -> io::Result<()> {
     let len = (payload.len() as u32).to_be_bytes();
     let mut head = [len[1], len[2], len[3], kind, flags, 0, 0, 0, 0];
     head[5..].copy_from_slice(&id.to_be_bytes());
@@ -81,16 +84,34 @@ fn write_frame(w: &mut impl Write, kind: u8, flags: u8, id: u32, payload: &[u8])
     w.write_all(payload)
 }
 
+pub(super) fn send_goaway(w: &mut impl Write, last: u32, code: u32) -> io::Result<()> {
+    let mut payload = [0; 8];
+    payload[..4].copy_from_slice(&last.to_be_bytes());
+    payload[4..].copy_from_slice(&code.to_be_bytes());
+    write_frame(w, GOAWAY, 0, 0, &payload)
+}
+
+fn send_data(
+    w: &mut impl Write, id: u32, connection: &mut i64, stream: &mut i64, bytes: &[u8], last: bool,
+) -> io::Result<usize> {
+    let credit = (*connection).min(*stream).max(0) as usize;
+    let count = credit.min(FRAME_SIZE).min(bytes.len());
+    if count > 0 {
+        let flags = if last && count == bytes.len() { END_STREAM } else { 0 };
+        write_frame(w, DATA, flags, id, &bytes[..count])?;
+        *connection -= count as i64;
+        *stream -= count as i64;
+    }
+    Ok(count)
+}
+
 fn priority_weight(req: &RawHttpRequest) -> u8 {
-    let urgency = crate::http::values(&req.headers, "priority")
-        .flat_map(|value| value.split(','))
-        .find_map(|member| member.trim().strip_prefix("u="));
-    match urgency {
-        Some("1") => 219,
-        Some("2") => 182,
-        Some("3") => 146,
-        Some("4" | "5" | "6" | "7") => 109,
-        _ => 255,
+    match req.urgency() {
+        0 => 255,
+        1 => 219,
+        2 => 182,
+        3 => 146,
+        _ => 109,
     }
 }
 
@@ -123,6 +144,7 @@ pub(super) struct Protocol {
     last_goaway: Option<u32>,
     block: Option<Block>,
     peer_settings: bool,
+    enable_connect_protocol: bool,
     peer_ack: bool,
     max_streams: usize,
     max_frame: usize,
@@ -138,9 +160,11 @@ impl Protocol {
     }
 
     pub(super) fn with_profile(profile: H2Profile) -> Self {
+        let mut encoder = Encoder::default();
+        encoder.chromium = profile == H2Profile::Chromium;
         Self {
             profile,
-            encoder: Encoder::default(),
+            encoder,
             decoder: Decoder::with_max_capacity(profile.header_table_size()),
             streams: BTreeMap::new(),
             uploads: BTreeSet::new(),
@@ -150,6 +174,7 @@ impl Protocol {
             last_goaway: None,
             block: None,
             peer_settings: false,
+            enable_connect_protocol: false,
             peer_ack: false,
             max_streams: 100,
             max_frame: FRAME_SIZE,
@@ -160,10 +185,10 @@ impl Protocol {
         }
     }
 
-    pub(super) fn preface(&mut self, w: &mut impl Write) -> Result<(), NetError> {
+    pub(super) fn preface(&mut self, w: &mut impl Write, max_head_bytes: usize) -> Result<(), NetError> {
         w.write_all(b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n")?;
         let mut settings = Vec::new();
-        for (key, value) in self.profile.settings() {
+        for (key, value) in self.profile.settings(max_head_bytes) {
             settings.extend_from_slice(&key.to_be_bytes());
             settings.extend_from_slice(&value.to_be_bytes());
         }
@@ -182,6 +207,15 @@ impl Protocol {
         self.streams.into_values().map(|s| s.reply)
     }
 
+    pub(super) fn waiting_for(&self, id: u32) -> Option<super::Waiting> {
+        let stream = self.streams.get(&id)?;
+        Some(match &stream.reply {
+            Reply::Streaming { unread: Some(bytes), .. } if *bytes != 0 => super::Waiting::Reader,
+            _ if stream.response.is_none() => super::Waiting::Head,
+            _ => super::Waiting::Body,
+        })
+    }
+
     pub(super) fn can_open(&self) -> bool {
         !self.draining() && self.streams.len() < self.max_streams
     }
@@ -197,8 +231,9 @@ impl Protocol {
         w: &mut impl Write,
         req: RawHttpRequest,
         limits: NetLimits,
-        reply: Reply,
+        reply: impl Into<Reply>,
     ) -> Result<(), NetError> {
+        let reply = reply.into();
         if !self.can_open() {
             let _ = reply.send(Err(Failure::Unprocessed));
             return Ok(());
@@ -210,10 +245,22 @@ impl Protocol {
                 return Ok(());
             }
         };
+        self.open_stream(w, req, limits, reply, fields)
+    }
+
+    fn open_stream(
+        &mut self,
+        w: &mut impl Write,
+        req: RawHttpRequest,
+        limits: NetLimits,
+        reply: Reply,
+        fields: headers::Fields,
+    ) -> Result<(), NetError> {
         let block = self.encoder.encode(&fields);
         let id = self.next_id;
         self.next_id += 2;
-        let mut flags = if req.body.is_empty() { END_STREAM } else { 0 };
+        let weight = priority_weight(&req);
+        let mut flags = if req.body.is_empty() && !reply.is_tunnel() { END_STREAM } else { 0 };
         let priority = self.profile == H2Profile::Chromium;
         let first_len = block.len().min(self.max_frame - if priority { 5 } else { 0 });
         let (first, rest) = block.split_at(first_len);
@@ -221,9 +268,13 @@ impl Protocol {
             flags |= END_HEADERS;
         }
         if priority {
-            let weight = priority_weight(&req);
+            // Chrome inserts a stream exclusively below the newest open one that is at least as
+            // urgent, so the connection forms one chain.
+            let parent = self.streams.iter().filter(|(_, s)| s.weight >= weight)
+                .max_by_key(|(id, s)| (std::cmp::Reverse(s.weight), **id)).map_or(0, |(id, _)| *id);
             let mut payload = Vec::with_capacity(5 + first_len);
-            payload.extend_from_slice(&[0x80, 0, 0, 0, weight]);
+            payload.extend_from_slice(&(parent | 0x8000_0000).to_be_bytes());
+            payload.push(weight);
             payload.extend_from_slice(first);
             write_frame(w, HEADERS, flags | PRIORITY_FLAG, id, &payload)?;
         } else {
@@ -242,14 +293,17 @@ impl Protocol {
             Stream {
                 reply,
                 send_window: self.initial_send_window,
+                head_request: req.method == "HEAD",
+                preflight: crate::http::is_preflight(&req),
                 upload: req.body,
                 sent: 0,
                 received_credit: 0,
-                head_request: req.method == "HEAD",
+                weight,
                 limits,
                 content_length: None,
                 response: None,
                 saw_response_frame: false,
+                remote_end: false,
             },
         );
         Ok(())
@@ -269,24 +323,11 @@ impl Protocol {
             return Ok(false);
         };
         let stream = self.streams.get_mut(&id).unwrap();
-        let credit = self.send_window.min(stream.send_window) as usize;
-        let count = credit
-            .min(FRAME_SIZE)
-            .min(stream.upload.len() - stream.sent);
-        let end = stream.sent + count;
-        let done = end == stream.upload.len();
-        write_frame(
-            w,
-            DATA,
-            if done { END_STREAM } else { 0 },
-            id,
-            &stream.upload[stream.sent..end],
+        stream.sent += send_data(
+            w, id, &mut self.send_window, &mut stream.send_window, &stream.upload[stream.sent..], true,
         )?;
         self.last_upload = id;
-        self.send_window -= count as i64;
-        stream.send_window -= count as i64;
-        stream.sent = end;
-        if done {
+        if stream.sent == stream.upload.len() {
             self.uploads.remove(&id);
             stream.upload = Vec::new();
         }
@@ -305,10 +346,7 @@ impl Protocol {
             Ok(()) => Ok(()),
             Err(Fault::Io(e)) => Err(e.into()),
             Err(Fault::Wire(code, reason)) => {
-                let mut goaway = [0; 8];
-                goaway[..4].copy_from_slice(&self.last_promised.to_be_bytes());
-                goaway[4..].copy_from_slice(&code.to_be_bytes());
-                let _ = write_frame(w, GOAWAY, 0, 0, &goaway);
+                let _ = send_goaway(w, self.last_promised, code);
                 let _ = w.flush();
                 for (_, stream) in std::mem::take(&mut self.streams) {
                     let _ = stream
@@ -404,6 +442,16 @@ impl Protocol {
         self.uploads.remove(&id);
         self.streams.remove(&id)
     }
+    /// Local cancellation may arrive between fragments of a header block.
+    /// Keep decoding that block for the connection's HPACK context.
+    pub(super) fn cancel(&mut self, w: &mut impl Write, id: u32) -> io::Result<()> {
+        if let Some(stream) = self.remove(id) {
+            let _ = stream.reply.send(Err(Failure::Error(NetError::Aborted)));
+            write_frame(w, RST_STREAM, 0, id, &CANCEL.to_be_bytes())?;
+        }
+        Ok(())
+    }
+
     fn reset(&mut self, w: &mut impl Write, id: u32, code: u32, error: NetError) -> WireResult {
         if let Some(stream) = self.remove(id) {
             let _ = stream.reply.send(Err(Failure::Error(error)));
@@ -456,6 +504,11 @@ impl Protocol {
                 }
                 5 => self.max_frame = value as usize,
                 6 => self.max_header_list = value as usize,
+                SETTINGS_ENABLE_CONNECT_PROTOCOL => match value {
+                    0 if !self.enable_connect_protocol => {}
+                    1 => self.enable_connect_protocol = true,
+                    _ => return Err(Fault::Wire(PROTOCOL_ERROR, "invalid SETTINGS_ENABLE_CONNECT_PROTOCOL")),
+                },
                 _ => {}
             }
         }

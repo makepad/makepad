@@ -129,25 +129,55 @@ fn ua_controls_have_field_backgrounds_and_a_focus_ring() {
     let quiet = doc.add(Some(root), "input", &[("class", "quiet")]);
     let button = doc.add(Some(root), "button", &[]);
     let check = doc.add(Some(root), "input", &[("type", "CHECKBOX")]);
+    let tab = doc.add(Some(root), "div", &[("tabindex", "0")]);
     let e = engine(".quiet { outline: none } input { border-color: red }");
     let bs = |doc: &Doc, i| style_of(&e, doc, i, "", ViewportCtx::default()).box_style;
     let face = Color::rgb(0xef, 0xef, 0xef);
-    assert_eq!([bs(&doc, field).background_color, bs(&doc, button).background_color, bs(&doc, check).background_color],
+    assert_eq!([bs(&doc, field).paint.background_color, bs(&doc, button).paint.background_color, bs(&doc, check).paint.background_color],
         [Color::WHITE, face, Color::TRANSPARENT], "field, buttonface, and none behind a checkbox");
-    assert!(!bs(&doc, button).author_face, "the user agent's own background leaves the native face on");
+    assert!(!bs(&doc, button).paint.author_face, "the user agent's own background leaves the native face on");
     let b = bs(&doc, field);
-    assert_eq!((b.outline_width, b.outline_auto), (0.0, false), "no ring without focus");
-    for i in [root, field, quiet, button] {
+    assert_eq!((b.paint.outline_width, b.paint.outline_auto), (0.0, false), "no ring without focus");
+    for i in [root, field, quiet, button, tab] {
         doc.nodes[i].state.focus = true;
     }
+    assert_eq!(bs(&doc, button).paint.outline_width, 0.0, "focus alone, as from a click, draws no ring");
+    assert_eq!(bs(&doc, tab).paint.outline_width, 0.0);
+    for i in [root, field, quiet, button, tab] {
+        doc.nodes[i].state.focus_visible = true;
+    }
     let b = bs(&doc, field);
-    assert!(b.author_face, "an author border takes the native face, and its focus edge, off the field");
-    assert_eq!((b.outline_width, b.outline_style, b.outline_auto, b.outline_color), (2.0, BorderStyle::Solid, true, Color::rgb(0x1a, 0x73, 0xe8)),
+    assert!(b.paint.author_face, "an author border takes the native face, and its focus edge, off the field");
+    assert_eq!((b.paint.outline_width, b.paint.outline_style, b.paint.outline_auto, b.paint.outline_color), (2.0, BorderStyle::Solid, true, Color::rgb(0x1a, 0x73, 0xe8)),
         "so the user agent's ring shows its focus");
-    assert!(bs(&doc, button).outline_auto, "a button takes the same rule");
+    assert!(bs(&doc, button).paint.outline_auto, "a button takes the same rule");
     let b = bs(&doc, quiet);
-    assert_eq!((b.outline_width, b.outline_auto), (0.0, false), "an author's `outline: none` wins over it");
-    assert_eq!(bs(&doc, root).outline_width, 0.0, "only controls take the ring");
+    assert_eq!((b.paint.outline_width, b.paint.outline_auto), (0.0, false), "an author's `outline: none` wins over it");
+    assert!(bs(&doc, tab).paint.outline_auto);
+    assert_eq!(bs(&doc, root).paint.outline_width, 0.0, "a plain container has no focus ring");
+}
+
+#[test]
+fn table_group_rules_collapse_and_yield_to_author_borders() {
+    let mut doc = Doc::default();
+    let table = doc.add(None, "table", &[("rules", "GROUPS")]);
+    let group = doc.add(Some(table), "tbody", &[]);
+    let framed = doc.add(None, "table", &[("border", ""), ("rules", "all")]);
+    let body = doc.add(Some(framed), "tbody", &[]);
+    let row = doc.add(Some(body), "tr", &[]);
+    let cell = doc.add(Some(row), "td", &[]);
+    let e = engine("tbody { border-bottom-width:5px }");
+    let style = |i| style_of(&e, &doc, i, "", ViewportCtx::default());
+    let read = |i, key| makepad_web_css::serialize_computed_property(&style(i), None, None, Default::default(), key);
+    assert_eq!(read(table, "border-collapse"), "collapse");
+    assert_eq!(read(table, "border-top-style"), "hidden");
+    assert_eq!(read(group, "border-top-width"), "1px");
+    assert_eq!(read(group, "border-bottom-width"), "5px");
+    assert_eq!(read(group, "border-right-style"), "none");
+    assert_eq!(read(framed, "border-left-style"), "outset");
+    assert_eq!(read(framed, "border-left-width"), "1px");
+    assert_eq!(read(cell, "border-left-style"), "solid");
+    assert_eq!(read(cell, "border-left-color"), "rgb(128, 128, 128)");
 }
 
 #[test]
@@ -182,14 +212,83 @@ fn specificity_and_important_cascade() {
     let e = engine("#y{color:blue; border:1px solid; background-color:red} span{background-color:inherit}");
     let ps = style_of(&e, &doc, p, "", vp);
     let ss = style_of(&e, &doc, span, "", vp);
-    assert_eq!(ps.box_style.border_color[0], BLUE, "border colour defaults to currentcolor");
+    assert_eq!(ps.box_style.paint.border_color[0], BLUE, "border colour defaults to currentcolor");
     assert_eq!(ss.inherited.color, BLUE, "color inherits");
     assert_eq!(ss.box_style.border_width, EdgeSizes::ZERO, "border does not inherit");
-    assert_eq!(ss.box_style.background_color, RED, "inherit copies the parent's value");
+    assert_eq!(ss.box_style.paint.background_color, RED, "inherit copies the parent's value");
     let shared = e.compute_style(doc.el(span), Some(&ps), &[], vp);
     assert!(std::sync::Arc::ptr_eq(&ps.inherited, &shared.inherited), "unchanged inherited style is shared");
     let init = style_of(&engine("#y{color:blue} span{color:initial}"), &doc, span, "", vp);
     assert_eq!(init.inherited.color, Color::BLACK, "initial resets an inherited property");
+}
+
+#[test]
+fn basic_control_parts_follow_the_live_state_and_author_cascade() {
+    use makepad_web_css::ua::ControlParts;
+    let mut doc = Doc::default();
+    let html = doc.add(None, "html", &[]);
+    let meter = doc.add(Some(html), "meter", &[("value", "1"), ("low", "2"), ("high", "6"), ("max", "8"), ("optimum", "8")]);
+    let progress = doc.add(Some(html), "progress", &[]);
+    let checkbox = doc.add(Some(html), "input", &[("type", "checkbox")]);
+    let engine = engine("meter:optimum::slider-fill { background-color: blue }
+        meter.custom::slider-fill { width: 100% }
+        input:checked::checkmark { content: 'on' }");
+    let parts = |doc: &Doc, i| {
+        let b = style_of(&engine, doc, i, "appearance:base", Default::default()).box_style;
+        b.ext.unwrap().control_parts.unwrap()
+    };
+    let slider = |doc: &Doc, i| {
+        let generated = parts(doc, i);
+        let ControlParts::Slider { fill, .. } = generated.as_ref() else { panic!("missing slider") };
+        (fill.box_style.width.resolve(80.).unwrap(), fill.box_style.paint.background_color)
+    };
+    assert_eq!(slider(&doc, progress).0, 0.);
+    assert_eq!(slider(&doc, meter), (10., Color::rgb(255, 0, 0)));
+    doc.nodes[meter].attrs[0].1 = "2".into();
+    assert_eq!(slider(&doc, meter), (20., Color::rgb(255, 165, 0)));
+    doc.nodes[meter].attrs[0].1 = "6".into();
+    assert_eq!(slider(&doc, meter), (60., Color::rgb(0, 0, 255)));
+    doc.nodes[meter].attrs.push(("class".into(), "custom".into()));
+    let generated = parts(&doc, meter);
+    let ControlParts::Slider { fill, .. } = generated.as_ref() else { panic!("missing slider") };
+    assert_eq!(fill.box_style.width.resolve(80.), Some(80.));
+    assert_eq!(fill.box_style.fx.transform, [
+        makepad_web_css::TransformOp::Translate(LengthPercentage::Percent(-25.), LengthPercentage::ZERO),
+    ]);
+    doc.nodes[checkbox].state.checked = true;
+    let generated = parts(&doc, checkbox);
+    let ControlParts::Checkmark(mark) = generated.as_ref() else { panic!("missing checkmark") };
+    assert_eq!(mark.box_style.misc.content, Content::Text("on".into()));
+}
+
+#[test]
+fn navigation_locations_compare_live_links_independently_of_history() {
+    use makepad_web_css::navigation::Location;
+    let mut doc = Doc::default();
+    let html = doc.add(None, "html", &[]);
+    let link = doc.add(Some(html), "a", &[("href", "/team/docs/a")]);
+    let mut engine = engine(r#":is(:link-to(--Docs)) { width: 41px }
+        :link-to(url("/team/docs/a")) { height: 13px }"#);
+    engine.add_author_stylesheet(parse_stylesheet(r#"@location --Docs { pathname: "/*/docs/:name"; }"#));
+    engine.set_link_matcher(|href, location| match location {
+        Location::Pattern(path) => path.matches_path("/index", href),
+        Location::Url(spec) => href == spec.url,
+        Location::Named(_) => unreachable!(),
+    });
+    let sizes = |doc: &Doc| {
+        let b = style_of(&engine, doc, link, "", Default::default()).box_style;
+        (b.width, b.height)
+    };
+    assert_eq!(sizes(&doc), (LengthOrAuto::Auto, LengthOrAuto::Auto));
+    doc.nodes[link].state.link = true;
+    assert_eq!(sizes(&doc), (px(41.), px(13.)));
+    doc.nodes[link].state = PseudoState { visited: true, ..Default::default() };
+    doc.nodes[link].attrs[0].1 = "/team/draft/docs/b".into();
+    assert_eq!(sizes(&doc), (px(41.), LengthOrAuto::Auto));
+    for href in ["/team/docs/", "/team/docs/b/c"] {
+        doc.nodes[link].attrs[0].1 = href.into();
+        assert_eq!(sizes(&doc), (LengthOrAuto::Auto, LengthOrAuto::Auto));
+    }
 }
 
 #[test]
@@ -306,27 +405,27 @@ fn shorthand_expansion_margin_border_flex() {
     assert_eq!((b.margin.top, b.margin.left, b.margin.right), (px(0.0), LengthOrAuto::Auto, LengthOrAuto::Auto));
     let b = s("margin: 4px; margin-left: 9px; inset: 1px 2px");
     assert_eq!((b.margin.top, b.margin.left), (px(4.0), px(9.0)), "a longhand after its shorthand");
-    assert_eq!((b.inset.top, b.inset.right, b.inset.bottom, b.inset.left), (px(1.0), px(2.0), px(1.0), px(2.0)));
+    assert_eq!((b.pos.inset.top.clone(), b.pos.inset.right.clone(), b.pos.inset.bottom.clone(), b.pos.inset.left.clone()), (px(1.0), px(2.0), px(1.0), px(2.0)));
 
     let b = s("border: 2px solid red");
     assert_eq!(b.border_width, EdgeSizes::all(2.0));
-    assert_eq!(b.border_style, [BorderStyle::Solid; 4]);
-    assert_eq!(b.border_color, [RED; 4]);
+    assert_eq!(b.paint.border_style, [BorderStyle::Solid; 4]);
+    assert_eq!(b.paint.border_color, [RED; 4]);
     let b = s("border: 2px solid red; border-left: 4px dashed #00f");
     assert_eq!((b.border_width.top, b.border_width.left), (2.0, 4.0));
-    assert_eq!((b.border_style[0], b.border_style[3]), (BorderStyle::Solid, BorderStyle::Dashed));
-    assert_eq!((b.border_color[0], b.border_color[3]), (RED, BLUE));
+    assert_eq!((b.paint.border_style[0], b.paint.border_style[3]), (BorderStyle::Solid, BorderStyle::Dashed));
+    assert_eq!((b.paint.border_color[0], b.paint.border_color[3]), (RED, BLUE));
     assert_eq!(s("border: 3px none").border_width, EdgeSizes::ZERO, "no style, no width");
     assert_eq!(s("border: solid").border_width, EdgeSizes::all(3.0), "medium is 3px");
     let b = s("border-style: solid; border-width: 1px 2px 3px 4px; border-color: red blue");
     assert_eq!(b.border_width, EdgeSizes { top: 1.0, right: 2.0, bottom: 3.0, left: 4.0 });
-    assert_eq!(b.border_color, [RED, BLUE, RED, BLUE]);
-    assert_eq!(s("border-radius: 4px 8px").border_radius, [lp(4.0), lp(8.0), lp(4.0), lp(8.0)]);
-    assert_eq!(s("border-radius: 50% / 10px").border_radius[2], LengthPercentage::Percent(50.0));
+    assert_eq!(b.paint.border_color, [RED, BLUE, RED, BLUE]);
+    assert_eq!(s("border-radius: 4px 8px").paint.border_radius, [lp(4.0), lp(8.0), lp(4.0), lp(8.0)]);
+    assert_eq!(s("border-radius: 50% / 10px").paint.border_radius[2], LengthPercentage::Percent(50.0));
 
     let flex = |inline: &str| {
         let b = s(inline);
-        (b.flex_grow, b.flex_shrink, b.flex_basis)
+        (b.limits.flex_grow, b.limits.flex_shrink, b.limits.flex_basis.clone())
     };
     let zero_pct = LengthOrAuto::Length(LengthPercentage::Percent(0.0));
     assert_eq!(flex("flex: 1"), (1.0, 1.0, zero_pct.clone()), "an omitted basis is 0%");
@@ -338,17 +437,17 @@ fn shorthand_expansion_margin_border_flex() {
     assert_eq!(flex("-webkit-flex: 4"), (4.0, 1.0, zero_pct), "a vendor prefix maps to the property");
     assert_eq!(flex(""), (0.0, 1.0, LengthOrAuto::Auto), "initial flex values");
     let b = s("gap: 4px 8px");
-    assert_eq!((b.row_gap, b.column_gap), (lp(4.0), lp(8.0)));
+    assert_eq!((b.limits.row_gap.clone(), b.limits.column_gap.clone()), (lp(4.0), lp(8.0)));
     let b = s("gap: 6px; flex-flow: column wrap");
-    assert_eq!((b.row_gap, b.column_gap), (lp(6.0), lp(6.0)));
+    assert_eq!((b.limits.row_gap.clone(), b.limits.column_gap.clone()), (lp(6.0), lp(6.0)));
     assert!(!b.flex_direction.is_row() && b.flex_wrap == makepad_web_css::FlexWrap::Wrap);
 
     let b = s("background: #fff url(x.png) no-repeat center");
-    assert_eq!(b.background_color, Color::WHITE);
-    assert_eq!(b.background_images, [BackgroundImage::Url("x.png".into())]);
+    assert_eq!(b.paint.background_color, Color::WHITE);
+    assert_eq!(b.paint.background_images, [BackgroundImage::Url("x.png".into())]);
     let b = s("background-color: red; background: none");
-    assert_eq!(b.background_color, Color::TRANSPARENT, "the shorthand resets what it omits");
-    match &s("background: linear-gradient(to right, red, blue 50%, lime)").background_images[..] {
+    assert_eq!(b.paint.background_color, Color::TRANSPARENT, "the shorthand resets what it omits");
+    match &s("background: linear-gradient(to right, red, blue 50%, lime)").paint.background_images[..] {
         [BackgroundImage::Gradient(g)] => {
             assert!(matches!(g.shape, makepad_web_css::GradientShape::Linear { angle_deg } if (angle_deg - 90.0).abs() < 1e-3));
             let fill = g.resolve(makepad_web_types::Size::new(100.0, 10.0));
@@ -362,18 +461,18 @@ fn shorthand_expansion_margin_border_flex() {
     assert!(f.inherited.font_italic && f.inherited.font_weight == 700);
     assert_eq!(f.inherited.font_size, 20.0);
     assert_eq!(f.inherited.line_height, LineHeight::Number(1.5));
-    assert_eq!(f.inherited.font_family, ["Helvetica Neue", "Arial", "sans-serif"]);
+    assert_eq!(f.inherited.font().family_names().collect::<Vec<_>>(), ["Helvetica Neue", "Arial", "sans-serif"]);
 
     let b = s("overflow: hidden");
     assert_eq!((b.overflow_x, b.overflow_y), (Overflow::Hidden, Overflow::Hidden));
     let b = s("overflow-x: hidden");
     assert_eq!(b.overflow_y, Overflow::Auto, "visible beside a clipped axis computes to auto");
     let b = s("text-decoration: underline red; -webkit-box-sizing: border-box");
-    assert!(b.text_decoration_line.underline && b.text_decoration_color == Some(RED));
-    assert_eq!(b.box_sizing, BoxSizing::BorderBox);
+    assert!(b.paint.text_decoration_line.underline && b.paint.text_decoration_color == Some(RED));
+    assert_eq!(b.limits.box_sizing, BoxSizing::BorderBox);
     let b = s("text-decoration: underline wavy red 2px; text-decoration: bogus; text-decoration: ''");
     assert!(
-        b.text_decoration_line.underline && b.text_decoration_color == Some(RED),
+        b.paint.text_decoration_line.underline && b.paint.text_decoration_color == Some(RED),
         "an unrecognized text-decoration is dropped; style and thickness are not unrecognized"
     );
     for unsupported in [
@@ -383,17 +482,17 @@ fn shorthand_expansion_margin_border_flex() {
         "url(x.png) wobble",
     ] {
         let b = s(&format!("background: red; background: {unsupported}"));
-        assert_eq!(b.background_color, RED, "{unsupported}: the fallback colour stays");
-        assert!(b.background_images.is_empty(), "{unsupported}");
+        assert_eq!(b.paint.background_color, RED, "{unsupported}: the fallback colour stays");
+        assert!(b.paint.background_images.is_empty(), "{unsupported}");
     }
     let b = s("background: red; background: url(x.png) repeat-x fixed left 10px top / cover padding-box, blue");
-    assert_eq!(b.background_color, Color::rgb(0, 0, 255));
-    assert_eq!(b.background_images, [BackgroundImage::Url("x.png".into()), BackgroundImage::None]);
+    assert_eq!(b.paint.background_color, Color::rgb(0, 0, 255));
+    assert_eq!(b.paint.background_images, [BackgroundImage::Url("x.png".into()), BackgroundImage::None]);
     let b = s("box-shadow: 1px 2px 3px 4px rgba(0,0,0,0.5), inset 0 0 5px red");
-    assert_eq!(b.box_shadow.len(), 2);
-    assert_eq!((b.box_shadow[0].offset_x, b.box_shadow[0].offset_y, b.box_shadow[0].blur, b.box_shadow[0].spread), (1.0, 2.0, 3.0, 4.0));
-    assert_eq!(b.box_shadow[0].color, Color::rgba(0, 0, 0, 128));
-    assert!(b.box_shadow[1].inset && b.box_shadow[1].color == RED && b.box_shadow[1].blur == 5.0);
+    assert_eq!(b.paint.box_shadow.len(), 2);
+    assert_eq!((b.paint.box_shadow[0].offset_x, b.paint.box_shadow[0].offset_y, b.paint.box_shadow[0].blur, b.paint.box_shadow[0].spread), (1.0, 2.0, 3.0, 4.0));
+    assert_eq!(b.paint.box_shadow[0].color, Color::rgba(0, 0, 0, 128));
+    assert!(b.paint.box_shadow[1].inset && b.paint.box_shadow[1].color == RED && b.paint.box_shadow[1].blur == 5.0);
 }
 
 #[test]
@@ -454,17 +553,17 @@ fn custom_properties_and_calc() {
     assert_eq!(width.resolve(500.0), 150.0, "calc(50px * 2 + 10%) of 500");
     assert_eq!(k.box_style.padding.top.resolve(200.0), 180.0, "calc(100% - 20px) of 200");
     assert_eq!(k.box_style.padding.bottom, LengthPercentage::Px(0.0), "a malformed calc() is dropped");
-    assert_eq!(b.box_style.min_width, px(40.0), "2em of a 20px font");
-    assert_eq!(b.box_style.max_width, px(500.0), "50vw of 1000");
+    assert_eq!(b.box_style.limits.min_width, px(40.0), "2em of a 20px font");
+    assert_eq!(b.box_style.limits.max_width, px(500.0), "50vw of 1000");
     assert_eq!(b.box_style.margin.top, px(30.0), "1.5rem of a 20px root");
     assert_eq!(k.box_style.height, px(10.0), "min(10px, 2em, 5vh)");
     assert_eq!(k.box_style.margin.top, px(30.0), "clamp(1px, 100px, 30px)");
     assert_eq!(k.box_style.margin.left, px(2.0), "max(1px, 2px)");
     assert_eq!(k.inherited.line_height, LineHeight::Number(1.5), "calc() of plain numbers");
-    assert_eq!(k.box_style.max_width.resolve(1000.0), Some(300.0), "min(50%, 300px) of 1000");
-    assert_eq!(k.box_style.max_width.resolve(400.0), Some(200.0), "min(50%, 300px) of 400");
+    assert_eq!(k.box_style.limits.max_width.resolve(1000.0), Some(300.0), "min(50%, 300px) of 1000");
+    assert_eq!(k.box_style.limits.max_width.resolve(400.0), Some(200.0), "min(50%, 300px) of 400");
     assert_eq!(k.inherited.font_size, 10.0, "font-size em is of the parent's font size");
-    assert_eq!(k.box_style.min_height, px(20.0), "other em lengths are of the element's own font size");
+    assert_eq!(k.box_style.limits.min_height, px(20.0), "other em lengths are of the element's own font size");
 }
 
 #[test]
@@ -507,9 +606,9 @@ fn color_parsing_hex_rgb_hsl_named() {
         ViewportCtx::default(),
     );
     let teal = Color::rgb(0, 128, 128);
-    assert_eq!(s.box_style.border_color, [teal; 4]);
-    assert_eq!(s.box_style.background_color, teal);
-    assert_eq!(s.box_style.box_shadow[0].color, teal);
+    assert_eq!(s.box_style.paint.border_color, [teal; 4]);
+    assert_eq!(s.box_style.paint.background_color, teal);
+    assert_eq!(s.box_style.paint.box_shadow[0].color, teal);
 }
 
 #[test]
@@ -540,17 +639,17 @@ fn media_query_viewport_and_dark_mode() {
     let narrow = style_of(&e, &doc, div, "", ViewportCtx { width: 500.0, height: 800.0, dpi: 1.0, dark_mode: true });
 
     assert_eq!((wide.inherited.color, narrow.inherited.color), (RED, BLUE), "min-width / max-width");
-    assert_eq!(wide.box_style.background_color, Color::TRANSPARENT, "light scheme");
-    assert_eq!(narrow.box_style.background_color, Color::BLACK, "prefers-color-scheme: dark");
+    assert_eq!(wide.box_style.paint.background_color, Color::TRANSPARENT, "light scheme");
+    assert_eq!(narrow.box_style.paint.background_color, Color::BLACK, "prefers-color-scheme: dark");
     assert_eq!((wide.box_style.width.clone(), narrow.box_style.width.clone()), (LengthOrAuto::Auto, px(1.0)), "screen and a width range");
     assert_eq!((wide.box_style.height.clone(), narrow.box_style.height.clone()), (LengthOrAuto::Auto, LengthOrAuto::Auto), "print never matches");
-    assert_eq!((wide.box_style.min_height.clone(), narrow.box_style.min_height.clone()), (LengthOrAuto::Auto, px(3.0)), "a negated query");
-    assert_eq!((wide.box_style.max_width.clone(), narrow.box_style.max_width.clone()), (px(9.0), LengthOrAuto::Auto), "range syntax");
-    assert_eq!((wide.box_style.min_width.clone(), narrow.box_style.min_width.clone()), (px(4.0), LengthOrAuto::Auto), "nested @media");
-    assert_eq!((wide.box_style.z_index, narrow.box_style.z_index), (None, None), "an unknown feature is false even when negated");
-    assert_eq!((wide.box_style.opacity, narrow.box_style.opacity), (0.5, 1.0), "a query list matches when any query does");
-    assert_eq!((wide.box_style.order, narrow.box_style.order), (2, 0), "em widths and resolution");
-    assert_eq!((wide.box_style.flex_grow, wide.box_style.flex_shrink), (3.0, 1.0), "@supports keeps known properties only");
+    assert_eq!((wide.box_style.limits.min_height.clone(), narrow.box_style.limits.min_height.clone()), (LengthOrAuto::Auto, px(3.0)), "a negated query");
+    assert_eq!((wide.box_style.limits.max_width.clone(), narrow.box_style.limits.max_width.clone()), (px(9.0), LengthOrAuto::Auto), "range syntax");
+    assert_eq!((wide.box_style.limits.min_width.clone(), narrow.box_style.limits.min_width.clone()), (px(4.0), LengthOrAuto::Auto), "nested @media");
+    assert_eq!((wide.box_style.pos.z_index, narrow.box_style.pos.z_index), (None, None), "an unknown feature is false even when negated");
+    assert_eq!((wide.box_style.fx.opacity, narrow.box_style.fx.opacity), (0.5, 1.0), "a query list matches when any query does");
+    assert_eq!((wide.box_style.pos.order, narrow.box_style.pos.order), (2, 0), "em widths and resolution");
+    assert_eq!((wide.box_style.limits.flex_grow, wide.box_style.limits.flex_shrink), (3.0, 1.0), "@supports keeps known properties only");
     let pad = |s: &ComputedStyle| [s.box_style.padding.left.clone(), s.box_style.padding.right.clone(), s.box_style.padding.top.clone()];
     let (zero, two) = (LengthPercentage::Px(0.0), LengthPercentage::Px(2.0));
     assert_eq!(pad(&narrow), [two.clone(), two, zero.clone()], "double-sided ranges; mixed < and > is invalid");
@@ -585,9 +684,9 @@ fn nesting_overflow_clip_outline_and_background_layers() {
     assert_eq!(t.inherited.color, Color::rgb(9, 9, 9), "`& .t` has the specificity of `.card .t` and an earlier place");
     assert_eq!(a.inherited.color, Color::rgb(3, 3, 3), "a relative `> a`");
     assert_eq!(c.box_style.width, px(7.0), "`.dark&` compounds with the parent");
-    assert_eq!((t.box_style.height.clone(), c.box_style.min_height.clone()), (px(5.0), px(4.0)), "nested @media, with bare declarations");
-    assert_eq!(c.box_style.opacity, 0.5, "a declaration after nested rules still applies");
-    assert_eq!(t.box_style.z_index, Some(2), "`:is(.card) h1.t` outranks `h1.t`");
+    assert_eq!((t.box_style.height.clone(), c.box_style.limits.min_height.clone()), (px(5.0), px(4.0)), "nested @media, with bare declarations");
+    assert_eq!(c.box_style.fx.opacity, 0.5, "a declaration after nested rules still applies");
+    assert_eq!(t.box_style.pos.z_index, Some(2), "`:is(.card) h1.t` outranks `h1.t`");
 
     let s = |inline: &str| style_of(&e, &doc, root, inline, vp).box_style;
     let b = s("overflow-x: clip");
@@ -599,24 +698,24 @@ fn nesting_overflow_clip_outline_and_background_layers() {
     assert_eq!((b.overflow_x, b.overflow_y), (Overflow::Hidden, Overflow::Auto), "a logical alias");
 
     let b = s("color: rgb(0, 0, 255); outline: dashed 4px; outline-offset: -2px");
-    assert_eq!((b.outline_width, b.outline_style, b.outline_color, b.outline_offset), (4.0, BorderStyle::Dashed, BLUE, -2.0));
+    assert_eq!((b.paint.outline_width, b.paint.outline_style, b.paint.outline_color, b.paint.outline_offset), (4.0, BorderStyle::Dashed, BLUE, -2.0));
     let b = s("outline-width: 6px");
-    assert_eq!(b.outline_width, 0.0, "no outline without a style");
+    assert_eq!(b.paint.outline_width, 0.0, "no outline without a style");
     let b = s("border-inline: 3px solid red; border-block-width: 1px");
     assert_eq!(b.border_width, EdgeSizes { top: 0.0, right: 3.0, bottom: 0.0, left: 3.0 }, "block sides have no style");
-    assert_eq!((b.border_color[1], b.border_color[3]), (RED, RED));
+    assert_eq!((b.paint.border_color[1], b.paint.border_color[3]), (RED, RED));
 
     let b = s("background: linear-gradient(red, blue) 0 0 / 50px 25% no-repeat content-box, url(a.png) right 10px bottom 5px repeat-x green");
-    assert_eq!(b.background_images.len(), 2);
-    assert_eq!(b.background_color, GREEN);
-    assert_eq!(b.background_sizes[0], makepad_web_css::BackgroundSize::Explicit(px(50.0), LengthOrAuto::Length(LengthPercentage::Percent(25.0))));
-    assert_eq!(b.background_repeats[1], makepad_web_css::BackgroundRepeat { x: makepad_web_css::RepeatAxis::Repeat, y: makepad_web_css::RepeatAxis::NoRepeat });
-    assert_eq!((b.background_origins[0], b.background_clips[0]), (makepad_web_css::BackgroundClip::ContentBox, makepad_web_css::BackgroundClip::ContentBox));
-    assert_eq!(b.background_positions[1].x.resolve(100.0), 90.0, "`right 10px` is calc(100% - 10px)");
-    assert_eq!(b.background_positions[1].y.resolve(100.0), 95.0);
+    assert_eq!(b.paint.background_images.len(), 2);
+    assert_eq!(b.paint.background_color, GREEN);
+    assert_eq!(b.paint.background_sizes[0], makepad_web_css::BackgroundSize::Explicit(px(50.0), LengthOrAuto::Length(LengthPercentage::Percent(25.0))));
+    assert_eq!(b.paint.background_repeats[1], makepad_web_css::BackgroundRepeat { x: makepad_web_css::RepeatAxis::Repeat, y: makepad_web_css::RepeatAxis::NoRepeat });
+    assert_eq!((b.paint.background_origins[0], b.paint.background_clips[0]), (makepad_web_css::BackgroundClip::ContentBox, makepad_web_css::BackgroundClip::ContentBox));
+    assert_eq!(b.paint.background_positions[1].x.resolve(100.0), 90.0, "`right 10px` is calc(100% - 10px)");
+    assert_eq!(b.paint.background_positions[1].y.resolve(100.0), 95.0);
     let b = s("padding-left: calc(0px - 4px); z-index: calc(1.5); grid-column-start: a");
-    assert_eq!((b.padding.left.resolve(0.0), b.z_index), (0.0, Some(2)), "negative calc() clamps; calc() integers round");
-    let line = b.grid_column_start.clone();
+    assert_eq!((b.padding.left.resolve(0.0), b.pos.z_index), (0.0, Some(2)), "negative calc() clamps; calc() integers round");
+    let line = b.grid.grid_column_start.clone();
     assert_eq!(line, makepad_web_css::GridLine::Named(makepad_web_css::LineName::new("a"), 0), "line names are reference counted");
 }
 
@@ -662,7 +761,7 @@ fn shadow_host_and_host_function_matching() {
     assert_ne!(plain.inherited.color, RED, ":host never matches in the element's own tree");
     let ctx = ShadowStyleCtx { parts: &[], host_engine: Some((&shadow, doc.el(host))), slotted_engine: None };
     let scoped = outer.compute_style_scoped(doc.el(host), None, &[], vp, None, ctx);
-    assert_eq!((scoped.inherited.color, scoped.box_style.background_color), (RED, BLUE));
+    assert_eq!((scoped.inherited.color, scoped.box_style.paint.background_color), (RED, BLUE));
     let ctx = ShadowStyleCtx { parts: &[], host_engine: Some((&shadow, doc.el(item))), slotted_engine: None };
     let not_host = outer.compute_style_scoped(doc.el(item), None, &[], vp, None, ctx);
     assert_ne!(not_host.inherited.color, LIME, "the hosted tree's other rules never reach the host");
@@ -697,8 +796,31 @@ fn shadow_slotted_matching_and_specificity() {
     let scoped = outer.compute_style_scoped(doc.el(item), None, &[], vp, None, ctx());
     assert_eq!(scoped.inherited.color, RED, "::slotted() rules reach the slotted element");
     let before = outer.compute_pseudo_style_scoped(doc.el(item), PseudoElement::Before, &scoped, vp, ctx());
-    assert_eq!(before.map(|s| s.box_style.content), Some(Content::Text("x".into())));
+    assert_eq!(before.map(|s| s.box_style.misc.content.clone()), Some(Content::Text("x".into())));
     assert!(outer.compute_pseudo_style(doc.el(item), PseudoElement::Before, &scoped, vp).is_none());
+}
+
+#[test]
+fn host_and_slotted_functions_search_the_enclosing_tree_before_the_document() {
+    let (doc, host, item, slot) = shadow_doc();
+    let document = engine("@function --length() { result: 1px; }");
+    let mut outer = engine("
+        @function --length() { --local: --leaf(); result: var(--local); }
+        @function --leaf() { result: 30px; }");
+    let mut shadow = engine("
+        @function --leaf() { result: 20px; }
+        :host { --size: --length(); padding-left: var(--size); padding-top: --leaf(); }
+        ::slotted(.item) { padding-left: --length(); padding-top: --leaf(); }");
+    outer.adopt_registry(document.registry(), false);
+    shadow.adopt_registry(document.registry(), false);
+    for (node, ctx) in [
+        (host, ShadowStyleCtx { parts: &[], host_engine: Some((&shadow, doc.el(host))), slotted_engine: None }),
+        (item, ShadowStyleCtx { parts: &[], host_engine: None, slotted_engine: Some((&shadow, doc.el(slot))) }),
+    ] {
+        let style = outer.compute_style_scoped(doc.el(node), None, &[], Default::default(), None, ctx);
+        assert_eq!(style.box_style.padding.left, LengthPercentage::Px(30.0));
+        assert_eq!(style.box_style.padding.top, LengthPercentage::Px(20.0));
+    }
 }
 
 #[test]
@@ -803,8 +925,22 @@ fn pseudo_early_out_matches_full_cascade() {
         assert!(pseudos.has_pseudo_rules(pseudo), "{pseudo:?} is indexed");
         assert_eq!(pseudos.compute_pseudo_style(doc.el(item), pseudo, &parent, vp).unwrap().inherited.color, RED);
     }
+    // A highlight's rules cascade under its own name.
+    let highlights = engine("span::target-text { color:red } span::spelling-error { color:blue }");
+    for (pseudo, color) in [(PseudoElement::TargetText, RED), (PseudoElement::SpellingError, BLUE)] {
+        assert_eq!(highlights.compute_pseudo_style(doc.el(item), pseudo, &parent, vp).unwrap().inherited.color, color);
+    }
+    assert!(!highlights.has_pseudo_rules(PseudoElement::GrammarError));
+    assert!(pseudos.any_author_selector(|s| s.pseudo_element == Some(PseudoElement::Backdrop)));
     pseudos.clear_author_sheets();
-    assert!(!pseudos.has_pseudo_rules(PseudoElement::Backdrop), "sheet reset drops author pseudo bits");
+    assert!(!pseudos.any_author_selector(|s| s.pseudo_element.is_some()), "sheet reset drops author pseudo selectors");
+    for pseudo in [PseudoElement::Placeholder, PseudoElement::Selection, PseudoElement::FirstLine] {
+        assert!(!pseudos.has_pseudo_rules(pseudo), "sheet reset drops author-only {pseudo:?} bit");
+    }
+    // Both origins style ::backdrop. Only the UA defaults survive.
+    assert!(pseudos.has_pseudo_rules(PseudoElement::Backdrop));
+    let backdrop = |e: &StyleEngine| e.compute_pseudo_style(doc.el(item), PseudoElement::Backdrop, &parent, vp).unwrap();
+    assert_eq!(backdrop(&pseudos), backdrop(&outer));
     assert!(pseudos.has_pseudo_rules(Before), "UA quote pseudo rules survive reset");
 }
 
@@ -823,7 +959,7 @@ fn attr_tag_bucketing_matches_untagged_and_tagged_selectors() {
     ] {
         let i = doc.add(Some(root), tag, &attrs);
         let style = style_of(&e, &doc, i, "", vp);
-        assert_eq!((style.inherited.color == RED, style.box_style.opacity, style.inherited.font_weight),
+        assert_eq!((style.inherited.color == RED, style.box_style.fx.opacity, style.inherited.font_weight),
             (red, opacity, weight), "{tag} {attrs:?}");
     }
 }
@@ -849,7 +985,7 @@ fn media_cache_updates_on_viewport_change() {
         let s = style(&e, width, dark);
         assert_eq!(s.inherited.font_size, width.min(69.), "width {width}");
         assert_eq!(s.inherited.color == RED, width >= 60. && dark);
-        assert_eq!(s.box_style.opacity, if width >= 60. { 0.5 } else { 1.0 });
+        assert_eq!(s.box_style.fx.opacity, if width >= 60. { 0.5 } else { 1.0 });
     }
     e.add_author_stylesheet(parse_stylesheet("@media (min-width:70px) { span { color:lime } }"));
     assert_eq!(style(&e, 70., true).inherited.color, LIME, "new chain in a cached viewport");

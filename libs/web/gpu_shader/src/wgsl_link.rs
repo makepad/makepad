@@ -12,14 +12,16 @@ use makepad_shader::shader_ids::ShaderTypeId;
 use makepad_shader::shader_ir::*;
 use makepad_shader::shader_ir_compute::StorageTextureFormat;
 use makepad_shader::shader_output::TextureType;
-use makepad_web_types::{GpuError, GpuShaderStage};
+use makepad_web_types::{GpuError, GpuShaderStage, GpuTextureFormat, GpuTextureSampleType, GpuTextureViewDimension};
 
 use crate::shader_ident_id;
 use crate::wgsl_ast::*;
 use crate::wgsl_check::*;
+use crate::emit::{spirv_image_format, ShaderInterface, VaryingSampling};
 use crate::wgsl_lower::{
-    lower_compute_entry, lower_helper_body, lower_render_entry, StorageBufBinding, WgslLowerEnv,
+    lower_compute_entry, lower_helper_body, lower_render_entry, ModuleVars, PrivateVar, StorageBufBinding, TextureVar, WgslLowerEnv,
 };
+use crate::wgsl_lower_builtins::RESULT_STRUCTS;
 use crate::wgsl_lower_expr::{has_runtime_array_or_atomic, wgsl_to_ir_ty};
 use crate::ShaderCompileLimits;
 
@@ -30,7 +32,7 @@ pub enum WgslResourceKind {
     /// `var<storage>`; a compute `var<uniform>` also lowers to a read-only storage buffer.
     StorageBuffer { writable: bool },
     Texture,
-    StorageTexture,
+    StorageTexture { format: GpuTextureFormat },
     Sampler { comparison: bool },
 }
 
@@ -56,13 +58,31 @@ pub struct WgslResourceBinding {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct WgslResourceLayout {
     pub resources: Vec<WgslResourceBinding>,
-    /// The hidden `MpWgpuBounds` uniform block of a render program that reads storage buffers.
+    /// The hidden `MpWgpuBounds` uniform block of a render program that reads storage buffers
+    /// or writes a fragment depth.
     pub bounds_global: Option<GlobalId>,
+    /// The first of its two `f32` fields holding the viewport's depth range, which a written
+    /// fragment depth is clamped to.
+    pub depth_range_field: Option<u32>,
+    /// Sampling points indexed by fragment input location.
+    pub(crate) sampling: VaryingSampling,
 }
 
 impl WgslResourceLayout {
     pub fn binding_of(&self, global: GlobalId) -> Option<&WgslResourceBinding> {
         self.resources.iter().find(|r| r.global == global)
+    }
+
+    /// The linked formats and sampling points needed by the emitter.
+    pub fn shader_interface(&self) -> Result<ShaderInterface, GpuError> {
+        let storage_formats = self.resources.iter().filter_map(|r| match r.kind {
+            WgslResourceKind::StorageTexture { format } => Some((r.global, format)),
+            _ => None,
+        }).map(|(global, format)| match spirv_image_format(format) {
+            Some(f) => Ok((global, f)),
+            None => Err(GpuError::Validation(format!("storage texture format {format:?} is not supported"))),
+        }).collect::<Result<_, _>>()?;
+        Ok(ShaderInterface { storage_formats, sampling: self.sampling })
     }
 }
 
@@ -74,6 +94,15 @@ pub(crate) struct LinkPart<'a> {
     /// that collide with another part's (empty for a single module).
     pub(crate) prefix: &'static str,
     pub(crate) workgroup: [u32; 3],
+}
+
+/// Whether the entry point `func` of `module` outputs the builtin `name`.
+pub(crate) fn outputs_builtin(module: &CheckedWgslModule, func: &WgslFnDecl, name: &str) -> Result<bool, GpuError> {
+    let Some(ret) = &func.ret_ty else { return Ok(false) };
+    Ok(match resolve_wgsl_type(ret, &module.aliases, &module.struct_map, &module.consts)? {
+        WgslType::Struct(i) => module.structs[i].fields.iter().any(|f| f.builtin.as_deref() == Some(name)),
+        _ => func.ret_attrs.iter().any(|a| a.builtin_name() == Some(name)),
+    })
 }
 
 /// The entry point of `stage` named `name` (the first of that stage when `None`).
@@ -112,9 +141,28 @@ pub(crate) fn pick_entry<'a>(
 enum ResClass {
     Storage { read_write: bool },
     Uniform,
-    Texture(TextureType),
-    StorageTexture(StorageTextureFormat),
+    /// A sampled texture and the scalar of its texels.
+    Texture(TextureType, IrScalar, SampledTextureKind),
+    StorageTexture(GpuTextureFormat, TextureType),
     Sampler(bool),
+}
+
+/// The IR's storage image for texel format `format`: of that format, or, where the IR has none,
+/// of four channels of its type (the emitter declares the format itself: `storage_formats`).
+pub(crate) fn ir_storage_format(format: GpuTextureFormat) -> StorageTextureFormat {
+    use GpuTextureFormat::*;
+    match format {
+        Rgba8Unorm => StorageTextureFormat::Rgba8unorm,
+        Bgra8Unorm => StorageTextureFormat::Bgra8unorm,
+        Rgba16Float => StorageTextureFormat::Rgba16f,
+        R32Float => StorageTextureFormat::R32f,
+        Rg32Float => StorageTextureFormat::Rg32f,
+        R32Uint => StorageTextureFormat::R32uint,
+        R32Sint => StorageTextureFormat::R32sint,
+        R8Uint | Rg8Uint | R16Uint | Rg16Uint | Rgba8Uint | Rgba16Uint | Rg32Uint | Rgb10a2Uint | Rgba32Uint => StorageTextureFormat::Rgba32uint,
+        R8Sint | Rg8Sint | R16Sint | Rg16Sint | Rgba8Sint | Rgba16Sint | Rg32Sint | Rgba32Sint => StorageTextureFormat::Rgba32sint,
+        _ => StorageTextureFormat::Rgba32f,
+    }
 }
 
 fn classify(g: &CheckedWgslGlobal) -> Option<ResClass> {
@@ -122,29 +170,96 @@ fn classify(g: &CheckedWgslGlobal) -> Option<ResClass> {
         (WgslAddrSpace::Storage { read_write }, _) => Some(ResClass::Storage { read_write: *read_write }),
         (WgslAddrSpace::Uniform, _) => Some(ResClass::Uniform),
         (WgslAddrSpace::Workgroup | WgslAddrSpace::Private, _) => None,
-        (_, WgslType::Texture { tex_type, .. }) => Some(ResClass::Texture(*tex_type)),
-        (_, WgslType::StorageTexture { ir_format, .. }) => Some(ResClass::StorageTexture(*ir_format)),
+        (_, WgslType::Texture { tex_type, sample_type, kind, .. }) => Some(ResClass::Texture(*tex_type, match sample_type {
+            GpuTextureSampleType::Uint => IrScalar::U32,
+            GpuTextureSampleType::Sint => IrScalar::I32,
+            _ => IrScalar::F32,
+        }, *kind)),
+        (_, WgslType::StorageTexture { format, dim, .. }) => Some(ResClass::StorageTexture(*format, match dim {
+            GpuTextureViewDimension::D1 => TextureType::Texture1d,
+            GpuTextureViewDimension::D2Array => TextureType::Texture2dArray,
+            GpuTextureViewDimension::D3 => TextureType::Texture3d,
+            _ => TextureType::Texture2d,
+        })),
         (_, WgslType::Sampler(cmp)) => Some(ResClass::Sampler(*cmp)),
         _ => None,
     }
 }
 
-/// Per-part name maps of the resource globals a part's code reads.
-#[derive(Default)]
-struct PartResources {
-    storage_bufs: HashMap<String, (StorageBufBinding, WgslType)>,
-    uniform_bufs: HashMap<String, (GlobalId, TyId, WgslType)>,
-    textures: HashMap<String, (GlobalId, TyId, TextureType, bool)>,
-    samplers: HashMap<String, u32>,
+/// What code reading texture global `global`, of class `class`, needs of it.
+fn texture_var(class: ResClass, global: GlobalId, ty: TyId) -> TextureVar {
+    let (tex_type, texel, sampled) = match class {
+        ResClass::Texture(tex_type, texel, kind) => (tex_type, texel, Some(kind)),
+        ResClass::StorageTexture(format, tt) => (tt, ir_storage_format(format).scalar(), None),
+        _ => unreachable!("a texture class"),
+    };
+    TextureVar { global, ty, tex_type, texel, sampled }
 }
 
-/// A created resource global and what a second declaration of its binding must match to share it.
-struct Created {
-    class: ResClass,
-    kind: IrGlobalKind,
-    ty: TyId,
-    storage: Option<StorageBufBinding>,
-    sampler_slot: u32,
+/// The fixed inter-stage budget exposed by the WebGPU adapter.
+pub const MAX_INTER_STAGE_SHADER_VARIABLES: u32 = 16;
+
+/// Compare the selected entry points before lowering merges their interpolation modes.
+/// A vertex entry may have extra outputs, but each fragment input needs an exact match.
+fn check_varyings(parts: &[LinkPart<'_>]) -> Result<(), GpuError> {
+    fn locations<'a>(
+        module: &'a CheckedWgslModule,
+        values: impl Iterator<Item = (&'a WgslTypeExpr, &'a [WgslAttr])>,
+    ) -> Result<HashMap<u32, (WgslType, &'a str, &'a str)>, GpuError> {
+        let mut map = HashMap::new();
+        let mut builtins = 0;
+        let mut add = |ty: WgslType, attrs: &'a [WgslAttr]| -> Result<(), GpuError> {
+            let mut location = None;
+            let (mut mode, mut sampling) = ("perspective", "center");
+            for attr in attrs {
+                match attr {
+                    WgslAttr::Location(l) => location = Some(*l),
+                    WgslAttr::Builtin(name, _) if name != "position" => builtins += 1,
+                    WgslAttr::Interpolate(m, s) => {
+                        mode = m.as_str();
+                        sampling = s.as_deref().unwrap_or(if mode == "flat" { "first" } else { "center" });
+                    }
+                    _ => {}
+                }
+            }
+            if let Some(loc) = location {
+                if loc >= MAX_INTER_STAGE_SHADER_VARIABLES {
+                    return Err(GpuError::Validation(format!("inter-stage @location({loc}) exceeds maxInterStageShaderVariables")));
+                }
+                if map.insert(loc, (ty, mode, sampling)).is_some() {
+                    return Err(GpuError::Validation(format!("duplicate inter-stage @location({loc})")));
+                }
+            }
+            Ok(())
+        };
+        for (ty, attrs) in values {
+            let ty = resolve_wgsl_type(ty, &module.aliases, &module.struct_map, &module.consts)?;
+            if let WgslType::Struct(i) = ty {
+                for (field, decl) in module.structs[i].fields.iter().zip(&module.ast.structs[i].fields) {
+                    add(field.ty.clone(), &decl.attrs)?;
+                }
+            } else {
+                add(ty, attrs)?;
+            }
+        }
+        if map.len() + builtins > MAX_INTER_STAGE_SHADER_VARIABLES as usize {
+            return Err(GpuError::Validation("stage exceeds maxInterStageShaderVariables".into()));
+        }
+        Ok(map)
+    }
+
+    let entry = |stage| parts.iter().find_map(|part| part.entries.iter()
+        .find(|(s, _)| *s == stage).map(|(_, f)| (part.checked, *f)));
+    let Some((vs, v)) = entry(IrStage::Vertex) else { return Ok(()) };
+    let outputs = locations(vs, v.ret_ty.iter().map(|ty| (ty, v.ret_attrs.as_slice())))?;
+    let Some((fs, f)) = entry(IrStage::Fragment) else { return Ok(()) };
+    let inputs = locations(fs, f.params.iter().map(|p| (&p.ty, p.attrs.as_slice())))?;
+    for (loc, input) in inputs {
+        if outputs.get(&loc) != Some(&input) {
+            return Err(GpuError::Validation(format!("fragment input @location({loc}) has no matching vertex output")));
+        }
+    }
+    Ok(())
 }
 
 /// Lowers `parts` into one module. A single part keeps its names; two parts (a vertex and a
@@ -164,6 +279,8 @@ pub(crate) fn link_wgsl(
     m.dynamic_samplers = !is_compute;
     if is_compute {
         m.workgroup = parts[0].workgroup;
+    } else if pipeline {
+        check_varyings(parts)?;
     }
     let vec2f = m.vec_ty(2, IrScalar::F32);
     let vec3f = m.vec_ty(3, IrScalar::F32);
@@ -179,56 +296,56 @@ pub(crate) fn link_wgsl(
                 collect_wgsl_type_idents(te, &mut idents);
             }
         }
+        // ... and what the overrides among them are initialised from, transitively.
+        let mut seen: HashSet<&str> = idents.iter().copied().collect();
+        let mut next = 0;
+        while let Some(&id) = idents.get(next) {
+            next += 1;
+            let Some(init) = part.checked.ast.overrides.iter().find(|ov| ov.name == id).and_then(|ov| ov.init.as_ref()) else { continue };
+            let mut deps = Vec::new();
+            collect_wgsl_expr_idents(init, &mut deps);
+            idents.extend(deps.into_iter().filter(|d| seen.insert(*d)));
+        }
         if let Some(name) = idents.iter().find(|id| part.checked.unset_overrides.contains(**id)) {
             return Err(GpuError::Validation(format!(
                 "pipeline constant '{name}' has no initializer and no value was supplied"
             )));
         }
         if pipeline {
-            check_vertex_storage(part)?;
+            if let Some(msg) = idents.iter().find_map(|id| part.checked.override_errors.get(*id)) {
+                return Err(GpuError::Validation(msg.clone()));
+            }
         }
     }
     let (struct_tys, field_ix) = register_structs(&mut m, parts, allow_f16);
     // Helper structs for atomicCompareExchangeWeak
-    let cas_u32 = m.synthetic_struct(
-        "MpAtomicCasU32",
-        vec![
-            IrField { name: shader_ident_id("old_value"), ty: TY_U32 },
+    let [cas_u32, cas_i32] = [("MpAtomicCasU32", TY_U32), ("MpAtomicCasI32", TY_I32)].map(|(name, ty)| {
+        m.synthetic_struct(name, vec![
+            IrField { name: shader_ident_id("old_value"), ty },
             IrField { name: shader_ident_id("exchanged"), ty: TY_BOOL },
-        ],
-    );
-    let cas_i32 = m.synthetic_struct(
-        "MpAtomicCasI32",
-        vec![
-            IrField { name: shader_ident_id("old_value"), ty: TY_I32 },
-            IrField { name: shader_ident_id("exchanged"), ty: TY_BOOL },
-        ],
-    );
-    let (part_res, layout, bounds_ubo, mut used_names) =
+        ])
+    });
+    let (part_res, mut layout, bounds_ubo, mut used_names) =
         register_resources(&mut m, parts, &reach, &struct_tys, is_compute, allow_f16)?;
 
     let mut envs = Vec::with_capacity(parts.len());
     let mut helpers = Vec::with_capacity(parts.len());
-    for ((pi, part), res) in parts.iter().enumerate().zip(part_res) {
-        let (workgroup_vars, private_vars) = register_module_vars(&mut m, part, &mut used_names, &struct_tys[pi], allow_f16);
-        let (fn_map, defs) = register_helpers(&mut m, part, &reach[pi].fns, &struct_tys[pi], allow_f16)?;
+    for ((pi, part), mut vars) in parts.iter().enumerate().zip(part_res) {
+        register_module_vars(&mut m, part, &reach[pi], &mut used_names, &struct_tys[pi], allow_f16, &mut vars);
+        let (fn_map, fn_privates, defs) = register_helpers(&mut m, part, &reach[pi].fns, &struct_tys[pi], &vars.private_vars, allow_f16)?;
         helpers.push(defs);
         envs.push(WgslLowerEnv {
             checked: part.checked,
-            is_compute,
             allow_f16,
-            struct_tys: struct_tys[pi].clone(),
-            field_ix: field_ix.clone(),
-            cas_struct_u32: Some(cas_u32),
-            cas_struct_i32: Some(cas_i32),
+            struct_tys: &struct_tys[pi],
+            field_ix: &field_ix,
+            cas_u32,
+            cas_i32,
             bounds_ubo,
-            storage_bufs: res.storage_bufs,
-            uniform_bufs: res.uniform_bufs,
-            workgroup_vars,
-            private_vars,
-            textures: res.textures,
-            samplers: res.samplers,
+            depth_range_field: layout.depth_range_field,
+            vars,
             fn_map,
+            fn_privates,
             vec2f,
             vec3f,
             vec4f,
@@ -247,55 +364,37 @@ pub(crate) fn link_wgsl(
         for &(stage, f) in &part.entries {
             match stage {
                 IrStage::Compute => lower_compute_entry(&mut m, env, f)?,
-                s => lower_render_entry(&mut m, env, f, s)?,
+                s => lower_render_entry(&mut m, env, f, s, &mut layout.sampling)?,
             }
         }
     }
     Ok((m, layout))
 }
 
-/// A vertex stage writes no storage buffer: a `read_write` one its vertex entry reaches makes
-/// the pipeline's (auto or explicit) layout invalid.
-fn check_vertex_storage(part: &LinkPart<'_>) -> Result<(), GpuError> {
-    let fns = &part.checked.ast.functions;
-    let entries: Vec<usize> = part
-        .entries
-        .iter()
-        .filter(|(s, _)| *s == IrStage::Vertex)
-        .filter_map(|(_, f)| fns.iter().position(|g| std::ptr::eq(g, *f)))
-        .collect();
-    if entries.is_empty() {
-        return Ok(());
-    }
-    let (_, idents) = reachable_from(fns, &entries);
-    let writable = part.checked.globals.iter().find(|g| {
-        matches!(g.space, WgslAddrSpace::Storage { read_write: true }) && idents.contains(g.name.as_str())
-    });
-    match writable {
-        Some(g) => Err(GpuError::Validation(format!(
-            "WGSL vertex stage uses read_write storage buffer '{}'; vertex shaders cannot write storage",
-            g.name
-        ))),
-        None => Ok(()),
-    }
-}
-
 /// What a part's selected entry points use: per function whether it is reached, and the
-/// identifiers the reached code reads (only these resources are registered and bound).
+/// identifiers the reached code reads (only the resources it binds are registered).
 struct Reach<'a> {
     fns: Vec<bool>,
     idents: HashSet<&'a str>,
+    /// The identifiers read outside effect-free phony assignments: a resource only those name
+    /// stays in the layout and out of the program.
+    bound: HashSet<&'a str>,
 }
 
 fn reach_of<'a>(part: &LinkPart<'a>) -> Reach<'a> {
     let fns = &part.checked.ast.functions;
-    let entries: Vec<usize> = part
+    let mut entries: Vec<usize> = part
         .entries
         .iter()
         .filter_map(|(_, f)| fns.iter().position(|g| std::ptr::eq(g, *f)))
         .collect();
-    let (fns, idents) = reachable_from(fns, &entries);
-    Reach { fns, idents }
+    // A module with no stages still needs all its helper bodies checked.
+    if part.entries.is_empty() {
+        entries.extend(0..fns.len());
+    }
+    let (reached, idents) = reachable_from(fns, &entries);
+    let bound = bound_idents(fns, &reached);
+    Reach { fns: reached, idents, bound }
 }
 
 /// For each struct of `b`, the struct of `a` of the same name and shape (field names, offsets
@@ -344,7 +443,10 @@ fn unique_name(used: &mut HashSet<String>, base: &str, prefix: &str) -> String {
     name
 }
 
-/// Linker-made struct names a WGSL struct must not take.
+/// The most bytes of a uniform buffer a pipeline binds.
+const MAX_UNIFORM_BYTES: u32 = 65_536;
+
+/// Linker-made struct names a WGSL struct must not take (besides `RESULT_STRUCTS`).
 const RESERVED_STRUCTS: [&str; 3] = ["MpWgpuBounds", "MpAtomicCasU32", "MpAtomicCasI32"];
 
 /// The IR struct of every part's structs (`TY_VOID` for a struct only storage buffers hold,
@@ -357,7 +459,7 @@ fn register_structs(
 ) -> (Vec<Vec<TyId>>, HashMap<u32, Vec<u32>>) {
     let mut out: Vec<Vec<TyId>> = Vec::with_capacity(parts.len());
     let mut field_ix = HashMap::new();
-    let mut used: HashSet<String> = RESERVED_STRUCTS.iter().map(|n| n.to_string()).collect();
+    let mut used: HashSet<String> = RESERVED_STRUCTS.iter().chain(&RESULT_STRUCTS).map(|n| n.to_string()).collect();
     for (pi, part) in parts.iter().enumerate() {
         let structs = &part.checked.structs;
         let shared = if pi == 0 {
@@ -378,7 +480,7 @@ fn register_structs(
             let idx = m.structs.len() as u32;
             m.structs.push(IrStruct {
                 name: shader_ident_id(&name),
-                synth: None,
+                synth: s.name.strip_prefix("__").and_then(|n| RESULT_STRUCTS.into_iter().find(|r| *r == n)),
                 pod: ShaderTypeId::VOID,
                 fields: Vec::new(),
             });
@@ -394,7 +496,7 @@ fn register_structs(
 }
 
 /// The struct a field of type `ty` holds (directly or as array elements).
-fn nested_struct(ty: &WgslType) -> Option<usize> {
+pub(crate) fn nested_struct(ty: &WgslType) -> Option<usize> {
     match ty {
         WgslType::Struct(j) => Some(*j),
         WgslType::Array(e, _) => nested_struct(e),
@@ -426,6 +528,8 @@ fn fill_struct(
     }
     let s = &structs[i];
     let names: HashSet<&str> = s.fields.iter().map(|f| f.name.as_str()).collect();
+    // Only a uniform block is read with the struct's own layout, and none is larger.
+    let buffer_sized = s.byte_size <= MAX_UNIFORM_BYTES;
     let mut fields = Vec::with_capacity(s.fields.len());
     let mut ix = Vec::with_capacity(s.fields.len());
     let (mut end, mut align, mut pad_no, mut padded) = (0u32, 1u32, 0u32, false);
@@ -448,17 +552,19 @@ fn fill_struct(
     };
     for f in &s.fields {
         let ty = wgsl_to_ir_ty(m, &f.ty, tys, allow_f16);
-        let (size, fa) = ir_layout(m, ty);
-        if f.byte_offset > round_up(end, fa) {
-            pad_to(&mut fields, &mut end, f.byte_offset);
-            padded = true;
+        if buffer_sized {
+            let (size, fa) = ir_layout(m, ty);
+            if f.byte_offset > round_up(end, fa) {
+                pad_to(&mut fields, &mut end, f.byte_offset);
+                padded = true;
+            }
+            end = round_up(end, fa) + size;
+            align = align.max(fa);
         }
         ix.push(fields.len() as u32);
         fields.push(IrField { name: shader_ident_id(&f.name), ty });
-        end = round_up(end, fa) + size;
-        align = align.max(fa);
     }
-    if s.byte_size > round_up(end, align) {
+    if buffer_sized && s.byte_size > round_up(end, align) {
         pad_to(&mut fields, &mut end, s.byte_size);
         padded = true;
     }
@@ -469,22 +575,22 @@ fn fill_struct(
 }
 
 /// Per-part resources, the merged layout, the hidden bounds block, and every global name taken.
-type ResourceTables = (Vec<PartResources>, WgslResourceLayout, Option<(GlobalId, TyId)>, HashSet<String>);
+type ResourceTables<'a> = (Vec<ModuleVars<'a>>, WgslResourceLayout, Option<(GlobalId, TyId)>, HashSet<String>);
 
 /// Registers every part's resources in `(group, binding, part)` order. A second declaration of
 /// a binding of the same class and IR type shares the first's global; of another type in the
 /// same class it gets its own global (bound to the same resource); of another class, an error.
-fn register_resources(
+fn register_resources<'a>(
     m: &mut IrModule,
-    parts: &[LinkPart<'_>],
+    parts: &[LinkPart<'a>],
     reach: &[Reach<'_>],
     struct_tys: &[Vec<TyId>],
     is_compute: bool,
     allow_f16: bool,
-) -> Result<ResourceTables, GpuError> {
+) -> Result<ResourceTables<'a>, GpuError> {
     let mut decls: Vec<(u32, u32, usize, &CheckedWgslGlobal, ResClass)> = Vec::new();
     for (pi, part) in parts.iter().enumerate() {
-        for g in part.checked.globals.iter().filter(|g| reach[pi].idents.contains(g.name.as_str())) {
+        for g in part.checked.globals.iter().filter(|g| reach[pi].bound.contains(g.name.as_str())) {
             if let Some(class) = classify(g) {
                 let key = (g.group.unwrap_or(u32::MAX), g.binding.unwrap_or(u32::MAX));
                 decls.push((key.0, key.1, pi, g, class));
@@ -498,17 +604,30 @@ fn register_resources(
     let mut storage_slot = 0u32;
 
     // Render storage buffers read their bound word counts from a hidden MpWgpuBounds block.
-    let render_storage: BTreeSet<(u32, u32)> = decls
-        .iter()
-        .filter(|d| !is_compute && matches!(d.4, ResClass::Storage { .. }))
-        .map(|d| (d.0, d.1))
-        .collect();
-    let bounds_ubo = if render_storage.is_empty() {
+    let bindings = || decls.chunk_by(|a, b| (a.0, a.1) == (b.0, b.1));
+    let render_storage = if is_compute {
+        0
+    } else {
+        bindings().filter(|ds| ds.iter().any(|d| matches!(d.4, ResClass::Storage { .. }))).count()
+    };
+    // A written fragment depth is clamped to the range of the viewport, also held there.
+    let mut depth_range_field = None;
+    for part in parts {
+        for (stage, f) in &part.entries {
+            if *stage == IrStage::Fragment && outputs_builtin(part.checked, f, "frag_depth")? {
+                depth_range_field = Some(render_storage as u32);
+            }
+        }
+    }
+    let bounds_ubo = if render_storage == 0 && depth_range_field.is_none() {
         None
     } else {
-        let fields = (0..render_storage.len())
+        let mut fields: Vec<IrField> = (0..render_storage)
             .map(|k| IrField { name: shader_ident_id(&format!("wgpu_buf_words_{k}")), ty: TY_U32 })
             .collect();
+        if depth_range_field.is_some() {
+            fields.extend(["wgpu_depth_min", "wgpu_depth_max"].map(|n| IrField { name: shader_ident_id(n), ty: TY_F32 }));
+        }
         let bty = m.synthetic_struct("MpWgpuBounds", fields);
         let bg = m.global(IrGlobalKind::Io(IrIo::UniformBuffer), shader_ident_id("mp_wgpu_bounds"), bty);
         m.globals[bg as usize].binding = Some(next_binding);
@@ -516,167 +635,155 @@ fn register_resources(
         Some((bg, bty))
     };
 
-    let mut part_res: Vec<PartResources> = parts.iter().map(|_| PartResources::default()).collect();
-    let mut layout = WgslResourceLayout { resources: Vec::new(), bounds_global: bounds_ubo.map(|b| b.0) };
-    let mut created: HashMap<(u32, u32), Vec<(GlobalId, Created)>> = HashMap::new();
+    let mut part_res: Vec<_> = parts.iter().map(|_| ModuleVars::default()).collect();
+    let mut layout = WgslResourceLayout { bounds_global: bounds_ubo.map(|b| b.0), depth_range_field, ..Default::default() };
     // The compiler's own globals keep their names: a user resource of the same name is renamed.
     let mut used_names: HashSet<String> = (0..decls.len())
         .flat_map(|k| [format!("wgpu_buf_words_{k}"), format!("s_{k}")])
         .chain(["mp_wgpu_bounds".to_string()])
         .collect();
 
-    for (group, binding, pi, g, class) in decls {
-        let is_buffer_class = |c: ResClass| matches!(c, ResClass::Storage { .. } | ResClass::Uniform);
-        let compute_buffer = is_compute && is_buffer_class(class);
-        let min_size = if is_buffer_class(class) {
-            u64::from(wgsl_layout(&g.ty, &parts[pi].checked.structs).0)
-        } else {
-            0
-        };
-        let (kind, ty) = match class {
-            // A render stage writes a `read_write` buffer too: a fragment stage may, and a vertex
-            // stage that reaches one fails the pipeline (`check_vertex_storage`).
-            ResClass::Storage { read_write } => (IrGlobalKind::Io(IrIo::Storage(read_write)), u32_arr_ty),
-            ResClass::Uniform if is_compute => (IrGlobalKind::Io(IrIo::Storage(false)), u32_arr_ty),
-            ResClass::Uniform => (
-                IrGlobalKind::Io(IrIo::UniformBuffer),
-                wgsl_to_ir_ty(m, &g.ty, &struct_tys[pi], allow_f16),
-            ),
-            ResClass::Texture(tt) => (IrGlobalKind::Io(IrIo::Texture(tt)), m.ty(IrTy::Texture(tt))),
-            ResClass::StorageTexture(fmt) => {
-                (IrGlobalKind::StorageTexture(fmt), m.ty(IrTy::Texture(TextureType::Texture2d)))
+    for declarations in bindings() {
+        // Each run declares a single binding. Only this suffix can contain a shared global.
+        let first = layout.resources.len();
+        for &(group, binding, pi, g, class) in declarations {
+            let min_size = if matches!(class, ResClass::Storage { .. } | ResClass::Uniform) {
+                u64::from(wgsl_layout(&g.ty, &parts[pi].checked.structs).0)
+            } else {
+                0
+            };
+            let (ir, ty, kind) = match class {
+                // A fragment stage writes a read_write buffer too; no vertex stage reaches one.
+                ResClass::Storage { read_write } => (
+                    IrGlobalKind::Io(IrIo::Storage(read_write)), u32_arr_ty,
+                    WgslResourceKind::StorageBuffer { writable: read_write },
+                ),
+                ResClass::Uniform if is_compute => (
+                    IrGlobalKind::Io(IrIo::Storage(false)), u32_arr_ty, WgslResourceKind::StorageBuffer { writable: false },
+                ),
+                ResClass::Uniform => (
+                    IrGlobalKind::Io(IrIo::UniformBuffer),
+                    wgsl_to_ir_ty(m, &g.ty, &struct_tys[pi], allow_f16),
+                    WgslResourceKind::UniformBuffer,
+                ),
+                // The HAL backs 1D textures with a single row. Keep the logical type for
+                // binding compatibility and coordinate lowering, and emit the physical type.
+                ResClass::Texture(tt, ..) | ResClass::StorageTexture(_, tt) => {
+                    let physical = if tt == TextureType::Texture1d { TextureType::Texture2d } else { tt };
+                    let ty = m.ty(IrTy::Texture(physical));
+                    match class {
+                        ResClass::StorageTexture(format, _) => (
+                            IrGlobalKind::StorageTexture(ir_storage_format(format)), ty, WgslResourceKind::StorageTexture { format },
+                        ),
+                        _ => (IrGlobalKind::Io(IrIo::Texture(physical)), ty, WgslResourceKind::Texture),
+                    }
+                }
+                ResClass::Sampler(comparison) => (
+                    IrGlobalKind::Sampler(next_sampler), m.ty(IrTy::Sampler(comparison)), WgslResourceKind::Sampler { comparison },
+                ),
+            };
+            if class != declarations[0].4 {
+                return Err(GpuError::Validation(format!(
+                    "WGSL @group({group}) @binding({binding}) is declared with incompatible binding types in the vertex and fragment stages"
+                )));
             }
-            ResClass::Sampler(cmp) => (IrGlobalKind::Sampler(0), m.ty(IrTy::Sampler(cmp))),
-        };
-        let existing = created.entry((group, binding)).or_default();
-        // Both stages bind one resource: the same binding type (buffer class and access,
-        // texture dimension, storage format, sampler kind), or the pipeline has no layout.
-        if existing.first().is_some_and(|(_, first)| first.class != class) {
-            return Err(GpuError::Validation(format!(
-                "WGSL @group({group}) @binding({binding}) is declared with incompatible binding types in the vertex and fragment stages"
-            )));
-        }
-        let shared = existing.iter().find(|(_, c)| c.ty == ty && c.kind == kind);
-        let res = &mut part_res[pi];
-        if let Some((gid, c)) = shared {
-            if let Some(r) = layout.resources.iter_mut().find(|r| r.global == *gid) {
-                r.min_size = r.min_size.max(min_size);
-            }
-            match class {
-                _ if c.storage.is_some() => {
-                    res.storage_bufs.insert(g.name.clone(), (c.storage.unwrap(), g.ty.clone()));
-                }
-                ResClass::Uniform => {
-                    res.uniform_bufs.insert(g.name.clone(), (*gid, ty, g.ty.clone()));
-                }
-                ResClass::Texture(tt) => {
-                    res.textures.insert(g.name.clone(), (*gid, ty, tt, false));
-                }
-                ResClass::StorageTexture(_) => {
-                    res.textures.insert(g.name.clone(), (*gid, ty, TextureType::Texture2d, true));
-                }
-                ResClass::Sampler(_) => {
-                    res.samplers.insert(g.name.clone(), c.sampler_slot);
-                }
-                ResClass::Storage { .. } => {}
-            }
-            continue;
-        }
-
-        let mut entry = WgslResourceBinding {
-            group,
-            binding,
-            kind: WgslResourceKind::UniformBuffer,
-            global: 0,
-            words_global: None,
-            words_field: None,
-            min_size,
-        };
-        let mut storage = None;
-        let mut sampler_slot = 0;
-        let gid = if let ResClass::Sampler(cmp) = class {
-            sampler_slot = next_sampler;
-            next_sampler += 1;
-            let sg = m.global(IrGlobalKind::Sampler(sampler_slot), shader_ident_id(&format!("s_{sampler_slot}")), ty);
-            m.globals[sg as usize].binding = Some(next_binding);
-            next_binding += 1;
-            res.samplers.insert(g.name.clone(), sampler_slot);
-            entry.kind = WgslResourceKind::Sampler { comparison: cmp };
-            sg
-        } else {
-            let name = unique_name(&mut used_names, &g.name, &format!("{}g{group}b{binding}_", parts[pi].prefix));
-            let gid = m.global(kind, shader_ident_id(&name), ty);
-            match class {
-                ResClass::Storage { .. } | ResClass::Uniform if compute_buffer || matches!(class, ResClass::Storage { .. }) => {
-                    let writable = matches!(kind, IrGlobalKind::Io(IrIo::Storage(true)));
-                    m.globals[gid as usize].binding = Some(storage_slot);
-                    let (wg, wf) = if is_compute {
-                        let ug = m.global(
+            // Same class implies the same IR kind. A uniform's struct type can still differ.
+            let shared = layout.resources[first..].iter_mut().find(|r| m.globals[r.global as usize].ty == ty);
+            let entry = if let Some(entry) = shared {
+                entry.min_size = entry.min_size.max(min_size);
+                *entry
+            } else {
+                let name = if let IrGlobalKind::Sampler(slot) = ir {
+                    next_sampler += 1;
+                    format!("s_{slot}")
+                } else {
+                    unique_name(&mut used_names, &g.name, &format!("{}g{group}b{binding}_", parts[pi].prefix))
+                };
+                let global = m.global(ir, shader_ident_id(&name), ty);
+                let mut entry = WgslResourceBinding {
+                    group, binding, kind, global, min_size, words_global: None, words_field: None,
+                };
+                if matches!(kind, WgslResourceKind::StorageBuffer { .. }) {
+                    m.globals[global as usize].binding = Some(storage_slot);
+                    if is_compute {
+                        entry.words_global = Some(m.global(
                             IrGlobalKind::Io(IrIo::Uniform),
                             shader_ident_id(&format!("wgpu_buf_words_{storage_slot}")),
                             TY_U32,
-                        );
-                        (Some(ug), None)
+                        ));
                     } else {
-                        (None, Some(storage_slot))
-                    };
-                    let sb = StorageBufBinding { global: gid, words_global: wg, words_ubo_field: wf, writable };
-                    res.storage_bufs.insert(g.name.clone(), (sb, g.ty.clone()));
-                    storage = Some(sb);
-                    entry.kind = WgslResourceKind::StorageBuffer { writable };
-                    entry.words_global = wg;
-                    entry.words_field = wf;
+                        entry.words_field = Some(storage_slot);
+                    }
                     storage_slot += 1;
-                }
-                ResClass::Uniform => {
-                    m.globals[gid as usize].binding = Some(next_binding);
+                } else {
+                    m.globals[global as usize].binding = Some(next_binding);
                     next_binding += 1;
-                    res.uniform_bufs.insert(g.name.clone(), (gid, ty, g.ty.clone()));
+                    if let ResClass::Texture(_, scalar @ (IrScalar::I32 | IrScalar::U32), _) = class {
+                        m.integer_textures.insert(global, scalar);
+                    }
                 }
-                ResClass::Texture(tt) => {
-                    m.globals[gid as usize].binding = Some(next_binding);
-                    next_binding += 1;
-                    res.textures.insert(g.name.clone(), (gid, ty, tt, false));
-                    entry.kind = WgslResourceKind::Texture;
+                layout.resources.push(entry);
+                entry
+            };
+            let vars = &mut part_res[pi];
+            let global = entry.global;
+            match kind {
+                WgslResourceKind::StorageBuffer { writable } => {
+                    let buf = StorageBufBinding {
+                        global, writable, words_global: entry.words_global, words_ubo_field: entry.words_field,
+                    };
+                    vars.storage_bufs.insert(&g.name, (buf, &g.ty));
                 }
-                _ => {
-                    m.globals[gid as usize].binding = Some(next_binding);
-                    next_binding += 1;
-                    res.textures.insert(g.name.clone(), (gid, ty, TextureType::Texture2d, true));
-                    entry.kind = WgslResourceKind::StorageTexture;
+                WgslResourceKind::UniformBuffer => {
+                    vars.uniform_bufs.insert(&g.name, (global, ty));
+                }
+                WgslResourceKind::Texture | WgslResourceKind::StorageTexture { .. } => {
+                    vars.textures.insert(&g.name, texture_var(class, global, ty));
+                }
+                WgslResourceKind::Sampler { .. } => {
+                    let IrGlobalKind::Sampler(slot) = m.globals[global as usize].kind else { unreachable!() };
+                    vars.samplers.insert(&g.name, slot);
                 }
             }
-            gid
-        };
-        entry.global = gid;
-        layout.resources.push(entry);
-        existing.push((gid, Created { class, kind, ty, storage, sampler_slot }));
+        }
     }
     Ok((part_res, layout, bounds_ubo, used_names))
 }
 
-type ModuleVars = (
-    HashMap<String, (GlobalId, TyId, bool)>,
-    HashMap<String, (GlobalId, TyId)>,
-);
-
-/// Registers a part's workgroup and private variables, renamed away from every global name
-/// already taken (the linker's own and the resources').
-fn register_module_vars(
+/// Registers the workgroup and private variables a part's entry points reach (`reached`
+/// identifiers), renamed away from every global name already taken (the linker's own and the
+/// resources'). Workgroup arrays hold scalars and vectors: a variable of other values
+/// (matrices, structs, nested arrays, bools) is a word array its values load from and store to
+/// as storage values do.
+fn register_module_vars<'a>(
     m: &mut IrModule,
-    part: &LinkPart<'_>,
+    part: &LinkPart<'a>,
+    reached: &Reach<'_>,
     used: &mut HashSet<String>,
     struct_tys: &[TyId],
     allow_f16: bool,
-) -> ModuleVars {
-    let mut workgroup_vars = HashMap::new();
-    let mut private_vars = HashMap::new();
+    vars: &mut ModuleVars<'a>,
+) {
+    let mut helper_reads = None;
+    let render = part.entries.iter().any(|(stage, _)| *stage != IrStage::Compute);
     for g in &part.checked.globals {
-        if !matches!(g.space, WgslAddrSpace::Workgroup | WgslAddrSpace::Private) {
+        if !matches!(g.space, WgslAddrSpace::Workgroup | WgslAddrSpace::Private) || !reached.idents.contains(g.name.as_str()) {
             continue;
         }
         let name = shader_ident_id(&unique_name(used, &format!("{}{}", part.prefix, g.name), "mp_"));
+        let elem = match &g.ty {
+            WgslType::Array(elem, Some(_)) => &**elem,
+            other => other,
+        };
+        let typed = matches!(elem, WgslType::Scalar(s) | WgslType::Vec(_, s) | WgslType::Atomic(s) if *s != IrScalar::Bool);
         match g.space {
+            WgslAddrSpace::Workgroup if !typed => {
+                let words = wgsl_layout(&g.ty, &part.checked.structs).0.div_ceil(4).max(1);
+                let ty = m.ty(IrTy::Array(TY_U32, words));
+                let global = m.global(IrGlobalKind::Io(IrIo::Workgroup), name, ty);
+                let words = StorageBufBinding { global, words_global: None, words_ubo_field: None, writable: true };
+                vars.storage_bufs.insert(&g.name, (words, &g.ty));
+            }
             WgslAddrSpace::Workgroup => {
                 let (ir_ty, scalar_wrapped) = match &g.ty {
                     WgslType::Array(elem, Some(n)) => {
@@ -689,23 +796,59 @@ fn register_module_vars(
                     }
                 };
                 let wg = m.global(IrGlobalKind::Io(IrIo::Workgroup), name, ir_ty);
-                workgroup_vars.insert(g.name.clone(), (wg, ir_ty, scalar_wrapped));
+                vars.workgroup_vars.insert(&g.name, (wg, ir_ty, scalar_wrapped));
             }
             WgslAddrSpace::Private => {
                 let ir_ty = wgsl_to_ir_ty(m, &g.ty, struct_tys, allow_f16);
-                let pg = m.global(IrGlobalKind::Io(IrIo::Varying), name, ir_ty);
-                private_vars.insert(g.name.clone(), (pg, ir_ty));
+                // Only variables shared with a render stage's helper need module storage.
+                // Otherwise a mutable local has exactly the invocation lifetime.
+                let reads = helper_reads.get_or_insert_with(|| {
+                    let fns = &part.checked.ast.functions;
+                    let helpers: Vec<_> = fns.iter().zip(&reached.fns).map(|(f, &used)|
+                        used && !part.entries.iter().any(|(_, entry)| std::ptr::eq(f, *entry))).collect();
+                    bound_idents(fns, &helpers)
+                });
+                let var = if render && reads.contains(g.name.as_str()) {
+                    PrivateVar::Global(m.global(IrGlobalKind::Io(IrIo::Varying), name, ir_ty))
+                } else {
+                    PrivateVar::Entry
+                };
+                vars.private_vars.insert(&g.name, (var, ir_ty));
             }
             _ => {}
         }
     }
-    (workgroup_vars, private_vars)
 }
 
 type HelperFns<'a> = (
-    HashMap<String, (FuncId, Vec<(TyId, bool)>, TyId)>,
+    HashMap<&'a str, (FuncId, Vec<(TyId, bool)>, TyId)>,
+    HashMap<&'a str, Vec<&'a str>>,
     Vec<(FuncId, &'a WgslFnDecl)>,
 );
+
+/// For each function of `part`, the entry point's private variables (by their order in the
+/// module) it and the functions it calls use.
+fn entry_privates(part: &LinkPart<'_>, private_vars: &HashMap<&str, (PrivateVar, TyId)>) -> Vec<BTreeSet<usize>> {
+    let fns = &part.checked.ast.functions;
+    let vars: HashMap<&str, usize> = part.checked.globals.iter().enumerate()
+        .filter(|(_, g)| matches!(private_vars.get(g.name.as_str()), Some((PrivateVar::Entry, _))))
+        .map(|(i, g)| (g.name.as_str(), i)).collect();
+    let mut uses = vec![BTreeSet::new(); fns.len()];
+    if vars.is_empty() {
+        return uses;
+    }
+    let index: HashMap<&str, usize> = fns.iter().enumerate().map(|(i, f)| (f.name.as_str(), i)).collect();
+    let calls: Vec<Vec<usize>> = fns.iter().map(|f| callees(f).filter_map(|n| index.get(n).copied()).collect()).collect();
+    // The checker has ruled out recursion.
+    for i in dependency_order(&calls).unwrap_or_default() {
+        let mut used: BTreeSet<usize> = fn_idents(&fns[i]).into_iter().filter_map(|n| vars.get(n).copied()).collect();
+        for &callee in &calls[i] {
+            used.extend(&uses[callee]);
+        }
+        uses[i] = used;
+    }
+    uses
+}
 
 /// Pre-registers the non-entry helper functions a part's entry points call (`fn_<prefix><name>`).
 fn register_helpers<'a>(
@@ -713,9 +856,12 @@ fn register_helpers<'a>(
     part: &LinkPart<'a>,
     reached: &[bool],
     struct_tys: &[TyId],
+    private_vars: &HashMap<&str, (PrivateVar, TyId)>,
     allow_f16: bool,
 ) -> Result<HelperFns<'a>, GpuError> {
     let checked = part.checked;
+    let privates = entry_privates(part, private_vars);
+    let mut fn_privates = HashMap::new();
     let mut fn_map = HashMap::new();
     let mut defs = Vec::new();
     for (fi, f) in checked.ast.functions.iter().enumerate() {
@@ -741,12 +887,20 @@ fn register_helpers<'a>(
             sig_params.push((pt, inout));
             ir_params.push(IrParam { name: shader_ident_id(&p.name), shadow: 0, ty: pt, inout });
         }
+        if !privates[fi].is_empty() {
+            let names: Vec<&str> = privates[fi].iter().map(|&i| checked.globals[i].name.as_str()).collect();
+            for name in &names {
+                // No source name starts with a digit.
+                ir_params.push(IrParam { name: shader_ident_id(&format!("0{name}")), shadow: 0, ty: private_vars[*name].1, inout: true });
+            }
+            fn_privates.insert(f.name.as_str(), names);
+        }
         let fid = m.functions.len() as FuncId;
         let mut ir_f = IrFunction::new(format!("fn_{}{}", part.prefix, f.name), ret);
         ir_f.params = ir_params;
         m.functions.push(ir_f);
-        fn_map.insert(f.name.clone(), (fid, sig_params, ret));
+        fn_map.insert(f.name.as_str(), (fid, sig_params, ret));
         defs.push((fid, f));
     }
-    Ok((fn_map, defs))
+    Ok((fn_map, fn_privates, defs))
 }

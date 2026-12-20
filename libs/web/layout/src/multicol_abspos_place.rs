@@ -8,7 +8,7 @@ use crate::bfc::{
     layout_box_in_bfc, min_max, ratio_box, ratio_w, Constraint, Ctx, WidthMode, EPS,
 };
 use crate::box_tree::{BoxKind, BoxNode};
-use crate::paintable::{Frag, PaintContent, StaticAlign};
+use crate::paintable::{Frag, StaticAlign};
 use crate::writing_flex_pos::{start_at_max, widths_with_height, VerticalItem};
 use makepad_web_css::{
     AlignSelf, ContainerType, Direction, JustifySelf, LengthOrAuto, PropId, WritingSpace,
@@ -61,10 +61,10 @@ fn layout_abspos_in_cb<'a>(
     let cb_inline = if cb_ws.inline_is_y() { cb.height } else { cb.width };
     let e = box_edges(&b.style, cb_inline);
     let (pb_w, pb_h) = (e.pb_width(), e.pb_height());
-    let left = bs.inset.left.resolve(cb.width);
-    let right = bs.inset.right.resolve(cb.width);
-    let top = bs.inset.top.resolve(cb.height);
-    let bottom = bs.inset.bottom.resolve(cb.height);
+    let left = bs.pos.inset.left.resolve(cb.width);
+    let right = bs.pos.inset.right.resolve(cb.width);
+    let top = bs.pos.inset.top.resolve(cb.height);
+    let bottom = bs.pos.inset.bottom.resolve(cb.height);
 
     let static_space = |extent: f32, anchor: f32, from_high: bool, alignment: Option<(f32, f32, f32)>| {
         let (low, span, factor) = alignment.unwrap_or((anchor, 0.0, u8::from(from_high) as f32));
@@ -109,11 +109,13 @@ fn layout_abspos_in_cb<'a>(
     let stretch_h_value = |v| crate::sizing_l4::stretch_in_space(v, cb.height, avail_cb_h, e.margin.vertical(), pb_h);
     let stretch_w_value = |v| crate::sizing_l4::stretch_in_space(v, cb.width, avail_cb_w, e.margin.horizontal(), pb_w);
     let is_table = matches!(b.kind, BoxKind::Table);
+    // Tables 3 §abspos: a table is never given more than its containing block has.
+    let avail_cb_w = if is_table { avail_cb_w.min(cb.width) } else { avail_cb_w };
     let semi_replaced_stretch = matches!(
         &b.kind,
         BoxKind::Replaced(r) if matches!(
-            r.content,
-            PaintContent::Form(
+            r.content.form(),
+            Some(
                 FormControlKind::Button { .. }
                     | FormControlKind::TextInput { .. }
                     | FormControlKind::Select { .. }
@@ -122,9 +124,9 @@ fn layout_abspos_in_cb<'a>(
         )
     );
     let available = (avail_cb_w - e.margin.horizontal() - pb_w).max(0.0);
-    let (min_h, max_h) = min_max(&bs.min_height, &bs.max_height, Some(cb.height), pb_h, bs.box_sizing);
-    let min_h = stretch_h_value(&bs.min_height).unwrap_or(min_h);
-    let max_h = stretch_h_value(&bs.max_height).unwrap_or(max_h);
+    let (min_h, max_h) = min_max(&bs.limits.min_height, &bs.limits.max_height, Some(cb.height), pb_h, bs.limits.box_sizing);
+    let min_h = stretch_h_value(&bs.limits.min_height).unwrap_or(min_h);
+    let max_h = stretch_h_value(&bs.limits.max_height).unwrap_or(max_h);
     let stretched_h = match (top, bottom) {
         (Some(t), Some(bt)) => Some(clamp(
             ((cb.height - t - bt).max(0.0) - e.margin.vertical() - pb_h).max(0.0),
@@ -133,7 +135,7 @@ fn layout_abspos_in_cb<'a>(
         )),
         _ => None,
     };
-    let ratio = bs.aspect_ratio.effective(None).filter(|_| replaced.is_none());
+    let ratio = bs.limits.aspect_ratio.effective(None).filter(|_| replaced.is_none());
     let rbox = ratio_box(bs);
     let calculated = crate::sizing_l4::definite_calc_sizes(
         bs,
@@ -144,7 +146,7 @@ fn layout_abspos_in_cb<'a>(
     );
     let definite_h = calculated[1]
         .or_else(|| stretch_h_value(&bs.height))
-        .or_else(|| content_size(&bs.height, Some(cb.height), pb_h, bs.box_sizing))
+        .or_else(|| content_size(&bs.height, Some(cb.height), pb_h, bs.limits.box_sizing))
         .map(|h| clamp(h, min_h, max_h));
     let own_h_for_intr = definite_h.or(stretched_h.filter(|_| !is_table && bs.height.is_auto()));
 
@@ -157,7 +159,7 @@ fn layout_abspos_in_cb<'a>(
                 && !e.auto[1]
                 && !e.auto[3]
             {
-                let (lo, hi) = min_max(&bs.min_width, &bs.max_width, Some(cb.width), pb_w, bs.box_sizing);
+                let (lo, hi) = min_max(&bs.limits.min_width, &bs.limits.max_width, Some(cb.width), pb_w, bs.limits.box_sizing);
                 (None, lo, hi)
             } else {
                 (Some(s.width), 0.0, f32::INFINITY)
@@ -168,16 +170,16 @@ fn layout_abspos_in_cb<'a>(
                 let m_h = e.margin.horizontal();
                 let mut intr = || widths_with_height(ctx, b, h);
                 let mut val = |v: &LengthOrAuto| {
-                    crate::sizing::resolve_width_value(v, Some(cb.width), available, pb_w, m_h, bs.box_sizing, &mut intr)
+                    crate::sizing::resolve_width_value(v, Some(cb.width), available, pb_w, m_h, bs.limits.box_sizing, &mut intr)
                 };
                 let w = val(&bs.width);
-                let min_val = val(&bs.min_width);
-                let max_val = val(&bs.max_width);
+                let min_val = val(&bs.limits.min_width);
+                let max_val = val(&bs.limits.max_width);
                 let mn = min_val.unwrap_or_else(|| {
-                    if matches!(bs.min_width, LengthOrAuto::FitContent(Some(_))) { intr().0 } else { 0.0 }
+                    if matches!(bs.limits.min_width, LengthOrAuto::FitContent(Some(_))) { intr().0 } else { 0.0 }
                 });
                 let mx = max_val.unwrap_or_else(|| {
-                    if matches!(bs.max_width, LengthOrAuto::FitContent(Some(_))) { intr().1 } else { f32::INFINITY }
+                    if matches!(bs.limits.max_width, LengthOrAuto::FitContent(Some(_))) { intr().1 } else { f32::INFINITY }
                 });
                 (w, mn, mx)
             } else {
@@ -195,8 +197,8 @@ fn layout_abspos_in_cb<'a>(
             }
         })
     };
-    let min_w = calc_limit(ctx, PropId::MinWidth).or_else(|| stretch_w_value(&bs.min_width)).unwrap_or(min_w);
-    let max_w = calc_limit(ctx, PropId::MaxWidth).or_else(|| stretch_w_value(&bs.max_width)).unwrap_or(max_w);
+    let min_w = calc_limit(ctx, PropId::MinWidth).or_else(|| stretch_w_value(&bs.limits.min_width)).unwrap_or(min_w);
+    let max_w = calc_limit(ctx, PropId::MaxWidth).or_else(|| stretch_w_value(&bs.limits.max_width)).unwrap_or(max_w);
     let width_is_length =
         stretch_w_value(&bs.width).is_some() || replaced.is_some() || matches!(bs.width, LengthOrAuto::Length(_));
     let ratio_from = if width_is_length {
@@ -207,9 +209,9 @@ fn layout_abspos_in_cb<'a>(
     if let (Some(r), Some(h)) = (ratio, ratio_from) {
         let mut w = ratio_w(h, r, pb_w, pb_h, rbox);
         if calculated[0].is_none()
-            && bs.min_width.is_auto()
+            && bs.limits.min_width.is_auto()
             && !crate::sizing::axis_scrolls(bs.overflow_x)
-            && bs.container_type == ContainerType::Normal
+            && bs.fx.container_type == ContainerType::Normal
         {
             let min_c = widths_with_height(ctx, b, h).0;
             w = w.max(min_c.min(max_w));
@@ -227,7 +229,7 @@ fn layout_abspos_in_cb<'a>(
         w
     };
 
-    let justify_stretch = matches!(bs.justify_self, JustifySelf::Auto | JustifySelf::Normal | JustifySelf::Stretch);
+    let justify_stretch = matches!(bs.grid.justify_self, JustifySelf::Auto | JustifySelf::Normal | JustifySelf::Stretch);
     let align_stretch = matches!(bs.align_self, AlignSelf::Auto | AlignSelf::Normal | AlignSelf::Stretch);
     let (stretch_w, stretch_h) = if cb_ws.inline_is_y() {
         (align_stretch, justify_stretch)
@@ -266,7 +268,7 @@ fn layout_abspos_in_cb<'a>(
     let is_intr = |v: &LengthOrAuto| {
         matches!(v, LengthOrAuto::MinContent | LengthOrAuto::MaxContent | LengthOrAuto::FitContent(_))
     };
-    let intr_h_limit = is_intr(&bs.min_height) || is_intr(&bs.max_height);
+    let intr_h_limit = is_intr(&bs.limits.min_height) || is_intr(&bs.limits.max_height);
     let probe_height = definite_h.filter(|_| {
         intr_h_limit
             && matches!(b.kind, BoxKind::Block)
@@ -289,7 +291,7 @@ fn layout_abspos_in_cb<'a>(
         }
         _ => lines.filter(|_| bs.height.is_auto()).map(|v| v.inline() + pb_h),
     };
-    let uses_height_stretch = [&bs.height, &bs.min_height, &bs.max_height]
+    let uses_height_stretch = [&bs.height, &bs.limits.min_height, &bs.limits.max_height]
         .iter()
         .any(|v| matches!(v, LengthOrAuto::Stretch(_)));
     let forced_height = if (uses_height_stretch || calculated[1].is_some()) && replaced.is_none() {
@@ -324,8 +326,8 @@ fn layout_abspos_in_cb<'a>(
         } else {
             (f.size.height - pb_h).max(0.0)
         };
-        let lo = if is_intr(&bs.min_height) { intrinsic } else { min_h };
-        let hi = if is_intr(&bs.max_height) { intrinsic } else { max_h };
+        let lo = if is_intr(&bs.limits.min_height) { intrinsic } else { min_h };
+        let hi = if is_intr(&bs.limits.max_height) { intrinsic } else { max_h };
         let want = clamp(preferred, lo, hi) + pb_h;
         if (want - f.size.height).abs() > EPS {
             f = layout(ctx, Constraint { forced_height: Some(want), ..c });

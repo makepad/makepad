@@ -15,6 +15,30 @@ fn eval(page: &mut PageSession, source: &str) -> String {
 }
 
 #[test]
+fn unchanged_container_results_need_no_second_layout() {
+    let html = "<!doctype html><style>
+        #panel { container-type:inline-size; width:140px }
+        #item { height:16px }
+        @container (width > 160px) { #item { height:24px } }
+        @container (width > 200px) { #item::before { content:'wide' } }
+        </style><div id=panel><div id=item></div></div>";
+    let mut page = PageSession::new(Size::new(300., 200.), RuntimeConfig::default());
+    page.handle_command(PageCommand::LoadHtml { base_url: "about:blank".into(), html: html.into() }, &mut FixedTextMeasurer);
+    assert_eq!(page.last_layout_passes(), 1);
+    assert_eq!(eval(&mut page, "panel.style.width='150px';item.offsetHeight"), "16");
+    assert_eq!(page.last_layout_passes(), 1);
+    assert_eq!(eval(&mut page, "panel.style.width='190px';item.offsetHeight"), "24");
+    assert_eq!(page.last_layout_passes(), 2);
+    assert_eq!(eval(&mut page, "panel.style.width='220px';item.offsetHeight"), "24");
+    assert!(page.display_list().unwrap().text_runs().any(|run| run.text == "wide"));
+    assert_eq!(eval(&mut page, "panel.style.width='120px';item.offsetHeight"), "16");
+    assert_eq!(eval(&mut page, "panel.style.width='130px';item.offsetHeight"), "16");
+    assert_eq!(page.last_layout_passes(), 1);
+    assert_eq!(eval(&mut page, "var a=item.animate({width:['20cqw','40cqw']},10000);
+        a.pause();a.currentTime=5000;item.offsetWidth"), "39");
+}
+
+#[test]
 fn nested_container_flush_and_generated_counter_order() {
     let html = r#"<!doctype html><style>
         #outer { container: outer / inline-size; width: 120px }
@@ -35,10 +59,7 @@ fn nested_container_flush_and_generated_counter_order() {
     let mut page = PageSession::new(Size::new(240.0, 100.0), RuntimeConfig::default());
     page.handle_command(PageCommand::LoadHtml { base_url: "about:blank".into(), html: html.into() }, &mut FixedTextMeasurer);
     assert_eq!(page.last_layout_passes(), 3, "the outer size, inner size, then descendant style converge");
-    let painted: String = page.display_list().expect("initial frame").items.iter().filter_map(|item| match item {
-        DisplayItem::TextRun { text, .. } => Some(text.as_str()),
-        _ => None,
-    }).collect();
+    let painted: String = page.display_list().expect("initial frame").text_runs().map(|run| run.text).collect();
     assert!(painted.starts_with("B1"), "::before reads its element's increment: {painted}");
     assert!(painted.contains("C3"), "the child increments the enclosing counter: {painted}");
     assert!(painted.ends_with("A3"), "::after sees the child's increment and skips the hidden increment: {painted}");
@@ -116,17 +137,17 @@ fn background_and_img_share_a_fetched_picture() {
     paths.sort();
     assert_eq!(paths, ["/assets/dot.png", "/assets/icon.svg", "/assets/style.css"], "one fetch per resolved URL");
     let handle = events.iter().find_map(|e| match e {
-        RuntimeEvent::Resource(ResourceOp::PutImageRgba { handle, .. }) => Some(*handle),
+        RuntimeEvent::Resource(ResourceOp::PutImageRgba { handle, .. } | ResourceOp::PutImageEncoded { handle, .. }) => Some(*handle),
         _ => None,
     }).expect("decoded raster image");
     let items = &page.display_list().unwrap().items;
     assert!(items.iter().any(|i| matches!(i, DisplayItem::DrawImage { image, .. } if *image == handle)));
-    assert!(items.iter().any(|i| matches!(i, DisplayItem::FillImage { picture: PictureRef::Image(id), tile, .. }
-        if *id == handle && tile.width == 4.0 && tile.height == 4.0)), "background shares the image handle");
-    assert!(items.iter().any(|i| matches!(i, DisplayItem::FillImage { picture: PictureRef::Svg(_), tile, .. }
-        if tile.width == 2.0 && tile.height == 3.0)), "pseudo-element fetches its own background");
+    assert!(items.iter().any(|i| matches!(i, DisplayItem::FillImage(f) if f.picture == PictureRef::Image(handle)
+        && f.tile.width == 4.0 && f.tile.height == 4.0)), "background shares the image handle");
+    assert!(items.iter().any(|i| matches!(i, DisplayItem::FillImage(f) if matches!(f.picture, PictureRef::Svg(_))
+        && f.tile.width == 2.0 && f.tile.height == 3.0)), "pseudo-element fetches its own background");
     let source = items.iter().position(|i| matches!(i, DisplayItem::MaskSource { luminance: false })).expect("the mask of the paragraph");
-    assert!(matches!(&items[source + 1], DisplayItem::FillImage { picture: PictureRef::Image(id), .. } if *id == handle),
+    assert!(matches!(&items[source + 1], DisplayItem::FillImage(f) if f.picture == PictureRef::Image(handle)),
         "the mask is rebased against its sheet and shares the fetched image");
 }
 
@@ -141,15 +162,20 @@ fn css_register_property_errors() {
     // Properties and Values API 1 §2.1, in the order of the algorithm.
     assert_eq!(name("CSS.registerProperty({name: 'len', inherits: false})"), "true:SyntaxError");
     assert_eq!(name("CSS.registerProperty({name: '--a', syntax: '<bogus>', inherits: false, initialValue: '0'})"), "true:SyntaxError");
-    assert_eq!(name("CSS.registerProperty({name: '--a', syntax: '<length>', inherits: false})"), "true:SyntaxError");
+    // An omitted initial value is the guaranteed-invalid value, whatever the syntax.
+    assert_eq!(name("CSS.registerProperty({name: '--a', syntax: '<length>', inherits: false})"), "ok");
     assert_eq!(name("CSS.registerProperty({name: '--a', syntax: '<length>', inherits: false, initialValue: '2em'})"), "true:SyntaxError");
     assert_eq!(name("CSS.registerProperty({name: '--a', syntax: '<length>', inherits: false, initialValue: 'red'})"), "true:SyntaxError");
-    assert_eq!(name("CSS.registerProperty({name: '--a', syntax: '<length>', initialValue: '0px'})"), "false:TypeError");
+    // `inherits` defaults to true (checked on the page below).
+    assert_eq!(name("CSS.registerProperty({name: '--a', syntax: '<length>', initialValue: '0px'})"), "ok");
     assert_eq!(name("CSS.registerProperty({name: '--a', inherits: true})"), "ok");
     assert_eq!(name("CSS.registerProperty({name: '--a', inherits: true}); CSS.registerProperty({name: '--a', inherits: true})"),
         "true:InvalidModificationError");
     let inner = "getComputedStyle(document.getElementById('inner')).getPropertyValue";
     assert_eq!(eval(&mut page, &format!("{inner}('--len') + '|' + {inner}('--sheet')")), "40px|1px");
+    let inherited = format!("CSS.registerProperty({{name: '--inh', syntax: '<length>', initialValue: '0px'}});
+        document.getElementById('outer').style.setProperty('--inh', '5px'); {inner}('--inh')");
+    assert_eq!(eval(&mut page, &inherited), "5px", "a registration without `inherits` inherits");
     let register = "CSS.registerProperty({name: '--len', syntax: '<length>', inherits: false, initialValue: '3px'});
         CSS.registerProperty({name: '--sheet', syntax: '<length>', inherits: true, initialValue: '2px'});";
     assert_eq!(eval(&mut page, &format!("{register} {inner}('--len') + '|' + {inner}('--sheet')")), "3px|9px",
@@ -164,18 +190,18 @@ fn author_styled_button_drops_the_native_face() {
     use makepad_web_types::{Color, FormControlKind};
     let html = r#"<!doctype html><style>
         #styled { background: rgb(0, 128, 0); color: rgb(255, 0, 0) } input { accent-color: rgb(0, 0, 255) }
-        </style><button>p<span>la</span><style>.invisible {display:none}</style><span class=invisible>hidden</span><script>void 0</script><template>hidden</template>in</button><button id=styled>styled</button><button style="border-top-width: 3px">edged</button>
+        </style><button>pla<style>.invisible {display:none}</style><span class=invisible>hidden</span><script>void 0</script><template>hidden</template>in</button><button id=styled>styled</button><button style="border-top-width: 3px">edged</button>
         <input type=checkbox checked><input type=checkbox style="appearance: none"><input style="-webkit-appearance: none" value=bare>"#;
     let mut page = PageSession::new(Size::new(400.0, 100.0), RuntimeConfig::default());
     page.handle_command(PageCommand::LoadHtml { base_url: "about:blank".into(), html: html.into() }, &mut FixedTextMeasurer);
     let controls: Vec<_> = page.display_list().expect("frame").items.iter().filter_map(|item| match item {
-        DisplayItem::FormControl { kind, face, accent, ink, .. } => {
-            let name = match kind {
+        DisplayItem::FormControl(c) => {
+            let name = match &c.kind {
                 FormControlKind::Button { label, .. } => label.clone(),
                 FormControlKind::TextInput { value, .. } => value.clone(),
                 other => format!("{other:?}"),
             };
-            Some((name, *face, *accent, *ink))
+            Some((name, c.face, c.accent, c.ink))
         }
         _ => None,
     }).collect();

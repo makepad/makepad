@@ -11,7 +11,7 @@
 //! bug at a time so tests prove each invariant can fail. [`check_trace`] checks a recorded
 //! live trace ([`TraceRecorder`], `MAKEPAD_WEB_TRACE_CHECK=1`) against the same invariants.
 
-use crate::site_wire::{SiteCommand, SiteEvent};
+use crate::site_wire::{SiteCommand, SiteEvent, SiteQuery, SiteReply};
 use crate::ResourceOp;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt;
@@ -53,6 +53,8 @@ pub enum Invariant {
     /// 6. Once the site runs and no new scrolls arrive, `ack_scroll_seq` reaches
     ///    `latest_scroll_seq` and the in-flight render cycle retires.
     EventualSynchronization,
+    /// Trace only. Bounded WebMCP advertisements and correctly paired replies.
+    WebMcpProtocol,
 }
 
 /// One step of the model. The first eight are the protocol's own; `SiteTurn` and `SiteStall`
@@ -539,9 +541,24 @@ pub enum ResourceId {
     Video(u64),
 }
 
+/// Only routing and lifecycle metadata may enter traces. Arguments, results,
+/// descriptions and schemas can contain secrets supplied by a user or site.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WebMcpTrace {
+    List,
+    Invoke { call_id: u64, doc_incarnation: u64 },
+    Cancel { call_id: u64 },
+    Tools { count: usize },
+    Result,
+    TransportError,
+    UnexpectedReply,
+}
+
 /// One observed protocol event of a live session, as the compositor sees it.
 #[derive(Clone, Debug, PartialEq)]
 pub enum ProtocolEvent {
+    WebMcp { tab_id: u64, req_id: u64, sync: bool, message: WebMcpTrace },
+    WebMcpToolsChanged { tab_id: u64, doc_incarnation: u64, tool_count: u32 },
     /// `SiteCommand::SyncScroll`: the compositor scrolled to `y` locally.
     SendScroll { tab_id: u64, scroll_seq: u64, y: f32 },
     /// `SiteCommand::RenderOpportunity`.
@@ -572,7 +589,8 @@ pub enum ProtocolEvent {
 impl ProtocolEvent {
     pub fn tab_id(&self) -> u64 {
         match self {
-            Self::SendScroll { tab_id, .. } | Self::SendRenderOpp { tab_id, .. } | Self::SiteCommit { tab_id, .. }
+            Self::WebMcp { tab_id, .. } | Self::WebMcpToolsChanged { tab_id, .. }
+            | Self::SendScroll { tab_id, .. } | Self::SendRenderOpp { tab_id, .. } | Self::SiteCommit { tab_id, .. }
             | Self::DeadlinePresent { tab_id, .. } | Self::NavCommit { tab_id, .. } | Self::ResourcePut { tab_id, .. }
             | Self::ResourceRetire { tab_id, .. } | Self::ResourceFreed { tab_id, .. } | Self::GpuFrameDone { tab_id }
             | Self::Vsync { tab_id } | Self::Quiescent { tab_id } | Self::RenderAck { tab_id, .. } => *tab_id,
@@ -582,7 +600,22 @@ impl ProtocolEvent {
     /// The protocol event of a command the compositor sends, if it has one.
     pub fn from_site_command(cmd: &SiteCommand) -> Option<Self> {
         match *cmd {
-            SiteCommand::SyncScroll { tab_id, scroll_seq, y, .. } => Some(Self::SendScroll { tab_id, scroll_seq, y }),
+            SiteCommand::Query { tab_id, req_id, ref query } => {
+                let message = match query {
+                    SiteQuery::WebMcpList => WebMcpTrace::List,
+                    SiteQuery::WebMcpInvoke(call) => WebMcpTrace::Invoke {
+                        call_id: call.call_id, doc_incarnation: call.expected_doc_incarnation,
+                    },
+                    SiteQuery::WebMcpCancel { call_id } => WebMcpTrace::Cancel { call_id: *call_id },
+                    _ => return None,
+                };
+                Some(Self::WebMcp { tab_id, req_id, sync: false, message })
+            }
+            SiteCommand::SyncScroll { tab_id, scroll_seq, y, .. }
+            | SiteCommand::Wheel { tab_id, prediction: Some((scroll_seq, makepad_web_types::Point { y, .. })), .. }
+            | SiteCommand::SyncLayerScrolls { tab_id, scroll_seq, root: Some(makepad_web_types::Point { y, .. }), .. } => Some(Self::SendScroll { tab_id, scroll_seq, y }),
+            SiteCommand::SyncScrolls(ref sync) => sync.updates.iter().find(|update| update.key.scroll_node == 0)
+                .map(|update| Self::SendScroll { tab_id: sync.placement_id, scroll_seq: sync.scroll_seq, y: update.offset.y }),
             SiteCommand::RenderOpportunity { tab_id, cycle_id, .. } => Some(Self::SendRenderOpp { tab_id, cycle_id }),
             _ => None,
         }
@@ -591,9 +624,11 @@ impl ProtocolEvent {
     /// The protocol events of a site event the compositor receives.
     pub fn from_site_event(event: &SiteEvent) -> Vec<Self> {
         match event {
+            SiteEvent::Runtime { tab_id, event: crate::RuntimeEvent::WebMcpToolsChanged { doc_incarnation, tool_count } } =>
+                vec![Self::WebMcpToolsChanged { tab_id: *tab_id, doc_incarnation: *doc_incarnation, tool_count: *tool_count }],
             SiteEvent::Frame(f) => vec![Self::SiteCommit { tab_id: f.tab_id, nav_epoch: f.nav_epoch,
                 cycle_id: f.cycle_id, ack_scroll_seq: f.ack_scroll_seq, scroll_y: f.scroll_offset.y }],
-            SiteEvent::Resources { tab_id, ops } => ops.iter().filter_map(|op| Self::from_resource_op(*tab_id, op)).collect(),
+            SiteEvent::Resources { tab_id, ops, .. } => ops.iter().filter_map(|op| Self::from_resource_op(*tab_id, op)).collect(),
             SiteEvent::RenderAck { tab_id, cycle_id, .. } => vec![Self::RenderAck { tab_id: *tab_id, cycle_id: *cycle_id }],
             _ => Vec::new(),
         }
@@ -608,7 +643,8 @@ impl ProtocolEvent {
             ResourceOp::RemoveFont { handle } => (R::Font(handle.0), false),
             ResourceOp::PutCanvasRgba { handle, .. } | ResourceOp::PutCanvasGpu { handle, .. } => (R::Canvas(handle.0), true),
             ResourceOp::RemoveCanvas { handle } => (R::Canvas(handle.0), false),
-            ResourceOp::PutImageRgba { handle, .. } => (R::Image(handle.0), true),
+            ResourceOp::PutImageRgba { handle, .. } | ResourceOp::PutImageEncoded { handle, .. } => (R::Image(handle.0), true),
+            ResourceOp::RemoveImage { handle } => (R::Image(handle.0), false),
             ResourceOp::PutSvg { handle, .. } => (R::Svg(handle.0), true),
             ResourceOp::RemoveSvg { handle } => (R::Svg(handle.0), false),
             ResourceOp::PutVideoFrame { handle, .. } => (R::Video(handle.0), true),
@@ -624,6 +660,7 @@ struct InstalledFrame { nav_epoch: u64, cycle_id: u64, resources: Vec<ResourceId
 
 #[derive(Debug, Default)]
 struct TabTrace {
+    webmcp: HashMap<(u64, bool), WebMcpTrace>,
     nav_epoch: u64,
     latest_scroll_seq: u64,
     /// Highest `ack_scroll_seq` of a commit the navigation fence kept.
@@ -667,6 +704,25 @@ impl TraceChecker {
             if tab.in_flight_cycle == Some(*cycle_id) { tab.in_flight_cycle = None; }
         }
         match event {
+            E::WebMcpToolsChanged { doc_incarnation, tool_count, .. } => {
+                if *doc_incarnation == 0 || *tool_count as usize > makepad_web_types::webmcp::MAX_WEBMCP_TOOLS_PER_DOC {
+                    return fail(I::WebMcpProtocol, "invalid WebMCP announcement".into());
+                }
+            }
+            E::WebMcp { req_id, sync, message, .. } => {
+                use WebMcpTrace as M;
+                let key = (*req_id, *sync);
+                let valid = match message {
+                    M::Invoke { doc_incarnation: 0, .. } => false,
+                    M::List | M::Invoke { .. } | M::Cancel { .. } => tab.webmcp.insert(key, *message).is_none(),
+                    M::Tools { count } => *count <= makepad_web_types::webmcp::MAX_WEBMCP_TOOLS_PER_DOC
+                        && tab.webmcp.remove(&key) == Some(M::List),
+                    M::Result => matches!(tab.webmcp.remove(&key), Some(M::Invoke { .. } | M::Cancel { .. })),
+                    M::TransportError => tab.webmcp.remove(&key).is_some(),
+                    M::UnexpectedReply => false,
+                };
+                if !valid { return fail(I::WebMcpProtocol, format!("invalid WebMCP exchange for request {req_id}")); }
+            }
             // A re-sent or overtaken older `SyncScroll` changes nothing.
             E::SendScroll { scroll_seq, y, .. } => if *scroll_seq > tab.latest_scroll_seq {
                 (tab.latest_scroll_seq, tab.scroll_y, tab.lagging_commits) = (*scroll_seq, *y, 0);
@@ -754,7 +810,7 @@ impl TraceChecker {
     }
 }
 
-/// Checks a recorded live trace against the six invariants; the error names the first offending
+/// Checks a recorded live trace against the compositor and WebMCP invariants; the error names the first offending
 /// event. A present must show the compositor's scroll and installed frame (none before a commit).
 pub fn check_trace(events: &[ProtocolEvent]) -> Result<(), ProtocolViolation> {
     let mut checker = TraceChecker::new();
@@ -769,18 +825,81 @@ pub fn check_trace(events: &[ProtocolEvent]) -> Result<(), ProtocolViolation> {
 pub struct TraceRecorder {
     enabled: bool,
     events: Vec<ProtocolEvent>,
+    webmcp_tabs: HashMap<(u64, bool), u64>,
 }
 
 impl TraceRecorder {
     pub fn from_env() -> Self { Self::new(std::env::var_os(TRACE_CHECK_ENV).is_some_and(|v| v == "1")) }
-    pub fn new(enabled: bool) -> Self { Self { enabled, events: Vec::new() } }
+    pub fn new(enabled: bool) -> Self { Self { enabled, ..Self::default() } }
     pub fn is_enabled(&self) -> bool { self.enabled }
-    pub fn record(&mut self, event: ProtocolEvent) { if self.enabled { self.events.push(event); } }
+    pub fn set_enabled(&mut self, enabled: bool) { self.enabled = enabled; }
+    pub fn record(&mut self, event: ProtocolEvent) {
+        if !self.enabled { return; }
+        if let ProtocolEvent::WebMcp { tab_id, req_id, sync, message: WebMcpTrace::List
+            | WebMcpTrace::Invoke { .. } | WebMcpTrace::Cancel { .. } } = event {
+            self.webmcp_tabs.insert((req_id, sync), tab_id);
+        }
+        self.events.push(event);
+    }
 
-    pub fn record_command(&mut self, c: &SiteCommand) { if self.enabled { self.events.extend(ProtocolEvent::from_site_command(c)); } }
-    pub fn record_site_event(&mut self, e: &SiteEvent) { if self.enabled { self.events.extend(ProtocolEvent::from_site_event(e)); } }
+    pub(crate) fn record_reply(&mut self, req_id: u64, sync: bool, reply: &SiteReply) {
+        let Some(tab_id) = self.webmcp_tabs.remove(&(req_id, sync)) else { return };
+        let message = match reply {
+            SiteReply::WebMcpTools(tools) => WebMcpTrace::Tools { count: tools.len() },
+            SiteReply::WebMcpResult(_) => WebMcpTrace::Result,
+            SiteReply::Error(_) => WebMcpTrace::TransportError,
+            _ => WebMcpTrace::UnexpectedReply,
+        };
+        self.record(ProtocolEvent::WebMcp { tab_id, req_id, sync, message });
+    }
+
+    pub fn record_command(&mut self, c: &SiteCommand) {
+        if self.enabled {
+            if let Some(event) = ProtocolEvent::from_site_command(c) { self.record(event); }
+        }
+    }
+
+    pub fn record_site_event(&mut self, e: &SiteEvent) {
+        if !self.enabled { return; }
+        if let SiteEvent::QueryReply { req_id, reply } = e {
+            self.record_reply(*req_id, false, reply);
+        } else {
+            self.events.extend(ProtocolEvent::from_site_event(e));
+        }
+    }
     pub fn events(&self) -> &[ProtocolEvent] { &self.events }
     pub fn check(&self) -> Result<(), ProtocolViolation> { check_trace(&self.events) }
+}
+
+/// Extracts all distinct GPU resource handles referenced by a `DisplayList` (images, SVGs,
+/// canvases, videos), excluding the synthetic `SvgHandle::DOC_DEFS` filter sentinel.
+pub fn display_list_resources(list: &makepad_web_types::DisplayList) -> Vec<ResourceId> {
+    use makepad_web_types::{DisplayItem, PictureRef, SvgHandle};
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    let mut push = |id: ResourceId| {
+        if seen.insert(id) {
+            out.push(id);
+        }
+    };
+    for item in &list.items {
+        match item {
+            DisplayItem::DrawImage { image, .. } => push(ResourceId::Image(image.0)),
+            DisplayItem::DrawSvg { svg, .. } if *svg != SvgHandle::DOC_DEFS => push(ResourceId::Svg(svg.0)),
+            DisplayItem::DrawCanvas { canvas, .. } => push(ResourceId::Canvas(canvas.0)),
+            DisplayItem::DrawVideo { video, .. } => push(ResourceId::Video(video.0)),
+            DisplayItem::FillImage(img) => match img.picture {
+                PictureRef::Image(h) => push(ResourceId::Image(h.0)),
+                PictureRef::Svg(h) if h != SvgHandle::DOC_DEFS => push(ResourceId::Svg(h.0)),
+                PictureRef::Svg(_) => {}
+            },
+            DisplayItem::PushSvgClipPath(d) if d.svg != SvgHandle::DOC_DEFS => push(ResourceId::Svg(d.svg.0)),
+            DisplayItem::PushSvgFilter(d) if d.svg != SvgHandle::DOC_DEFS => push(ResourceId::Svg(d.svg.0)),
+            DisplayItem::PushSvgMask(d) if d.svg != SvgHandle::DOC_DEFS => push(ResourceId::Svg(d.svg.0)),
+            _ => {}
+        }
+    }
+    out
 }
 
 #[cfg(test)]
@@ -858,6 +977,19 @@ mod tests {
     fn protocol_check_catches_lost_scroll_sync() { caught(|b| b.drop_scroll_with_render = true, I::EventualSynchronization) }
 
     #[test]
+    fn w4a_trace_rejects_mismatched_replies_and_unbounded_notices() {
+        let request = E::WebMcp { tab_id: TAB, req_id: 2, sync: false, message: WebMcpTrace::List };
+        let wrong = E::WebMcp { tab_id: TAB, req_id: 2, sync: false, message: WebMcpTrace::Result };
+        let notice = E::WebMcpToolsChanged { tab_id: TAB, doc_incarnation: 8, tool_count: 65 };
+        assert_eq!(check_trace(&[request, wrong]).unwrap_err().invariant, I::WebMcpProtocol);
+        assert_eq!(check_trace(&[notice]).unwrap_err().invariant, I::WebMcpProtocol);
+        let mut trace = TraceRecorder::new(true);
+        trace.record_command(&SiteCommand::Query { tab_id: TAB, req_id: 4, query: SiteQuery::WebMcpList });
+        trace.record_site_event(&SiteEvent::QueryReply { req_id: 4, reply: SiteReply::Done });
+        assert_eq!(trace.check().unwrap_err().invariant, I::WebMcpProtocol);
+    }
+
+    #[test]
     fn protocol_check_trace_accepts_valid_races() {
         let img = ResourceId::Image(1);
         // The site is stalled in JS: every scroll still presents on its beat, and a late commit
@@ -883,16 +1015,24 @@ mod tests {
             CompositorProtocolModel::check_trace(trace).unwrap_or_else(|v| panic!("valid trace rejected: {v}"));
         }
         // Live wire messages map onto trace events; a disabled recorder keeps nothing.
+        let update = |scroll_node, y| wt::ScrollSync {
+            key: wt::ScrollKey { placement_id: TAB, scroll_node }, seq: 3, offset: wt::Point::new(0., y),
+        };
+        let sync = |updates| E::from_site_command(&SiteCommand::SyncScrolls(wt::SyncScrolls {
+            placement_id: TAB, doc_incarnation: 1, nav_epoch: 2, scroll_epoch: 0, scroll_seq: 4, updates,
+        }));
+        assert_eq!(sync(vec![update(5, 15.)]), None);
+        assert_eq!(sync(vec![update(5, 15.), update(0, 40.)]), Some(scroll(4, 40.)));
         let frame = CommittedFrame { tab_id: TAB, nav_epoch: 2, cycle_id: 5, ack_scroll_seq: 4, dpi: 1.0,
             scroll_offset: wt::Point::new(0., 40.), can_shift_scroll: true, ..Default::default() };
         let svg = wt::display_list::SvgHandle(9);
         let (mut recorder, mut off) = (TraceRecorder::new(true), TraceRecorder::new(false));
         for rec in [&mut recorder, &mut off] {
-            rec.record_command(&SiteCommand::SyncScroll { tab_id: TAB, nav_epoch: 2, scroll_seq: 4, x: 0., y: 40. });
+            rec.record_command(&SiteCommand::SyncScroll { tab_id: TAB, nav_epoch: 2, doc_incarnation: 1, scroll_seq: 4, x: 0., y: 40. });
             rec.record_command(&SiteCommand::RenderOpportunity { tab_id: TAB, cycle_id: 5, vsync_ns: 0 });
             rec.record_command(&SiteCommand::SetVisible { tab_id: TAB, visible: true });
             rec.record_site_event(&SiteEvent::Frame(frame.clone()));
-            rec.record_site_event(&SiteEvent::Resources { tab_id: TAB, ops: vec![
+            rec.record_site_event(&SiteEvent::Resources { tab_id: TAB, nav_epoch: 2, frame_rev: 1, ops: vec![
                 ResourceOp::PutSvg { handle: svg, source: String::new() }, ResourceOp::RemoveSvg { handle: svg },
                 ResourceOp::Clear] });
             rec.record(gpu_done());

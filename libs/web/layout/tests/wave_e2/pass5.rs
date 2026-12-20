@@ -35,8 +35,8 @@ fn a_lam_in_a_differently_painted_span_never_takes_the_alefs_ligature() {
     let span = |f: &dyn Fn(&mut ComputedStyle)| { let mut s = style(Display::Inline); f(&mut s); s };
     let cases = [
         ("filter: url(#f)", span(&|s| s.box_style.ext.get_or_insert_with(Default::default).filter_css = Some("url(#f)".into()))),
-        ("background-color", span(&|s| s.box_style.background_color = Color::rgb(0, 0, 255))),
-        ("box-shadow", span(&|s| s.box_style.box_shadow = vec![BoxShadow { offset_x: 1.0, offset_y: 1.0, blur: 0.0, spread: 0.0,
+        ("background-color", span(&|s| s.box_style.paint_mut().background_color = Color::rgb(0, 0, 255))),
+        ("box-shadow", span(&|s| s.box_style.paint_mut().box_shadow = vec![BoxShadow { offset_x: 1.0, offset_y: 1.0, blur: 0.0, spread: 0.0,
             color: Color::rgb(0, 0, 0), inset: false }])),
     ];
     for (name, s) in cases {
@@ -90,7 +90,7 @@ fn ellipsized(rtl: bool, width: f32, text: &str, f: &dyn Fn(&mut ComputedStyle))
     s.box_style.width = LengthOrAuto::px(width);
     Arc::make_mut(&mut s.inherited).white_space = WhiteSpace::NoWrap;
     s.box_style.overflow_x = Overflow::Hidden;
-    s.box_style.text_overflow = TextOverflow::Ellipsis;
+    s.box_style.misc_mut().text_overflow = TextOverflow::Ellipsis;
     f(&mut s);
     lines(&layout(&Node::element(1, "p", s, vec![Node::text(2, text)]), &mut Shaper::default()))
 }

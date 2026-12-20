@@ -65,9 +65,7 @@ pub(crate) type Table = ([u8; 4], Vec<u8>);
 pub(crate) struct Reader<'a>(pub &'a [u8]);
 impl<'a> Reader<'a> {
     pub fn take(&mut self, n: usize) -> Result<&'a [u8]> {
-        let (s, tail) = self.0.split_at_checked(n).ok_or(Truncated)?;
-        self.0 = tail;
-        Ok(s)
+        self.0.split_off(..n).ok_or(Truncated)
     }
     pub fn array<const N: usize>(&mut self) -> Result<[u8; N]> {
         self.take(N)?.try_into().map_err(|_| Truncated)
@@ -81,9 +79,34 @@ impl<'a> Reader<'a> {
     pub fn u32(&mut self) -> Result<u32> {
         Ok(u32::from_be_bytes(self.array()?))
     }
+
+    pub(crate) fn woff_flavor(&mut self) -> Result<u32> {
+        let flavor = self.u32()?;
+        if &flavor.to_be_bytes() == b"ttcf" {
+            return Err(UnsupportedCollection);
+        }
+        if !valid_sfnt_flavor(flavor) {
+            return Err(UnsupportedFormat);
+        }
+        Ok(flavor)
+    }
+
+    pub(crate) fn woff_sizes(&mut self, format: FontFormat, limits: &FontLimits) -> Result<(usize, usize)> {
+        let count = self.u16()? as usize;
+        table_count(count, limits)?;
+        // WOFF2 §3.2 requires decoders to ignore the reserved value.
+        if self.u16()? != 0 && format == FontFormat::Woff1 {
+            return Err(InvalidHeader("WOFF reserved field"));
+        }
+        let size = self.u32()? as usize;
+        if size > limits.max_output_bytes {
+            return Err(TooLarge);
+        }
+        Ok((count, size))
+    }
 }
 
-pub(crate) fn valid_sfnt_flavor(flavor: u32) -> bool {
+fn valid_sfnt_flavor(flavor: u32) -> bool {
     flavor == 0x10000 || matches!(&flavor.to_be_bytes(), b"true" | b"OTTO")
 }
 pub fn sniff_font_format(bytes: &[u8]) -> Option<FontFormat> {
@@ -100,7 +123,7 @@ fn check_head(data: &[u8]) -> Result<()> {
     }
     Ok(())
 }
-pub(crate) fn table_count(n: usize, limits: &FontLimits) -> Result<()> {
+fn table_count(n: usize, limits: &FontLimits) -> Result<()> {
     if n == 0 || n >= 4096 {
         return Err(InvalidHeader("invalid SFNT directory size"));
     }
@@ -208,23 +231,9 @@ pub(crate) fn assemble_sfnt(flavor: u32, mut tables: Vec<Table>, limits: &FontLi
 fn decode_woff1(bytes: &[u8], limits: &FontLimits) -> Result<Vec<u8>> {
     let mut h = Reader(bytes);
     h.take(4)?;
-    let flavor = h.u32()?;
-    if &flavor.to_be_bytes() == b"ttcf" {
-        return Err(UnsupportedCollection);
-    }
-    if !valid_sfnt_flavor(flavor) {
-        return Err(UnsupportedFormat);
-    }
+    let flavor = h.woff_flavor()?;
     let file = bytes.get(..h.u32()? as usize).ok_or(Truncated)?;
-    let n = h.u16()? as usize;
-    table_count(n, limits)?;
-    if h.u16()? != 0 {
-        return Err(InvalidHeader("WOFF reserved field"));
-    }
-    let declared_size = h.u32()? as usize;
-    if declared_size > limits.max_output_bytes {
-        return Err(TooLarge);
-    }
+    let (n, declared_size) = h.woff_sizes(FontFormat::Woff1, limits)?;
     let end = 44 + n * 20;
     let mut dir = Reader(file.get(44..end).ok_or(Truncated)?);
     let mut size = 12 + n * 16;

@@ -3,7 +3,7 @@
 //! `<defs>` picture, through the software rasterizer.
 
 use makepad_web_paint::{rasterize_display_list, RgbaFramebuffer, SoftwareResources};
-use makepad_web_types::{BorderRadii, ClipShape, Color, DisplayItem, DisplayList, Point, Rect, Size, SvgHandle};
+use makepad_web_types::{BorderRadii, ClipShape, Color, DisplayItem, DisplayList, Plane3DData, Point, Rect, Size, SvgClipPathData, SvgFilterData, SvgHandle, SvgMaskData, Transform3DData};
 
 const GREEN: Color = Color::rgb(0, 128, 0);
 const RED: Color = Color::rgb(255, 0, 0);
@@ -15,7 +15,7 @@ fn defs(svg: &str) -> SoftwareResources {
 }
 
 fn draw(items: Vec<DisplayItem>, res: &SoftwareResources) -> RgbaFramebuffer {
-    let list = DisplayList { viewport: Size::new(120.0, 120.0), content_size: Size::ZERO, background: Color::WHITE, items };
+    let list = DisplayList { viewport: Size::new(120.0, 120.0), content_size: Size::ZERO, background: Color::WHITE, items, ..Default::default() };
     rasterize_display_list(&list, res)
 }
 
@@ -24,7 +24,7 @@ fn fill(rect: Rect, color: Color) -> DisplayItem {
 }
 
 fn filter(bbox: Rect, chain: &str) -> DisplayItem {
-    DisplayItem::PushSvgFilter { bounds: bbox, bbox, svg: SvgHandle::DOC_DEFS, filter: chain.into(), current_color: Color::BLACK }
+    DisplayItem::from(SvgFilterData { bounds: bbox, bbox, svg: SvgHandle::DOC_DEFS, filter: chain.into(), current_color: Color::BLACK })
 }
 
 #[test]
@@ -49,11 +49,11 @@ fn svg_filter_chains_resolve_in_the_document_defs() {
 }
 
 fn clip(bbox: Rect, id: &str) -> DisplayItem {
-    DisplayItem::PushSvgClipPath { bbox, svg: SvgHandle::DOC_DEFS, clip_id: id.into() }
+    DisplayItem::from(SvgClipPathData { bbox, svg: SvgHandle::DOC_DEFS, clip_id: id.into() })
 }
 
 fn mask(bbox: Rect, id: &str, luminance: Option<bool>) -> DisplayItem {
-    DisplayItem::PushSvgMask { bounds: bbox, bbox, svg: SvgHandle::DOC_DEFS, mask_id: id.into(), luminance }
+    DisplayItem::from(SvgMaskData { bounds: bbox, bbox, svg: SvgHandle::DOC_DEFS, mask_id: id.into(), luminance })
 }
 
 #[test]
@@ -112,7 +112,7 @@ fn path_clips_snap_like_the_svg_clip_they_match() {
     let pts = [(0., 0.), (10., 10.), (90., 10.), (90., 90.), (10., 90.), (10., 10.), (0., 0.),
         (25., 25.), (75., 25.), (75., 75.), (25., 75.), (25., 25.), (0., 0.)];
     let points = pts.iter().map(|&(x, y)| Point::new(x, y + 0.25)).collect();
-    let poly = draw(vec![DisplayItem::PushClipShape(ClipShape::Polygon { points, even_odd: false }), fill(bbox, GREEN),
+    let poly = draw(vec![DisplayItem::push_clip_shape(ClipShape::Polygon { points, even_odd: false }), fill(bbox, GREEN),
         DisplayItem::PopClip], &res);
     for y in [9, 10, 89, 90] {
         assert_eq!(poly.pixel(50, y), url.pixel(50, y), "row {y}: a rectilinear path with bridges snaps to the pixel grid");
@@ -145,7 +145,7 @@ fn turned(deg: f32, d: f32, cx: f32, cy: f32) -> [f32; 16] {
 }
 
 fn plane(matrix: [f32; 16], bounds: Rect, backface_hidden: bool, color: Color) -> Vec<DisplayItem> {
-    vec![DisplayItem::BeginPlane3D { matrix, bounds, backface_hidden }, fill(bounds, color), DisplayItem::EndPlane3D]
+    vec![DisplayItem::from(Plane3DData { matrix, bounds, backface_hidden }), fill(bounds, color), DisplayItem::EndPlane3D]
 }
 
 fn scene(planes: Vec<Vec<DisplayItem>>) -> Vec<DisplayItem> {
@@ -178,14 +178,14 @@ fn planes_project_clip_at_the_viewer_and_cull_their_backs() {
         "a singular plane is not drawn");
     let halves = |hidden| {
         let m = turned(180.0, 0.0, 60.0, 60.0);
-        let mut items = vec![DisplayItem::PushScene3D, DisplayItem::BeginPlane3D { matrix: m, bounds: square, backface_hidden: hidden }];
+        let mut items = vec![DisplayItem::PushScene3D, DisplayItem::from(Plane3DData { matrix: m, bounds: square, backface_hidden: hidden })];
         items.extend([fill(Rect::new(10.0, 10.0, 50.0, 100.0), RED), fill(Rect::new(60.0, 10.0, 50.0, 100.0), GREEN)]);
         items.extend([DisplayItem::EndPlane3D, DisplayItem::PopScene3D]);
         draw(items, &res)
     };
     assert_eq!(halves(false).pixel(30, 60), GREEN, "a visible back face shows the content mirrored");
     assert_eq!(halves(true).pixel(30, 60), Color::WHITE, "a hidden back face is not drawn");
-    let lone = draw(vec![DisplayItem::PushTransform3D { matrix: turned(45.0, 200.0, 60.0, 60.0), backface_hidden: false },
+    let lone = draw(vec![DisplayItem::from(Transform3DData { matrix: turned(45.0, 200.0, 60.0, 60.0), backface_hidden: false }),
         fill(square, GREEN), DisplayItem::PopTransform3D], &res);
     assert!(count(&lone, 25, GREEN) > count(&lone, 85, GREEN) + 20, "a lone projective transform projects the same way");
 }

@@ -1,6 +1,6 @@
 #![forbid(unsafe_code)]
-//! A service worker version's thread (Service Workers §4, "Run Service Worker"): a document-less
-//! `PageSession` of its own at the script URL, as `worker_thread.rs` runs a dedicated worker, so
+//! A service worker version's thread (Service Workers §4, "Run Service Worker") runs a
+//! worker realm at the script URL, with the same task sources as dedicated workers, so
 //! the worker has `fetch`, `Request`/`Response`, `caches`, `crypto.subtle`, `indexedDB` and timers.
 //! Its fetch pool skips every service worker (`spawn_pool_no_sw`): a worker never intercepts its
 //! own fetches, and never waits on the page's pool.
@@ -14,19 +14,19 @@
 use crate::fetch_js::Capability;
 use crate::fetch_worker::{DecodedPayload, FetchId, FetchJob, NavId, ResourceKind, WorkerFetchClient};
 use crate::events_js::LiveEvent;
-use crate::js_host::{arg, field, method, own, prop, with_host, HostClass, WebHost};
-use crate::messaging_js::{define_interface, illegal};
+use crate::js_host::{arg, field, internal, method, own, prop, host_parts, with_host, HostClass, WebHost};
+use crate::messaging_js::{define_interface, dyn_id, illegal, transfer_arg};
 use crate::session::{Events, PageSession};
-use crate::structured_wire::{deserialize_wire, serialize_with_transfer, WirePayload};
+use crate::structured_wire::{deserialize_message, serialize_with_transfer, WirePayload};
 use crate::sw_registry::{RegShared, SwFetchInterceptRequest, SwFetchInterceptResult};
+use crate::worker_thread::{on_worker_stack, WorkerRuntime, WORKER_STACK_BYTES};
 use crate::worker_wire::Mailbox;
 use crate::{RuntimeConfig, RuntimeEvent, WakeFn};
 use makepad_js::error::JsResult;
-use makepad_js::{GcTracer, JsContext, JsValue, ObjId};
+use makepad_js::{GcTracer, HostClassId, JsContext, JsValue, ObjId};
 use makepad_web_net::{CredentialsMode, RedirectMode, RequestDestination, RequestMode, Url};
-use makepad_web_types::{FixedTextMeasurer, PageCommand, PageEvent, Size};
+use makepad_web_types::PageEvent;
 use std::collections::HashMap;
-use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Sender;
 use std::sync::{Arc, Weak};
@@ -39,6 +39,7 @@ pub(crate) enum SwTask {
     Activate,
     Fetch(SwFetchInterceptRequest, Sender<SwFetchInterceptResult>),
     Message { payload: WirePayload, client_id: String, client_url: String },
+    SetJitEnabled(bool),
     Terminate,
 }
 
@@ -46,9 +47,14 @@ pub(crate) enum SwTask {
 pub(crate) struct SwMailbox {
     pub tasks: Mailbox<SwTask>,
     pub halt: Arc<AtomicBool>,
+    idle: AtomicBool,
 }
 
 impl SwMailbox {
+    pub(crate) fn can_sleep(&self) -> bool {
+        self.tasks.is_empty() && self.idle.load(Ordering::Acquire)
+    }
+
     /// Ends the thread: queued events are dropped (a waiting fetch goes to the network).
     pub(crate) fn stop(&self) {
         self.halt.store(true, Ordering::Release);
@@ -71,7 +77,12 @@ pub(crate) struct SwSpawn {
     pub mailbox: Arc<SwMailbox>,
 }
 
-enum Respond { NotCalled, Waiting, Done(SwFetchInterceptResult) }
+enum Respond {
+    NotCalled,
+    Waiting,
+    Reading { status: u16, headers: Vec<(String, String)>, final_url: Url },
+    Done(SwFetchInterceptResult),
+}
 
 /// An `ExtendableEvent` in flight: its `waitUntil` promises, and a fetch's `respondWith`.
 struct ExtRecord {
@@ -88,19 +99,20 @@ pub(crate) struct SwScope {
     ver_id: u64,
     scope: Url,
     records: HashMap<u64, ExtRecord>,
-    settle_fn: Option<ObjId>,
+    settle_fn: ObjId,
+    client_class: HostClassId,
 }
 
 impl SwScope {
     pub(crate) fn mark_roots(&self, tr: &mut GcTracer<'_>) {
         for r in self.records.values() { r.roots.iter().for_each(|v| tr.mark_value(*v)); }
-        if let Some(f) = self.settle_fn { tr.mark_obj(f); }
+        tr.mark_obj(self.settle_fn);
     }
     pub(crate) fn shutdown(&mut self) { self.records.clear(); }
 }
 
 pub(crate) fn spawn(spec: SwSpawn) -> std::io::Result<()> {
-    std::thread::Builder::new().name(format!("web-sw-{}", spec.ver_id)).stack_size(4 * 1024 * 1024)
+    std::thread::Builder::new().name(format!("web-sw-{}", spec.ver_id)).stack_size(WORKER_STACK_BYTES)
         .spawn(move || run(spec)).map(|_| ())
 }
 
@@ -120,10 +132,9 @@ fn load_script(client: &WorkerFetchClient, script_url: &Url, scope: &Url) -> Res
         mode: RequestMode::SameOrigin, credentials: CredentialsMode::SameOrigin, redirect: RedirectMode::Follow,
     };
     let failed = |e: String| ("TypeError", format!("Failed to register a ServiceWorker: {e}"));
-    let DecodedPayload::Bytes { bytes, headers, content_type, final_url, .. } = client.fetch_bypass_sw(job, RequestDestination::Script)
+    let DecodedPayload::Bytes { bytes, headers, content_type, final_url, .. } = client.fetch_bypass_sw(job, RequestDestination::ServiceWorker)
         .map_err(|e| failed(format!("the script could not be fetched ({e})")))? else { return Err(failed("bad script".into())) };
-    let bare = |u: &Url| u.to_string().split('#').next().unwrap_or_default().to_owned();
-    if bare(&final_url) != bare(script_url) { return Err(failed("the script was redirected".into())); }
+    if !final_url.eq_excluding_fragment(script_url) { return Err(failed("the script was redirected".into())); }
     if !is_js_mime(content_type.as_deref()) {
         return Err(("SecurityError", format!("The script has an unsupported MIME type ('{}')", content_type.unwrap_or_default())));
     }
@@ -141,28 +152,24 @@ fn scope_of<'a>(h: &'a mut WebHost) -> Option<&'a mut SwScope> { h.sub.sw_cache.
 
 /// The registry and version of this service worker realm.
 fn me(cx: &mut JsContext) -> JsResult<(Arc<RegShared>, u64, Url)> {
-    with_host(cx, |vm, h| {
-        let s = scope_of(h).ok_or_else(|| vm.type_error("Not a service worker"))?;
-        let shared = s.shared.upgrade().ok_or_else(|| vm.type_error("The service worker is gone"))?;
-        Ok((shared, s.ver_id, s.scope.clone()))
-    })
-}
-
-fn resolved(cx: &mut JsContext, v: JsResult<JsValue>) -> JsResult<JsValue> {
-    let cap = Capability::new(cx)?;
-    cap.settle(cx, v)
+    let (vm, h) = host_parts(cx)?;
+    let s = scope_of(h).ok_or_else(|| vm.type_error("Not a service worker"))?;
+    let shared = s.shared.upgrade().ok_or_else(|| vm.type_error("The service worker is gone"))?;
+    Ok((shared, s.ver_id, s.scope.clone()))
 }
 
 /// A `Client` object: `id`, `url`, `type`, `frameType` and `postMessage` (on its prototype).
 fn client_obj(cx: &mut JsContext, id: &str, url: &str) -> JsResult<JsValue> {
-    with_host(cx, |vm, h| {
-        let o = vm.alloc_ordinary(Some(h.protos["Client"]));
-        for (k, v) in [("id", id), ("url", url), ("type", "window"), ("frameType", "top-level")] {
-            let s = vm.new_string(v);
-            field(vm, o, k, s);
-        }
-        Ok(JsValue::from_obj(o))
-    })
+    let (vm, h) = host_parts(cx)?;
+    let class = scope_of(h).ok_or_else(|| vm.type_error("Not a service worker"))?.client_class;
+    let id = vm.new_string(id);
+    let o = vm.alloc_host_object(Some(h.proto(vm, "Client")), class, 0, vec![id]);
+    field(vm, o, "id", id);
+    for (k, v) in [("url", url), ("type", "window"), ("frameType", "top-level")] {
+        let s = vm.new_string(v);
+        field(vm, o, k, s);
+    }
+    Ok(JsValue::from_obj(o))
 }
 
 fn match_all(cx: &mut JsContext, _: JsValue, a: &[JsValue]) -> JsResult<JsValue> {
@@ -178,72 +185,78 @@ fn match_all(cx: &mut JsContext, _: JsValue, a: &[JsValue]) -> JsResult<JsValue>
         }
         Ok(JsValue::from_obj(cx.vm.new_array(list)))
     })();
-    resolved(cx, r)
+    Capability::from_result(cx, r)
 }
 
 /// Installs the `ServiceWorkerGlobalScope` members in the realm `run` made.
-fn install_scope(cx: &mut JsContext) -> JsResult<()> {
-    with_host(cx, |vm, h| {
-        define_interface(vm, h, "ServiceWorkerGlobalScope", "", illegal);
-        let ext = define_interface(vm, h, "ExtendableEvent", "Event", illegal);
-        method(vm, ext, "waitUntil", 1, |cx, t, a| extend(cx, t, arg(a, 0), false));
-        let fetch = define_interface(vm, h, "FetchEvent", "ExtendableEvent", illegal);
-        method(vm, fetch, "respondWith", 1, |cx, t, a| extend(cx, t, arg(a, 0), true));
-        define_interface(vm, h, "ExtendableMessageEvent", "ExtendableEvent", illegal);
-        let client = define_interface(vm, h, "Client", "", illegal);
-        method(vm, client, "postMessage", 1, |cx, t, a| {
-            let (shared, _, _) = me(cx)?;
-            let id = prop(cx, t, "id")?;
-            let id = cx.to_string(id)?.to_string();
-            let payload = serialize_with_transfer(cx, arg(a, 0), JsValue::UNDEFINED, None)?;
-            shared.post_to_client(&id, payload);
-            Ok(JsValue::UNDEFINED)
+fn install_scope(cx: &mut JsContext, shared: Weak<RegShared>, ver_id: u64, scope: Url) -> JsResult<()> {
+    let (vm, h) = host_parts(cx)?;
+    let ext = define_interface(vm, h, "ExtendableEvent", "Event", illegal);
+    method(vm, ext, "waitUntil", 1, |cx, t, a| extend(cx, t, arg(a, 0), false));
+    let fetch = define_interface(vm, h, "FetchEvent", "ExtendableEvent", illegal);
+    method(vm, fetch, "respondWith", 1, |cx, t, a| extend(cx, t, arg(a, 0), true));
+    define_interface(vm, h, "ExtendableMessageEvent", "ExtendableEvent", illegal);
+    let client = define_interface(vm, h, "Client", "", illegal);
+    method(vm, client, "postMessage", 1, |cx, t, a| {
+        let (shared, ver, _) = me(cx)?;
+        let id = with_host(cx, |vm, h| {
+            let class = scope_of(h).ok_or_else(|| vm.type_error("Not a service worker"))?.client_class;
+            if dyn_id(vm, t, class).is_none() { return Err(vm.type_error("Illegal invocation")); }
+            Ok(internal(vm, t, 0))
+        })?;
+        if a.is_empty() { return Err(cx.vm.type_error("postMessage requires at least 1 argument")); }
+        let id = cx.to_string(id)?.to_string();
+        let transfer = transfer_arg(cx, arg(a, 1))?;
+        let payload = serialize_with_transfer(cx, a[0], transfer, None)?;
+        shared.post_to_client(ver, &id, payload);
+        Ok(JsValue::UNDEFINED)
+    });
+    let clients = define_interface(vm, h, "Clients", "", illegal);
+    method(vm, clients, "matchAll", 0, match_all);
+    method(vm, clients, "claim", 0, |cx, _, _| {
+        let r = me(cx).map(|(shared, ver, _)| { shared.claim(ver); JsValue::UNDEFINED });
+        Capability::from_result(cx, r)
+    });
+    method(vm, clients, "get", 1, |cx, _, a| {
+        let r = (|| {
+            let (shared, ver, _) = me(cx)?;
+            let want = cx.to_string(arg(a, 0))?.to_string();
+            match shared.clients_of(ver, true).into_iter().find(|(id, _)| *id == want) {
+                Some((id, url)) => client_obj(cx, &id, &url),
+                None => Ok(JsValue::UNDEFINED),
+            }
+        })();
+        Capability::from_result(cx, r)
+    });
+    method(vm, clients, "openWindow", 1, |cx, _, _| {
+        let e = with_host(cx, |vm, h| Err(h.dom_exception(vm, "InvalidAccessError", "openWindow() needs a user gesture")));
+        Capability::from_result(cx, e)
+    });
+    let global = vm.global;
+    let clients = vm.alloc_ordinary(Some(clients));
+    field(vm, global, "clients", JsValue::from_obj(clients));
+    method(vm, global, "skipWaiting", 0, |cx, _, _| {
+        let r = me(cx).map(|(shared, ver, _)| { shared.skip_waiting(ver); JsValue::UNDEFINED });
+        Capability::from_result(cx, r)
+    });
+    let reg = vm.alloc_ordinary(Some(vm.realm.object_proto));
+    let scope_url = vm.new_string(&scope.to_string());
+    field(vm, reg, "scope", scope_url);
+    method(vm, reg, "update", 0, |cx, _, _| Capability::from_result(cx, Ok(JsValue::UNDEFINED)));
+    method(vm, reg, "unregister", 0, |cx, _, _| {
+        let r = me(cx).map(|(shared, _, scope)| {
+            let ids = shared.lookup(&scope.origin(), Some(&scope));
+            JsValue::from_bool(ids.first().is_some_and(|&id| shared.unregister(id)))
         });
-        let clients = define_interface(vm, h, "Clients", "", illegal);
-        method(vm, clients, "matchAll", 0, match_all);
-        method(vm, clients, "claim", 0, |cx, _, _| {
-            let r = me(cx).map(|(shared, ver, _)| { shared.claim(ver); JsValue::UNDEFINED });
-            resolved(cx, r)
-        });
-        method(vm, clients, "get", 1, |cx, _, a| {
-            let r = (|| {
-                let (shared, ver, _) = me(cx)?;
-                let want = cx.to_string(arg(a, 0))?.to_string();
-                match shared.clients_of(ver, true).into_iter().find(|(id, _)| *id == want) {
-                    Some((id, url)) => client_obj(cx, &id, &url),
-                    None => Ok(JsValue::UNDEFINED),
-                }
-            })();
-            resolved(cx, r)
-        });
-        method(vm, clients, "openWindow", 1, |cx, _, _| {
-            let e = with_host(cx, |vm, h| Err(h.dom_exception(vm, "InvalidAccessError", "openWindow() needs a user gesture")));
-            resolved(cx, e)
-        });
-        let global = vm.global;
-        let clients = vm.alloc_ordinary(Some(clients));
-        field(vm, global, "clients", JsValue::from_obj(clients));
-        method(vm, global, "skipWaiting", 0, |cx, _, _| {
-            let r = me(cx).map(|(shared, ver, _)| { shared.skip_waiting(ver); JsValue::UNDEFINED });
-            resolved(cx, r)
-        });
-        let reg = vm.alloc_ordinary(Some(vm.realm.object_proto));
-        let scope = scope_of(h).map(|s| s.scope.to_string()).unwrap_or_default();
-        let scope = vm.new_string(&scope);
-        field(vm, reg, "scope", scope);
-        method(vm, reg, "update", 0, |cx, _, _| resolved(cx, Ok(JsValue::UNDEFINED)));
-        method(vm, reg, "unregister", 0, |cx, _, _| {
-            let r = me(cx).map(|(shared, _, scope)| {
-                let ids = shared.lookup(&scope.origin(), Some(&scope));
-                JsValue::from_bool(ids.first().is_some_and(|&id| shared.unregister(id)))
-            });
-            resolved(cx, r)
-        });
-        field(vm, global, "registration", JsValue::from_obj(reg));
-        let settle = vm.new_native_fn("", 4, settled, false);
-        if let Some(s) = scope_of(h) { s.settle_fn = Some(settle); }
-        Ok(())
-    })
+        Capability::from_result(cx, r)
+    });
+    field(vm, global, "registration", JsValue::from_obj(reg));
+    h.sub.sw_cache.scope = Some(SwScope {
+        shared, ver_id, scope, records: HashMap::new(),
+        settle_fn: vm.new_native_fn("", 4, settled, false),
+        client_class: vm.register_host_class("Client"),
+    });
+    Ok(())
 }
 
 /// `waitUntil(p)` (`respond` false) or `respondWith(p)`: tracks `p` until it settles.
@@ -251,7 +264,7 @@ fn extend(cx: &mut JsContext, t: JsValue, value: JsValue, respond: bool) -> JsRe
     let (eid, settle) = with_host(cx, |vm, h| {
         let eid = h.receiver_id(vm, t, HostClass::Event)?;
         let s = scope_of(h).ok_or_else(|| vm.type_error("Not a service worker"))?;
-        let settle = s.settle_fn.ok_or_else(|| vm.type_error("Not a service worker"))?;
+        let settle = s.settle_fn;
         let Some(rec) = s.records.get_mut(&eid) else {
             return Err(h.dom_exception(vm, "InvalidStateError", "The event has already finished"));
         };
@@ -283,29 +296,73 @@ fn extend(cx: &mut JsContext, t: JsValue, value: JsValue, respond: bool) -> JsRe
     Ok(JsValue::UNDEFINED)
 }
 
+/// A live stream may produce chunks over several turns. The byte collector
+/// keeps one read outstanding and enforces the VM budget. The fetch worker
+/// currently accepts the completed body as one owned buffer.
+fn read_response(cx: &mut JsContext, eid: u64, response: crate::cache_storage::CacheResponse, stream: ObjId, url: Url) -> JsResult<()> {
+    use crate::streams_js::{consume_stream, CollectTarget};
+    let final_url = Url::parse(&response.url).unwrap_or(url);
+    let cap = Capability::new(cx)?;
+    let promise = cap.value();
+    let (then, yes, no) = with_host(cx, |vm, h| {
+        let then = h.realm_intrinsics(vm).promise_then;
+        let rec = scope_of(h).and_then(|s| s.records.get_mut(&eid)).ok_or_else(|| vm.type_error("Fetch ended"))?;
+        let done = vm.new_native_fn("", 3, stream_settled, false);
+        let mut bind = |ok| JsValue::from_obj(vm.alloc_bound_fn(Some(vm.realm.function_proto), done,
+            JsValue::UNDEFINED, vec![JsValue::number(eid as f64), JsValue::from_bool(ok)]));
+        let (yes, no) = (bind(true), bind(false));
+        rec.respond = Respond::Reading { status: response.status, headers: response.headers, final_url };
+        rec.roots.extend([JsValue::from_obj(stream), promise, yes, no]);
+        Ok((then, yes, no))
+    })?;
+    cx.call(JsValue::from_obj(then), promise, &[yes, no])?;
+    consume_stream(cx, stream, CollectTarget::Body { cap, kind: "arrayBuffer", mime: String::new(), realm_doc: None })
+}
+
+fn stream_settled(cx: &mut JsContext, _: JsValue, args: &[JsValue]) -> JsResult<JsValue> {
+    let eid = arg(args, 0).as_number().unwrap_or_default() as u64;
+    let body = arg(args, 1).as_bool().filter(|ok| *ok).and_then(|_| arg(args, 2).as_obj())
+        .and_then(|o| cx.vm.take_transferable_array_buffer(o));
+    let (_, h) = host_parts(cx)?;
+    let Some(rec) = scope_of(h).and_then(|s| s.records.get_mut(&eid)) else { return Ok(JsValue::UNDEFINED) };
+    rec.respond = match std::mem::replace(&mut rec.respond, Respond::NotCalled) {
+        Respond::Reading { status, headers, final_url } => Respond::Done(match body {
+            Some(body) => SwFetchInterceptResult::Responded { status, headers, final_url, body },
+            None => SwFetchInterceptResult::NetworkError("The service worker response stream failed".into()),
+        }),
+        other => other,
+    };
+    Ok(JsValue::UNDEFINED)
+}
+
 /// A tracked promise settled: `(event id, respondWith?, fulfilled?, value)`.
 fn settled(cx: &mut JsContext, _: JsValue, a: &[JsValue]) -> JsResult<JsValue> {
     let eid = arg(a, 0).as_number().unwrap_or(0.) as u64;
     let (respond, ok, value) = (cx.vm.truthy(arg(a, 1)), cx.vm.truthy(arg(a, 2)), arg(a, 3));
-    with_host(cx, |vm, h| {
-        let url = scope_of(h).and_then(|s| s.records.get(&eid)).and_then(|r| r.url.clone());
-        let result = (respond && ok).then(|| match crate::fetch_js::take_response(vm, h, value) {
-            Ok(r) if r.kind == "error" => SwFetchInterceptResult::NetworkError("respondWith() gave Response.error()".into()),
-            Ok(r) => SwFetchInterceptResult::Responded {
-                final_url: Url::parse(&r.url).ok().or(url).unwrap_or_else(crate::session::about_blank),
-                status: r.status, headers: r.headers, body: r.body,
+    let result = if respond && ok {
+        let Some(url) = with_host(cx, |_, h| Ok(scope_of(h).and_then(|s| s.records.get(&eid)).and_then(|r| r.url.clone())))?
+            else { return Ok(JsValue::UNDEFINED) };
+        Some(match with_host(cx, |vm, h| crate::fetch_js::take_response(vm, h, value, |_| Ok(()))) {
+            Ok((r, _)) if r.kind == "error" => SwFetchInterceptResult::NetworkError("respondWith() gave Response.error()".into()),
+            Ok((r, None)) => SwFetchInterceptResult::Responded {
+                final_url: Url::parse(&r.url).unwrap_or(url), status: r.status, headers: r.headers, body: r.body,
             },
+            Ok((r, Some(stream))) => {
+                if read_response(cx, eid, r, stream, url).is_ok() { return Ok(JsValue::UNDEFINED); }
+                SwFetchInterceptResult::NetworkError("The service worker response stream failed".into())
+            }
             Err(_) => SwFetchInterceptResult::NetworkError("respondWith() was not given a usable Response".into()),
-        });
-        let Some(rec) = scope_of(h).and_then(|s| s.records.get_mut(&eid)) else { return Ok(JsValue::UNDEFINED) };
-        if respond {
-            rec.respond = Respond::Done(result.unwrap_or_else(|| SwFetchInterceptResult::NetworkError("respondWith() promise rejected".into())));
-        } else {
-            rec.pending = rec.pending.saturating_sub(1);
-            rec.failed |= !ok;
-        }
-        Ok(JsValue::UNDEFINED)
-    })
+        })
+    } else { None };
+    let (_, h) = host_parts(cx)?;
+    let Some(rec) = scope_of(h).and_then(|s| s.records.get_mut(&eid)) else { return Ok(JsValue::UNDEFINED) };
+    if respond {
+        rec.respond = Respond::Done(result.unwrap_or_else(|| SwFetchInterceptResult::NetworkError("respondWith() promise rejected".into())));
+    } else {
+        rec.pending = rec.pending.saturating_sub(1);
+        rec.failed |= !ok;
+    }
+    Ok(JsValue::UNDEFINED)
 }
 
 /// Dispatches a `kind` event of interface `class` at the global (`on<kind>` first); `init` sets
@@ -316,17 +373,22 @@ fn fire(session: &mut PageSession, class: &'static str, kind: &str, url: Option<
     let js = session.js.as_mut()?;
     let result = js.with_context(Some(&mut session.host), |cx| {
         let mark = cx.root_mark();
+        let mut started = None;
         let r = (|| {
             let (eid, ev) = with_host(cx, |vm, h| {
                 let (eid, ev) = h.new_event(vm, class, LiveEvent::new(kind, false, class == "FetchEvent", JsValue::NULL));
-                let rec = ExtRecord { pending: 0, failed: false, respond: Respond::NotCalled, url, roots: vec![ev] };
-                scope_of(h).ok_or_else(|| vm.type_error("Not a service worker"))?.records.insert(eid, rec);
                 Ok((eid, ev))
             })?;
             cx.root(ev);
             init(cx, ev.as_obj().unwrap())?;
             let global = JsValue::from_obj(cx.vm.global);
-            let handler = own(cx.vm, cx.vm.global, &format!("on{kind}"));
+            let handler = with_host(cx, |vm, h| {
+                let rec = ExtRecord { pending: 0, failed: false, respond: Respond::NotCalled, url, roots: vec![ev] };
+                scope_of(h).ok_or_else(|| vm.type_error("Not a service worker"))?.records.insert(eid, rec);
+                let kind = &h.live_events[&eid].event.event_type;
+                Ok(own(vm, vm.global, &format!("on{kind}")))
+            })?;
+            started = Some(eid);
             if cx.vm.is_callable(handler) {
                 if let Err(makepad_js::JsException::Thrown(e)) = cx.call(handler, global, &[ev]) {
                     with_host(cx, |_, h| { if let Some(r) = scope_of(h).and_then(|s| s.records.get_mut(&eid)) { r.failed = true; } Ok(()) })?;
@@ -336,6 +398,12 @@ fn fire(session: &mut PageSession, class: &'static str, kind: &str, url: Option<
             crate::events_js::dispatch(cx, global, ev)?;
             Ok(eid)
         })();
+        if let (Err(_), Some(eid)) = (&r, started) {
+            with_host(cx, |_, h| {
+                if let Some(s) = scope_of(h) { s.records.remove(&eid); }
+                Ok(())
+            })?;
+        }
         cx.root_reset(mark);
         r
     });
@@ -351,11 +419,15 @@ fn fire(session: &mut PageSession, class: &'static str, kind: &str, url: Option<
 fn finished(session: &mut PageSession, eid: u64, fetch: bool) -> Option<(bool, SwFetchInterceptResult)> {
     let s = scope_of(&mut session.host)?;
     let rec = s.records.get_mut(&eid)?;
-    let done = if fetch { !matches!(rec.respond, Respond::Waiting) } else { rec.pending == 0 };
-    if !done { return None; }
-    let rec = s.records.remove(&eid)?;
-    let answer = match rec.respond { Respond::Done(r) => r, _ => SwFetchInterceptResult::Fallthrough };
-    Some((rec.failed, answer))
+    if fetch {
+        if matches!(rec.respond, Respond::Waiting | Respond::Reading { .. }) { return None; }
+    } else if rec.pending != 0 { return None; }
+    let answer = match std::mem::replace(&mut rec.respond, Respond::NotCalled) {
+        Respond::Done(r) => r, _ => SwFetchInterceptResult::Fallthrough,
+    };
+    let failed = rec.failed;
+    if rec.pending == 0 { s.records.remove(&eid); }
+    Some((failed, answer))
 }
 
 enum Kind { Install, Activate, Fetch(Sender<SwFetchInterceptResult>, Instant), Message }
@@ -375,7 +447,7 @@ fn run(spec: SwSpawn) {
         None => match load_script(&client, &script_url, &scope) {
             Ok(s) => s.into(),
             Err((name, message)) => {
-                if let (Some(r), Some(j)) = (registry(), job) { r.job_failed(j, name, message); }
+                if let (Some(r), Some(j)) = (registry(), job) { r.job_failed(&scope, j, name, message); }
                 return;
             }
         },
@@ -385,20 +457,21 @@ fn run(spec: SwSpawn) {
     }
     let weak = Arc::downgrade(&mailbox);
     let wake: WakeFn = Arc::new(move || if let Some(m) = weak.upgrade() { m.tasks.notify() });
-    let config = RuntimeConfig { wake: Some(wake.clone()), fetch_workers: 1, ..client.config().clone() };
-    let mut session = PageSession::new(Size::new(1., 1.), config);
-    session.set_timezone(timezone);
-    let pool = Rc::new(client.spawn_pool_no_sw(Some(wake)));
-    session.worker = pool.clone();
-    session.host.worker = pool;
+    let jit_enabled = registry().and_then(|r| r.jit_enabled()).unwrap_or_else(|| client.config().effective_jit_enabled());
+    let broadcast_hub = client.config().broadcast_hub.clone().or_else(|| registry().map(|r| r.broadcasts()));
+    let worker_scope = Some(crate::worker_js::WorkerScope::service(script_url.clone(), mailbox.halt.clone()));
+    let config = RuntimeConfig { wake: Some(wake.clone()), fetch_workers: 1, worker_scope, jit_enabled, broadcast_hub, ..on_worker_stack(client.config().clone()) };
     let href = script_url.to_string();
-    let mut events = session.handle_command(PageCommand::LoadHtml { base_url: href.clone(), html: String::new() }, &mut FixedTextMeasurer);
-    session.host.sub.sw_cache.scope = Some(SwScope { shared: shared.clone(), ver_id, scope: scope.clone(), records: HashMap::new(), settle_fn: None });
+    let mut runtime = WorkerRuntime::new(timezone, config, client.spawn_pool_no_sw(Some(wake)));
+    let session = &mut runtime.bindings;
+    let mut events = Events::new();
     session.set_fuel(session.config.script_ops_budget);
+    if let Some(on) = registry().and_then(|r| r.jit_enabled()) {
+        if on != session.jit_enabled() { session.set_local_jit_enabled(on); }
+    }
     let evaluated = session.js.as_mut().map(|js| {
-        js.set_abort_flag(Some(mailbox.halt.clone()));
         js.with_context(Some(&mut session.host), |cx| {
-            install_scope(cx)?;
+            install_scope(cx, shared.clone(), ver_id, scope.clone())?;
             crate::worker_scope::eval_classic(cx, &source, &href)
         })
     });
@@ -413,37 +486,43 @@ fn run(spec: SwSpawn) {
     log_console(&mut events, &href);
     if !evaluated {
         if let (Some(r), Some(j)) = (registry(), job) {
-            r.job_failed(j, "TypeError", format!("ServiceWorker script evaluation failed ({href})"));
+            r.job_failed(&scope, j, "TypeError", format!("ServiceWorker script evaluation failed ({href})"));
         }
         return;
     }
     let mut inflight: Vec<(u64, Kind)> = Vec::new();
     if let (Some(j), Some(r)) = (&job, registry()) {
         r.begin_install(j, ver_id, &scope, &script_url, source.clone(), mailbox.clone());
-        match fire(&mut session, "ExtendableEvent", "install", None, &mut events, |_, _| Ok(())) {
+        match fire(session, "ExtendableEvent", "install", None, &mut events, |_, _| Ok(())) {
             Some(eid) => inflight.push((eid, Kind::Install)),
             None => r.install_done(ver_id, false),
         }
+    }
+    if let Some(on) = registry().and_then(|r| r.jit_enabled()) {
+        if on != session.jit_enabled() { session.set_local_jit_enabled(on); }
     }
     let mut idle_since = Instant::now();
     // Fetches wait while the version activates (Service Workers §4.6 "Handle Fetch" step 16).
     let mut deferred: Vec<SwTask> = Vec::new();
     'serve: loop {
+        mailbox.idle.store(false, Ordering::Release);
         if mailbox.halt.load(Ordering::Acquire) || registry().is_none() { break; }
         let activating = |inflight: &[(u64, Kind)]| inflight.iter().any(|(_, k)| matches!(k, Kind::Activate));
         let mut queue = if activating(&inflight) { Vec::new() } else { std::mem::take(&mut deferred) };
         while let Some(task) = mailbox.tasks.pop() { queue.push(task); }
+        if !queue.is_empty() { idle_since = Instant::now(); }
         for task in queue {
             match task {
                 SwTask::Terminate => break 'serve,
-                task @ SwTask::Fetch(..) if activating(&inflight) => deferred.push(task),
-                SwTask::Activate => match fire(&mut session, "ExtendableEvent", "activate", None, &mut events, |_, _| Ok(())) {
+                SwTask::SetJitEnabled(enabled) => { runtime.bindings.set_local_jit_enabled(enabled); }
+                task @ (SwTask::Fetch(..) | SwTask::Message { .. }) if activating(&inflight) => deferred.push(task),
+                SwTask::Activate => match fire(&mut runtime.bindings, "ExtendableEvent", "activate", None, &mut events, |_, _| Ok(())) {
                     Some(eid) => inflight.push((eid, Kind::Activate)),
                     None => if let Some(r) = registry() { r.activate_done(ver_id) },
                 },
                 SwTask::Fetch(req, tx) => {
                     let url = req.url.clone();
-                    let fired = fire(&mut session, "FetchEvent", "fetch", Some(url), &mut events, |cx, ev| fetch_fields(cx, ev, req));
+                    let fired = fire(&mut runtime.bindings, "FetchEvent", "fetch", Some(url), &mut events, |cx, ev| fetch_fields(cx, ev, req));
                     match fired {
                         Some(eid) => inflight.push((eid, Kind::Fetch(tx, Instant::now() + crate::sw_registry::SW_FETCH_DEADLINE))),
                         None => { let _ = tx.send(SwFetchInterceptResult::Fallthrough); }
@@ -451,26 +530,38 @@ fn run(spec: SwSpawn) {
                 }
                 SwTask::Message { payload, client_id, client_url } => {
                     let init = |cx: &mut JsContext, ev: ObjId| message_fields(cx, ev, payload, &client_id, &client_url);
-                    if let Some(eid) = fire(&mut session, "ExtendableMessageEvent", "message", None, &mut events, init) {
+                    if let Some(eid) = fire(&mut runtime.bindings, "ExtendableMessageEvent", "message", None, &mut events, init) {
                         inflight.push((eid, Kind::Message));
                     }
                 }
             }
         }
-        events.extend(session.poll(&mut FixedTextMeasurer));
-        events.append(&mut session.host.events_out);
+        runtime.turn(&mut events);
         log_console(&mut events, &href);
         let now = Instant::now();
-        inflight.retain(|(eid, kind)| {
+        inflight.retain_mut(|(eid, kind)| {
             let fetch = matches!(kind, Kind::Fetch(..));
-            let Some((failed, answer)) = finished(&mut session, *eid, fetch) else {
-                // A fetch past its deadline has been answered by the network error already.
-                return !matches!(kind, Kind::Fetch(_, deadline) if *deadline <= now);
+            let Some((failed, answer)) = finished(&mut runtime.bindings, *eid, fetch) else {
+                if let Kind::Fetch(tx, deadline) = kind {
+                    if *deadline <= now {
+                        let _ = tx.send(SwFetchInterceptResult::NetworkError("The service worker did not answer in time".into()));
+                        if let Some(s) = scope_of(&mut runtime.bindings.host) { s.records.remove(eid); }
+                        return false;
+                    }
+                }
+                return true;
             };
-            match (kind, registry()) {
+            match (&*kind, registry()) {
                 (Kind::Install, Some(r)) => r.install_done(ver_id, !failed),
                 (Kind::Activate, Some(r)) => r.activate_done(ver_id),
-                (Kind::Fetch(tx, _), _) => { let _ = tx.send(answer); }
+                (Kind::Fetch(tx, _), _) => {
+                    let _ = tx.send(answer);
+                    // Reply promptly, retaining the event until waitUntil jobs finish.
+                    if scope_of(&mut runtime.bindings.host).is_some_and(|s| s.records.contains_key(eid)) {
+                        *kind = Kind::Message;
+                        return true;
+                    }
+                }
                 _ => {}
             }
             false
@@ -479,46 +570,87 @@ fn run(spec: SwSpawn) {
         let idle = now.duration_since(idle_since);
         if inflight.is_empty() && deferred.is_empty() && idle >= SW_IDLE_TIMEOUT && registry().is_none_or(|r| r.idle_exit(ver_id, &mailbox)) { break; }
         let mut wait = SW_IDLE_TIMEOUT.saturating_sub(idle).max(Duration::from_millis(1));
-        if let Some(d) = session.next_wakeup() { wait = wait.min(d.max(Duration::from_millis(1))); }
-        if !inflight.is_empty() { wait = wait.min(Duration::from_millis(50)); }
-        if !deferred.is_empty() && !activating(&inflight) { wait = Duration::from_millis(1); }
+        if let Some(d) = runtime.next_wakeup() { wait = wait.min(d.max(Duration::from_millis(1))); }
+        for (_, kind) in &inflight {
+            if let Kind::Fetch(_, deadline) = kind { wait = wait.min(deadline.saturating_duration_since(now)); }
+        }
+        if !deferred.is_empty() && !activating(&inflight) { continue; }
+        mailbox.idle.store(inflight.is_empty() && deferred.is_empty(), Ordering::Release);
         mailbox.tasks.wait(Some(wait));
     }
     // Dropping the session ends its fetches, timers and pending cache answers.
-    drop(session);
+    drop(runtime);
 }
 
 /// `FetchEvent` fields: `request`, `clientId`, `resultingClientId`, `replacesClientId`.
 fn fetch_fields(cx: &mut JsContext, ev: ObjId, req: SwFetchInterceptRequest) -> JsResult<()> {
-    with_host(cx, |vm, h| {
-        let dest = match req.destination { RequestDestination::Empty => "", d => d.as_str() };
-        let request = crate::fetch_js::make_request(vm, h, req.url, req.method, req.headers, req.body, req.mode, req.credentials, dest);
-        field(vm, ev, "request", request);
-        let id = vm.new_string(&req.client_id);
-        field(vm, ev, "clientId", id);
-        let empty = vm.new_string("");
-        field(vm, ev, "resultingClientId", empty);
-        field(vm, ev, "replacesClientId", empty);
-        Ok(())
-    })
+    let (vm, h) = host_parts(cx)?;
+    let dest = match req.destination { RequestDestination::Empty => "", d => d.as_str() };
+    let request = crate::fetch_js::make_request(vm, h, req.url, req.method, req.headers, req.body, req.mode, req.credentials, dest);
+    field(vm, ev, "request", request);
+    let id = vm.new_string(&req.client_id);
+    field(vm, ev, "clientId", id);
+    let empty = vm.new_string("");
+    field(vm, ev, "resultingClientId", empty);
+    field(vm, ev, "replacesClientId", empty);
+    Ok(())
 }
 
 /// `ExtendableMessageEvent` fields: `data`, `origin`, `source` (the sending client), `ports`.
 fn message_fields(cx: &mut JsContext, ev: ObjId, payload: WirePayload, client_id: &str, client_url: &str) -> JsResult<()> {
-    let (data, _) = deserialize_wire(cx, payload)?;
-    cx.root(data);
+    let (kind, data, ports) = deserialize_message(cx, payload)?;
     let source = client_obj(cx, client_id, client_url)?;
     cx.root(source);
     let origin = Url::parse(client_url).map(|u| u.origin().to_string()).unwrap_or_default();
-    with_host(cx, |vm, _| {
-        field(vm, ev, "data", data);
-        let origin = vm.new_string(&origin);
-        field(vm, ev, "origin", origin);
-        let empty = vm.new_string("");
-        field(vm, ev, "lastEventId", empty);
-        field(vm, ev, "source", source);
-        let ports = vm.new_array(vec![]);
-        field(vm, ev, "ports", JsValue::from_obj(ports));
-        Ok(())
-    })
+    let (vm, h) = host_parts(cx)?;
+    if kind == "messageerror" {
+        let eid = h.receiver_id(vm, JsValue::from_obj(ev), HostClass::Event)?;
+        h.live_events.get_mut(&eid).unwrap().event.event_type = kind.into();
+    }
+    field(vm, ev, "data", data);
+    let origin = vm.new_string(&origin);
+    field(vm, ev, "origin", origin);
+    let empty = vm.new_string("");
+    field(vm, ev, "lastEventId", empty);
+    field(vm, ev, "source", source);
+    let ports = crate::messaging_js::frozen_ports(vm, &ports);
+    field(vm, ev, "ports", ports);
+    Ok(())
+}
+
+#[test]
+fn extendable_message_event_adopts_ports_in_transfer_order_and_releases_them() {
+    let href = "https://app.example/sw.js";
+    let worker_scope = Some(crate::worker_js::WorkerScope::service(Url::parse(href).unwrap(), Arc::default()));
+    let config = RuntimeConfig { skip_service_worker: true, worker_scope, ..Default::default() };
+    let pool = crate::FetchWorkerHandle::spawn_with_transport(makepad_web_net::MockTransport::default(), &config, Default::default());
+    let mut runtime = WorkerRuntime::new(None, config, pool);
+    let session = &mut runtime.bindings;
+    let mut events = Events::new();
+    let js = session.js.as_mut().unwrap();
+    js.with_context(Some(&mut session.host), |cx| install_scope(cx, Weak::new(), 1, Url::parse(href).unwrap())).unwrap();
+    let list = js.eval_with_host(r#"
+        self.addEventListener('message', e => {
+            self.received = e instanceof ExtendableMessageEvent && e.source instanceof Client &&
+                e.source.id === 'sender' && Object.isFrozen(e.ports) && e.ports.length === 2 && e.ports[0] !== e.ports[1] &&
+                e.ports[0] === e.data[0] && e.ports[1] === e.data[1];
+            self.refs = e.ports.map(port => new WeakRef(port));
+        });
+        (() => { const c = new MessageChannel(); return [c.port2, c.port1]; })()
+    "#, href, &mut session.host).unwrap();
+    let payload = js.with_context(Some(&mut session.host), |cx| {
+        let mark = cx.root_mark();
+        cx.root(list);
+        let result = serialize_with_transfer(cx, list, list, None);
+        cx.root_reset(mark);
+        result
+    }).unwrap();
+    let eid = fire(session, "ExtendableMessageEvent", "message", None, &mut events,
+        |cx, ev| message_fields(cx, ev, payload, "sender", href)).unwrap();
+    assert!(matches!(finished(session, eid, false), Some((false, _))));
+    let seen = session.js.as_mut().unwrap().eval_with_host("self.received", href, &mut session.host).unwrap();
+    assert_eq!(seen.as_bool(), Some(true));
+    session.collect_garbage();
+    let gone = "self.refs.length === 2 && self.refs.every(ref => ref.deref() === undefined)";
+    assert_eq!(session.js.as_mut().unwrap().eval_with_host(gone, href, &mut session.host).unwrap().as_bool(), Some(true));
 }

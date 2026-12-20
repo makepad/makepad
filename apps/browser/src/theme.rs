@@ -211,6 +211,9 @@ impl Palette {
     }
 }
 
+/// The welcome page's name, also its tab's before the page has said it.
+pub const WELCOME_TITLE: &str = "Makepad Browser";
+
 /// How the welcome page's address begins, for [`is_native_welcome_url`].
 const WELCOME_PREFIX: &str = "data:text/html;charset=utf-8,%3C%21doctype%20html%3E%3Chtml%20data-welcome";
 
@@ -256,7 +259,7 @@ pub fn native_welcome_url(palette: &Palette) -> String {
         console.log('Welcome page ready');
         </script>"#;
     let html = format!(
-        "<!doctype html><html data-welcome><head><meta charset=utf-8><title>Makepad Browser</title><style>\
+        "<!doctype html><html data-welcome><head><meta charset=utf-8><title>{WELCOME_TITLE}</title><style>\
          body{{margin:0;background:{bg};color:{fg};font-family:sans-serif;font-size:14px;line-height:1.5}}\
          header{{display:flex;align-items:center;gap:20px;padding:28px 32px;\
          background:linear-gradient(120deg,{accent},{frame} 70%)}}\
@@ -454,6 +457,7 @@ mod tests {
             assert_ne!(dark.chrome_icon_on(), light.chrome_icon_on());
             assert_ne!(dark.chrome_icon_off(), light.chrome_icon_off());
 
+            makepad_file_preview::script_mod(vm);
             for (label, pal) in [("dark", &dark), ("light", &light)] {
                 let src = pal.splash_source();
                 let mod_id = ScriptMod::new(env!("CARGO_MANIFEST_DIR"), "browser_theme_test", "browser_theme_test.splash", 0, 0, &src, &[]);
@@ -461,7 +465,7 @@ mod tests {
                 let errs = vm.take_errors();
                 assert!(errs.is_empty(), "{label} browser_theme splash errors: {errs:?}");
                 // Every chrome module, in the app's order (each builds on the ones before it).
-                let modules: [(&str, fn(&mut ScriptVm) -> ScriptValue); 17] = [
+                let modules: [(&str, fn(&mut ScriptVm) -> ScriptValue); 18] = [
                     ("loading", crate::loading::script_mod),
                     ("theme controls", crate::theme::script_mod),
                     ("console", crate::console::script_mod),
@@ -475,6 +479,7 @@ mod tests {
                     ("tab_strip", crate::tab_strip::script_mod),
                     ("media_ui", crate::media_ui::script_mod),
                     ("bookmarks", crate::bookmarks::script_mod),
+                    ("downloads", crate::downloads::script_mod),
                     ("chrome", crate::chrome::script_mod),
                     ("find_bar", crate::find_bar::script_mod),
                     ("site_perms_ui", crate::site_perms_ui::script_mod),

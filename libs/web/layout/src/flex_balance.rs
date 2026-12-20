@@ -127,8 +127,8 @@ mod tests {
             bs.width = LengthOrAuto::MaxContent;
             bs.flex_wrap = FlexWrap::Wrap;
             bs.flex_direction = direction;
-            bs.column_gap = LengthPercentage::Px(20.);
-            bs.row_gap = LengthPercentage::Px(20.);
+            bs.limits_mut().column_gap = LengthPercentage::Px(20.);
+            bs.limits_mut().row_gap = LengthPercentage::Px(20.);
             let ext = bs.ext.get_or_insert_with(Default::default);
             ext.set_extra(PropId::FlexWrap, Some("balance".into()));
             ext.set_extra(PropId::FlexLineCount, Some("2".into()));

@@ -79,7 +79,7 @@ fn swatches(colors: &[&str]) -> String {
 /// Five Ahem glyphs in a 40px line: the em box is `y` 10 to 30, the
 /// baseline is at 26, and only the decoration is visible.
 fn deco(style: &str) -> String {
-    format!(r#"<div style="font:20px/2 Ahem;color:transparent;text-decoration-color:green;{style}">XXXXX</div>"#)
+    format!(r#"<div style="font:20px/2 Ahem;color:transparent;text-decoration-color:green;text-decoration-skip-ink:none;{style}">XXXXX</div>"#)
 }
 
 /// A layout test that shows `content` in the `::before` of every `[w]`
@@ -510,10 +510,10 @@ fn filters(b: &mut Builder) {
 fn text_decor(b: &mut Builder) {
     b.module("css-text-decor");
     // CSS Text Decoration 4 §2: a set thickness and offset
-    // place the underline exactly; an overline hangs from the ascent.
+    // place the underline exactly; a thicker overline grows up from the edge it has at `auto`.
     b.reftest("w4-underline-and-overline-thickness-and-offset",
         &format!("{}{}", deco("text-decoration-line:underline;text-decoration-thickness:4px;text-underline-offset:2px"), deco("text-decoration-line:overline;text-decoration-thickness:4px")),
-        &rects(&[(0, 28, 100, 4, "green"), (0, 50, 100, 4, "green")]));
+        &rects(&[(0, 28, 100, 4, "green"), (0, 48, 100, 4, "green")]));
     // A percentage thickness is of 1em; the shorthand takes the thickness.
     b.reftest("w4-decoration-thickness-percent-and-em-offset",
         &deco("text-decoration:underline green 10%;text-underline-offset:0.2em"), &rects(&[(0, 30, 100, 2, "green")]));

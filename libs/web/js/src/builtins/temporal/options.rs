@@ -1,7 +1,7 @@
 //! Shared TC39 Temporal argument coercion and options extraction helpers,
 //! preserving exact specification property-lookup order.
 
-use super::calendars::{cal_date_from_fields, CalFieldErr, CalendarId};
+use super::calendars::{CalFieldErr, CalendarId, DateFields};
 use super::iso::*;
 use super::parse::*;
 use super::rounding::*;
@@ -90,6 +90,12 @@ pub fn get_overflow_option(cx: &mut JsContext<'_>, opts: Option<JsValue>) -> JsR
         Some("reject") => Ok(Overflow::Reject),
         _ => Ok(Overflow::Constrain),
     }
+}
+
+/// Read overflow when it is the only option.
+pub(super) fn overflow_from_options(cx: &mut JsContext<'_>, value: JsValue) -> JsResult<Overflow> {
+    let opts = get_options_obj(cx, value)?;
+    get_overflow_option(cx, opts)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -308,39 +314,74 @@ pub fn get_unit_option(
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum RoundTarget {
+    Instant,
+    PlainTime,
+    PlainDateTime,
+    ZonedDateTime,
+}
+
+impl RoundTarget {
+    /// Read roundingIncrement, roundingMode and smallestUnit in specification order.
+    pub fn settings(self, cx: &mut JsContext<'_>, value: JsValue) -> JsResult<(Unit, u64, RoundingMode)> {
+        let opts = if value.is_string() {
+            None
+        } else if value.is_object() {
+            Some(value)
+        } else if self == Self::Instant {
+            return Err(cx.vm.type_error("round requires a unit string or options object"));
+        } else {
+            return Err(cx.vm.type_error(&format!("{self:?}.prototype.round requires a unit or options object")));
+        };
+        let inc = get_rounding_increment_option(cx, opts)?;
+        let mode = get_rounding_mode_option(cx, opts, RoundingMode::HalfExpand)?;
+        let group = match self {
+            Self::Instant | Self::PlainTime => UnitGroup::Time,
+            Self::PlainDateTime | Self::ZonedDateTime => UnitGroup::DateTime,
+        };
+        let unit = if opts.is_none() {
+            let name = cx.to_string(value)?;
+            Unit::parse(&name).ok_or_else(|| cx.vm.range_error("Invalid smallestUnit"))?
+        } else {
+            get_unit_option(cx, opts, "smallestUnit", group, false, true)?
+                .ok_or_else(|| cx.vm.range_error("Missing required option 'smallestUnit'"))?
+        };
+        if !group.contains(unit) || unit.is_calendar() {
+            return Err(cx.vm.range_error(&format!("Invalid smallestUnit for {self:?}.round")));
+        }
+        if unit == Unit::Day {
+            if inc != 1 {
+                return Err(cx.vm.range_error("roundingIncrement must be 1 for day"));
+            }
+        } else if self == Self::Instant {
+            let ns = unit.ns().ok_or_else(|| cx.vm.range_error("Invalid unit"))?;
+            validate_rounding_increment(cx, inc, NS_PER_DAY as u64 / ns as u64, true)?;
+        } else if let Some(max) = unit.max_time_increment() {
+            validate_rounding_increment(cx, inc, max as u64, false)?;
+        }
+        Ok((unit, inc, mode))
+    }
+}
+
 /// Validates a `smallestUnit` / `fractionalSecondDigits` combination for `toString`.
 pub fn resolve_to_string_precision(
     cx: &mut JsContext<'_>,
     digits: Option<u8>,
     su: UnitOpt,
     allow_minute: bool,
-) -> JsResult<(Precision, Option<Unit>)> {
-    if let UnitOpt::Unit(u) = su {
-        if u.is_date() || u == Unit::Hour || (!allow_minute && u == Unit::Minute) {
-            return Err(cx.vm.range_error("Invalid smallestUnit for toString"));
-        }
-        let prec = match u {
-            Unit::Minute => Precision::Minute,
-            Unit::Second => Precision::Fixed(0),
-            Unit::Millisecond => Precision::Fixed(3),
-            Unit::Microsecond => Precision::Fixed(6),
-            Unit::Nanosecond => Precision::Fixed(9),
-            _ => unreachable!(),
-        };
-        return Ok((prec, Some(u)));
-    }
-    let prec = match digits {
-        None => Precision::Auto,
-        Some(d) => Precision::Fixed(d),
+) -> JsResult<Precision> {
+    let UnitOpt::Unit(unit) = su else {
+        return Ok(digits.map_or(Precision::Auto, Precision::Fixed));
     };
-    let round_unit = match digits {
-        None => None,
-        Some(0) => Some(Unit::Second),
-        Some(1..=3) => Some(Unit::Millisecond),
-        Some(4..=6) => Some(Unit::Microsecond),
-        Some(_) => Some(Unit::Nanosecond),
-    };
-    Ok((prec, round_unit))
+    Ok(match unit {
+        Unit::Minute if allow_minute => Precision::Minute,
+        Unit::Second => Precision::Fixed(0),
+        Unit::Millisecond => Precision::Fixed(3),
+        Unit::Microsecond => Precision::Fixed(6),
+        Unit::Nanosecond => Precision::Fixed(9),
+        _ => return Err(cx.vm.range_error("Invalid smallestUnit for toString")),
+    })
 }
 
 /// `GetTemporalShowFractionalSecondDigitsOption` + `smallestUnit` + `roundingMode` for `toString`.
@@ -349,12 +390,12 @@ pub fn to_string_precision(
     cx: &mut JsContext<'_>,
     opts: Option<JsValue>,
     allow_minute: bool,
-) -> JsResult<(Precision, Option<Unit>, RoundingMode)> {
+) -> JsResult<(Precision, RoundingMode)> {
     let digits = get_frac_digits_option(cx, opts)?;
     let mode = get_rounding_mode_option(cx, opts, RoundingMode::Trunc)?;
     let su = get_unit_opt_raw(cx, opts, "smallestUnit", false)?;
-    let (prec, ru) = resolve_to_string_precision(cx, digits, su, allow_minute)?;
-    Ok((prec, ru, mode))
+    let prec = resolve_to_string_precision(cx, digits, su, allow_minute)?;
+    Ok((prec, mode))
 }
 
 /// Computes rounding increment (in nanoseconds) for `toString` `fractionalSecondDigits`.
@@ -454,6 +495,130 @@ pub fn reject_temporal_like_object(cx: &mut JsContext<'_>, v: JsValue) -> JsResu
         }
     }
     Ok(())
+}
+
+/// Which properties PrepareCalendarFields and ToTemporalTimeRecord observe.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum FieldSet {
+    PlainDate,
+    PlainDateTime,
+    PlainYearMonth,
+    PlainMonthDay,
+    PlainTime,
+    ZonedDateTime,
+}
+
+/// Coerced fields. A missing value is distinct from zero until the receiver's
+/// defaults and the overflow option are known.
+#[derive(Default, PartialEq)]
+pub(super) struct Fields {
+    pub date: DateFields,
+    hour: Option<i64>,
+    microsecond: Option<i64>,
+    millisecond: Option<i64>,
+    minute: Option<i64>,
+    nanosecond: Option<i64>,
+    pub offset: Option<i64>,
+    second: Option<i64>,
+    pub time_zone: Option<TimeZone>,
+}
+
+pub(super) fn field<T>(
+    cx: &mut JsContext<'_>,
+    bag: JsValue,
+    name: &str,
+    convert: impl FnOnce(&mut JsContext<'_>, JsValue) -> JsResult<T>,
+) -> JsResult<Option<T>> {
+    let value = cx.get_named(bag, name)?;
+    if value.is_undefined() { Ok(None) } else { convert(cx, value).map(Some) }
+}
+
+impl FieldSet {
+    pub fn from_bag(self, cx: &mut JsContext<'_>, bag: JsValue) -> JsResult<(CalendarId, Fields)> {
+        let cal = if self == Self::PlainTime {
+            CalendarId::Iso8601
+        } else {
+            field(cx, bag, "calendar", to_calendar_id)?.unwrap_or_default()
+        };
+        let fields = self.read(cx, bag, cal, true)?;
+        if self == Self::PlainTime && fields == Fields::default() {
+            return Err(cx.vm.type_error("PlainTime property bag has no recognized time fields"));
+        }
+        Ok((cal, fields))
+    }
+
+    pub fn partial(self, cx: &mut JsContext<'_>, bag: JsValue, cal: CalendarId) -> JsResult<Fields> {
+        if !bag.is_object() {
+            return Err(cx.vm.type_error(&format!("{self:?}.prototype.with requires an object")));
+        }
+        reject_temporal_like_object(cx, bag)?;
+        let fields = self.read(cx, bag, cal, false)?;
+        if fields == Fields::default() {
+            let required = match self {
+                Self::PlainDate => "date field",
+                Self::PlainTime => "time field",
+                _ => "field",
+            };
+            return Err(cx.vm.type_error(&format!("{self:?}.prototype.with requires at least one {required}")));
+        }
+        Ok(fields)
+    }
+
+    // Alphabetical property read + immediate coercion order is observable.
+    // with() already checked timeZone and must not read it a second time.
+    fn read(self, cx: &mut JsContext<'_>, bag: JsValue, cal: CalendarId, read_zone: bool) -> JsResult<Fields> {
+        let date = self != Self::PlainTime;
+        let time = matches!(self, Self::PlainTime | Self::PlainDateTime | Self::ZonedDateTime);
+        let mut fields = Fields::default();
+        if date {
+            if self != Self::PlainYearMonth {
+                fields.date.day = field(cx, bag, "day", to_pos_int_trunc)?;
+            }
+            if cal.has_eras() {
+                fields.date.era = field(cx, bag, "era", to_era_prop)?;
+                fields.date.era_year = field(cx, bag, "eraYear", to_int_trunc)?;
+            }
+        }
+        if time {
+            fields.hour = field(cx, bag, "hour", to_int_trunc)?;
+            fields.microsecond = field(cx, bag, "microsecond", to_int_trunc)?;
+            fields.millisecond = field(cx, bag, "millisecond", to_int_trunc)?;
+            fields.minute = field(cx, bag, "minute", to_int_trunc)?;
+        }
+        if date {
+            fields.date.month = field(cx, bag, "month", to_pos_int_trunc)?;
+            fields.date.month_code = field(cx, bag, "monthCode", parse_month_code_prop)?;
+        }
+        if time {
+            fields.nanosecond = field(cx, bag, "nanosecond", to_int_trunc)?;
+            if self == Self::ZonedDateTime {
+                fields.offset = field(cx, bag, "offset", to_offset_string_prop)?;
+            }
+            fields.second = field(cx, bag, "second", to_int_trunc)?;
+            if self == Self::ZonedDateTime && read_zone {
+                fields.time_zone = field(cx, bag, "timeZone", to_timezone_id)?;
+            }
+        }
+        if date {
+            fields.date.year = field(cx, bag, "year", to_int_trunc)?;
+        }
+        Ok(fields)
+    }
+}
+
+impl Fields {
+    pub fn time(&self, cx: &mut JsContext<'_>, defaults: IsoTime, overflow: Overflow) -> JsResult<IsoTime> {
+        regulate_iso_time(
+            self.hour.unwrap_or(defaults.hour as i64),
+            self.minute.unwrap_or(defaults.minute as i64),
+            self.second.unwrap_or(defaults.second as i64),
+            self.millisecond.unwrap_or(defaults.ms as i64),
+            self.microsecond.unwrap_or(defaults.us as i64),
+            self.nanosecond.unwrap_or(defaults.ns as i64),
+            overflow,
+        )
+        .map_err(|e| cx.vm.range_error(e))
+    }
 }
 
 /// Shared `GetDifferenceSettings` (exact TC39 alphabetical option read order:
@@ -571,6 +736,23 @@ pub fn resolve_zdt_instant(
     Ok(epoch_ns)
 }
 
+pub(super) fn resolve_zoned_iso(
+    cx: &mut JsContext<'_>,
+    parsed: &ParsedIso<'_>,
+    tz: TimeZone,
+    offset: OffsetOption,
+    disamb: Disambiguation,
+) -> JsResult<i128> {
+    let date = parsed.date;
+    let Some(time) = parsed.time else {
+        return tz.start_of_day_ns(date).map_err(|e| cx.vm.range_error(e));
+    };
+    resolve_zdt_instant(
+        cx, IsoDateTime { date, time }, tz, parsed.offset_ns, offset, disamb, parsed.z,
+        !parsed.offset_has_subminute,
+    )
+}
+
 #[derive(Clone, Copy, Debug)]
 pub enum RelativeTo {
     Plain(IsoDate, CalendarId),
@@ -595,27 +777,11 @@ pub fn get_relative_to(cx: &mut JsContext<'_>, opts: Option<JsValue>) -> JsResul
     if v.is_string() {
         let s = cx.to_string(v)?;
         let p = parse_iso_date_time_str(&s).map_err(|e| cx.vm.range_error(e))?;
-        let cal = match p.calendar {
-            Some(ref c) => canonicalize_calendar(c).map_err(|e| cx.vm.range_error(e))?,
-            None => CalendarId::Iso8601,
-        };
-        let date = p.date.ok_or_else(|| cx.vm.range_error("Invalid relativeTo string"))?;
-        if let Some((ref tz_name, _)) = p.tz_annotation {
+        let cal = p.calendar;
+        let date = p.date;
+        if let Some(tz_name) = p.tz_annotation {
             let tz = parse_timezone_identifier(tz_name).map_err(|e| cx.vm.range_error(e))?;
-            let epoch_ns = if let Some(time) = p.time {
-                resolve_zdt_instant(
-                    cx,
-                    IsoDateTime { date, time },
-                    tz,
-                    p.offset_ns,
-                    OffsetOption::Reject,
-                    Disambiguation::Compatible,
-                    p.z,
-                    !p.offset_has_subminute,
-                )?
-            } else {
-                tz.start_of_day_ns(date).map_err(|e| cx.vm.range_error(e))?
-            };
+            let epoch_ns = resolve_zoned_iso(cx, &p, tz, OffsetOption::Reject, Disambiguation::Compatible)?;
             return Ok(Some(RelativeTo::Zoned(epoch_ns, tz, cal)));
         }
         if p.z {
@@ -629,62 +795,15 @@ pub fn get_relative_to(cx: &mut JsContext<'_>, opts: Option<JsValue>) -> JsResul
     if !v.is_object() {
         return Err(cx.vm.type_error("relativeTo must be an object or string"));
     }
-    // Property bag: strict alphabetical read + immediate coercion order:
-    // calendar, day, [era, eraYear if cal.has_eras()], hour, microsecond, millisecond, minute, month, monthCode, nanosecond, offset, second, timeZone, year
-    let cal_v = cx.get_named(v, "calendar")?;
-    let cal = if cal_v.is_undefined() { CalendarId::Iso8601 } else { to_calendar_id(cx, cal_v)? };
-    let day_v = cx.get_named(v, "day")?;
-    let day = if day_v.is_undefined() { None } else { Some(to_pos_int_trunc(cx, day_v)?) };
-    let (era, era_year) = if cal.has_eras() {
-        let era_v = cx.get_named(v, "era")?;
-        let e = if era_v.is_undefined() { None } else { Some(to_era_prop(cx, era_v)?) };
-        let ey_v = cx.get_named(v, "eraYear")?;
-        let ey = if ey_v.is_undefined() { None } else { Some(to_int_trunc(cx, ey_v)?) };
-        (e, ey)
-    } else {
-        (None, None)
-    };
-    let hour_v = cx.get_named(v, "hour")?;
-    let h = if hour_v.is_undefined() { 0 } else { to_int_trunc(cx, hour_v)? };
-    let us_v = cx.get_named(v, "microsecond")?;
-    let us = if us_v.is_undefined() { 0 } else { to_int_trunc(cx, us_v)? };
-    let ms_v = cx.get_named(v, "millisecond")?;
-    let ms = if ms_v.is_undefined() { 0 } else { to_int_trunc(cx, ms_v)? };
-    let min_v = cx.get_named(v, "minute")?;
-    let m = if min_v.is_undefined() { 0 } else { to_int_trunc(cx, min_v)? };
-    let month_v = cx.get_named(v, "month")?;
-    let m_num = if month_v.is_undefined() { None } else { Some(to_pos_int_trunc(cx, month_v)?) };
-    let mc_v = cx.get_named(v, "monthCode")?;
-    let m_code = if mc_v.is_undefined() { None } else { Some(parse_month_code_prop(cx, mc_v)?) };
-    let ns_v = cx.get_named(v, "nanosecond")?;
-    let ns = if ns_v.is_undefined() { 0 } else { to_int_trunc(cx, ns_v)? };
-    let off_v = cx.get_named(v, "offset")?;
-    let parsed_offset = if off_v.is_undefined() { None } else { Some(to_offset_string_prop(cx, off_v)?) };
-    let sec_v = cx.get_named(v, "second")?;
-    let s = if sec_v.is_undefined() { 0 } else { to_int_trunc(cx, sec_v)? };
-    let tz_v = cx.get_named(v, "timeZone")?;
-    let tz = if tz_v.is_undefined() { None } else { Some(to_timezone_id(cx, tz_v)?) };
-    let year_v = cx.get_named(v, "year")?;
-    let year = if year_v.is_undefined() { None } else { Some(to_int_trunc(cx, year_v)?) };
-
-    let date = cal_date_from_fields(
-        cal,
-        year,
-        era.as_deref(),
-        era_year,
-        m_num,
-        m_code.as_deref(),
-        day,
-        Overflow::Constrain,
-    )
-    .map_err(|e| cal_field_err(cx, e))?;
-    if let Some(tz) = tz {
-        let time = regulate_iso_time(h, m, s, ms, us, ns, Overflow::Constrain).map_err(|e| cx.vm.range_error(e))?;
+    let (cal, fields) = FieldSet::ZonedDateTime.from_bag(cx, v)?;
+    let date = fields.date.resolve(cal, Overflow::Constrain).map_err(|e| cal_field_err(cx, e))?;
+    if let Some(tz) = fields.time_zone {
+        let time = fields.time(cx, IsoTime::default(), Overflow::Constrain)?;
         let epoch_ns = resolve_zdt_instant(
             cx,
             IsoDateTime { date, time },
             tz,
-            parsed_offset,
+            fields.offset,
             OffsetOption::Reject,
             Disambiguation::Compatible,
             false,
@@ -709,21 +828,19 @@ pub fn to_offset_string_prop(cx: &mut JsContext<'_>, v: JsValue) -> JsResult<i64
     parse_offset_string(&s).map_err(|e| cx.vm.range_error(e))
 }
 
-/// Validates and converts `monthCode` property value (Phase 1: ToPrimitive + string check
-/// + generic `M\d\dL?` syntax check). Semantic ISO-8601 check runs after reading `year`.
-pub fn parse_month_code_prop(cx: &mut JsContext<'_>, v: JsValue) -> JsResult<String> {
+/// Check monthCode syntax now. Calendar validation (including M00) runs after reading year and options.
+fn parse_month_code_prop(cx: &mut JsContext<'_>, v: JsValue) -> JsResult<(u8, bool)> {
     let prim = cx.to_primitive(v, crate::value::Hint::String)?;
     if !prim.is_string() {
         return Err(cx.vm.type_error("monthCode must be a string"));
     }
-    let s = cx.to_string(prim)?.to_string();
-    let b = s.as_bytes();
-    let well_formed = (b.len() == 3 || (b.len() == 4 && b[3] == b'L'))
-        && b[0] == b'M'
-        && b[1].is_ascii_digit()
-        && b[2].is_ascii_digit();
-    if !well_formed {
-        return Err(cx.vm.range_error("Malformed monthCode"));
+    let s = cx.to_string(prim)?;
+    match s.as_bytes() {
+        [b'M', tens, units, suffix @ ..]
+            if tens.is_ascii_digit() && units.is_ascii_digit() && matches!(suffix, b"" | b"L") =>
+        {
+            Ok(((tens - b'0') * 10 + (units - b'0'), !suffix.is_empty()))
+        }
+        _ => Err(cx.vm.range_error("Malformed monthCode")),
     }
-    Ok(s)
 }

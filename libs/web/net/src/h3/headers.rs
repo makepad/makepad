@@ -31,10 +31,7 @@ pub(super) fn validate(headers: &Headers, request: bool, trailers: bool) -> Resu
         } else {
             regular = true;
             if !is_valid_header_name(name)
-                || matches!(
-                    name.as_str(),
-                    "connection" | "proxy-connection" | "transfer-encoding" | "keep-alive" | "upgrade"
-                )
+                || crate::http::connection_field(name)
                 || name == "te" && (!request || !value.eq_ignore_ascii_case("trailers"))
             {
                 return Err("forbidden HTTP/3 field");
@@ -43,7 +40,7 @@ pub(super) fn validate(headers: &Headers, request: bool, trailers: bool) -> Resu
                 if trailers {
                     return Err("unexpected HTTP/3 content-length");
                 }
-                for part in value.split(',').map(|s| s.trim_matches([' ', '\t'])) {
+                for part in crate::http::comma_parts(value) {
                     if part.is_empty() || !part.bytes().all(|b| b.is_ascii_digit()) {
                         return Err("invalid HTTP/3 content-length");
                     }

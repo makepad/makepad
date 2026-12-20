@@ -90,8 +90,26 @@ impl<'a> Chunk<'a> {
 
 impl<'a, 's> Lines<'a, 's> {
     pub(crate) fn sync_band(&mut self, need: f32) {
+        self.sync_band_for(need, 0.0);
+    }
+
+    fn atomic_height_for_shape(&self, pieces: &[Piece]) -> f32 {
+        if !self.floats.has_shapes() { return 0.0; }
+        pieces.iter().filter_map(|p| match p.kind {
+            PieceKind::Atomic { height, .. } => Some(height),
+            _ => None,
+        }).fold(0.0, f32::max)
+    }
+
+    fn sync_band_for(&mut self, need: f32, atomic: f32) {
         let font = &self.segs.fonts[self.boxes[0].font];
-        (self.left, self.avail) = self.floats.fit(self.origin, &mut self.y, font.above + font.below, self.full_width, need);
+        let mut h = font.above + font.below;
+        if self.floats.has_shapes() { h = h.max(self.atomic_height).max(atomic); }
+        if self.floats.exclusions.is_empty() {
+            (self.left, self.avail) = self.floats.fit(self.origin, &mut self.y, h, self.full_width, need);
+        } else {
+            self.exclusion_band(h, need, false);
+        }
     }
 
     pub(crate) fn room(&self) -> f32 {
@@ -104,7 +122,18 @@ impl<'a, 's> Lines<'a, 's> {
     }
 
     pub(crate) fn push_piece(&mut self, mut p: Piece) {
-        if !self.has_content { p.autospace_before = 0.0; }
+        if !self.has_content {
+            p.autospace_before = 0.0;
+            let seg = &self.segs.segs[p.seg_idx];
+            if let Some(trim) = seg.trim_at_wrap {
+                // A wrap separates the neighbours that supplied the contextual trim.
+                if trim != p.trimmed && self.para_lines.last().is_some_and(|&n| n != 0) {
+                    let half = self.segs.fonts[seg.font].font.size_px * 0.5;
+                    p.width += if trim { -half } else { half };
+                    p.trimmed = trim;
+                }
+            }
+        }
         match p.kind {
             PieceKind::Text { start, end, space: true, collapsible: true, .. } => {
                 if start == end || !self.has_content {
@@ -117,7 +146,10 @@ impl<'a, 's> Lines<'a, 's> {
                     self.has_content = true;
                 }
             }
-            PieceKind::Atomic { .. } => self.has_content = true,
+            PieceKind::Atomic { height, .. } => {
+                self.atomic_height = self.atomic_height.max(height);
+                self.has_content = true;
+            }
             PieceKind::Open(_) | PieceKind::Close(_) | PieceKind::OutOfFlow(_) => {}
         }
         self.width += p.width + p.autospace_before;
@@ -130,7 +162,10 @@ impl<'a, 's> Lines<'a, 's> {
             if start != original_start { p.autospace_before = 0.0; }
             p.kind = PieceKind::Text { item, start, end, font, space, collapsible, hang_uncond, hang_cond };
             // In its joining context: a cut keeps both sides' contextual forms.
-            p.width = crate::inline_segs::measure_range(ctx.measurer, &self.segs.fonts[font].font, self.segs, start..end, &self.segs.joining);
+            if !p.trimmed || start != original_start {
+                p.trimmed = false;
+                p.width = crate::inline_segs::measure_range(ctx.measurer, &self.segs.fonts[font].font, self.segs, start..end, &self.segs.joining);
+            }
         }
         p
     }
@@ -211,7 +246,9 @@ impl<'a, 's> Lines<'a, 's> {
     pub(crate) fn inline_stacking_parent(&self, mut owner: usize) -> Option<u32> {
         while owner > 0 {
             let f = &self.inner.children[self.boxes[owner].child];
-            if makepad_web_css::forms_stacking_context(&f.style, true, false) {
+            let bs = &f.style.box_style;
+            if makepad_web_css::forms_stacking_context(&f.style, true, false)
+                || (bs.position == makepad_web_css::Position::Relative && bs.pos.z_index.is_some()) {
                 return Some(f.order);
             }
             owner = self.boxes[owner].parent;
@@ -252,11 +289,23 @@ impl<'a, 's> Lines<'a, 's> {
         let segs = self.segs;
         let ib = &mut self.boxes[index];
         let f = &segs.fonts[ib.font];
+        let style = &self.inner.children[ib.child].style;
+        // `text-box-trim` on an inline box cuts its content area to the edges.
+        let (mut ascent, mut descent) = (f.ascent, f.descent);
+        let trim = style.box_style.ext.as_deref().and_then(|e| e.extra(makepad_web_css::PropId::TextBoxTrim));
+        if let Some(trim @ ("trim-start" | "trim-end" | "trim-both")) = trim {
+            let (over, under) = style.text_box_edges(f.ascent, f.descent);
+            // In `vertical-lr` the line-over side is the block-end one.
+            let flipped = style.inherited.writing_mode() == makepad_web_css::WritingMode::VerticalLr;
+            let (trim_over, trim_under) = if flipped { ("trim-end", "trim-start") } else { ("trim-start", "trim-end") };
+            if trim != trim_under { ascent = over; }
+            if trim != trim_over { descent = under; }
+        }
         let rect = Rect::new(
             x0,
-            baseline + eff_shift - f.ascent - ib.top,
+            baseline + eff_shift - ascent - ib.top,
             pen - x0,
-            f.ascent + f.descent + ib.top + ib.bottom,
+            ascent + descent + ib.top + ib.bottom,
         );
         let orig_child = ib.child;
         if self.ellipsize_overflow {
@@ -274,37 +323,39 @@ impl<'a, 's> Lines<'a, 's> {
                 .as_deref()
                 .and_then(|e| e.bg_clips_css.as_ref())
                 .is_some_and(|v| v.contains(&"text"));
-            let has_left = bs.border_width.left > 0.0
-                || bs.padding.left != zero_lp
-                || bs.border_radius[0] != zero_lp
-                || bs.border_radius[3] != zero_lp;
-            let has_right = bs.border_width.right > 0.0
-                || bs.padding.right != zero_lp
-                || bs.border_radius[1] != zero_lp
-                || bs.border_radius[2] != zero_lp;
-            if !text_clip
-                && ((!keep_left && has_left) || (!keep_right && has_right))
+            // The line breaker has already reordered the pieces. Map its left
+            // and right cuts to physical sides before removing the decoration.
+            let mode = self.b.style.inherited.writing_mode();
+            let [_, right, _, left] = makepad_web_css::WritingSpace::new(mode, makepad_web_css::Direction::Ltr)
+                .logical_to_physical_edges();
+            let w = bs.border_width;
+            let decorated = |side: usize| {
+                [w.top, w.right, w.bottom, w.left][side] > 0.0
+                    || *bs.padding.side(side) != zero_lp
+                    || bs.paint.border_radius[side] != zero_lp
+                    || bs.paint.border_radius[(side + 1) % 4] != zero_lp
+            };
+            if !text_clip && !bs.clones_decorations()
+                && ((!keep_left && decorated(left)) || (!keep_right && decorated(right)))
             {
                 let mut s = (*orig.style).clone();
                 let mut border = orig.border;
                 let mut padding = orig.padding;
-                if !keep_left {
-                    s.box_style.border_width.left = 0.0;
-                    s.box_style.border_style[3] = makepad_web_types::BorderStyle::None;
-                    s.box_style.padding.left = zero_lp.clone();
-                    s.box_style.border_radius[0] = zero_lp.clone();
-                    s.box_style.border_radius[3] = zero_lp.clone();
-                    border.left = 0.0;
-                    padding.left = 0.0;
-                }
-                if !keep_right {
-                    s.box_style.border_width.right = 0.0;
-                    s.box_style.border_style[1] = makepad_web_types::BorderStyle::None;
-                    s.box_style.padding.right = zero_lp.clone();
-                    s.box_style.border_radius[1] = zero_lp.clone();
-                    s.box_style.border_radius[2] = zero_lp;
-                    border.right = 0.0;
-                    padding.right = 0.0;
+                for (side, keep) in [(left, keep_left), (right, keep_right)] {
+                    if keep { continue }
+                    for edge in [&mut border, &mut padding, &mut s.box_style.border_width] {
+                        match side {
+                            0 => edge.top = 0.0,
+                            1 => edge.right = 0.0,
+                            2 => edge.bottom = 0.0,
+                            _ => edge.left = 0.0,
+                        }
+                    }
+                    *s.box_style.padding.side_mut(side) = zero_lp.clone();
+                    let paint = s.box_style.paint_mut();
+                    paint.border_style[side] = makepad_web_types::BorderStyle::None;
+                    paint.border_radius[side] = zero_lp.clone();
+                    paint.border_radius[(side + 1) % 4] = zero_lp.clone();
                 }
                 let mut frag = crate::paintable::Frag::bare(orig.id, orig.order, std::sync::Arc::new(s));
                 frag.content = crate::paintable::PaintContent::Inline;
@@ -321,7 +372,7 @@ impl<'a, 's> Lines<'a, 's> {
     }
 
     pub(crate) fn tab_origin(&self) -> f32 {
-        if self.ltr { self.left } else { self.full_width - self.left - self.avail }
+        crate::ruby::tab_origin(self.b) + if self.ltr { self.left } else { self.full_width - self.left - self.avail }
     }
 
     pub(crate) fn recompute_tabs(&self, ctx: &mut Ctx, pieces: &mut [Piece]) -> f32 {
@@ -492,12 +543,7 @@ impl<'a, 's> Lines<'a, 's> {
 
     pub(crate) fn place_inline_float_now(&mut self, ctx: &mut Ctx, child: &'a BoxNode<'a>, owner: usize) {
         let font = &self.segs.fonts[self.boxes[0].font];
-        let mut line_h = font.above + font.below;
-        for p in &self.pieces {
-            if let PieceKind::Atomic { height, .. } = p.kind {
-                line_h = line_h.max(height);
-            }
-        }
+        let line_h = (font.above + font.below).max(self.atomic_height);
         // Trailing collapsible spaces collapse at a line break and do not push a float down.
         let mut trail_ws = 0.0f32;
         for p in self.pieces.iter().rev() {
@@ -512,6 +558,39 @@ impl<'a, 's> Lines<'a, 's> {
             ctx, child, self.floats, self.origin, self.full_width, self.definite_h, self.y, line_w, line_h,
         );
         f.inline_parent = (owner > 0).then(|| self.boxes[owner].child);
+        if self.first_line && !self.has_content && child.id.is_none() && child.style.is_initial_letter() {
+            // The first line travels with the initial when clearing an earlier
+            // one. A raised initial also stands above its originating line.
+            self.y = f.pos.y - f.margin.top + child.style.initial_letter_raise(font.above + font.below);
+            let wrap = child.style.inherited.ext.as_ref().and_then(|e| e.extra(makepad_web_css::PropId::InitialLetterWrap));
+            let mut first_adjustment = 0.;
+            if wrap == Some("grid") {
+                let cell = ctx.measurer.measure_width(&font.font, "水");
+                if cell > 0. {
+                    let end = if self.ltr { f.pos.x + f.size.width + f.margin.right }
+                        else { self.full_width - f.pos.x + f.margin.left };
+                    self.floats.adjust_initial((end / cell).ceil() * cell - end, 0.);
+                }
+            }
+            let first = wrap.is_some_and(|v| !matches!(v, "all" | "none" | "grid"))
+                && !self.b.inline.iter().skip_while(|item| !matches!(item,
+                    crate::box_tree::InlineItem::Float(b) if b.order == child.order)).skip(1)
+                    .find_map(|item| match item {
+                        crate::box_tree::InlineItem::Text { text, .. } => text.chars().next(),
+                        crate::box_tree::InlineItem::Atomic(_) | crate::box_tree::InlineItem::Break(_) => Some('\u{FFFC}'),
+                        _ => None,
+                    }).is_some_and(|c| matches!(c, ' ' | '\u{A0}') || crate::line_break::is_other_space_separator(c));
+            if !matches!(wrap, Some("all")) && !(first && wrap == Some("first")) {
+                self.floats.end_initial_contour();
+            }
+            if first {
+                first_adjustment = child.style.initial_letter_wrap_offset(f.size.width).unwrap_or(0.);
+                self.floats.adjust_initial(first_adjustment, 0.);
+            }
+            self.initial_letter = Some((self.inner.children.len(), first_adjustment));
+            // The letter took the block's first-line indent.
+            (self.width, self.line_indented) = (0.0, false);
+        }
         self.inner.children.push(f);
         self.sync_band(0.0);
     }
@@ -534,6 +613,9 @@ impl<'a, 's> Lines<'a, 's> {
         (chunk.width, chunk.trailing) = (0.0, 0.0);
         if !pieces.is_empty() {
             let tail_ls = trailing_ls_of(self.segs, &pieces, false);
+            // A taller atomic inline can narrow a shaped band before we
+            // decide whether the chunk fits on the current line.
+            let atomic = self.atomic_height_for_shape(&pieces);
             if !self.has_content {
                 let mut pre_trail = 0.0f32;
                 if end != LineEnd::Wrap && self.b.style.inherited.white_space == makepad_web_css::WhiteSpace::Pre {
@@ -555,8 +637,11 @@ impl<'a, 's> Lines<'a, 's> {
                 // Non-wrapping lines (`pre`/`nowrap`) stay beside a float that leaves
                 // positive room instead of shifting down below it.
                 if wraps(&self.b.style) || self.avail <= EPS {
-                    self.sync_band(min_need + self.width);
+                    self.sync_band_for(min_need + self.width, atomic);
                 }
+            } else if atomic > self.atomic_height && self.floats.exclusions.is_empty() {
+                let (_, room) = self.floats.band_for_line(self.origin, self.y, atomic, self.full_width, self.line_float_count);
+                self.avail = self.avail.min(room);
             }
             self.place_hyphenated(ctx, pieces, soft, ov_breaks, pairs, needed, end);
         }
@@ -674,7 +759,8 @@ impl<'a, 's> Lines<'a, 's> {
                 }
                 tail_ls = trailing_ls_of(self.segs, &pieces, false) + self.fit_hang(ctx, &pieces, end == LineEnd::Last);
                 ls_adj = self.ls_adj_with(&pieces);
-                self.sync_band((needed + ls_adj - tail_ls).max(0.0));
+                let atomic = self.atomic_height_for_shape(&pieces);
+                self.sync_band_for((needed + ls_adj - tail_ls).max(0.0), atomic);
             }
             while !ov_breaks.is_empty() && self.width + needed + ls_adj - tail_ls > self.room() + EPS {
                 let room = self.room() - self.width + EPS;

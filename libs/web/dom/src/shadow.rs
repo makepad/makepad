@@ -5,13 +5,22 @@
 //! back in `ElementData::shadow_root`. `subtree_root` stops at a shadow root,
 //! `composed_root` climbs on through hosts. Every walk here is a loop.
 
-use std::collections::{HashSet, VecDeque};
+use std::borrow::Cow;
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::sync::OnceLock;
 
 use crate::node::{
     AttrNamespace, DomError, Namespace, NodeData, NodeId, ShadowMode, ShadowRootOptions, SlotAssignmentMode,
 };
 use crate::tree::Dom;
 use crate::tree_builder::MAX_TREE_DEPTH;
+use crate::soa::NodeIdHashBuilder;
+
+#[derive(Debug, Default)]
+pub(crate) struct SlotAssignments {
+    first: OnceLock<HashMap<String, NodeId>>,
+    by_slot: OnceLock<HashMap<NodeId, Vec<NodeId>, NodeIdHashBuilder>>,
+}
 
 pub const DOCUMENT_POSITION_DISCONNECTED: u16 = 0x01;
 pub const DOCUMENT_POSITION_PRECEDING: u16 = 0x02;
@@ -20,49 +29,7 @@ pub const DOCUMENT_POSITION_CONTAINS: u16 = 0x08;
 pub const DOCUMENT_POSITION_CONTAINED_BY: u16 = 0x10;
 pub const DOCUMENT_POSITION_IMPLEMENTATION_SPECIFIC: u16 = 0x20;
 
-/// A PCENChar code point from WHATWG HTML §4.13.2.
-fn is_pcen_char(c: char) -> bool {
-    matches!(
-        c as u32,
-        0x2D
-            | 0x2E
-            | 0x30..=0x39
-            | 0x5F
-            | 0x61..=0x7A
-            | 0xB7
-            | 0xC0..=0xD6
-            | 0xD8..=0xF6
-            | 0xF8..=0x37D
-            | 0x37F..=0x1FFF
-            | 0x200C..=0x200D
-            | 0x203F..=0x2040
-            | 0x2070..=0x218F
-            | 0x2C00..=0x2FEF
-            | 0x3001..=0xD7FF
-            | 0xF900..=0xFDCF
-            | 0xFDF0..=0xFFFD
-            | 0x10000..=0xEFFFF
-    )
-}
-
-/// A valid custom element name: starts with an ASCII lowercase letter, holds
-/// a hyphen, uses only PCENChar code points, and is none of the reserved names.
-fn is_valid_custom_element_name(tag: &str) -> bool {
-    tag.starts_with(|c: char| c.is_ascii_lowercase())
-        && tag.contains('-')
-        && tag.chars().skip(1).all(is_pcen_char)
-        && !matches!(
-            tag,
-            "annotation-xml"
-                | "color-profile"
-                | "font-face"
-                | "font-face-src"
-                | "font-face-uri"
-                | "font-face-format"
-                | "font-face-name"
-                | "missing-glyph"
-        )
-}
+pub(crate) use crate::name_validation::is_valid_custom_element_name;
 
 /// The elements `attachShadow` accepts: custom elements and the DOM
 /// standard's list of HTML elements.
@@ -131,8 +98,20 @@ impl Dom {
         if let Some(el) = self.element_mut(host) {
             el.shadow_root = Some(root);
         }
+        self.aspects_refresh(host);
+        if options.slot_assignment == SlotAssignmentMode::Named {
+            self.named_slots.entry(root).or_default();
+        }
         self.mark_dirty(host, crate::DIRTY_SELF);
-        self.bump(crate::DomDirtyFlags::FRAME_SHADOW);
+        self.journal_kind(host, crate::journal::ChangeKinds::SHADOW_ROOT | crate::journal::ChangeKinds::SLOTS_REDISTRIBUTED);
+        // A detached host affects no document until it is inserted, which counts its shadow tree.
+        if self.is_detached_subtree(host) {
+            self.bump_flags(crate::DomDirtyFlags::NONE);
+        } else {
+            self.record_tree_parent(host);
+            self.dirty_shadow_hosts.record(host);
+            self.bump_flags(crate::DomDirtyFlags::SHADOW);
+        }
         Ok(root)
     }
 
@@ -267,6 +246,7 @@ impl Dom {
         if !self.is_slot(slot) {
             return;
         }
+        self.journal_assignment(slot, nodes);
         // Every slottable that leaves or joins a slot, and every slot that
         // loses one, is marked dirty: its assigned nodes changed.
         if let Some(prev) = self.manual_slots.remove(&slot) {
@@ -279,7 +259,7 @@ impl Dom {
         }
         let mut next = Vec::with_capacity(nodes.len());
         for &n in nodes {
-            if !self.is_slottable(n) || next.contains(&n) {
+            if !self.is_slottable(n) || self.manual_slot_of.get(&n) == Some(&slot) {
                 continue;
             }
             if let Some(old_slot) = self.manual_slot_of.insert(n, slot) {
@@ -291,6 +271,7 @@ impl Dom {
                         }
                     }
                     self.mark_dirty(old_slot, crate::DIRTY_SELF);
+                    self.record_tree_parent(self.subtree_root(old_slot));
                 }
             }
             self.mark_dirty(n, crate::DIRTY_SELF);
@@ -300,7 +281,8 @@ impl Dom {
             self.manual_slots.insert(slot, next);
         }
         self.mark_dirty(slot, crate::DIRTY_SELF);
-        self.bump(crate::DomDirtyFlags::ATTR);
+        self.record_tree_parent(self.subtree_root(slot));
+        self.bump_flags(crate::DomDirtyFlags::TREE);
     }
 
     /// Drops manual-slot bookkeeping for a node that is being freed.
@@ -322,18 +304,41 @@ impl Dom {
         }
     }
 
-    /// The first slot of each name in a shadow tree, in tree order.
-    fn first_slots(&self, shadow: NodeId) -> Vec<(&str, NodeId)> {
-        let mut slots: Vec<(&str, NodeId)> = Vec::new();
-        for n in self.descendants(shadow) {
-            if self.is_slot(n) {
-                let name = self.slot_name(n);
-                if !slots.iter().any(|&(s, _)| s == name) {
-                    slots.push((name, n));
+    pub(crate) fn invalidate_light_children(&mut self, host: NodeId) {
+        if let Some(root) = self.shadow_root(host) {
+            if let Some(cache) = self.named_slots.get_mut(&root) { cache.by_slot.take(); }
+        }
+    }
+
+    pub(crate) fn invalidate_slots(&mut self, root: NodeId) {
+        if let Some(cache) = self.named_slots.get_mut(&root) { *cache = SlotAssignments::default(); }
+    }
+
+    /// Only shadow tree edits change the first slot of each name. Looking up
+    /// an inserted child for slotchange never scans its siblings.
+    fn first_slots(&self, shadow: NodeId) -> &HashMap<String, NodeId> {
+        self.named_slots[&shadow].first.get_or_init(|| {
+            let mut first = HashMap::new();
+            for n in self.descendants(shadow) {
+                if self.is_slot(n) {
+                    first.entry(self.slot_name(n).to_owned()).or_insert(n);
                 }
             }
-        }
-        slots
+            first
+        })
+    }
+
+    fn named_assignments(&self, shadow: NodeId, host: NodeId) -> &HashMap<NodeId, Vec<NodeId>, NodeIdHashBuilder> {
+        self.named_slots[&shadow].by_slot.get_or_init(|| {
+            let first = self.first_slots(shadow);
+            let mut assigned = HashMap::default();
+            for child in self.children(host).filter(|&n| self.is_slottable(n)) {
+                if let Some(&slot) = first.get(self.wanted_slot(child)) {
+                    assigned.entry(slot).or_insert_with(Vec::new).push(child);
+                }
+            }
+            assigned
+        })
     }
 
     /// The slot a host's child is assigned to: in named mode, the first slot
@@ -344,12 +349,10 @@ impl Dom {
         if !self.is_slottable(node) {
             return None;
         }
-        let shadow = self.shadow_root(self.parent(node)?)?;
+        let host = self.parent(node)?;
+        let shadow = self.shadow_root(host)?;
         match self.shadow_slot_assignment(shadow)? {
-            SlotAssignmentMode::Named => {
-                let want = self.wanted_slot(node);
-                self.descendants(shadow).find(|&n| self.is_slot(n) && self.slot_name(n) == want)
-            }
+            SlotAssignmentMode::Named => self.first_slots(shadow).get(self.wanted_slot(node)).copied(),
             SlotAssignmentMode::Manual => {
                 let slot = *self.manual_slot_of.get(&node)?;
                 (self.is_slot(slot) && self.subtree_root(slot) == shadow).then_some(slot)
@@ -357,62 +360,52 @@ impl Dom {
         }
     }
 
-    /// The host's children assigned to `slot`, in tree order (named mode) or
-    /// manual-assignment order (manual mode).
-    fn slottables(&self, slot: NodeId) -> Vec<NodeId> {
+    /// Next ancestor through assigned slots, DOM parents and shadow hosts.
+    /// Includes shadow roots and keeps unassigned children under their host.
+    pub fn flat_tree_parent(&self, node: NodeId) -> Option<NodeId> {
+        self.assigned_slot(node).or_else(|| self.parent(node)).or_else(|| self.shadow_host(node))
+    }
+
+    /// Only slots in a shadow tree have assignments. Named slots can borrow
+    /// the cache directly. Manual lists must check which children still belong.
+    fn slottables(&self, slot: NodeId) -> Option<Cow<'_, [NodeId]>> {
+        if !self.is_slot(slot) { return None; }
         let shadow = self.subtree_root(slot);
-        let Some(host) = self.shadow_host(shadow) else {
-            return Vec::new();
-        };
-        match self.shadow_slot_assignment(shadow) {
-            Some(SlotAssignmentMode::Manual) => self
-                .manual_slots
-                .get(&slot)
-                .map(|list| {
-                    list.iter()
-                        .copied()
-                        .filter(|&c| self.is_slottable(c) && self.parent(c) == Some(host))
-                        .collect()
-                })
-                .unwrap_or_default(),
-            Some(SlotAssignmentMode::Named) => {
-                let slots = self.first_slots(shadow);
-                self.children(host)
-                    .filter(|&c| self.is_slottable(c))
-                    .filter(|&c| slots.iter().find(|&&(s, _)| s == self.wanted_slot(c)).map(|&(_, n)| n) == Some(slot))
-                    .collect()
-            }
-            None => Vec::new(),
-        }
+        let host = self.shadow_host(shadow)?;
+        Some(match self.shadow_slot_assignment(shadow)? {
+            SlotAssignmentMode::Manual => Cow::Owned(self.manual_slots.get(&slot).into_iter().flatten().copied()
+                .filter(|&c| self.is_slottable(c) && self.parent(c) == Some(host)).collect()),
+            SlotAssignmentMode::Named => Cow::Borrowed(self.named_assignments(shadow, host)
+                .get(&slot).map(Vec::as_slice).unwrap_or_default()),
+        })
+    }
+
+    pub fn has_assigned_nodes(&self, slot: NodeId) -> bool {
+        self.slottables(slot).is_some_and(|nodes| !nodes.is_empty())
     }
 
     /// The nodes assigned to a slot. With `flatten`, a slot with none gives
     /// its own slottable children (its fallback), and each slot among the
-    /// result gives its flattened nodes in its place. Costs one pass over a
-    /// shadow tree per slot expanded; nesting stops at `MAX_TREE_DEPTH`.
+    /// result gives its flattened nodes in its place. Named slots share the
+    /// tree's cached assignments. Nesting stops at `MAX_TREE_DEPTH`.
     pub fn assigned_nodes(&self, slot: NodeId, flatten: bool) -> Vec<NodeId> {
         if !flatten {
-            return if self.is_slot(slot) { self.slottables(slot) } else { Vec::new() };
+            return self.slottables(slot).map(Cow::into_owned).unwrap_or_default();
         }
         let mut out = Vec::new();
         let mut visited = HashSet::new();
         let mut stack = vec![(slot, 0usize)];
         while let Some((n, depth)) = stack.pop() {
-            let expand = self.is_slot(n)
-                && self.shadow_host(self.subtree_root(n)).is_some()
-                && depth < MAX_TREE_DEPTH
-                && visited.insert(n);
-            if !expand {
-                if n != slot {
-                    out.push(n);
-                }
+            let Some(items) = self.slottables(n).filter(|_| depth < MAX_TREE_DEPTH && visited.insert(n)) else {
+                if n != slot { out.push(n); }
                 continue;
-            }
-            let mut items = self.slottables(n);
+            };
+            let deeper = |c| (c, depth + 1);
             if items.is_empty() {
-                items = self.children(n).filter(|&c| self.is_slottable(c)).collect();
+                stack.extend(self.children_rev(n).filter(|&c| self.is_slottable(c)).map(deeper));
+            } else {
+                stack.extend(items.iter().rev().copied().map(deeper));
             }
-            stack.extend(items.into_iter().rev().map(|c| (c, depth + 1)));
         }
         out
     }
@@ -424,11 +417,8 @@ impl Dom {
         if let Some(shadow) = self.shadow_root(node) {
             return self.children(shadow).collect();
         }
-        if self.is_slot(node) && self.shadow_host(self.subtree_root(node)).is_some() {
-            let assigned = self.slottables(node);
-            if !assigned.is_empty() {
-                return assigned;
-            }
+        if let Some(assigned) = self.slottables(node).filter(|nodes| !nodes.is_empty()) {
+            return assigned.into_owned();
         }
         self.children(node).collect()
     }
@@ -454,6 +444,8 @@ impl Dom {
                 if let Some(id) = id {
                     self.id_index.entry(id).or_default().push(el);
                 }
+                self.index_wheel_handler(el);
+                self.aspects_refresh(el);
                 el
             }
             Some(NodeData::Document { quirks_mode }) => {
@@ -462,7 +454,14 @@ impl Dom {
                 doc
             }
             Some(NodeData::Fragment { .. }) => self.create_fragment(),
-            Some(data) => self.alloc(data),
+            Some(data) => {
+                let marker = self.marker_kind(src);
+                let copy = self.alloc(data);
+                if let Some(kind) = marker {
+                    self.set_marker_target(copy, kind.target());
+                }
+                copy
+            }
             None => unreachable!("clone of a node checked live"),
         }
     }
@@ -487,7 +486,7 @@ impl Dom {
                 .shadow_root(src)
                 .and_then(|sr| self.shadow_options(sr).filter(|o| o.clonable).map(|opts| (sr, opts)));
             let need = 1 + usize::from(template.is_some()) + usize::from(clonable_sr.is_some());
-            if self.node_count() + need > max_nodes {
+            if self.try_reserve_nodes(need, Some(max_nodes)).is_err() {
                 if let Some(c) = copy {
                     self.free_subtree(c);
                 }
@@ -510,7 +509,8 @@ impl Dom {
                 }
             }
         }
-        self.bump(crate::DomDirtyFlags::TREE);
+        // The copy is in no document yet.
+        self.bump_flags(crate::DomDirtyFlags::NONE);
         Ok(copy.expect("the root is cloned first"))
     }
 
@@ -604,14 +604,86 @@ impl Dom {
         }
     }
 
+    /// Makes a custom element whose definition has run a form control.
+    pub fn set_form_associated(&mut self, el: NodeId) {
+        if let Some(data) = self.element_mut(el) {
+            data.form_associated = true;
+            self.note_definition_change(el);
+        }
+    }
+
+    /// `el` matches other pseudo-classes as its definition ran: no snapshot tells which.
+    fn note_definition_change(&mut self, el: NodeId) {
+        self.mark_dirty(el, crate::DIRTY_SELF | crate::DIRTY_PSEUDO);
+        self.journal_kind(el, crate::journal::ChangeKinds::DEFINED);
+        if !self.is_detached_subtree(el) {
+            self.mark_element_snapshot_untracked(el);
+        }
+        self.bump_attr(el, crate::DomDirtyFlags::ATTR);
+    }
+
     /// Records whether a custom element's definition has run (`:defined`).
     pub fn set_custom_defined(&mut self, el: NodeId, defined: bool) {
         if let Some(data) = self.element_mut(el) {
             if data.custom_defined != defined {
                 data.custom_defined = defined;
-                self.mark_dirty(el, crate::DIRTY_SELF | crate::DIRTY_PSEUDO);
-                self.bump(crate::DomDirtyFlags::ATTR);
+                data.form_associated = false;
+                if data.ns == Namespace::Html && is_valid_custom_element_name(&data.tag) {
+                    self.update_upgrade_counts(el, 1, defined);
+                }
+                self.note_definition_change(el);
             }
         }
     }
+
+    /// Replaces the custom state set of `el` (`ElementInternals.states`), which `:state()` reads.
+    /// A set that is unchanged costs nothing and restyles nothing.
+    pub fn set_custom_states(&mut self, el: NodeId, states: Vec<String>) {
+        if self.element_data(el).is_none() || self.custom_states.get(&el).map_or(states.is_empty(), |s| *s == states) {
+            return;
+        }
+        let attached = !self.is_detached_subtree(el);
+        if attached {
+            self.note_custom_states_snapshot(el);
+        }
+        if states.is_empty() { self.custom_states.remove(&el); } else { self.custom_states.insert(el, states); }
+        self.mark_dirty(el, crate::DIRTY_SELF | crate::DIRTY_PSEUDO);
+        self.journal_kind(el, crate::journal::ChangeKinds::CUSTOM_STATES);
+        self.bump_attr_known(el, crate::DomDirtyFlags::ATTR, false, attached);
+    }
+
+    /// Whether `el`'s custom state set holds `state`, compared case-sensitively.
+    #[inline]
+    pub fn has_custom_state(&self, el: NodeId, state: &str) -> bool {
+        !self.custom_states.is_empty() && self.custom_states.get(&el).is_some_and(|s| s.iter().any(|n| n == state))
+    }
+}
+
+#[test]
+fn light_edits_keep_the_slot_name_index_and_only_drop_local_lists() {
+    let (mut dom, _) = Dom::new_document();
+    let mut setup = || {
+        let host = dom.create_element(Namespace::Html, "div");
+        let root = dom.attach_shadow(host, ShadowMode::Open, false).unwrap();
+        let slot = dom.create_element(Namespace::Html, "slot");
+        dom.append_child(root, slot).unwrap();
+        assert!(dom.assigned_nodes(slot, false).is_empty());
+        (host, root, slot)
+    };
+    let (host, root, slot) = setup();
+    let (_, other, _) = setup();
+    let child = dom.create_element(Namespace::Html, "span");
+    dom.append_child(host, child).unwrap();
+    assert!(dom.named_slots[&root].first.get().is_some());
+    assert_eq!(dom.assigned_slot(child), Some(slot));
+    assert!(dom.named_slots[&root].by_slot.get().is_none());
+    assert_eq!(dom.assigned_nodes(slot, false), [child]);
+    dom.set_attr(child, "class", "x");
+    assert!(dom.named_slots[&root].by_slot.get().is_some());
+    dom.set_attr(child, "slot", "new");
+    assert!(dom.named_slots[&root].by_slot.get().is_none());
+    dom.set_attr(slot, "name", "new");
+    assert!(dom.named_slots[&root].first.get().is_none());
+    assert!(dom.named_slots[&other].by_slot.get().is_some());
+    assert_eq!(dom.assigned_nodes(slot, false), [child]);
 }

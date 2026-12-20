@@ -165,3 +165,73 @@ fn subtle_google_pkce_and_meet_e2ee_flow() {
         check(await s.verify(sigAlg,verifyKey,signature,frame),"JWK verification");
     "#);
 }
+#[test]
+fn subtle_buffers_curves_and_error_order() {
+    let mut tab = Tab::new();
+    tab.load("https://example.com/");
+    tab.run(r#"
+        const s=crypto.subtle;
+        function check(ok,why){if(!ok) throw Error(why)}
+        async function rejects(p, name){
+            let err;
+            try {await p} catch(e){err=e}
+            check(err && err.name===name,"expected "+name+", got "+(err && err.name));
+        }
+        // A buffer detached while the algorithm is normalized holds no bytes.
+        const data=new Uint8Array([1,2,3]);
+        const digest=await s.digest({get name(){data.buffer.transfer(); return "SHA-256"}},data);
+        check(new Uint8Array(digest)[0]===0xe3,"digest of the empty input");
+        // Key bytes are copied after normalization.
+        const raw=new Uint8Array(16);
+        const key=await s.importKey("raw-secret",raw,{get name(){raw[0]=9; return "AES-GCM"}},true,["encrypt"]);
+        check(new Uint8Array(await s.exportKey("raw",key))[0]===9,"bytes after the getter");
+        await rejects(s.generateKey({name:"AES-GCM",length:128},true,["encapsulateKey"]),"SyntaxError");
+        await rejects(s.importKey("jwk",{kty:"oct",k:"AAAAAAAAAAAAAAAAAAAAAA",key_ops:["encrypt","encrypt"]},"AES-GCM",true,["encrypt"]),"DataError");
+        await s.importKey("jwk",{kty:"oct",k:"AAAAAAAAAAAAAAAAAAAAAA",key_ops:["encrypt","other"]},"AES-GCM",true,["encrypt"]);
+        for (const name of ["ECDH","X25519"]) {
+            const alg={name,namedCurve:"P-521"};
+            const a=await s.generateKey(alg,false,["deriveBits"]), b=await s.generateKey(alg,false,["deriveBits"]);
+            check(a.publicKey.algorithm.name===name,"algorithm name");
+            const left=await s.deriveBits({name,public:b.publicKey},a.privateKey,256);
+            const right=await s.deriveBits({name,public:a.publicKey},b.privateKey,256);
+            check(String(new Uint8Array(left))===String(new Uint8Array(right)),name+" agreement");
+        }
+        check(Object.keys(Crypto.prototype).includes("getRandomValues"),"enumerable operation");
+    "#);
+}
+#[test]
+fn subtle_modern_algorithms_and_supports() {
+    let mut tab = Tab::new();
+    tab.load("https://example.com/");
+    tab.run(r#"
+        const s=crypto.subtle, data=new Uint8Array([1,2,3]);
+        function check(ok,why){if(!ok) throw Error(why)}
+        async function rejects(p, name){
+            let err;
+            try {await p} catch(e){err=e}
+            check(err && err.name===name,"expected "+name+", got "+(err && err.name));
+        }
+        const same=(a,b)=>String(new Uint8Array(a))===String(new Uint8Array(b));
+        check(SubtleCrypto.supports("digest","sha3-256"),"digest");
+        check(["ECDSA","ECDH","RSA-PSS"].every(n=>SubtleCrypto.supports("getPublicKey",n)),"getPublicKey by name");
+        check(!SubtleCrypto.supports("generateKey","HKDF"),"KDF generation");
+        check(!SubtleCrypto.supports("deriveBits",{name:"PBKDF2",hash:"SHA-256",salt:data,iterations:1},11),"length");
+        const out=await s.digest({name:"cSHAKE128",outputLength:128},data);
+        check(out.byteLength===16,"XOF length");
+        const ed=await s.generateKey("Ed25519",false,["sign","verify"]);
+        const signature=await s.sign("Ed25519",ed.privateKey,data);
+        const pub=await s.getPublicKey(ed.privateKey,["verify"]);
+        check(await s.verify("Ed25519",pub,signature,data),"Ed25519");
+        await rejects(s.sign("Ed448",ed.privateKey,data),"InvalidAccessError");
+        const x=await s.generateKey("X448",false,["deriveBits"]);
+        await rejects(s.deriveBits({name:"X25519",public:x.publicKey},x.privateKey,128),"InvalidAccessError");
+        const kem=await s.generateKey("ML-KEM-768",false,["encapsulateKey","decapsulateBits"]);
+        const sent=await s.encapsulateKey("ML-KEM-768",kem.publicKey,"ChaCha20-Poly1305",true,["encrypt"]);
+        const shared=await s.decapsulateBits("ML-KEM-768",kem.privateKey,sent.ciphertext);
+        check(same(shared,await s.exportKey("raw-secret",sent.sharedKey)),"shared secret");
+        await rejects(s.exportKey("raw",sent.sharedKey),"NotSupportedError");
+        let branded=false;
+        try { crypto.randomUUID.call(null) } catch(e) { branded=e instanceof TypeError }
+        check(branded && crypto.randomUUID().length===36,"randomUUID receiver");
+    "#);
+}

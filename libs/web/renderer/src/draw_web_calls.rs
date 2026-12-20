@@ -12,8 +12,8 @@ const MODE_SHADOW: f32 = 3.0;
 const MODE_SHADOW_INSET: f32 = 4.0;
 const MODE_WAVY: f32 = 5.0;
 
-/// The smallest Gaussian sigma the shadow integral is evaluated at; a sharper shadow is drawn at
-/// this one, which is under a device pixel.
+/// The smallest Gaussian sigma the shadow integral is evaluated at, which is under a device pixel.
+/// A shadow without blur is not integrated: it has the edges of its shape.
 const MIN_SHADOW_SIGMA: f32 = 0.25;
 
 struct GradientGeometry {
@@ -81,7 +81,7 @@ mod tests {
         on_test_cx(move || {
             let mut cx = checkout_test_cx(|vm| { makepad_widgets::script_mod(vm); crate::script_mod(vm); });
             let mut painter = cx.with_vm(crate::DisplayListPainter::script_new_with_default);
-            let store = crate::WebResourceStore::new();
+            let mut store = crate::WebResourceStore::new();
             let font = wt::FontSpec::default();
             let layout = painter.fonts.layout_with(&mut cx, &font, "A", &store);
             let ascent = layout.rows[0].ascender_in_lpxs;
@@ -102,12 +102,13 @@ mod tests {
                 let offset = if style == Wavy { 35.5 } else { -3.0 };
                 let decoration = wt::TextDecoration { overline, underline: !overline, underline_offset: Some(offset),
                     thickness: Some(2.0), color: wt::Color::WHITE, style, ..Default::default() };
-                let run = wt::DisplayItem::TextRun { pos, max_width: 40.0, text: "A".into(), font: font.clone(),
-                    color: wt::Color::TRANSPARENT, decoration };
-                let page = wt::DisplayList { items: vec![run], ..Default::default() };
-                painter.paint(&mut drawing, dvec2(0.0, 0.0), &page, &store);
+                let mut page = wt::DisplayList::default();
+                page.push_text_run(pos, 40.0, "A", &font, wt::Color::TRANSPARENT, decoration);
+                painter.paint(&mut drawing, dvec2(0.0, 0.0), &page, &mut store);
                 let stroke = &painter.draw_box;
                 let top = if overline { pos.y - 4.0 } else { pos.y + ascent + offset };
+                // A plain line starts on a device pixel; a pattern keeps its place under the glyphs.
+                let top = if matches!(style, Solid | Double) { (top + 0.5).floor() } else { top };
                 let band_top = if style == Wavy { top - 2.0 } else { top };
                 assert_eq!(stroke.rect_pos.y + stroke.box_rect.y, band_top, "{style:?} stroke position");
                 match style {
@@ -123,7 +124,7 @@ mod tests {
                         assert_eq!(band_top + stroke.box_rect.w, top + 4.0, "bottom of the sine band");
                         assert!(stroke.rect_pos.x < pos.x && stroke.rect_pos.x + stroke.rect_size.x > pos.x + width,
                             "edge pixels can contribute subsamples on both ends");
-                        let bounds = crate::paint_plan::item_bounds(&page.items[0]).unwrap();
+                        let bounds = crate::paint_plan::item_bounds_in(&page, &page.items[0]).unwrap();
                         assert!(bounds.x <= pos.x && bounds.right() >= pos.x + width &&
                             bounds.y <= band_top && bounds.bottom() >= band_top + stroke.box_rect.w,
                             "culling bounds {bounds:?} must include the offset wave");
@@ -146,19 +147,7 @@ pub fn premultiplied(color: wt::Color, opacity: f32) -> Vec4f {
 
 /// CSS caps corner radii so that two on one side never overlap: all four scale down together.
 pub fn fit_radii(radii: wt::BorderRadii, width: f32, height: f32) -> wt::BorderRadii {
-    let r = wt::BorderRadii {
-        tl: radii.tl.max(0.0),
-        tr: radii.tr.max(0.0),
-        br: radii.br.max(0.0),
-        bl: radii.bl.max(0.0),
-    };
-    let mut scale = 1.0f32;
-    for (side, sum) in [(width, r.tl + r.tr), (width, r.bl + r.br), (height, r.tl + r.bl), (height, r.tr + r.br)] {
-        if sum > side && sum > 0.0 {
-            scale = scale.min(side.max(0.0) / sum);
-        }
-    }
-    wt::BorderRadii { tl: r.tl * scale, tr: r.tr * scale, br: r.br * scale, bl: r.bl * scale }
+    radii.fit(width, height)
 }
 
 fn radii_vec(r: wt::BorderRadii) -> Vec4f {
@@ -209,6 +198,21 @@ pub(crate) fn clip_vectors(clip: Option<RoundedClip>) -> (Vec4f, Vec4f) {
     }
 }
 
+pub(crate) fn relative_clip(clip: Option<RoundedClip>, origin: Vec2f) -> (Vec4f, Vec4f) {
+    let (mut rect, radii) = clip_vectors(clip);
+    rect.x -= origin.x;
+    rect.y -= origin.y;
+    (rect, radii)
+}
+
+/// Put the origin through the CSS axes before Makepad aligns the quad. The shader
+/// transforms only the local edges, keeping the parent shift in viewport pixels.
+pub(crate) fn place_quad(xf: Affine, quad: wt::Rect, clip: Option<RoundedClip>) -> (Rect, Vec4f, Vec4f) {
+    let origin = vec2(xf.a * quad.x + xf.c * quad.y, xf.b * quad.x + xf.d * quad.y);
+    let (rect, radii) = relative_clip(clip, origin);
+    (Rect { pos: dvec2(origin.x as f64, origin.y as f64), size: dvec2(quad.width as f64, quad.height as f64) }, rect, radii)
+}
+
 impl DrawWebSvg {
     /// The SVG sample plane starts at the tile origin and uses scaled layout pixels. The tile is
     /// the document's viewport: geometry outside it is clipped, also when no background clips it.
@@ -245,8 +249,9 @@ impl DrawWebTexture {
         self.xf_abcd = vec4(xf.a, xf.b, xf.c, xf.d);
         self.xf_txty_op = vec4(xf.tx, xf.ty, opacity, pad);
         self.box_rect = vec4(pad, pad, rect.width, rect.height);
-        (self.clip_rect, self.clip_radii) = clip_vectors(clip);
-        self.draw_abs(cx, Rect { pos: dvec2(quad.x as f64, quad.y as f64), size: dvec2(quad.width as f64, quad.height as f64) });
+        let placed;
+        (placed, self.clip_rect, self.clip_radii) = place_quad(xf, quad, clip);
+        self.draw_abs(cx, placed);
     }
 }
 
@@ -255,6 +260,12 @@ impl DrawWebBox {
     fn submit(&mut self, cx: &mut Cx2d, xf: Affine, quad: wt::Rect, rect: wt::Rect, radii: wt::BorderRadii, clip: Option<RoundedClip>) {
         // A wave's subpixel samples can reach the run even when the pixel centre is outside it.
         let (quad, pad) = padded_quad(cx, xf, quad, self.params.x == MODE_WAVY);
+        if let Some(probe) = &mut self.probe {
+            // The vertex shader places the quad through `xf` as it is.
+            let ink = if xf.is_finite() && crate::draw_order::finite(quad) { xf.map_bounds(quad) } else { crate::draw_order::UNKNOWN };
+            *probe = Some(probe.map_or(ink, |seen| crate::draw_order::union(seen, ink)));
+            return;
+        }
         self.xf_abcd = vec4(xf.a, xf.b, xf.c, xf.d);
         self.xf_txty_aa = vec4(xf.tx, xf.ty, pad, 0.0);
         if self.params.x == MODE_SHADOW || self.params.x == MODE_SHADOW_INSET {
@@ -263,14 +274,9 @@ impl DrawWebBox {
         }
         self.box_rect = vec4(rect.x - quad.x, rect.y - quad.y, rect.width, rect.height);
         self.radii = radii_vec(fit_radii(radii, rect.width, rect.height));
-        (self.clip_rect, self.clip_radii) = clip_vectors(clip);
-        self.draw_super.draw_abs(
-            cx,
-            Rect {
-                pos: dvec2(quad.x as f64, quad.y as f64),
-                size: dvec2(quad.width as f64, quad.height as f64),
-            },
-        );
+        let placed;
+        (placed, self.clip_rect, self.clip_radii) = place_quad(xf, quad, clip);
+        self.draw_super.draw_abs(cx, placed);
     }
 
     /// A filled rounded rectangle. `color` is premultiplied.
@@ -430,7 +436,8 @@ impl DrawWebBox {
         if quad.width <= 0.0 || quad.height <= 0.0 {
             return;
         }
-        self.params = vec4(if inset { MODE_SHADOW_INSET } else { MODE_SHADOW }, sigma, corner, 0.0);
+        let sharp = if blur > 0.0 { 0.0 } else { 1.0 };
+        self.params = vec4(if inset { MODE_SHADOW_INSET } else { MODE_SHADOW }, sigma, corner, sharp);
         self.color0 = color;
         self.vec_a = radii_vec(caster_radii);
         self.aux_rect = vec4(caster.x - quad.x, caster.y - quad.y, caster.width, caster.height);

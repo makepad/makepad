@@ -4,35 +4,16 @@
 //! full `Document.createEvent` alias mapping, `window.event`, prefixed animation/transition
 //! event handlers, and WHATWG DOM §2.9 3-phase click activation behavior.
 use crate::dom_adapter::{is_checked, is_disabled, is_link};
-use crate::events_js::{dispatch, idl, LiveEvent};
+use crate::events_js::{arg_or_null, dispatch, event_handlers, CloseFields, LegacyEventInit, LiveEvent, MotionFields};
+use crate::anim_runtime::AnimKind;
 use crate::form_build::input_type;
 use crate::interaction::{form_owner, is_submit_button, labelled_control, pick_radio, set_checked};
-use crate::js_host::{accessor, arg, field, method, with_host, HostAction, HostClass, WebHost};
+use crate::js_host::{accessor, arg, field, member, method, host_parts, with_host, HostAction, HostClass, WebHost};
 use makepad_js::error::JsResult;
 use makepad_js::vm::Vm;
-use makepad_js::{JsContext, JsValue, NativeCallback, ObjId, PropFlags};
-use makepad_web_dom::{Dom, ElementData, Event, EventPathStep, Namespace, NodeId};
+use makepad_js::{JsContext, JsValue, ObjId, PropFlags};
+use makepad_web_dom::{Dom, ElementData, EventPathStep, Namespace, NodeId};
 use makepad_web_net::Url;
-
-pub(crate) const EXTRA_EVENT_INTERFACES: &[(&str, &str)] = &[
-    ("FocusEvent", "UIEvent"),
-    ("WheelEvent", "MouseEvent"),
-    ("DragEvent", "MouseEvent"),
-    ("CompositionEvent", "UIEvent"),
-    ("TextEvent", "UIEvent"),
-    ("BeforeUnloadEvent", "Event"),
-    ("HashChangeEvent", "Event"),
-    ("StorageEvent", "Event"),
-    ("DeviceMotionEvent", "Event"),
-    ("DeviceOrientationEvent", "Event"),
-    ("PopStateEvent", "Event"),
-    ("PageTransitionEvent", "Event"),
-    ("SubmitEvent", "Event"),
-    ("FormDataEvent", "Event"),
-    ("ToggleEvent", "Event"),
-    ("TouchEvent", "UIEvent"),
-    ("GamepadEvent", "Event"),
-];
 
 pub(crate) fn create_event_class(lower: &str) -> Option<&'static str> {
     Some(match lower {
@@ -67,50 +48,20 @@ pub(crate) fn is_mouse_event_class(class: &str) -> bool {
     matches!(class, "MouseEvent" | "WheelEvent" | "PointerEvent" | "DragEvent")
 }
 
-pub(crate) fn extra_constructor(name: &str) -> Option<NativeCallback> {
-    match name {
-        "UIEvent" => Some(|cx, _, a| crate::events_js::construct_event(cx, a, "UIEvent")),
-        "FocusEvent" => Some(|cx, _, a| crate::events_js::construct_event(cx, a, "FocusEvent")),
-        "WheelEvent" => Some(|cx, _, a| crate::events_js::construct_event(cx, a, "WheelEvent")),
-        "DragEvent" => Some(|cx, _, a| crate::events_js::construct_event(cx, a, "DragEvent")),
-        "CompositionEvent" => Some(|cx, _, a| crate::events_js::construct_event(cx, a, "CompositionEvent")),
-        "TextEvent" => Some(|cx, _, a| crate::events_js::construct_event(cx, a, "TextEvent")),
-        "BeforeUnloadEvent" => Some(|cx, _, a| crate::events_js::construct_event(cx, a, "BeforeUnloadEvent")),
-        "HashChangeEvent" => Some(|cx, _, a| crate::events_js::construct_event(cx, a, "HashChangeEvent")),
-        "StorageEvent" => Some(|cx, _, a| crate::events_js::construct_event(cx, a, "StorageEvent")),
-        "DeviceMotionEvent" => Some(|cx, _, a| crate::events_js::construct_event(cx, a, "DeviceMotionEvent")),
-        "DeviceOrientationEvent" => Some(|cx, _, a| crate::events_js::construct_event(cx, a, "DeviceOrientationEvent")),
-        "PopStateEvent" => Some(|cx, _, a| crate::events_js::construct_event(cx, a, "PopStateEvent")),
-        "PageTransitionEvent" => Some(|cx, _, a| crate::events_js::construct_event(cx, a, "PageTransitionEvent")),
-        "SubmitEvent" => Some(|cx, _, a| crate::events_js::construct_event(cx, a, "SubmitEvent")),
-        "FormDataEvent" => Some(|cx, _, a| crate::events_js::construct_event(cx, a, "FormDataEvent")),
-        "ToggleEvent" => Some(|cx, _, a| crate::events_js::construct_event(cx, a, "ToggleEvent")),
-        "TouchEvent" => Some(|cx, _, a| crate::events_js::construct_event(cx, a, "TouchEvent")),
-        "GamepadEvent" => Some(|cx, _, a| crate::events_js::construct_event(cx, a, "GamepadEvent")),
-        _ => None,
-    }
-}
-
-fn read(cx: &mut JsContext, obj: JsValue, key: &str) -> JsResult<JsValue> {
-    if !obj.is_object() { return Ok(JsValue::UNDEFINED); }
-    let atom = cx.vm.atoms.intern(key);
-    cx.get_v(obj, atom)
-}
-
 pub(crate) fn init_subclass_fields(cx: &mut JsContext, obj: ObjId, class: &str, init: JsValue) -> JsResult<()> {
     let keys: &[&str] = match class {
         "UIEvent" => &["view"],
         "FocusEvent" => &["view", "relatedTarget"],
         "PointerEvent" => &[
             "view", "ctrlKey", "shiftKey", "altKey", "metaKey",
-            "screenX", "screenY", "clientX", "clientY", "pageX", "pageY",
+            "screenX", "screenY", "clientX", "clientY",
             "movementX", "movementY", "button", "buttons", "relatedTarget",
             "pointerId", "pointerType", "isPrimary", "width", "height", "pressure",
         ],
         "MouseEvent" | "DragEvent" => &[
             "view", "ctrlKey", "shiftKey", "altKey", "metaKey",
             "screenX", "screenY", "clientX", "clientY", "button", "buttons", "relatedTarget",
-            "pageX", "pageY", "movementX", "movementY",
+            "movementX", "movementY",
         ],
         "WheelEvent" => &[
             "view", "ctrlKey", "shiftKey", "altKey", "metaKey",
@@ -123,16 +74,27 @@ pub(crate) fn init_subclass_fields(cx: &mut JsContext, obj: ObjId, class: &str, 
         ],
         "CompositionEvent" | "TextEvent" => &["view", "data"],
         "InputEvent" => &["view", "data", "inputType", "isComposing"],
-        "TransitionEvent" => &["propertyName", "elapsedTime", "pseudoElement"],
-        "AnimationEvent" => &["animationName", "elapsedTime", "pseudoElement"],
-        "CloseEvent" => &["code", "reason", "wasClean"],
+        "TransitionEvent" | "AnimationEvent" => return init_motion_fields(cx, obj, class, init),
+        "CloseEvent" => {
+            let raw = member(cx, init, "code")?;
+            let code = if raw.is_undefined() { 0 } else { cx.to_number(raw).map(to_uint16)? };
+            let raw = member(cx, init, "reason")?;
+            let reason = if raw.is_undefined() { String::new() } else { cx.to_string(raw)?.to_string() };
+            let raw = member(cx, init, "wasClean")?;
+            let was_clean = cx.vm.truthy(raw);
+            return with_host(cx, |vm, h| {
+                let id = h.receiver_id(vm, JsValue::from_obj(obj), HostClass::Event)?;
+                h.live_events.get_mut(&id).unwrap().close = Some(Box::new(CloseFields { was_clean, code, reason }));
+                Ok(())
+            });
+        }
         "MessageEvent" => &["data", "origin", "lastEventId", "source", "ports"],
         "ProgressEvent" => {
-            let lcr = read(cx, init, "lengthComputable")?;
+            let lcr = member(cx, init, "lengthComputable")?;
             let lc = cx.vm.truthy(lcr);
-            let lr = read(cx, init, "loaded")?;
+            let lr = member(cx, init, "loaded")?;
             let loaded = if lr.is_undefined() { 0. } else { cx.to_number(lr)? };
-            let tr = read(cx, init, "total")?;
+            let tr = member(cx, init, "total")?;
             let total = if tr.is_undefined() { 0. } else { cx.to_number(tr)? };
             with_host(cx, |vm, h| {
                 let id = h.receiver_id(vm, JsValue::from_obj(obj), HostClass::Event)?;
@@ -145,21 +107,26 @@ pub(crate) fn init_subclass_fields(cx: &mut JsContext, obj: ObjId, class: &str, 
         "ErrorEvent" => &["message", "filename", "lineno", "colno", "error"],
         "HashChangeEvent" => &["oldURL", "newURL"],
         "StorageEvent" => &["key", "oldValue", "newValue", "url", "storageArea"],
-        "PopStateEvent" => &["state"],
+        "PopStateEvent" => &["state", "hasUAVisualTransition"],
         "PageTransitionEvent" => &["persisted"],
         "SubmitEvent" => &["submitter"],
+        "FormDataEvent" => &["formData"],
         "ToggleEvent" => &["oldState", "newState"],
+        "SnapEvent" => &["snapTargetBlock", "snapTargetInline"],
+        "ContentVisibilityAutoStateChangeEvent" => &["skipped"],
+        "SecurityPolicyViolationEvent" => &["blockedURI", "columnNumber", "disposition", "documentURI", "effectiveDirective",
+            "lineNumber", "originalPolicy", "referrer", "sample", "sourceFile", "statusCode", "violatedDirective"],
         _ => &[],
     };
     for &key in keys {
-        let raw = read(cx, init, key)?;
+        let raw = member(cx, init, key)?;
         let v = match key {
             "view" => {
                 if raw.is_nullish() {
                     JsValue::NULL
                 } else {
                     let is_win = with_host(cx, |vm, h| {
-                        Ok(raw.as_obj().is_some_and(|o| o == h.frames.root_global_or(vm) || h.frames.by_window.contains_key(&o)))
+                        Ok(crate::frame_proxy::resolve_window_ctx(vm, h, raw).is_some())
                     })?;
                     if !is_win {
                         return Err(cx.vm.type_error("UIEvent view must be a Window or null"));
@@ -167,7 +134,8 @@ pub(crate) fn init_subclass_fields(cx: &mut JsContext, obj: ObjId, class: &str, 
                     raw
                 }
             }
-            "relatedTarget" | "source" | "storageArea" | "submitter" | "state" => {
+            "relatedTarget" | "source" | "storageArea" | "submitter" | "state"
+                | "snapTargetBlock" | "snapTargetInline" => {
                 if raw.is_nullish() { JsValue::NULL } else { raw }
             }
             "data" if matches!(class, "CompositionEvent" | "TextEvent") => {
@@ -176,35 +144,113 @@ pub(crate) fn init_subclass_fields(cx: &mut JsContext, obj: ObjId, class: &str, 
             }
             "data" if matches!(class, "MessageEvent" | "InputEvent") && raw.is_undefined() => JsValue::NULL,
             "ports" if raw.is_undefined() => JsValue::from_obj(cx.vm.new_array(vec![])),
+            "ports" => {
+                let Some(ports) = cx.iterable_to_list(raw)? else { return Err(cx.vm.type_error("ports must be a sequence")) };
+                JsValue::from_obj(cx.vm.new_array(ports))
+            }
             "reason" if class == "PromiseRejectionEvent" => raw,
+            "formData" => with_host(cx, |vm, h| h.receiver_id(vm, raw, HostClass::FormData).map(|_| raw))?,
             "key" if class == "StorageEvent" => if raw.is_nullish() { JsValue::NULL } else { let s = cx.to_string(raw)?; cx.vm.new_string(&s) },
             "oldValue" | "newValue" => if raw.is_nullish() { JsValue::NULL } else { let s = cx.to_string(raw)?; cx.vm.new_string(&s) },
             "ctrlKey" | "shiftKey" | "altKey" | "metaKey" | "repeat" | "isComposing"
-                | "wasClean" | "lengthComputable" | "persisted" | "isPrimary" => JsValue::from_bool(cx.vm.truthy(raw)),
+                | "wasClean" | "lengthComputable" | "persisted" | "isPrimary" | "hasUAVisualTransition" | "skipped" => JsValue::from_bool(cx.vm.truthy(raw)),
             "screenX" | "screenY" | "clientX" | "clientY" | "button" | "buttons"
                 | "location" | "charCode" | "keyCode" | "which" | "deltaMode"
-                | "pageX" | "pageY" | "offsetX" | "offsetY" | "movementX" | "movementY"
+                | "offsetX" | "offsetY" | "movementX" | "movementY"
                 | "lineno" | "colno" | "pointerId" => {
                 JsValue::number(if raw.is_undefined() { 0. } else { f64::from(cx.to_int32(raw)?) })
             }
-            "deltaX" | "deltaY" | "deltaZ" | "elapsedTime" | "loaded" | "total" | "width" | "height" | "pressure" => {
+            "statusCode" => JsValue::number(if raw.is_undefined() { 0. } else { f64::from(to_uint16(cx.to_number(raw)?)) }),
+            "lineNumber" | "columnNumber" => JsValue::number(if raw.is_undefined() { 0. } else { f64::from(cx.to_int32(raw)? as u32) }),
+            "disposition" => {
+                let s = if raw.is_undefined() { "enforce".into() } else { cx.to_string(raw)?.to_string() };
+                if s != "enforce" && s != "report" { return Err(cx.vm.type_error(&format!("'{s}' is no SecurityPolicyViolationEventDisposition"))); }
+                cx.vm.new_string(&s)
+            }
+            "deltaX" | "deltaY" | "deltaZ" | "loaded" | "total" | "width" | "height" | "pressure" => {
                 JsValue::number(if raw.is_undefined() { 0. } else { cx.to_number(raw)? })
             }
-            "code" if class == "CloseEvent" => {
-                JsValue::number(if raw.is_undefined() { 0. } else { cx.to_number(raw)? })
-            }
-            "key" | "code" | "reason" | "origin" | "lastEventId" | "propertyName"
-                | "animationName" | "pseudoElement" | "message" | "filename"
+            "key" | "code" | "reason" | "origin" | "lastEventId" | "message" | "filename"
                 | "oldURL" | "newURL" | "url" | "inputType" | "pointerType"
-                | "oldState" | "newState" => {
+                | "oldState" | "newState" | "blockedURI" | "documentURI" | "effectiveDirective" | "originalPolicy"
+                | "referrer" | "sample" | "sourceFile" | "violatedDirective" => {
                 let s = if raw.is_undefined() { String::new() } else { cx.to_string(raw)?.to_string() };
                 cx.vm.new_string(&s)
             }
             _ => raw,
         };
-        field(cx.vm, obj, key, v);
+        if class == "SecurityPolicyViolationEvent" {
+            with_host(cx, |vm, h| { crate::csp::set_event_attribute(vm, h, obj, key, v); Ok(()) })?;
+        } else {
+            field(cx.vm, obj, key, v);
+        }
     }
     Ok(())
+}
+
+/// `TransitionEventInit` / `AnimationEventInit`, members read in name order.
+fn init_motion_fields(cx: &mut JsContext, obj: ObjId, class: &str, init: JsValue) -> JsResult<()> {
+    let text = |cx: &mut JsContext, key: &str| -> JsResult<String> {
+        let raw = member(cx, init, key)?;
+        Ok(if raw.is_undefined() { String::new() } else { cx.to_string(raw)?.to_string() })
+    };
+    let raw = member(cx, init, "animation")?;
+    let animation = if raw.is_nullish() { JsValue::NULL }
+        else if raw.is_object() { raw }
+        else { return Err(cx.vm.type_error("animation must be an Animation")) };
+    let animation_name = if class == "AnimationEvent" { Some(text(cx, "animationName")?) } else { None };
+    let raw = member(cx, init, "elapsedTime")?;
+    let elapsed_time = if raw.is_undefined() { 0. } else { cx.to_number(raw)? };
+    if !elapsed_time.is_finite() { return Err(cx.vm.type_error("elapsedTime must be finite")); }
+    let name = match animation_name { Some(n) => n, None => text(cx, "propertyName")? };
+    let pseudo_element = text(cx, "pseudoElement")?;
+    let (vm, h) = host_parts(cx)?;
+    let id = h.receiver_id(vm, JsValue::from_obj(obj), HostClass::Event)?;
+    h.live_events.get_mut(&id).unwrap().motion =
+        Some(Box::new(MotionFields { name, elapsed_time, pseudo_element, animation, animation_id: None }));
+    Ok(())
+}
+
+/// WebIDL `unsigned short`: the integer part of `n`, modulo 2^16.
+fn to_uint16(n: f64) -> u16 {
+    if n.is_finite() { n.trunc().rem_euclid(65536.) as u16 } else { 0 }
+}
+
+/// Reads one attribute of a `CloseEvent`.
+fn close_attr(cx: &mut JsContext, t: JsValue, key: &str) -> JsResult<JsValue> {
+    let (vm, h) = host_parts(cx)?;
+    let id = h.receiver_id(vm, t, HostClass::Event)?;
+    let Some(close) = h.live_events[&id].close.as_deref() else {
+        return Err(vm.type_error("Illegal invocation"));
+    };
+    Ok(match key {
+        "wasClean" => JsValue::from_bool(close.was_clean),
+        "code" => JsValue::from_i32(i32::from(close.code)),
+        _ => vm.new_string(&close.reason),
+    })
+}
+
+/// Reads one attribute of a transition or animation event.
+fn motion_attr(cx: &mut JsContext, t: JsValue, class: &str, key: &str) -> JsResult<JsValue> {
+    let (vm, h) = host_parts(cx)?;
+    let id = h.receiver_id(vm, t, HostClass::Event)?;
+    let Some(motion) = h.live_events[&id].motion.as_deref() else {
+        return Err(vm.type_error("Illegal invocation"));
+    };
+    Ok(match key {
+        "name" => vm.new_string(&motion.name),
+        "elapsedTime" => JsValue::number(motion.elapsed_time),
+        "pseudoElement" => vm.new_string(&motion.pseudo_element),
+        _ => match motion.animation_id.filter(|_| motion.animation.is_nullish()) {
+            Some(anim) => {
+                let kind = if class == "TransitionEvent" { AnimKind::CssTransition } else { AnimKind::CssAnimation };
+                let wrapped = crate::web_anim_js::wrap_animation(vm, h, anim, kind);
+                if let Some(m) = h.live_events.get_mut(&id).unwrap().motion.as_mut() { m.animation = wrapped; }
+                wrapped
+            }
+            None => motion.animation,
+        },
+    })
 }
 
 pub(crate) fn install_window_event_accessor(vm: &mut Vm, win: ObjId) {
@@ -213,13 +259,13 @@ pub(crate) fn install_window_event_accessor(vm: &mut Vm, win: ObjId) {
         win,
         "event",
         Some(|cx, t, _| with_host(cx, |vm, h| {
-            let w = t.as_obj().unwrap_or_else(|| h.frames.root_global_or(vm));
-            Ok(h.events.current_events.get(&w).copied().unwrap_or(JsValue::UNDEFINED))
+            let (_, window) = crate::frame_proxy::require_same_origin_window(vm, h, t)?;
+            Ok(h.events.current_events.get(&window).copied().unwrap_or(JsValue::UNDEFINED))
         })),
         Some(|cx, t, a| {
-            let Some(obj) = t.as_obj() else { return Ok(JsValue::UNDEFINED) };
+            let window = crate::window_attributes::receiver(cx, t, true)?;
             let key = cx.vm.atoms.intern("event");
-            cx.vm.define_value(obj, key, arg(a, 0), PropFlags::DEFAULT);
+            cx.create_data_property_or_throw(window, key, arg(a, 0))?;
             Ok(JsValue::UNDEFINED)
         }),
     );
@@ -228,198 +274,155 @@ pub(crate) fn install_window_event_accessor(vm: &mut Vm, win: ObjId) {
 /// CSSOM View §10 `MouseEvent.prototype.{offsetX, offsetY}`: coordinates relative
 /// to the padding edge of `event.target` while dispatching, else `pageX`/`pageY`.
 fn mouse_offset_coord(cx: &mut JsContext, t: JsValue, is_x: bool) -> JsResult<JsValue> {
-    with_host(cx, |vm, h| {
-        let eid = h.receiver_id(vm, t, HostClass::Event)?;
-        let Some(ev_obj) = t.as_obj() else { return Ok(JsValue::number(0.0)) };
-        let client = crate::js_host::own(vm, ev_obj, if is_x { "clientX" } else { "clientY" })
-            .as_number()
-            .unwrap_or(0.0);
-        let live = &h.live_events[&eid];
-        if live.dispatching {
-            if let Some(n) = h.try_id(vm, live.target, HostClass::Node).map(crate::shadow_js::node_id) {
-                if h.page.dom.element_data(n).is_some() {
-                    h.ensure_layout_for_js();
-                    if let Some(idx) = h.paint_tree.index_of(crate::tree_build::layout_id(n)) {
-                        let pb = h.paint_tree.nodes[idx].padding_box;
-                        let mapped = crate::observers_js::mapped_rect(&h.paint_tree, idx, pb, None);
-                        let edge = f64::from(if is_x { mapped.x } else { mapped.y });
-                        return Ok(JsValue::number(client - edge));
-                    }
+    let (vm, h) = host_parts(cx)?;
+    let eid = h.receiver_id(vm, t, HostClass::Event)?;
+    let Some(ev_obj) = t.as_obj() else { return Ok(JsValue::number(0.0)) };
+    let client = crate::js_host::own(vm, ev_obj, if is_x { "clientX" } else { "clientY" })
+        .as_number()
+        .unwrap_or(0.0);
+    let live = &h.live_events[&eid];
+    if live.dispatching {
+        if let Some(n) = h.try_id(vm, live.target, HostClass::Node).map(crate::shadow_js::node_id) {
+            if h.page.dom.element_data(n).is_some() {
+                h.ensure_layout_for_js();
+                if let Some(idx) = h.paint_tree.index_of(crate::tree_build::layout_id(n)) {
+                    let pb = h.paint_tree.nodes[idx].padding_box;
+                    let mapped = crate::observers_js::mapped_rect(&h.paint_tree, idx, pb);
+                    let edge = f64::from(if is_x { mapped.x } else { mapped.y });
+                    return Ok(JsValue::number(client - edge));
                 }
             }
         }
-        let page = crate::js_host::own(vm, ev_obj, if is_x { "pageX" } else { "pageY" })
-            .as_number()
-            .unwrap_or(0.0);
-        Ok(JsValue::number(if page != 0.0 { page } else { client }))
-    })
+    }
+    Ok(JsValue::number(page_coord(vm, h, ev_obj, is_x)))
+}
+
+/// `pageX`/`pageY`: the value the event was made with by user input, else the client
+/// coordinate plus the current scroll offset (CSSOM View §10).
+fn page_coord(vm: &mut Vm, h: &WebHost, ev_obj: ObjId, is_x: bool) -> f64 {
+    if let Some(page) = crate::js_host::own(vm, ev_obj, if is_x { "pageX" } else { "pageY" }).as_number() {
+        return page;
+    }
+    let client = crate::js_host::own(vm, ev_obj, if is_x { "clientX" } else { "clientY" }).as_number().unwrap_or(0.0);
+    let scroll = h.frames.active_frame.and_then(|f| h.frames.by_iframe.get(&f))
+        .map_or(h.paint_tree.viewport_scroll, |f| f.render.scroll);
+    client + f64::from(if is_x { scroll.x } else { scroll.y })
+}
+
+fn mouse_page_coord(cx: &mut JsContext, t: JsValue, is_x: bool) -> JsResult<JsValue> {
+    let (vm, h) = host_parts(cx)?;
+    h.receiver_id(vm, t, HostClass::Event)?;
+    let Some(ev_obj) = t.as_obj() else { return Ok(JsValue::number(0.0)) };
+    Ok(JsValue::number(page_coord(vm, h, ev_obj, is_x)))
+}
+
+fn event_number(cx: &mut JsContext, a: &[JsValue], index: usize) -> JsResult<JsValue> {
+    let v = arg(a, index);
+    let value = if v.is_undefined() { 0 } else { cx.to_int32(v)? };
+    Ok(JsValue::number(f64::from(value)))
+}
+
+fn set_modifiers(vm: &mut Vm, obj: ObjId, a: &[JsValue], start: usize) {
+    for (i, name) in ["ctrlKey", "altKey", "shiftKey", "metaKey"].into_iter().enumerate() {
+        field(vm, obj, name, JsValue::from_bool(vm.truthy(arg(a, start + i))));
+    }
 }
 
 pub(crate) fn install_extra(vm: &mut Vm, h: &WebHost) {
-    let et = h.protos["EventTarget"];
-    for (prop_name, event_type) in [
-        ("onwebkitanimationstart", "webkitAnimationStart"),
-        ("onwebkitanimationiteration", "webkitAnimationIteration"),
-        ("onwebkitanimationend", "webkitAnimationEnd"),
-        ("onwebkittransitionend", "webkitTransitionEnd"),
-        ("ontoggle", "toggle"),
-    ] {
-        accessor(
-            vm,
-            et,
-            prop_name,
-            Some(match event_type {
-                "webkitAnimationStart" => |cx, t, _| idl(cx, t, "webkitAnimationStart", None),
-                "webkitAnimationIteration" => |cx, t, _| idl(cx, t, "webkitAnimationIteration", None),
-                "webkitAnimationEnd" => |cx, t, _| idl(cx, t, "webkitAnimationEnd", None),
-                "webkitTransitionEnd" => |cx, t, _| idl(cx, t, "webkitTransitionEnd", None),
-                _ => |cx, t, _| idl(cx, t, "toggle", None),
-            }),
-            Some(match event_type {
-                "webkitAnimationStart" => |cx, t, a| idl(cx, t, "webkitAnimationStart", Some(arg(a, 0))),
-                "webkitAnimationIteration" => |cx, t, a| idl(cx, t, "webkitAnimationIteration", Some(arg(a, 0))),
-                "webkitAnimationEnd" => |cx, t, a| idl(cx, t, "webkitAnimationEnd", Some(arg(a, 0))),
-                "webkitTransitionEnd" => |cx, t, a| idl(cx, t, "webkitTransitionEnd", Some(arg(a, 0))),
-                _ => |cx, t, a| idl(cx, t, "toggle", Some(arg(a, 0))),
-            }),
-        );
-    }
+    let et = h.bootstrap_root_proto("EventTarget");
+    event_handlers!(vm, et;
+        "onwebkitanimationstart" => "webkitAnimationStart",
+        "onwebkitanimationiteration" => "webkitAnimationIteration",
+        "onwebkitanimationend" => "webkitAnimationEnd",
+        "onwebkittransitionend" => "webkitTransitionEnd",
+        "ontoggle" => "toggle",
+    );
+    let transition = h.bootstrap_root_proto("TransitionEvent");
+    accessor(vm, transition, "propertyName", Some(|cx, t, _| motion_attr(cx, t, "TransitionEvent", "name")), None);
+    accessor(vm, transition, "elapsedTime", Some(|cx, t, _| motion_attr(cx, t, "TransitionEvent", "elapsedTime")), None);
+    accessor(vm, transition, "pseudoElement", Some(|cx, t, _| motion_attr(cx, t, "TransitionEvent", "pseudoElement")), None);
+    accessor(vm, transition, "animation", Some(|cx, t, _| motion_attr(cx, t, "TransitionEvent", "animation")), None);
+    let animation = h.bootstrap_root_proto("AnimationEvent");
+    accessor(vm, animation, "animationName", Some(|cx, t, _| motion_attr(cx, t, "AnimationEvent", "name")), None);
+    accessor(vm, animation, "elapsedTime", Some(|cx, t, _| motion_attr(cx, t, "AnimationEvent", "elapsedTime")), None);
+    accessor(vm, animation, "pseudoElement", Some(|cx, t, _| motion_attr(cx, t, "AnimationEvent", "pseudoElement")), None);
+    accessor(vm, animation, "animation", Some(|cx, t, _| motion_attr(cx, t, "AnimationEvent", "animation")), None);
+    let close = h.bootstrap_root_proto("CloseEvent");
+    accessor(vm, close, "wasClean", Some(|cx, t, _| close_attr(cx, t, "wasClean")), None);
+    accessor(vm, close, "code", Some(|cx, t, _| close_attr(cx, t, "code")), None);
+    accessor(vm, close, "reason", Some(|cx, t, _| close_attr(cx, t, "reason")), None);
     install_window_event_accessor(vm, vm.global);
-    let mouse = h.protos["MouseEvent"];
+    method(vm, vm.global, "reportError", 1, report_error_call);
+    let mouse = h.bootstrap_root_proto("MouseEvent");
     accessor(vm, mouse, "offsetX", Some(|cx, t, _| mouse_offset_coord(cx, t, true)), None);
     accessor(vm, mouse, "offsetY", Some(|cx, t, _| mouse_offset_coord(cx, t, false)), None);
+    accessor(vm, mouse, "pageX", Some(|cx, t, _| mouse_page_coord(cx, t, true)), None);
+    accessor(vm, mouse, "pageY", Some(|cx, t, _| mouse_page_coord(cx, t, false)), None);
+    // `x`/`y` are `clientX`/`clientY` under another name.
+    accessor(vm, mouse, "x", Some(|cx, t, _| { with_host(cx, |vm, h| h.receiver_id(vm, t, HostClass::Event))?; crate::js_host::prop(cx, t, "clientX") }), None);
+    accessor(vm, mouse, "y", Some(|cx, t, _| { with_host(cx, |vm, h| h.receiver_id(vm, t, HostClass::Event))?; crate::js_host::prop(cx, t, "clientY") }), None);
 
-    let kb = h.protos["KeyboardEvent"];
+    let kb = h.bootstrap_root_proto("KeyboardEvent");
     method(vm, kb, "initKeyboardEvent", 1, |cx, t, a| {
-        if a.is_empty() { return Err(cx.vm.type_error("Missing event type")); }
-        let ty = cx.to_string(a[0])?;
-        let bubbles = cx.vm.truthy(arg(a, 1));
-        let cancelable = cx.vm.truthy(arg(a, 2));
-        let view = if arg(a, 3).is_nullish() { JsValue::NULL } else { arg(a, 3) };
-        let key = if arg(a, 4).is_undefined() { String::new() } else { cx.to_string(arg(a, 4))?.to_string() };
-        let loc = if arg(a, 5).is_undefined() { 0 } else { cx.to_uint32(arg(a, 5))? };
-        let ctrl = cx.vm.truthy(arg(a, 6));
-        let alt = cx.vm.truthy(arg(a, 7));
-        let shift = cx.vm.truthy(arg(a, 8));
-        let meta = cx.vm.truthy(arg(a, 9));
-        with_host(cx, |vm, h| {
-            let id = h.receiver_id(vm, t, HostClass::Event)?;
-            let live = h.live_events.get_mut(&id).unwrap();
-            if !live.dispatching {
-                let composed = live.event.composed;
-                live.event = Event::new(&ty, bubbles, cancelable);
-                live.event.composed = composed;
-                live.initialized = true;
-                live.trusted = false;
-                live.stop_immediate = false;
-                live.target = JsValue::NULL;
-                if let Some(obj) = t.as_obj() {
-                    field(vm, obj, "view", view);
-                    let kv = vm.new_string(&key);
-                    field(vm, obj, "key", kv);
-                    field(vm, obj, "location", JsValue::number(f64::from(loc)));
-                    field(vm, obj, "ctrlKey", JsValue::from_bool(ctrl));
-                    field(vm, obj, "altKey", JsValue::from_bool(alt));
-                    field(vm, obj, "shiftKey", JsValue::from_bool(shift));
-                    field(vm, obj, "metaKey", JsValue::from_bool(meta));
-                }
-            }
-            Ok(JsValue::UNDEFINED)
+        let init = LegacyEventInit::parse(cx, a)?;
+        let key = if arg(a, 4).is_undefined() { None } else { Some(cx.to_string(a[4])?) };
+        let location = if arg(a, 5).is_undefined() { 0 } else { cx.to_uint32(a[5])? };
+        init.apply(cx, t, |vm, obj, _| {
+            field(vm, obj, "view", arg_or_null(a, 3));
+            let key = vm.new_string(key.as_deref().unwrap_or(""));
+            field(vm, obj, "key", key);
+            field(vm, obj, "location", JsValue::number(f64::from(location)));
+            set_modifiers(vm, obj, a, 6);
         })
     });
-    let ui = h.protos["UIEvent"];
+    let ui = h.bootstrap_root_proto("UIEvent");
     method(vm, ui, "initUIEvent", 1, |cx, t, a| {
-        if a.is_empty() { return Err(cx.vm.type_error("Missing event type")); }
-        let ty = cx.to_string(a[0])?;
-        let bubbles = cx.vm.truthy(arg(a, 1));
-        let cancelable = cx.vm.truthy(arg(a, 2));
-        let view = if arg(a, 3).is_nullish() { JsValue::NULL } else { arg(a, 3) };
-        let detail = if arg(a, 4).is_undefined() { 0 } else { cx.to_int32(arg(a, 4))? };
-        with_host(cx, |vm, h| {
-            let id = h.receiver_id(vm, t, HostClass::Event)?;
-            let live = h.live_events.get_mut(&id).unwrap();
-            if !live.dispatching {
-                let composed = live.event.composed;
-                live.event = Event::new(&ty, bubbles, cancelable);
-                live.event.composed = composed;
-                live.initialized = true;
-                live.trusted = false;
-                live.stop_immediate = false;
-                live.target = JsValue::NULL;
-                live.detail = JsValue::number(f64::from(detail));
-                if let Some(obj) = t.as_obj() { field(vm, obj, "view", view); }
-            }
-            Ok(JsValue::UNDEFINED)
+        let init = LegacyEventInit::parse(cx, a)?;
+        let detail = event_number(cx, a, 4)?;
+        init.apply(cx, t, |vm, obj, live| {
+            live.detail = detail;
+            field(vm, obj, "view", arg_or_null(a, 3));
         })
     });
-    let mouse = h.protos["MouseEvent"];
     method(vm, mouse, "initMouseEvent", 1, |cx, t, a| {
-        if a.is_empty() { return Err(cx.vm.type_error("Missing event type")); }
-        let ty = cx.to_string(a[0])?;
-        let bubbles = cx.vm.truthy(arg(a, 1));
-        let cancelable = cx.vm.truthy(arg(a, 2));
-        let view = if arg(a, 3).is_nullish() { JsValue::NULL } else { arg(a, 3) };
-        let detail = if arg(a, 4).is_undefined() { 0 } else { cx.to_int32(arg(a, 4))? };
-        let screen_x = if arg(a, 5).is_undefined() { 0 } else { cx.to_int32(arg(a, 5))? };
-        let screen_y = if arg(a, 6).is_undefined() { 0 } else { cx.to_int32(arg(a, 6))? };
-        let client_x = if arg(a, 7).is_undefined() { 0 } else { cx.to_int32(arg(a, 7))? };
-        let client_y = if arg(a, 8).is_undefined() { 0 } else { cx.to_int32(arg(a, 8))? };
-        let ctrl = cx.vm.truthy(arg(a, 9));
-        let alt = cx.vm.truthy(arg(a, 10));
-        let shift = cx.vm.truthy(arg(a, 11));
-        let meta = cx.vm.truthy(arg(a, 12));
-        let button = if arg(a, 13).is_undefined() { 0 } else { cx.to_int32(arg(a, 13))? };
-        let related = if arg(a, 14).is_nullish() { JsValue::NULL } else { arg(a, 14) };
-        with_host(cx, |vm, h| {
-            let id = h.receiver_id(vm, t, HostClass::Event)?;
-            let live = h.live_events.get_mut(&id).unwrap();
-            if !live.dispatching {
-                let composed = live.event.composed;
-                live.event = Event::new(&ty, bubbles, cancelable);
-                live.event.composed = composed;
-                live.initialized = true;
-                live.trusted = false;
-                live.stop_immediate = false;
-                live.target = JsValue::NULL;
-                live.detail = JsValue::number(f64::from(detail));
-                if let Some(obj) = t.as_obj() {
-                    field(vm, obj, "view", view);
-                    field(vm, obj, "screenX", JsValue::number(f64::from(screen_x)));
-                    field(vm, obj, "screenY", JsValue::number(f64::from(screen_y)));
-                    field(vm, obj, "clientX", JsValue::number(f64::from(client_x)));
-                    field(vm, obj, "clientY", JsValue::number(f64::from(client_y)));
-                    field(vm, obj, "ctrlKey", JsValue::from_bool(ctrl));
-                    field(vm, obj, "altKey", JsValue::from_bool(alt));
-                    field(vm, obj, "shiftKey", JsValue::from_bool(shift));
-                    field(vm, obj, "metaKey", JsValue::from_bool(meta));
-                    field(vm, obj, "button", JsValue::number(f64::from(button)));
-                    field(vm, obj, "relatedTarget", related);
-                }
+        let init = LegacyEventInit::parse(cx, a)?;
+        let detail = event_number(cx, a, 4)?;
+        let mut coords = [JsValue::UNDEFINED; 4];
+        for (i, coord) in coords.iter_mut().enumerate() {
+            *coord = event_number(cx, a, 5 + i)?;
+        }
+        let button = event_number(cx, a, 13)?;
+        init.apply(cx, t, |vm, obj, live| {
+            live.detail = detail;
+            field(vm, obj, "view", arg_or_null(a, 3));
+            for (name, value) in ["screenX", "screenY", "clientX", "clientY"].into_iter().zip(coords) {
+                field(vm, obj, name, value);
             }
-            Ok(JsValue::UNDEFINED)
+            set_modifiers(vm, obj, a, 9);
+            field(vm, obj, "button", button);
+            field(vm, obj, "relatedTarget", arg_or_null(a, 14));
         })
     });
-    let bu = h.protos["BeforeUnloadEvent"];
+    let bu = h.bootstrap_root_proto("BeforeUnloadEvent");
     let rv = vm.new_string("");
     let k = vm.atoms.intern("returnValue");
     vm.define_value(bu, k, rv, PropFlags::DEFAULT);
-    let pe = h.protos["ProgressEvent"];
+    let pe = h.bootstrap_root_proto("ProgressEvent");
     accessor(vm, pe, "lengthComputable", Some(|cx, t, _| progress_field(cx, t, 0)), None);
     accessor(vm, pe, "loaded", Some(|cx, t, _| progress_field(cx, t, 1)), None);
     accessor(vm, pe, "total", Some(|cx, t, _| progress_field(cx, t, 2)), None);
 }
 
 fn progress_field(cx: &mut JsContext, t: JsValue, idx: u8) -> JsResult<JsValue> {
-    with_host(cx, |vm, h| {
-        let id = h.receiver_id(vm, t, HostClass::Event)?;
-        let Some((lc, loaded, total)) = h.live_events.get(&id).and_then(|e| e.progress) else {
-            return Err(vm.type_error("Incompatible ProgressEvent receiver"));
-        };
-        Ok(match idx {
-            0 => JsValue::from_bool(lc),
-            1 => JsValue::number(loaded),
-            _ => JsValue::number(total),
-        })
+    let (vm, h) = host_parts(cx)?;
+    let id = h.receiver_id(vm, t, HostClass::Event)?;
+    let Some((lc, loaded, total)) = h.live_events.get(&id).and_then(|e| e.progress) else {
+        return Err(vm.type_error("Incompatible ProgressEvent receiver"));
+    };
+    Ok(match idx {
+        0 => JsValue::from_bool(lc),
+        1 => JsValue::number(loaded),
+        _ => JsValue::number(total),
     })
 }
 
@@ -429,6 +432,7 @@ pub(crate) fn legacy_event_type(ty: &str) -> Option<&'static str> {
         "animationstart" => Some("webkitAnimationStart"),
         "animationiteration" => Some("webkitAnimationIteration"),
         "animationend" => Some("webkitAnimationEnd"),
+        "wheel" => Some("mousewheel"),
         _ => None,
     }
 }
@@ -443,6 +447,34 @@ pub(crate) fn report_exception_at(cx: &mut JsContext, err: JsValue, filename: &s
     report_exception_on(cx, None, err, filename, lineno, colno)
 }
 
+/// `reportError(e)`: reports `e` as an uncaught exception at the place its stack names.
+fn report_error_call(cx: &mut JsContext, _: JsValue, a: &[JsValue]) -> JsResult<JsValue> {
+    crate::dom_bindings::require_args(cx, a, 1)?;
+    let stack = if a[0].is_object() { crate::js_host::prop(cx, a[0], "stack")? } else { JsValue::UNDEFINED };
+    // A value without a stack is placed where it is reported.
+    let stack = if stack.as_str_id().is_some() { cx.to_string(stack)?.to_string() } else { cx.vm.capture_stack() };
+    // The first frame (`name@file:line:column`, or `at name (file:line)`) places it.
+    // Frames of the engine's own script preludes are not the page's.
+    let frame = stack.lines().map(str::trim).filter(|text| !text.contains("Prelude:")).find_map(|text| {
+        let at_form = text.starts_with("at ");
+        if !at_form && !text.contains('@') { return None; }
+        let (head, last) = text.trim_end_matches(')').rsplit_once(':')?;
+        let last: u32 = last.parse().ok()?;
+        let (file, line, column) = match head.rsplit_once(':') {
+            Some((file, line)) if line.parse::<u32>().is_ok() => (file, line.parse().ok()?, last),
+            _ => (head, last, 1),
+        };
+        let file = match file.split_once('@') {
+            Some((_, file)) if !file.is_empty() && !at_form => file,
+            _ => file.rsplit([' ', '(']).next()?,
+        };
+        Some((file.to_string(), line, column))
+    });
+    let (file, line, column) = frame.unwrap_or_default();
+    report_exception_at(cx, a[0], &file, line, column)?;
+    Ok(JsValue::UNDEFINED)
+}
+
 pub(crate) fn report_exception_on(
     cx: &mut JsContext,
     target_win: Option<ObjId>,
@@ -451,8 +483,37 @@ pub(crate) fn report_exception_on(
     lineno: u32,
     colno: u32,
 ) -> JsResult<()> {
-    let mark = cx.root_mark();
-    cx.root(err);
+    cx.with_temp_roots(|cx| {
+        cx.root(err);
+        with_host(cx, |_, h| { h.events.exceptions_reported += 1; Ok(()) })?;
+        if dispatch_error(cx, target_win, ErrorReport::Exception(err), filename, lineno, colno)? {
+            crate::js_host::report_throw(cx, err)?;
+        }
+        Ok(())
+    })
+}
+
+/// A browser-generated ErrorEvent carries a message and a null error value.
+pub(crate) fn report_error_message(cx: &mut JsContext, message: &str) -> JsResult<()> {
+    if dispatch_error(cx, None, ErrorReport::Message(message), "", 0, 0)? {
+        with_host(cx, |_, h| { h.console(3, message.to_owned()); Ok(()) })?;
+    }
+    Ok(())
+}
+
+enum ErrorReport<'a> {
+    Exception(JsValue),
+    Message(&'a str),
+}
+
+fn dispatch_error(
+    cx: &mut JsContext,
+    target_win: Option<ObjId>,
+    report: ErrorReport<'_>,
+    filename: &str,
+    lineno: u32,
+    colno: u32,
+) -> JsResult<bool> {
     let win_id = with_host(cx, |vm, h| {
         Ok(target_win.unwrap_or_else(|| {
             h.frames.active_frame
@@ -461,14 +522,10 @@ pub(crate) fn report_exception_on(
         }))
     })?;
     let already = with_host(cx, |_, h| Ok(h.events.reporting_error.contains(&win_id)))?;
-    if already {
-        let res = crate::js_host::report_throw(cx, err);
-        cx.root_reset(mark);
-        return res;
-    }
-    let message = match crate::js_host::format_value(cx, err) {
-        Ok(s) => s,
-        Err(_) => "Uncaught exception".into(),
+    if already { return Ok(true); }
+    let (message, err) = match report {
+        ErrorReport::Exception(err) => (crate::js_host::format_value(cx, err).unwrap_or_else(|_| "Uncaught exception".into()), err),
+        ErrorReport::Message(message) => (message.to_owned(), JsValue::NULL),
     };
     let setup = with_host(cx, |vm, h| {
         h.events.reporting_error.insert(win_id);
@@ -485,22 +542,8 @@ pub(crate) fn report_exception_on(
         field(vm, obj, "error", err);
         Ok((JsValue::from_obj(win_id), ev))
     });
-    let res = match setup {
-        Ok((win, ev)) => {
-            let not_canceled = dispatch(cx, win, ev);
-            let _ = with_host(cx, |_, h| { h.events.reporting_error.remove(&win_id); Ok(()) });
-            match not_canceled {
-                Ok(true) => crate::js_host::report_throw(cx, err),
-                Ok(false) => Ok(()),
-                Err(e) => Err(e),
-            }
-        }
-        Err(e) => {
-            let _ = with_host(cx, |_, h| { h.events.reporting_error.remove(&win_id); Ok(()) });
-            Err(e)
-        }
-    };
-    cx.root_reset(mark);
+    let res = setup.and_then(|(win, ev)| dispatch(cx, win, ev));
+    let _ = with_host(cx, |_, h| { h.events.reporting_error.remove(&win_id); Ok(()) });
     res
 }
 
@@ -669,6 +712,36 @@ pub(crate) fn cancel_activation(h: &mut WebHost, plan: ActivationPlan) {
     }
 }
 
+/// A script-clicked link that goes elsewhere: it replaces what its browsing
+/// context was asked before it in this turn. A `javascript:` URL aimed at a frame
+/// runs as soon as the turn ends, ahead of the page's `load`.
+fn plan_link_navigation(h: &mut WebHost, node: NodeId, javascript: bool) {
+    let target = h.page.dom.get_attr(node, "target").unwrap_or("").to_owned();
+    let doc = h.owner_document(node);
+    let dom = &h.page.dom;
+    let url = Url::parse_with_base(dom.get_attr(node, "href").unwrap_or(""), &h.document_base(doc)).ok();
+    // A `javascript:` URL that yields nothing, or a fragment, leaves an earlier submission standing.
+    if url.as_ref().is_some_and(|u| u.scheme() != "javascript" && u.fragment().is_none()) {
+        h.page.pending_form_submits.retain(|s| dom.get_attr(s.form, "target").unwrap_or("") != target);
+    }
+    let frame = h.frames.by_iframe.iter()
+        .filter(|(&id, f)| f.active && !target.is_empty() && f.name == target && h.is_in_active_doc(id))
+        .map(|(&id, _)| id).min_by_key(|id| id.0.get());
+    if let Some(frame) = frame {
+        if let Some(asked) = h.frames.by_iframe.get_mut(&frame) { asked.nav_source = Some(doc); }
+        // The earlier `javascript:` navigation of that frame has not run yet.
+        h.actions.retain(|a| !matches!(a, HostAction::FrameNavigateUrl(f, url) if *f == frame && url.scheme() == "javascript"));
+        let source = h.frames.frame_of_doc(doc);
+        if javascript && source != Some(frame) && crate::frame_proxy::contexts_same_origin_domain(h, source, Some(frame)) {
+            if let Some(url) = url {
+                h.actions.push(HostAction::FrameNavigateUrl(frame, url));
+                return;
+            }
+        }
+    }
+    h.page.pending_link_clicks.push(node);
+}
+
 pub(crate) fn post_activate(cx: &mut JsContext, plan: ActivationPlan) -> JsResult<()> {
     match plan {
         ActivationPlan::Checkbox { node, .. } => {
@@ -687,20 +760,29 @@ pub(crate) fn post_activate(cx: &mut JsContext, plan: ActivationPlan) -> JsResul
         }
         ActivationPlan::Link { node, href } => {
             let trimmed = href.trim();
-            if let Some(code) = trimmed.strip_prefix("javascript:").or_else(|| trimmed.strip_prefix("JAVASCRIPT:")) {
-                let decoded = percent_decode(code);
-                let frame = with_host(cx, |_, h| Ok(h.frames.frame_of_doc(h.owner_document(node))))?;
-                let prev = with_host(cx, |vm, h| Ok(crate::frames::switch_frame(vm, h, frame)))?;
-                let src = cx.vm.new_string(&decoded);
-                let eval = JsValue::from_obj(cx.vm.realm.eval_fn);
-                let res = cx.call(eval, JsValue::UNDEFINED, &[src]);
-                let _ = with_host(cx, |vm, h| { crate::frames::switch_frame(vm, h, prev); Ok(()) });
-                res?;
-            } else if let Some(url) = with_host(cx, |_, h| {
-                let base = h.document_base(h.owner_document(node));
-                Ok(Url::parse_with_base(trimmed, &base).ok())
-            })? {
-                with_host(cx, |_, h| { h.actions.push(HostAction::LocationNavigate { url, replace: false, user_activated: h.has_user_activation() }); Ok(()) })?;
+            // The parsed URL tells a `javascript:` link; one that fails to parse goes nowhere.
+            let parsed = with_host(cx, |_, h| Ok(Url::parse_with_base(trimmed, &h.document_base(h.owner_document(node))).ok()))?;
+            let script = parsed.as_ref().filter(|u| u.scheme() == "javascript");
+            // One aimed elsewhere runs in that browsing context, as any targeted link is followed.
+            let targeted = script.is_some() && with_host(cx, |_, h| Ok(h.page.dom.get_attr(node, "target")
+                .is_some_and(|t| !t.is_empty() && !t.eq_ignore_ascii_case("_self"))))?;
+            if let Some(url) = script.filter(|_| !targeted) {
+                // It runs in a task of the link's own document, as the URL was when clicked.
+                let url = url.clone();
+                with_host(cx, |_, h| {
+                    let action = match h.frames.frame_of_doc(h.owner_document(node)) {
+                        Some(frame) => HostAction::FrameNavigateUrl(frame, url),
+                        None => HostAction::LocationNavigate { url, replace: false, user_activated: false },
+                    };
+                    h.actions.push(action);
+                    Ok(())
+                })?;
+            } else if targeted || with_host(cx, |_, h| Ok(crate::interaction::link_leaves_place(h, node)))? {
+                with_host(cx, |_, h| { plan_link_navigation(h, node, script.is_some()); Ok(()) })?;
+            } else if let Some(url) = parsed {
+                if !crate::web_apis::follow_fragment_link(cx, &url)? {
+                    with_host(cx, |_, h| { h.actions.push(HostAction::LocationNavigate { url, replace: false, user_activated: h.has_user_activation() }); Ok(()) })?;
+                }
             }
         }
         ActivationPlan::Submit { node, form, image_xy } => {
@@ -714,8 +796,10 @@ pub(crate) fn post_activate(cx: &mut JsContext, plan: ActivationPlan) -> JsResul
                 }
                 Ok(ok)
             })?;
-            if ok {
-                let res = crate::platform_js::submit_with_event(cx, form, Some(node));
+            if ok && with_host(cx, |_, h| Ok(crate::interaction::has_control_closed_by_eof(&h.page.dom, form)))? {
+                crate::platform_js::fire_simple(cx, form, "error", false)?;
+            } else if ok {
+                let res = crate::platform_js::submit(cx, form, Some(node), true);
                 if image_xy.is_some() {
                     let _ = with_host(cx, |_, h| { h.attrs.image_submit_coords.remove(&node); Ok(()) });
                 }
@@ -751,46 +835,33 @@ pub(crate) fn post_activate(cx: &mut JsContext, plan: ActivationPlan) -> JsResul
     Ok(())
 }
 
-/// Coerces an inline `onbeforeunload` return value to string while `window.event` is set.
-pub(crate) fn coerce_beforeunload(cx: &mut JsContext, val: JsValue, eid: u64) -> JsResult<()> {
-    if val.is_nullish() { return Ok(()); }
-    let is_bu = with_host(cx, |_, h| Ok(h.live_events.get(&eid).is_some_and(|e| e.event.event_type == "beforeunload")))?;
-    if is_bu {
-        let _ = cx.to_string(val)?;
-    }
-    Ok(())
-}
-
-pub(crate) fn percent_decode(s: &str) -> String {
-    let bytes = s.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'%' && i + 2 < bytes.len() {
-            let hex = |b: u8| match b {
-                b'0'..=b'9' => Some(b - b'0'),
-                b'a'..=b'f' => Some(b - b'a' + 10),
-                b'A'..=b'F' => Some(b - b'A' + 10),
-                _ => None,
-            };
-            if let (Some(h), Some(l)) = (hex(bytes[i + 1]), hex(bytes[i + 2])) {
-                out.push((h << 4) | l);
-                i += 3;
-                continue;
-            }
-        }
-        out.push(bytes[i]);
-        i += 1;
-    }
-    String::from_utf8_lossy(&out).into_owned()
-}
+pub(crate) use makepad_web_net::url::percent_decode;
 
 #[derive(Default)]
 pub(crate) struct EventInit<'a> {
+    pub related_target: Option<NodeId>,
     pub state: Option<Option<&'a str>>,
     pub strings: &'a [(&'a str, &'a str)],
     pub numbers: &'a [(&'a str, f64)],
     pub flags: &'a [(&'a str, bool)],
+    /// The event crosses shadow boundaries.
+    pub composed: bool,
+    /// The attributes of a transition or animation event.
+    pub motion: Option<MotionFields>,
+    /// The pseudo-element of the target that the event is about.
+    pub pseudo: Option<crate::pseudo_element_js::PseudoKind>,
+    /// A snap event's `snapTargetBlock` and `snapTargetInline`.
+    pub snap_targets: Option<[Option<NodeId>; 2]>,
+}
+
+/// What `PageSession::fire_at` dispatches an event at.
+#[derive(Clone, Copy)]
+pub(crate) enum FireTarget {
+    Window,
+    Node(NodeId),
+    /// Any `EventTarget` object the caller keeps alive.
+    #[cfg(feature = "webgl")]
+    Object(JsValue),
 }
 
 impl crate::session::PageSession {
@@ -801,12 +872,10 @@ impl crate::session::PageSession {
         let Some(js) = &mut self.js else { return };
         let (unhandled, handled) = js.take_promise_rejections();
         if unhandled.is_empty() && handled.is_empty() { return; }
-        self.set_fuel(self.config.turn_ops_budget);
-        let result = self.js.as_mut().unwrap().with_context(Some(&mut self.host), |cx| {
-            let mark = cx.root_mark();
+        self.invoke_callback(|cx| {
             for &(p, r) in unhandled.iter().chain(&handled) { cx.root(JsValue::from_obj(p)); cx.root(r); }
             let lists = [("unhandledrejection", unhandled), ("rejectionhandled", handled)];
-            let result = lists.into_iter().try_for_each(|(kind, list)| list.into_iter().try_for_each(|(p, r)| {
+            lists.into_iter().try_for_each(|(kind, list)| list.into_iter().try_for_each(|(p, r)| {
                 let ev = with_host(cx, |vm, h| {
                     let (_, ev) = h.new_event(vm, "PromiseRejectionEvent", LiveEvent::new(kind, false, kind == "unhandledrejection", JsValue::NULL));
                     vm.temp_roots.push(ev);
@@ -818,34 +887,68 @@ impl crate::session::PageSession {
                 let window = JsValue::from_obj(cx.vm.global);
                 if dispatch(cx, window, ev)? && kind == "unhandledrejection" { crate::js_host::report_throw(cx, r)?; }
                 Ok(())
-            }));
-            cx.root_reset(mark);
-            result
+            }))
         });
-        self.record_ops();
-        if let Err(e) = result { self.report_error(e); }
         events.append(&mut self.host.events_out);
     }
 
     pub(crate) fn fire(&mut self, node: Option<NodeId>, kind: &str, class: &str, bubbles: bool, cancelable: bool,
         init: EventInit<'_>, events: &mut crate::session::Events) -> bool {
-        self.set_fuel(self.config.turn_ops_budget);
-        let Some(js) = &mut self.js else { return true };
-        let result = js.with_context(Some(&mut self.host), |cx| {
-            let state = init.state.map(|s| crate::web_apis::parse_state(cx, s)).transpose()?;
-            let (target, event) = with_host(cx, |vm, h| {
-                let target = match node { Some(n) => h.wrap_node(vm, n), None => JsValue::from_obj(vm.global) };
-                let (_, ev) = h.new_event(vm, class, LiveEvent::new(kind, bubbles, cancelable, JsValue::NULL));
-                let obj = ev.as_obj().unwrap();
-                if let Some(state) = state { field(vm, obj, "state", state); }
-                for &(key, s) in init.strings { let v = vm.new_string(s); field(vm, obj, key, v); }
-                for &(key, n) in init.numbers { field(vm, obj, key, JsValue::number(n)); }
-                for &(key, b) in init.flags { field(vm, obj, key, JsValue::from_bool(b)); }
-                Ok((target, ev))
-            })?;
-            dispatch(cx, target, event)
-        });
-        self.record_ops();
+        self.fire_at(node.map_or(FireTarget::Window, FireTarget::Node), kind, class, bubbles, cancelable, init, events)
+    }
+
+    pub(crate) fn fire_at(&mut self, target: FireTarget, kind: &str, class: &str, bubbles: bool, cancelable: bool,
+        init: EventInit<'_>, events: &mut crate::session::Events) -> bool {
+        // Motion events have no default action. Keep the task checkpoint
+        // even when no listener can see the event or its legacy spelling.
+        let silent = init.motion.is_some() && matches!(target, FireTarget::Node(n)
+            if !self.host.events.has_any_listener(&self.host.page.dom, n, kind)
+                && !legacy_event_type(kind).is_some_and(|ty| self.host.events.has_any_listener(&self.host.page.dom, n, ty)));
+        let Some(result) = self.script_entry(|cx| {
+            if silent { return Ok(true); }
+            let owner_frame = match target {
+                FireTarget::Node(n) => with_host(cx, |_, h| {
+                    let doc = h.owner_document(n);
+                    Ok(if doc == h.page.doc { None } else { h.frames.frame_of_doc(doc).map(Some) })
+                })?,
+                _ => None,
+            };
+            crate::frames::with_frame(cx, owner_frame, |cx| {
+                let state = init.state.map(|s| crate::web_apis::arrived_state(cx, cx.vm.global, s)).transpose()?;
+                let (target, event) = with_host(cx, |vm, h| {
+                    let target = match target {
+                        FireTarget::Node(n) => h.wrap_node(vm, n),
+                        FireTarget::Window => JsValue::from_obj(vm.global),
+                        #[cfg(feature = "webgl")]
+                        FireTarget::Object(o) => o,
+                    };
+                    let mut live = LiveEvent::new(kind, bubbles, cancelable, JsValue::NULL);
+                    live.motion = init.motion.map(Box::new);
+                    live.pseudo = init.pseudo;
+                    live.event.composed |= init.composed;
+                    let (_, ev) = h.new_event(vm, class, live);
+                    let obj = ev.as_obj().unwrap();
+                    if let Some(state) = state { field(vm, obj, "state", state); }
+                    if class == "FocusEvent" {
+                        crate::focus_js::describe(vm, h, ev, init.related_target);
+                    } else if let Some(node) = init.related_target {
+                        let related = h.wrap_node(vm, node);
+                        field(vm, obj, "relatedTarget", related);
+                    }
+                    for (key, node) in init.snap_targets.into_iter().flat_map(|t| ["snapTargetBlock", "snapTargetInline"].into_iter().zip(t)) {
+                        let target = node.map_or(JsValue::NULL, |n| h.wrap_node(vm, n));
+                        field(vm, obj, key, target);
+                    }
+                    let violation = class == "SecurityPolicyViolationEvent";
+                    let set = |vm: &mut Vm, key: &str, v: JsValue| if violation { crate::csp::set_event_attribute(vm, h, obj, key, v); } else { field(vm, obj, key, v); };
+                    for &(key, s) in init.strings { let v = vm.new_string(s); set(vm, key, v); }
+                    for &(key, n) in init.numbers { set(vm, key, JsValue::number(n)); }
+                    for &(key, b) in init.flags { field(vm, obj, key, JsValue::from_bool(b)); }
+                    Ok((target, ev))
+                })?;
+                dispatch(cx, target, event)
+            })
+        }) else { return true };
         let allowed = match result { Ok(v) => v, Err(e) => { self.report_error(e); false } };
         self.microtasks(events);
         self.after_turn(events);

@@ -155,6 +155,20 @@ mod tests {
     use crate::line_break::{tailored_class, BreakClass};
 
     #[test]
+    fn east_asian_prefixes_stay_with_the_following_ideograph_in_normal_and_strict_text() {
+        let breaks = |mode, lang| crate::line_break::break_opportunities_for_lang(
+            "文￥字文", Some(mode), WordBreak::Normal, Some(lang),
+        ).collect::<Vec<_>>();
+        for lang in ["ja", "zh-Hans", "und-Jpan"] {
+            assert_eq!(breaks("normal", lang), [3, 9]);
+            assert_eq!(breaks("strict", lang), [3, 9]);
+            assert_eq!(breaks("loose", lang), [3, 6, 9]);
+            assert_eq!(breaks("anywhere", lang), [3, 6, 9]);
+        }
+        assert_eq!(breaks("strict", "en"), [3, 9]);
+    }
+
+    #[test]
     fn line_break_strict_vs_loose_cjk_small_kana_and_prolonged_mark() {
         use LineBreakStrictness as M;
         let nb = WordBreak::Normal;

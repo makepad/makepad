@@ -4,9 +4,19 @@
 use std::fmt;
 use std::num::NonZeroU32;
 
-/// Handle of a node in a [`crate::Dom`] arena. `Option<NodeId>` is 4 bytes.
+/// Compact arena slot. `Option<NodeId>` is 4 bytes. A slot can be reused
+/// after `free_subtree`; retain a [`NodeHandle`] across reclamation.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct NodeId(pub NonZeroU32);
+
+/// One lifetime of a node, including time spent detached from the tree.
+/// Resolve in the originating arena with [`crate::Dom::resolve`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct NodeHandle {
+    pub doc_incarnation: u64,
+    pub id: NodeId,
+    pub gen: u32,
+}
 
 impl NodeId {
     /// Slot index in the arena.
@@ -20,12 +30,27 @@ impl NodeId {
     }
 }
 
+pub const HTML_NAMESPACE: &str = "http://www.w3.org/1999/xhtml";
+pub const SVG_NAMESPACE: &str = "http://www.w3.org/2000/svg";
+pub const MATHML_NAMESPACE: &str = "http://www.w3.org/1998/Math/MathML";
+pub const XLINK_NAMESPACE: &str = "http://www.w3.org/1999/xlink";
+
 /// Element namespace.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Namespace {
     Html,
     Svg,
     MathMl,
+}
+
+impl Namespace {
+    pub fn uri(self) -> &'static str {
+        match self {
+            Self::Html => HTML_NAMESPACE,
+            Self::Svg => SVG_NAMESPACE,
+            Self::MathMl => MATHML_NAMESPACE,
+        }
+    }
 }
 
 /// Whether script outside a shadow tree sees into it.
@@ -81,6 +106,17 @@ pub enum AttrNamespace {
     XLink,
     Xml,
     Xmlns,
+}
+
+impl AttrNamespace {
+    pub fn uri(self) -> Option<&'static str> {
+        match self {
+            Self::None => None,
+            Self::XLink => Some(XLINK_NAMESPACE),
+            Self::Xml => Some(crate::XML_NAMESPACE),
+            Self::Xmlns => Some(crate::XMLNS_NAMESPACE),
+        }
+    }
 }
 
 /// One attribute. `name` is the qualified name (`viewBox`, `xlink:href`).
@@ -188,10 +224,15 @@ pub struct ElementData {
     pub parser_inserted: bool,
     /// A `script` element that has started or must never run.
     pub already_started: bool,
+    /// A `textarea` or `select` the document's end closed: it may have taken in markup that
+    /// was never meant as its value, so its form is not submitted (dangling markup).
+    pub closed_by_eof: bool,
     /// The shadow root attached to this element.
     pub shadow_root: Option<NodeId>,
     /// A custom element whose definition has run (`:defined`).
     pub custom_defined: bool,
+    /// A custom element that takes part in forms as a control (`formAssociated`).
+    pub form_associated: bool,
 }
 
 impl ElementData {
@@ -318,7 +359,7 @@ impl Node {
 
     /// True for a `DocumentFragment` or `ShadowRoot` (which inherits from
     /// `DocumentFragment` in WHATWG DOM §4.8).
-    pub(crate) fn is_fragment_like(&self) -> bool {
+    pub fn is_fragment_like(&self) -> bool {
         matches!(self.data, NodeData::Fragment { .. } | NodeData::ShadowRoot { .. })
     }
 

@@ -1,127 +1,90 @@
 #![forbid(unsafe_code)]
 //! `NamedNodeMap` (`element.attributes`) and `Node` namespace lookups (WHATWG DOM §4.4).
 use super::*;
+use crate::collections_js::{canonical_index, readonly_descriptor};
+use crate::js_host::WrapperKind;
 
-fn named_map_supported_names(h: &WebHost, el: NodeId) -> Vec<String> {
-    let html_in_html = h.is_html_element_in_html_doc(el);
-    let mut names = Vec::new();
-    for (_, _, _, qname, _) in h.attrs.snapshot(&h.page.dom, el) {
-        if html_in_html && qname.bytes().any(|b| b.is_ascii_uppercase()) { continue; }
-        if !names.contains(&qname) { names.push(qname); }
-    }
-    names
+fn supported_name(h: &WebHost, el: NodeId, key: &str) -> bool {
+    if key.bytes().any(|b| b.is_ascii_uppercase()) && h.is_html_element_in_html_doc(el) { return false; }
+    h.attrs.iter(&h.page.dom, el).any(|a| a.named(key))
 }
 
 fn named_map_indexed(vm: &mut Vm, h: &mut WebHost, el: NodeId, i: usize) -> JsResult<Option<JsValue>> {
-    let snap = h.attrs.snapshot(&h.page.dom, el);
-    let Some((ns, prefix, local, _, _)) = snap.into_iter().nth(i) else { return Ok(None); };
+    let Some(a) = h.attrs.iter(&h.page.dom, el).nth(i) else { return Ok(None) };
     let doc = h.owner_document(el);
-    h.attr_node_ns(vm, doc, Some(el), ns, prefix, local).map(Some)
+    h.attr_node_ns(vm, doc, Some(el), a.ns.map(str::to_owned), a.prefix.map(str::to_owned), a.local.to_owned()).map(Some)
 }
 
-fn parse_array_index(name: &str) -> Option<usize> {
-    let i = name.parse::<usize>().ok()?;
-    (name == i.to_string()).then_some(i)
+/// Ordinary properties take precedence over names. An indexed get may fall through
+/// when out of range, but a descriptor for that index is always absent.
+fn map_property(cx: &mut JsContext, target: JsValue, key: JsValue, descriptor: bool) -> JsResult<Option<JsValue>> {
+    if key.is_symbol() { return Ok(None); }
+    let name = cx.to_string(key)?;
+    if let Some(i) = canonical_index(&name) {
+        let value = with_host(cx, |vm, h| {
+            let el = map_element(vm, h, target)?;
+            named_map_indexed(vm, h, el, i)
+        })?;
+        if descriptor {
+            return Ok(Some(value.map_or(JsValue::UNDEFINED, |v| readonly_descriptor(cx.vm, v, true))));
+        }
+        if value.is_some() { return Ok(value); }
+    }
+    let atom = cx.to_property_key(key)?;
+    if cx.mop_has(target.as_obj().unwrap(), atom)? { return Ok(None); }
+    let (vm, h) = host_parts(cx)?;
+    let el = map_element(vm, h, target)?;
+    if supported_name(h, el, &name) {
+        let value = get_attr_node_qualified(vm, h, el, &name)?;
+        if !value.is_null() {
+            return Ok(Some(if descriptor { readonly_descriptor(vm, value, false) } else { value }));
+        }
+    }
+    Ok(Some(JsValue::UNDEFINED))
 }
 
 pub(crate) fn build_named_node_map_handler(vm: &mut Vm) -> makepad_js::ObjId {
     let handler = vm.new_object();
     method(vm, handler, "get", 3, |cx, _, a| {
-        let target = a[0].as_obj().unwrap();
-        if !a[1].is_symbol() {
-            let name = cx.to_string(a[1])?.to_string();
-            if let Some(i) = parse_array_index(&name) {
-                if let Some(v) = with_host(cx, |vm, h| {
-                    let el = h.node(vm, a[0], HostClass::NamedNodeMap)?;
-                    named_map_indexed(vm, h, el, i)
-                })? {
-                    return Ok(v);
-                }
-            }
-            let key = cx.to_property_key(a[1])?;
-            if cx.mop_has(target, key)? {
-                return cx.get_prop(target, key, a[2]);
-            }
-            return with_host(cx, |vm, h| {
-                let el = h.node(vm, a[0], HostClass::NamedNodeMap)?;
-                if named_map_supported_names(h, el).iter().any(|s| s == &name) {
-                    let v = get_attr_node_qualified(vm, h, el, &name)?;
-                    return Ok(if v.is_null() { JsValue::UNDEFINED } else { v });
-                }
-                Ok(JsValue::UNDEFINED)
-            });
-        }
+        if let Some(value) = map_property(cx, a[0], a[1], false)? { return Ok(value); }
         let key = cx.to_property_key(a[1])?;
-        cx.get_prop(target, key, a[2])
+        cx.get_prop(a[0].as_obj().unwrap(), key, a[2])
     });
     method(vm, handler, "has", 2, |cx, _, a| {
-        let target = a[0].as_obj().unwrap();
         let key = cx.to_property_key(a[1])?;
-        if cx.mop_has(target, key)? { return Ok(JsValue::TRUE); }
-        if !a[1].is_symbol() {
-            let name = cx.to_string(a[1])?.to_string();
-            return with_host(cx, |vm, h| {
-                let el = h.node(vm, a[0], HostClass::NamedNodeMap)?;
-                if let Some(i) = parse_array_index(&name) {
-                    if i < h.attrs.snapshot(&h.page.dom, el).len() { return Ok(JsValue::TRUE); }
-                }
-                Ok(JsValue::from_bool(named_map_supported_names(h, el).iter().any(|s| s == &name)))
-            });
-        }
-        Ok(JsValue::FALSE)
+        if cx.mop_has(a[0].as_obj().unwrap(), key)? { return Ok(JsValue::TRUE); }
+        if a[1].is_symbol() { return Ok(JsValue::FALSE); }
+        let name = cx.to_string(a[1])?;
+        let (vm, h) = host_parts(cx)?;
+        let el = map_element(vm, h, a[0])?;
+        let indexed = canonical_index(&name).is_some_and(|i| i < h.attrs.iter(&h.page.dom, el).len());
+        Ok(JsValue::from_bool(indexed || supported_name(h, el, &name)))
     });
     method(vm, handler, "getOwnPropertyDescriptor", 2, |cx, _, a| {
-        let target = a[0].as_obj().unwrap();
-        if !a[1].is_symbol() {
-            let name = cx.to_string(a[1])?.to_string();
-            if let Some(i) = parse_array_index(&name) {
-                return with_host(cx, |vm, h| {
-                    let el = h.node(vm, a[0], HostClass::NamedNodeMap)?;
-                    let Some(val) = named_map_indexed(vm, h, el, i)? else { return Ok(JsValue::UNDEFINED); };
-                    let desc = vm.new_object();
-                    field(vm, desc, "value", val);
-                    field(vm, desc, "enumerable", JsValue::TRUE);
-                    field(vm, desc, "configurable", JsValue::TRUE);
-                    field(vm, desc, "writable", JsValue::FALSE);
-                    Ok(JsValue::from_obj(desc))
-                });
-            }
-            let key = cx.to_property_key(a[1])?;
-            if !cx.mop_has(target, key)? {
-                return with_host(cx, |vm, h| {
-                    let el = h.node(vm, a[0], HostClass::NamedNodeMap)?;
-                    if named_map_supported_names(h, el).iter().any(|s| s == &name) {
-                        let val = get_attr_node_qualified(vm, h, el, &name)?;
-                        if !val.is_null() {
-                            let desc = vm.new_object();
-                            field(vm, desc, "value", val);
-                            field(vm, desc, "enumerable", JsValue::FALSE);
-                            field(vm, desc, "configurable", JsValue::TRUE);
-                            field(vm, desc, "writable", JsValue::FALSE);
-                            return Ok(JsValue::from_obj(desc));
-                        }
-                    }
-                    Ok(JsValue::UNDEFINED)
-                });
-            }
-        }
-        Ok(JsValue::UNDEFINED)
+        if let Some(desc) = map_property(cx, a[0], a[1], true)? { return Ok(desc); }
+        crate::html_interfaces::reflect(cx, "getOwnPropertyDescriptor", a)
     });
     method(vm, handler, "ownKeys", 1, |cx, _, a| {
         let target = a[0].as_obj().unwrap();
         let (len, names) = with_host(cx, |vm, h| {
-            let el = h.node(vm, a[0], HostClass::NamedNodeMap)?;
-            Ok((h.attrs.snapshot(&h.page.dom, el).len(), named_map_supported_names(h, el)))
+            let el = map_element(vm, h, a[0])?;
+            let html = h.is_html_element_in_html_doc(el);
+            let attrs = h.attrs.iter(&h.page.dom, el);
+            let len = attrs.len();
+            let mut seen = HashSet::new();
+            let names = attrs.map(|a| a.qualified_name())
+                .filter(|s| !html || !s.bytes().any(|b| b.is_ascii_uppercase()))
+                .filter(|s| canonical_index(s).is_none())
+                .map(|s| vm.atoms.intern(&s)).filter(|&key| seen.insert(key)).collect::<Vec<_>>();
+            Ok((len, names))
         })?;
         let mut keys = Vec::with_capacity(len + names.len());
         for i in 0..len { keys.push(cx.vm.new_string(&i.to_string())); }
-        for name in names {
-            if parse_array_index(&name).is_some() { continue; }
-            let atom = cx.vm.atoms.intern(&name);
-            if !cx.mop_has(target, atom)? {
-                keys.push(cx.vm.new_string(&name));
-            }
+        for atom in names {
+            if !cx.mop_has(target, atom)? { keys.push(cx.vm.atom_to_value(atom)); }
         }
+        // The object's own properties follow the supported ones.
+        keys.extend(cx.mop_own_keys(target)?.into_iter().map(|atom| cx.vm.atom_to_value(atom)));
         Ok(JsValue::from_obj(cx.vm.new_array(keys)))
     });
     handler
@@ -129,49 +92,48 @@ pub(crate) fn build_named_node_map_handler(vm: &mut Vm) -> makepad_js::ObjId {
 
 /// Returns the live `NamedNodeMap` Proxy for `element.attributes`.
 pub(crate) fn build_named_node_map(vm: &mut Vm, h: &mut WebHost, el: NodeId) -> JsResult<JsValue> {
-    if let Some(&obj) = h.namednodemap_to_obj.get(&el) {
+    if let Some(obj) = h.wrapper(el, WrapperKind::Attributes) {
         return Ok(JsValue::from_obj(obj));
     }
     let target = h.alloc(vm, HostClass::NamedNodeMap, u64::from(el.0.get()), vec![]);
     vm.temp_roots.push(target);
-    let handler = h.intrinsics.unwrap().namednodemap_handler;
+    let handler = h.realm_intrinsics(vm).namednodemap_handler;
     let proxy = vm.alloc_proxy(target.as_obj(), Some(handler), false, false);
     vm.temp_roots.pop();
-    h.namednodemap_to_obj.insert(el, proxy);
+    h.cache_wrapper(el, WrapperKind::Attributes, proxy);
     Ok(JsValue::from_obj(proxy))
 }
 
 pub(crate) fn install_named_node_map(vm: &mut Vm, h: &WebHost) {
-    let p = h.protos["NamedNodeMap"];
+    let p = h.bootstrap_root_proto("NamedNodeMap");
     accessor(vm, p, "length", Some(|cx, t, _| with_host(cx, |vm, h| {
         let el = map_element(vm, h, t)?;
-        Ok(JsValue::number(h.attrs.snapshot(&h.page.dom, el).len() as f64))
+        Ok(JsValue::number(h.attrs.iter(&h.page.dom, el).len() as f64))
     })), None);
     vm.define_value(p, Atom::SYM_ITERATOR, JsValue::from_obj(vm.realm.array_values), PropFlags::HIDDEN);
     method(vm, p, "item", 1, |cx, t, a| {
         let i = cx.to_uint32(arg(a, 0))? as usize;
-        with_host(cx, |vm, h| {
-            let el = map_element(vm, h, t)?;
-            Ok(named_map_indexed(vm, h, el, i)?.unwrap_or(JsValue::NULL))
-        })
+        let (vm, h) = host_parts(cx)?;
+        let el = map_element(vm, h, t)?;
+        Ok(named_map_indexed(vm, h, el, i)?.unwrap_or(JsValue::NULL))
     });
     method(vm, p, "getNamedItem", 1, |cx, t, a| {
         let key = cx.to_string(arg(a, 0))?.to_string();
-        with_host(cx, |vm, h| {
-            let el = map_element(vm, h, t)?;
-            get_attr_node_qualified(vm, h, el, &key)
-        })
+        let (vm, h) = host_parts(cx)?;
+        let el = map_element(vm, h, t)?;
+        get_attr_node_qualified(vm, h, el, &key)
     });
     method(vm, p, "getNamedItemNS", 2, |cx, t, a| {
         let ns = opt_ns(cx, arg(a, 0))?;
         let local = cx.to_string(arg(a, 1))?.to_string();
-        with_host(cx, |vm, h| {
-            let el = map_element(vm, h, t)?;
-            get_attr_node_ns(vm, h, el, ns.as_deref(), &local)
-        })
+        let (vm, h) = host_parts(cx)?;
+        let el = map_element(vm, h, t)?;
+        get_attr_node_ns(vm, h, el, ns.as_deref(), &local)
     });
     for name in ["setNamedItem", "setNamedItemNS"] {
         method(vm, p, name, 1, |cx, t, a| {
+            let el = with_host(cx, |vm, h| { let el = map_element(vm, h, t)?; Ok(h.wrap_node(vm, el)) })?;
+            crate::attributes::verify_attr_node(cx, el, arg(a, 0))?;
             let v = with_host(cx, |vm, h| {
                 let el = map_element(vm, h, t)?;
                 let attr_n = h.node(vm, arg(a, 0), HostClass::Node)?;
@@ -209,67 +171,50 @@ fn map_element(vm: &mut Vm, h: &WebHost, t: JsValue) -> JsResult<NodeId> {
     h.node(vm, t, HostClass::NamedNodeMap)
 }
 
-/// WHATWG DOM §4.4 "locate a namespace".
-pub(super) fn locate_namespace(h: &WebHost, n: NodeId, prefix: Option<&str>) -> Option<String> {
-    if h.attrs.nodes.contains_key(&n) {
-        let el = h.attrs.nodes[&n].element?;
-        return locate_namespace(h, el, prefix);
-    }
+/// The context element for DOM namespace lookup and its element ancestors.
+fn namespace_context(h: &WebHost, node: NodeId) -> impl Iterator<Item = NodeId> + '_ {
     let dom = &h.page.dom;
-    let node = dom.node(n)?;
-    match &node.data {
-        NodeData::Element(e) => {
-            if prefix == Some("xml") { return Some(XML.into()); }
-            if prefix == Some("xmlns") { return Some(XMLNS.into()); }
-            let (uri, el_prefix) = h.element_namespace(n, e.ns);
-            if !uri.is_empty() && el_prefix == prefix {
-                return Some(uri.to_owned());
-            }
-            for (a_ns, a_prefix, a_local, _, a_val) in h.attrs.snapshot(dom, n) {
-                if a_ns.as_deref() == Some(XMLNS) {
-                    if a_prefix.as_deref() == Some("xmlns") && Some(a_local.as_str()) == prefix {
-                        return (!a_val.is_empty()).then_some(a_val);
-                    }
-                    if prefix.is_none() && a_prefix.is_none() && a_local == "xmlns" {
-                        return (!a_val.is_empty()).then_some(a_val);
-                    }
-                }
-            }
-            dom.parent(n).filter(|p| dom.element_data(*p).is_some()).and_then(|p| locate_namespace(h, p, prefix))
+    let first = if let Some(attr) = h.attrs.nodes.get(&node) {
+        attr.element
+    } else {
+        match dom.node(node).map(|n| &n.data) {
+            Some(NodeData::Element(_)) => Some(node),
+            Some(NodeData::Document { .. }) => dom.document_element(node),
+            Some(NodeData::Text(_) | NodeData::Comment(_)) => dom.parent(node),
+            _ => None,
         }
-        NodeData::Document { .. } => dom.document_element(n).and_then(|el| locate_namespace(h, el, prefix)),
-        NodeData::Doctype(_) | NodeData::Fragment { .. } | NodeData::ShadowRoot { .. } => None,
-        NodeData::Text(_) | NodeData::Comment(_) => {
-            dom.parent(n).filter(|p| dom.element_data(*p).is_some()).and_then(|p| locate_namespace(h, p, prefix))
+    };
+    std::iter::successors(first, |&n| dom.parent(n)).take_while(|&n| dom.element_data(n).is_some())
+}
+
+/// WHATWG DOM §4.4 "locate a namespace".
+pub(super) fn locate_namespace<'a>(h: &'a WebHost, node: NodeId, prefix: Option<&str>) -> Option<&'a str> {
+    let dom = &h.page.dom;
+    for n in namespace_context(h, node) {
+        if prefix == Some("xml") { return Some(XML); }
+        if prefix == Some("xmlns") { return Some(XMLNS); }
+        let (uri, el_prefix) = h.element_namespace(n, dom.element_data(n)?.ns);
+        if !uri.is_empty() && el_prefix == prefix { return Some(uri); }
+        for a in h.attrs.iter(dom, n).filter(|a| a.ns == Some(XMLNS)) {
+            let declares = a.prefix == Some("xmlns") && Some(a.local) == prefix;
+            let default = prefix.is_none() && a.prefix.is_none() && a.local == "xmlns";
+            if declares || default { return (!a.value.is_empty()).then_some(a.value); }
         }
     }
+    None
 }
 
 /// WHATWG DOM §4.4 "locate a namespace prefix".
-pub(super) fn locate_prefix(h: &WebHost, n: NodeId, ns: &str) -> Option<String> {
-    if h.attrs.nodes.contains_key(&n) {
-        let el = h.attrs.nodes[&n].element?;
-        return locate_prefix(h, el, ns);
-    }
+pub(super) fn locate_prefix<'a>(h: &'a WebHost, node: NodeId, ns: &str) -> Option<&'a str> {
     let dom = &h.page.dom;
-    let node = dom.node(n)?;
-    match &node.data {
-        NodeData::Element(e) => {
-            let (uri, el_prefix) = h.element_namespace(n, e.ns);
-            if uri == ns {
-                if let Some(p) = el_prefix { return Some(p.to_owned()); }
+    for n in namespace_context(h, node) {
+        let (uri, prefix) = h.element_namespace(n, dom.element_data(n)?.ns);
+        if uri == ns && prefix.is_some() { return prefix; }
+        for a in h.attrs.iter(dom, n) {
+            if a.ns == Some(XMLNS) && a.prefix == Some("xmlns") && a.value == ns {
+                return Some(a.local);
             }
-            for (a_ns, a_prefix, a_local, _, a_val) in h.attrs.snapshot(dom, n) {
-                if a_ns.as_deref() == Some(XMLNS) && a_prefix.as_deref() == Some("xmlns") && a_val == ns {
-                    return Some(a_local);
-                }
-            }
-            dom.parent(n).filter(|p| dom.element_data(*p).is_some()).and_then(|p| locate_prefix(h, p, ns))
-        }
-        NodeData::Document { .. } => dom.document_element(n).and_then(|el| locate_prefix(h, el, ns)),
-        NodeData::Doctype(_) | NodeData::Fragment { .. } | NodeData::ShadowRoot { .. } => None,
-        NodeData::Text(_) | NodeData::Comment(_) => {
-            dom.parent(n).filter(|p| dom.element_data(*p).is_some()).and_then(|p| locate_prefix(h, p, ns))
         }
     }
+    None
 }

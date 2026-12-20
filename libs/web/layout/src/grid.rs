@@ -60,7 +60,7 @@ impl<'a> Grid<'a> {
         let sizes = |axis: usize| self.tracks[axis].iter().map(|t| t.base).collect::<Vec<_>>();
         let all = (sizes(0), sizes(1));
         let [cols, rows] = self.explicit.clone();
-        inner.grid_tracks = Some((all.0[cols.clone()].to_vec(), all.1[rows.clone()].to_vec()));
+        inner.grid_tracks = Some(Box::new((all.0[cols.clone()].to_vec(), all.1[rows.clone()].to_vec())));
         (all, (cols, rows))
     }
 
@@ -76,8 +76,8 @@ impl<'a> Grid<'a> {
         let shared = subgrid::current(b);
         let available = [width, height];
         let mut gaps = [
-            s.column_gap.resolve(width.unwrap_or(0.0)).max(0.0),
-            s.row_gap.resolve(height.unwrap_or(0.0)).max(0.0),
+            s.limits.column_gap.resolve(width.unwrap_or(0.0)).max(0.0),
+            s.limits.row_gap.resolve(height.unwrap_or(0.0)).max(0.0),
         ];
         let col_rnames = s.ext.as_ref().and_then(|e| e.grid_col_repeat_names.as_deref());
         let row_rnames = s.ext.as_ref().and_then(|e| e.grid_row_repeat_names.as_deref());
@@ -95,15 +95,15 @@ impl<'a> Grid<'a> {
             };
             expand_bounded(entries, available[i], min, max, gaps[i], names, intrinsic)
         };
-        let (cols, mut col_names) = expand(0, &s.grid_template_columns, w_bounds, col_rnames);
-        let (rows, mut row_names) = expand(1, &s.grid_template_rows, h_bounds, row_rnames);
+        let (cols, mut col_names) = expand(0, &s.grid.grid_template_columns, w_bounds, col_rnames);
+        let (rows, mut row_names) = expand(1, &s.grid.grid_template_rows, h_bounds, row_rnames);
         let template_len = [cols.len(), rows.len()];
         let mut tracks = [cols, rows];
-        let auto = [&s.grid_auto_columns, &s.grid_auto_rows];
+        let auto = [&s.grid.grid_auto_columns, &s.grid.grid_auto_rows];
         // `grid-template-areas` sizes the explicit grid and names the lines of its areas.
         let explicit_names = [col_names.len(), row_names.len()];
         let mut areas = std::array::from_fn(|i| shared[i].as_ref().map_or_else(Vec::new, |a| a.areas.clone()));
-        for a in &s.grid_template_areas {
+        for a in &s.grid.grid_template_areas {
             for (i, start, end) in [(0, a.col_start, a.col_end), (1, a.row_start, a.row_end)] {
                 let have = tracks[i].len();
                 let target = end.min(if shared[i].is_some() { have } else { MAX_GRID_LINE as usize });
@@ -138,9 +138,10 @@ impl<'a> Grid<'a> {
                 Item {
                     node,
                     inline_baseline: crate::grid_place::inline_baseline_mode(cs, s),
+                    content_baseline: baseline::content_mode(node, s, vertical),
                     request: [
-                        request(&cs.grid_column_start, &cs.grid_column_end, tracks[0].len(), &col_names),
-                        request(&cs.grid_row_start, &cs.grid_row_end, tracks[1].len(), &row_names),
+                        request(&cs.grid.grid_column_start, &cs.grid.grid_column_end, tracks[0].len(), &col_names),
+                        request(&cs.grid.grid_row_start, &cs.grid.grid_row_end, tracks[1].len(), &row_names),
                     ],
                     area: [0..0, 0..0],
                 }
@@ -151,7 +152,7 @@ impl<'a> Grid<'a> {
                 for it in &mut items { subgrid::clamp_request(&mut it.request[i], a.tracks.len()); }
             }
         }
-        items.sort_by_key(|it| it.node.style.box_style.order);
+        items.sort_by_key(|it| it.node.style.box_style.pos.order);
         let mut explicit = [0..0, 0..0];
         for i in 0..2 {
             let first = items.iter().filter_map(|it| it.request[i].start).min().unwrap_or(0).min(0);
@@ -173,7 +174,7 @@ impl<'a> Grid<'a> {
         let mut extent = if let Some(axis) = lane_axis {
             lanes::initial_areas(&mut items, axis, counts)
         } else {
-            place(&mut items, counts, s.grid_auto_flow)
+            place(&mut items, counts, s.grid.grid_auto_flow)
         };
         for i in 0..2 {
             if let Some(a) = &shared[i] {
@@ -230,25 +231,29 @@ pub(crate) fn non_stretch_replaced(node: &BoxNode<'_>) -> bool {
 
 /// Returns `Some(false)` for `first baseline`, `Some(true)` for `last baseline`,
 /// or `None` when the item does not participate in row baseline alignment.
+/// `content` is the `align-content` baseline of an item with horizontal lines.
 fn row_baseline_mode(
     node: &BoxNode<'_>,
+    content: Option<bool>,
     rows: &[Track],
     container: &makepad_web_css::BoxStyle,
     e: &crate::sizing::BoxEdges,
 ) -> Option<bool> {
     let s = &node.style.box_style;
-    let is_last = match crate::align_util::resolve_align_self(s, container).kw {
-        crate::align_util::SelfKw::FirstBaseline => false,
-        crate::align_util::SelfKw::LastBaseline => true,
-        _ => return None,
+    let own = match crate::align_util::resolve_align_self(s, container).kw {
+        crate::align_util::SelfKw::FirstBaseline => Some(false),
+        crate::align_util::SelfKw::LastBaseline => Some(true),
+        _ => None,
     };
+    let is_last = own.or(content)?;
     if e.auto[0] || e.auto[2] {
         return None;
     }
-    let pct_h = s.height.has_percent() || s.min_height.has_percent() || s.max_height.has_percent();
+    let pct_h = s.height.has_percent() || s.limits.min_height.has_percent() || s.limits.max_height.has_percent();
     // The first line of horizontal text has a natural baseline independent
-    // of the box's percentage block size. A synthesized under-edge does not.
-    let independent_first = pct_h && !is_last && !node.style.inherited.writing_space().inline_is_y()
+    // of the box's percentage block size. A synthesized under-edge does not,
+    // and a content shim would change the box being measured.
+    let independent_first = own.is_some() && pct_h && !is_last && !node.style.inherited.writing_space().inline_is_y()
         && node.inline_content && node.inline.iter().any(|item|
             matches!(item, crate::box_tree::InlineItem::Text { text, .. } if !text.trim().is_empty()));
     if pct_h && !independent_first
@@ -279,8 +284,8 @@ fn columns(
 pub(crate) fn intrinsic_grid<'a>(ctx: &mut Ctx, b: &'a BoxNode<'a>) -> (f32, f32) {
     let bs = &b.style.box_style;
     let e = box_edges(&b.style, 0.0);
-    let (min_h, max_h) = min_max(&bs.min_height, &bs.max_height, None, e.pb_height(), bs.box_sizing);
-    let own_h = content_size(&bs.height, None, e.pb_height(), bs.box_sizing).map(|h| clamp(h, min_h, max_h));
+    let (min_h, max_h) = min_max(&bs.limits.min_height, &bs.limits.max_height, None, e.pb_height(), bs.limits.box_sizing);
+    let own_h = content_size(&bs.height, None, e.pb_height(), bs.limits.box_sizing).map(|h| clamp(h, min_h, max_h));
     intrinsic_grid_with_cb(ctx, b, own_h, None)
 }
 
@@ -292,8 +297,8 @@ pub(crate) fn intrinsic_grid_with_cb<'a>(
 ) -> (f32, f32) {
     let bs = &b.style.box_style;
     let e = box_edges(&b.style, 0.0);
-    let w_bounds = min_max(&bs.min_width, &bs.max_width, None, e.pb_width(), bs.box_sizing);
-    let h_bounds = min_max(&bs.min_height, &bs.max_height, cb_h, e.pb_height(), bs.box_sizing);
+    let w_bounds = min_max(&bs.limits.min_width, &bs.limits.max_width, None, e.pb_width(), bs.limits.box_sizing);
+    let h_bounds = min_max(&bs.limits.min_height, &bs.limits.max_height, cb_h, e.pb_height(), bs.limits.box_sizing);
     intrinsic_grid_with_bounds(ctx, b, own_h, w_bounds, h_bounds)
 }
 
@@ -322,11 +327,14 @@ fn intrinsic_grid_uncached<'a>(
     if let Some(width) = crate::sizing::contained_width(b) {
         return (width, width);
     }
+    if crate::sizing::contained_by_tracks(b)[0] {
+        return intrinsic_grid_uncached(ctx, &without_items(b), own_h, w_bounds, h_bounds);
+    }
     let (mut min_w, mut max_w) = w_bounds;
     let (min_h, max_h) = h_bounds;
     // Transfer block-axis bounds through `aspect-ratio` so auto-repeat counts see them.
     if bs.width.is_auto() {
-        if let Some(r) = bs.aspect_ratio.effective(None) {
+        if let Some(r) = bs.limits.aspect_ratio.effective(None) {
             let rbox = ratio_box(bs);
             if let Some(h) = own_h {
                 let tw = ratio_w(h, r, e.pb_width(), e.pb_height(), rbox);
@@ -352,7 +360,7 @@ fn intrinsic_grid_uncached<'a>(
     if g.lane_axis == Some(1) {
         return lane_layout::intrinsic_stacking_widths(ctx, b, &mut g, own_h, h_bounds);
     }
-    let mut values = subgrid::column_values(ctx, &g, bs.justify_items, bs.align_items, own_h, bs.align_content, None);
+    let mut values = subgrid::column_values(ctx, &g, bs.grid.justify_items, bs.align_items, own_h, bs.align_content, None);
     let needs_rows = g.lane_axis.is_none() && g.shared[0].is_none() && g.tracks[1].iter().any(|t| !crate::grid_size::fixed_breadth(t))
         && g.items.iter().any(|it| it.node.style.inherited.writing_space().inline_is_y());
     if !needs_rows { return intrinsic_column_sizes(&mut g.tracks[0], g.gaps[0], &mut values); }
@@ -368,7 +376,7 @@ fn intrinsic_grid_uncached<'a>(
         size_intrinsic(&mut tracks, g.gaps[0], &mut first, if maximum { 2 } else { 1 });
         let x = positions(&mut tracks, g.gaps[0], Some(width), 0.0, f32::INFINITY, Align::Start, false, &first);
         let y = layout_rows(ctx, bs, &mut g, &x, own_h, min_h, max_h, ac, safe, true).0;
-        let mut resolved = subgrid::column_values(ctx, &g, bs.justify_items, bs.align_items, own_h, bs.align_content, Some(&y));
+        let mut resolved = subgrid::column_values(ctx, &g, bs.grid.justify_items, bs.align_items, own_h, bs.align_content, Some(&y));
         if contributions_changed(&values, &resolved) { intrinsic_column_sizes(&mut g.tracks[0].clone(), g.gaps[0], &mut resolved) } else { widths }
     };
     let lo = resolve(widths.0, false);
@@ -415,16 +423,21 @@ fn reset_tracks(tracks: &mut [Track], avail: Option<f32>) {
 /// wrong guess costs one more layout in Pass 2, never a different result.
 fn relayout_expected(node: &BoxNode<'_>, bs: &makepad_web_css::BoxStyle, c: &Constraint, e: &crate::sizing::BoxEdges) -> bool {
     let s = &node.style.box_style;
-    if [&s.height, &s.min_height, &s.max_height].iter().any(|v| v.has_percent() || matches!(v, LengthOrAuto::Stretch(_))) {
+    if [&s.height, &s.limits.min_height, &s.limits.max_height].iter().any(|v| v.has_percent() || matches!(v, LengthOrAuto::Stretch(_))) {
         return true;
     }
     let align = s.align_self.resolve(bs.align_items);
-    let ratio = s.aspect_ratio.effective(None).is_some();
+    let ratio = s.limits.aspect_ratio.effective(None).is_some();
     let fit_width = matches!(c.width, WidthMode::FitContent) && s.width.is_auto();
     let normal_height = !non_stretch_replaced(node) && (!ratio || fit_width);
     (align == AlignItems::Stretch || (normal_height && align == AlignItems::Normal))
         && matches!(s.height, LengthOrAuto::Auto) && !e.auto[0] && !e.auto[2]
-        && !ratio && s.container_type != makepad_web_css::ContainerType::Size && height_sensitive(node)
+        && !ratio && s.fx.container_type != makepad_web_css::ContainerType::Size && height_sensitive(node)
+}
+
+/// The row baseline an item shares through `align-content`: its block axis is y.
+fn row_content(it: &Item<'_>) -> Option<bool> {
+    it.content_baseline.filter(|_| !baseline::is_vertical(it.node))
 }
 
 /// A row-sizing fragment with the constraint it was laid out under. `true` marks a
@@ -456,12 +469,12 @@ fn layout_rows<'a>(
         let w = x.size(&it.area[0]);
         let e = subgrid::item_edges(&g, it.node, w);
         let no_normal_stretch = non_stretch_replaced(it.node);
-        let justify = s.justify_self.resolve(bs.justify_items);
-        let ratio = s.aspect_ratio.effective(None).is_some();
+        let justify = s.grid.justify_self.resolve(bs.grid.justify_items);
+        let ratio = s.limits.aspect_ratio.effective(None).is_some();
         let def_row_h = definite_row_span_height(g, &it.area[1], height, bs.align_content);
         // A percentage in an intrinsically sized row is indefinite while sizing that row.
         let has_definite_h = content_size(&s.height, def_row_h.filter(|_| !s.height.has_percent()
-            || g.tracks[1][it.area[1].clone()].iter().all(crate::grid_size::fixed_breadth)), e.pb_height(), s.box_sizing).is_some();
+            || g.tracks[1][it.area[1].clone()].iter().all(crate::grid_size::fixed_breadth)), e.pb_height(), s.limits.box_sizing).is_some();
         let vertical_stretch = s.align_self.resolve(bs.align_items) == AlignItems::Stretch && !e.auto[0] && !e.auto[2];
         let normal_width = !no_normal_stretch && !(ratio && (vertical_stretch || has_definite_h));
         let width_mode = if (justify == JustifyItems::Stretch || (normal_width && justify == JustifyItems::Normal))
@@ -470,13 +483,13 @@ fn layout_rows<'a>(
             && !e.auto[1]
         {
             let pb = e.pb_width();
-            let (lo, hi) = crate::sizing_l4::stretch_min_max(&s.min_width, &s.max_width, Some(w), e.margin.horizontal(), pb, s.box_sizing);
+            let (lo, hi) = crate::sizing_l4::stretch_min_max(&s.limits.min_width, &s.limits.max_width, Some(w), e.margin.horizontal(), pb, s.limits.box_sizing);
             WidthMode::Forced(clamp(w - e.margin.horizontal() - pb, lo, hi) + pb)
         } else {
             WidthMode::FitContent
         };
         let c = Constraint { cb_width: w, cb_height: None, width: width_mode, forced_height: None, independent: true };
-        let mode = row_baseline_mode(it.node, &g.tracks[1][it.area[1].clone()], bs, &e);
+        let mode = row_baseline_mode(it.node, row_content(it), &g.tracks[1][it.area[1].clone()], bs, &e);
         let measured = crate::measure_cache::enabled()
             && !subgrid::is_subgrid(it.node)
             && (discard || relayout_expected(it.node, bs, &c, &e));
@@ -489,11 +502,11 @@ fn layout_rows<'a>(
         let outer_pb_h = e.pb_height() + e.margin.vertical();
         let is_form = matches!(&it.node.kind, BoxKind::Replaced(r) if matches!(r.content, PaintContent::Form(_)));
         let y_scrolls = !is_form && scrolls_axis(s.overflow_y);
-        let definite_h = content_size(&s.height, None, e.pb_height(), s.box_sizing).is_some();
+        let definite_h = content_size(&s.height, None, e.pb_height(), s.limits.box_sizing).is_some();
         let mode = mode.filter(|_| nested.is_none());
         let (min, max) = if s.height.is_auto() && crate::grid_wm::has_vertical_lines(it.node) {
             let outer = outer_pb_h;
-            let (lo, hi) = min_max(&s.min_height, &s.max_height, None, e.pb_height(), s.box_sizing);
+            let (lo, hi) = min_max(&s.limits.min_height, &s.limits.max_height, None, e.pb_height(), s.limits.box_sizing);
             crate::writing_flex_pos::VerticalItem::measure(ctx, it.node, &e, None, f32::INFINITY, None)
                 .map_or((h, h), |v| {
                     let min = clamp(v.min_inline, lo, hi) + outer;
@@ -508,16 +521,16 @@ fn layout_rows<'a>(
         } else { (h, h) };
         let auto_min_h = if definite_h {
             h
-        } else if s.min_height.is_auto() {
+        } else if s.limits.min_height.is_auto() {
             if y_scrolls { outer_pb_h } else { min }
-        } else if let Some(mh) = content_size(&s.min_height, None, e.pb_height(), s.box_sizing) {
+        } else if let Some(mh) = content_size(&s.limits.min_height, None, e.pb_height(), s.limits.box_sizing) {
             mh + outer_pb_h
-        } else if matches!(s.min_height, LengthOrAuto::MinContent | LengthOrAuto::MaxContent | LengthOrAuto::FitContent(_)) {
+        } else if matches!(s.limits.min_height, LengthOrAuto::MinContent | LengthOrAuto::MaxContent | LengthOrAuto::FitContent(_)) {
             h
         } else {
             outer_pb_h
         };
-        let is_auto_min_h = s.min_height.is_auto() && !y_scrolls && (s.height.is_auto() || s.height.has_percent());
+        let is_auto_min_h = s.limits.min_height.is_auto() && !y_scrolls && (s.height.is_auto() || s.height.has_percent());
         let value = Contribution {
             span: it.area[1].clone(),
             auto_min: auto_min_h,
@@ -539,14 +552,19 @@ fn layout_rows<'a>(
     let mut y = positions(&mut g.tracks[1], g.gaps[1], height, min_h, max_h, ac, ac_safe, &heights);
     // Grid 1 §7.2.1: when container block size is indefinite and row tracks or row-gap
     // contain percentages, resolve them against the Pass-1 container height in a 2nd pass.
-    if height.is_none() && (g.tracks[1].iter().any(|t| t.has_percent) || bs.row_gap.resolve_opt(None).is_none()) {
+    if height.is_none() && (g.tracks[1].iter().any(|t| t.has_percent) || bs.limits.row_gap.resolve_opt(None).is_none()) {
         let resolved_h = y.extent;
-        g.gaps[1] = bs.row_gap.resolve(resolved_h).max(0.0);
+        g.gaps[1] = bs.limits.row_gap.resolve(resolved_h).max(0.0);
         reset_tracks(&mut g.tracks[1], Some(resolved_h));
         size_intrinsic(&mut g.tracks[1], g.gaps[1], &mut heights, 0);
         y = positions(&mut g.tracks[1], g.gaps[1], Some(resolved_h), min_h, max_h, ac, ac_safe, &heights);
     }
     (y, fragments, bl_modes, first_bl, last_bl)
+}
+
+/// A view of the grid container alone, to size its tracks as if it were empty.
+fn without_items<'a>(b: &BoxNode<'a>) -> BoxNode<'a> {
+    BoxNode::new(BoxKind::Grid, b.style.clone(), None, b.order, false)
 }
 
 pub(crate) fn layout_grid<'a>(
@@ -580,13 +598,21 @@ pub(crate) fn layout_grid_probe<'a>(
     if let Some(m) = crate::grid_wm::vertical_grid(b) {
         return crate::grid_wm::layout(ctx, b, m, width, height, min_h, max_h, padding);
     }
+    let empty_height = (height.is_none() && crate::sizing::contained_by_tracks(b)[1])
+        .then(|| layout_grid_probe(ctx, &without_items(b), width, None, min_h, max_h, padding, true).height);
+    // Size containment fixes the percentage basis before items contribute to rows.
+    let height = height.or(empty_height);
     let mut g = Grid::new_bounded(ctx, b, Some(width), height, (0.0, f32::INFINITY), (min_h, max_h));
     if let Some(axis) = g.lane_axis {
-        return lane_layout::layout(ctx, b, g, axis, width, height, min_h, max_h, padding);
+        let mut inner = lane_layout::layout(ctx, b, g, axis, width, height, min_h, max_h, padding);
+        if let Some(h) = empty_height {
+            (inner.height, inner.content_min_height) = (h, h);
+        }
+        return inner;
     }
     let had_non_fixed_row =
         g.tracks[1].iter().any(|t| !crate::grid_size::fixed_breadth(t));
-    let col_values = if g.shared[0].as_ref().is_none_or(|a| a.positions.is_none()) { columns(ctx, &mut g, bs.justify_items, bs.align_items, height, bs.align_content) } else { Vec::new() };
+    let col_values = if g.shared[0].as_ref().is_none_or(|a| a.positions.is_none()) { columns(ctx, &mut g, bs.grid.justify_items, bs.align_items, height, bs.align_content) } else { Vec::new() };
     let (jc, jc_safe) = crate::align_util::grid_content_align(crate::align_util::justify_content(bs), rtl, true);
     let (ac, ac_safe) = crate::align_util::grid_content_align(crate::align_util::align_content(bs), rtl, false);
     let mut x = g.shared[0].as_ref().and_then(|a| a.positions.clone()).unwrap_or_else(||
@@ -604,13 +630,13 @@ pub(crate) fn layout_grid_probe<'a>(
     // row sizes resolved in Step 2, re-resolve columns once and re-run row sizing.
     if had_non_fixed_row && g.shared[0].is_none() && !g.items.is_empty() {
         let mut col_values2 =
-            subgrid::column_values(ctx, &g, bs.justify_items, bs.align_items, height, bs.align_content, Some(&y));
+            subgrid::column_values(ctx, &g, bs.grid.justify_items, bs.align_items, height, bs.align_content, Some(&y));
         if contributions_changed(&col_values, &col_values2) {
             reset_tracks(&mut g.tracks[0], Some(width));
             size_intrinsic(&mut g.tracks[0], g.gaps[0], &mut col_values2, 0);
             x = positions(&mut g.tracks[0], g.gaps[0], Some(width), 0.0, f32::INFINITY, jc, jc_safe, &col_values2);
             if g.shared[1].is_none() {
-                g.gaps[1] = bs.row_gap.resolve(height.unwrap_or(0.0)).max(0.0);
+                g.gaps[1] = bs.limits.row_gap.resolve(height.unwrap_or(0.0)).max(0.0);
                 reset_tracks(&mut g.tracks[1], height);
             }
             (y, fragments, bl_modes, first_bl, last_bl) =
@@ -622,13 +648,16 @@ pub(crate) fn layout_grid_probe<'a>(
     inner.content_min_height = g.tracks[1].iter().filter(|t| !t.collapsed).map(|t| t.base).sum::<f32>()
         + gutter(&g.tracks[1], g.gaps[1]);
     inner.collapse_through = false;
+    if let Some(h) = empty_height {
+        (inner.height, inner.content_min_height) = (h, h);
+    }
     if measure_only {
         return inner;
     }
     // Re-lay out items that need the final row height (percentages, stretching, aspect-ratio)
     // and refresh row baselines from the final fragments before positioning.
     let mut inline = subgrid::InlineGroups::default();
-    let mut final_frags: Vec<(Frag<'a>, Option<bool>)> = Vec::with_capacity(g.items.len());
+    let mut final_frags: Vec<(Frag<'a>, Option<bool>, bool)> = Vec::with_capacity(g.items.len());
     let inherited_groups = (&first_bl[..], &last_bl[..]);
     let [mut final_first, mut final_last] = subgrid::final_row_groups(&g, &first_bl, &last_bl);
     for ((it, (mut c, mut f, measured)), &mode) in g.items.iter().zip(fragments).zip(&bl_modes) {
@@ -641,7 +670,7 @@ pub(crate) fn layout_grid_probe<'a>(
         c.cb_height = Some(h);
         let replaced = matches!(it.node.kind, BoxKind::Replaced(_));
         let no_normal_stretch = non_stretch_replaced(it.node);
-        let ratio = s.aspect_ratio.effective(None).is_some();
+        let ratio = s.limits.aspect_ratio.effective(None).is_some();
         let fit_width = matches!(c.width, WidthMode::FitContent) && s.width.is_auto();
         let normal_height = !no_normal_stretch && (!ratio || fit_width);
         let stretch = (align == AlignItems::Stretch || (normal_height && align == AlignItems::Normal))
@@ -650,20 +679,20 @@ pub(crate) fn layout_grid_probe<'a>(
             && !e.auto[2];
         if stretch {
             let pb = e.pb_height();
-            let (lo, hi) = crate::sizing_l4::stretch_min_max(&s.min_height, &s.max_height, Some(h), e.margin.vertical(), pb, s.box_sizing);
+            let (lo, hi) = crate::sizing_l4::stretch_min_max(&s.limits.min_height, &s.limits.max_height, Some(h), e.margin.vertical(), pb, s.limits.box_sizing);
             c.forced_height = Some(clamp(h - e.margin.vertical() - pb, lo, hi) + pb);
         }
         let width_from_height = fit_width && (ratio || replaced);
         if crate::grid_wm::has_vertical_lines(it.node) {
             f = subgrid::layout_item(ctx, &g, it, &it.area, [Some(&x), Some(&y)], &c, Some(inherited_groups)).0;
         } else if subgrid::template(it.node, subgrid::ortho::child_axis(&g, it.node, 1)).is_some() || s.height.has_percent()
-            || s.min_height.has_percent()
-            || s.max_height.has_percent()
-            || [&s.height, &s.min_height, &s.max_height].iter().any(|v| matches!(v, LengthOrAuto::Stretch(_)))
+            || s.limits.min_height.has_percent()
+            || s.limits.max_height.has_percent()
+            || [&s.height, &s.limits.min_height, &s.limits.max_height].iter().any(|v| matches!(v, LengthOrAuto::Stretch(_)))
             || c.forced_height.is_some_and(|want| {
                 width_from_height
                     || !matches!(crate::align_util::align_content(s).kw, crate::align_util::ContentKw::Normal | crate::align_util::ContentKw::Stretch)
-                    || (((f.size.height - want).abs() > EPS || !f.definite_height) && height_sensitive(it.node))
+                    || (((f.size.height - want).abs() > EPS || (!f.definite_height && it.node.worklet.is_none())) && height_sensitive(it.node))
             })
         {
             f = subgrid::layout_item(ctx, &g, it, &it.area, [Some(&x), Some(&y)], &c, Some(inherited_groups)).0;
@@ -692,8 +721,10 @@ pub(crate) fn layout_grid_probe<'a>(
             }
             None => {}
         }
-        let end = inline.collect(ctx, &g, it, &it.area[0], &e, final_frags.len(), &mut f);
-        final_frags.push((f, end));
+        let content = it.content_baseline.filter(|_| baseline::is_vertical(it.node))
+            .map(|_| s.width.is_auto() && matches!(c.width, WidthMode::FitContent));
+        let end = inline.collect(ctx, &g, it, &it.area[0], &e, content, final_frags.len(), &mut f);
+        final_frags.push((f, end, !stretch && s.height.is_auto()));
     }
     let first_bl = final_first;
     let last_bl = final_last;
@@ -707,7 +738,7 @@ pub(crate) fn layout_grid_probe<'a>(
     let mut last_part_bl: Option<f32> = None;
     let mut last_any_col = 0usize;
     let mut last_any_bl: Option<f32> = None;
-    for ((it, (mut f, inline_end)), &mode) in g.items.iter().zip(final_frags).zip(&bl_modes) {
+    for ((it, (mut f, inline_end, grows)), &mode) in g.items.iter().zip(final_frags).zip(&bl_modes) {
         let s = &it.node.style.box_style;
         let w = x.size(&it.area[0]);
         let h = y.size(&it.area[1]);
@@ -716,11 +747,21 @@ pub(crate) fn layout_grid_probe<'a>(
         let item_ws = it.node.style.inherited.writing_space();
         let (ix, safe_x, safe_x_end) = lane_layout::lane_wm::alignment(map, item_ws, crate::align_util::resolve_justify_self(s, bs), 0);
         let (iy, safe_y, _) = lane_layout::lane_wm::alignment(map, item_ws, crate::align_util::resolve_align_self(s, bs), 1);
+        if let Some(last) = mode.filter(|_| row_content(it).is_some()) {
+            let shim = if last {
+                last_bl[it.area[1].end - 1] - e.margin.bottom - (f.size.height - baseline::row_baseline(&f, true))
+            } else {
+                first_bl[it.area[1].start] - e.margin.top - baseline::row_baseline(&f, false)
+            };
+            if shim > 0.0 { baseline::pad(&mut f, shim, false, last, grows); }
+        }
+        // A content-baseline item has moved its contents; its box aligns as usual.
+        let moves = mode.filter(|_| row_content(it).is_none());
         let free = w - f.size.width - e.margin.horizontal();
         let dx = if let Some(end) = inline_end {
             if end != rtl { free } else { 0.0 }
         } else { margin_offset(free, e.auto[3], e.auto[1], ix, safe_x, safe_x_end) };
-        let dy = match mode {
+        let dy = match moves {
             Some(false) => first_bl[it.area[1].start] - e.margin.top - crate::grid::baseline::row_baseline(&f, false),
             Some(true) => {
                 let desc = e.margin.bottom + (f.size.height - crate::grid::baseline::row_baseline(&f, true));
@@ -759,6 +800,7 @@ pub(crate) fn layout_grid_probe<'a>(
         inner.children.push(f);
     }
     let inline = inline.align(&g, &mut inner);
+    inner.gap_rules = crate::gap_rules::grid(&g, [&x, &y]);
     let used_tracks = g.record_tracks(&mut inner);
     grid_abspos(&mut inner, b, &x, &y, used_tracks, g.explicit, g.names, padding, inline);
     inner.first_baseline = first_part_bl.or(first_any_bl);

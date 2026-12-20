@@ -3,10 +3,12 @@
 
 #[path = "cascade_ext.rs"]
 mod cascade_ext;
-pub use cascade_ext::{cssom_rules, cssom_selector, CssomRule, RuleContext, RuleKind};
+pub use cascade_ext::{cssom_rules, cssom_selector, is_page_margin, page_size_keywords, CssomRule, RuleContext, RuleKind};
 
 use crate::selector::SelectorList;
-use crate::tokenizer::{block_end, tokenize, tokenize_spans, Token};
+use crate::tokenizer::{block_end, component_end, tokenize, tokenize_spans, Token};
+pub(crate) use crate::shorthand::trim as trim_ws;
+pub use crate::function::{FunctionParameter, FunctionSignature};
 pub use crate::media::*;
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -14,54 +16,79 @@ pub struct Stylesheet {
     pub rules: Vec<CssRule>,
 }
 
+/// Rebase both unquoted URL tokens and quoted URL functions, leaving local references alone.
+pub(crate) fn rebase_value(value: &mut [Token], resolve: &mut dyn FnMut(&str) -> Option<String>) {
+    for i in 0..value.len() {
+        let at = match &value[i] {
+            Token::Url(_) => i,
+            Token::Function(n) if n.eq_ignore_ascii_case("url") || n.eq_ignore_ascii_case("src") => {
+                let first = i + 1 + value[i + 1..].iter().take_while(|t| **t == Token::Whitespace).count();
+                if !matches!(value.get(first), Some(Token::String(_))) { continue; }
+                first
+            }
+            _ => continue,
+        };
+        if let Token::Url(url) | Token::String(url) = &mut value[at] {
+            if !url.is_empty() && !url.starts_with('#') {
+                if let Some(absolute) = resolve(url) { *url = absolute; }
+            }
+        }
+    }
+}
+
+/// A sheet can be parsed before a script registers a custom property. Keep its URL
+/// resolutions available until the winning declaration's syntax is known.
+pub(crate) type SheetUrls = std::sync::Arc<std::collections::HashMap<String, String>>;
+
 impl Stylesheet {
-    /// Rebase the URLs of the sheet's declarations against the URL of the sheet. A custom property
-    /// keeps its URLs as written: what they mean is known only where it is used.
+    /// Rebase declarations against the stylesheet. Untyped custom properties keep their URLs
+    /// as written, while typed ones apply the sheet's resolutions after substitution.
     pub fn rebase_urls(&mut self, resolve: &mut dyn FnMut(&str) -> Option<String>) {
         fn declarations(list: &mut [Declaration], resolve: &mut dyn FnMut(&str) -> Option<String>) {
             for decl in list.iter_mut().filter(|d| !d.name.starts_with("--")) {
-                let mut i = 0;
-                while i < decl.value.len() {
-                    let url = match &decl.value[i] {
-                        Token::Url(_) => Some(i),
-                        Token::Function(name) if name.eq_ignore_ascii_case("url") => {
-                            let end = block_end(&decl.value, i);
-                            let args = &decl.value[i + 1..end];
-                            let string = matches!(trim_ws(args), [Token::String(_)])
-                                .then(|| i + 1 + args.iter().take_while(|t| **t == Token::Whitespace).count());
-                            i = end;
-                            string
-                        }
-                        _ => None,
-                    };
-                    if let Some(Token::Url(url) | Token::String(url)) = url.map(|at| &mut decl.value[at]) {
-                        // CSS Values 4 §4.5: empty URLs and fragment-only local URLs never rebase.
-                        if !url.is_empty() && !url.starts_with('#') {
-                            if let Some(absolute) = resolve(url) { *url = absolute; }
-                        }
-                    }
-                    i += 1;
-                }
+                rebase_value(&mut decl.value, resolve);
             }
         }
-        fn visit(rules: &mut [CssRule], resolve: &mut dyn FnMut(&str) -> Option<String>) {
+        fn visit<'a>(rules: &'a mut [CssRule], resolve: &mut dyn FnMut(&str) -> Option<String>,
+            custom: &mut Vec<&'a mut StyleRule>) {
             for rule in rules {
                 match rule {
-                    CssRule::Style(r) => declarations(&mut r.declarations, resolve),
-                    CssRule::Media(r) => visit(&mut r.rules, resolve),
-                    CssRule::Supports(r) => visit(&mut r.rules, resolve),
-                    CssRule::Container(r) => visit(&mut r.rules, resolve),
-                    CssRule::LayerBlock(r) => visit(&mut r.rules, resolve),
-                    CssRule::Scope(r) => visit(&mut r.rules, resolve),
-                    CssRule::FontFace(r) => declarations(&mut r.declarations, resolve),
+                    CssRule::Style(r) => {
+                        declarations(&mut r.declarations, resolve);
+                        if r.declarations.iter().any(|d| d.name.starts_with("--")) { custom.push(r); }
+                    }
+                    CssRule::FontFace(r) => {
+                        declarations(&mut r.declarations, resolve);
+                    }
                     CssRule::Keyframes(r) => {
                         for frame in &mut r.keyframes { declarations(&mut frame.declarations, resolve); }
                     }
-                    CssRule::Import(_) | CssRule::LayerStatement(_) | CssRule::Property(_) => {}
+                    CssRule::Property(r) => {
+                        if r.syntax != crate::Syntax::Universal {
+                            if let Some(init) = &mut r.initial { rebase_value(std::sync::Arc::make_mut(init).as_mut_slice(), resolve); }
+                        }
+                    }
+                    _ => if let Some(inner) = rule.children_mut() { visit(inner, resolve, custom); },
                 }
             }
         }
-        visit(&mut self.rules, resolve);
+        let mut custom = Vec::new();
+        visit(&mut self.rules, resolve, &mut custom);
+        let mut urls = std::collections::HashMap::new();
+        for r in &mut custom {
+            for d in r.declarations.iter_mut().filter(|d| d.name.starts_with("--")) {
+                rebase_value(&mut d.value, &mut |url| {
+                    if !urls.contains_key(url) {
+                        if let Some(absolute) = resolve(url).filter(|s| s != url) {
+                            urls.insert(url.to_owned(), absolute);
+                        }
+                    }
+                    None
+                });
+            }
+        }
+        let urls = (!urls.is_empty()).then(|| std::sync::Arc::new(urls));
+        for r in custom { r.custom_urls = urls.clone(); }
     }
 
     /// Puts the rules of a sheet fetched for `@import ... layer(...)` into that
@@ -87,18 +114,10 @@ impl Stylesheet {
     pub fn bind_scope_root(&mut self, root: impl FnOnce() -> SelectorList) {
         fn visit(rules: &mut [CssRule], root: &mut impl FnMut() -> SelectorList) {
             for rule in rules {
-                let inner = match rule {
-                    CssRule::Scope(s) => {
-                        if s.start.is_none() { s.start = Some(root()); }
-                        &mut s.rules
-                    }
-                    CssRule::Media(s) => &mut s.rules,
-                    CssRule::Supports(s) => &mut s.rules,
-                    CssRule::LayerBlock(s) => &mut s.rules,
-                    CssRule::Container(s) => &mut s.rules,
-                    _ => continue,
-                };
-                visit(inner, root);
+                if let CssRule::Scope(s) = rule {
+                    if s.start.is_none() { s.start = Some(root()); }
+                }
+                if let Some(inner) = rule.children_mut() { visit(inner, root); }
             }
         }
         let root = std::cell::LazyCell::new(root);
@@ -130,6 +149,67 @@ pub enum CssRule {
     Property(crate::registered::PropertyRule),
 }
 
+impl CssRule {
+    pub(crate) fn children_mut(&mut self) -> Option<&mut Vec<CssRule>> {
+        match self {
+            Self::Media(r) => Some(&mut r.rules),
+            Self::Supports(r) => Some(&mut r.rules),
+            Self::Container(r) => Some(&mut r.rules),
+            Self::LayerBlock(r) => Some(&mut r.rules),
+            Self::Scope(r) => Some(&mut r.rules),
+            _ => None,
+        }
+    }
+}
+
+/// The name of the declaration that marks a [`StyleRule`] without selectors as
+/// `@position-try --name { ... }` (CSS Anchor Positioning 1 §4.3), its value the
+/// name. Such a rule matches no element, and travels with a sheet's rules
+/// through whatever regroups them.
+const POSITION_TRY: &str = "@position-try";
+/// Likewise for `@function`: the value is the whole prelude and block, which
+/// the engine parses when it adds the rule.
+const FUNCTION: &str = "@function";
+
+/// The marker rule for a valid `@function`.
+fn function_rule(prelude: &[Token], block: &[Token]) -> Option<CssRule> {
+    FunctionSignature::parse(prelude)?.check(|_, _| {})?;
+    let mut value = prelude.to_vec();
+    value.push(Token::LeftBrace);
+    value.extend_from_slice(block);
+    let declarations = vec![Declaration { name: FUNCTION.into(), value, important: false, raw: None }];
+    Some(CssRule::Style(StyleRule { selectors: SelectorList::default(), declarations, custom_urls: None }))
+}
+
+impl StyleRule {
+    /// Like the @function marker, travels through sheet cloning and URL rebasing
+    /// without exposing a synthetic selector or property to authors.
+    pub(crate) fn marker(kind: &str, head: &[Token], body: &[Token]) -> Self {
+        let field = |name: &str, value: &[Token]| Declaration {
+            name: name.to_owned(), value: value.to_vec(), important: false, raw: None,
+        };
+        Self { selectors: Default::default(), custom_urls: None, declarations: vec![field(kind, head), field("@body", body)] }
+    }
+
+    /// The parsed `@function` of a marker rule.
+    pub(crate) fn function(&self) -> Option<crate::function::Function> {
+        let mark = self.declarations.first().filter(|d| self.selectors.selectors.is_empty() && d.name == FUNCTION)?;
+        let brace = mark.value.iter().position(|t| *t == Token::LeftBrace)?;
+        crate::function::parse_function(&mark.value[..brace], &mark.value[brace + 1..])
+    }
+
+    /// The name and declarations of a `@position-try` rule.
+    pub(crate) fn position_try(&self) -> Option<(&str, &[Declaration])> {
+        let (mark, declarations) = self.declarations.split_first()?;
+        match mark.value.as_slice() {
+            [Token::Ident(name)] if self.selectors.selectors.is_empty() && mark.name == POSITION_TRY => {
+                Some((name, declarations))
+            }
+            _ => None,
+        }
+    }
+}
+
 /// `@scope (<start>)? [to (<end>)]? { ... }`.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ScopeRule {
@@ -154,6 +234,7 @@ pub struct LayerStatementRule {
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct StyleRule {
+    pub(crate) custom_urls: Option<SheetUrls>,
     pub selectors: SelectorList,
     pub declarations: Vec<Declaration>,
 }
@@ -166,11 +247,12 @@ pub struct MediaRule {
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct ContainerRule {
-    pub name: Option<String>,
-    pub condition: Condition<MediaFeature>,
+    /// The rule applies when any of these matches.
+    pub(crate) conditions: Vec<crate::container_query::ContainerCondition>,
     pub rules: Vec<CssRule>,
-    /// A `style()` query as written (CSS Conditional 5 §2.3), answered by the parent element.
-    pub(crate) style: Option<Vec<Token>>,
+    /// This is `@starting-style`: no container is queried, and the rules apply only
+    /// under a [`crate::StartingStyleGuard`].
+    pub(crate) starting: bool,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -234,6 +316,14 @@ impl Declaration {
         let escape = |t: &Token| matches!(t, Token::Ident(s) | Token::Function(s) if ident_needs_escape(s));
         match &self.raw {
             Some(text) => trim_safe_tail(text, self.value.last()),
+            // Shorthand components and unitless lengths need the property's grammar.
+            None if matches!(self.name.as_str(), "animation-range-start" | "animation-range-end" | "animation-timeline"
+                | "border" | "border-top" | "border-right" | "border-bottom" | "border-left" | "border-block" | "border-inline"
+                | "border-color" | "border-block-color" | "border-inline-color" | "outline")
+                || matches!(self.value.as_slice(), [Token::Number { value: 0.0, .. }]) && !self.name.starts_with("--") => {
+                crate::cssom_specified::serialize_specified_property(&self.name, &self.value)
+                    .unwrap_or_else(|| crate::tokenizer::serialize(&self.value)).into()
+            }
             None if !self.name.starts_with("--") && self.value.iter().any(escape) => {
                 let last = self.value.iter().rposition(|t| *t != Token::Whitespace);
                 let escaped: Vec<Token> = self.value.iter().enumerate().map(|(i, t)| match t {
@@ -328,7 +418,7 @@ pub(crate) struct Source<'a> {
 impl Source<'_> {
     /// The trimmed source text of `value` when `keep` asks for it or it holds
     /// significant trivia.
-    fn raw(self, value: &[Token], keep: bool) -> Option<std::sync::Arc<str>> {
+    pub(crate) fn raw(self, value: &[Token], keep: bool) -> Option<std::sync::Arc<str>> {
         if value.is_empty() { return None; }
         let offset = (value.as_ptr() as usize).checked_sub(self.tokens.as_ptr() as usize)?;
         let stride = std::mem::size_of::<Token>();
@@ -346,37 +436,54 @@ impl Source<'_> {
 /// ([`crate::attr_ns::contains_subst`]), escaped names included: their
 /// pending declarations keep source spelling.
 fn may_substitute(text: &str) -> bool {
-    const NAMES: [&[u8]; 7] = [b"var", b"env", b"attr", b"if", b"inherit", b"ident", b"random-item"];
     let b = text.as_bytes();
     let ends_with = |i: usize, w: &[u8]| i >= w.len() && b[i - w.len()..i].eq_ignore_ascii_case(w);
-    text.contains('\\') || text.match_indices('(').any(|(i, _)| NAMES.iter().any(|w| ends_with(i, w)))
+    text.contains('\\') || text.match_indices('(').any(|(i, _)| {
+        crate::attr_ns::SUBSTITUTIONS.iter().any(|(w, _)| ends_with(i, w.as_bytes()))
+    })
 }
 
 fn significant_trivia(text: &str) -> bool {
-    text.contains("/*") || text.contains("  ") || text.contains(['\t', '\n', '\r', '\x0c'])
+    text.contains("/*") || text.contains("  ") || text.contains(['\t', '\n', '\r', '\x0c', '\''])
 }
 
 fn with_source<T>(text: &str, parse: impl FnOnce(&[Token], Option<Source>) -> T) -> T {
-    if !significant_trivia(text) && !may_substitute(text) { return parse(&tokenize(text), None); }
+    // @apply arguments also preserve the author's spelling, including quotes.
+    if !significant_trivia(text) && !may_substitute(text)
+        && !text.match_indices('@').any(|(i, _)| text.get(i..i + 6).is_some_and(|s| s.eq_ignore_ascii_case("@apply"))) {
+        return parse(&tokenize(text), None);
+    }
     let mut ends = Vec::new();
     let (tokens, offsets) = tokenize_spans(text, &mut ends);
     parse(&tokens, Some(Source { text, tokens: &tokens, offsets: &offsets, ends: &ends }))
 }
 
 pub fn parse_stylesheet(css: &str) -> Stylesheet {
-    with_source(css, |t, src| Stylesheet { rules: Parser { t, pos: 0, src }.parse_rule_list(true) })
+    let _namespaces = crate::selector::NamespaceScope::enter();
+    with_source(css, |t, src| {
+        // Layer order may have been established by an earlier sheet. Only
+        // the engine has the complete definition registry for @apply.
+        let mixins = if t.iter().any(|t| matches!(t, Token::AtKeyword(n) if n.eq_ignore_ascii_case("private"))) {
+            crate::mixin::Context::Private
+        } else { crate::mixin::Context::Plain };
+        Stylesheet { rules: Parser { src, mixins, depth: 0 }.parse_rule_list(t) }
+    })
 }
 
 /// Parses the contents of a `style` attribute.
 pub fn parse_inline_style(css: &str) -> Vec<Declaration> {
-    let mut decls = with_source(css, parse_declaration_list_in);
+    let mut decls = with_source(css, |tokens, src| declaration_list(tokens, src, List::Inline));
+    let mut system_reset = None;
     // CSSOM inline-style serialization appends a trailing `;` after each declaration.
     // When a non-custom property ends with an unclosed `(`, `[` or `{` at EOF (valid per
     // CSS Syntax 3 §5.4.8), that trailing `;` was absorbed into the unclosed block; strip
     // it and auto-close the open delimiters so parsers and subsequent edits see balanced tokens.
-    for d in &mut decls {
+    for (index, d) in decls.iter_mut().enumerate() {
         if d.name.starts_with("--") {
             continue;
+        }
+        if d.name == "font" && crate::fonts_props::system_font(&d.value).is_some() {
+            system_reset = Some((index, d.important));
         }
         let mut stack: Vec<Token> = Vec::new();
         for tok in &d.value {
@@ -410,184 +517,245 @@ pub fn parse_inline_style(css: &str) -> Vec<Declaration> {
             d.value.extend(stack.into_iter().rev());
         }
     }
+    // A system font replaces the entire font group with opaque values. Keeping
+    // a shadowed longhand would turn a later CSSOM write of its old value into
+    // a no-op, even though the system font had reset it.
+    if let Some((index, important)) = system_reset.filter(|(i, _)| *i > 0) {
+        let rest = decls.split_off(index);
+        decls.retain(|d| {
+            if d.important && !important { return true; }
+            let name = crate::prop_id::canonical_property(&d.name);
+            !matches!(name, "font" | "font-variant")
+                && !crate::PropId::from_name(name).is_some_and(|id| crate::fonts_props::FONT.contains(&id))
+        });
+        decls.extend(rest);
+    }
     decls
 }
 
-struct Parser<'a> {
-    src: Option<Source<'a>>,
-    t: &'a [Token],
-    pos: usize,
+/// CSS Syntax 3 §5.4. The list grammar determines which separators are
+/// significant, and whether a braced component belongs to a declaration.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum List {
+    Sheet,
+    Group,
+    Keyframes,
+    Nested,
+    Declarations,
+    Inline,
+    Cssom { declarations: bool },
+    Mixins,
 }
 
-impl<'a> Parser<'a> {
-    fn parse_rule_list(&mut self, top_level: bool) -> Vec<CssRule> {
+pub(crate) struct Item<'a> {
+    pub head: &'a [Token],
+    pub body: Option<&'a [Token]>,
+    /// Original spelling including the block or semicolon, for deferred @apply.
+    pub full: &'a [Token],
+}
+
+pub(crate) fn items(tokens: &[Token], list: List) -> impl Iterator<Item = Item<'_>> {
+    let statements = !matches!(list, List::Sheet | List::Group | List::Keyframes);
+    let comments = matches!(list, List::Sheet | List::Cssom { .. } | List::Mixins);
+    let braced_values = matches!(list, List::Nested | List::Declarations | List::Cssom { declarations: true });
+    let mut i = 0;
+    std::iter::from_fn(move || {
+        while let Some(t) = tokens.get(i) {
+            if *t != Token::Whitespace && !(statements && *t == Token::Semicolon)
+                && !(comments && matches!(t, Token::Cdo | Token::Cdc)) {
+                break;
+            }
+            i += 1;
+        }
+        let start = i;
+        let first = tokens.get(i)?;
+        let at_rule = list != List::Keyframes && matches!(first, Token::AtKeyword(_));
+        let braces_are_data = match list {
+            // Inline styles consume even invalid declarations up to the semicolon.
+            List::Inline => !at_rule,
+            List::Declarations => matches!(first, Token::Ident(n) if n.starts_with("--") || n.eq_ignore_ascii_case("initial-value")),
+            List::Nested | List::Mixins | List::Cssom { declarations: true } => {
+                crate::nesting::looks_like_custom_property(&tokens[start..])
+            }
+            _ => false,
+        };
+        while let Some(t) = tokens.get(i) {
+            if *t == Token::Semicolon && (statements || at_rule) { break; }
+            if *t == Token::LeftBrace && !braces_are_data
+                && !(braced_values && is_whole_value_block(tokens, start, i, list != List::Nested)) {
+                break;
+            }
+            i = component_end(tokens, i);
+        }
+        let head = &tokens[start..i];
+        let body = if tokens.get(i) == Some(&Token::LeftBrace) {
+            let end = block_end(tokens, i);
+            let block = &tokens[i + 1..end];
+            i = end;
+            Some(block)
+        } else {
+            None
+        };
+        i = (i + 1).min(tokens.len());
+        Some(Item { head, body, full: &tokens[start..i] })
+    })
+}
+
+pub(crate) fn block_items(tokens: &[Token], declarations: bool) -> impl Iterator<Item = (&[Token], Option<&[Token]>)> {
+    items(tokens, List::Cssom { declarations }).map(|item| (item.head, item.body))
+}
+
+struct Parser<'a> {
+    depth: usize,
+    mixins: crate::mixin::Context<'a>,
+    src: Option<Source<'a>>,
+}
+
+impl Parser<'_> {
+    fn parse_rule_list(&self, tokens: &[Token]) -> Vec<CssRule> {
         let mut rules = Vec::new();
+        let top_level = self.depth == 0;
         let mut imports_allowed = top_level;
-        loop {
-            match self.t.get(self.pos) {
-                None => break,
-                Some(Token::Whitespace) => self.pos += 1,
-                Some(Token::Cdo) | Some(Token::Cdc) if top_level => self.pos += 1,
-                Some(Token::AtKeyword(name)) => {
-                    let name = name.to_ascii_lowercase();
-                    self.pos += 1;
-                    self.parse_at_rule(&name, &mut rules, &mut imports_allowed);
-                }
-                Some(_) => {
-                    let before = rules.len();
-                    // A valid style rule ends the `@import` prefix even with an empty block (`foo{}`).
-                    if self.parse_qualified_rule(&mut rules) || rules.len() > before {
-                        imports_allowed = false;
-                    }
+        let list = if top_level { List::Sheet } else { List::Group };
+        for item in items(tokens, list) {
+            if let [Token::AtKeyword(name), prelude @ ..] = item.head {
+                self.parse_at_rule(&name.to_ascii_lowercase(), prelude, item.body, &mut rules, &mut imports_allowed);
+            } else if let Some(block) = item.body {
+                if crate::nesting::parse_style_rule(item.head, block, &mut rules, self.src, self.mixins) {
+                    imports_allowed = false;
                 }
             }
         }
         rules
     }
 
-    /// Skips one component value: a whole block or function, or one token.
-    fn skip_component_value(&mut self) {
-        if self.t[self.pos].is_open() {
-            self.pos = (block_end(self.t, self.pos) + 1).min(self.t.len());
-        } else {
-            self.pos += 1;
-        }
-    }
-
-    /// Consumes a prelude up to a top-level `{` (or `;` for an at-rule).
-    fn consume_prelude(&mut self, at_rule: bool) -> &'a [Token] {
-        let start = self.pos;
-        while let Some(tok) = self.t.get(self.pos) {
-            match tok {
-                Token::LeftBrace => break,
-                Token::Semicolon if at_rule => break,
-                _ => self.skip_component_value(),
-            }
-        }
-        &self.t[start..self.pos]
-    }
-
-    /// Consumes the `{}` block at the cursor and returns its contents.
-    fn consume_block(&mut self) -> &'a [Token] {
-        let start = self.pos + 1;
-        let end = block_end(self.t, self.pos);
-        self.pos = (end + 1).min(self.t.len());
-        &self.t[start.min(end)..end]
-    }
-
     fn sub_rules(&self, block: &[Token]) -> Vec<CssRule> {
-        Parser { t: block, pos: 0, src: self.src }.parse_rule_list(false)
+        if self.depth + 1 >= crate::nesting::MAX_NEST_DEPTH { return Vec::new(); }
+        Parser { depth: self.depth + 1, ..*self }.parse_rule_list(block)
     }
 
-    /// Parses one qualified rule; true when its prelude is a valid selector list.
-    fn parse_qualified_rule(&mut self, rules: &mut Vec<CssRule>) -> bool {
-        let prelude = self.consume_prelude(false);
-        if self.t.get(self.pos).is_none() {
-            return false;
-        }
-        let block = self.consume_block();
-        let valid = crate::selector::parse_selector_list(prelude).is_ok();
-        crate::nesting::parse_style_rule(prelude, block, rules, self.src);
-        valid
-    }
-
-    fn parse_at_rule(&mut self, name: &str, rules: &mut Vec<CssRule>, imports_allowed: &mut bool) {
-        let prelude = self.consume_prelude(true);
-        let block = match self.t.get(self.pos) {
-            Some(Token::Semicolon) => {
-                self.pos += 1;
-                None
-            }
-            Some(Token::LeftBrace) => Some(self.consume_block()),
-            _ => None,
-        };
+    fn parse_at_rule(&self, name: &str, prelude: &[Token], block: Option<&[Token]>,
+        rules: &mut Vec<CssRule>, imports_allowed: &mut bool) {
+        let top_level = self.depth == 0;
         match (name, block) {
             ("charset", None) => {}
-            ("import", None) if *imports_allowed => {
+            // Before every rule but `@charset`, `@import` and layer statements.
+            ("namespace", None) if *imports_allowed => {
+                crate::selector::declare_namespace(prelude);
+            }
+            ("import", None) if *imports_allowed && !crate::selector::has_namespaces() => {
                 if let Some(rule) = parse_import(prelude) {
                     rules.push(CssRule::Import(rule));
                 }
             }
             ("import", None) => {}
             ("layer", None) => {
-                let names: Option<Vec<_>> = crate::values::split_commas(prelude).into_iter().map(|n| layer_name(trim_ws(n))).collect();
-                if let Some(names) = names {
-                    rules.push(CssRule::LayerStatement(LayerStatementRule { names }));
+                if let Some(statement) = layer_statement(prelude) {
+                    if crate::selector::has_namespaces() { *imports_allowed = false; }
+                    rules.push(statement);
                 }
             }
-            ("media", Some(b)) => {
+            // Rules handled outside the style cascade still end the sheet's preamble.
+            ("page" | "font-feature-values" | "font-palette-values" | "view-transition", Some(_)) => {
                 *imports_allowed = false;
-                rules.push(CssRule::Media(MediaRule {
-                    query: parse_media_query_list(prelude),
-                    rules: self.sub_rules(b),
-                }));
             }
-            ("supports", Some(b)) => {
-                *imports_allowed = false;
-                rules.push(CssRule::Supports(SupportsRule {
-                    supported: eval_supports(prelude),
-                    rules: self.sub_rules(b),
-                }));
-            }
-            ("container", Some(b)) => {
-                *imports_allowed = false;
-                if let Some(mut rule) = ContainerRule::parse(prelude) {
-                    rule.rules = self.sub_rules(b);
-                    rules.push(CssRule::Container(rule));
+            ("custom-media", None) if top_level => {
+                if let Some((_, query)) = custom_media(prelude) {
+                    *imports_allowed = false;
+                    rules.push(CssRule::Style(StyleRule::marker("@custom-media", &trim_ws(prelude)[..1], query)));
                 }
             }
-            ("font-face", Some(b)) => {
-                *imports_allowed = false;
-                rules.push(CssRule::FontFace(FontFaceRule {
-                    declarations: parse_declaration_list_in(b, self.src),
-                }));
-            }
-            ("keyframes" | "-webkit-keyframes" | "-moz-keyframes", Some(b)) => {
-                *imports_allowed = false;
-                rules.push(CssRule::Keyframes(parse_keyframes(prelude, b, self.src)));
-            }
-            ("layer", Some(b)) => {
-                *imports_allowed = false;
-                let p = trim_ws(prelude);
-                if let Some(name) = if p.is_empty() { Some(Vec::new()) } else { layer_name(p) } {
-                    rules.push(CssRule::LayerBlock(LayerBlockRule { name, rules: self.sub_rules(b) }));
+            ("location", Some(b)) if top_level => {
+                if matches!(crate::navigation::Location::parse(prelude), Some(crate::navigation::Location::Named(_))) {
+                    *imports_allowed = false;
+                    rules.push(CssRule::Style(StyleRule::marker("@location", trim_ws(prelude), b)));
                 }
             }
-            ("scope", Some(b)) => {
+            ("starting-style", Some(_)) if !trim_ws(prelude).is_empty() => {}
+            ("media" | "supports" | "container" | "starting-style" | "layer" | "scope", Some(b)) => {
                 *imports_allowed = false;
-                if let Some((start, end)) = scope_prelude_in(prelude, false) {
-                    let mut inner = Vec::new();
-                    let scope_sel = crate::selector::parse_selector_str(":where(:scope)").unwrap_or_default();
-                    let parent_toks = [
-                        Token::Colon,
-                        Token::Function("where".into()),
-                        Token::Colon,
-                        Token::Ident("scope".into()),
-                        Token::RightParen,
-                    ];
-                    crate::nesting::parse_scoped_block(&parent_toks, &scope_sel, b, &mut inner, self.src);
-                    rules.push(CssRule::Scope(ScopeRule { start, end, rules: inner }));
+                if let Some(mut rule) = group_rule(name, prelude, self.src, || scope_prelude_in(prelude, false)) {
+                    if let CssRule::Scope(scope) = &mut rule {
+                        let mut frame = crate::mixin::Frame::new(self.mixins);
+                        crate::nesting::parse_scoped_block(b, 0, &mut scope.rules, self.src, &mut frame);
+                    } else if let Some(inner) = rule.children_mut() {
+                        *inner = self.sub_rules(b);
+                    }
+                    rules.push(rule);
                 }
             }
-            ("property", Some(b)) => {
+            ("keyframes" | "-webkit-keyframes" | "-moz-keyframes" | "font-face" | "function" | "property", Some(b)) => {
                 *imports_allowed = false;
-                if let Some(rule) = crate::registered::parse_property_rule(prelude, b) {
-                    rules.push(CssRule::Property(rule));
+                rules.extend(definition_rule(name, prelude, b, self.src));
+            }
+            ("counter-style", Some(b)) => {
+                *imports_allowed = false;
+                if let Some(name) = crate::counter_style::rule_name(trim_ws(prelude)) {
+                    let mut declarations = parse_declaration_list_in(b, self.src);
+                    declarations.insert(0, Declaration { name: "@counter-style".into(), value: vec![Token::Ident(name)], important: false, raw: None });
+                    rules.push(CssRule::Style(StyleRule { selectors: SelectorList::default(), declarations, custom_urls: None }));
                 }
+            }
+            ("position-try", Some(b)) => {
+                *imports_allowed = false;
+                if let [t @ Token::Ident(name)] = trim_ws(prelude) {
+                    if name.starts_with("--") && name.len() > 2 {
+                        // `!important` declarations are invalid in the rule.
+                        let mut declarations = parse_declaration_list_in(b, self.src);
+                        declarations.retain(|d| !d.important);
+                        let name = crate::tokenizer::serialize(std::slice::from_ref(t));
+                        let value = vec![Token::Ident(name)];
+                        declarations.insert(0, Declaration { name: POSITION_TRY.into(), value, important: false, raw: None });
+                        rules.push(CssRule::Style(StyleRule { selectors: SelectorList::default(), declarations, custom_urls: None }));
+                    }
+                }
+            }
+            ("mixin", Some(b)) => {
+                *imports_allowed = false;
+                rules.push(CssRule::Style(StyleRule::marker("@mixin", prelude, b)));
             }
             _ => {}
         }
     }
 }
 
-pub(crate) fn trim_ws(mut t: &[Token]) -> &[Token] {
-    while let [Token::Whitespace, rest @ ..] = t {
-        t = rest;
+pub(crate) fn layer_statement(prelude: &[Token]) -> Option<CssRule> {
+    let names = crate::values::comma_items(prelude).map(|n| layer_name(trim_ws(n))).collect::<Option<_>>()?;
+    Some(CssRule::LayerStatement(LayerStatementRule { names }))
+}
+
+/// Name-defining rules inside an @scope apply globally, just like rules in the stylesheet.
+pub(crate) fn definition_rule(name: &str, prelude: &[Token], block: &[Token], src: Option<Source>) -> Option<CssRule> {
+    match name {
+        "keyframes" | "-webkit-keyframes" | "-moz-keyframes" => parse_keyframes(prelude, block, src).map(CssRule::Keyframes),
+        "font-face" => Some(CssRule::FontFace(FontFaceRule { declarations: parse_declaration_list_in(block, src) })),
+        "property" => crate::registered::parse_property_rule(prelude, block).map(CssRule::Property),
+        "function" => function_rule(prelude, block),
+        _ => None,
     }
-    while let [rest @ .., Token::Whitespace] = t {
-        t = rest;
-    }
-    t
+}
+
+/// Validate a grouping rule before recursing into its body. The caller supplies the
+/// context-dependent interpretation of the scope selector.
+pub(crate) fn group_rule(name: &str, prelude: &[Token], src: Option<Source>,
+    scope: impl FnOnce() -> Option<(Option<SelectorList>, Option<SelectorList>)>) -> Option<CssRule> {
+    let rules = Vec::new();
+    Some(match name {
+        "media" => CssRule::Media(MediaRule { query: parse_media_query_list(prelude), rules }),
+        "supports" => CssRule::Supports(SupportsRule { supported: crate::cssom::eval_supports_tokens(prelude), rules }),
+        "container" => CssRule::Container(ContainerRule::parse(prelude, src)?),
+        "starting-style" if trim_ws(prelude).is_empty() => CssRule::Container(ContainerRule::starting_style(rules)),
+        "layer" => {
+            let p = trim_ws(prelude);
+            let name = if p.is_empty() { Vec::new() } else { layer_name(p)? };
+            CssRule::LayerBlock(LayerBlockRule { name, rules })
+        }
+        "scope" => {
+            let (start, end) = scope()?;
+            CssRule::Scope(ScopeRule { start, end, rules })
+        }
+        _ => return None,
+    })
 }
 
 /// `<ident> [ '.' <ident> ]*` with nothing between the parts (Cascade 5 §6.1).
@@ -608,7 +776,7 @@ pub(crate) fn parse_scope_prelude(prelude: &[Token]) -> Option<(Option<SelectorL
     scope_prelude_in(prelude, true)
 }
 
-fn scope_prelude_in(prelude: &[Token], nested: bool) -> Option<(Option<SelectorList>, Option<SelectorList>)> {
+pub(crate) fn scope_prelude_in(prelude: &[Token], nested: bool) -> Option<(Option<SelectorList>, Option<SelectorList>)> {
     let (start, end) = scope_bounds(prelude)?;
     let parse = |tokens: &[Token], relative: bool| {
         let relative_tokens;
@@ -617,7 +785,7 @@ fn scope_prelude_in(prelude: &[Token], nested: bool) -> Option<(Option<SelectorL
             &relative_tokens[..]
         } else { tokens };
         let mut list = crate::selector::parse_selector_list_forgiving(tokens);
-        if list.selectors.len() != crate::values::split_commas(tokens).len() || list.selectors.is_empty() {
+        if list.selectors.len() != crate::values::comma_items(tokens).count() || list.selectors.is_empty() {
             return None;
         }
         for selector in &mut list.selectors {
@@ -636,7 +804,7 @@ fn scope_prelude_in(prelude: &[Token], nested: bool) -> Option<(Option<SelectorL
           match end { Some(t) => Some(parse(t, true)?), None => None }))
 }
 
-fn scope_bounds(prelude: &[Token]) -> Option<(Option<&[Token]>, Option<&[Token]>)> {
+pub(crate) fn scope_bounds(prelude: &[Token]) -> Option<(Option<&[Token]>, Option<&[Token]>)> {
     fn group<'a>(tokens: &mut &'a [Token]) -> Option<&'a [Token]> {
         if tokens.first() != Some(&Token::LeftParen) { return None; }
         let close = block_end(tokens, 0);
@@ -711,17 +879,36 @@ fn import_condition(prelude: &[Token]) -> Option<(ImportRule, bool)> {
     Some((ImportRule { url, media: parse_media_query_list(rest), layer, scope, request }, supported))
 }
 
-fn keyframe_percentages(tokens: &[Token]) -> Option<Vec<f32>> {
-    crate::values::split_commas(tokens).iter().map(|part| match trim_ws(part) {
-        [Token::Percentage(p)] if (0.0..=100.0).contains(p) => Some(*p),
-        [Token::Ident(s)] if s.eq_ignore_ascii_case("from") => Some(0.),
-        [Token::Ident(s)] if s.eq_ignore_ascii_case("to") => Some(100.),
-        _ => None,
+pub(crate) fn keyframes_name(tokens: &[Token]) -> Option<&str> {
+    match trim_ws(tokens) {
+        [Token::String(s)] if !s.is_empty() => Some(s),
+        v => crate::effects::custom_ident(v, &["none"]),
+    }
+}
+
+fn keyframe_percentages(tokens: &[Token]) -> Option<Vec<(Option<&str>, f32)>> {
+    crate::values::comma_items(tokens).map(|part| {
+        let part = trim_ws(part);
+        match part {
+            [Token::Ident(s)] if s.eq_ignore_ascii_case("from") => return Some((None, 0.)),
+            [Token::Ident(s)] if s.eq_ignore_ascii_case("to") => return Some((None, 100.)),
+            _ => {}
+        }
+        let (range, value) = match part {
+            [Token::Ident(s), rest @ ..] if crate::anim::range::NAMES.iter().any(|n| s.eq_ignore_ascii_case(n)) =>
+                (Some(s.as_str()), trim_ws(rest)),
+            _ => (None, part),
+        };
+        let pct = crate::calc::parse_percentage(value, &Default::default())?;
+        (range.is_some() || (0.0..=100.0).contains(&pct)).then_some((range, pct))
     }).collect()
 }
 
 pub fn keyframe_selector(tokens: &[Token]) -> Option<String> {
-    Some(keyframe_percentages(tokens)?.into_iter().map(|k| format!("{k}%")).collect::<Vec<_>>().join(", "))
+    Some(keyframe_percentages(tokens)?.into_iter().map(|(range, pct)| match range {
+        Some(name) => format!("{} {pct}%", name.to_ascii_lowercase()),
+        None => format!("{pct}%"),
+    }).collect::<Vec<_>>().join(", "))
 }
 
 pub fn keyframe_property(name: &str) -> bool {
@@ -749,34 +936,19 @@ fn keyframe_text_in(tokens: &[Token], src: Option<Source>) -> String {
         .collect::<Vec<_>>().join(" ")
 }
 
-pub(crate) fn parse_keyframes(prelude: &[Token], block: &[Token], src: Option<Source>) -> KeyframesRule {
-    let name = trim_ws(prelude)
-        .iter()
-        .find_map(|t| match t {
-            Token::Ident(n) | Token::String(n) => Some(n.clone()),
-            _ => None,
-        })
-        .unwrap_or_default();
+fn parse_keyframes(prelude: &[Token], block: &[Token], src: Option<Source>) -> Option<KeyframesRule> {
+    let name = keyframes_name(prelude)?.to_owned();
     let mut keyframes = Vec::new();
-    let mut p = Parser { t: block, pos: 0, src };
-    loop {
-        while matches!(p.t.get(p.pos), Some(Token::Whitespace)) {
-            p.pos += 1;
-        }
-        if p.t.get(p.pos).is_none() {
-            break;
-        }
-        let prelude = p.consume_prelude(false);
-        if p.t.get(p.pos).is_none() {
-            break;
-        }
-        let body = p.consume_block();
-        let Some(keys) = keyframe_percentages(prelude) else { continue };
-        let offsets = keys.into_iter().map(|k| k / 100.).collect();
+    for item in items(block, List::Keyframes) {
+        let Some(body) = item.body else { continue };
+        let Some(keys) = keyframe_percentages(item.head) else { continue };
+        // A document timeline has no named ranges.
+        let offsets: Vec<_> = keys.into_iter().filter_map(|(range, k)| range.is_none().then_some(k / 100.)).collect();
+        if offsets.is_empty() { continue; }
         let declarations = keyframe_declarations(body, src);
         keyframes.push(Keyframe { offsets, declarations });
     }
-    KeyframesRule { name, keyframes }
+    Some(KeyframesRule { name, keyframes })
 }
 
 /// Parses the contents of a declaration block.
@@ -785,49 +957,24 @@ pub fn parse_declaration_list(tokens: &[Token]) -> Vec<Declaration> {
 }
 
 pub(crate) fn parse_declaration_list_in(tokens: &[Token], src: Option<Source>) -> Vec<Declaration> {
-    let mut out = Vec::new();
-    let mut p = Parser { t: tokens, pos: 0, src };
-    loop {
-        match p.t.get(p.pos) {
-            None => break,
-            Some(Token::Whitespace) | Some(Token::Semicolon) => p.pos += 1,
-            Some(Token::AtKeyword(_)) => {
-                p.pos += 1;
-                p.consume_prelude(true);
-                match p.t.get(p.pos) {
-                    Some(Token::Semicolon) => p.pos += 1,
-                    Some(Token::LeftBrace) => {
-                        p.consume_block();
-                    }
-                    _ => {}
-                }
-            }
-            Some(first) => {
-                let custom = matches!(first, Token::Ident(n) if n.starts_with("--"));
-                let start = p.pos;
-                let mut nested_rule = false;
-                while let Some(tok) = p.t.get(p.pos) {
-                    match tok {
-                        Token::Semicolon => break,
-                        // A `{}` block that is not a custom property's value
-                        // is a nested rule: it ends here and is dropped.
-                        Token::LeftBrace if !custom => {
-                            p.consume_block();
-                            nested_rule = true;
-                            break;
-                        }
-                        _ => p.skip_component_value(),
-                    }
-                }
-                if !nested_rule {
-                    if let Some(d) = parse_declaration(&p.t[start..p.pos], src) {
-                        out.push(d);
-                    }
-                }
-            }
-        }
+    declaration_list(tokens, src, List::Declarations)
+}
+
+fn declaration_list(tokens: &[Token], src: Option<Source>, list: List) -> Vec<Declaration> {
+    items(tokens, list).filter(|item| item.body.is_none())
+        .filter_map(|item| parse_declaration(item.head, src)).collect()
+}
+
+/// True when the `{}` block at `open` is all of the value of the declaration starting at
+/// `start` (CSS Syntax 3 §5.5.6): `name: {…}`, maybe `!important`.
+fn is_whole_value_block(t: &[Token], start: usize, open: usize, allow_important: bool) -> bool {
+    let named = matches!(trim_ws(&t[start..open]), [Token::Ident(_), rest @ ..] if matches!(trim_ws(rest), [Token::Colon]));
+    if !named { return false; }
+    match t.get(block_end(t, open) + 1..).unwrap_or_default().iter().find(|t| **t != Token::Whitespace) {
+        None | Some(Token::Semicolon) => true,
+        Some(Token::Delim('!')) => allow_important,
+        _ => false,
     }
-    out
 }
 
 pub(crate) fn parse_declaration(tokens: &[Token], src: Option<Source>) -> Option<Declaration> {
@@ -853,20 +1000,24 @@ pub(crate) fn parse_declaration(tokens: &[Token], src: Option<Source>) -> Option
             }
         }
     }
-    if !crate::values::valid_declaration_value(value, false) {
-        return None;
-    }
-    if value.is_empty() && !custom {
+    // The initial-value descriptor takes a <declaration-value>, including the empty one.
+    if value.is_empty() && !custom && !raw_name.eq_ignore_ascii_case("initial-value") {
         return None;
     }
     let name = if custom { raw_name.clone() } else { raw_name.to_ascii_lowercase() };
-    let mut val_vec = if custom && value.is_empty() {
+    let mut val_vec = if name == "src" {
+        crate::font_face::source_value(value)?
+    } else if !crate::values::valid_declaration_value(value, false) {
+        return None;
+    } else if custom && value.is_empty() {
         vec![Token::Whitespace]
     } else {
         value.to_vec()
     };
     crate::transform::webkit_unitless_px(&name, &mut val_vec);
-    if !custom {
+    // A function result is a descriptor. Its random keys belong to the
+    // typed result or, if untyped, to the property that receives it.
+    if !custom && name != "result" {
         crate::random_fn::canonicalize_random(&name, &mut val_vec);
     }
     let pending = crate::attr_ns::contains_subst(value);
@@ -875,13 +1026,60 @@ pub(crate) fn parse_declaration(tokens: &[Token], src: Option<Source>) -> Option
     Some(Declaration { name, value: val_vec, important, raw })
 }
 
-fn eval_supports(prelude: &[Token]) -> bool {
-    crate::cssom::eval_supports_tokens(prelude)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn braced_values_and_rule_boundaries_follow_the_list_grammar() {
+        let tokens = tokenize("--x: { a: b }; f:hover { opacity: 0 } color: blue; @media all {} top: 0");
+        let heads = |list| items(&tokens, list).map(|item| {
+            (crate::tokenizer::serialize(trim_ws(item.head)), item.body.is_some())
+        }).collect::<Vec<_>>();
+        let nested = heads(List::Nested);
+        assert_eq!(nested.len(), 5);
+        assert_eq!(nested[1], ("f:hover".into(), true));
+        assert_eq!(nested[2], ("color: blue".into(), false));
+        assert_eq!(nested[3], ("@media all".into(), true));
+        assert_eq!(heads(List::Inline).len(), 4);
+        let tokens = tokenize("color: {x} !important; color: {y};");
+        let blocks = |list| items(&tokens, list).filter(|item| item.body.is_some()).count();
+        assert_eq!(blocks(List::Declarations), 0);
+        assert_eq!(blocks(List::Nested), 1);
+        assert_eq!(blocks(List::Cssom { declarations: false }), 2);
+    }
+
+    #[test]
+    fn inline_declaration_recovery_pairs_braces() {
+        let decls = parse_inline_style("width: 2px; { height: 1px; { top: 0 } } width: 3px; color: red");
+        assert_eq!(decls.iter().map(|d| d.name.as_str()).collect::<Vec<_>>(), ["width", "color"]);
+        assert_eq!(decls[0].value, tokenize("2px"));
+    }
+
+    #[test]
+    fn border_declaration_text_uses_specified_colors_and_order() {
+        let decls = parse_inline_style("border: solid #abc 2px; border-left: #fff dashed; border-color: #000 #000; outline: var(--edge)");
+        let text = decls.iter().map(|d| d.declaration_value_text()).collect::<Vec<_>>();
+        assert_eq!(text, ["2px solid rgb(170, 187, 204)", "dashed rgb(255, 255, 255)", "rgb(0, 0, 0)", "var(--edge)"]);
+    }
+
+    #[test]
+    fn keyframes_share_name_validation_and_selectors() {
+        let css = r#"@keyframes none {} @keyframes "" {} @keyframes k extra {}
+                     @keyframes "none" { entry 20%, calc(25% + 25%) { opacity:.4; animation-delay:1s } }"#;
+        let sheet = parse_stylesheet(css);
+        let [CssRule::Keyframes(rule)] = sheet.rules.as_slice() else { panic!("only the quoted name is valid") };
+        assert_eq!(rule.name, "none");
+        assert_eq!(rule.keyframes[0].offsets, [0.5]);
+        assert_eq!(rule.keyframes[0].declarations.len(), 1);
+        let rules = cssom_rules(css, RuleContext::Sheet, false);
+        assert_eq!(rules.len(), 1);
+        assert_eq!(rules[0].children[0].prelude, "entry 20%, 50%");
+        assert!(keyframe_selector(&tokenize("10%, 120%")).is_none());
+        assert!(keyframe_selector(&tokenize("exit 10px")).is_none());
+        assert_eq!(crate::get_inline_property("animation: slide paused 400ms step-end, 'none' 1s", "animation"),
+            "400ms steps(1) paused slide, 1s \"none\"");
+    }
 
     #[test]
     fn parses_rules_at_rules_and_declarations() {

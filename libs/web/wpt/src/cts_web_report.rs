@@ -1,7 +1,8 @@
 #![forbid(unsafe_code)]
 
 //! The `cts-web` report: totals, the per-directory table, failure clusters, JSON and the text
-//! summary, with the GPU backend and HTTP transport the run used.
+//! summary (and the WPT scoreboard, which also counts subtests), with the GPU backend and HTTP
+//! transport the run used.
 
 use crate::cts_web_core::{CtsCaseResult, CtsOutcome};
 use std::collections::HashMap;
@@ -63,9 +64,88 @@ fn pct(n: usize, d: usize) -> f64 {
     if d == 0 { 0.0 } else { n as f64 * 100.0 / d as f64 }
 }
 
+/// Subtest counts and page outcomes of one scoreboard row.
+#[derive(Default)]
+struct Score {
+    pages: CtsDirSummary,
+    subtests: usize,
+    subtests_passed: usize,
+}
+
+impl Score {
+    fn of<'a>(name: &str, results: impl Iterator<Item = &'a CtsCaseResult>) -> Self {
+        let mut s = Self { pages: CtsDirSummary { dir: name.to_owned(), ..Default::default() }, ..Self::default() };
+        for c in results {
+            *match c.outcome {
+                CtsOutcome::Pass => &mut s.pages.passed,
+                CtsOutcome::Fail => &mut s.pages.failed,
+                CtsOutcome::Skip => &mut s.pages.skipped,
+                CtsOutcome::Timeout => &mut s.pages.timeout,
+                CtsOutcome::Error => &mut s.pages.errors,
+            } += 1;
+            s.subtests += c.subtests.len();
+            s.subtests_passed += c.subtests.iter().filter(|t| t.status == "PASS").count();
+        }
+        s
+    }
+}
+
+/// The table of scoreboard rows: page outcomes and pass rate, then subtests and theirs.
+fn score_table(title: &str, rows: &[Score]) -> String {
+    let width = rows.iter().map(|r| r.pages.dir.chars().count()).max().unwrap_or(0).max(title.len());
+    let mut s = format!("{title:<width$}  {:>6} {:>6} {:>7} {:>6} {:>6} {:>6} {:>7}  {:>15} {:>7}\n",
+        "pass", "fail", "timeout", "error", "skip", "total", "pages%", "subtests", "sub%");
+    for r in rows {
+        let p = &r.pages;
+        s.push_str(&format!("{:<width$}  {:>6} {:>6} {:>7} {:>6} {:>6} {:>6} {:>6.1}%  {:>15} {:>6.1}%\n",
+            p.dir, p.passed, p.failed, p.timeout, p.errors, p.skipped, p.total(), pct(p.passed, p.total() - p.skipped),
+            format!("{}/{}", r.subtests_passed, r.subtests), pct(r.subtests_passed, r.subtests)));
+    }
+    s
+}
+
+fn cluster_list(title: &str, clusters: &[CtsCluster]) -> String {
+    if clusters.is_empty() {
+        return String::new();
+    }
+    let mut s = format!("\nTop {} {title}:\n", clusters.len());
+    for (i, c) in clusters.iter().enumerate() {
+        s.push_str(&format!("{:>2}. [{}] {}\n      e.g. {}\n", i + 1, c.count, c.key, c.examples.join(", ")));
+    }
+    s
+}
+
+/// The `top` largest groups of `(key, id)` items; ties keep the order their keys first appeared.
+fn group<'a>(items: impl Iterator<Item = (String, &'a str)>, top: usize) -> Vec<CtsCluster> {
+    let mut at: HashMap<String, usize> = HashMap::new();
+    let mut out: Vec<CtsCluster> = Vec::new();
+    for (key, id) in items {
+        let i = *at.entry(key).or_insert_with_key(|key| {
+            out.push(CtsCluster { key: key.clone(), count: 0, examples: Vec::new() });
+            out.len() - 1
+        });
+        let c = &mut out[i];
+        c.count += 1;
+        if c.examples.len() < 3 && !c.examples.iter().any(|e| e == id) {
+            c.examples.push(id.to_owned());
+        }
+    }
+    out.sort_by(|a, b| b.count.cmp(&a.count));
+    out.truncate(top);
+    out
+}
+
+fn clusters_json(clusters: &[CtsCluster]) -> String {
+    use crate::json_str as js;
+    clusters.iter().map(|c| format!(
+        "{{\"key\":{},\"count\":{},\"examples\":[{}]}}",
+        js(&c.key), c.count, c.examples.iter().map(|e| js(e)).collect::<Vec<_>>().join(",")
+    )).collect::<Vec<_>>().join(",")
+}
+
 /// A failure detail with what varies between instances of one bug blanked: digit runs, quoted
 /// values and the test's own name.
-fn cluster_key(outcome: CtsOutcome, detail: &str) -> String {
+fn cluster_key(outcome: &str, detail: &str) -> String {
     let line = detail.lines().find(|l| !l.trim().is_empty()).unwrap_or("").trim();
     let mut key = String::with_capacity(line.len());
     let mut chars = line.chars().peekable();
@@ -88,7 +168,7 @@ fn cluster_key(outcome: CtsOutcome, detail: &str) -> String {
             c => key.push(c),
         }
     }
-    format!("{}: {}", outcome.name(), first_line(&key, 140))
+    format!("{outcome}: {}", first_line(&key, 140))
 }
 
 impl CtsReport {
@@ -121,23 +201,37 @@ impl CtsReport {
 
     /// The `top` largest groups of failing, timed-out and erroring cases.
     pub fn clusters(&self, top: usize) -> Vec<CtsCluster> {
-        let mut by_key: HashMap<String, CtsCluster> = HashMap::new();
-        let mut order = Vec::new();
-        for c in self.results.iter().filter(|c| !matches!(c.outcome, CtsOutcome::Pass | CtsOutcome::Skip)) {
-            let key = cluster_key(c.outcome, &c.detail);
-            let entry = by_key.entry(key.clone()).or_insert_with(|| {
-                order.push(key.clone());
-                CtsCluster { key, count: 0, examples: Vec::new() }
-            });
-            entry.count += 1;
-            if entry.examples.len() < 3 {
-                entry.examples.push(c.id.clone());
-            }
-        }
-        let mut out: Vec<CtsCluster> = order.into_iter().filter_map(|k| by_key.remove(&k)).collect();
-        out.sort_by(|a, b| b.count.cmp(&a.count));
-        out.truncate(top);
-        out
+        group(self.results.iter().filter(|c| !matches!(c.outcome, CtsOutcome::Pass | CtsOutcome::Skip))
+            .map(|c| (cluster_key(c.outcome.name(), &c.detail), c.id.as_str())), top)
+    }
+
+    /// The `top` largest groups of failing testharness subtests (by status and message), counted
+    /// per subtest: the bug that fails the most of them comes first.
+    pub fn subtest_clusters(&self, top: usize) -> Vec<CtsCluster> {
+        group(self.results.iter().flat_map(|c| c.subtests.iter()
+            .filter(|t| !matches!(t.status.as_str(), "PASS" | "PRECONDITION_FAILED"))
+            .map(move |t| (cluster_key(&t.status, t.message.as_deref().unwrap_or("")), c.id.as_str()))), top)
+    }
+
+    /// The `--suite wpt` summary: page and subtest totals, a row per requested directory and per
+    /// test directory, and the largest subtest and page failure clusters.
+    pub fn wpt_summary_text(&self, subdirs: &[String], top_clusters: usize) -> String {
+        let all = Score::of("", self.results.iter());
+        let mut s = format!(
+            "WPT scoreboard ({}): {} pages: {} passed ({:.1}% of run), {} failed, {} timeout, {} errors, {} skipped in {} ms\n\
+             subtests: {}/{} passed ({:.1}%); a page that never reported adds none\ngpu backend: {}; http: {}\n\n",
+            self.suite, self.total, self.passed, self.pass_rate_pct(), self.failed, self.timeout, self.errors, self.skipped, self.elapsed_ms,
+            all.subtests_passed, all.subtests, pct(all.subtests_passed, all.subtests), self.backend, self.transport
+        );
+        let requested: Vec<Score> = subdirs.iter().map(|sub| Score::of(sub, self.results.iter()
+            .filter(|c| c.dir.strip_prefix(sub.as_str()).is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))))).collect();
+        s.push_str(&score_table("requested", &requested));
+        let dirs: Vec<Score> = self.dirs.iter().map(|d| Score::of(&d.dir, self.results.iter().filter(|c| c.dir == d.dir))).collect();
+        s.push('\n');
+        s.push_str(&score_table("directory", &dirs));
+        s.push_str(&cluster_list("failing-subtest clusters", &self.subtest_clusters(top_clusters)));
+        s.push_str(&cluster_list("page failure clusters", &self.clusters(top_clusters)));
+        s
     }
 
     pub fn to_json(&self) -> String {
@@ -152,11 +246,12 @@ impl CtsReport {
         )).collect();
         s.push_str(&dirs.join(","));
         s.push_str("],\"clusters\":[");
-        let clusters: Vec<String> = self.clusters(25).iter().map(|c| format!(
-            "{{\"key\":{},\"count\":{},\"examples\":[{}]}}",
-            js(&c.key), c.count, c.examples.iter().map(|e| js(e)).collect::<Vec<_>>().join(",")
-        )).collect();
-        s.push_str(&clusters.join(","));
+        s.push_str(&clusters_json(&self.clusters(25)));
+        if self.suite == "wpt" {
+            let all = Score::of("", self.results.iter());
+            s.push_str(&format!("],\"subtests_total\":{},\"subtests_passed\":{},\"subtest_clusters\":[", all.subtests, all.subtests_passed));
+            s.push_str(&clusters_json(&self.subtest_clusters(25)));
+        }
         s.push_str("],\"results\":[");
         for (i, c) in self.results.iter().enumerate() {
             let subtests: Vec<String> = c.subtests.iter().map(|t| format!(
@@ -184,13 +279,7 @@ impl CtsReport {
         for d in &self.dirs {
             s.push_str(&format!("{:<width$}  {:>6} {:>6} {:>6} {:>7} {:>6} {:>6}\n", d.dir, d.passed, d.failed, d.skipped, d.timeout, d.errors, d.total()));
         }
-        let clusters = self.clusters(top_clusters);
-        if !clusters.is_empty() {
-            s.push_str(&format!("\nTop {} failure clusters:\n", clusters.len()));
-            for (i, c) in clusters.iter().enumerate() {
-                s.push_str(&format!("{:>2}. [{}] {}\n      e.g. {}\n", i + 1, c.count, c.key, c.examples.join(", ")));
-            }
-        }
+        s.push_str(&cluster_list("failure clusters", &self.clusters(top_clusters)));
         s
     }
 }

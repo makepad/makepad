@@ -51,16 +51,16 @@ fn anonymous_content_style(fs: &ComputedStyle, legacy_std_clamp: bool) -> (BoxKi
     dst.justify_content = src.justify_content;
     dst.align_items = src.align_items;
     dst.align_content = src.align_content;
-    dst.justify_items = src.justify_items;
-    dst.row_gap = src.row_gap.clone();
-    dst.column_gap = src.column_gap.clone();
-    dst.column_gap_normal = src.column_gap_normal;
-    dst.grid_template_columns = src.grid_template_columns.clone();
-    dst.grid_template_rows = src.grid_template_rows.clone();
-    dst.grid_auto_columns = src.grid_auto_columns.clone();
-    dst.grid_auto_rows = src.grid_auto_rows.clone();
-    dst.grid_auto_flow = src.grid_auto_flow;
-    dst.grid_template_areas = src.grid_template_areas.clone();
+    dst.grid_mut().justify_items = src.grid.justify_items;
+    dst.limits_mut().row_gap = src.limits.row_gap.clone();
+    dst.limits_mut().column_gap = src.limits.column_gap.clone();
+    dst.limits_mut().column_gap_normal = src.limits.column_gap_normal;
+    dst.grid_mut().grid_template_columns = src.grid.grid_template_columns.clone();
+    dst.grid_mut().grid_template_rows = src.grid.grid_template_rows.clone();
+    dst.grid_mut().grid_auto_columns = src.grid.grid_auto_columns.clone();
+    dst.grid_mut().grid_auto_rows = src.grid.grid_auto_rows.clone();
+    dst.grid_mut().grid_auto_flow = src.grid.grid_auto_flow;
+    dst.grid_mut().grid_template_areas = src.grid.grid_template_areas.clone();
     dst.blockify_children = src.blockify_children;
     dst.ext = src.ext.clone();
     (kind, Arc::new(style))
@@ -189,12 +189,13 @@ pub(crate) fn layout_fieldset<'a>(
             (border_top - leg_outer_h) * 0.5 + lf.margin.top
         };
         lf.pos = Point::new(leg_x, final_leg_y - (border_top + padding_top));
+        lf.is_legend = leg_outer_h <= border_top || (lf.lines.is_empty() && lf.children.is_empty());
         inner.children.push(lf);
     }
 
     if let Some(cbox) = content {
         let content_h_avail = layout_h.map(|h| {
-            if b.style.box_style.box_sizing == BoxSizing::BorderBox {
+            if b.style.box_style.limits.box_sizing == BoxSizing::BorderBox {
                 (h - extra_top).max(0.0)
             } else {
                 h

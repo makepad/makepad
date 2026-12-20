@@ -1,7 +1,7 @@
 //! CharacterData offsets and counts are unsigned UTF-16 code-unit indices.
 //! Preserves unpaired UTF-16 surrogates via `Documents::utf16_cdata`.
 use crate::custom_elements_js::mutated;
-use crate::js_host::{accessor, method, own, with_host, HostClass, WebHost};
+use crate::js_host::{accessor, method, own, node_parts, with_dom_node, host_parts, with_host, WebHost};
 use makepad_js::error::JsResult;
 use makepad_js::vm::Vm;
 use makepad_js::{JsContext, JsValue};
@@ -104,33 +104,30 @@ pub(crate) fn write_cdata_js(cx: &mut JsContext, n: NodeId, raw: JsValue, lossy:
         });
     }
     let units = js_val_to_utf16(cx, raw, lossy)?;
-    with_host(cx, |_, h| {
-        let old_len = units_of(h, n).map_or(0, |u| u.len());
-        crate::ranges::data_changed(h, n, 0, old_len, units.len());
-        store_units(h, n, units);
-        Ok(())
-    })
+    let (_, h) = host_parts(cx)?;
+    let old_len = units_of(h, n).map_or(0, |u| u.len());
+    crate::ranges::data_changed(h, n, 0, old_len, units.len());
+    store_units(h, n, units);
+    Ok(())
 }
 
 pub(crate) fn install(vm: &mut Vm, h: &WebHost) {
-    let proto = h.protos["CharacterData"];
+    let proto = h.bootstrap_root_proto("CharacterData");
     accessor(
         vm,
         proto,
         "length",
         Some(|cx, t, _| {
-            with_host(cx, |vm, h| {
-                let n = h.node(vm, t, HostClass::Node)?;
-                if let Some(u) = h.documents.utf16_cdata.get(&n) {
-                    return Ok(JsValue::number(u.len() as f64));
-                }
-                let data = h
-                    .page
-                    .dom
-                    .character_data(n)
-                    .ok_or_else(|| vm.type_error("Expected CharacterData"))?;
-                Ok(JsValue::number(data.encode_utf16().count() as f64))
-            })
+            let (vm, h, n) = node_parts(cx, t)?;
+            if let Some(u) = h.documents.utf16_cdata.get(&n) {
+                return Ok(JsValue::number(u.len() as f64));
+            }
+            let data = h
+                .page
+                .dom
+                .character_data(n)
+                .ok_or_else(|| vm.type_error("Expected CharacterData"))?;
+            Ok(JsValue::number(data.encode_utf16().count() as f64))
         }),
         None,
     );
@@ -141,11 +138,10 @@ pub(crate) fn install(vm: &mut Vm, h: &WebHost) {
     method(vm, proto, "replaceData", 3, |cx, t, a| edit(cx, t, a, Operation::Replace));
     accessor(
         vm,
-        h.protos["Text"],
+        h.bootstrap_root_proto("Text"),
         "wholeText",
         Some(|cx, t, _| {
-            let units = with_host(cx, |vm, h| {
-                let n = h.node(vm, t, HostClass::Node)?;
+            let units = with_dom_node(cx, t, |vm, h, n| {
                 if !matches!(h.page.dom.node(n).map(|v| &v.data), Some(makepad_web_dom::NodeData::Text(_))) {
                     return Err(vm.type_error("Expected Text"));
                 }
@@ -186,8 +182,7 @@ enum Operation {
 
 fn edit(cx: &mut JsContext, this: JsValue, a: &[JsValue], op: Operation) -> JsResult<JsValue> {
     use Operation::*;
-    let n = with_host(cx, |vm, h| {
-        let n = h.node(vm, this, HostClass::Node)?;
+    let n = with_dom_node(cx, this, |vm, h, n| {
         if h.page.dom.character_data(n).is_none() {
             return Err(vm.type_error("Expected CharacterData"));
         }

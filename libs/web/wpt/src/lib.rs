@@ -2,10 +2,10 @@
 
 //! A WPT-compatible CSS conformance runner for the MakepadOS web browser.
 //!
-//! It runs the three kinds of CSS tests the Web Platform Tests use:
+//! It runs the four kinds of CSS tests the Web Platform Tests use:
 //! reftests (`<link rel=match|mismatch>`, rendered by the software
 //! rasterizer and compared pixel by pixel within `<meta name=fuzzy>`),
-//! `check-layout-th.js` layout assertions and `testharness.js` tests. Pages
+//! crashtests, `check-layout-th.js` layout assertions and `testharness.js` tests. Pages
 //! load through [`WptLoopbackServer`] from a built-in corpus, a WPT checkout on
 //! disk (`MAKEPAD_WPT_ROOT`) or both. A pool of
 //! worker threads each reuses one script-free and one scripted
@@ -13,10 +13,12 @@
 //!
 //! [`WptReport`] scores a run per module and per test kind, as JSON and
 //! Markdown, and [`compare_reports`] diffs two runs (fixed and regressed).
+//! Next to test files it counts subtests as wpt.fyi does
+//! ([`WptCaseResult::subtest_score`]).
 //!
-//! The `cts-web` runner (`cts_web_core`, enabled via `--features cts-3d`) runs the external
-//! WebAudio (WPT), WebGL 1/2 (Khronos) and WebGPU CTS suites headless, on a loopback
-//! `http://localhost` origin.
+//! The `cts-web` runner (`cts_web_core`, enabled via `--features cts-3d`) runs external suites
+//! headless, on a loopback `http://localhost` origin: any directory of a WPT checkout
+//! (`cts_wpt`), and the WebGL 1/2 (Khronos) and WebGPU CTS.
 
 mod corpus_core;
 mod corpus_hard;
@@ -28,15 +30,21 @@ mod corpus_wave5;
 #[cfg(feature = "cts-3d")]
 pub mod cts_web_core;
 #[cfg(feature = "cts-3d")]
+mod cts_web_devices;
+#[cfg(feature = "cts-3d")]
 pub mod cts_web_report;
 #[cfg(feature = "cts-3d")]
 pub mod cts_web_server;
+#[cfg(feature = "cts-3d")]
+mod cts_wpt_handlers;
 #[cfg(feature = "cts-3d")]
 pub mod cts_webaudio;
 #[cfg(feature = "cts-3d")]
 pub mod cts_webgl;
 #[cfg(feature = "cts-3d")]
 pub mod cts_webgpu;
+#[cfg(feature = "cts-3d")]
+pub mod cts_wpt;
 mod discovery;
 mod http_pipes;
 mod http_server;
@@ -44,6 +52,7 @@ mod http_sub;
 #[cfg(test)]
 mod http_tests;
 mod runner;
+mod script_tests;
 mod shims;
 mod testdriver;
 mod xhtml;
@@ -62,6 +71,7 @@ use std::time::Duration;
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum WptTestKind {
     Reftest,
+    Crashtest,
     CheckLayout,
     Testharness,
 }
@@ -69,6 +79,7 @@ pub enum WptTestKind {
 impl WptTestKind {
     pub fn name(self) -> &'static str {
         match self {
+            Self::Crashtest => "crashtest",
             Self::Reftest => "reftest",
             Self::CheckLayout => "check_layout",
             Self::Testharness => "testharness",
@@ -149,7 +160,24 @@ pub struct WptCaseResult {
     pub elapsed_us: u64,
     pub detail: String,
     pub diff: Option<PixelDiff>,
+    /// A harness page's subtests (those that finished before a timeout,
+    /// and the rest as failed). A case with variants holds every variant's,
+    /// one entry standing for a variant that reported none (a reftest's).
     pub subtests: Vec<WptSubtestResult>,
+}
+
+impl WptCaseResult {
+    /// `(passed, total)` subtests as wpt.fyi counts them: the reported
+    /// subtests, else one for the page's own outcome (a reftest, or a
+    /// harness page that timed out or failed before reporting any); a skip
+    /// counts none.
+    pub fn subtest_score(&self) -> (usize, usize) {
+        match self.outcome {
+            WptOutcome::Skip => (0, 0),
+            _ if self.subtests.is_empty() => (usize::from(self.outcome == WptOutcome::Pass), 1),
+            _ => (self.subtests.iter().filter(|t| t.passed).count(), self.subtests.len()),
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -165,6 +193,9 @@ pub struct WptRunConfig {
     /// Off by default, and off for every published score: the fast harness also runs a
     /// `<body onload>` attribute the engine did not make the window's load handler.
     pub body_onload_stand_in: bool,
+    /// Also paint each screen snapshot as a culled scene and require exact
+    /// agreement with the reference display list before WPT fuzzy matching.
+    pub verify_scenes: bool,
     /// Keeps cases whose module starts with this.
     pub module_filter: Option<String>,
     /// Keeps cases whose id contains this.
@@ -183,6 +214,7 @@ impl Default for WptRunConfig {
             per_test_timeout: Duration::from_secs(5),
             use_fast_shims: true,
             body_onload_stand_in: false,
+            verify_scenes: false,
             module_filter: None,
             name_filter: None,
             dump_diff_dir: None,
@@ -210,12 +242,20 @@ pub struct ModuleScore {
     pub skipped: usize,
     pub timeout: usize,
     pub errors: usize,
+    pub crashtest_pass: usize,
+    pub crashtest_total: usize,
     pub reftest_pass: usize,
     pub reftest_total: usize,
     pub check_layout_pass: usize,
     pub check_layout_total: usize,
     pub testharness_pass: usize,
     pub testharness_total: usize,
+    /// wpt.fyi's subtests ([`WptCaseResult::subtest_score`]) of every kind.
+    pub subtests_passed: usize,
+    pub subtests_total: usize,
+    /// The part of those from check-layout and testharness pages.
+    pub harness_subtests_passed: usize,
+    pub harness_subtests_total: usize,
 }
 
 impl ModuleScore {
@@ -225,6 +265,10 @@ impl ModuleScore {
 
     pub fn pass_rate_pct(&self) -> f64 {
         pct(self.passed, self.total() - self.skipped)
+    }
+
+    pub fn subtest_pass_rate_pct(&self) -> f64 {
+        pct(self.subtests_passed, self.subtests_total)
     }
 }
 
@@ -240,13 +284,18 @@ pub struct WptReport {
     pub skipped: usize,
     pub timeout: usize,
     pub errors: usize,
+    /// As [`ModuleScore`]'s, over every module.
+    pub subtests_passed: usize,
+    pub subtests_total: usize,
+    pub harness_subtests_passed: usize,
+    pub harness_subtests_total: usize,
     pub elapsed_ms: u64,
     /// Sorted by module.
     pub modules: Vec<ModuleScore>,
     pub results: Vec<WptCaseResult>,
 }
 
-fn json_str(s: &str) -> String {
+pub(crate) fn json_str(s: &str) -> String {
     let mut out = String::with_capacity(s.len() + 2);
     out.push('"');
     for c in s.chars() {
@@ -283,6 +332,7 @@ impl WptReport {
             *total += 1;
             if c.outcome != WptOutcome::Skip {
                 let (p, t) = match c.kind {
+                    WptTestKind::Crashtest => (&mut m.crashtest_pass, &mut m.crashtest_total),
                     WptTestKind::Reftest => (&mut m.reftest_pass, &mut m.reftest_total),
                     WptTestKind::CheckLayout => (&mut m.check_layout_pass, &mut m.check_layout_total),
                     WptTestKind::Testharness => (&mut m.testharness_pass, &mut m.testharness_total),
@@ -290,6 +340,19 @@ impl WptReport {
                 *t += 1;
                 *p += usize::from(pass);
             }
+            let (sp, st) = c.subtest_score();
+            m.subtests_passed += sp;
+            m.subtests_total += st;
+            if matches!(c.kind, WptTestKind::CheckLayout | WptTestKind::Testharness) {
+                m.harness_subtests_passed += sp;
+                m.harness_subtests_total += st;
+            }
+        }
+        for m in modules.values() {
+            r.subtests_passed += m.subtests_passed;
+            r.subtests_total += m.subtests_total;
+            r.harness_subtests_passed += m.harness_subtests_passed;
+            r.harness_subtests_total += m.harness_subtests_total;
         }
         r.total = results.len();
         r.modules = modules.into_values().collect();
@@ -303,21 +366,30 @@ impl WptReport {
         pct(self.passed, self.total - self.skipped)
     }
 
+    /// Passed subtests over all of them, as wpt.fyi scores a run.
+    pub fn subtest_pass_rate_pct(&self) -> f64 {
+        pct(self.subtests_passed, self.subtests_total)
+    }
+
     pub fn tests_per_sec(&self) -> f64 {
         if self.elapsed_ms == 0 { 0.0 } else { self.total as f64 * 1000.0 / self.elapsed_ms as f64 }
     }
 
     pub fn to_json(&self) -> String {
         let mut s = format!(
-            "{{\"total\":{},\"passed\":{},\"failed\":{},\"skipped\":{},\"timeout\":{},\"errors\":{},\"elapsed_ms\":{},\"pass_rate_pct\":{:.2},\"modules\":[",
-            self.total, self.passed, self.failed, self.skipped, self.timeout, self.errors, self.elapsed_ms, self.pass_rate_pct()
+            "{{\"total\":{},\"passed\":{},\"failed\":{},\"skipped\":{},\"timeout\":{},\"errors\":{},\"elapsed_ms\":{},\"pass_rate_pct\":{:.2},\
+             \"subtests_passed\":{},\"subtests_total\":{},\"subtest_pass_rate_pct\":{:.2},\"harness_subtests_passed\":{},\"harness_subtests_total\":{},\"modules\":[",
+            self.total, self.passed, self.failed, self.skipped, self.timeout, self.errors, self.elapsed_ms, self.pass_rate_pct(),
+            self.subtests_passed, self.subtests_total, self.subtest_pass_rate_pct(), self.harness_subtests_passed, self.harness_subtests_total
         );
         for (i, m) in self.modules.iter().enumerate() {
             s.push_str(&format!(
-                "{}{{\"module\":{},\"passed\":{},\"failed\":{},\"skipped\":{},\"timeout\":{},\"errors\":{},\"total\":{},\"pass_rate_pct\":{:.2},\"reftest\":[{},{}],\"check_layout\":[{},{}],\"testharness\":[{},{}]}}",
+                "{}{{\"module\":{},\"passed\":{},\"failed\":{},\"skipped\":{},\"timeout\":{},\"errors\":{},\"total\":{},\"pass_rate_pct\":{:.2},\"crashtest\":[{},{}],\"reftest\":[{},{}],\"check_layout\":[{},{}],\"testharness\":[{},{}],\
+                 \"subtests_passed\":{},\"subtests_total\":{},\"subtest_pass_rate_pct\":{:.2},\"harness_subtests_passed\":{},\"harness_subtests_total\":{}}}",
                 if i > 0 { "," } else { "" }, json_str(&m.module), m.passed, m.failed, m.skipped, m.timeout, m.errors, m.total(),
-                m.pass_rate_pct(), m.reftest_pass, m.reftest_total, m.check_layout_pass, m.check_layout_total,
-                m.testharness_pass, m.testharness_total
+                m.pass_rate_pct(), m.crashtest_pass, m.crashtest_total, m.reftest_pass, m.reftest_total, m.check_layout_pass, m.check_layout_total,
+                m.testharness_pass, m.testharness_total,
+                m.subtests_passed, m.subtests_total, m.subtest_pass_rate_pct(), m.harness_subtests_passed, m.harness_subtests_total
             ));
         }
         s.push_str("],\"results\":[");
@@ -341,12 +413,14 @@ impl WptReport {
     }
 
     /// Reads back the cases of [`to_json`](Self::to_json): ids, modules,
-    /// kinds, outcomes and details, enough for [`compare_reports`].
+    /// kinds, outcomes, details and subtests, enough for [`compare_reports`]
+    /// and the same scores.
     pub fn from_json(json: &str) -> Option<Self> {
         let v = runner::parse_json(json)?;
         let mut results = Vec::new();
         for c in v.get("results")?.as_arr()? {
             let kind = match c.get("kind")?.as_str()? {
+                "crashtest" => WptTestKind::Crashtest,
                 "reftest" => WptTestKind::Reftest,
                 "check_layout" => WptTestKind::CheckLayout,
                 _ => WptTestKind::Testharness,
@@ -359,7 +433,13 @@ impl WptReport {
                 elapsed_us: c.get("elapsed_us").and_then(|v| v.as_f64()).unwrap_or(0.0) as u64,
                 detail: c.get("detail").and_then(|v| v.as_str()).unwrap_or("").to_owned(),
                 diff: None,
-                subtests: Vec::new(),
+                subtests: c.get("subtests").and_then(|v| v.as_arr()).map_or_else(Vec::new, |list| {
+                    list.iter().map(|t| WptSubtestResult {
+                        name: t.get("name").and_then(|v| v.as_str()).unwrap_or("").to_owned(),
+                        passed: t.get("passed") == Some(&runner::Json::Bool(true)),
+                        message: t.get("message").and_then(|v| v.as_str()).map(str::to_owned),
+                    }).collect()
+                }),
             });
         }
         let elapsed = v.get("elapsed_ms").and_then(|v| v.as_f64()).unwrap_or(0.0) as u64;
@@ -368,20 +448,34 @@ impl WptReport {
 
     pub fn to_markdown(&self) -> String {
         let mut s = String::from(
-            "| Module | Pass | Fail | Skip | Timeout | Error | Total | Pass % | Reftest | check-layout | testharness |\n|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|\n",
+            "| Module | Pass | Fail | Skip | Timeout | Error | Total | Pass % | Reftest | check-layout | testharness | Subtests | Subtest % |\n\
+             |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|\n",
         );
         for m in &self.modules {
             s.push_str(&format!(
-                "| {} | {} | {} | {} | {} | {} | {} | {:.1} | {}/{} | {}/{} | {}/{} |\n",
+                "| {} | {} | {} | {} | {} | {} | {} | {:.1} | {}/{} | {}/{} | {}/{} | {}/{} | {:.1} |\n",
                 m.module, m.passed, m.failed, m.skipped, m.timeout, m.errors, m.total(), m.pass_rate_pct(),
-                m.reftest_pass, m.reftest_total, m.check_layout_pass, m.check_layout_total, m.testharness_pass, m.testharness_total
+                m.reftest_pass, m.reftest_total, m.check_layout_pass, m.check_layout_total, m.testharness_pass, m.testharness_total,
+                m.subtests_passed, m.subtests_total, m.subtest_pass_rate_pct()
             ));
         }
+        let crashes: usize = self.modules.iter().map(|m| m.crashtest_total).sum();
+        let survived: usize = self.modules.iter().map(|m| m.crashtest_pass).sum();
+        let reftest_passed = self.subtests_passed - self.harness_subtests_passed - survived;
+        let reftest_total = self.subtests_total - self.harness_subtests_total - crashes;
         s.push_str(&format!(
-            "| **All** | **{}** | **{}** | **{}** | **{}** | **{}** | **{}** | **{:.1}** | | | |\n\n{} tests in {} ms ({:.0} tests/s)\n",
+            "| **All** | **{}** | **{}** | **{}** | **{}** | **{}** | **{}** | **{:.1}** | | | | **{}/{}** | **{:.1}** |\n\n\
+             {} tests in {} ms ({:.0} tests/s)\n\n\
+             Subtests (as wpt.fyi counts them): {}/{} ({:.1}%): reftest {}/{}, check-layout and testharness {}/{}\n",
             self.passed, self.failed, self.skipped, self.timeout, self.errors, self.total, self.pass_rate_pct(),
-            self.total, self.elapsed_ms, self.tests_per_sec()
+            self.subtests_passed, self.subtests_total, self.subtest_pass_rate_pct(),
+            self.total, self.elapsed_ms, self.tests_per_sec(),
+            self.subtests_passed, self.subtests_total, self.subtest_pass_rate_pct(),
+            reftest_passed, reftest_total, self.harness_subtests_passed, self.harness_subtests_total
         ));
+        if crashes > 0 {
+            s.push_str(&format!("Crashtests: {survived}/{crashes}\n"));
+        }
         s
     }
 }
@@ -391,6 +485,11 @@ impl WptReport {
 pub struct ReportDiff {
     pub before_passed: usize,
     pub after_passed: usize,
+    /// wpt.fyi's subtests ([`WptReport::subtests_passed`]) of either run.
+    pub before_subtests_passed: usize,
+    pub after_subtests_passed: usize,
+    pub before_subtests_total: usize,
+    pub after_subtests_total: usize,
     /// `(module, before %, after %)` for every module in either run.
     pub module_deltas: Vec<(String, f64, f64)>,
     /// Ids that did not pass before (failed, timed out, skipped) and pass now.
@@ -402,8 +501,12 @@ pub struct ReportDiff {
 impl ReportDiff {
     pub fn to_markdown(&self) -> String {
         let mut s = format!(
-            "Passed {} -> {} ({:+})\n\n| Module | Before % | After % | Delta |\n|---|---:|---:|---:|\n",
-            self.before_passed, self.after_passed, self.after_passed as i64 - self.before_passed as i64
+            "Passed {} -> {} ({:+})\nSubtests passed {}/{} -> {}/{} ({:+} passed, {:+} total)\n\n\
+             | Module | Before % | After % | Delta |\n|---|---:|---:|---:|\n",
+            self.before_passed, self.after_passed, self.after_passed as i64 - self.before_passed as i64,
+            self.before_subtests_passed, self.before_subtests_total, self.after_subtests_passed, self.after_subtests_total,
+            self.after_subtests_passed as i64 - self.before_subtests_passed as i64,
+            self.after_subtests_total as i64 - self.before_subtests_total as i64
         );
         for (m, b, a) in &self.module_deltas {
             s.push_str(&format!("| {m} | {b:.1} | {a:.1} | {:+.1} |\n", a - b));
@@ -423,7 +526,15 @@ impl ReportDiff {
 pub fn compare_reports(before: &WptReport, after: &WptReport) -> ReportDiff {
     let outcome = |r: &WptReport| r.results.iter().map(|c| (c.id.clone(), c.outcome)).collect::<HashMap<_, _>>();
     let (b, a) = (outcome(before), outcome(after));
-    let mut d = ReportDiff { before_passed: before.passed, after_passed: after.passed, ..Default::default() };
+    let mut d = ReportDiff {
+        before_passed: before.passed,
+        after_passed: after.passed,
+        before_subtests_passed: before.subtests_passed,
+        after_subtests_passed: after.subtests_passed,
+        before_subtests_total: before.subtests_total,
+        after_subtests_total: after.subtests_total,
+        ..Default::default()
+    };
     let mut modules: Vec<String> = before.modules.iter().chain(&after.modules).map(|m| m.module.clone()).collect();
     modules.sort();
     modules.dedup();
@@ -467,13 +578,17 @@ pub fn run_builtin_corpus(config: &WptRunConfig) -> WptReport {
 }
 
 const USAGE: &str = "usage: wpt-css [--builtin] [--wpt-root DIR] [--subdir css] [--module PREFIX] [--filter TEXT] \
-[--threads N] [--timeout-ms N] [--max N] [--viewport WxH] [--real-testharness] [--body-onload-stand-in] [--dump-diff DIR] [--json FILE] [--markdown] [--baseline FILE]";
+[--threads N] [--timeout-ms N] [--max N] [--viewport WxH] [--real-testharness] [--body-onload-stand-in] [--verify-scenes] [--dump-diff DIR] [--json FILE] [--markdown] [--baseline FILE]\n\
+A corpus cut down to css/ also needs the helper scripts that CSS tests load from other directories \
+(for example html/resources/common.js, wai-aria/scripts/aria-utils.js, web-animations/testcommon.js, \
+html/semantics/popovers/resources/popover-utils.js); a script the tree lacks is named on stderr.";
 
-/// The `wpt-css` command line. Exit status: 0 done, 1 regressions against
-/// `--baseline`, 2 a usage or I/O error.
+/// The `wpt-css` command line returns 1 for baseline regressions or errors
+/// during scene verification, 2 for usage or I/O errors, and 0 otherwise.
 pub fn cli_main(args: &[String]) -> i32 {
     let mut config = WptRunConfig { wpt_root: wpt_root_from_env(), ..WptRunConfig::default() };
     let (mut builtin, mut subdir, mut json, mut markdown, mut baseline) = (false, None, None, false, None);
+    let mut crash_page = None;
     let mut it = args.iter();
     while let Some(arg) = it.next() {
         let mut value = || it.next().cloned().ok_or(());
@@ -482,6 +597,8 @@ pub fn cli_main(args: &[String]) -> i32 {
             "--markdown" => { markdown = true; Ok(()) }
             "--real-testharness" => { config.use_fast_shims = false; Ok(()) }
             "--body-onload-stand-in" => { config.body_onload_stand_in = true; Ok(()) }
+            "--verify-scenes" => { config.verify_scenes = true; Ok(()) }
+            "--crash-page" => value().map(|v| crash_page = Some(v)),
             "--wpt-root" => value().map(|v| config.wpt_root = Some(v.into())),
             "--subdir" => value().map(|v| subdir = Some(v)),
             "--module" => value().map(|v| config.module_filter = Some(v)),
@@ -506,12 +623,36 @@ pub fn cli_main(args: &[String]) -> i32 {
             return 2;
         }
     }
+    if let Some(path) = crash_page {
+        // Internal native worker. No directory walk or output files in a child.
+        let base = path.split(['?', '#']).next().unwrap_or(&path);
+        let Some(mut case) = case_for(base, &PageMetadata::default()) else { return 2 };
+        if config.wpt_root.is_none() || case.kind != WptTestKind::Crashtest { return 2 }
+        case.rel_path = path;
+        let timeout = config.per_test_timeout;
+        let (send, receive) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = send.send(run_wpt_cases(&[case], Arc::default(), &config));
+        });
+        return match receive.recv_timeout(timeout) {
+            Ok(report) => {
+                println!("{}", report.to_json());
+                0
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => 124,
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => 1,
+        };
+    }
     let report = if builtin || config.wpt_root.is_none() {
         run_builtin_corpus(&config)
     } else {
         let root = config.wpt_root.clone().expect("checked");
         match discover_wpt_dir(&root, Some(subdir.as_deref().unwrap_or("css"))) {
-            Ok(cases) => run_wpt_cases(&cases, Arc::new(HashMap::new()), &config),
+            Ok(cases) => {
+                // In the JIT the executable is the host, not this CLI.
+                let exe = std::env::current_exe().ok().filter(|p| p.file_stem().is_some_and(|s| s == "wpt-css"));
+                runner::run_cases(&cases, Arc::default(), &config, exe.as_deref())
+            }
             Err(e) => {
                 eprintln!("wpt-css: cannot read {}: {e}", root.display());
                 return 2;
@@ -521,7 +662,11 @@ pub fn cli_main(args: &[String]) -> i32 {
     if markdown {
         print!("{}", report.to_markdown());
     } else {
-        println!("{}/{} passed ({:.1}%) in {} ms", report.passed, report.total, report.pass_rate_pct(), report.elapsed_ms);
+        println!(
+            "{}/{} tests passed ({:.1}%) | {}/{} subtests passed ({:.1}%) in {} ms",
+            report.passed, report.total, report.pass_rate_pct(),
+            report.subtests_passed, report.subtests_total, report.subtest_pass_rate_pct(), report.elapsed_ms
+        );
     }
     if let Some(path) = json {
         if let Err(e) = std::fs::write(&path, report.to_json()) {
@@ -539,6 +684,14 @@ pub fn cli_main(args: &[String]) -> i32 {
         if !diff.regressions.is_empty() {
             return 1;
         }
+    }
+    if config.verify_scenes {
+        let mut failed = false;
+        for result in report.results.iter().filter(|r| r.outcome == WptOutcome::Error) {
+            eprintln!("{} {}", result.id, result.detail);
+            failed = true;
+        }
+        if failed { return 1; }
     }
     0
 }

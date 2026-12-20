@@ -289,8 +289,9 @@ fn hover_fast_path_paint_only_and_layout_fallback_match_exactly() {
         "paint-only hover must update .card background"
     );
     assert!(
-        list.items.iter().any(|it| matches!(it, DisplayItem::TextRun { text, color, decoration, .. }
-            if text.contains("HoverLink") && *color == Color::rgb(0xcc, 0x00, 0x00) && decoration.underline)),
+        list.text_runs().any(|run| run.text.contains("HoverLink")
+            && run.color == Color::rgb(0xcc, 0x00, 0x00)
+            && run.decoration.underline),
         "paint-only hover must update a:hover text color and underline"
     );
     // Pixel-exact against full walk.

@@ -4,11 +4,7 @@ use super::super::{arg, methods};
 use super::calendars::CalendarId;
 use super::iso::*;
 use super::options::to_timezone_id;
-use super::{
-    alloc_temporal_default, TemporalObj, PROTO_INSTANT, PROTO_PLAIN_DATE, PROTO_PLAIN_DATE_TIME,
-    PROTO_PLAIN_TIME, PROTO_ZONED_DATE_TIME,
-};
-use crate::atom::Atom;
+use super::TemporalObj;
 use crate::error::JsResult;
 use crate::object::PropFlags;
 use crate::value::{JsValue, ObjId};
@@ -50,40 +46,39 @@ fn time_zone_id(cx: &mut JsContext<'_>, _: JsValue, _: &[JsValue]) -> JsResult<J
 
 fn instant(cx: &mut JsContext<'_>, _: JsValue, _: &[JsValue]) -> JsResult<JsValue> {
     let ns = now_epoch_ns(cx.vm).clamp(NS_MIN_INSTANT, NS_MAX_INSTANT);
-    Ok(alloc_temporal_default(cx.vm, PROTO_INSTANT, TemporalObj::Instant(ns)))
+    Ok(TemporalObj::Instant(ns).alloc(cx.vm))
 }
 
 fn zoned_date_time_iso(cx: &mut JsContext<'_>, _: JsValue, args: &[JsValue]) -> JsResult<JsValue> {
     let tz = tz_or_default(cx, args)?;
     let ns = now_epoch_ns(cx.vm).clamp(NS_MIN_INSTANT, NS_MAX_INSTANT);
-    Ok(alloc_temporal_default(cx.vm, PROTO_ZONED_DATE_TIME, TemporalObj::ZonedDateTime { epoch_ns: ns, tz, cal: CalendarId::Iso8601 }))
+    Ok(TemporalObj::ZonedDateTime { epoch_ns: ns, tz, cal: CalendarId::Iso8601 }.alloc(cx.vm))
+}
+
+fn local_now(cx: &mut JsContext<'_>, args: &[JsValue]) -> JsResult<IsoDateTime> {
+    let tz = tz_or_default(cx, args)?;
+    let ns = now_epoch_ns(cx.vm).clamp(NS_MIN_INSTANT, NS_MAX_INSTANT);
+    Ok(tz.local_datetime(ns))
 }
 
 fn plain_date_time_iso(cx: &mut JsContext<'_>, _: JsValue, args: &[JsValue]) -> JsResult<JsValue> {
-    let tz = tz_or_default(cx, args)?;
-    let ns = now_epoch_ns(cx.vm).clamp(NS_MIN_INSTANT, NS_MAX_INSTANT);
-    let dt = dt_from_epoch_ns(ns + tz.offset_ns_at(ns) as i128);
-    Ok(alloc_temporal_default(cx.vm, PROTO_PLAIN_DATE_TIME, TemporalObj::PlainDateTime { dt, cal: CalendarId::Iso8601 }))
+    let dt = local_now(cx, args)?;
+    Ok(TemporalObj::PlainDateTime { dt, cal: CalendarId::Iso8601 }.alloc(cx.vm))
 }
 
 fn plain_date_iso(cx: &mut JsContext<'_>, _: JsValue, args: &[JsValue]) -> JsResult<JsValue> {
-    let tz = tz_or_default(cx, args)?;
-    let ns = now_epoch_ns(cx.vm).clamp(NS_MIN_INSTANT, NS_MAX_INSTANT);
-    let dt = dt_from_epoch_ns(ns + tz.offset_ns_at(ns) as i128);
-    Ok(alloc_temporal_default(cx.vm, PROTO_PLAIN_DATE, TemporalObj::PlainDate { date: dt.date, cal: CalendarId::Iso8601 }))
+    let dt = local_now(cx, args)?;
+    Ok(TemporalObj::PlainDate { date: dt.date, cal: CalendarId::Iso8601 }.alloc(cx.vm))
 }
 
 fn plain_time_iso(cx: &mut JsContext<'_>, _: JsValue, args: &[JsValue]) -> JsResult<JsValue> {
-    let tz = tz_or_default(cx, args)?;
-    let ns = now_epoch_ns(cx.vm).clamp(NS_MIN_INSTANT, NS_MAX_INSTANT);
-    let dt = dt_from_epoch_ns(ns + tz.offset_ns_at(ns) as i128);
-    Ok(alloc_temporal_default(cx.vm, PROTO_PLAIN_TIME, TemporalObj::PlainTime(dt.time)))
+    let dt = local_now(cx, args)?;
+    Ok(TemporalObj::PlainTime(dt.time).alloc(cx.vm))
 }
 
 pub(super) fn install(vm: &mut Vm, ns: ObjId) {
     let now_obj = vm.new_object();
-    let tag = vm.new_string("Temporal.Now");
-    vm.define_value(now_obj, Atom::SYM_TO_STRING_TAG, tag, PropFlags(PropFlags::CONFIGURABLE));
+    vm.define_tag(now_obj, "Temporal.Now");
     methods(
         vm,
         now_obj,

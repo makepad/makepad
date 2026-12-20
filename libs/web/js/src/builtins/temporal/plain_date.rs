@@ -1,29 +1,15 @@
 //! `Temporal.PlainDate`.
 
 use super::super::arg;
-use super::calendars::{
-    cal_date_add, cal_date_from_fields, cal_md_from_fields, cal_ym_from_fields,
-    format_cal_annotation, iso_to_cal, CalendarId,
-};
+use super::calendars::{cal_date_add, format_cal_annotation, iso_to_cal, CalendarId};
 use super::iso::*;
 use super::options::*;
 use super::parse::*;
 use super::rounding::*;
-use super::{
-    alloc_temporal, alloc_temporal_default, define_temporal_type, get_temporal, value_of_throw,
-    TemporalObj, PROTO_DURATION, PROTO_PLAIN_DATE, PROTO_PLAIN_DATE_TIME, PROTO_PLAIN_MONTH_DAY,
-    PROTO_PLAIN_YEAR_MONTH, PROTO_ZONED_DATE_TIME,
-};
+use super::{get_temporal, require_date, value_of_throw, TemporalKind, TemporalObj};
 use crate::error::JsResult;
 use crate::value::{JsValue, ObjId};
 use crate::vm::{JsContext, Vm};
-
-fn require_date(cx: &mut JsContext<'_>, this: JsValue) -> JsResult<(IsoDate, CalendarId)> {
-    match get_temporal(cx.vm, this) {
-        Some(TemporalObj::PlainDate { date, cal }) => Ok((*date, *cal)),
-        _ => Err(cx.vm.type_error("Incompatible Temporal.PlainDate receiver")),
-    }
-}
 
 pub(crate) fn to_temporal_date(cx: &mut JsContext<'_>, v: JsValue, opts_v: JsValue) -> JsResult<(IsoDate, CalendarId)> {
     if let Some(t) = get_temporal(cx.vm, v) {
@@ -31,48 +17,25 @@ pub(crate) fn to_temporal_date(cx: &mut JsContext<'_>, v: JsValue, opts_v: JsVal
             TemporalObj::PlainDate { date, cal } => (date, cal),
             TemporalObj::PlainDateTime { dt, cal } => (dt.date, cal),
             TemporalObj::ZonedDateTime { epoch_ns, tz, cal } => {
-                (dt_from_epoch_ns(epoch_ns + tz.offset_ns_at(epoch_ns) as i128).date, cal)
+                (tz.local_datetime(epoch_ns).date, cal)
             }
             _ => return Err(cx.vm.type_error("Cannot convert this Temporal object to PlainDate")),
         };
-        let opts = get_options_obj(cx, opts_v)?;
-        let _ = get_overflow_option(cx, opts)?;
+        overflow_from_options(cx, opts_v)?;
         return Ok(pair);
     }
     if v.is_string() {
         let s = cx.to_string(v)?;
         let pair = parse_iso_plain_date(&s).map_err(|e| cx.vm.range_error(e))?;
-        let opts = get_options_obj(cx, opts_v)?;
-        let _ = get_overflow_option(cx, opts)?;
+        overflow_from_options(cx, opts_v)?;
         return Ok(pair);
     }
     if !v.is_object() {
         return Err(cx.vm.type_error("Temporal.PlainDate expects a PlainDate, object, or string"));
     }
-    // Exact alphabetical property read + coercion order: calendar, day, [era, eraYear], month, monthCode, year
-    let cal_v = cx.get_named(v, "calendar")?;
-    let cal = if cal_v.is_undefined() { CalendarId::Iso8601 } else { to_calendar_id(cx, cal_v)? };
-    let day_v = cx.get_named(v, "day")?;
-    let day = if day_v.is_undefined() { None } else { Some(to_pos_int_trunc(cx, day_v)?) };
-    let (era, era_year) = if cal.has_eras() {
-        let era_v = cx.get_named(v, "era")?;
-        let e = if era_v.is_undefined() { None } else { Some(to_era_prop(cx, era_v)?) };
-        let ey_v = cx.get_named(v, "eraYear")?;
-        let ey = if ey_v.is_undefined() { None } else { Some(to_int_trunc(cx, ey_v)?) };
-        (e, ey)
-    } else {
-        (None, None)
-    };
-    let month_v = cx.get_named(v, "month")?;
-    let m_num = if month_v.is_undefined() { None } else { Some(to_pos_int_trunc(cx, month_v)?) };
-    let mc_v = cx.get_named(v, "monthCode")?;
-    let m_code = if mc_v.is_undefined() { None } else { Some(parse_month_code_prop(cx, mc_v)?) };
-    let year_v = cx.get_named(v, "year")?;
-    let year = if year_v.is_undefined() { None } else { Some(to_int_trunc(cx, year_v)?) };
-    let opts = get_options_obj(cx, opts_v)?;
-    let overflow = get_overflow_option(cx, opts)?;
-    let d = cal_date_from_fields(cal, year, era.as_deref(), era_year, m_num, m_code.as_deref(), day, overflow)
-        .map_err(|e| cal_field_err(cx, e))?;
+    let (cal, fields) = FieldSet::PlainDate.from_bag(cx, v)?;
+    let overflow = overflow_from_options(cx, opts_v)?;
+    let d = fields.date.resolve(cal, overflow).map_err(|e| cal_field_err(cx, e))?;
     if !iso_date_within_limits(d) {
         return Err(cx.vm.range_error("PlainDate out of range"));
     }
@@ -80,10 +43,7 @@ pub(crate) fn to_temporal_date(cx: &mut JsContext<'_>, v: JsValue, opts_v: JsVal
 }
 
 fn ctor(cx: &mut JsContext<'_>, _: JsValue, args: &[JsValue]) -> JsResult<JsValue> {
-    let nt = cx.vm.native_new_target;
-    if nt.is_undefined() {
-        return Err(cx.vm.type_error("Temporal.PlainDate requires 'new'"));
-    }
+    let nt = TemporalKind::PlainDate.new_target(cx)?;
     let y = to_int_trunc(cx, arg(args, 0))?;
     let m = to_int_trunc(cx, arg(args, 1))?;
     let d = to_int_trunc(cx, arg(args, 2))?;
@@ -92,22 +52,18 @@ fn ctor(cx: &mut JsContext<'_>, _: JsValue, args: &[JsValue]) -> JsResult<JsValu
     if !iso_date_within_limits(date) {
         return Err(cx.vm.range_error("PlainDate out of range"));
     }
-    alloc_temporal(cx, PROTO_PLAIN_DATE, nt, TemporalObj::PlainDate { date, cal })
+    TemporalObj::PlainDate { date, cal }.construct(cx, nt)
 }
 
 fn from(cx: &mut JsContext<'_>, _: JsValue, args: &[JsValue]) -> JsResult<JsValue> {
     let (date, cal) = to_temporal_date(cx, arg(args, 0), arg(args, 1))?;
-    Ok(alloc_temporal_default(cx.vm, PROTO_PLAIN_DATE, TemporalObj::PlainDate { date, cal }))
+    Ok(TemporalObj::PlainDate { date, cal }.alloc(cx.vm))
 }
 
 fn compare(cx: &mut JsContext<'_>, _: JsValue, args: &[JsValue]) -> JsResult<JsValue> {
     let (a, _) = to_temporal_date(cx, arg(args, 0), JsValue::UNDEFINED)?;
     let (b, _) = to_temporal_date(cx, arg(args, 1), JsValue::UNDEFINED)?;
-    Ok(JsValue::from_i32(match a.cmp(&b) {
-        std::cmp::Ordering::Less => -1,
-        std::cmp::Ordering::Equal => 0,
-        std::cmp::Ordering::Greater => 1,
-    }))
+    Ok(JsValue::from_i32(a.cmp(&b) as i32))
 }
 
 fn add_sub(cx: &mut JsContext<'_>, this: JsValue, args: &[JsValue], negate: bool) -> JsResult<JsValue> {
@@ -116,8 +72,7 @@ fn add_sub(cx: &mut JsContext<'_>, this: JsValue, args: &[JsValue], negate: bool
     if negate {
         dur = dur.negated();
     }
-    let opts = get_options_obj(cx, arg(args, 1))?;
-    let overflow = get_overflow_option(cx, opts)?;
+    let overflow = overflow_from_options(cx, arg(args, 1))?;
     let time_ns = dur.time_ns_exact().ok_or_else(|| cx.vm.range_error("Duration out of range"))?;
     let extra_days = time_ns / NS_PER_DAY;
     let out = cal_date_add(
@@ -130,71 +85,25 @@ fn add_sub(cx: &mut JsContext<'_>, this: JsValue, args: &[JsValue], negate: bool
         overflow,
     )
     .map_err(|e| cx.vm.range_error(e))?;
-    Ok(alloc_temporal_default(cx.vm, PROTO_PLAIN_DATE, TemporalObj::PlainDate { date: out, cal }))
+    Ok(TemporalObj::PlainDate { date: out, cal }.alloc(cx.vm))
 }
 
 fn with_m(cx: &mut JsContext<'_>, this: JsValue, args: &[JsValue]) -> JsResult<JsValue> {
     let (d, cal) = require_date(cx, this)?;
-    let bag = arg(args, 0);
-    if !bag.is_object() {
-        return Err(cx.vm.type_error("PlainDate.prototype.with requires an object"));
-    }
-    reject_temporal_like_object(cx, bag)?;
-    // Alphabetical read order: day, [era, eraYear], month, monthCode, year
-    let day_v = cx.get_named(bag, "day")?;
-    let day = if day_v.is_undefined() { None } else { Some(to_pos_int_trunc(cx, day_v)?) };
-    let (era, era_year) = if cal.has_eras() {
-        let era_v = cx.get_named(bag, "era")?;
-        let e = if era_v.is_undefined() { None } else { Some(to_era_prop(cx, era_v)?) };
-        let ey_v = cx.get_named(bag, "eraYear")?;
-        let ey = if ey_v.is_undefined() { None } else { Some(to_int_trunc(cx, ey_v)?) };
-        (e, ey)
-    } else {
-        (None, None)
-    };
-    let month_v = cx.get_named(bag, "month")?;
-    let m_num = if month_v.is_undefined() { None } else { Some(to_pos_int_trunc(cx, month_v)?) };
-    let mc_v = cx.get_named(bag, "monthCode")?;
-    let m_code = if mc_v.is_undefined() { None } else { Some(parse_month_code_prop(cx, mc_v)?) };
-    let year_v = cx.get_named(bag, "year")?;
-    let year = if year_v.is_undefined() { None } else { Some(to_int_trunc(cx, year_v)?) };
-    if day.is_none() && era.is_none() && era_year.is_none() && m_num.is_none() && m_code.is_none() && year.is_none() {
-        return Err(cx.vm.type_error("PlainDate.prototype.with requires at least one date field"));
-    }
-    let opts = get_options_obj(cx, arg(args, 1))?;
-    let overflow = get_overflow_option(cx, opts)?;
-    let cur = iso_to_cal(cal, d);
-    let (eff_y, eff_era, eff_ey) = if year.is_some() || era.is_some() || era_year.is_some() {
-        (year, era, era_year)
-    } else {
-        (Some(cur.year as i64), None, None)
-    };
-    let (eff_m, eff_mc) = if m_num.is_some() || m_code.is_some() {
-        (m_num, m_code)
-    } else {
-        (None, Some(cur.month_code()))
-    };
-    let out = cal_date_from_fields(
-        cal,
-        eff_y,
-        eff_era.as_deref(),
-        eff_ey,
-        eff_m,
-        eff_mc.as_deref(),
-        Some(day.unwrap_or(cur.day as i64)),
-        overflow,
-    )
-    .map_err(|e| cal_field_err(cx, e))?;
+    let mut fields = FieldSet::PlainDate.partial(cx, arg(args, 0), cal)?;
+    let overflow = overflow_from_options(cx, arg(args, 1))?;
+    fields.date.merge(iso_to_cal(cal, d));
+    let out = fields.date.resolve(cal, overflow).map_err(|e| cal_field_err(cx, e))?;
     if !iso_date_within_limits(out) {
         return Err(cx.vm.range_error("PlainDate out of range"));
     }
-    Ok(alloc_temporal_default(cx.vm, PROTO_PLAIN_DATE, TemporalObj::PlainDate { date: out, cal }))
+    Ok(TemporalObj::PlainDate { date: out, cal }.alloc(cx.vm))
 }
 
 fn with_calendar(cx: &mut JsContext<'_>, this: JsValue, args: &[JsValue]) -> JsResult<JsValue> {
     let (date, _) = require_date(cx, this)?;
     let cal = to_calendar_id(cx, arg(args, 0))?;
-    Ok(alloc_temporal_default(cx.vm, PROTO_PLAIN_DATE, TemporalObj::PlainDate { date, cal }))
+    Ok(TemporalObj::PlainDate { date, cal }.alloc(cx.vm))
 }
 
 fn diff(cx: &mut JsContext<'_>, this: JsValue, args: &[JsValue], is_since: bool) -> JsResult<JsValue> {
@@ -212,7 +121,7 @@ fn diff(cx: &mut JsContext<'_>, this: JsValue, args: &[JsValue], is_since: bool)
     if is_since {
         dur = dur.negated();
     }
-    Ok(alloc_temporal_default(cx.vm, PROTO_DURATION, TemporalObj::Duration(dur)))
+    Ok(TemporalObj::Duration(dur).alloc(cx.vm))
 }
 
 fn equals(cx: &mut JsContext<'_>, this: JsValue, args: &[JsValue]) -> JsResult<JsValue> {
@@ -233,7 +142,7 @@ fn to_plain_dt(cx: &mut JsContext<'_>, this: JsValue, args: &[JsValue]) -> JsRes
     if !iso_dt_within_limits(dt) {
         return Err(cx.vm.range_error("PlainDateTime out of range"));
     }
-    Ok(alloc_temporal_default(cx.vm, PROTO_PLAIN_DATE_TIME, TemporalObj::PlainDateTime { dt, cal }))
+    Ok(TemporalObj::PlainDateTime { dt, cal }.alloc(cx.vm))
 }
 
 fn to_plain_ym(cx: &mut JsContext<'_>, this: JsValue, _: &[JsValue]) -> JsResult<JsValue> {
@@ -241,12 +150,10 @@ fn to_plain_ym(cx: &mut JsContext<'_>, this: JsValue, _: &[JsValue]) -> JsResult
     let ref_d = if cal == CalendarId::Iso8601 {
         IsoDate { year: d.year, month: d.month, day: 1 }
     } else {
-        let c = iso_to_cal(cal, d);
-        let mc = c.month_code();
-        cal_ym_from_fields(cal, Some(c.year as i64), None, None, None, Some(&mc), Overflow::Constrain)
+        iso_to_cal(cal, d).first_of_month(cal)
             .map_err(|e| cal_field_err(cx, e))?
     };
-    Ok(alloc_temporal_default(cx.vm, PROTO_PLAIN_YEAR_MONTH, TemporalObj::PlainYearMonth { date: ref_d, cal }))
+    Ok(TemporalObj::PlainYearMonth { date: ref_d, cal }.alloc(cx.vm))
 }
 
 fn to_plain_md(cx: &mut JsContext<'_>, this: JsValue, _: &[JsValue]) -> JsResult<JsValue> {
@@ -254,12 +161,10 @@ fn to_plain_md(cx: &mut JsContext<'_>, this: JsValue, _: &[JsValue]) -> JsResult
     let ref_d = if cal == CalendarId::Iso8601 {
         IsoDate { year: 1972, month: d.month, day: d.day }
     } else {
-        let c = iso_to_cal(cal, d);
-        let mc = c.month_code();
-        cal_md_from_fields(cal, None, None, None, None, Some(&mc), Some(c.day as i64), Overflow::Constrain)
+        iso_to_cal(cal, d).reference_month_day(cal)
             .map_err(|e| cal_field_err(cx, e))?
     };
-    Ok(alloc_temporal_default(cx.vm, PROTO_PLAIN_MONTH_DAY, TemporalObj::PlainMonthDay { date: ref_d, cal }))
+    Ok(TemporalObj::PlainMonthDay { date: ref_d, cal }.alloc(cx.vm))
 }
 
 fn to_zoned_dt(cx: &mut JsContext<'_>, this: JsValue, args: &[JsValue]) -> JsResult<JsValue> {
@@ -290,7 +195,7 @@ fn to_zoned_dt(cx: &mut JsContext<'_>, this: JsValue, args: &[JsValue]) -> JsRes
             ns
         }
     };
-    Ok(alloc_temporal_default(cx.vm, PROTO_ZONED_DATE_TIME, TemporalObj::ZonedDateTime { epoch_ns, tz, cal }))
+    Ok(TemporalObj::ZonedDateTime { epoch_ns, tz, cal }.alloc(cx.vm))
 }
 
 fn to_string_m(cx: &mut JsContext<'_>, this: JsValue, args: &[JsValue]) -> JsResult<JsValue> {
@@ -308,14 +213,11 @@ fn to_json(cx: &mut JsContext<'_>, this: JsValue, _: &[JsValue]) -> JsResult<JsV
 }
 
 pub(super) fn install(vm: &mut Vm, ns: ObjId) {
-    define_temporal_type(
+    TemporalKind::PlainDate.define(
         vm,
         ns,
-        PROTO_PLAIN_DATE,
-        "PlainDate",
         3,
         ctor,
-        "Temporal.PlainDate",
         &[("from", 1, from), ("compare", 2, compare)],
         &[
             ("add", 1, |cx, t, a| add_sub(cx, t, a, false)),
@@ -330,10 +232,7 @@ pub(super) fn install(vm: &mut Vm, ns: ObjId) {
             ("toPlainMonthDay", 0, to_plain_md),
             ("toZonedDateTime", 1, to_zoned_dt),
             ("toString", 0, to_string_m),
-            ("toLocaleString", 0, |cx, t, args| {
-                let (date, cal) = require_date(cx, t)?;
-                crate::builtins::intl::datetime::temporal_to_locale_string(cx, &TemporalObj::PlainDate { date, cal }, args)
-            }),
+            ("toLocaleString", 0, |cx, t, args| TemporalKind::PlainDate.to_locale_string(cx, t, args)),
             ("toJSON", 0, to_json),
             ("valueOf", 0, value_of_throw),
         ],

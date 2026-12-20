@@ -5,6 +5,7 @@
 //!
 //! Provides:
 //! - Lock-free, allocation-free SPSC command/event/sample rings (`spsc`)
+//! - Heap owners handed back from the audio thread, which frees none itself (`retire`)
 //! - 128-sample planar `AudioBus`, W3C §1.6 speaker/discrete channel mixing, and `AudioBufferData` (`buffer`)
 //! - Full W3C §1.5.3 `AudioParam` a-rate/k-rate automation timeline (`param`)
 //! - Zero-allocation radix-2 Cooley-Tukey FFT and Blackman window (`fft`)
@@ -15,6 +16,7 @@
 
 pub mod buffer;
 pub mod decode;
+pub mod detmath;
 pub mod engine;
 pub mod fft;
 pub mod graph;
@@ -30,7 +32,9 @@ pub mod nodes_source;
 pub mod nodes_spatial;
 pub mod offline;
 pub mod param;
+pub mod retire;
 mod sched;
+pub mod script_processor;
 pub mod spsc;
 pub mod worklet_pipeline;
 pub mod worklet_thread;
@@ -192,6 +196,33 @@ impl fmt::Display for AudioError {
 
 impl std::error::Error for AudioError {}
 
+/// Why the graph refused a change, as static text and a number: refusing one on the audio thread
+/// allocates nothing. Elsewhere it converts to the [`AudioError`] script sees.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Refusal {
+    NotSupported(&'static str),
+    InvalidState(&'static str),
+    InvalidAccess(&'static str),
+    Range(&'static str),
+    /// The kind of index, and the one out of range.
+    IndexSize(&'static str, usize),
+    /// What ran out, and its limit.
+    QuotaExceeded(&'static str, usize),
+}
+
+impl From<Refusal> for AudioError {
+    fn from(refusal: Refusal) -> Self {
+        match refusal {
+            Refusal::NotSupported(m) => Self::NotSupported(m.into()),
+            Refusal::InvalidState(m) => Self::InvalidState(m.into()),
+            Refusal::InvalidAccess(m) => Self::InvalidAccess(m.into()),
+            Refusal::Range(m) => Self::Range(m.into()),
+            Refusal::IndexSize(what, index) => Self::IndexSize(format!("{what} index {index} out of range")),
+            Refusal::QuotaExceeded(what, limit) => Self::QuotaExceeded(format!("{what} ({limit}) exceeded")),
+        }
+    }
+}
+
 // Core re-exports for ergonomic downstream usage.
 pub use buffer::{
     compute_channel_count, sanitize_quantum, sanitize_sample, sanitize_slice, AudioBufferData,
@@ -200,14 +231,14 @@ pub use buffer::{
 pub use decode::{decode_audio_data, AacPacketDecoder};
 pub use engine::{
     AudioContextController, ContextTelemetry, GraphCommand, GraphEvent, OfflineRenderEngine,
-    OfflineStepResult, RealtimeAudioRenderer, RetiredResource,
+    OfflineStepResult, PlaybackStats, RealtimeAudioRenderer,
 };
 pub use fft::{apply_blackman_window, FftPlan};
 pub use graph::{
     AudioGraph, EdgeTarget, GraphEdge, NodeId, NodeKind, NodeSpec, ParamIndex,
 };
 pub use nodes_convolver::{ConvolverIr, ConvolverNodeState};
-pub use nodes_filter::{BiquadFilterState, BiquadFilterType, DelayNodeState, IirFilterState};
+pub use nodes_filter::{BiquadFilterState, BiquadFilterType, DelayNodeState, IirFilterState, BIQUAD_GAIN_MAX};
 pub use nodes_fx::{
     AnalyserNodeState, AnalyserState, ChannelMergerState, ChannelSplitterState,
     DynamicsCompressorState, GainNodeState, OverSampleType, WaveShaperState,
@@ -222,5 +253,6 @@ pub use nodes_spatial::{
     StereoPannerState,
 };
 pub use param::{AudioParamState, AutomationRate, ParamEvent};
+pub use retire::RetiredResource;
 pub use spsc::{spsc_channel, AudioSampleRing, SpscConsumer, SpscProducer};
 pub use worklet::{WorkletParameter, WorkletProcessorBridge};

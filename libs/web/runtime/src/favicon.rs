@@ -105,12 +105,12 @@ impl PageSession {
         let fallback = matches!(page.url.scheme(), "http" | "https").then(|| Url::parse_with_base("/favicon.ico", &page.url).ok()).flatten();
         let declared_cap = if fallback.is_some() { MAX_FAVICON_CANDIDATES - 1 } else { MAX_FAVICON_CANDIDATES };
         for url in links.into_iter().map(|(.., url)| url) {
-            if urls.len() < declared_cap && !urls.iter().any(|u| u.as_str() == url.as_str()) {
+            if urls.len() < declared_cap && !urls.contains(&url) {
                 urls.push(url);
             }
         }
         if let Some(url) = fallback {
-            if urls.len() < MAX_FAVICON_CANDIDATES && !urls.iter().any(|u| u.as_str() == url.as_str()) {
+            if urls.len() < MAX_FAVICON_CANDIDATES && !urls.contains(&url) {
                 urls.push(url);
             }
         }
@@ -162,12 +162,12 @@ impl PageSession {
             };
             self.favicon.seq += 1;
             let key = FAVICON_KEY_BIT | self.favicon.seq;
-            if let Some(result) = decode_data_picture(&url) {
+            if let Some(result) = decode_data_picture(&url, 0) {
                 self.take_favicon(&url, result, events);
                 continue;
             }
             let job = FetchJob {
-                nav_id: self.nav_id, fetch_id: FetchId(self.handle()), kind: ResourceKind::Image { key }, url,
+                nav_id: self.nav_id, fetch_id: FetchId(self.handle()), kind: ResourceKind::Image { key, max_dim: 0 }, url,
                 origin: Some(self.host.page.origin.clone()), allow_file: self.host.page.is_file,
                 method: "GET".to_string(), headers: vec![], body: vec![],
                 mode: RequestMode::NoCors, credentials: CredentialsMode::Include, redirect: RedirectMode::Follow,

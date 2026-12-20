@@ -239,6 +239,16 @@ fn stmts_mutate_local(f: &IrFunction, stmts: &[Stmt], var: LocalId) -> bool {
 
 // --- Pass 3: Bounds clamping for fixed arrays, vectors, matrices, and TexLoad ---
 
+fn integer_zero_one(f: &mut IrFunction, unsigned: bool) -> [ExprId; 2] {
+    [0, 1].map(|value| {
+        if unsigned {
+            f.expr(ExprKind::Lit(IrLit::U32(value)), TY_U32)
+        } else {
+            f.expr(ExprKind::Lit(IrLit::I32(value as i32)), TY_I32)
+        }
+    })
+}
+
 fn clamp_indices_and_tex_loads(m: &mut IrModule) {
     let vec2f = m.vec_ty(2, IrScalar::F32);
     let vec3f = m.vec_ty(3, IrScalar::F32);
@@ -247,57 +257,33 @@ fn clamp_indices_and_tex_loads(m: &mut IrModule) {
     let uvec2 = m.vec_ty(2, IrScalar::U32);
     let uvec3 = m.vec_ty(3, IrScalar::U32);
 
-    let types_snap = m.types.clone();
-
     for f in &mut m.functions {
         let orig_len = f.exprs.len();
         for ei in 0..orig_len {
-            match f.exprs[ei].kind.clone() {
+            match f.exprs[ei].kind {
                 ExprKind::Index(base, idx) => {
                     let bty = f.exprs[base as usize].ty;
-                    let bound = match &types_snap[bty as usize] {
+                    let bound = match &m.types[bty as usize] {
                         IrTy::Array(_, n) if *n > 0 => Some(*n),
                         IrTy::Vec(lanes, _) if *lanes > 0 => Some(*lanes as u32),
                         IrTy::Mat(cols, _) if *cols > 0 => Some(*cols as u32),
                         _ => None,
                     };
                     if let Some(len) = bound {
-                        let clamped = build_clamped_index(f, idx, len - 1, &types_snap);
+                        let clamped = build_clamped_index(f, idx, len - 1, &m.types);
                         f.exprs[ei].kind = ExprKind::Index(base, clamped);
                     }
                 }
                 ExprKind::TexLoad(tex, coord, layer, lod) => {
                     let tex_ty = f.exprs[tex as usize].ty;
-                    let is_3d = matches!(types_snap[tex_ty as usize], IrTy::Texture(TextureType::Texture3d));
+                    let is_3d = matches!(m.types[tex_ty as usize], IrTy::Texture(TextureType::Texture3d));
                     let cty = f.exprs[coord as usize].ty;
-                    let is_unsigned = matches!(types_snap[cty as usize], IrTy::Vec(_, IrScalar::U32));
-                    let (sz_f_ty, sz_i_ty, one_val, zero_val) = if is_3d {
-                        let it = if is_unsigned { uvec3 } else { ivec3 };
-                        let z = if is_unsigned {
-                            f.expr(ExprKind::Lit(IrLit::U32(0)), TY_U32)
-                        } else {
-                            f.expr(ExprKind::Lit(IrLit::I32(0)), TY_I32)
-                        };
-                        let o = if is_unsigned {
-                            f.expr(ExprKind::Lit(IrLit::U32(1)), TY_U32)
-                        } else {
-                            f.expr(ExprKind::Lit(IrLit::I32(1)), TY_I32)
-                        };
-                        (vec3f, it, f.expr(ExprKind::Construct(vec![o]), it), f.expr(ExprKind::Construct(vec![z]), it))
-                    } else {
-                        let it = if is_unsigned { uvec2 } else { ivec2 };
-                        let z = if is_unsigned {
-                            f.expr(ExprKind::Lit(IrLit::U32(0)), TY_U32)
-                        } else {
-                            f.expr(ExprKind::Lit(IrLit::I32(0)), TY_I32)
-                        };
-                        let o = if is_unsigned {
-                            f.expr(ExprKind::Lit(IrLit::U32(1)), TY_U32)
-                        } else {
-                            f.expr(ExprKind::Lit(IrLit::I32(1)), TY_I32)
-                        };
-                        (vec2f, it, f.expr(ExprKind::Construct(vec![o]), it), f.expr(ExprKind::Construct(vec![z]), it))
-                    };
+                    let is_unsigned = matches!(m.types[cty as usize], IrTy::Vec(_, IrScalar::U32));
+                    let (sz_f_ty, signed, unsigned) = if is_3d { (vec3f, ivec3, uvec3) } else { (vec2f, ivec2, uvec2) };
+                    let sz_i_ty = if is_unsigned { unsigned } else { signed };
+                    let [zero, one] = integer_zero_one(f, is_unsigned);
+                    let one_val = f.expr(ExprKind::Construct(vec![one]), sz_i_ty);
+                    let zero_val = f.expr(ExprKind::Construct(vec![zero]), sz_i_ty);
                     let sz_f = f.expr(ExprKind::TexSize(tex), sz_f_ty);
                     let sz_i = f.expr(ExprKind::Convert(sz_f), sz_i_ty);
                     let sz_m1 = f.expr(ExprKind::Binary(BinOp::Sub, sz_i, one_val), sz_i_ty);
@@ -356,7 +342,6 @@ fn build_clamped_index(f: &mut IrFunction, idx: ExprId, max_idx: u32, types: &[I
 // --- Pass 4: Safe integer division & modulo ---
 
 fn guard_integer_div_rem(m: &mut IrModule) {
-    let types_snap = m.types.clone();
     // Pre-register bool vector types that may be needed
     let bvec_tys = [
         TY_BOOL,
@@ -371,22 +356,12 @@ fn guard_integer_div_rem(m: &mut IrModule) {
         for ei in 0..orig_len {
             if let ExprKind::Binary(op @ (BinOp::Div | BinOp::Rem), a, b) = f.exprs[ei].kind {
                 let ty = f.exprs[ei].ty;
-                let scalar = match types_snap[ty as usize] {
-                    IrTy::Scalar(s) | IrTy::Vec(_, s) if matches!(s, IrScalar::I32 | IrScalar::U32) => Some(s),
-                    _ => None,
-                };
-                if let Some(s) = scalar {
-                    let lanes = match types_snap[ty as usize] {
-                        IrTy::Vec(n, _) => n as usize,
-                        _ => 1,
-                    };
-                    let safe_b = build_safe_divisor(f, a, b, ty, s, lanes, bvec_tys[lanes]);
-                    f.exprs[ei].kind = ExprKind::Binary(op, a, safe_b);
-                }
+                let divisor = build_safe_divisor(f, a, b, ty, &m.types, &bvec_tys);
+                f.exprs[ei].kind = ExprKind::Binary(op, a, divisor);
             }
         }
         let mut body = std::mem::take(&mut f.body);
-        guard_compound_div_rem(f, &mut body, &types_snap, &bvec_tys);
+        guard_compound_div_rem(f, &mut body, &m.types, &bvec_tys);
         f.body = body;
     }
 }
@@ -396,18 +371,7 @@ fn guard_compound_div_rem(f: &mut IrFunction, stmts: &mut [Stmt], types: &[IrTy]
         match s {
             Stmt::CompoundAssign(p, BinOp::Div | BinOp::Rem, rhs) => {
                 let pt = f.exprs[*p as usize].ty;
-                let scalar = match types[pt as usize] {
-                    IrTy::Scalar(sc) | IrTy::Vec(_, sc) if matches!(sc, IrScalar::I32 | IrScalar::U32) => Some(sc),
-                    _ => None,
-                };
-                if let Some(sc) = scalar {
-                    let lanes = match types[pt as usize] {
-                        IrTy::Vec(n, _) => n as usize,
-                        _ => 1,
-                    };
-                    let safe_b = build_safe_divisor(f, *p, *rhs, pt, sc, lanes, bvec_tys[lanes]);
-                    *rhs = safe_b;
-                }
+                *rhs = build_safe_divisor(f, *p, *rhs, pt, types, bvec_tys);
             }
             Stmt::If(_, a, b) => {
                 guard_compound_div_rem(f, a, types, bvec_tys);
@@ -426,23 +390,26 @@ fn build_safe_divisor(
     a: ExprId,
     b: ExprId,
     ty: TyId,
-    scalar: IrScalar,
-    lanes: usize,
-    cond_ty: TyId,
+    types: &[IrTy],
+    bvec_tys: &[TyId; 5],
 ) -> ExprId {
+    let (scalar, lanes) = match types[ty as usize] {
+        IrTy::Scalar(s) => (s, 1),
+        IrTy::Vec(n, s) => (s, n as usize),
+        _ => return b,
+    };
+    if !matches!(scalar, IrScalar::I32 | IrScalar::U32) { return b; }
+    let cond_ty = bvec_tys[lanes];
+    let [z, o] = integer_zero_one(f, scalar == IrScalar::U32);
     let splat = |f: &mut IrFunction, lit: ExprId| -> ExprId {
         if lanes > 1 { f.expr(ExprKind::Construct(vec![lit]), ty) } else { lit }
     };
     if scalar == IrScalar::U32 {
-        let z = f.expr(ExprKind::Lit(IrLit::U32(0)), TY_U32);
-        let o = f.expr(ExprKind::Lit(IrLit::U32(1)), TY_U32);
         let zv = splat(f, z);
         let ov = splat(f, o);
         let is_zero = f.expr(ExprKind::Binary(BinOp::Eq, b, zv), cond_ty);
         f.expr(ExprKind::Select(is_zero, ov, b), ty)
     } else {
-        let z = f.expr(ExprKind::Lit(IrLit::I32(0)), TY_I32);
-        let o = f.expr(ExprKind::Lit(IrLit::I32(1)), TY_I32);
         let m1 = f.expr(ExprKind::Lit(IrLit::I32(-1)), TY_I32);
         let imin = f.expr(ExprKind::Lit(IrLit::I32(i32::MIN)), TY_I32);
         let zv = splat(f, z);

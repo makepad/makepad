@@ -8,15 +8,21 @@ use makepad_web_css::{
 use makepad_web_layout::{PaintContent, PaintNode, PaintableTree, StickyClamp, StickyInsets, StickyScrollDep};
 use makepad_web_types::{BorderRadii, ClipShape, DisplayItem, FilterOp, Point, Rect, Size};
 
+/// What paint moves the box `index` by: its sticky offset, or for an anchored box the
+/// scrolling of its anchor.
+pub(crate) fn sticky_offset(tree: &PaintableTree, index: usize) -> Point {
+    match tree.nodes[index].style.box_style.position {
+        makepad_web_css::Position::Sticky => box_sticky_offset(tree, index),
+        _ => tree.sticky_offset(index),
+    }
+}
+
 /// Computes the visual sticky offset of `index`, skipping anonymous block wrappers around
 /// inline runs so `position: sticky` on inline elements constrains against their real
 /// containing block (CSS Positioned Layout 3 §3.5).
-pub(crate) fn sticky_offset(tree: &PaintableTree, index: usize) -> Point {
+fn box_sticky_offset(tree: &PaintableTree, index: usize) -> Point {
     let n = &tree.nodes[index];
     let Some(parent) = n.parent else { return Point::ZERO };
-    if n.style.box_style.position != makepad_web_css::Position::Sticky {
-        return Point::ZERO;
-    }
     if tree.nodes[parent].id.is_some() {
         return tree.sticky_offset(index);
     }
@@ -29,7 +35,7 @@ pub(crate) fn sticky_scroll_dep(tree: &PaintableTree, index: usize) -> StickyScr
     let n = &tree.nodes[index];
     let Some(parent) = n.parent else { return StickyScrollDep::Constant(Point::ZERO) };
     if n.style.box_style.position != makepad_web_css::Position::Sticky {
-        return StickyScrollDep::Constant(Point::ZERO);
+        return StickyScrollDep::Constant(tree.sticky_offset(index));
     }
     if tree.nodes[parent].id.is_some() {
         return tree.sticky_scroll_dep(index);
@@ -106,7 +112,7 @@ fn anon_sticky_clamp(tree: &PaintableTree, parent: usize, n: &PaintNode) -> (Sti
         cb.content_box
     };
     let b = n.border_box;
-    let inset = &n.style.box_style.inset;
+    let inset = &n.style.box_style.pos.inset;
     let clamp = StickyClamp {
         natural_pos: Point::new(b.x, b.y),
         box_size: Size::new(b.width, b.height),
@@ -127,10 +133,7 @@ fn anon_sticky_clamp(tree: &PaintableTree, parent: usize, n: &PaintNode) -> (Sti
 /// CSS Transforms 1 §13: reference box for `transform` percentages and `transform-origin`
 /// on CSS layout boxes (`content-box` and `fill-box` use `content_box`; others use `border_box`).
 pub(crate) fn transform_reference_box(n: &PaintNode) -> Rect {
-    match n.style.box_style.ext.as_deref().and_then(|e| e.extra(PropId::TransformBox)) {
-        Some("content-box" | "fill-box") => n.content_box,
-        _ => n.border_box,
-    }
+    n.transform_reference_box()
 }
 
 /// Computes the 2D paint/hit-test transform matrix of `n`, honoring `transform-box` and
@@ -145,15 +148,15 @@ pub(crate) fn node_paint_transform(n: &PaintNode) -> Option<[f32; 6]> {
     }
     let ref_box = transform_reference_box(n);
     let oz = bs.ext.as_deref().map_or(0.0, |e| e.transform_origin_z);
+    let list = n.transform_list();
     if oz == 0.0 {
-        return bs.transform_matrix(ref_box);
+        return resolve_transform_matrix(&list, &bs.fx.transform_origin, ref_box);
     }
-    let list = bs.transform_list();
     let mut ops = Vec::with_capacity(list.len() + 2);
     ops.push(TransformOp::TranslateZ(oz));
     ops.extend_from_slice(&list);
     ops.push(TransformOp::TranslateZ(-oz));
-    resolve_transform_matrix(&ops, &bs.transform_origin, ref_box)
+    resolve_transform_matrix(&ops, &bs.fx.transform_origin, ref_box)
 }
 
 /// CSS Transforms 2 §13: a non-invertible 3D transform (e.g. `scale3d(2, 2, 0)`) renders nothing.
@@ -165,8 +168,8 @@ pub(crate) fn is_singular_3d_transform(n: &PaintNode) -> bool {
     if !bs.has_transform() {
         return false;
     }
-    let list = bs.transform_list();
-    let Some(m) = resolve_transform_matrix3d(&list, &bs.transform_origin, transform_reference_box(n)) else {
+    let list = n.transform_list();
+    let Some(m) = resolve_transform_matrix3d(&list, &bs.fx.transform_origin, transform_reference_box(n)) else {
         return false;
     };
     // The full 4×4 determinant: a projective bottom row counts too.
@@ -214,11 +217,11 @@ pub(crate) fn clip_item(path: &ClipPath, rect: Rect) -> Option<DisplayItem> {
                 let r = radii.width;
                 return Some(DisplayItem::PushClip { rect: Rect::new(center.x - r, center.y - r, 2.0 * r, 2.0 * r), radii: BorderRadii::all(r) });
             }
-            DisplayItem::PushClipShape(ClipShape::Ellipse { center, radii })
+            DisplayItem::push_clip_shape(ClipShape::Ellipse { center, radii })
         }
         ClipPath::Polygon { even_odd, points } => {
             let points = points.iter().map(|(x, y)| Point::new(rect.x + x.resolve(w), rect.y + y.resolve(h))).collect();
-            DisplayItem::PushClipShape(ClipShape::Polygon { points, even_odd: *even_odd })
+            DisplayItem::push_clip_shape(ClipShape::Polygon { points, even_odd: *even_odd })
         }
     })
 }
@@ -247,12 +250,12 @@ pub(crate) fn clip_reference_box(tree: &PaintableTree, i: usize, rect: Rect) -> 
     let edges = match clip_geometry_box(&n.style.box_style) {
         Some("padding-box") => inset(n.padding_box),
         // Alone, the style already lowers it to an `inset()` of the border box.
-        Some("half-border-box") if n.style.box_style.clip_path != ClipPath::None
+        Some("half-border-box") if n.style.box_style.fx.clip_path != ClipPath::None
             && n.style.box_style.ext.as_deref().and_then(|e| e.extra(PropId::ClipPath)).is_some_and(|c| c.contains(')')) =>
         {
             inset(n.padding_box).map(|w| w * 0.5)
         }
-        Some("content-box" | "fill-box") => inset(n.content_box),
+        Some("content-box" | "fill-box") => inset(n.content_rect()),
         Some("margin-box") => {
             let cb = n.parent.map(|p| &tree.nodes[p]);
             let basis = match cb {
@@ -301,14 +304,23 @@ pub(crate) fn outset_radius(r: f32, m: f32, min_side: f32) -> f32 {
 pub(crate) fn node_clip_item(tree: &PaintableTree, i: usize, rect: Rect) -> Option<DisplayItem> {
     let bs = &tree.nodes[i].style.box_style;
     let (reference, radii) = clip_reference_box(tree, i, rect);
+    // A `<geometry-box>` alone follows the box's corner shapes.
+    let boxed = bs.ext.as_deref().and_then(|e| e.extra(PropId::ClipPath)).is_some_and(|c| !c.contains('('));
+    if boxed && clip_geometry_box(bs).is_some() {
+        let style = &tree.nodes[i].style;
+        if let Some(shape) = crate::corner_shape::Shaped::of(style, rect) {
+            return Some(shape.clip(shape.insets(reference)));
+        }
+    }
     if let Some(item) = crate::clip_path_fn::rounded_polygon_clip(bs, reference) {
         return Some(item);
     }
-    if let Some(item) = clip_item(&bs.clip_path, reference) {
+    if let Some(item) = clip_item(&bs.fx.clip_path, reference) {
         return Some(item);
     }
-    if let Some(shape) = crate::clip_path_fn::path_clip(bs, reference) {
-        return Some(DisplayItem::PushClipShape(shape));
+    let zoom = (tree.nodes[i].style.inherited.effective_zoom() as f32).clamp(f32::MIN_POSITIVE, f32::MAX);
+    if let Some(shape) = crate::clip_path_fn::path_clip(bs, reference, zoom) {
+        return Some(DisplayItem::push_clip_shape(shape));
     }
     if crate::clip_path_fn::has_path_clip(bs) {
         return None;
@@ -322,7 +334,7 @@ pub(crate) fn node_clip_item(tree: &PaintableTree, i: usize, rect: Rect) -> Opti
 /// The clip of a box in its border-box space: its `clip-path`, or else its CSS 2 `clip`
 /// rectangle, whose edges are offsets from the top left corner.
 pub(crate) fn box_clip_item(bs: &BoxStyle, rect: Rect) -> Option<DisplayItem> {
-    clip_item(&bs.clip_path, rect).or_else(|| {
+    clip_item(&bs.fx.clip_path, rect).or_else(|| {
         let [top, right, bottom, left] = bs.legacy_clip()?;
         let (x0, y0) = (left.unwrap_or(0.0), top.unwrap_or(0.0));
         let (x1, y1) = (right.unwrap_or(rect.width), bottom.unwrap_or(rect.height));
@@ -348,7 +360,7 @@ pub(crate) fn crossing(a: Point, b: Point, y: f32) -> Option<(f32, i32)> {
     Some((a.x + t * (b.x - a.x), if b.y > a.y { 1 } else { -1 }))
 }
 
-pub(crate) fn shape_contains(shape: &ClipShape, p: Point) -> bool {
+pub fn shape_contains(shape: &ClipShape, p: Point) -> bool {
     match shape {
         ClipShape::Ellipse { center, radii } => {
             radii.width > 0.
@@ -493,7 +505,7 @@ mod tests {
             "an ellipse with equal radii clips, and antialiases, as the circle it is");
         assert!(matches!(item, Some(DisplayItem::PushClip { rect, .. }) if rect == Rect::new(10., 20., 200., 200.)));
         assert!(matches!(clip_item(&ellipse, Rect::new(0., 0., 200., 100.)), Some(DisplayItem::PushClipShape(_))));
-        let bs = BoxStyle { position: Position::Absolute, clip: Some([Some(5.), None, Some(30.), Some(10.)]), ..Default::default() };
+        let bs = BoxStyle { position: Position::Absolute, ..Default::default() }.with_fx(|g| g.clip = Some([Some(5.), None, Some(30.), Some(10.)]));
         let Some(DisplayItem::PushClip { rect, .. }) = box_clip_item(&bs, Rect::new(100., 100., 80., 60.)) else {
             panic!("clip: rect() lowers to a rectangle clip");
         };
@@ -507,34 +519,29 @@ mod tests {
             r: ShapeRadius::ClosestSide,
             at: BackgroundPosition { x: LengthPercentage::Percent(25.), y: LengthPercentage::Percent(50.) },
         };
-        let bs = BoxStyle {
-            display: Display::Block,
-            width: LengthOrAuto::px(80.),
-            height: LengthOrAuto::px(60.),
-            opacity: 0.5,
-            background_color: Color::BLACK,
-            clip_path: path,
-            filter: vec![
+        let bs = BoxStyle { display: Display::Block, width: LengthOrAuto::px(80.), height: LengthOrAuto::px(60.), ..Default::default() }.with_paint(|g| g.background_color = Color::BLACK).with_fx(|g| {
+            g.opacity = 0.5;
+            g.clip_path = path;
+            g.filter = vec![
                 Filter::Invert(1.),
                 Filter::Brightness(0.5),
                 Filter::Blur(2.),
                 Filter::DropShadow { x: 8., y: -4., blur: 1., color: Color::BLACK },
-            ],
-            backdrop_filter: vec![Filter::Grayscale(1.)],
-            ..Default::default()
-        };
+            ];
+            g.backdrop_filter = vec![Filter::Grayscale(1.)];
+        });
         let child = LayoutInputNode::element(2, "div", ComputedStyle { box_style: bs, ..Default::default() }, vec![]);
         let root = LayoutInputNode::element(1, "div", ComputedStyle::default().anonymous_block(), vec![child]);
         let tree = compute_layout(&root, Size::new(100., 100.), &mut FixedTextMeasurer);
         let list = crate::build_display_list(&tree, tree.viewport);
-        let [DisplayItem::PushScroll { .. }, DisplayItem::PushGroup { blend: makepad_web_types::BlendMode::Normal, isolate: false }, DisplayItem::PushOpacity(0.5), DisplayItem::PushClip { rect, radii }, DisplayItem::PushFilter { bounds, ops }, DisplayItem::BackdropFilter { .. }, DisplayItem::FillRect { .. }, DisplayItem::PopFilter, DisplayItem::PopClip, DisplayItem::PopOpacity, DisplayItem::PopGroup, DisplayItem::PopScroll] =
+        let [DisplayItem::PushScroll { .. }, DisplayItem::PushGroup { blend: makepad_web_types::BlendMode::Normal, isolate: false }, DisplayItem::PushOpacity(0.5), DisplayItem::PushClip { rect, radii }, DisplayItem::PushFilter(filter), DisplayItem::BackdropFilter(_), DisplayItem::FillRect { .. }, DisplayItem::PopFilter, DisplayItem::PopClip, DisplayItem::PopOpacity, DisplayItem::PopGroup, DisplayItem::PopScroll] =
             list.items.as_slice()
         else {
             panic!("unexpected effect order: {:?}", list.items)
         };
         assert_eq!((*rect, *radii), (Rect::new(0., 10., 40., 40.), BorderRadii::all(20.)));
-        assert_eq!(*bounds, Rect::new(-6., -13., 103., 79.));
-        let [FilterOp::ColorMatrix(m), FilterOp::Blur(2.), FilterOp::DropShadow { .. }] = ops.as_slice() else {
+        assert_eq!(filter.bounds, Rect::new(-6., -13., 103., 79.));
+        let [FilterOp::ColorMatrix(m), FilterOp::Blur(2.), FilterOp::DropShadow { .. }] = filter.ops.as_slice() else {
             panic!("adjacent matrices must fuse, preserving spatial ops")
         };
         assert_eq!((m[0], m[4], m[18]), (-0.5, 0.5, 1.));
@@ -543,15 +550,10 @@ mod tests {
     #[test]
     fn transform_box_origin_z_and_singular_3d_culling() {
         use makepad_web_css::{Edges, TransformOrigin};
-        let mut bs = BoxStyle {
-            display: Display::Block,
-            width: LengthOrAuto::px(100.0),
-            height: LengthOrAuto::px(100.0),
-            padding: Edges { left: LengthPercentage::Px(20.0), top: LengthPercentage::Px(10.0), ..Default::default() },
-            transform: vec![TransformOp::Rotate(std::f32::consts::FRAC_PI_2)],
-            transform_origin: TransformOrigin { x: LengthPercentage::ZERO, y: LengthPercentage::ZERO },
-            ..Default::default()
-        };
+        let mut bs = BoxStyle { display: Display::Block, width: LengthOrAuto::px(100.0), height: LengthOrAuto::px(100.0), padding: Edges { left: LengthPercentage::Px(20.0), top: LengthPercentage::Px(10.0), ..Default::default() }, ..Default::default() }.with_fx(|g| {
+            g.transform = vec![TransformOp::Rotate(std::f32::consts::FRAC_PI_2)];
+            g.transform_origin = TransformOrigin { x: LengthPercentage::ZERO, y: LengthPercentage::ZERO };
+        });
         bs.ext.get_or_insert_with(Default::default).set_extra(PropId::TransformBox, Some("content-box".into()));
         let child = LayoutInputNode::element(2, "div", ComputedStyle { box_style: bs, ..Default::default() }, vec![]);
         let root = LayoutInputNode::element(1, "div", ComputedStyle::default().anonymous_block(), vec![child]);
@@ -562,14 +564,7 @@ mod tests {
         let mapped = makepad_web_css::map_point(m, Point::new(node.content_box.x, node.content_box.y));
         assert!((mapped.x - node.content_box.x).abs() < 1e-3 && (mapped.y - node.content_box.y).abs() < 1e-3);
 
-        let mut sing_bs = BoxStyle {
-            display: Display::Block,
-            width: LengthOrAuto::px(50.0),
-            height: LengthOrAuto::px(50.0),
-            background_color: Color::BLACK,
-            transform: vec![TransformOp::Scale3(2.0, 2.0, 0.0)],
-            ..Default::default()
-        };
+        let mut sing_bs = BoxStyle { display: Display::Block, width: LengthOrAuto::px(50.0), height: LengthOrAuto::px(50.0), ..Default::default() }.with_paint(|g| g.background_color = Color::BLACK).with_fx(|g| g.transform = vec![TransformOp::Scale3(2.0, 2.0, 0.0)]);
         sing_bs.ext.get_or_insert_with(Default::default).transform_origin_z = -10.0;
         let sing = LayoutInputNode::element(3, "div", ComputedStyle { box_style: sing_bs, ..Default::default() }, vec![]);
         let root2 = LayoutInputNode::element(1, "div", ComputedStyle::default().anonymous_block(), vec![sing]);

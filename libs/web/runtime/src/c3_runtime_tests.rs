@@ -118,3 +118,12 @@ fn c3_font_load_restyles_ex_units() {
     settle(&mut page);
     assert_eq!(js(&mut page, "getComputedStyle(t).width"), "100px");
 }
+
+#[test]
+fn c3_font_size_adjust_reads_the_loaded_face() {
+    let font = crate::font_unit_metrics::tests::test_font();
+    let mut page = load(r#"<!doctype html><style>@font-face{font-family:F;src:url(face.ttf)}</style>
+        <div id=t style="font:80px F;font-size-adjust:from-font"></div>"#, &[("face.ttf", "font/ttf", &font)]);
+    settle(&mut page);
+    assert_eq!(js(&mut page, "getComputedStyle(t).fontSizeAdjust"), "0.125");
+}

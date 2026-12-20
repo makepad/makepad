@@ -253,6 +253,14 @@ fn vm_template_complete_isolation() {
     let mut rt_a = JsRuntime::from_template(&tmpl, JsBudget::default());
     let mut rt_b = JsRuntime::from_template(&tmpl, JsBudget::default());
 
+    // Atom allocations can request a safepoint only on their own heap.
+    for rt in [&base, &rt_a, &rt_b] {
+        assert!(std::rc::Rc::ptr_eq(&rt.vm.atoms.safepoint_threshold, &rt.vm.heap.safepoint_threshold));
+    }
+    let a = &rt_a.vm.heap.safepoint_threshold;
+    assert!(!std::rc::Rc::ptr_eq(a, &base.vm.heap.safepoint_threshold));
+    assert!(!std::rc::Rc::ptr_eq(a, &rt_b.vm.heap.safepoint_threshold));
+
     // Mutate Object.prototype, Array.prototype, globals, shapes, and ICs heavily in Runtime A!
     let a_out = rt_a
         .eval(

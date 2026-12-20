@@ -4,6 +4,8 @@
 //! `Intl.DisplayNames`, `Intl.DurationFormat`, and `Intl.Segmenter`.
 
 pub(crate) mod bcp47_data;
+mod collation;
+mod collation_data;
 pub(crate) mod collator;
 pub(crate) mod data;
 pub(crate) mod datetime;
@@ -13,12 +15,15 @@ pub(crate) mod duration_format;
 pub(crate) mod list;
 pub(crate) mod locale_obj;
 pub(crate) mod locale_tag;
+pub(crate) mod locales;
 pub(crate) mod number;
 pub(crate) mod number_dec;
+pub(crate) mod patterns;
 pub(crate) mod plural;
 pub(crate) mod relative;
 pub(crate) mod segmenter;
 pub(crate) mod tz_data;
+pub(crate) mod tz_names;
 pub(crate) mod tz_rules;
 mod unit;
 
@@ -27,7 +32,7 @@ use crate::atom::Atom;
 use crate::error::JsResult;
 use crate::object::{ObjectKind, PropFlags};
 use crate::value::{JsValue, ObjId};
-use crate::vm::{JsContext, NativeCallback, Vm};
+use crate::vm::{JsContext, Vm};
 use std::rc::Rc;
 
 pub(crate) use locale_tag::locale_list;
@@ -52,6 +57,29 @@ pub struct IntlObject {
     pub data: IntlData,
     /// The bound `format` or `compare` function, made on its first get.
     pub bound: Option<ObjId>,
+}
+
+impl IntlObject {
+    pub(crate) fn trace(&self, t: &mut crate::gc::GcTracer<'_>) {
+        if let Some(bound) = self.bound { t.mark_obj(bound); }
+        match &self.data {
+            IntlData::Segments(segmenter::SegmentsData { input, .. })
+            | IntlData::SegmentIterator(segmenter::SegmentIteratorData { input, .. }) => t.mark_str(*input),
+            _ => {}
+        }
+    }
+
+    /// Bytes held beside the object. Segments and their iterators share the
+    /// spans: `counted` has the address of those another object was charged.
+    pub(crate) fn bytes(&self, counted: &mut crate::fast_hash::FastHashSet<usize>) -> usize {
+        let spans = match &self.data {
+            IntlData::Segments(segments) => &segments.spans,
+            IntlData::SegmentIterator(iterator) => &iterator.spans,
+            _ => return std::mem::size_of::<IntlObject>(),
+        };
+        let first = counted.insert(spans.as_ptr() as usize);
+        std::mem::size_of::<IntlObject>() + if first { std::mem::size_of_val(&spans[..]) } else { 0 }
+    }
 }
 
 /// One part of a formatted value, by its ECMA-402 type name.
@@ -84,8 +112,7 @@ pub(super) fn install(vm: &mut Vm) {
     let intl = vm.new_object();
     let key = vm.atoms.intern("Intl");
     vm.define_value(vm.global, key, JsValue::from_obj(intl), PropFlags::HIDDEN);
-    let tag = vm.new_string("Intl");
-    vm.define_value(intl, Atom::SYM_TO_STRING_TAG, tag, PropFlags(PropFlags::CONFIGURABLE));
+    vm.define_tag(intl, "Intl");
     methods(
         vm,
         intl,
@@ -94,29 +121,11 @@ pub(super) fn install(vm: &mut Vm) {
             ("supportedValuesOf", 1, supported_values_of),
         ],
     );
-    const CTORS: [(NativeCallback, NativeCallback); 5] = [
-        (construct::<NUMBER>, resolved_options::<NUMBER>),
-        (construct::<PLURAL>, resolved_options::<PLURAL>),
-        (construct::<RELATIVE>, resolved_options::<RELATIVE>),
-        (construct::<LIST>, resolved_options::<LIST>),
-        (construct::<COLLATOR>, resolved_options::<COLLATOR>),
-    ];
-    for (k, (ctor_fn, resolved)) in CTORS.into_iter().enumerate() {
-        let proto = vm.new_object();
-        vm.realm.intl_protos[k] = proto;
-        let ctor = vm.new_native_fn(NAMES[k], 0, ctor_fn, true);
-        if k == NUMBER {
-            vm.realm.intl_ctors[0] = ctor;
-        }
-        vm.define_value(ctor, Atom::PROTOTYPE, JsValue::from_obj(proto), PropFlags::NONE);
-        vm.define_value(proto, Atom::CONSTRUCTOR, JsValue::from_obj(ctor), PropFlags::HIDDEN);
-        let key = vm.atoms.intern(NAMES[k]);
-        vm.define_value(intl, key, JsValue::from_obj(ctor), PropFlags::HIDDEN);
-        methods(vm, ctor, &[("supportedLocalesOf", 1, supported_locales_of)]);
-        methods(vm, proto, &[("resolvedOptions", 0, resolved)]);
-        let tag = vm.new_string(&format!("Intl.{}", NAMES[k]));
-        vm.define_value(proto, Atom::SYM_TO_STRING_TAG, tag, PropFlags(PropFlags::CONFIGURABLE));
-    }
+    install_formatter::<NUMBER>(vm, intl);
+    install_formatter::<PLURAL>(vm, intl);
+    install_formatter::<RELATIVE>(vm, intl);
+    install_formatter::<LIST>(vm, intl);
+    install_formatter::<COLLATOR>(vm, intl);
     datetime::install(vm, intl);
     locale_obj::install(vm, intl);
     display_names::install(vm, intl);
@@ -127,6 +136,32 @@ pub(super) fn install(vm: &mut Vm) {
     relative::install(vm);
     list::install(vm);
     collator::install(vm);
+}
+
+/// Install the constructor and return the prototype for the class-specific methods.
+fn install_ctor<const K: usize>(vm: &mut Vm, intl: ObjId, length: u16) -> ObjId {
+    let proto = vm.new_object();
+    vm.realm.intl_protos[K] = proto;
+    let ctor = vm.new_native_fn(NAMES[K], length, |cx, this, args| construct(cx, this, args, K), true);
+    match K {
+        NUMBER => vm.realm.intl_ctors[0] = ctor,
+        DATETIME => vm.realm.intl_ctors[1] = ctor,
+        _ => {}
+    }
+    vm.define_value(ctor, Atom::PROTOTYPE, JsValue::from_obj(proto), PropFlags::NONE);
+    vm.define_value(proto, Atom::CONSTRUCTOR, JsValue::from_obj(ctor), PropFlags::HIDDEN);
+    let key = vm.atoms.intern(NAMES[K]);
+    vm.define_value(intl, key, JsValue::from_obj(ctor), PropFlags::HIDDEN);
+    if K != LOCALE_KIND {
+        methods(vm, ctor, &[("supportedLocalesOf", 1, supported_locales_of)]);
+    }
+    proto
+}
+
+fn install_formatter<const K: usize>(vm: &mut Vm, intl: ObjId) {
+    let proto = install_ctor::<K>(vm, intl, 0);
+    methods(vm, proto, &[("resolvedOptions", 0, resolved_options::<K>)]);
+    vm.define_tag(proto, &format!("Intl.{}", NAMES[K]));
 }
 
 /// `CoerceOptionsToObject`, or `GetOptionsObject` when `strict`: `None`
@@ -148,6 +183,19 @@ pub(crate) fn option_value(cx: &mut JsContext<'_>, o: Option<ObjId>, name: &str)
         Some(o) => cx.get_named(JsValue::from_obj(o), name),
         None => Ok(JsValue::UNDEFINED),
     }
+}
+
+/// Validate the Unicode type before a service applies its own case and support rules.
+fn unicode_type_option(cx: &mut JsContext, o: Option<ObjId>, name: &str) -> JsResult<Option<Rc<str>>> {
+    let value = option_value(cx, o, name)?;
+    if value.is_undefined() {
+        return Ok(None);
+    }
+    let text = cx.to_string(value)?;
+    if !locale_tag::is_valid_unicode_type(&text) {
+        return Err(cx.vm.range_error(&format!("Invalid {name} option")));
+    }
+    Ok(Some(text))
 }
 
 /// `GetOption` for a string: the allowed value `o[name]` spells, or `default`.
@@ -176,11 +224,6 @@ pub(crate) fn get_number_option(cx: &mut JsContext<'_>, o: Option<ObjId>, name: 
         return Err(cx.vm.range_error(&format!("{name} value is out of range")));
     }
     Ok(Some(n.floor() as u32))
-}
-
-pub(crate) fn get_bool_option(cx: &mut JsContext<'_>, o: Option<ObjId>, name: &str) -> JsResult<bool> {
-    let v = option_value(cx, o, name)?;
-    Ok(cx.vm.truthy(v))
 }
 
 /// `ChainDateTimeFormat` / `ChainNumberFormat` legacy `FallbackSymbol` wrapping:
@@ -217,57 +260,79 @@ pub(crate) fn wrap_legacy_this(
 
 /// `UnwrapNumberFormat` / `UnwrapDateTimeFormat`: checks `this` directly, or if `this` is an
 /// instance of `ctor`, unwraps `this[%Intl%.[[FallbackSymbol]]]`.
-pub(crate) fn unwrap_legacy_this(
-    cx: &mut JsContext<'_>,
-    this: JsValue,
-    k: usize,
-    ctor: ObjId,
-) -> JsResult<(ObjId, IntlData)> {
-    if let Ok(res) = this_data(cx, this, k) {
-        return Ok(res);
+fn legacy_receiver(cx: &mut JsContext, this: JsValue, k: usize) -> JsResult<ObjId> {
+    let ctor = match k {
+        NUMBER => cx.vm.realm.intl_ctors[0],
+        DATETIME => cx.vm.realm.intl_ctors[1],
+        _ => return this_id(cx, this, k),
+    };
+    if let Ok(id) = this_id(cx, this, k) {
+        return Ok(id);
     }
-    if let Some(this_id) = this.as_obj() {
+    if let Some(receiver) = this.as_obj() {
         if cx.ordinary_has_instance(JsValue::from_obj(ctor), this)? {
             let sym = cx.vm.realm.intl_fallback_symbol;
-            let val = cx.get_prop(this_id, sym, this)?;
-            return this_data(cx, val, k);
+            let val = cx.get_prop(receiver, sym, this)?;
+            return this_id(cx, val, k);
         }
     }
     Err(cx.vm.type_error(&format!("Receiver is not an Intl.{}", NAMES[k])))
 }
 
-fn construct<const K: usize>(cx: &mut JsContext<'_>, this: JsValue, args: &[JsValue]) -> JsResult<JsValue> {
+fn alloc_intl(vm: &mut Vm, proto: ObjId, data: IntlData) -> ObjId {
+    vm.heap.note_alloc(std::mem::size_of::<IntlObject>());
+    vm.alloc_object(Some(proto), ObjectKind::Intl(Box::new(IntlObject { data, bound: None })))
+}
+
+fn construct(cx: &mut JsContext<'_>, this: JsValue, args: &[JsValue], kind: usize) -> JsResult<JsValue> {
     let nt = cx.vm.native_new_target;
-    if nt.is_undefined() && K != NUMBER && K != COLLATOR {
-        return Err(cx.vm.type_error(&format!("Intl.{} requires new", NAMES[K])));
+    if nt.is_undefined() && !matches!(kind, NUMBER | COLLATOR | DATETIME) {
+        return Err(cx.vm.type_error(&format!("Intl.{} requires new", NAMES[kind])));
     }
-    let default = cx.vm.realm.intl_protos[K];
+    let default = cx.vm.realm.intl_protos[kind];
     let proto = if nt.is_undefined() { default } else { cx.prototype_for_new(nt, default)? };
     cx.root(JsValue::from_obj(proto));
-    let requested = locale_list(cx, arg(args, 0))?;
-    let strict = K == LIST;
-    let o = options_object(cx, arg(args, 1), strict)?;
-    if K != COLLATOR {
-        get_option(cx, o, "localeMatcher", &["lookup", "best fit"], None)?;
-    }
-    let data = match K {
-        NUMBER => IntlData::Number(number::options_with_locales(cx, &requested, o)?),
-        PLURAL => IntlData::Plural(plural::options(cx, &requested, o)?),
-        RELATIVE => IntlData::Relative(relative::options(cx, &requested, o)?),
-        LIST => IntlData::List(list::options(cx, &requested, o)?),
-        _ => IntlData::Collator(collator::options(cx, &requested, o)?),
+    let data = match kind {
+        LOCALE_KIND => IntlData::Locale(locale_obj::options(cx, args)?),
+        DATETIME => IntlData::DateTime(datetime::create_dtf(
+            cx, arg(args, 0), arg(args, 1), datetime::DtfRequired::Any, datetime::DtfDefaults::Date, None,
+        )?),
+        DURATION_FORMAT => IntlData::DurationFormat(duration_format::options(cx, args)?),
+        _ => formatter_options(cx, args, kind)?,
     };
-    cx.vm.heap.note_alloc(std::mem::size_of::<IntlObject>());
-    let created = cx.vm.alloc_object(Some(proto), ObjectKind::Intl(Box::new(IntlObject { data, bound: None })));
-    if nt.is_undefined() && K == NUMBER {
-        let ctor = cx.vm.realm.intl_ctors[0];
+    let created = alloc_intl(cx.vm, proto, data);
+    if nt.is_undefined() && matches!(kind, NUMBER | DATETIME) {
+        let ctor = cx.vm.realm.intl_ctors[if kind == NUMBER { 0 } else { 1 }];
         return wrap_legacy_this(cx, this, ctor, created);
     }
     Ok(JsValue::from_obj(created))
 }
 
-/// The data of `this` when it is an `Intl` object of kind `k`.
-pub(crate) fn this_data(cx: &mut JsContext<'_>, this: JsValue, k: usize) -> JsResult<(ObjId, IntlData)> {
+fn formatter_options(cx: &mut JsContext<'_>, args: &[JsValue], kind: usize) -> JsResult<IntlData> {
+    let requested = locale_list(cx, arg(args, 0))?;
+    let options = arg(args, 1);
+    if kind == DISPLAY_NAMES && !options.is_object() {
+        return Err(cx.vm.type_error("Intl.DisplayNames requires an options object"));
+    }
+    let strict = matches!(kind, LIST | DISPLAY_NAMES | SEGMENTER);
+    let o = options_object(cx, options, strict)?;
+    if kind != COLLATOR {
+        get_option(cx, o, "localeMatcher", &["lookup", "best fit"], None)?;
+    }
+    Ok(match kind {
+        NUMBER => IntlData::Number(number::options_with_locales(cx, &requested, o)?),
+        PLURAL => IntlData::Plural(plural::options(cx, &requested, o)?),
+        RELATIVE => IntlData::Relative(relative::options(cx, &requested, o)?),
+        LIST => IntlData::List(list::options(cx, &requested, o)?),
+        COLLATOR => IntlData::Collator(collator::options(cx, &requested, o)?),
+        DISPLAY_NAMES => IntlData::DisplayNames(display_names::options(cx, &requested, o)?),
+        SEGMENTER => IntlData::Segmenter(segmenter::options(cx, &requested, o)?),
+        _ => unreachable!(),
+    })
+}
+
+/// Strict brand check, including for methods that reject legacy wrappers.
+fn this_id(cx: &mut JsContext, this: JsValue, k: usize) -> JsResult<ObjId> {
     if let Some(id) = this.as_obj() {
         if let ObjectKind::Intl(object) = &cx.vm.heap.obj(id).kind {
             let kind = match object.data {
@@ -285,25 +350,28 @@ pub(crate) fn this_data(cx: &mut JsContext<'_>, this: JsValue, k: usize) -> JsRe
                 IntlData::SegmentIterator(_) => SEGMENT_ITER,
             };
             if kind == k {
-                return Ok((id, object.data.clone()));
+                return Ok(id);
             }
         }
     }
     Err(cx.vm.type_error(&format!("Receiver is not an Intl.{}", NAMES.get(k).copied().unwrap_or("Object"))))
 }
 
+fn intl_data(vm: &Vm, id: ObjId) -> &IntlData {
+    let ObjectKind::Intl(object) = &vm.heap.obj(id).kind else { unreachable!() };
+    &object.data
+}
+
+/// Take an owned copy when formatting or coercion can run user code.
+fn this_data(cx: &mut JsContext, this: JsValue, k: usize) -> JsResult<IntlData> {
+    let id = legacy_receiver(cx, this, k)?;
+    Ok(intl_data(cx.vm, id).clone())
+}
+
 /// `get format` and `get compare`: one function bound to the object, made
 /// on the first read and the same one afterwards.
 pub(crate) fn bound_getter(cx: &mut JsContext<'_>, this: JsValue, k: usize, length: u16) -> JsResult<JsValue> {
-    let (id, _) = if k == NUMBER {
-        let ctor = cx.vm.realm.intl_ctors[0];
-        unwrap_legacy_this(cx, this, k, ctor)?
-    } else if k == DATETIME {
-        let ctor = cx.vm.realm.intl_ctors[1];
-        unwrap_legacy_this(cx, this, k, ctor)?
-    } else {
-        this_data(cx, this, k)?
-    };
+    let id = legacy_receiver(cx, this, k)?;
     fn slot(vm: &mut Vm, id: ObjId) -> &mut Option<ObjId> {
         let ObjectKind::Intl(object) = &mut vm.heap.obj_mut(id).kind else { unreachable!() };
         &mut object.bound
@@ -355,13 +423,31 @@ pub(crate) fn parts_result(vm: &mut Vm, parts: &[(Part, String)], as_parts: bool
     JsValue::from_obj(vm.new_array(items))
 }
 
-pub(crate) fn strings(vm: &mut Vm, tags: &[String]) -> JsValue {
-    let items = tags.iter().map(|tag| vm.new_string(tag)).collect();
-    JsValue::from_obj(vm.new_array(items))
+/// The shared `formatRange` / `formatRangeToParts` result for number and date ranges.
+fn range_result<const PARTS: bool>(
+    cx: &mut JsContext,
+    parts: Vec<(Part, String, &'static str)>,
+) -> JsResult<JsValue> {
+    if !PARTS {
+        let text: String = parts.iter().map(|part| part.1.as_str()).collect();
+        return Ok(cx.vm.new_string(&text));
+    }
+    let list = cx.vm.new_array(Vec::new());
+    cx.root(JsValue::from_obj(list));
+    for (kind, text, source) in parts {
+        let props = [
+            ("type", cx.vm.new_string(kind)),
+            ("value", cx.vm.new_string(&text)),
+            ("source", cx.vm.new_string(source)),
+        ];
+        let part = record(cx.vm, &props);
+        cx.push_literal_item(list, part)?;
+    }
+    Ok(JsValue::from_obj(list))
 }
 
-pub(crate) fn str_slice_array(vm: &mut Vm, items: &[&str]) -> JsValue {
-    let vals = items.iter().map(|s| vm.new_string(s)).collect();
+fn strings(vm: &mut Vm, items: &[impl AsRef<str>]) -> JsValue {
+    let vals = items.iter().map(|s| vm.new_string(s.as_ref())).collect();
     JsValue::from_obj(vm.new_array(vals))
 }
 
@@ -382,7 +468,7 @@ fn supported_values_of(cx: &mut JsContext<'_>, _: JsValue, args: &[JsValue]) -> 
         "unit" => data::SUPPORTED_UNITS.to_vec(),
         _ => return Err(cx.vm.range_error(&format!("Invalid key for Intl.supportedValuesOf: {key}"))),
     };
-    Ok(str_slice_array(cx.vm, &list))
+    Ok(strings(cx.vm, &list))
 }
 
 /// `SupportedLocalesOf(locales, options)`: shared by all Intl service constructors.
@@ -395,12 +481,7 @@ pub(crate) fn supported_locales_of(cx: &mut JsContext<'_>, _: JsValue, args: &[J
 }
 
 fn resolved_options<const K: usize>(cx: &mut JsContext<'_>, this: JsValue, _: &[JsValue]) -> JsResult<JsValue> {
-    let (_, data) = if K == NUMBER {
-        let ctor = cx.vm.realm.intl_ctors[0];
-        unwrap_legacy_this(cx, this, K, ctor)?
-    } else {
-        this_data(cx, this, K)?
-    };
+    let data = this_data(cx, this, K)?;
     let mut props: Props = Vec::new();
     match &data {
         IntlData::Number(format) => {

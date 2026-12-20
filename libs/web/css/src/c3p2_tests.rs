@@ -93,11 +93,11 @@ fn c3p2_container_size_query_tree_counts() {
         @container (width = calc(400px * sibling-index())) { body { z-index:1 } }
         @media (width = calc(400px * sibling-index())) { body { width:3px } }");
     let check = |tree| {
-        let entries = [ContainerEntry { tree, names: vec![], kind: ContainerType::Size, size: Some(makepad_web_types::Size::new(400.,10.)) }];
+        let entries = [ContainerEntry { tree, names: vec![], kind: ContainerType::Size, size: Some(makepad_web_types::Size::new(400.,10.)), ..Default::default() }];
         e.compute_style_scoped_cq(El("body"), None, &[], ViewportCtx {width:400., ..Default::default()},
             None, Default::default(), ContainerScope { ancestors: &entries })
     };
-    let second = check(Some(TreeCountCtx { sibling_index:2, sibling_count:2 }));
+    let second = check(Some(TreeCountCtx { element_key: None, sibling_index:2, sibling_count:2 }));
     assert_eq!(read(&second, "order"), "2");
     assert_eq!(read(&second, "height"), "auto");
     assert_eq!(read(&second, "z-index"), "auto");
@@ -125,7 +125,7 @@ fn c3p2_style_query_container_sibling_index() {
     let e = engine("@property --length { syntax:'<length>'; inherits:true; initial-value:0px }");
     let parent = element(&e, "div", "--length:200px");
     let matches = |n| crate::container::eval_style_query(&tokenize(&format!("style(--length:calc({n}px * sibling-index()))")),
-        Sibling(true), &parent, e.registry(), Default::default());
+        |_| None, Some(crate::TreeCountCtx::for_element(Sibling(true))), &parent, e.registry(), Default::default());
     assert!(matches(100));
     assert!(!matches(300));
 }
@@ -137,7 +137,7 @@ fn c3p2_unloaded_font_falls_through_per_glyph_and_weight() {
     let loaded = FaceUnitMetrics { x_height: Some(0.8), zero_h: Some(0.25), ..Default::default() };
     let faces = [FaceUnitEntry { weight_min: 400, weight_max: 400, metrics: Some(loaded), ..absent.clone() },
         absent.clone(), FaceUnitEntry { family_lower: "two".into(), metrics: Some(loaded), ..absent }];
-    let ratios = |families: &[&str]| font_units::resolve(&faces, &families.iter().map(|f| f.to_string()).collect::<Vec<_>>(),
+    let ratios = |families: &[&str]| font_units::resolve(&faces, &families.iter().map(|&f| std::sync::Arc::from(f)).collect::<Vec<_>>(),
         900, false, false, "mixed").unwrap();
     assert_eq!(ratios(&["one", "serif"]).ex, None);
     assert_eq!(ratios(&["one", "two"]).ch, Some(0.25));
@@ -187,6 +187,22 @@ fn c3p2_raw_specified_text() {
         crate::parser::RuleContext::Sheet, false);
     let body = rules[0].children[0].body.as_deref().unwrap();
     assert_eq!(crate::get_inline_property(body, "--x"), "a\r\n b");
+}
+
+#[test]
+fn computed_custom_values_preserve_interior_comments_and_string_quotes() {
+    let engine = StyleEngine::new();
+    let style = |parent: Option<&ComputedStyle>, css| {
+        engine.compute_style(El("div"), parent, &crate::parse_inline_style(css), Default::default())
+    };
+    let a = style(None, "--x: /*edge*/one/*inner*/two/*edge*/; --q:'/* open '; --y:var(--q)end; --z:var(--x)var(--q)");
+    assert_eq!(read(&a, "--x"), "one/*inner*/two");
+    assert_eq!(read(&a, "--y"), "'/* open 'end");
+    assert_eq!(read(&a, "--z"), "one/*inner*/two'/* open '");
+    let b = style(Some(&a), "--n:var(--x)three; --q:\"/* open \"; --r:var(--q); --w:8px/*gap*/solid; border:var(--w)");
+    assert_eq!(read(&b, "--n"), "one/*inner*/two/**/three");
+    assert_eq!(read(&b, "--r"), "\"/* open \"");
+    assert_eq!(read(&b, "border-top-width"), "8px");
 }
 
 #[test]

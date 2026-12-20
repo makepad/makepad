@@ -2,7 +2,7 @@
 //! Pure-Rust software SVG 2 scene traversal over `makepad_svg::SvgDocument` with `SvgBudget`
 //! cycle/Billion-Laughs protection carried through every sub-`Raster`.
 
-use super::software_svg_extra::node_web_transform;
+use makepad_web_layout::svg::{node_web_transform, visit_text_runs};
 use super::software_svg_filter::css_filter_op_to_ops;
 use super::software_svg_geom::{
     build_gradient_shader, color_from_f32, premul_f32, raster_subpaths, resolve_rect_radii,
@@ -54,7 +54,7 @@ impl SvgPicture {
 }
 
 /// Rasterizes an `Arc<SvgDocument>` onto a transparent `width x height` RGBA8 framebuffer
-/// using `AhemTextMeasurer` (shared by WPT and Tier-2 GPU browser fallback).
+/// using `AhemTextMeasurer` for deterministic standalone rendering.
 pub fn rasterize_svg_document(doc: &Arc<SvgDocument>, width: u32, height: u32, is_inline: bool) -> RgbaFramebuffer {
     rasterize_svg_document_with_measurer(doc, width, height, is_inline, &mut AhemTextMeasurer)
 }
@@ -142,8 +142,8 @@ impl Raster<'_> {
             self.clip = saved_clip;
             return;
         }
-        let tw = (tile.width * sp.scale).round().clamp(1.0, 2048.0) as i32;
-        let th = (tile.height * sp.scale).round().clamp(1.0, 2048.0) as i32;
+        let tw = (tile.width * sp.scale).round().clamp(1.0, MAX_RASTER_DIM as f32) as i32;
+        let th = (tile.height * sp.scale).round().clamp(1.0, MAX_RASTER_DIM as f32) as i32;
         let tile_px = self.rasterize_svg_tile(doc, tile.width, tile.height, tw, th, budget, measurer);
         self.fill_tiled(rect, radii, tile, pitch, |u, size| {
             sample_premul(&tile_px, tw as u32, th as u32, u, size)
@@ -244,11 +244,36 @@ impl Raster<'_> {
                 doc, &doc.root_filter, Rect::new(0.0, 0.0, basis.0, basis.1), basis,
                 (0.0, 0.0, 0.0, 1.0), content, false, target, budget, measurer,
             );
-            if !filtered.px.is_empty() {
-                self.blit(filtered.bounds, &|x, y| filtered.pixel(x.floor() as i32, y.floor() as i32));
-            }
+            self.composite_svg_layer(filtered, 1., None, None);
         }
         (self.transform, self.clip) = (saved_xf, saved_clip);
+    }
+
+    fn composite_svg_layer(&mut self, mut content: Layer, alpha: f32, clip: Option<&[f32]>, mask: Option<&[f32]>) {
+        if self.hidden > 0 || content.px.is_empty() { return; }
+        if clip.is_none() && mask.is_none() && self.clip.shapes.is_empty()
+            && intersect(self.clip.bounds, content.bounds) == content.bounds {
+            // The layer is already in device pixels. An opaque replacement
+            // can transfer its storage. Other layers use integer compositing.
+            let dst = self.layers.last_mut().expect("svg parent");
+            if alpha == 1. && dst.bounds == content.bounds && content.px.iter().all(|p| p[3] == 1.) {
+                dst.px = content.px;
+            } else {
+                content.alpha = alpha;
+                self.layers.push(content);
+                self.composite_top();
+            }
+            return;
+        }
+        let [lx, ly, lr, _] = content.bounds;
+        let stride = (lr - lx) as usize;
+        self.blit(content.bounds, &|x, y| {
+            let idx = (y.floor() as i32 - ly) as usize * stride + (x.floor() as i32 - lx) as usize;
+            let mut p = scale(content.px[idx], alpha);
+            if let Some(cm) = clip { p = scale(p, cm[idx]); }
+            if let Some(mc) = mask { p = scale(p, mc.get(idx).copied().unwrap_or(0.0).clamp(0.0, 1.0)); }
+            p
+        });
     }
 
     pub(super) fn render_svg_node(
@@ -306,8 +331,7 @@ impl Raster<'_> {
                     self.backdrop_hosts.pop();
                     let b_layer = self.layers.pop().expect("svg backdrop layer");
                     self.clip = oc;
-                    let a = node.style.opacity;
-                    self.blit(b_layer.bounds, &|x, y| scale(b_layer.pixel(x.floor() as i32, y.floor() as i32), a));
+                    self.composite_svg_layer(b_layer, node.style.opacity, None, None);
                 } else {
                     self.backdrop(bbox, BorderRadii::ZERO, &ops);
                 }
@@ -353,16 +377,7 @@ impl Raster<'_> {
                 } else {
                     None
                 };
-                let alpha = node.style.opacity;
-                let [lx, ly, lr, _] = content.bounds;
-                let stride = (lr - lx) as usize;
-                self.blit(content.bounds, &|x, y| {
-                    let idx = (y.floor() as i32 - ly) as usize * stride + (x.floor() as i32 - lx) as usize;
-                    let mut p = scale(content.px[idx], alpha);
-                    if let Some(cm) = &clip_mask { p = scale(p, cm[idx]); }
-                    if let Some(mc) = &mask_cov { p = scale(p, mc.get(idx).copied().unwrap_or(0.0).clamp(0.0, 1.0)); }
-                    p
-                });
+                self.composite_svg_layer(content, node.style.opacity, clip_mask.as_deref(), mask_cov.as_deref());
             }
         }
         self.transform = saved_xf;
@@ -517,9 +532,27 @@ impl Raster<'_> {
                 if !node.style.visible || path.cmds.is_empty() { return; }
                 self.paint_svg_path(doc, path, &node.style, basis, true, budget, measurer);
             }
-            SvgSceneKind::Text { x, y, dx, dy, text, spans } => {
-                if node.style.visible { self.render_svg_text(*x, *y, *dx, *dy, text, spans, &node.style, basis, measurer); }
+            SvgSceneKind::Text { spans, .. } if node.style.visible => {
+                // Both run measurement and outline lookup use the same default family.
+                let mut text = std::borrow::Cow::Borrowed(node);
+                if !self.res.fonts.is_empty() && (node.style.font_families.is_empty()
+                    || spans.iter().any(|span| span.style.font_families.is_empty())) {
+                    let text = text.to_mut();
+                    if text.style.font_families.is_empty() { text.style.font_families.push("sans-serif".into()); }
+                    if let SvgSceneKind::Text { spans, .. } = &mut text.kind {
+                        for span in spans {
+                            if span.style.font_families.is_empty() { span.style.font_families.push("sans-serif".into()); }
+                        }
+                    }
+                }
+                visit_text_runs(&text, basis, measurer, |_, rect, text, font, style| {
+                    if !style.visible { return; }
+                    if let Some(color) = solid_paint(&style.fill, style.color, style.fill_opacity) {
+                        self.text(Point::new(rect.x, rect.y), f32::INFINITY, text, font, color, Default::default());
+                    }
+                });
             }
+            SvgSceneKind::Text { .. } => {}
             SvgSceneKind::ForeignObject { x, y, width, height, markup, overflow_visible } => {
                 if node.style.visible {
                     let r = Rect::new(x.resolve_ctx(ctx(vw)), y.resolve_ctx(ctx(vh)), width.resolve_ctx(ctx(vw)), height.resolve_ctx(ctx(vh)));

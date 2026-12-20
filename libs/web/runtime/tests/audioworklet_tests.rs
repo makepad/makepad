@@ -163,8 +163,14 @@ fn audioworklet_error_handling_unregistered_duplicate_and_infinite_loop_fuel() {
         }
         registerProcessor('spin', Spin);
     "#;
-    let mut pg = page(enabled(), &[("spin.js", spin), ("duplicate.js", spin),
-        ("syntax.js", "class {"), ("invalid.js", "registerProcessor('bad', class {});")]);
+    let mut pg = page(enabled(), &[("spin.js", spin), ("duplicate.js", spin), ("syntax.js", "class {"),
+        ("invalid.js", "registerProcessor('bad', {});"),
+        ("unnamed.js", "registerProcessor('', class extends AudioWorkletProcessor {});"),
+        ("range.js", "registerProcessor('range', class extends AudioWorkletProcessor {
+            static get parameterDescriptors() { return [{ name: 'g', defaultValue: 2, maxValue: 1 }]; } });"),
+        ("twice.js", "registerProcessor('twice', class extends AudioWorkletProcessor {
+            static get parameterDescriptors() { return [{ name: 'g' }, { name: 'g' }]; } });"),
+        ("bare.js", "registerProcessor('bare', class extends AudioWorkletProcessor {});")]);
     let result = run_async(&mut pg, r#"
         const ctx = new OfflineAudioContext(1, 129, 48000);
         let missing = 'accepted', duplicate = 'accepted';
@@ -177,16 +183,27 @@ fn audioworklet_error_handling_unregistered_duplicate_and_infinite_loop_fuel() {
         URL.revokeObjectURL(blobURL);
         await ctx.audioWorklet.addModule(blobURL);
         await ctx.audioWorklet.addModule('data:text/javascript,export%20default%201');
-        for (const [url, expected] of [['/missing.js', 'AbortError'], ['/syntax.js', 'SyntaxError'], ['/invalid.js', 'NotSupportedError']]) {
+        // W3C registerProcessor(): a definition that is no constructor is a TypeError; an empty
+        // name, or two AudioParams of one name, NotSupportedError; a default outside its
+        // range, InvalidStateError.
+        for (const [url, expected] of [['/missing.js', 'AbortError'], ['/syntax.js', 'SyntaxError'], ['/invalid.js', 'TypeError'],
+            ['/unnamed.js', 'NotSupportedError'], ['/twice.js', 'NotSupportedError'], ['/range.js', 'InvalidStateError']]) {
             try { await ctx.audioWorklet.addModule(url); return 'unexpectedly loaded ' + url; }
             catch (e) { if (e.name !== expected) return url + ' threw ' + e.name; }
         }
+        // Any constructor with an object prototype registers; its missing process() errors the
+        // processor at the first render quantum: `processorerror`, then silence.
+        await ctx.audioWorklet.addModule('/bare.js');
+        const bare = new AudioWorkletNode(ctx, 'bare', { outputChannelCount: [1] });
+        let errors = 0;
+        bare.onprocessorerror = () => errors++;
+        bare.connect(ctx.destination);
         const node = new AudioWorkletNode(ctx, 'spin', { outputChannelCount: [1] });
         node.connect(ctx.destination);
         const pcm = (await ctx.startRendering()).getChannelData(0);
-        return [missing, duplicate, pcm.length, pcm.every(v => v === 0)].join();
+        return [missing, duplicate, pcm.length, pcm.every(v => v === 0), errors].join();
     "#);
-    assert_eq!(result, "InvalidStateError,NotSupportedError,129,true");
+    assert_eq!(result, "InvalidStateError,NotSupportedError,129,true,1");
 }
 
 #[cfg(feature = "audio")]

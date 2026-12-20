@@ -41,7 +41,7 @@ fn text_overflow_rtl_and_custom_string_ellipsis() {
     inherited.white_space = WhiteSpace::NoWrap;
     inherited.font_size = 10.0;
     style.box_style.overflow_x = Overflow::Hidden;
-    style.box_style.text_overflow = TextOverflow::Ellipsis;
+    style.box_style.misc_mut().text_overflow = TextOverflow::Ellipsis;
     style.box_style.ext.get_or_insert_with(Default::default).text_overflow_str = Some("..".into());
     let mut run = style.clone();
     run.box_style = Default::default();
@@ -49,7 +49,7 @@ fn text_overflow_rtl_and_custom_string_ellipsis() {
     let render = |style| layout(vec![element(1, style,
         vec![element(2, run.clone(), vec![LayoutInputNode::text(3, "abcdefghijk")])])]);
     let tree = render(style.clone());
-    style.box_style.text_overflow = TextOverflow::Clip;
+    style.box_style.misc_mut().text_overflow = TextOverflow::Clip;
     let clipped = render(style);
     let node = &tree.nodes[tree.index_of(LayoutNodeId(1)).unwrap()];
     let mark = node.lines[0].items.iter().find_map(|i| match i {
@@ -73,8 +73,8 @@ fn text_overflow_rtl_and_custom_string_ellipsis() {
 #[test]
 fn line_clamp_auto_and_block_ellipsis_none() {
     let mut style = block();
-    style.box_style.max_height = LengthOrAuto::px(25.0);
-    style.box_style.std_line_clamp = Some(LineClamp { lines: None, ellipsis: None });
+    style.box_style.limits_mut().max_height = LengthOrAuto::px(25.0);
+    style.box_style.misc_mut().std_line_clamp = Some(LineClamp { lines: None, ellipsis: None });
     Arc::make_mut(&mut style.inherited).font_size = 10.0;
     Arc::make_mut(&mut style.inherited).white_space = WhiteSpace::Pre;
     let tree = layout(vec![element(1, style, vec![LayoutInputNode::text(2, "one\ntwo\nthree")])]);
@@ -127,7 +127,7 @@ fn sticky_nested_scroll_container_and_bottom_constraint() {
     port.box_style.padding.top = LengthPercentage::Px(10.0);
     let mut sticky = sized(10.0, 15.0);
     sticky.box_style.position = Position::Sticky;
-    sticky.box_style.inset.bottom = LengthOrAuto::px(5.0);
+    sticky.box_style.pos_mut().inset.bottom = LengthOrAuto::px(5.0);
     let contents = element(3, sized(100.0, 100.0), vec![element(4, sized(10.0, 80.0), vec![]), element(5, sticky, vec![])]);
     let inner = element(2, port.clone(), vec![contents]);
     let mut tree = layout(vec![element(1, port, vec![inner, element(6, sized(10.0, 140.0), vec![])])]);

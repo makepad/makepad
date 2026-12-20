@@ -22,29 +22,9 @@ fn elem(id: u32, tag: &str, bs: BoxStyle, children: Vec<LayoutInputNode>) -> Lay
 
 #[test]
 fn line_clamp_clips_float_at_block_end_only() {
-    let clamp_bs = BoxStyle {
-        display: Display::Block,
-        width: LengthOrAuto::px(100.0),
-        height: LengthOrAuto::px(40.0),
-        background_color: Color::WHITE,
-        std_line_clamp: Some(LineClamp { lines: Some(1), ellipsis: None }),
-        ..Default::default()
-    };
-    let float_bs = BoxStyle {
-        display: Display::Block,
-        float: Float::Left,
-        width: LengthOrAuto::px(120.0),
-        height: LengthOrAuto::px(80.0),
-        background_color: Color::rgb(0, 128, 0),
-        ..Default::default()
-    };
-    let root_bs = BoxStyle {
-        display: Display::Block,
-        width: LengthOrAuto::px(150.0),
-        height: LengthOrAuto::px(100.0),
-        background_color: Color::WHITE,
-        ..Default::default()
-    };
+    let clamp_bs = BoxStyle { display: Display::Block, width: LengthOrAuto::px(100.0), height: LengthOrAuto::px(40.0), ..Default::default() }.with_paint(|g| g.background_color = Color::WHITE).with_misc(|g| g.std_line_clamp = Some(LineClamp { lines: Some(1), ellipsis: None }));
+    let float_bs = BoxStyle { display: Display::Block, float: Float::Left, width: LengthOrAuto::px(120.0), height: LengthOrAuto::px(80.0), ..Default::default() }.with_paint(|g| g.background_color = Color::rgb(0, 128, 0));
+    let root_bs = BoxStyle { display: Display::Block, width: LengthOrAuto::px(150.0), height: LengthOrAuto::px(100.0), ..Default::default() }.with_paint(|g| g.background_color = Color::WHITE);
     let root = elem(1, "div", root_bs, vec![elem(2, "div", clamp_bs, vec![elem(3, "div", float_bs, vec![])])]);
     let tree = compute_layout(&root, Size::new(150.0, 100.0), &mut FixedTextMeasurer);
     let fb = rasterize_display_list(&build_display_list(&tree, tree.viewport), &Default::default());
@@ -74,6 +54,7 @@ fn svg_transform_box_percent_non_scaling_stroke_and_invalid_filter() {
         content_size: Size::ZERO,
         background: Color::WHITE,
         items: vec![DisplayItem::DrawSvg { rect: Rect::new(0.0, 0.0, 120.0, 120.0), svg: h }],
+        ..Default::default()
     };
     let fb = rasterize_display_list(&list, &res);
     assert_eq!(fb.pixel(5, 5), Color::WHITE, "rect shifted +20,+20 by 50% of its 40x40 fill-box");
@@ -104,6 +85,7 @@ fn svg_css_mask_mode_invalid_url_and_text_rendering() {
         content_size: Size::ZERO,
         background: Color::WHITE,
         items: vec![DisplayItem::DrawSvg { rect: Rect::new(0.0, 0.0, 120.0, 60.0), svg: h }],
+        ..Default::default()
     };
     let fb = rasterize_display_list(&list, &res);
     assert_eq!(fb.pixel(20, 20), Color::rgb(0, 255, 0), "mask-mode: alpha overrides mask-type: luminance");
@@ -113,23 +95,8 @@ fn svg_css_mask_mode_invalid_url_and_text_rendering() {
 
 #[test]
 fn filtered_root_does_not_capture_position_fixed() {
-    let fixed_bs = BoxStyle {
-        display: Display::Block,
-        position: Position::Fixed,
-        inset: Edges { top: LengthOrAuto::px(10.0), left: LengthOrAuto::px(10.0), ..Default::default() },
-        width: LengthOrAuto::px(20.0),
-        height: LengthOrAuto::px(20.0),
-        background_color: Color::rgb(0, 128, 0),
-        ..Default::default()
-    };
-    let root_bs = BoxStyle {
-        display: Display::Block,
-        width: LengthOrAuto::px(200.0),
-        height: LengthOrAuto::px(200.0),
-        background_color: Color::WHITE,
-        filter: vec![Filter::Blur(0.0)],
-        ..Default::default()
-    };
+    let fixed_bs = BoxStyle { display: Display::Block, position: Position::Fixed, width: LengthOrAuto::px(20.0), height: LengthOrAuto::px(20.0), ..Default::default() }.with_pos(|g| g.inset = Edges { top: LengthOrAuto::px(10.0), left: LengthOrAuto::px(10.0), ..Default::default() }).with_paint(|g| g.background_color = Color::rgb(0, 128, 0));
+    let root_bs = BoxStyle { display: Display::Block, width: LengthOrAuto::px(200.0), height: LengthOrAuto::px(200.0), ..Default::default() }.with_paint(|g| g.background_color = Color::WHITE).with_fx(|g| g.filter = vec![Filter::Blur(0.0)]);
     let root = elem(1, "html", root_bs, vec![elem(2, "div", fixed_bs, vec![])]);
     let mut tree = compute_layout(&root, Size::new(100.0, 100.0), &mut FixedTextMeasurer);
     tree.viewport_scroll = Point::new(50.0, 50.0);
@@ -155,11 +122,7 @@ fn separated_table_column_and_colgroup_backgrounds_clip_to_cells() {
     let col = elem(
         3,
         "col",
-        BoxStyle {
-            display: Display::TableColumn,
-            background_color: Color::rgb(0, 255, 255),
-            ..Default::default()
-        },
+        BoxStyle { display: Display::TableColumn, ..Default::default() }.with_paint(|g| g.background_color = Color::rgb(0, 255, 255)),
         vec![],
     );
     let tr1 = elem(4, "tr", BoxStyle { display: Display::TableRow, ..Default::default() }, vec![td(5)]);
@@ -175,7 +138,7 @@ fn separated_table_column_and_colgroup_backgrounds_clip_to_cells() {
     let root = elem(
         1,
         "div",
-        BoxStyle { display: Display::Block, width: LengthOrAuto::px(80.0), height: LengthOrAuto::px(80.0), background_color: Color::WHITE, ..Default::default() },
+        BoxStyle { display: Display::Block, width: LengthOrAuto::px(80.0), height: LengthOrAuto::px(80.0), ..Default::default() }.with_paint(|g| g.background_color = Color::WHITE),
         vec![table],
     );
     let tree = compute_layout(&root, Size::new(80.0, 80.0), &mut FixedTextMeasurer);
@@ -214,18 +177,14 @@ fn infinite_and_nan_gradient_stops_do_not_produce_black() {
         elem(
             id,
             "div",
-            BoxStyle {
-                display: Display::Block,
-                width: LengthOrAuto::px(40.0),
-                height: LengthOrAuto::px(40.0),
-                background_images: vec![BackgroundImage::Gradient(g)],
-                background_sizes: vec![BackgroundSize::Auto],
-                background_positions: vec![BackgroundPosition::default()],
-                background_repeats: vec![BackgroundRepeat::default()],
-                background_clips: vec![BackgroundClip::BorderBox],
-                background_origins: vec![BackgroundClip::BorderBox],
-                ..Default::default()
-            },
+            BoxStyle { display: Display::Block, width: LengthOrAuto::px(40.0), height: LengthOrAuto::px(40.0), ..Default::default() }.with_paint(|grp| {
+                grp.background_images = vec![BackgroundImage::Gradient(g)];
+                grp.background_sizes = vec![BackgroundSize::Auto];
+                grp.background_positions = vec![BackgroundPosition::default()];
+                grp.background_repeats = vec![BackgroundRepeat::default()];
+                grp.background_clips = vec![BackgroundClip::BorderBox];
+                grp.background_origins = vec![BackgroundClip::BorderBox];
+            }),
             vec![],
         )
     };
@@ -246,27 +205,13 @@ fn non_scroll_axis_clamps_stale_scroll_offset_to_zero() {
     let inner = elem(
         3,
         "div",
-        BoxStyle {
-            display: Display::Block,
-            width: LengthOrAuto::px(100.0),
-            height: LengthOrAuto::px(20.0),
-            background_color: Color::rgb(0, 255, 0),
-            ..Default::default()
-        },
+        BoxStyle { display: Display::Block, width: LengthOrAuto::px(100.0), height: LengthOrAuto::px(20.0), ..Default::default() }.with_paint(|g| g.background_color = Color::rgb(0, 255, 0)),
         vec![],
     );
     let scroller = elem(
         2,
         "div",
-        BoxStyle {
-            display: Display::Block,
-            width: LengthOrAuto::px(50.0),
-            height: LengthOrAuto::px(50.0),
-            overflow_x: Overflow::Hidden,
-            overflow_y: Overflow::Clip,
-            background_color: Color::rgb(0, 0, 255),
-            ..Default::default()
-        },
+        BoxStyle { display: Display::Block, width: LengthOrAuto::px(50.0), height: LengthOrAuto::px(50.0), overflow_x: Overflow::Hidden, overflow_y: Overflow::Clip, ..Default::default() }.with_paint(|g| g.background_color = Color::rgb(0, 0, 255)),
         vec![inner],
     );
     let root = elem(1, "div", BoxStyle { display: Display::Block, width: LengthOrAuto::px(50.0), height: LengthOrAuto::px(50.0), ..Default::default() }, vec![scroller]);

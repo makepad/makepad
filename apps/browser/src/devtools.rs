@@ -97,6 +97,10 @@ script_mod! {
             tools_close := DtButton{text: "×" width: 24 a11y_name: "Close DevTools"
                 draw_text +: {color: mod.browser_theme.tab_text_inactive text_style: theme.font_regular{font_size: 12}}}
         }
+        log_loss := DtBar{visible: false height: 24
+            draw_bg +: {color: mod.browser_theme.dt_info_bg}
+            loss_text := DtCode{max_lines: 1 draw_text +: {color: mod.browser_theme.dt_warn}}
+        }
         console_pane := MpConsolePane{}
         elements_pane := ElementsPane{visible: false}
         network_pane := NetworkPane{visible: false}
@@ -205,7 +209,12 @@ impl crate::App {
         if tab != Some(DevToolsTab::Elements) {
             self.set_picker(cx, false);
         }
-        self.with_webview(cx, |_, w| w.inspect_tab(tab));
+        self.with_webview(cx, |cx, w| w.inspect_tab(cx, tab));
+        if tab != Some(DevToolsTab::Network) {
+            if let Some(mut pane) = self.ui.widget(cx, ids!(network_pane)).borrow_mut::<NetworkPane>() {
+                pane.clear_detail(cx);
+            }
+        }
         let split = self.ui.splitter(cx, ids!(devtools_split));
         if tab.is_some() {
             split.set_solo(cx, None);
@@ -243,6 +252,7 @@ impl crate::App {
                 .set_visible(cx, matches!(tab, DevToolsTab::Console | DevToolsTab::Network | DevToolsTab::Performance));
             self.ui.label(cx, ids!(tools_summary)).set_text(cx, "");
             self.console_revision = None;
+            self.ui.view(cx, ids!(log_loss)).set_visible(cx, false);
             self.refresh_devtools(cx);
         }
         if self.focus_console_after_draw {
@@ -301,11 +311,9 @@ impl crate::App {
         self.set_picker(cx, false);
         self.set_devtools(cx, Some(DevToolsTab::Elements));
         let widget = self.ui.widget(cx, ids!(elements_pane));
-        self.with_webview(cx, |cx, page| {
-            if let Some(mut pane) = widget.borrow_mut::<ElementsPane>() {
-                pane.select_node(cx, page, node);
-            }
-        });
+        if let Some(mut pane) = widget.borrow_mut::<ElementsPane>() {
+            pane.select_node(cx, node);
+        }
         self.refresh_devtools(cx);
     }
 
@@ -318,6 +326,18 @@ impl crate::App {
         self.set_devtools(cx, (!self.devtools_open).then_some(self.devtools_tab));
     }
 
+    fn show_log_loss(&self, cx: &mut Cx, dropped: u64) {
+        self.ui.view(cx, ids!(log_loss)).set_visible(cx, dropped != 0);
+        if dropped == 0 { return; }
+        let count = if self.devtools_tab == DevToolsTab::Network && dropped == u64::from(u32::MAX) {
+            format!("{dropped}+")
+        } else {
+            dropped.to_string()
+        };
+        let noun = if dropped == 1 { "entry" } else { "entries" };
+        self.ui.label(cx, ids!(loss_text)).set_text(cx, &format!("Log full · {count} older {noun} removed"));
+    }
+
     pub(crate) fn refresh_devtools(&mut self, cx: &mut Cx) {
         if !self.devtools_open {
             return;
@@ -325,7 +345,7 @@ impl crate::App {
         let summary = self.ui.label(cx, ids!(tools_summary));
         match self.devtools_tab {
             DevToolsTab::Console => {
-                let node = self.with_webview(cx, |_, w| w.devtools_inspected_node()).flatten();
+                let node = self.with_webview(cx, |cx, w| w.devtools_inspected_node(cx)).flatten();
                 let pill = self.ui.button(cx, ids!(inspected));
                 pill.set_visible(cx, node.is_some());
                 if let Some(n) = node {
@@ -335,10 +355,13 @@ impl crate::App {
                 let update = self
                     .with_webview(cx, |_, w| {
                         let (id, version, rows) = w.console()?;
-                        (old != Some((id, version))).then(|| ((id, version), rows.iter().cloned().collect::<Vec<_>>()))
+                        if old == Some((id, version)) { return None; }
+                        let evicted = w.native.as_ref()?.tabs.get(&id)?.log_evicted();
+                        Some(((id, version), evicted, rows.iter().cloned().collect::<Vec<_>>()))
                     })
                     .flatten();
-                if let Some((revision, rows)) = update {
+                if let Some((revision, evicted, rows)) = update {
+                    self.show_log_loss(cx, evicted);
                     self.console_revision = Some(revision);
                     let errors = rows.iter().filter(|row| row.level == 3).count();
                     summary.set_text(cx, &format!("{} entries · {errors} errors", rows.len()));
@@ -352,9 +375,7 @@ impl crate::App {
             DevToolsTab::Elements => {
                 let widget = self.ui.widget(cx, ids!(elements_pane));
                 self.with_webview(cx, |cx, w| {
-                    let id = w.active_id()?;
-                    let frame = w.native.as_ref()?.frame_revision(id)?;
-                    let count = widget.borrow_mut::<ElementsPane>()?.refresh(cx, id, w, frame)?;
+                    let count = widget.borrow_mut::<ElementsPane>()?.refresh(cx, w)?;
                     summary.set_text(cx, &count_label(count, "element"));
                     Some(())
                 });
@@ -362,7 +383,8 @@ impl crate::App {
             DevToolsTab::Network => {
                 let widget = self.ui.widget(cx, ids!(network_pane));
                 self.with_webview(cx, |cx, w| {
-                    let count = widget.borrow_mut::<NetworkPane>()?.refresh(cx, w)?;
+                    let (count, evicted) = widget.borrow_mut::<NetworkPane>()?.refresh(cx, w)?;
+                    self.show_log_loss(cx, u64::from(evicted));
                     summary.set_text(cx, &count_label(count, "request"));
                     Some(())
                 });
@@ -511,6 +533,13 @@ mod tests {
         assert!(!panel.visible());
         app.toggle_console(&mut cx);
         assert!(panel.visible() && visits(&split).contains(&id!(console_panel)));
+        let warning = app.ui.widget(&cx, ids!(log_loss));
+        assert!(!warning.visible());
+        app.show_log_loss(&mut cx, 13);
+        assert!(warning.visible());
+        assert!(app.ui.label(&cx, ids!(loss_text)).text().contains("13 older entries"));
+        app.show_log_loss(&mut cx, 0);
+        assert!(!warning.visible());
         assert!(matches!(split.align(), Some(SplitterAlign::FromB(280.))));
         split.set_align(&mut cx, SplitterAlign::FromB(318.));
         app.switch_dock(&mut cx);

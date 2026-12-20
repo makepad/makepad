@@ -8,13 +8,14 @@
 //! with their `beforeinput`.
 //!
 //! A command fires `input` (never `beforeinput`, as in browsers). Formatting a selection costs
-//! one walk of the host's leaves and a split per boundary; undo and redo reparse one snapshot.
+//! one walk of the host's leaves and a split per boundary; history replays just the affected edits.
 use crate::editable::{self, anchor_focus, block_of, boundary, byte_at16, caret_in, document_element, editing_host,
-    input_event, new_elem, new_text, ordered, push_undo, put, run_op, select, simple_event, snapshot, split_at, take,
-    text_point, user_edit, word_at, caret_at, moved, delete_range, CompositionState, EditOp, EditableMode, InputInit};
+    input_event, new_elem, new_text, ordered, put, run_op, select, simple_event, split_at, take,
+    user_edit, word_at, caret_at, moved, CompositionState, EditOp, EditableMode, InputInit};
 use crate::session::{Events, PageSession};
+use crate::form_build::{control_value, is_text_control, replace_selection, select_text, show_control, text_selection};
 use makepad_web_types::WebInputEvent;
-use crate::js_host::{with_host, WebHost};
+use crate::js_host::{host_parts, with_host, WebHost};
 use crate::ranges::{compare, length, Point};
 use makepad_js::error::JsResult;
 use makepad_js::vm::Vm;
@@ -96,7 +97,6 @@ pub(crate) fn format(vm: &mut Vm, h: &mut WebHost, host: NodeId, bit: u8) -> JsR
         h.sub.edit.st.pending_marks ^= bit;
         return Ok(false);
     }
-    let snap = snapshot(h, host, false);
     let (mut s, mut e) = if compare(&h.page.dom, a, f) == Ordering::Greater { (f, a) } else { (a, f) };
     let dom = &h.page.dom;
     if is_text(dom, s.node) && s.offset > 0 && s.offset < length(dom, s.node) {
@@ -134,8 +134,6 @@ pub(crate) fn format(vm: &mut Vm, h: &mut WebHost, host: NodeId, bit: u8) -> JsR
     let (first, last) = (texts[0], *texts.last().unwrap());
     let end = Point::new(last, length(&h.page.dom, last));
     select(vm, h, Point::new(first, 0), end);
-    push_undo(h, host, snap);
-    h.sub.edit.st.redo_stacks.remove(&host);
     h.dirty.layout = true;
     Ok(true)
 }
@@ -153,24 +151,6 @@ fn mark_state(h: &WebHost, i: usize) -> bool {
     let (s, e) = if compare(dom, a, f) == Ordering::Greater { (f, a) } else { (a, f) };
     let texts = texts_in(dom, host, s, e);
     !texts.is_empty() && texts.iter().all(|&t| mark_of(dom, host, t, i).is_some())
-}
-
-/// Undoes (or redoes) the host's last edit, putting the selection back.
-pub(crate) fn history(vm: &mut Vm, h: &mut WebHost, host: NodeId, undo: bool) -> JsResult<bool> {
-    let st = &mut h.sub.edit.st;
-    let Some(snap) = (if undo { &mut st.undo_stacks } else { &mut st.redo_stacks }).get_mut(&host).and_then(Vec::pop) else { return Ok(false) };
-    let current = snapshot(h, host, false);
-    if undo { h.sub.edit.st.redo_stacks.entry(host).or_default().push(current); } else { push_undo(h, host, current); }
-    let (tag, ns) = h.page.dom.element_data(host).map(|e| (e.tag.clone(), e.ns)).unwrap_or_else(|| ("div".into(), makepad_web_dom::Namespace::Html));
-    let frag = HtmlParser::parse_fragment_bounded(&mut h.page.dom, &tag, ns, &snap.html, h.config.max_dom_nodes)
-        .ok_or_else(|| vm.range_error("DOM node limit exceeded"))?;
-    let result = crate::dom_replace::replace_all_nodes(vm, h, host, Some(frag), false);
-    h.page.dom.free_subtree(frag);
-    result?;
-    let (a, f) = (editable::resolve(&h.page.dom, host, &snap.anchor_path), editable::resolve(&h.page.dom, host, &snap.focus_path));
-    select(vm, h, a, f);
-    h.dirty.layout = true;
-    Ok(true)
 }
 
 /// Removes what may run or load from a parsed fragment.
@@ -223,8 +203,9 @@ pub(crate) fn sanitize_html(vm: &mut Vm, h: &mut WebHost, markup: &str) -> JsRes
 pub(crate) fn select_all(cx: &mut JsContext, host: Option<NodeId>) -> JsResult<bool> {
     with_host(cx, |vm, h| {
         let dom = &h.page.dom;
-        let root = host.or_else(|| dom.descendants(h.page.doc).find(|&n| dom.element_data(n).is_some_and(|e| e.is_html("body"))))
-            .unwrap_or(h.page.doc);
+        let doc = crate::ranges::selection_doc(h);
+        let root = host.or_else(|| dom.descendants(doc).find(|&n| dom.element_data(n).is_some_and(|e| e.is_html("body"))))
+            .unwrap_or(doc);
         let (a, f) = (Point::new(root, 0), Point::new(root, length(dom, root)));
         select(vm, h, a, f);
         Ok(())
@@ -249,6 +230,11 @@ pub(crate) fn exec_command(cx: &mut JsContext, name: &str, value: &str) -> JsRes
             return select_all(cx, host);
         }
         _ => {}
+    }
+    if matches!(name.as_str(), "undo" | "redo") {
+        let control = with_host(cx, |_, h| Ok(h.input.focus.filter(|&n| writable(h, n)
+            && h.owner_document(n) == crate::ranges::selection_doc(h))))?;
+        if let Some(node) = control { return field_history(cx, node, name == "undo", false); }
     }
     let Some((host, mode)) = with_host(cx, |_, h| Ok(target(h)))? else { return Ok(false) };
     let (op, kind) = match name.as_str() {
@@ -302,10 +288,15 @@ pub(crate) fn query_value(h: &WebHost, name: &str) -> String {
 // ----- the user's keys, text, presses and composition -----
 
 impl PageSession {
-    /// Runs `f` in the document's JS context, then the microtask checkpoint and host actions.
+    /// Runs `f` in the document's JS context, with the selection of the document the focus is
+    /// in, then the microtask checkpoint and host actions.
     pub(crate) fn run_edit<R>(&mut self, events: &mut Events, f: impl FnOnce(&mut JsContext) -> JsResult<R>) -> Option<R> {
         self.set_fuel(self.config.turn_ops_budget);
+        let focus = self.host.input.focus.filter(|&n| self.host.is_in_active_doc(n));
+        let doc = focus.map_or(self.host.page.doc, |n| self.host.page.dom.composed_root(n));
+        let was = crate::ranges::enter_selection(&mut self.host, doc);
         let result = self.js.as_mut()?.with_context(Some(&mut self.host), f);
+        crate::ranges::enter_selection(&mut self.host, was);
         self.record_ops();
         let out = match result { Ok(v) => Some(v), Err(e) => { self.report_error(e); None } };
         self.microtasks(events);
@@ -316,16 +307,46 @@ impl PageSession {
     /// The editing host the focus is in.
     pub(crate) fn focused_host(&self) -> Option<(NodeId, EditableMode)> {
         let h = &self.host;
-        let focus = h.input.focus.or_else(|| h.sub.edit.design_mode.then(|| document_element(&h.page.dom, h.page.doc)).flatten())?;
+        let focus = h.input.focus.or_else(|| h.sub.edit.design_docs.contains(&h.page.doc).then(|| document_element(&h.page.dom, h.page.doc)).flatten())?;
         if h.page.dom.element_data(focus).is_some_and(crate::form_build::is_text_control) { return None; }
         editing_host(h, focus)
     }
 
     /// A key pressed with an editing host focused; whether editing took it.
     pub(crate) fn edit_key_down(&mut self, key: &str, shift: bool, ctrl: bool, alt: bool, meta: bool, events: &mut Events) -> bool {
-        let Some((host, mode)) = self.focused_host() else { return false };
-        if self.host.sub.edit.st.composition.is_some() { return true; }
+        if self.composition_preedit().is_some() { return true; }
+        if !ctrl && !meta && self.top_layer_key(key, shift, events) { return true; }
         let cmd = ctrl || meta;
+        if let Some(node) = self.host.input.focus.filter(|&n| self.host.page.dom.element_data(n).is_some_and(is_text_control)) {
+            if cmd && matches!(key, "z" | "Z" | "y" | "Y") {
+                let undo = !shift && key.eq_ignore_ascii_case("z");
+                self.run_edit(events, |cx| field_history(cx, node, undo, true));
+                return true;
+            }
+            if matches!(key, "ArrowLeft" | "ArrowRight" | "ArrowUp" | "ArrowDown") && !meta {
+                let h = &mut self.host;
+                let value = control_value(&h.page.dom, node);
+                let (a, f) = text_selection(h, node, &value);
+                let next = match key {
+                    "ArrowUp" | "ArrowDown" if h.page.dom.element_data(node).is_some_and(|e| e.is_html("textarea")) =>
+                        editable::vertical(h, node, &value, f, key == "ArrowDown"),
+                    "ArrowLeft" | "ArrowRight" if !shift && a != f =>
+                        if key == "ArrowLeft" { a.min(f) } else { a.max(f) },
+                    "ArrowLeft" | "ArrowRight" => editable::horizontal(h, node, &value, f, key == "ArrowRight", alt || ctrl),
+                    _ => return false,
+                };
+                select_text(h, node, &value, if shift { a } else { next }, next);
+                show_control(h, node);
+                return true;
+            }
+            if matches!(key, "Backspace" | "Delete") && !meta && writable(&self.host, node) && self.js.is_some() {
+                let forward = key == "Delete";
+                self.run_edit(events, |cx| field_delete(cx, node, forward, alt || ctrl));
+                return true;
+            }
+            return false;
+        }
+        let Some((host, mode)) = self.focused_host() else { return false };
         let (op, kind) = match key {
             "Backspace" | "Delete" => {
                 let (forward, word) = (key == "Delete", alt || ctrl);
@@ -356,9 +377,10 @@ impl PageSession {
 
     /// Text typed with an editing host focused; whether editing took it.
     pub(crate) fn edit_text(&mut self, text: &str, events: &mut Events) -> bool {
+        if self.composition_preedit().is_some() || self.picker_owns_input() { return true; }
         let Some((host, _)) = self.focused_host() else { return false };
         let text: String = text.chars().filter(|c| !c.is_control()).collect();
-        if !text.is_empty() && self.host.sub.edit.st.composition.is_none() {
+        if !text.is_empty() {
             self.run_edit(events, |cx| user_edit(cx, host, EditOp::Text(&text), &InputInit::new("insertText", Some(&text))));
         }
         true
@@ -367,12 +389,14 @@ impl PageSession {
     /// A press at `(x, y)` on `n`: the caret goes there when it is in an editing host; a double
     /// press selects the word, a triple one the block.
     pub(crate) fn edit_click(&mut self, n: NodeId, x: f32, y: f32, clicks: u8, events: &mut Events) {
+        self.press_picker(n, events);
+        self.press_drag(n, events);
         let Some((host, _)) = editing_host(&self.host, n) else { return };
         if self.host.input.focus != Some(host) && self.focused_host().is_none_or(|(f, _)| f != host) { return; }
         self.run_edit(events, |cx| {
             with_host(cx, |vm, h| {
+                let p = caret_at(h, host, x, y).unwrap_or_else(|| Point::new(host, length(&h.page.dom, host)));
                 let dom = &h.page.dom;
-                let p = caret_at(h, host, x, y).unwrap_or_else(|| Point::new(host, length(dom, host)));
                 let (a, f) = match clicks {
                     2 if is_text(dom, p.node) => {
                         let (s, e) = word_at(dom.character_data(p.node).unwrap_or_default(), p.offset);
@@ -390,65 +414,159 @@ impl PageSession {
 
     /// The editing and clipboard inputs: copy, cut, paste and IME composition.
     pub(crate) fn edit_input(&mut self, input: WebInputEvent, events: &mut Events) {
-        let host = self.focused_host();
         match input {
             WebInputEvent::Copy => self.clipboard_input("copy", None, events),
             WebInputEvent::Cut => self.clipboard_input("cut", None, events),
             WebInputEvent::Paste { text, html, png } => {
                 let payload = makepad_web_types::ClipboardPayload { text, html, png };
-                self.clipboard_input("paste", Some(payload), events);
+                self.paste(payload, events);
             }
-            WebInputEvent::CompositionStart => if let Some((host, _)) = host {
+            WebInputEvent::CompositionStart => {
+                self.host.sub.edit.st.composition = None;
+                let field = self.host.input.focus.filter(|&n| writable(&self.host, n));
+                let Some(host) = field.or_else(|| self.focused_host().map(|(n, _)| n)) else { return };
+                let handle = self.host.page.dom.handle(host);
                 self.run_edit(events, |cx| {
-                    with_host(cx, |vm, h| start_composition(vm, h, host))?;
-                    simple_event(cx, Some(host), "compositionstart", "CompositionEvent", Some(""))
-                });
-            },
-            WebInputEvent::CompositionUpdate { text } => if let Some((host, mode)) = host {
-                self.run_edit(events, |cx| {
-                    simple_event(cx, Some(host), "compositionupdate", "CompositionEvent", Some(&text))?;
-                    let init = InputInit { composing: true, cancelable: false, ..InputInit::new("insertCompositionText", Some(&text)) };
-                    input_event(cx, host, &init)?;
-                    run_op(cx, host, mode, EditOp::Compose(&text), Some(&init))
-                });
-            },
-            WebInputEvent::CompositionEnd { text } => if let Some((host, mode)) = host {
-                self.run_edit(events, |cx| {
-                    let current = with_host(cx, |_, h| Ok(h.sub.edit.st.composition.as_ref().and_then(|c| {
-                        let s = h.page.dom.character_data(c.text_node)?;
-                        let a = byte_at16(s, c.start_utf16);
-                        Some(s[a..byte_at16(s, c.start_utf16 + c.len_utf16)].to_owned())
-                    })))?;
-                    if current.as_deref() != Some(text.as_str()) {
-                        let init = InputInit { cancelable: false, ..InputInit::new("insertFromComposition", Some(&text)) };
-                        input_event(cx, host, &init)?;
-                        run_op(cx, host, mode, EditOp::Compose(&text), Some(&init))?;
+                    if !simple_event(cx, Some(host), "compositionstart", "CompositionEvent", Some(""))? { return Ok(false); }
+                    let (vm, h) = host_parts(cx)?;
+                    if h.page.dom.handle(host) != handle || !h.is_in_active_doc(host) { return Ok(false); }
+                    let id = h.fresh_id();
+                    if field.is_none() {
+                        if editing_host(h, host).is_none() { return Ok(false); }
+                        return editable::begin_composition(vm, h, host, id);
                     }
-                    with_host(cx, |_, h| { h.sub.edit.st.composition = None; Ok(()) })?;
-                    simple_event(cx, Some(host), "compositionend", "CompositionEvent", Some(&text))
+                    if !writable(h, host) { return Ok(false); }
+                    let value = control_value(&h.page.dom, host);
+                    let (a, f) = text_selection(h, host, &value);
+                    h.sub.edit.st.composition = Some(CompositionState { id, host: handle.unwrap(), text_node: None,
+                        start_utf16: a.min(f), len_utf16: a.abs_diff(f) });
+                    Ok(true)
                 });
-            } else { self.type_text(&text, events); },
+            }
+            WebInputEvent::CompositionUpdate { text } => self.compose_input(&text, false, events),
+            WebInputEvent::CompositionEnd { text } => self.compose_input(&text, true, events),
             _ => {}
         }
     }
+
+    /// The node and UTF-16 range to underline while the input method owns the caret.
+    pub fn composition_preedit(&self) -> Option<(makepad_web_dom::NodeHandle, std::ops::Range<usize>)> {
+        let c = self.host.sub.edit.st.composition?;
+        let dom = &self.host.page.dom;
+        let host = dom.resolve(c.host)?;
+        if let Some(text) = c.text_node {
+            if self.focused_host()?.0 != host || !dom.contains(host, dom.resolve(text)?) { return None; }
+        } else if !writable(&self.host, host) { return None; }
+        Some((c.text_node.unwrap_or(c.host), c.start_utf16..c.start_utf16 + c.len_utf16))
+    }
+
+    fn compose_input(&mut self, text: &str, commit: bool, events: &mut Events) {
+        let Some(c) = self.host.sub.edit.st.composition else { return };
+        if self.composition_preedit().is_none() {
+            self.host.sub.edit.st.composition = None;
+            return;
+        }
+        let host = c.host.id;
+        self.run_edit(events, |cx| {
+            if !commit { simple_event(cx, Some(host), "compositionupdate", "CompositionEvent", Some(text))?; }
+            let changed = with_host(cx, |_, h| {
+                let dom = &h.page.dom;
+                if dom.resolve(c.host).is_none() { return Ok(false); }
+                let field;
+                let current = if let Some(n) = c.text_node {
+                    let Some(s) = dom.resolve(n).and_then(|n| dom.character_data(n)) else { return Ok(false) };
+                    s
+                } else {
+                    field = control_value(dom, host);
+                    &field
+                };
+                let start = byte_at16(current, c.start_utf16);
+                let end = byte_at16(current, c.start_utf16 + c.len_utf16);
+                Ok(!commit || &current[start..end] != text)
+            })?;
+            if changed {
+                let kind = if commit { "insertFromComposition" } else { "insertCompositionText" };
+                let init = InputInit { composing: !commit, cancelable: false, ..InputInit::new(kind, Some(text)) };
+                input_event(cx, host, &init)?;
+                if c.text_node.is_some() {
+                    let mode = with_host(cx, |_, h| Ok(h.page.dom.resolve(c.host).and_then(|n| editing_host(h, n))))?;
+                    if let Some((n, mode)) = mode.filter(|(n, _)| *n == host) {
+                        run_op(cx, n, mode, EditOp::Compose(text), Some(&init))?;
+                    }
+                } else if with_host(cx, |_, h| Ok(compose_control(h, c, text)))? {
+                    input_event(cx, host, &InputInit { kind: "input", ..init })?;
+                }
+            }
+            if commit {
+                let live = with_host(cx, |_, h| {
+                    h.sub.edit.st.composition = None;
+                    Ok(h.page.dom.resolve(c.host).is_some())
+                })?;
+                if live { simple_event(cx, Some(host), "compositionend", "CompositionEvent", Some(text))?; }
+            }
+            Ok(())
+        });
+        if commit { self.host.sub.edit.st.composition = None; }
+    }
 }
 
-fn start_composition(vm: &mut Vm, h: &mut WebHost, host: NodeId) -> JsResult<()> {
-    let (a, f) = caret_in(vm, h, host);
-    let snap = snapshot(h, host, false);
-    push_undo(h, host, snap);
-    h.sub.edit.st.redo_stacks.remove(&host);
-    let p = delete_range(h, host, a, f)?;
-    let p = text_point(&h.page.dom, p);
-    let p = if is_text(&h.page.dom, p.node) { p } else {
-        let t = new_text(vm, h, "")?;
-        let before = h.page.dom.children(p.node).nth(p.offset);
-        put(h, p.node, t, before);
-        Point::new(t, 0)
+fn writable(h: &WebHost, node: NodeId) -> bool {
+    let dom = &h.page.dom;
+    h.input.focus == Some(node) && dom.element_data(node).is_some_and(is_text_control)
+        && !dom.has_attr(node, "readonly") && !crate::dom_adapter::is_disabled(dom, node) && h.is_in_active_doc(node)
+}
+
+fn compose_control(h: &mut WebHost, c: CompositionState, text: &str) -> bool {
+    let Some(node) = h.page.dom.resolve(c.host).filter(|&n| writable(h, n)) else { return false };
+    let mut value = control_value(&h.page.dom, node);
+    let len = value.encode_utf16().count();
+    let start = c.start_utf16.min(len);
+    let end = (start + c.len_utf16).min(len);
+    let textarea = h.page.dom.element_data(node).is_some_and(|e| e.is_html("textarea"));
+    let mut room = h.page.dom.get_attr(node, "maxlength").and_then(|s| s.parse::<usize>().ok())
+        .map_or(usize::MAX, |max| max.saturating_sub(len - (end - start)));
+    let typed: String = text.chars().filter(|&ch| !ch.is_control() || (textarea && ch == '\n'))
+        .take_while(|ch| if let Some(rest) = room.checked_sub(ch.len_utf16()) { room = rest; true } else { false }).collect();
+    select_text(h, node, &value, start, end);
+    replace_selection(h, node, &mut value, &typed);
+    h.page.dom.form_state_mut(node).unwrap().value = Some(value);
+    h.sub.edit.st.composition = Some(CompositionState { start_utf16: start, len_utf16: typed.encode_utf16().count(), ..c });
+    show_control(h, node);
+    true
+}
+
+/// Compute the deletion after beforeinput. A canceled operation must not even
+/// extend the selection, and a listener may have changed the value or caret.
+fn field_delete(cx: &mut JsContext, node: NodeId, forward: bool, word: bool) -> JsResult<bool> {
+    let kind = match (forward, word) {
+        (false, false) => "deleteContentBackward", (true, false) => "deleteContentForward",
+        (false, true) => "deleteWordBackward", (true, true) => "deleteWordForward",
     };
-    select(vm, h, p, p);
-    h.sub.edit.st.composition = Some(CompositionState { host, text_node: p.node, start_utf16: p.offset, len_utf16: 0 });
-    Ok(())
+    let init = InputInit::new(kind, None);
+    let handle = with_host(cx, |_, h| Ok(h.page.dom.handle(node)))?;
+    if !input_event(cx, node, &init)? { return Ok(false); }
+    let changed = with_host(cx, |_, h| {
+        if h.page.dom.handle(node) != handle || !writable(h, node) { return Ok(false); }
+        let mut value = control_value(&h.page.dom, node);
+        if !editable::delete_control(h, node, &mut value, forward, word) { return Ok(false); }
+        h.page.dom.form_state_mut(node).unwrap().value = Some(value);
+        show_control(h, node);
+        if h.page.dom.element_data(node).is_some_and(|e| e.is_html("input")) {
+            crate::cssom_runtime::show_typed_field(h, node);
+        }
+        Ok(true)
+    })?;
+    if changed { input_event(cx, node, &InputInit { kind: "input", cancelable: false, ..init })?; }
+    Ok(changed)
+}
+
+fn field_history(cx: &mut JsContext, node: NodeId, undo: bool, user: bool) -> JsResult<bool> {
+    let init = InputInit::new(if undo { "historyUndo" } else { "historyRedo" }, None);
+    let handle = with_host(cx, |_, h| Ok(h.page.dom.handle(node).filter(|_| writable(h, node))))?;
+    if handle.is_none() || (user && !input_event(cx, node, &init)?) { return Ok(false); }
+    let changed = with_host(cx, |vm, h| Ok(h.page.dom.handle(node) == handle && writable(h, node) && editable::history(vm, h, node, undo)))?;
+    if changed { input_event(cx, node, &InputInit { kind: "input", cancelable: false, ..init })?; }
+    Ok(changed)
 }
 
 /// Moves the caret, or the selection's focus with `extend`, and fires `selectionchange`.
@@ -461,7 +579,7 @@ pub(crate) fn navigate(cx: &mut JsContext, host: NodeId, key: &str, extend: bool
             let p = if key == "ArrowLeft" { s } else { e };
             (p, p)
         } else {
-            let to = moved(dom, host, f, key, word);
+            let to = moved(h, host, f, key, word);
             (if extend { a } else { to }, to)
         };
         select(vm, h, a, f);

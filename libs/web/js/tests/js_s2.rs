@@ -1,11 +1,16 @@
 #![forbid(unsafe_code)]
 
-use makepad_js::{JsException, JsRuntime};
+use makepad_js::{JsBudget, JsException, JsRuntime};
 
 fn runtime() -> JsRuntime {
     let mut rt = JsRuntime::new();
     rt.set_stress_gc(true);
     rt
+}
+
+fn uncaught(rt: &mut JsRuntime, source: &str) -> String {
+    let error = rt.eval(source, "s2.js").expect_err(source);
+    rt.describe_exception(&error)
 }
 
 fn check_case(name: &str, source: &str, expected: &str) {
@@ -21,6 +26,29 @@ fn check(cases: &[(&str, &str)]) {
     for (source, expected) in cases {
         check_case("script", source, expected);
     }
+}
+
+#[test]
+fn nested_temp_roots_restore_the_caller_on_error() {
+    let mut rt = runtime();
+    rt.with_context(None, |cx| {
+        let before = cx.root_mark();
+        let outer = cx.with_temp_roots(|cx| {
+            let value = cx.vm.new_string("outer temporary");
+            cx.root(value);
+            let inner = cx.with_temp_roots(|cx| {
+                cx.root(value);
+                Err::<(), _>(JsException::BudgetExceeded)
+            });
+            assert_eq!(inner, Err(JsException::BudgetExceeded));
+            assert_eq!(cx.root_mark(), before + 1);
+            cx.collect_garbage();
+            cx.to_string(value)
+        })?;
+        assert_eq!(&*outer, "outer temporary");
+        assert_eq!(cx.root_mark(), before);
+        Ok(())
+    }).unwrap();
 }
 
 #[test]
@@ -59,8 +87,6 @@ fn hostile_s2_budgets() {
     budget.max_heap_bytes = rt.heap_stats().allocated_bytes + 64 * 1024;
     rt.set_budget(budget);
     for source in [
-        "new ArrayBuffer(1 << 30)",
-        "new Uint8Array(1 << 28)",
         "(()=>{function* g(){while(true)yield 1}return [...g()]})()",
         "(()=>{function* g(){while(true)yield 1}for(const x of g()){} })()",
         "(()=>{const m=new Map;while(true)m.set({},1)})()",
@@ -68,6 +94,11 @@ fn hostile_s2_budgets() {
     ] {
         assert_eq!(rt.eval(source, "limit.js"), Err(JsException::BudgetExceeded), "{source}");
         assert_eq!(rt.eval("6*7", "after.js").unwrap().as_number(), Some(42.0));
+    }
+    // A block that does not fit is an error of the allocation alone.
+    for source in ["new ArrayBuffer(1 << 30)", "new Uint8Array(1 << 28)"] {
+        assert_eq!(uncaught(&mut rt, source), "RangeError: Array buffer allocation failed", "{source}");
+        assert_eq!(rt.last_budget_limit(), None, "{source}");
     }
     rt.eval("queueMicrotask(function spin(){queueMicrotask(spin)})", "jobs.js").unwrap();
     assert_eq!(rt.run_microtasks(None), Err(JsException::BudgetExceeded));
@@ -324,6 +355,23 @@ fn date_builtin_and_clock_hook() {
 #[test]
 fn arraybuffer_dataview_and_typedarrays() {
     check(&[
+        (
+            "let widths = { Int8: 1, Uint8: 1, Uint8Clamped: 1, Int16: 2, Uint16: 2,
+                 Int32: 4, Uint32: 4, Float32: 4, Float64: 8, BigInt64: 8, BigUint64: 8, Float16: 2 };
+             Object.keys(widths).every(kind => {
+                 let C = globalThis[kind + 'Array'], a = new C(2), n = widths[kind];
+                 let d = new DataView(a.buffer), get = d['get' + kind], set = d['set' + kind];
+                 if (C.name !== kind + 'Array' || C.BYTES_PER_ELEMENT !== n || a.BYTES_PER_ELEMENT !== n ||
+                     a.byteLength !== n * 2 || Object.prototype.toString.call(a) !== '[object ' + C.name + ']')
+                     return false;
+                 if (kind === 'Uint8Clamped') return get === undefined && set === undefined;
+                 let value = kind.startsWith('Big') ? 42n : 42;
+                 set.call(d, n, value);
+                 return get.length === 1 && set.length === 2 && get.call(d, n) === value &&
+                     get.call(d, 0) === (typeof value === 'bigint' ? 0n : 0);
+             })",
+            "true",
+        ),
         ("var b=new ArrayBuffer(16), d=new DataView(b,2,12); d.setUint16(0,0x1234); d.setInt32(2,-300,true); d.setFloat32(6,0.25); var s=b.slice(2,4); [b.byteLength,d.byteLength,d.byteOffset,d.getUint16(0,true),d.getInt32(2,true),d.getFloat32(6),new Uint8Array(s).join(),ArrayBuffer.isView(d)].join('|')","16|12|2|13330|-300|0.25|18,52|true"),
         ("[Int8Array,Uint8Array,Uint8ClampedArray,Int16Array,Uint16Array,Int32Array,Uint32Array,Float32Array,Float64Array].map(C=>new C([1,-3,259])[1]).join()","-3,253,0,-3,65533,-3,4294967293,-3,-3"),
         ("new Uint8ClampedArray([0.5,1.5,2.5,-5,300]).join()","0,2,2,0,255"),
@@ -335,9 +383,30 @@ fn arraybuffer_dataview_and_typedarrays() {
     ]);
     for source in ["new ArrayBuffer(1 << 30)", "new Uint8Array(1 << 28)"] {
         let mut rt = runtime();
-        assert_eq!(rt.eval(source, "limit.js"), Err(JsException::BudgetExceeded));
+        rt.set_budget(JsBudget { max_heap_bytes: 256 << 20, ..rt.budget() });
+        assert_eq!(uncaught(&mut rt, source), "RangeError: Array buffer allocation failed");
+        assert_eq!(rt.last_budget_limit(), None);
         assert_eq!(rt.eval("6*7", "after.js").unwrap().as_number(), Some(42.0));
     }
+}
+
+#[test]
+fn host_capability_keeps_both_resolvers_rooted_and_settles_once() {
+    use makepad_js::JsValue;
+    let mut rt = runtime();
+    let host = rt.register_native_fn("host", 0, |cx, _, _| {
+        let (promise, resolve, reject) = cx.promise_capability()?;
+        cx.collect_garbage();
+        cx.call(JsValue::from_obj(resolve), JsValue::UNDEFINED, &[JsValue::from_i32(42)])?;
+        cx.collect_garbage();
+        cx.call(JsValue::from_obj(reject), JsValue::UNDEFINED, &[JsValue::from_i32(7)])?;
+        Ok(JsValue::from_obj(promise))
+    });
+    rt.set_global("host", JsValue::from_obj(host));
+    rt.eval("var value; host().then(v => value = v, e => value = e)", "promise.js").unwrap();
+    rt.collect_garbage(None);
+    rt.run_microtasks(None).unwrap();
+    assert_eq!(rt.eval("value", "read.js").unwrap().as_number(), Some(42.0));
 }
 
 #[test]
@@ -383,6 +452,75 @@ fn promises_and_microtask_ordering() {
     assert_eq!(rt.run_microtasks(None), Err(JsException::BudgetExceeded));
     assert!(!rt.has_pending_microtasks());
     assert_eq!(rt.eval("6*7", "after.js").unwrap().as_number(), Some(42.0));
+}
+
+#[test]
+fn decorator_order_and_auto_accessor_pairs() {
+    check(&[
+        (
+            "let log = [];
+             function mark(label) {
+                 log.push(label);
+                 return (_, ctx) => { log.push(label + ':' + ctx.kind) };
+             }
+             @mark('C') class C {
+                 @mark('a') @mark('b') method() { return this.#x }
+                 @mark('x') accessor #x = 4;
+                 @mark('f') field = 1;
+             }
+             log.push(new C().method());
+             log.join()",
+            "C,a,b,b:method,a:method,x,x:accessor,f,f:field,C:class,4",
+        ),
+        (
+            "let seen = [];
+             function wrap({get, set}) {
+                 return {
+                     get get() { seen.push('get'); return function() { return get.call(this) + 1 } },
+                     get set() { seen.push('set'); return set },
+                     get init() { seen.push('init'); return v => v * 2 }
+                 }
+             }
+             class C {
+                 @wrap accessor ['value'] = 3;
+                 accessor other = 4;
+                 static accessor count = 5;
+             }
+             let item = new C();
+             seen.push(item.value, item.other, C.count);
+             item.value = 12;
+             seen.push(item.value);
+             seen.join()",
+            "get,set,init,7,4,5,13",
+        ),
+        (
+            "class C {
+                 accessor
+                 plain = 1;
+                 get = 2;
+                 set = 3;
+                 static = 4;
+                 static accessor #n = 5;
+                 static next() { return ++this.#n }
+             }
+             let item = new C();
+             [Object.keys(item).join(), item.plain, item.get, item.set, item.static, C.next()].join('|')",
+            "accessor,plain,get,set,static|1|2|3|4|6",
+        ),
+        (
+            "['accessor x() {}', 'accessor constructor', 'get x = 1', 'static prototype = 1',
+              'accessor #x; #x', 'get #x() {} static set #x(v) {}'].map(field => {
+                 try { eval('class Invalid {' + field + '}'); return 'accepted' }
+                 catch (e) { return e.name }
+             }).join()",
+            "SyntaxError,SyntaxError,SyntaxError,SyntaxError,SyntaxError,SyntaxError",
+        ),
+        (
+            "function invalid() { return { set: 17 } }
+             class C { @invalid accessor field }",
+            "Uncaught TypeError: Accessor decorator set must be a function",
+        ),
+    ]);
 }
 
 #[test]
@@ -436,15 +574,12 @@ fn generators_yield_and_try_finally() {
     let mut heap = makepad_js::gc::GcHeap::new();
     heap.lazy_functions = false;
     let filename = heap.alloc_string("finally.js".into());
-    let (ast, script) = makepad_js::parser::parse_script(&source, &mut atoms).unwrap();
+    let (ast, script) = makepad_js::parser::parse_script_with_lazy(&source, &mut atoms, false).unwrap();
     let script = makepad_js::compiler::compile_script(&ast, script, &atoms, &mut heap, filename).unwrap();
     let generator = heap.func(heap.func(script).children[0]);
+    use makepad_js::reg_bytecode::{inc_dec, insns, Opcode};
     assert_eq!(
-        generator
-            .ops
-            .iter()
-            .filter(|&&op| matches!(op, makepad_js::bytecode::Op::Inc | makepad_js::bytecode::Op::IncLocal(_)))
-            .count(),
+        insns(&generator.ops).filter(|(_, i)| i.op == Opcode::IncDec && i.c == inc_dec::INC as u32).count(),
         depth,
         "each nested finally body has exactly one copy in the bytecode"
     );

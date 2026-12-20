@@ -71,106 +71,82 @@ fn is_word_connector(ch: char) -> bool {
         || matches!(ch as u32, 0x0300..=0x036F | 0x1AB0..=0x1AFF | 0x1DC0..=0x1DFF | 0x20D0..=0x20FF | 0xFE20..=0xFE2F)
 }
 
-fn push_uppercase(out: &mut String, ch: char) {
-    if is_georgian_mkhedruli(ch) {
-        if let Some(m) = char::from_u32(ch as u32 + 0x0BC0) {
-            out.push(m);
-            return;
-        }
-    }
-    out.extend(ch.to_uppercase());
+struct TransformedText {
+    text: String,
+    capitalize: bool,
+    pending_space: bool,
 }
 
-fn push_lowercase(out: &mut String, ch: char) {
-    if is_georgian_mtavruli(ch) {
-        if let Some(m) = char::from_u32(ch as u32 - 0x0BC0) {
-            out.push(m);
-            return;
-        }
+impl TransformedText {
+    fn new(capitalize: bool) -> Self {
+        Self { text: String::new(), capitalize, pending_space: false }
     }
-    out.extend(ch.to_lowercase());
-}
 
-fn apply_transform(out: &mut String, text: &str, style: Option<&ComputedStyle>, cap: &mut bool, single_char_elem: bool) {
-    let Some(style) = style else {
+    /// Whitespace collapses for innerText only. Case expansion comes before width and kana mapping.
+    fn append(&mut self, text: &str, style: Option<&ComputedStyle>, collapse: bool, single: impl FnOnce() -> bool) {
+        let case = style.map_or(TextTransform::None, |s| s.inherited.text_transform);
+        let extra = style.and_then(|s| s.inherited.ext.as_ref()?.text_transform_css.as_deref()).unwrap_or("");
+        let math = extra == "math-auto";
+        let italic = math && single();
+        let width = extra.split_ascii_whitespace().any(|w| w == "full-width");
+        let kana = extra.split_ascii_whitespace().any(|w| w == "full-size-kana");
+        if !collapse && self.pending_space {
+            self.text.push(' ');
+            self.pending_space = false;
+        }
+        let mut has_text = !self.text.is_empty();
+        let mut emit = |ch: char| {
+            if math {
+                self.text.push(if italic { to_math_auto_italic(ch) } else { ch });
+                return;
+            }
+            let mut push = |c| {
+                let c = if kana { to_full_size_kana(c) } else { c };
+                self.text.push(if width { to_fullwidth(c) } else { c });
+            };
+            let word = ch.is_alphanumeric();
+            match case {
+                TextTransform::Uppercase if is_georgian_mkhedruli(ch) => push(char::from_u32(ch as u32 + 0x0BC0).unwrap_or(ch)),
+                TextTransform::Lowercase if is_georgian_mtavruli(ch) => push(char::from_u32(ch as u32 - 0x0BC0).unwrap_or(ch)),
+                TextTransform::Uppercase => ch.to_uppercase().for_each(push),
+                TextTransform::Lowercase => ch.to_lowercase().for_each(push),
+                // Georgian Mkhedruli stays unchanged in titlecase.
+                TextTransform::Capitalize if self.capitalize && word && !is_georgian_mkhedruli(ch) => ch.to_uppercase().for_each(push),
+                _ => push(ch),
+            }
+            if word {
+                self.capitalize = false;
+            } else if !is_word_connector(ch) {
+                self.capitalize = true;
+            }
+        };
         for ch in text.chars() {
-            out.push(ch);
-            if ch.is_alphanumeric() {
-                *cap = false;
-            } else if !is_word_connector(ch) {
-                *cap = true;
+            if collapse && ch.is_ascii_whitespace() {
+                self.pending_space |= has_text;
+                continue;
             }
-        }
-        return;
-    };
-    let extra = style
-        .inherited
-        .ext
-        .as_ref()
-        .and_then(|e| e.text_transform_css.as_deref())
-        .unwrap_or("");
-    if extra == "math-auto" {
-        if single_char_elem {
-            for ch in text.chars() {
-                out.push(to_math_auto_italic(ch));
+            if self.pending_space {
+                emit(' ');
+                self.pending_space = false;
             }
-            return;
-        }
-        out.push_str(text);
-        return;
-    }
-    let fw = extra.split_ascii_whitespace().any(|w| w == "full-width");
-    let fsk = extra.split_ascii_whitespace().any(|w| w == "full-size-kana");
-    let start = out.len();
-    for ch in text.chars() {
-        match style.inherited.text_transform {
-            TextTransform::Uppercase => push_uppercase(out, ch),
-            TextTransform::Lowercase => push_lowercase(out, ch),
-            TextTransform::Capitalize => {
-                if *cap && ch.is_alphanumeric() {
-                    // Georgian Mkhedruli has no Unicode titlecase mapping (stays unchanged).
-                    if is_georgian_mkhedruli(ch) {
-                        out.push(ch);
-                    } else {
-                        out.extend(ch.to_uppercase());
-                    }
-                    *cap = false;
-                } else {
-                    out.push(ch);
-                    if ch.is_alphanumeric() {
-                        *cap = false;
-                    } else if !is_word_connector(ch) {
-                        *cap = true;
-                    }
-                }
-            }
-            TextTransform::None => out.push(ch),
-        }
-        if style.inherited.text_transform != TextTransform::Capitalize {
-            if ch.is_alphanumeric() {
-                *cap = false;
-            } else if !is_word_connector(ch) {
-                *cap = true;
-            }
+            emit(ch);
+            has_text = true;
         }
     }
-    if fw || fsk {
-        let mapped: String = out[start..]
-            .chars()
-            .map(|c| {
-                let c = if fsk { to_full_size_kana(c) } else { c };
-                if fw { to_fullwidth(c) } else { c }
-            })
-            .collect();
-        out.truncate(start);
-        out.push_str(&mapped);
-    }
+}
+
+/// A math-auto element's entire text must be one character.
+fn single_character(dom: &makepad_web_dom::Dom, node: NodeId) -> bool {
+    dom.descendants(node).filter_map(|n| match &dom.node(n)?.data {
+        NodeData::Text(text) => Some(text.chars()),
+        _ => None,
+    }).flatten().take(2).count() == 1
 }
 
 /// Determines whether inline element `n` starts at a word boundary by checking
 /// the last character of preceding text inside its nearest non-inline ancestor.
-fn starts_at_word_boundary(h: &WebHost, n: NodeId) -> bool {
-    if !h.styles.elements.get(&n).is_some_and(|s| s.box_style.display == Display::Inline) {
+fn starts_at_word_boundary(h: &WebHost, styles: &Styles, n: NodeId) -> bool {
+    if !styles.elements.get(&n).is_some_and(|s| s.box_style.display == Display::Inline) {
         return true;
     }
     let dom = &h.page.dom;
@@ -184,7 +160,7 @@ fn starts_at_word_boundary(h: &WebHost, n: NodeId) -> bool {
             }
             prev = dom.prev_sibling(sib);
         }
-        if !h.styles.elements.get(&parent).is_some_and(|s| s.box_style.display == Display::Inline) {
+        if !styles.elements.get(&parent).is_some_and(|s| s.box_style.display == Display::Inline) {
             break;
         }
         cur = parent;
@@ -192,70 +168,46 @@ fn starts_at_word_boundary(h: &WebHost, n: NodeId) -> bool {
     true
 }
 
-fn collapses_ws(style: Option<&ComputedStyle>) -> bool {
-    style.is_none_or(|s| matches!(s.inherited.white_space, WhiteSpace::Normal | WhiteSpace::NoWrap))
+/// Whether the text in `n` is contents that are skipped.
+pub(crate) fn skips_text(h: &WebHost, n: NodeId) -> bool {
+    use makepad_web_css::PropId;
+    h.styles.elements.get(&n).and_then(|s| s.box_style.ext.as_ref()?.extra(PropId::ContentVisibility)).is_some_and(|v| v != "visible")
+        && crate::content_visibility::skips_contents(h, n)
 }
 
 pub(crate) fn inner_text_transformed(h: &WebHost, root: NodeId) -> String {
-    fn walk(h: &WebHost, node: NodeId, out: &mut String, cap: &mut bool, pending_space: &mut bool) {
-        let parent_style = h.styles.elements.get(&node);
-        let single_char = h.page.dom.text_content(node).chars().count() == 1;
-        let mut c = h.page.dom.first_child(node);
-        while let Some(child) = c {
-            c = h.page.dom.next_sibling(child);
-            if let Some(el) = h.page.dom.element_data(child) {
-                if h.styles.elements.get(&child).is_some_and(|s| s.box_style.display == Display::None) {
+    if skips_text(h, root) { return String::new(); }
+    let dom = &h.page.dom;
+    let styles = h.holder_styles(root).unwrap_or(&h.styles);
+    let mut out = TransformedText::new(starts_at_word_boundary(h, styles, root));
+    let mut stack = vec![(root, dom.children(root))];
+    while let Some((parent, children)) = stack.last_mut() {
+        let Some(child) = children.next() else {
+            stack.pop();
+            continue;
+        };
+        match dom.node(child).map(|n| &n.data) {
+            Some(NodeData::Element(el)) => {
+                if styles.elements.get(&child).is_some_and(|s| s.box_style.display == Display::None) {
                     continue;
                 }
                 if el.ns == Namespace::Html && el.tag == "br" {
-                    *pending_space = false;
-                    out.push('\n');
-                    *cap = true;
-                    continue;
-                }
-                walk(h, child, out, cap, pending_space);
-            } else if let Some(NodeData::Text(text)) = h.page.dom.node(child).map(|d| &d.data) {
-                if collapses_ws(parent_style) {
-                    let mut collapsed = String::with_capacity(text.len());
-                    for ch in text.chars() {
-                        if matches!(ch, ' ' | '\t' | '\n' | '\r' | '\x0C') {
-                            if !out.is_empty() || !collapsed.is_empty() {
-                                *pending_space = true;
-                            }
-                        } else {
-                            if *pending_space {
-                                collapsed.push(' ');
-                                *pending_space = false;
-                            }
-                            collapsed.push(ch);
-                        }
-                    }
-                    apply_transform(out, &collapsed, parent_style, cap, single_char);
-                } else {
-                    if *pending_space {
-                        out.push(' ');
-                        *pending_space = false;
-                    }
-                    apply_transform(out, text, parent_style, cap, single_char);
+                    out.pending_space = false;
+                    out.text.push('\n');
+                    out.capitalize = true;
+                } else if !skips_text(h, child) {
+                    stack.push((child, dom.children(child)));
                 }
             }
+            Some(NodeData::Text(text)) => {
+                let style = styles.elements.get(parent);
+                let collapse = style.is_none_or(|s| !s.inherited.white_space.preserves_newlines());
+                out.append(text, style, collapse, || single_character(dom, *parent));
+            }
+            _ => {}
         }
     }
-    let mut out = String::new();
-    let mut cap = starts_at_word_boundary(h, root);
-    let mut pending_space = false;
-    walk(h, root, &mut out, &mut cap, &mut pending_space);
-    out
-}
-
-fn utf16_slice(data: &str, start: usize, end: usize) -> String {
-    String::from_utf16_lossy(
-        &data
-            .encode_utf16()
-            .skip(start)
-            .take(end.saturating_sub(start))
-            .collect::<Vec<_>>(),
-    )
+    out.text
 }
 
 pub(crate) fn selection_to_string_transformed(h: &WebHost, r: LiveRange) -> String {
@@ -263,43 +215,59 @@ pub(crate) fn selection_to_string_transformed(h: &WebHost, r: LiveRange) -> Stri
     if r.start == r.end || !same_tree(dom, r.start.node, r.end.node) {
         return String::new();
     }
-    let mut out = String::new();
-    let mut cap = true;
-    let emit = |h: &WebHost, text_node: NodeId, text: &str, out: &mut String, cap: &mut bool| {
-        let parent = h.page.dom.parent(text_node);
-        let style = parent.and_then(|p| h.styles.elements.get(&p));
-        if parent.is_some_and(|p| h.styles.elements.get(&p).is_some_and(|s| s.box_style.display == Display::None)) {
-            return;
+    let styles = h.holder_styles(r.start.node).unwrap_or(&h.styles);
+    let mut out = TransformedText::new(true);
+    for_each_text(dom, r, |node, text| {
+        let parent = dom.parent(node);
+        let style = parent.and_then(|p| styles.elements.get(&p));
+        if !style.is_some_and(|s| s.box_style.display == Display::None) {
+            out.append(text, style, false, || parent.is_some_and(|p| single_character(dom, p)));
         }
-        let single_char = parent.is_some_and(|p| h.page.dom.text_content(p).chars().count() == 1);
-        apply_transform(out, text, style, cap, single_char);
-    };
-    if r.start.node == r.end.node {
-        if let Some(NodeData::Text(t)) = dom.node(r.start.node).map(|d| &d.data) {
-            emit(h, r.start.node, &utf16_slice(t, r.start.offset, r.end.offset), &mut out, &mut cap);
-            return out;
+    });
+    out.text
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ranges::Point;
+    use std::sync::Arc;
+
+    #[test]
+    fn text_walk_clips_utf16_boundaries_and_stops_before_the_next_child() {
+        let (mut dom, doc) = makepad_web_dom::Dom::new_document();
+        let root = dom.create_element(Namespace::Html, "div");
+        let span = dom.create_element(Namespace::Html, "span");
+        let left = dom.create_text("x😀y");
+        let right = dom.create_text("ab");
+        let comment = dom.create_comment("skipped");
+        for (parent, child) in [(doc, root), (root, span), (span, left), (root, comment), (root, right)] {
+            dom.append_child(parent, child).unwrap();
         }
+        let read = |from, start, to, end| {
+            let r = LiveRange { start: Point::new(from, start), end: Point::new(to, end) };
+            let mut out = String::new();
+            for_each_text(&dom, r, |_, text| out.push_str(text));
+            out
+        };
+        assert_eq!(read(left, 1, left, 3), "😀");
+        assert_eq!(read(left, 2, right, 1), "\u{fffd}ya");
+        assert_eq!(read(root, 0, root, 1), "x😀y");
+        assert_eq!(read(span, 1, root, 2), "");
+        assert_eq!(read(comment, 2, root, 3), "ab");
     }
-    let root = crate::ranges::common(dom, r.start.node, r.end.node);
-    for n in std::iter::once(root).chain(dom.descendants(root)) {
-        if n == root && !dom.node(n).is_some_and(|d| d.is_text()) {
-            continue;
-        }
-        let Some(NodeData::Text(t)) = dom.node(n).map(|d| &d.data) else { continue };
-        let Some(parent) = dom.parent(n) else { continue };
-        let idx = std::iter::successors(dom.prev_sibling(n), |&s| dom.prev_sibling(s)).count();
-        let before_n = RangePoint::new(parent, idx);
-        let after_n = RangePoint::new(parent, idx + 1);
-        let total = t.encode_utf16().count();
-        if n == r.start.node {
-            emit(h, n, &utf16_slice(t, r.start.offset, total), &mut out, &mut cap);
-        } else if n == r.end.node {
-            emit(h, n, &utf16_slice(t, 0, r.end.offset), &mut out, &mut cap);
-        } else if compare(dom, r.start, before_n) != Ordering::Greater
-            && compare(dom, after_n, r.end) != Ordering::Greater
-        {
-            emit(h, n, t, &mut out, &mut cap);
-        }
+
+    #[test]
+    fn transforms_carry_word_and_space_state_across_text_runs() {
+        let mut out = TransformedText::new(true);
+        let mut style = ComputedStyle::default();
+        Arc::make_mut(&mut style.inherited).text_transform = TextTransform::Capitalize;
+        out.append(" hello'", Some(&style), true, || unreachable!());
+        out.append("s\t  ა test ", Some(&style), true, || unreachable!());
+        let inherited = Arc::make_mut(&mut style.inherited);
+        inherited.text_transform = TextTransform::Uppercase;
+        Arc::make_mut(inherited.ext.get_or_insert_with(Default::default)).text_transform_css = Some("full-width full-size-kana".into());
+        out.append("ß ぁ", Some(&style), true, || unreachable!());
+        assert_eq!(out.text, "Hello's ა Test　ＳＳ　あ");
     }
-    out
 }

@@ -1,11 +1,18 @@
 //! Cold inline-cache miss and population handlers (`Slice 2`).
 
 use super::*;
-use crate::ic::{prim_kind_of, IcEntry, IcSite};
+use crate::ic::{prim_kind_of, IcSite, ReceiverKind};
 use crate::object::JsObject;
 use crate::object_slots::{IC_ADD_MASK, OBJ_FLAG_EXTENSIBLE};
 
 const MAX_IC_PROTO_HOPS: usize = 64;
+
+fn non_numeric_typed_array_atom(atoms: &AtomTable, atom: Atom) -> bool {
+    let Some(s) = atoms.as_str(atom) else { return false };
+    matches!(s.as_bytes().first(), Some(b'a'..=b'z' | b'A'..=b'Z' | b'_' | b'$'))
+        && s != "Infinity"
+        && s != "NaN"
+}
 
 #[inline]
 fn proto_chain_exotic_ok(obj: &JsObject, atom: Atom, atoms: &AtomTable) -> bool {
@@ -14,120 +21,166 @@ fn proto_chain_exotic_ok(obj: &JsObject, atom: Atom, atoms: &AtomTable) -> bool 
     }
     match obj.kind {
         ObjectKind::Array { .. } => atom != Atom::LENGTH && atoms.array_index(atom).is_none(),
+        ObjectKind::TypedArray { .. } => non_numeric_typed_array_atom(atoms, atom),
         ObjectKind::BoxedPrimitive(v) if v.is_string() => atom != Atom::LENGTH && atoms.array_index(atom).is_none(),
         _ => false,
     }
 }
 
-fn find_proto_holder(vm: &Vm, start_proto: Option<ObjId>, atom: Atom) -> Option<(ObjId, u16)> {
+enum ProtoLookup {
+    Found(ObjId, u16),
+    Absent,
+}
+
+/// Only reaching the end of a cacheable chain proves absence. A proxy,
+/// indexed exotic or exhausted walk must still run the generic lookup.
+fn lookup_proto(vm: &Vm, start_proto: Option<ObjId>, atom: Atom) -> Option<ProtoLookup> {
     let mut cur = start_proto;
+    let mut marked = true;
     for _ in 0..MAX_IC_PROTO_HOPS {
-        let p = cur?;
+        let Some(p) = cur else { return marked.then_some(ProtoLookup::Absent) };
         let po = vm.heap.obj(p);
         if !proto_chain_exotic_ok(po, atom, &vm.atoms) {
             return None;
         }
         let pshape = vm.heap.shapes.get(po.shape());
         if let Some(slot) = pshape.find(atom) {
-            let prop = pshape.props[slot];
-            return (!pshape.is_dictionary
-                && !prop.flags.accessor()
-                && slot <= u16::MAX as usize
-                && !po.get_slot_raw(slot).is_hole())
-            .then_some((p, slot as u16));
+            // A constructor can inspect its prototype before the first
+            // instance marks it. Only a dictionary can move a slot in place.
+            return ((!pshape.is_dictionary || po.is_proto())
+                && slot <= u16::MAX as usize && !po.get_slot_raw(slot).is_hole())
+                .then_some(ProtoLookup::Found(p, slot as u16));
         }
+        marked &= po.is_proto();
         cur = po.proto();
     }
     None
 }
 
-fn proto_chain_clear_for_add(vm: &Vm, start_proto: Option<ObjId>, atom: Atom) -> bool {
+pub(super) fn find_proto_holder(vm: &Vm, start_proto: Option<ObjId>, atom: Atom) -> Option<(ObjId, u16)> {
+    let ProtoLookup::Found(id, slot) = lookup_proto(vm, start_proto, atom)? else { return None };
+    Some((id, slot))
+}
+
+pub(super) fn proto_chain_clear_for_add(vm: &Vm, start_proto: Option<ObjId>, atom: Atom) -> bool {
     let mut cur = start_proto;
     for _ in 0..MAX_IC_PROTO_HOPS {
         let Some(p) = cur else { return true };
         let po = vm.heap.obj(p);
-        if !proto_chain_exotic_ok(po, atom, &vm.atoms) || vm.heap.shapes.get(po.shape()).find(atom).is_some() {
+        if !proto_chain_exotic_ok(po, atom, &vm.atoms) {
             return false;
+        }
+        // The first inherited writable data property permits an own
+        // property on the receiver. Descriptor changes bump proto_epoch.
+        let shape = vm.heap.shapes.get(po.shape());
+        if let Some(slot) = shape.find(atom) {
+            let flags = shape.props[slot].flags;
+            return !flags.accessor() && flags.writable() && !po.get_slot_raw(slot).is_hole();
         }
         cur = po.proto();
     }
     false
 }
 
+fn inherited_entry(vm: &Vm, obj: &JsObject, atom: Atom, write: bool) -> Option<IcSite> {
+    let kind = if !obj.is_exotic() {
+        ReceiverKind::Plain
+    } else if proto_chain_exotic_ok(obj, atom, &vm.atoms) {
+        match obj.kind {
+            ObjectKind::Array(_) => ReceiverKind::Array,
+            ObjectKind::TypedArray { .. } => ReceiverKind::TypedArray,
+            _ => return None,
+        }
+    } else {
+        return None;
+    };
+    let (receiver_shape, receiver_proto, epoch) = (obj.shape(), ObjId(obj.proto_raw), vm.proto_epoch);
+    let ProtoLookup::Found(holder, holder_slot) = lookup_proto(vm, obj.proto(), atom)? else {
+        return (!write).then_some(IcSite::Absent { receiver_shape, receiver_proto, epoch, kind });
+    };
+    if let Some(id) = vm.heap.obj(holder).get_slot_raw(holder_slot as usize).as_accessor() {
+        // Function.prototype's restricted accessors have an additional
+        // receiver-dependent sloppy-mode path in call_getter.
+        if atom == Atom::ARGUMENTS || atom == vm.realm.caller_atom { return None; }
+        let pair = vm.heap.accessor(id);
+        return Some(if write {
+            pair.set?;
+            IcSite::ProtoSetter { receiver_shape, receiver_proto, epoch, kind, holder, holder_slot }
+        } else {
+            pair.get?;
+            IcSite::ProtoGetter { receiver_shape, receiver_proto, epoch, kind, holder, holder_slot }
+        });
+    }
+    if write { return None; }
+    Some(if kind == ReceiverKind::Plain {
+        IcSite::ProtoData { receiver_shape, receiver_proto, epoch, holder, holder_slot }
+    } else {
+        IcSite::ArrayProto { receiver_shape, receiver_proto, epoch, holder, holder_slot, kind }
+    })
+}
+
+fn record_prop(vm: &mut Vm, func: FuncId, ic: u16, atom: Atom, base: JsValue, entry: IcSite, write: bool) {
+    let site = vm.heap.ic_site(func, ic);
+    // Reuse an existing shared table for additional negative rows without
+    // allocating one for scripts with only a few property layouts.
+    let extra = matches!(entry, IcSite::Absent { .. }) && vm.mega_cache.bytes() != 0
+        && !site.is_stale(vm.proto_epoch, vm.global_epoch);
+    let grown = if extra || matches!(site, IcSite::Megamorphic) {
+        let Some(oid) = base.as_obj() else { return };
+        vm.mega_cache.insert(vm.heap.obj(oid), atom, write, entry)
+    } else {
+        vm.heap.ic_site_mut(func, ic).insert(entry, vm.proto_epoch, vm.global_epoch)
+    };
+    if grown != 0 { vm.heap.note_alloc(grown); }
+}
+
 impl JsContext<'_> {
     #[cold]
     #[inline(never)]
     pub(super) fn ic_get_prop_miss(&mut self, func: FuncId, ic: u16, atom: Atom, base: JsValue) -> JsResult<JsValue> {
-        let val = self.get_v(base, atom)?;
-        if let Some(entry) = self.build_get_prop_entry(func, ic, atom, base) {
-            let (pe, le) = (self.vm.proto_epoch, self.vm.global_lex_epoch);
-            let grown = self.vm.heap.ic_site_mut(func, ic).insert(entry, pe, le);
-            if grown != 0 { self.vm.heap.note_alloc(grown); }
+        // A data entry already resolved the property. Read its slot once,
+        // leaving accessors and exotic lookups to the normal Get operation.
+        if let Some(entry) = self.build_get_prop_entry(atom, base) {
+            let vm = &*self.vm;
+            let value = base.as_obj().and_then(|id| crate::ic::match_row(&vm.heap, &entry, vm.heap.obj(id), vm.proto_epoch));
+            record_prop(self.vm, func, ic, atom, base, entry, false);
+            if let Some(value) = value { return Ok(value); }
         }
-        Ok(val)
+        self.get_v(base, atom)
     }
 
-    fn build_get_prop_entry(&mut self, func: FuncId, ic: u16, atom: Atom, base: JsValue) -> Option<IcEntry> {
-        let vm = &mut *self.vm;
+    fn build_get_prop_entry(&self, atom: Atom, base: JsValue) -> Option<IcSite> {
+        let vm = &*self.vm;
         if let Some(oid) = base.as_obj() {
             let obj = vm.heap.obj(oid);
-            if atom == Atom::LENGTH && matches!(obj.kind, ObjectKind::Array { .. }) {
-                return Some(IcEntry::ArrayLength);
+            if atom == Atom::LENGTH && matches!(obj.kind, ObjectKind::Array(_)) {
+                return Some(IcSite::ArrayLength);
             }
-            if !obj.is_exotic() {
-                let shape_id = obj.shape();
-                let shape = vm.heap.shapes.get(shape_id);
-                if shape.is_dictionary {
-                    return None;
+            let shape = obj.shape();
+            let layout = vm.heap.shapes.get(shape);
+            if let Some(i) = layout.find(atom) {
+                if obj.is_exotic() || obj.get_slot_raw(i).is_hole() { return None; }
+                if layout.is_dictionary {
+                    let prop = layout.props[i];
+                    return (!prop.flags.accessor()).then_some(IcSite::DictionaryData { atom, slot: prop.slot });
                 }
-                if let Some(slot) = shape.find(atom) {
-                    let prop = shape.props[slot];
-                    if !prop.flags.accessor() && slot <= u16::MAX as usize && !obj.get_slot_raw(slot).is_hole() {
-                        if matches!(vm.heap.ic_site(func, ic), IcSite::Megamorphic) {
-                            let grown = vm.mega_cache.insert(shape_id, atom, slot as u16, prop.flags.writable());
-                            if grown != 0 { vm.heap.note_alloc(grown); }
-                        }
-                        return Some(IcEntry::OwnData { shape: shape_id, slot: slot as u16 });
-                    }
-                    return None;
-                }
-                let receiver_proto = obj.proto()?;
-                let (holder, holder_slot) = find_proto_holder(vm, Some(receiver_proto), atom)?;
-                return Some(IcEntry::ProtoData {
-                    receiver_shape: shape_id,
-                    receiver_proto,
-                    epoch: vm.proto_epoch,
-                    holder,
-                    holder_slot,
+                let slot = u16::try_from(i).ok()?;
+                return Some(if layout.props[i].flags.accessor() {
+                    IcSite::OwnAccessor { shape, slot }
+                } else {
+                    IcSite::OwnData { shape, slot }
                 });
             }
-            if matches!(obj.kind, ObjectKind::Array { .. })
-                && atom != Atom::LENGTH
-                && vm.atoms.array_index(atom).is_none()
-            {
-                let shape_id = obj.shape();
-                let shape = vm.heap.shapes.get(shape_id);
-                if shape.is_dictionary || shape.find(atom).is_some() {
-                    return None;
-                }
-                let receiver_proto = obj.proto()?;
-                let (holder, holder_slot) = find_proto_holder(vm, Some(receiver_proto), atom)?;
-                return Some(IcEntry::ArrayProto {
-                    receiver_shape: shape_id,
-                    receiver_proto,
-                    epoch: vm.proto_epoch,
-                    holder,
-                    holder_slot,
-                });
-            }
-            None
+            if layout.is_dictionary { return None; }
+            inherited_entry(vm, obj, atom, false)
         } else if !base.is_nullish() {
             if base.is_string() && (atom == Atom::LENGTH || vm.atoms.array_index(atom).is_some()) {
                 return None;
             }
             let proto = vm.proto_of_primitive(base)?;
             let (holder, holder_slot) = find_proto_holder(vm, Some(proto), atom)?;
-            Some(IcEntry::PrimProto {
+            if vm.heap.obj(holder).get_slot_raw(holder_slot as usize).as_accessor().is_some() { return None; }
+            Some(IcSite::PrimProto {
                 prim_kind: prim_kind_of(base),
                 realm: vm.current_realm.0,
                 epoch: vm.proto_epoch,
@@ -164,30 +217,27 @@ impl JsContext<'_> {
         }
         let vm = &mut *self.vm;
         let o = vm.heap.obj(oid);
-        if o.is_exotic() {
-            return Ok(());
-        }
         let new_shape = o.shape();
         let new_s = vm.heap.shapes.get(new_shape);
         if new_s.is_dictionary {
             return Ok(());
         }
         let entry = if new_shape == old_shape {
-            let found = new_s.find(atom).map(|slot| (slot, new_s.props[slot].flags));
-            if let Some((slot, flags)) = found {
-                if flags.writable() && !flags.accessor() && slot <= u16::MAX as usize {
-                    if matches!(vm.heap.ic_site(func, ic), IcSite::Megamorphic) {
-                        let grown = vm.mega_cache.insert(new_shape, atom, slot as u16, true);
-                        if grown != 0 { vm.heap.note_alloc(grown); }
-                    }
-                    Some(IcEntry::SetOwnWritable { shape: new_shape, slot: slot as u16 })
+            if let Some(i) = new_s.find(atom) {
+                let flags = new_s.props[i].flags;
+                if o.is_exotic() || i > u16::MAX as usize {
+                    None
+                } else if flags.accessor() {
+                    Some(IcSite::OwnAccessor { shape: new_shape, slot: i as u16 })
+                } else if flags.writable() {
+                    Some(IcSite::SetOwnWritable { shape: new_shape, slot: i as u16 })
                 } else {
                     None
                 }
             } else {
-                None
+                inherited_entry(vm, o, atom, true)
             }
-        } else if !old_is_dict
+        } else if !old_is_dict && !o.is_exotic()
             && (old_flags & IC_ADD_MASK) == (old_shape.0 | OBJ_FLAG_EXTENSIBLE)
             && o.proto_raw == old_proto_raw
             && !o.is_proto()
@@ -197,7 +247,7 @@ impl JsContext<'_> {
             && old_len <= u16::MAX as usize
             && proto_chain_clear_for_add(vm, o.proto(), atom)
         {
-            Some(IcEntry::SetTransitionAdd {
+            Some(IcSite::SetTransitionAdd {
                 old_shape,
                 receiver_proto: ObjId(old_proto_raw),
                 epoch: vm.proto_epoch,
@@ -208,9 +258,7 @@ impl JsContext<'_> {
             None
         };
         if let Some(entry) = entry {
-            let (pe, le) = (vm.proto_epoch, vm.global_lex_epoch);
-            let grown = vm.heap.ic_site_mut(func, ic).insert(entry, pe, le);
-            if grown != 0 { vm.heap.note_alloc(grown); }
+            record_prop(vm, func, ic, atom, obj_val, entry, true);
         }
         Ok(())
     }
@@ -241,7 +289,7 @@ impl JsContext<'_> {
             new_s.find(atom).and_then(|slot| {
                 let pf = new_s.props[slot].flags;
                 (pf.writable() && !pf.accessor() && slot <= u16::MAX as usize)
-                    .then_some(IcEntry::SetOwnWritable { shape: new_shape, slot: slot as u16 })
+                    .then_some(IcSite::SetOwnWritable { shape: new_shape, slot: slot as u16 })
             })
         } else if !old_is_dict
             && (old_flags & IC_ADD_MASK) == (old_shape.0 | OBJ_FLAG_EXTENSIBLE)
@@ -251,7 +299,7 @@ impl JsContext<'_> {
             && new_s.props[old_len].flags == PropFlags(flags)
             && old_len <= u16::MAX as usize
         {
-            Some(IcEntry::SetTransitionAdd {
+            Some(IcSite::SetTransitionAdd {
                 old_shape,
                 receiver_proto: ObjId::NONE,
                 epoch: vm.proto_epoch,
@@ -262,8 +310,8 @@ impl JsContext<'_> {
             None
         };
         if let Some(entry) = entry {
-            let (pe, le) = (vm.proto_epoch, vm.global_lex_epoch);
-            let grown = vm.heap.ic_site_mut(func, ic).insert(entry, pe, le);
+            let (pe, ge) = (vm.proto_epoch, vm.global_epoch);
+            let grown = vm.heap.ic_site_mut(func, ic).insert(entry, pe, ge);
             if grown != 0 { vm.heap.note_alloc(grown); }
         }
     }
@@ -275,8 +323,8 @@ impl JsContext<'_> {
         let vm = &mut *self.vm;
         let entry = build_global_entry(vm, atom, false);
         if let Some(entry) = entry {
-            let (pe, le) = (vm.proto_epoch, vm.global_lex_epoch);
-            let grown = vm.heap.ic_site_mut(func, ic).insert(entry, pe, le);
+            let (pe, ge) = (vm.proto_epoch, vm.global_epoch);
+            let grown = vm.heap.ic_site_mut(func, ic).insert(entry, pe, ge);
             if grown != 0 { vm.heap.note_alloc(grown); }
         }
         Ok(val)
@@ -288,33 +336,27 @@ impl JsContext<'_> {
         self.set_global(atom, val)?;
         let vm = &mut *self.vm;
         if let Some(entry) = build_global_entry(vm, atom, true) {
-            let (pe, le) = (vm.proto_epoch, vm.global_lex_epoch);
-            vm.heap.ic_site_mut(func, ic).insert(entry, pe, le);
+            let (pe, ge) = (vm.proto_epoch, vm.global_epoch);
+            vm.heap.ic_site_mut(func, ic).insert(entry, pe, ge);
         }
         Ok(())
     }
 }
 
-fn build_global_entry(vm: &Vm, atom: Atom, require_writable: bool) -> Option<IcEntry> {
+pub(super) fn build_global_entry(vm: &Vm, atom: Atom, require_writable: bool) -> Option<IcSite> {
     if let Some(lex_idx) = vm.global_lex.get_index(atom) {
         let (_, is_const) = vm.global_lex.get_slot(lex_idx);
-        return (!require_writable || !is_const).then_some(IcEntry::GlobalLex {
-            realm: vm.current_realm.0,
-            lex_epoch: vm.global_lex_epoch,
+        return (!require_writable || !is_const).then_some(IcSite::GlobalLex {
+            epoch: vm.global_epoch,
             lex_idx,
             is_const,
         });
     }
-    let g = vm.global;
-    let go = vm.heap.obj(g);
+    let go = vm.heap.obj(vm.global);
     if go.is_exotic() {
         return None;
     }
-    let gs = go.shape();
-    let shape = vm.heap.shapes.get(gs);
-    if shape.is_dictionary {
-        return None;
-    }
+    let shape = vm.heap.shapes.get(go.shape());
     let slot = shape.find(atom)?;
     let pf = shape.props[slot].flags;
     if pf.accessor() || slot > u16::MAX as usize || (require_writable && !pf.writable()) {
@@ -323,11 +365,8 @@ fn build_global_entry(vm: &Vm, atom: Atom, require_writable: bool) -> Option<IcE
     if !require_writable && go.get_slot_raw(slot).is_hole() {
         return None;
     }
-    Some(IcEntry::GlobalSlot {
-        realm: vm.current_realm.0,
-        global: g,
-        global_shape: gs,
-        lex_epoch: vm.global_lex_epoch,
+    Some(IcSite::GlobalSlot {
+        epoch: vm.global_epoch,
         slot: slot as u16,
         writable: pf.writable(),
     })

@@ -2,7 +2,6 @@
 //! Font-relative units for downloadable faces (CSS Values 4 §6.1.1).
 
 use crate::{InheritedStyle, PropId, WritingMode};
-use std::borrow::Cow;
 use std::collections::HashMap;
 
 /// Fractions of an em measured from one face. A missing measurement is distinct from zero.
@@ -59,11 +58,7 @@ impl FontUnitIndex {
         let mut by_family: HashMap<String, Vec<IndexedFace>> = HashMap::new();
         // Push in reverse order so equal-rank `min_by_key` prefers the later `@font-face`.
         for f in table.iter().rev() {
-            let key = if f.family_lower.bytes().any(|b| b.is_ascii_uppercase()) {
-                f.family_lower.to_ascii_lowercase()
-            } else {
-                f.family_lower.clone()
-            };
+            let key = f.family_lower.to_ascii_lowercase();
             by_family.entry(key).or_default().push(IndexedFace {
                 weight_min: f.weight_min,
                 weight_max: f.weight_max,
@@ -88,6 +83,13 @@ pub(crate) struct UnitRatios {
     pub ic: Option<f32>,
 }
 
+/// Face metrics needed after the cascade when evaluating container size queries.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct ContainerFontMetrics {
+    pub(crate) ratios: Option<UnitRatios>,
+    pub(crate) ahem: bool,
+}
+
 pub(crate) fn for_style(index: &FontUnitIndex, style: &InheritedStyle) -> Option<UnitRatios> {
     if index.is_empty() { return None; }
     let vertical = matches!(style.writing_mode(), WritingMode::VerticalRl | WritingMode::VerticalLr);
@@ -95,23 +97,48 @@ pub(crate) fn for_style(index: &FontUnitIndex, style: &InheritedStyle) -> Option
     resolve_indexed(index, &style.font_family, style.font_weight, style.font_italic, vertical, orientation)
 }
 
+/// `font-size-adjust`: `[metric] [from-font | number]` against the first available font.
+/// Gives the factor on the used font size, the computed value and the units of that size in
+/// computed ems; `None` for a value that changes nothing.
+pub(crate) fn size_adjust(value: &str, ratios: Option<UnitRatios>, ahem: bool) -> Option<(f32, String, UnitRatios)> {
+    let (metric, number) = value.rsplit_once(' ').unwrap_or(("", value));
+    let ratios = ratios.unwrap_or_default();
+    let ex = ratios.ex.unwrap_or(if ahem { 0.8 } else { 0.5 });
+    let cap = ratios.cap.unwrap_or(if ahem { 0.8 } else { 0.7 });
+    let ch = ratios.ch.unwrap_or(if ahem { 1.0 } else { 0.6 });
+    let ic = ratios.ic.unwrap_or(1.0);
+    let aspect = match metric {
+        "cap-height" => cap,
+        "ch-width" => ch,
+        "ic-width" | "ic-height" => ic,
+        _ => ex,
+    };
+    let (wanted, computed) = match number {
+        "from-font" => {
+            let prefix = if metric.is_empty() { String::new() } else { format!("{metric} ") };
+            (aspect, format!("{prefix}{}", crate::cssom_serialize::num(aspect)))
+        }
+        _ => (number.parse::<f32>().ok()?, value.to_owned()),
+    };
+    // A font without the metric keeps its size.
+    let scale = if aspect > 0.0 { wanted / aspect } else { 1.0 };
+    let scaled = |r: f32| Some(r * scale);
+    Some((scale, computed, UnitRatios { ex: scaled(ex), ch: scaled(ch), cap: scaled(cap), ic: scaled(ic) }))
+}
+
 fn covers(ranges: &[(u32, u32)], cp: u32) -> bool {
     ranges.is_empty() || ranges.iter().any(|&(lo, hi)| lo <= cp && cp <= hi)
 }
 
-fn resolve_indexed(index: &FontUnitIndex, families: &[String], weight: u16, italic: bool,
+fn resolve_indexed(index: &FontUnitIndex, families: &[std::sync::Arc<str>], weight: u16, italic: bool,
     vertical: bool, orientation: &str) -> Option<UnitRatios> {
     if index.is_empty() { return None; }
     let mut ratios = UnitRatios::default();
     let upright_zero = vertical && orientation == "upright";
     let upright_water = vertical && orientation != "sideways";
-    let rank = |f: &&IndexedFace| (f.italic != italic, weight.abs_diff(weight.clamp(f.weight_min, f.weight_max)));
+    let rank = |f: &&IndexedFace| (f.italic != italic, crate::font_weight_rank(weight, (f.weight_min, f.weight_max)));
     for family in families {
-        let key: Cow<'_, str> = if family.bytes().any(|b| b.is_ascii_uppercase()) {
-            Cow::Owned(family.to_ascii_lowercase())
-        } else {
-            Cow::Borrowed(family.as_str())
-        };
+        let key = crate::values::lowercase(family);
         let Some(faces) = index.by_family.get(key.as_ref()) else { return Some(ratios) };
         if ratios.ex.is_none() || ratios.cap.is_none() {
             // CSS Fonts 3/4: the "first available font" for `ex`/`cap` must include U+0020 SPACE.
@@ -142,7 +169,7 @@ fn resolve_indexed(index: &FontUnitIndex, families: &[String], weight: u16, ital
 }
 
 #[cfg(test)]
-pub(crate) fn resolve(table: &[FaceUnitEntry], families: &[String], weight: u16, italic: bool,
+pub(crate) fn resolve(table: &[FaceUnitEntry], families: &[std::sync::Arc<str>], weight: u16, italic: bool,
     vertical: bool, orientation: &str) -> Option<UnitRatios> {
     if table.is_empty() { return None; }
     let mut index = FontUnitIndex::default();
@@ -165,9 +192,48 @@ mod tests {
     }
 
     #[test]
+    fn font_size_adjust_scales_the_used_size_and_keeps_em() {
+        let engine = StyleEngine::new();
+        let style = |css: &str| engine.compute_style(El("div"), None, &parse_inline_style(css), Default::default());
+        let s = style("font:40px Ahem; font-size-adjust:0.4; width:2ex; height:1em");
+        assert_eq!((s.inherited.font_size, s.inherited.used_font_size()), (40.0, 20.0));
+        assert_eq!((read(&s, "width"), read(&s, "height")), ("32px".into(), "40px".into()));
+        let s = style("font:40px Ahem; font-size-adjust:ch-width from-font");
+        assert_eq!(read(&s, "font-size-adjust"), "ch-width 1");
+        assert_eq!(s.inherited.used_font_size(), 40.0);
+    }
+
+    #[test]
+    fn font_properties_use_parent_metrics_before_adjustment() {
+        let engine = StyleEngine::new();
+        let parent = engine.compute_style(El("div"), None, &parse_inline_style("font:20px Ahem"), Default::default());
+        let child = engine.compute_style(El("span"), Some(&parent), &parse_inline_style(
+            "font:40px serif; font-size-adjust:1; font-width:calc(1% * (1ex / 1px)); \
+             font-feature-settings:'kern' calc(1ch / 1px); font-variation-settings:'wght' calc(1cap / 1px); width:1ex"),
+            Default::default());
+        assert_eq!(read(&child, "font-width"), "16%");
+        assert_eq!(read(&child, "font-feature-settings"), "\"kern\" 20");
+        assert_eq!(read(&child, "font-variation-settings"), "\"wght\" 16");
+        assert_eq!(read(&child, "width"), "40px");
+    }
+
+    #[test]
     fn font_units_empty_table_keeps_default_ratios() {
         assert_eq!(resolve(&[], &["X".into()], 400, false, false, "mixed"), None);
         assert_eq!(width(&StyleEngine::new(), "width:10ex;font:80px X"), "400px");
+    }
+
+    #[test]
+    fn font_units_follow_weight_search_instead_of_absolute_distance() {
+        let entry = |weight, height| FaceUnitEntry {
+            weight_min: weight, weight_max: weight,
+            ..face("F", FaceUnitMetrics { x_height: Some(height), ..Default::default() })
+        };
+        let table = [entry(200, 0.3), entry(400, 0.4), entry(500, 0.5), entry(800, 0.6)];
+        for (weight, ex) in [(390, 0.3), (410, 0.5), (510, 0.6)] {
+            let ratios = resolve(&table, &["F".into()], weight, false, false, "mixed").unwrap();
+            assert_eq!(ratios.ex, Some(ex));
+        }
     }
 
     #[test]

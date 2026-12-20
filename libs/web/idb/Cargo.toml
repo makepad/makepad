@@ -6,4 +6,6 @@ description = "Origin-scoped IndexedDB storage for the Makepad browser"
 license = "MIT OR Apache-2.0"
 
 [dependencies]
+makepad-network = { path = "../../../platform/network" }
 makepad-web-net = { path = "../net" }
+makepad-web-paged-store = { path = "../paged_store" }

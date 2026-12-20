@@ -31,6 +31,7 @@ fn mock_route(
         &url(address),
         RawHttpResponse {
             status,
+            status_text: None,
             headers: headers(fields),
             body: body.into(),
         },

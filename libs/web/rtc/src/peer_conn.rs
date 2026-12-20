@@ -1,53 +1,70 @@
-//! `RtcPeerConnection` coordinator implementing RFC 8829 Unified Plan JSEP offer/answer/rollback,
-//! trickle ICE, transceiver/sender/receiver management, `RTCDataChannel`, `getStats()`,
-//! resource caps, and strictly opt-in / SSRF-hardened defaults.
+//! `RtcPeerConnection`: senders, receivers and data channels, the events script polls, and
+//! strictly opt-in / SSRF-hardened construction. Offers and answers are in `jsep`.
+//!
+//! All of it runs on the caller's thread and never waits: commands to the transport thread queue
+//! when it is behind, and `poll_events` takes what the transport has to say.
 
+#[path = "configuration.rs"]
+pub(crate) mod configuration;
+#[path = "dtmf.rs"]
+pub(crate) mod dtmf;
+#[path = "jsep.rs"]
+mod jsep;
+#[path = "operations.rs"]
+pub(crate) mod operations;
+#[path = "parameters.rs"]
+pub(crate) mod parameters;
+#[path = "stats.rs"]
+pub(crate) mod stats;
 #[path = "transceiver.rs"]
 pub(crate) mod transceiver;
+#[path = "transports.rs"]
+pub(crate) mod transports;
 
 use crate::{
-    datachannel::{
-        DataChannelCounters, DataChannelMeta, MAX_DC_BUFFERED_BYTES, MAX_DC_MESSAGE_BYTES,
-    },
+    certificate::RtcCertificate,
+    datachannel::{DataChannelMeta, MAX_DC_BUFFERED_BYTES, MAX_DC_MESSAGE_BYTES},
     peer_state::{
         DataChannelId, DataChannelInit, DataChannelPayload, DataChannelState, DtlsTransportState,
         IceCandidateInit, IceConnectionState, IceGatheringState, IceTransportPolicy,
-        PeerConnectionState, RollbackSnapshot, RtcConfiguration, RtcEvent, RtcStatsReport,
-        RtpReceiver, RtpSender, RtpTransceiver, SdpType, SessionDescription, SignalingState,
-        TransceiverDirection,
+        PeerConnectionState, RtcConfiguration, RtcEvent, RtpReceiver, RtpSender,
+        RtpTransceiver, SctpTransportState, SdpType, SessionDescription, SignalingState, TransceiverDirection,
     },
-    privacy::{
-        derive_ice_security_policy, parse_and_validate_ice_server_url, ParsedIceServer,
-    },
-    stream::{LiveAudioTrackSource, LiveVideoTrackSource, MediaStreamTrack, TrackKind},
+    paths::LocalCandidate,
+    privacy::derive_ice_security_policy,
+    sdp::{self, IceCredentials},
+    stream::{uuid_v4, LiveAudioTrackSource, LiveVideoTrackSource, MediaStreamTrack, TrackKind},
     transport::{TransportCmd, TransportEvent, TransportHandle, TransportInit},
     RtcError,
 };
+use configuration::GatheringPolicy;
+use jsep::{Descriptions, OfferSlot};
+use makepad_lock_free::Reader;
 use makepad_network::tls::os_random;
 use makepad_web_types::rtc::{IcePrivacyPolicy, RtcPolicyConfig, WebRtcPolicy};
 use makepad_webrtc::{
-    dtls12::ServerIdentity,
-    ice_full::{is_target_allowed, IceCandidate, IceRole, IceSecurityPolicy},
-    rtp_mux::TransceiverConfig,
-    sdp_jsep::{
-        self, AnswerParams, JsepSession, LocalTransceiverSpec, MediaKind, OfferParams, SetupRole,
-        EXT_MID,
-    },
+    dtls12::Fingerprints,
+    ice_full::{IceCandidate, IceRole, IceSecurityPolicy},
 };
+use operations::Operations;
+use parameters::{initial_encodings, SenderEncoding};
+use stats::TransportStats;
+use transports::Sctp;
 use std::{
-    collections::{HashMap, VecDeque},
-    sync::{atomic::Ordering, Arc},
+    cell::RefCell,
+    collections::{BTreeMap, HashSet, VecDeque},
+    sync::Arc,
 };
 
-fn random_hex(bytes: usize) -> String {
-    let mut buf = vec![0u8; bytes];
-    let _ = os_random(&mut buf);
-    let mut s = String::with_capacity(bytes * 2);
-    for b in buf {
-        use std::fmt::Write as _;
-        let _ = write!(&mut s, "{b:02x}");
-    }
-    s
+/// Streams 0..1024, the count browsers negotiate.
+const MAX_DATA_STREAMS: u16 = 1024;
+/// RFC 8489 section 14.3: shorter than 509 bytes on the wire; script may pass exactly 509.
+const MAX_TURN_USERNAME: usize = 509;
+
+/// Drops what a list says again.
+fn keep_first(ids: &mut Vec<String>) {
+    let mut seen = HashSet::new();
+    ids.retain(|id| seen.insert(id.clone()));
 }
 
 fn random_u32() -> u32 {
@@ -63,38 +80,70 @@ fn random_u64() -> u64 {
 }
 
 pub struct RtcPeerConnection {
+    pub(crate) media_profile: sdp::MediaProfile,
     policy: RtcPolicyConfig,
     ice_security: IceSecurityPolicy,
-    parsed_servers: Vec<(ParsedIceServer, Option<String>, Option<String>)>,
+    /// Whether local addresses are kept from script.
+    hide_addresses: bool,
+    configuration: RtcConfiguration,
+    gathering: GatheringPolicy,
+    /// `gathering` changed: the next offer starts another ICE generation.
+    regather: bool,
     session_id: u64,
     session_version: u64,
-    local_ufrag: String,
-    local_pwd: String,
-    local_fingerprint: [u8; 32],
+    /// The running ICE generation, and the one a restart will switch to once it is negotiated.
+    ice: IceCredentials,
+    next_ice: Option<IceCredentials>,
+    certificate: RtcCertificate,
+    /// Of each certificate, the one that is shown first.
+    local_fingerprints: Vec<[u8; 32]>,
     cname: String,
     signaling_state: SignalingState,
     ice_gathering_state: IceGatheringState,
     ice_connection_state: IceConnectionState,
     dtls_state: DtlsTransportState,
     connection_state: PeerConnectionState,
-    current_local: Option<(SessionDescription, JsepSession)>,
-    pending_local: Option<(SessionDescription, JsepSession)>,
-    current_remote: Option<(SessionDescription, JsepSession)>,
-    pending_remote: Option<(SessionDescription, JsepSession)>,
-    rollback: Option<RollbackSnapshot>,
+    descriptions: Descriptions,
+    /// What each section of the last created offer stands for.
+    last_offer: Option<Vec<OfferSlot>>,
+    /// What `createOffer` or `createAnswer` gave script last.
+    last_created: Option<SessionDescription>,
+    operations: Operations,
+    /// The transceivers as the last stable state had them, while an offer is pending.
+    rollback: Option<Vec<RtpTransceiver>>,
     transceivers: Vec<RtpTransceiver>,
+    /// Transceivers that left the connection. Script may still hold them.
+    removed: Vec<RtpTransceiver>,
+    /// Remote tracks that end at the next poll: script sees them live until then.
+    ending: Vec<Arc<MediaStreamTrack>>,
     pub(crate) track_registry: transceiver::TrackRegistry,
-    sender_bindings: HashMap<u64, transceiver::SenderBinding>,
-    retry_transport_sync: Option<bool>,
-    data_channels: HashMap<DataChannelId, DataChannelMeta>,
-    has_datachannel_mline: bool,
-    datachannel_mid: Option<String>,
-    local_candidates: Vec<IceCandidate>,
+    data_channels: BTreeMap<DataChannelId, DataChannelMeta>,
+    /// A data channel section is wanted by `createDataChannel`, or exists.
+    wants_data_section: bool,
+    sctp: Sctp,
+    local_candidates: Vec<LocalCandidate>,
+    /// The ICE generation candidates were last gathered for.
+    gathered: Option<String>,
+    /// Numbers the gatherings, so that what an abandoned one still finds is not taken for news.
+    gathering_round: u32,
     remote_candidates_count: usize,
+    /// The remote ICE generation the transport checks against.
+    remote_ufrag: Option<String>,
+    /// Remote candidates (`None` ends them) of a generation that is not negotiated yet.
+    held_candidates: Vec<Option<IceCandidate>>,
+    /// Our DTLS role and the certificate we hold the peer to. The first answer fixes them, and
+    /// another certificate, which takes an ICE restart, starts over.
+    dtls_client: Option<bool>,
+    /// What the descriptions make this side. The peer may know better.
+    ice_role: Option<IceRole>,
+    remote_fingerprints: Fingerprints,
     next_id: u64,
     next_mid_num: u64,
     events: VecDeque<RtcEvent>,
+    /// What the transport said that has to wait for the next batch of events.
+    incoming: VecDeque<TransportEvent>,
     transport: Option<TransportHandle>,
+    transport_stats: RefCell<Reader<TransportStats>>,
 }
 
 impl RtcPeerConnection {
@@ -109,63 +158,44 @@ impl RtcPeerConnection {
                 "RTCPeerConnection is disabled by default; explicit opt-in required".into(),
             ));
         }
-        if config.ice_servers.len() > policy.max_ice_servers {
-            return Err(RtcError::QuotaExceededError(format!(
-                "iceServers count {} exceeds cap {}",
-                config.ice_servers.len(),
-                policy.max_ice_servers
-            )));
-        }
-
         let ice_security = derive_ice_security_policy(&policy, origin, has_media_grant);
-        let relay_only = config.ice_transport_policy == IceTransportPolicy::Relay
-            || policy.ice_privacy == IcePrivacyPolicy::RelayOnly;
-
-        let mut parsed_servers = Vec::new();
-        for srv in &config.ice_servers {
-            for url in &srv.urls {
-                if parsed_servers.len() >= policy.max_ice_servers {
-                    break;
-                }
-                let parsed = parse_and_validate_ice_server_url(url, &ice_security)
-                    .map_err(|e| RtcError::SecurityError(e.into()))?;
-                parsed_servers.push((parsed, srv.username.clone(), srv.credential.clone()));
-            }
-        }
-
-        let identity = ServerIdentity::generate()
-            .map_err(|e| RtcError::OperationError(format!("DTLS identity gen failed: {e}")))?;
-        let local_fingerprint = identity.fingerprint();
-        let local_ufrag = random_hex(4);
-        let local_pwd = random_hex(12);
-        let tie_breaker = random_u64();
-
-        let transport = TransportHandle::spawn(TransportInit {
-            local_ufrag: local_ufrag.clone(),
-            local_pwd: local_pwd.clone(),
-            tie_breaker,
-            identity,
+        let gathering = GatheringPolicy::new(&config, &ice_security, &policy)?;
+        let certificate = configuration::certificate(&config)?;
+        let mut local_fingerprints = vec![certificate.fingerprint()];
+        local_fingerprints.extend(config.certificates.iter().skip(1).map(RtcCertificate::fingerprint));
+        let cname = sdp::ice_chars(16);
+        let ice = IceCredentials::generate();
+        let hide_addresses = policy.ice_privacy != IcePrivacyPolicy::Full && !has_media_grant;
+        let (transport, transport_stats) = TransportHandle::spawn(TransportInit {
+            max_channels: policy.max_data_channels_per_pc,
+            local_ufrag: ice.ufrag.clone(),
+            local_pwd: ice.pwd.clone(),
+            tie_breaker: random_u64(),
+            identity: certificate.identity(),
+            cname: cname.clone(),
             ice_security,
             ice_privacy: policy.ice_privacy,
             has_media_grant,
-            relay_only,
+            relay_only: gathering.relay_only,
         })
         .map_err(RtcError::OperationError)?;
 
         Ok(Self {
-            policy, ice_security, parsed_servers,
+            media_profile: sdp::MediaProfile::Baseline, policy, ice_security, hide_addresses, configuration: config, gathering, regather: false,
             session_id: random_u64() & 0x7fff_ffff_ffff_ffff, session_version: 2,
-            local_ufrag, local_pwd, local_fingerprint,
-            cname: format!("makepad-{}", random_hex(4)),
+            ice, next_ice: None, certificate, local_fingerprints, cname,
             signaling_state: SignalingState::Stable, ice_gathering_state: IceGatheringState::New,
             ice_connection_state: IceConnectionState::New, dtls_state: DtlsTransportState::New,
             connection_state: PeerConnectionState::New,
-            current_local: None, pending_local: None, current_remote: None, pending_remote: None,
-            track_registry: Default::default(), sender_bindings: HashMap::new(), retry_transport_sync: None,
-            rollback: None, transceivers: Vec::new(), data_channels: HashMap::new(),
-            has_datachannel_mline: false, datachannel_mid: None,
-            local_candidates: Vec::new(), remote_candidates_count: 0,
-            next_id: 1, next_mid_num: 0, events: VecDeque::new(), transport: Some(transport),
+            descriptions: Descriptions::default(), last_offer: None, last_created: None,
+            operations: Operations::default(), rollback: None,
+            transceivers: Vec::new(), removed: Vec::new(), ending: Vec::new(), track_registry: Default::default(),
+            data_channels: BTreeMap::new(), wants_data_section: false, sctp: Sctp::default(),
+            local_candidates: Vec::new(), gathered: None, gathering_round: 0, remote_candidates_count: 0,
+            remote_ufrag: None, held_candidates: Vec::new(), dtls_client: None, ice_role: None,
+            remote_fingerprints: Fingerprints::default(),
+            next_id: 1, next_mid_num: 0, events: VecDeque::new(), incoming: VecDeque::new(),
+            transport: Some(transport), transport_stats: RefCell::new(transport_stats),
         })
     }
 
@@ -173,16 +203,16 @@ impl RtcPeerConnection {
     pub fn ice_gathering_state(&self) -> IceGatheringState { self.ice_gathering_state }
     pub fn ice_connection_state(&self) -> IceConnectionState { self.ice_connection_state }
     pub fn connection_state(&self) -> PeerConnectionState { self.connection_state }
-    pub fn local_description(&self) -> Option<&SessionDescription> {
-        self.pending_local.as_ref().or(self.current_local.as_ref()).map(|(d, _)| d)
-    }
-    pub fn remote_description(&self) -> Option<&SessionDescription> {
-        self.pending_remote.as_ref().or(self.current_remote.as_ref()).map(|(d, _)| d)
-    }
+
+    /// W3C `pc.getTransceivers()`.
     pub fn transceivers(&self) -> &[RtpTransceiver] { &self.transceivers }
 
+    /// Transceivers a stop or a rollback took out of the connection, for the objects script still
+    /// holds: stopped, and without a mid.
+    pub fn removed_transceivers(&self) -> &[RtpTransceiver] { &self.removed }
+
     pub fn track_by_id(&self, track_id: crate::stream::TrackId) -> Option<Arc<MediaStreamTrack>> {
-        for t in &self.transceivers {
+        for t in self.transceivers.iter().chain(&self.removed) {
             if t.receiver.track.id() == track_id {
                 return Some(Arc::clone(&t.receiver.track));
             }
@@ -201,16 +231,9 @@ impl RtcPeerConnection {
         id
     }
 
-    fn alloc_mid(&mut self) -> String {
-        loop {
-            let cand = self.next_mid_num.to_string();
-            self.next_mid_num = self.next_mid_num.saturating_add(1);
-            let used = self.transceivers.iter().any(|t| t.mid.as_deref() == Some(cand.as_str()))
-                || self.datachannel_mid.as_deref() == Some(cand.as_str());
-            if !used {
-                return cand;
-            }
-        }
+    /// Every command the transport thread has not taken yet stays in order behind this one.
+    fn command(&mut self, cmd: impl Into<Option<TransportCmd>>) {
+        if let Some(t) = &mut self.transport { t.send(cmd); }
     }
 
     fn ensure_open(&self) -> Result<(), RtcError> {
@@ -228,7 +251,7 @@ impl RtcPeerConnection {
         track: Option<Arc<MediaStreamTrack>>,
         stream_ids: Vec<String>,
     ) -> Result<usize, RtcError> {
-        if self.transceivers.len() >= self.policy.max_transceivers_per_pc {
+        if self.transceivers.iter().filter(|t| !t.stopped).count() >= self.policy.max_transceivers_per_pc {
             return Err(RtcError::QuotaExceededError(format!(
                 "transceiver cap ({}) exceeded",
                 self.policy.max_transceivers_per_pc
@@ -237,72 +260,88 @@ impl RtcPeerConnection {
         let id = self.alloc_id();
         let sender_id = self.alloc_id();
         let receiver_id = self.alloc_id();
-        let ssrc = random_u32();
-        let rtx_ssrc = (kind == TrackKind::Video).then(random_u32);
+        let encodings = initial_encodings(self.media_profile, kind, Vec::new())?.into_iter().map(|e| SenderEncoding::new(kind, e)).collect();
         let remote_track = match kind {
-            TrackKind::Video => Arc::new(MediaStreamTrack::new_video(
-                "remote-video".into(),
+            TrackKind::Video => MediaStreamTrack::new_video(
+                "remote video".into(),
                 LiveVideoTrackSource::new_remote(640, 480, 30),
-            )),
-            TrackKind::Audio => Arc::new(MediaStreamTrack::new_audio(
-                "remote-audio".into(),
-                LiveAudioTrackSource::new_remote(48_000, 1),
-            )),
+            ),
+            TrackKind::Audio => MediaStreamTrack::new_audio(
+                "remote audio".into(),
+                LiveAudioTrackSource::new_remote(48_000, 2),
+            ),
         };
-        let (pt, rtx_pt) = match kind {
-            TrackKind::Audio => (111, None),
-            TrackKind::Video => (102, Some(103)),
-        };
+        remote_track.expect_media(false);
+        let msid_track = track.as_ref().map(|t| t.id_string())
+            .filter(|id| !self.transceivers.iter().any(|t| t.sender.msid_track == *id)).unwrap_or_else(uuid_v4);
         self.transceivers.push(RtpTransceiver {
             id,
             mid,
             kind,
             direction,
             current_direction: None,
-            sender: RtpSender { id: sender_id, kind, track, stream_ids, ssrc, rtx_ssrc },
-            receiver: RtpReceiver { id: receiver_id, kind, track: remote_track, remote_ssrc: None, remote_rtx_ssrc: None },
-            payload_type: pt,
-            rtx_payload_type: rtx_pt,
-            mid_ext_id: Some(1),
+            sender: RtpSender { id: sender_id, kind, track, stream_ids, msid_track, encodings, last_parameters: None, parameters_spent: false, tones: Default::default() },
+            receiver: RtpReceiver { id: receiver_id, kind, track: Arc::new(remote_track), stream_ids: Vec::new(), remote_ssrc: None, remote_rtx_ssrc: None, jitter_buffer_target: None },
+            codec_preferences: Vec::new(),
             stopped: direction == TransceiverDirection::Stopped,
             remote_track_announced: false,
+            by_add_track: false,
+            by_pending_offer: false,
+            has_sent: false,
         });
         Ok(self.transceivers.len() - 1)
     }
 
-    /// W3C `pc.addTrack(track, streams...)`.
+    /// W3C `pc.addTrack(track, streams...)`: takes the first sender of its kind that has no track
+    /// and never sent, such as the one a remote offer made, else adds a transceiver.
     pub fn add_track(
         &mut self,
         track: Arc<MediaStreamTrack>,
-        stream_ids: Vec<String>,
+        mut stream_ids: Vec<String>,
     ) -> Result<u64, RtcError> {
         self.ensure_open()?;
         let kind = track.kind();
+        keep_first(&mut stream_ids);
+        if self.transceivers.iter().any(|t| !t.stopped && t.sender.track.as_ref().is_some_and(|s| s.id() == track.id())) {
+            return Err(RtcError::InvalidAccessError("a sender for this track already exists".into()));
+        }
         self.track_registry.insert(&track);
-        let idx = self.make_transceiver(
-            kind,
-            TransceiverDirection::SendRecv,
-            None,
-            Some(track),
-            stream_ids,
-        )?;
-        let sender_id = self.transceivers[idx].sender.id;
-        self.events.push_back(RtcEvent::NegotiationNeeded);
-        Ok(sender_id)
+        let free = self.transceivers.iter().position(|t| {
+            t.kind == kind && !t.stopped && !t.has_sent && t.sender.track.is_none()
+        });
+        let idx = if let Some(i) = free {
+            let tr = &mut self.transceivers[i];
+            tr.sender.track = Some(track);
+            tr.sender.stream_ids = stream_ids;
+            tr.direction = match tr.direction {
+                TransceiverDirection::RecvOnly => TransceiverDirection::SendRecv,
+                TransceiverDirection::Inactive => TransceiverDirection::SendOnly,
+                other => other,
+            };
+            tr.by_add_track |= tr.by_pending_offer;
+            i
+        } else {
+            let i = self.make_transceiver(kind, TransceiverDirection::SendRecv, None, Some(track), stream_ids)?;
+            self.transceivers[i].by_add_track = true;
+            i
+        };
+        self.update_negotiation_needed();
+        Ok(self.transceivers[idx].sender.id)
     }
 
     /// W3C `pc.removeTrack(sender_id)`.
     pub fn remove_track(&mut self, sender_id: u64) -> Result<(), RtcError> {
         self.ensure_open()?;
         if let Some(tr) = self.transceivers.iter_mut().find(|t| t.sender.id == sender_id) {
-            if tr.sender.track.take().is_none() { return Ok(()); }
-            if let Some(binding) = self.sender_bindings.get(&sender_id) { binding.set(None); }
+            if tr.stopped || tr.sender.track.take().is_none() { return Ok(()); }
             tr.direction = match tr.direction {
                 TransceiverDirection::SendRecv => TransceiverDirection::RecvOnly,
                 TransceiverDirection::SendOnly => TransceiverDirection::Inactive,
                 other => other,
             };
-            self.events.push_back(RtcEvent::NegotiationNeeded);
+            let cmd = self.sender_cmd(sender_id);
+            self.command(cmd);
+            self.update_negotiation_needed();
         }
         Ok(())
     }
@@ -315,9 +354,19 @@ impl RtcPeerConnection {
     ) -> Result<u64, RtcError> {
         self.ensure_open()?;
         let idx = self.make_transceiver(kind, direction, None, None, Vec::new())?;
-        let id = self.transceivers[idx].id;
-        self.events.push_back(RtcEvent::NegotiationNeeded);
-        Ok(id)
+        self.update_negotiation_needed();
+        Ok(self.transceivers[idx].id)
+    }
+
+    /// W3C `sender.setStreams(streams...)`: the streams the peer finds the sent track in.
+    pub fn set_streams(&mut self, sender_id: u64, mut stream_ids: Vec<String>) -> Result<(), RtcError> {
+        self.ensure_open()?;
+        let tr = self.transceivers.iter_mut().find(|t| t.sender.id == sender_id)
+            .ok_or_else(|| RtcError::InvalidAccessError("unknown sender".into()))?;
+        keep_first(&mut stream_ids);
+        tr.sender.stream_ids = stream_ids;
+        self.update_negotiation_needed();
+        Ok(())
     }
 
     /// W3C `pc.createDataChannel(label, init)`.
@@ -327,37 +376,79 @@ impl RtcPeerConnection {
         init: DataChannelInit,
     ) -> Result<DataChannelId, RtcError> {
         self.ensure_open()?;
-        if self.data_channels.len() >= self.policy.max_data_channels_per_pc {
+        let label = label.into();
+        let too_long = |s: &str| s.len() > usize::from(u16::MAX);
+        if too_long(&label) || too_long(&init.protocol) {
+            return Err(RtcError::TypeError("label or protocol longer than 65535 bytes".into()));
+        }
+        if init.max_retransmits.is_some() && init.max_packet_life_time.is_some() {
+            return Err(RtcError::TypeError("maxRetransmits and maxPacketLifeTime exclude each other".into()));
+        }
+        let stream_id = if init.negotiated {
+            let id = init.id.ok_or_else(|| RtcError::TypeError("a negotiated channel needs an id".into()))?;
+            if id == u16::MAX {
+                return Err(RtcError::TypeError("65535 is not a channel id".into()));
+            }
+            if (self.dtls_client.is_some() && id >= MAX_DATA_STREAMS) || self.stream_in_use(id) {
+                return Err(RtcError::OperationError(format!("channel id {id} is in use or out of range")));
+            }
+            Some(id)
+        } else {
+            None
+        };
+        if self.data_channels.values().filter(|c| c.state != DataChannelState::Closed).count() >= self.policy.max_data_channels_per_pc {
             return Err(RtcError::QuotaExceededError(format!(
                 "maximum data channels ({}) reached",
                 self.policy.max_data_channels_per_pc
             )));
         }
-        if init.max_retransmits.is_some() && init.max_packet_life_time.is_some() {
-            return Err(RtcError::InvalidAccessError(
-                "cannot specify both maxRetransmits and maxPacketLifeTime".into(),
-            ));
-        }
         let id = DataChannelId(self.alloc_id());
-        let label_str = label.into();
-        let counters = DataChannelCounters::new();
-        let meta = DataChannelMeta {
-            id, label: label_str.clone(), protocol: init.protocol.clone(),
-            ordered: init.ordered, max_packet_life_time: init.max_packet_life_time,
-            max_retransmits: init.max_retransmits, negotiated: init.negotiated,
-            stream_id: if init.negotiated { init.id } else { None },
-            state: DataChannelState::Connecting, counters: Arc::clone(&counters),
-            messages_sent: 0, bytes_sent: 0, messages_received: 0, bytes_received: 0,
-        };
-        self.data_channels.insert(id, meta);
-        if let Some(t) = &self.transport {
-            t.send(TransportCmd::CreateDataChannel { id, label: label_str, init, counters });
-        }
-        if !self.has_datachannel_mline {
-            self.has_datachannel_mline = true;
-            self.events.push_back(RtcEvent::NegotiationNeeded);
+        let meta = DataChannelMeta::new(id, label, init, stream_id);
+        self.data_channels.insert(id, meta.clone());
+        self.command(TransportCmd::CreateDataChannel(meta));
+        self.assign_stream_ids()?;
+        if !self.wants_data_section {
+            self.wants_data_section = true;
+            self.update_negotiation_needed();
         }
         Ok(id)
+    }
+
+    fn stream_in_use(&self, id: u16) -> bool {
+        self.data_channels.values().any(|c| c.stream_id == Some(id) && c.state != DataChannelState::Closed)
+    }
+
+    /// Gives channels their stream once the DTLS role is known: even for the client, odd for the
+    /// server (RFC 8832 section 6), lowest free id first, in creation order.
+    fn assign_stream_ids(&mut self) -> Result<(), RtcError> {
+        let Some(client) = self.dtls_client else { return Ok(()) };
+        let waiting: Vec<DataChannelId> = self.data_channels.values()
+            .filter(|c| c.stream_id.is_none_or(|s| s >= MAX_DATA_STREAMS) && c.state == DataChannelState::Connecting).map(|c| c.id).collect();
+        let mut result = Ok(());
+        for id in waiting {
+            let free = (u16::from(!client)..MAX_DATA_STREAMS).step_by(2).find(|s| !self.stream_in_use(*s));
+            let Some(meta) = self.data_channels.get_mut(&id) else { continue };
+            // A negotiated id was chosen before the number of streams was known.
+            let stream = free.filter(|_| meta.stream_id.is_none());
+            let Some(stream_id) = stream else {
+                meta.state = DataChannelState::Closed;
+                self.events.push_back(RtcEvent::DataChannelState { id, state: DataChannelState::Closed });
+                self.command(TransportCmd::CloseDataChannel { id });
+                result = Err(RtcError::OperationError("no data channel stream is free".into()));
+                continue;
+            };
+            meta.stream_id = Some(stream_id);
+            self.events.push_back(RtcEvent::DataChannelOpened {
+                id, label: meta.label.clone(), protocol: meta.protocol.clone(), stream_id,
+            });
+            self.command(TransportCmd::AssignStream { id, stream_id });
+        }
+        result
+    }
+
+    /// A channel's label, options, stream id and state, for channels of either side.
+    pub fn data_channel(&self, id: DataChannelId) -> Option<&DataChannelMeta> {
+        self.data_channels.get(&id)
     }
 
     pub fn data_channel_state(&self, id: DataChannelId) -> Option<DataChannelState> {
@@ -365,421 +456,101 @@ impl RtcPeerConnection {
     }
 
     pub fn data_channel_buffered_amount(&self, id: DataChannelId) -> usize {
-        self.data_channels
-            .get(&id)
-            .map_or(0, |m| m.counters.buffered_amount())
+        self.data_channels.get(&id).map_or(0, DataChannelMeta::buffered_amount)
     }
 
-    pub fn set_data_channel_buffered_amount_low_threshold(&self, id: DataChannelId, bytes: usize) {
-        if let Some(m) = self.data_channels.get(&id) {
-            m.counters.low_threshold.store(bytes, Ordering::Release);
+    pub fn set_data_channel_buffered_amount_low_threshold(&mut self, id: DataChannelId, bytes: usize) {
+        if let Some(m) = self.data_channels.get_mut(&id) { m.buffered_amount_low_threshold = bytes; }
+    }
+
+    /// W3C `sctp.maxMessageSize`: the smaller of what the peer takes and what this side can send.
+    pub fn max_message_size(&self) -> usize {
+        let Descriptions { current_remote, pending_remote, .. } = &self.descriptions;
+        // An offer says what its sender takes, which holds once it is answered.
+        let settled = pending_remote.as_ref().filter(|d| d.desc.sdp_type != SdpType::Offer).or(current_remote.as_ref());
+        match settled.and_then(|d| d.sdp.data()).map(|m| m.max_message_size) {
+            // RFC 8841 section 6: 64 KiB when the peer names no limit, and 0 is no limit.
+            None | Some(None) => 65_536.min(MAX_DC_MESSAGE_BYTES),
+            Some(Some(0)) => MAX_DC_MESSAGE_BYTES,
+            Some(Some(n)) => (n as usize).min(MAX_DC_MESSAGE_BYTES),
         }
     }
 
     pub fn send_data_channel(
-        &self,
+        &mut self,
         id: DataChannelId,
         payload: DataChannelPayload,
     ) -> Result<(), RtcError> {
         self.ensure_open()?;
+        let limit = self.max_message_size();
+        // One send budget per association, so opening extra channels does not
+        // multiply the memory that a slow peer can hold.
+        // Charge every message for its queue slot even when bufferedAmount
+        // is zero. Refuse synchronously so an accepted send is never evicted.
+        let slot = std::mem::size_of::<TransportCmd>();
+        let queued = self.data_channels.values().filter(|c| c.state != DataChannelState::Closed)
+            .fold(0usize, |n, c| n.saturating_add(c.buffered_amount()).saturating_add(slot.saturating_mul(c.pending_messages)));
+        let budget = (MAX_DC_MESSAGE_BYTES + slot).saturating_mul(self.policy.max_data_channels_per_pc);
         let meta = self
             .data_channels
-            .get(&id)
+            .get_mut(&id)
             .ok_or_else(|| RtcError::InvalidStateError("unknown data channel".into()))?;
         if meta.state != DataChannelState::Open {
             return Err(RtcError::InvalidStateError("data channel is not open".into()));
         }
         let len = payload.byte_len();
-        if len > MAX_DC_MESSAGE_BYTES {
-            return Err(RtcError::OperationError("data channel message exceeds 256 KiB cap".into()));
+        if len > limit {
+            return Err(RtcError::TypeError(format!("message of {len} bytes is larger than maxMessageSize ({limit})")));
         }
-        let buffered = meta.counters.buffered_amount();
-        if buffered.saturating_add(len) > MAX_DC_BUFFERED_BYTES {
-            return Err(RtcError::QuotaExceededError("data channel send buffer full (16 MiB)".into()));
+        if queued.saturating_add(len + slot) > budget || meta.buffered_amount().saturating_add(len) > MAX_DC_BUFFERED_BYTES {
+            return Err(RtcError::OperationError("SCTP send queue full, retry after bufferedamountlow".into()));
         }
-        // Increment synchronously so JS reads updated bufferedAmount right after send().
-        meta.counters.sent_total.fetch_add(len as u64, Ordering::AcqRel);
-        if let Some(t) = &self.transport {
-            t.send(TransportCmd::SendDataChannel { id, payload });
-        }
+        meta.pending_messages += 1;
+        meta.queued_bytes += len as u64;
+        self.command(TransportCmd::SendDataChannel { id, payload });
         Ok(())
     }
 
+    /// W3C `channel.close()`: what was sent still goes out, then the stream is reset.
     pub fn close_data_channel(&mut self, id: DataChannelId) {
-        if let Some(m) = self.data_channels.get_mut(&id) {
-            m.state = DataChannelState::Closing;
-        }
-        if let Some(t) = &self.transport {
-            t.send(TransportCmd::CloseDataChannel { id });
-        }
+        let Some(m) = self.data_channels.get_mut(&id) else { return };
+        if matches!(m.state, DataChannelState::Closing | DataChannelState::Closed) { return; }
+        m.state = DataChannelState::Closing;
+        self.command(TransportCmd::CloseDataChannel { id });
     }
 
-    /// W3C `pc.createOffer()`.
-    pub fn create_offer(&mut self) -> Result<SessionDescription, RtcError> {
-        self.ensure_open()?;
-        for i in 0..self.transceivers.len() {
-            if self.transceivers[i].mid.is_none() {
-                let mid = self.alloc_mid();
-                self.transceivers[i].mid = Some(mid);
-            }
-        }
-        let include_dc = self.has_datachannel_mline || !self.data_channels.is_empty();
-        if include_dc && self.datachannel_mid.is_none() {
-            self.datachannel_mid = Some(self.alloc_mid());
-        }
-        let specs = self.local_transceiver_specs();
-        let session = sdp_jsep::create_offer(&OfferParams {
-            session_id: self.session_id,
-            session_version: self.session_version,
-            ice_ufrag: self.local_ufrag.clone(),
-            ice_pwd: self.local_pwd.clone(),
-            fingerprint_sha256: self.local_fingerprint,
-            cname: self.cname.clone(),
-            transceivers: specs,
-            include_datachannel: include_dc,
-            datachannel_mid: self.datachannel_mid.clone().unwrap_or_else(|| "0".into()),
-            candidates: self.local_candidates.clone(),
-            end_of_candidates: self.ice_gathering_state == IceGatheringState::Complete,
-        });
-        Ok(SessionDescription {
-            sdp_type: SdpType::Offer,
-            sdp: session.serialize(),
-        })
-    }
-
-    /// W3C `pc.createAnswer()`.
-    pub fn create_answer(&mut self) -> Result<SessionDescription, RtcError> {
-        self.ensure_open()?;
-        if !matches!(self.signaling_state, SignalingState::HaveRemoteOffer | SignalingState::HaveLocalPranswer) {
-            return Err(RtcError::InvalidStateError(
-                "createAnswer requires HaveRemoteOffer or HaveLocalPranswer state".into(),
-            ));
-        }
-        let (_, remote_parsed) = self
-            .pending_remote
-            .as_ref()
-            .or(self.current_remote.as_ref())
-            .ok_or_else(|| RtcError::InvalidStateError("missing remote offer".into()))?
-            .clone();
-        let specs = self.local_transceiver_specs();
-        let answer = sdp_jsep::create_answer(
-            &remote_parsed,
-            &AnswerParams {
-                session_id: self.session_id,
-                session_version: self.session_version,
-                ice_ufrag: self.local_ufrag.clone(),
-                ice_pwd: self.local_pwd.clone(),
-                fingerprint_sha256: self.local_fingerprint,
-                cname: self.cname.clone(),
-                prefer_dtls_active: true,
-                transceivers: specs,
-                candidates: self.local_candidates.clone(),
-                end_of_candidates: self.ice_gathering_state == IceGatheringState::Complete,
-            },
-        )
-        .map_err(|e| RtcError::OperationError(format!("createAnswer failed: {e:?}")))?;
-        Ok(SessionDescription {
-            sdp_type: SdpType::Answer,
-            sdp: answer.serialize(),
-        })
-    }
-
-    fn local_transceiver_specs(&self) -> Vec<LocalTransceiverSpec> {
-        self.transceivers
-            .iter()
-            .filter_map(|t| {
-                let mid = t.mid.clone()?;
-                let msid = t.sender.track.as_ref().map(|trk| {
-                    let sid = t.sender.stream_ids.first().cloned().unwrap_or_else(|| "-".into());
-                    (sid, trk.id_string())
-                });
-                Some(LocalTransceiverSpec {
-                    mid,
-                    kind: t.media_kind(),
-                    direction: t.direction.to_sdp(),
-                    ssrc: t.sender.ssrc,
-                    rtx_ssrc: t.sender.rtx_ssrc,
-                    msid,
-                })
-            })
-            .collect()
-    }
-
-    /// W3C `pc.setLocalDescription(desc)` (RFC 8829 §5.6 including Rollback).
-    pub fn set_local_description(&mut self, desc: SessionDescription) -> Result<(), RtcError> {
-        self.ensure_open()?;
-        if desc.sdp_type == SdpType::Rollback {
-            if !matches!(self.signaling_state, SignalingState::HaveLocalOffer | SignalingState::HaveLocalPranswer) {
-                return Err(RtcError::InvalidStateError("cannot rollback local description in current state".into()));
-            }
-            self.apply_rollback();
-            return Ok(());
-        }
-        if desc.sdp.len() > self.policy.max_sdp_bytes {
-            return Err(RtcError::OperationError("SDP exceeds max_sdp_bytes".into()));
-        }
-        let parsed = sdp_jsep::parse_sdp(&desc.sdp)
-            .map_err(|e| RtcError::OperationError(format!("invalid local SDP: {e:?}")))?;
-
-        match desc.sdp_type {
-            SdpType::Offer => {
-                if !matches!(self.signaling_state, SignalingState::Stable | SignalingState::HaveLocalOffer) {
-                    return Err(RtcError::InvalidStateError("setLocalDescription(offer) invalid state".into()));
-                }
-                if self.signaling_state == SignalingState::Stable {
-                    self.save_rollback();
-                }
-                self.pending_local = Some((desc, parsed));
-                self.set_signaling_state(SignalingState::HaveLocalOffer);
-                if let Some(t) = &self.transport {
-                    t.send(TransportCmd::SetIceRole(IceRole::Controlling));
-                    t.send(TransportCmd::StartGathering {
-                        servers: self.parsed_servers.clone(),
-                    });
-                }
-            }
-            SdpType::Answer => {
-                if !matches!(self.signaling_state, SignalingState::HaveRemoteOffer | SignalingState::HaveLocalPranswer) {
-                    return Err(RtcError::InvalidStateError("setLocalDescription(answer) invalid state".into()));
-                }
-                let local_setup = parsed.effective_setup().unwrap_or(SetupRole::Active);
-                let is_client = local_setup == SetupRole::Active;
-                if let Some(remote) = self.pending_remote.take() {
-                    self.current_remote = Some(remote);
-                }
-                self.current_local = Some((desc, parsed.clone()));
-                self.pending_local = None;
-                self.rollback = None;
-                self.set_signaling_state(SignalingState::Stable);
-                if let Some(fp) = self.current_remote.as_ref().and_then(|(_, r)| r.effective_fingerprint()) {
-                    if let Some(t) = &self.transport {
-                        t.send(TransportCmd::ConfigureDtls {
-                            remote_fingerprint: fp,
-                            is_client: Some(is_client),
-                        });
-                        t.send(TransportCmd::StartGathering {
-                            servers: self.parsed_servers.clone(),
-                        });
-                    }
-                }
-                self.sync_transceivers_to_transport(true);
-            }
-            SdpType::Pranswer => {
-                if !matches!(self.signaling_state, SignalingState::HaveRemoteOffer | SignalingState::HaveLocalPranswer) {
-                    return Err(RtcError::InvalidStateError("setLocalDescription(pranswer) invalid state".into()));
-                }
-                self.pending_local = Some((desc, parsed));
-                self.set_signaling_state(SignalingState::HaveLocalPranswer);
-            }
-            SdpType::Rollback => return Ok(()),
-        }
-        self.session_version = self.session_version.saturating_add(1);
-        Ok(())
-    }
-
-    /// W3C `pc.setRemoteDescription(desc)` (RFC 8829 §5.6 including Rollback).
-    pub fn set_remote_description(&mut self, desc: SessionDescription) -> Result<(), RtcError> {
-        self.ensure_open()?;
-        if desc.sdp_type == SdpType::Rollback {
-            if !matches!(self.signaling_state, SignalingState::HaveRemoteOffer | SignalingState::HaveRemotePranswer) {
-                return Err(RtcError::InvalidStateError("cannot rollback remote description in current state".into()));
-            }
-            self.apply_rollback();
-            return Ok(());
-        }
-        if desc.sdp.len() > self.policy.max_sdp_bytes {
-            return Err(RtcError::OperationError("remote SDP exceeds max_sdp_bytes".into()));
-        }
-        let parsed = sdp_jsep::parse_sdp(&desc.sdp)
-            .map_err(|e| RtcError::OperationError(format!("invalid remote SDP: {e:?}")))?;
-        let remote_fp = parsed
-            .effective_fingerprint()
-            .ok_or_else(|| RtcError::OperationError("remote SDP missing required sha-256 fingerprint".into()))?;
-        let remote_ufrag = parsed
-            .effective_ufrag()
-            .ok_or_else(|| RtcError::OperationError("remote SDP missing ice-ufrag".into()))?
-            .to_string();
-        let remote_pwd = parsed
-            .effective_pwd()
-            .ok_or_else(|| RtcError::OperationError("remote SDP missing ice-pwd".into()))?
-            .to_string();
-
-        match desc.sdp_type {
-            SdpType::Offer => {
-                if !matches!(self.signaling_state, SignalingState::Stable | SignalingState::HaveRemoteOffer) {
-                    return Err(RtcError::InvalidStateError("setRemoteDescription(offer) invalid state".into()));
-                }
-                if self.signaling_state == SignalingState::Stable {
-                    self.save_rollback();
-                }
-                self.apply_remote_media(&parsed)?;
-                self.pending_remote = Some((desc, parsed.clone()));
-                self.set_signaling_state(SignalingState::HaveRemoteOffer);
-                if let Some(t) = &self.transport {
-                    t.send(TransportCmd::SetIceRole(IceRole::Controlled));
-                    t.send(TransportCmd::SetRemoteIce { ufrag: remote_ufrag, pwd: remote_pwd });
-                    t.send(TransportCmd::ConfigureDtls { remote_fingerprint: remote_fp, is_client: None });
-                }
-            }
-            SdpType::Answer => {
-                if !matches!(self.signaling_state, SignalingState::HaveLocalOffer | SignalingState::HaveRemotePranswer) {
-                    return Err(RtcError::InvalidStateError("setRemoteDescription(answer) invalid state".into()));
-                }
-                self.apply_remote_media(&parsed)?;
-                let remote_setup = parsed.effective_setup().unwrap_or(SetupRole::Active);
-                let we_are_client = remote_setup == SetupRole::Passive;
-                if let Some(local) = self.pending_local.take() {
-                    self.current_local = Some(local);
-                }
-                self.current_remote = Some((desc, parsed.clone()));
-                self.pending_remote = None;
-                self.rollback = None;
-                self.set_signaling_state(SignalingState::Stable);
-                if let Some(t) = &self.transport {
-                    t.send(TransportCmd::SetRemoteIce { ufrag: remote_ufrag, pwd: remote_pwd });
-                    t.send(TransportCmd::ConfigureDtls {
-                        remote_fingerprint: remote_fp,
-                        is_client: Some(we_are_client),
-                    });
-                }
-                self.sync_transceivers_to_transport(false);
-            }
-            SdpType::Pranswer => {
-                if !matches!(self.signaling_state, SignalingState::HaveLocalOffer | SignalingState::HaveRemotePranswer) {
-                    return Err(RtcError::InvalidStateError("setRemoteDescription(pranswer) invalid state".into()));
-                }
-                self.apply_remote_media(&parsed)?;
-                self.pending_remote = Some((desc, parsed.clone()));
-                self.set_signaling_state(SignalingState::HaveRemotePranswer);
-            }
-            SdpType::Rollback => return Ok(()),
-        }
-
-        // Forward any embedded candidates in remote SDP (capped + SSRF-checked).
-        for m in &parsed.media {
-            for cand in &m.candidates {
-                if self.remote_candidates_count >= self.policy.max_ice_candidates_per_pc {
-                    break;
-                }
-                if is_target_allowed(cand.addr, &self.ice_security) || cand.mdns_host.is_some() {
-                    self.remote_candidates_count += 1;
-                    if let Some(t) = &self.transport {
-                        t.send(TransportCmd::AddRemoteCandidate(cand.clone()));
-                    }
-                }
-            }
-            if m.end_of_candidates {
-                if let Some(t) = &self.transport {
-                    t.send(TransportCmd::RemoteEndOfCandidates);
-                }
-            }
-        }
-        Ok(())
-    }
-
-    fn apply_remote_media(&mut self, remote: &JsepSession) -> Result<(), RtcError> {
-        for m in &remote.media {
-            if m.kind == MediaKind::Application {
-                self.has_datachannel_mline = true;
-                self.datachannel_mid = Some(m.mid.clone());
-                continue;
-            }
-            let kind = match m.kind {
-                MediaKind::Audio => TrackKind::Audio,
-                MediaKind::Video => TrackKind::Video,
-                MediaKind::Application => continue,
-            };
-            let idx = if let Some(i) = self.transceivers.iter().position(|t| t.mid.as_deref() == Some(m.mid.as_str())) {
-                i
-            } else if let Some(i) = self.transceivers.iter().position(|t| t.mid.is_none() && t.kind == kind) {
-                self.transceivers[i].mid = Some(m.mid.clone());
-                i
-            } else {
-                self.make_transceiver(kind, TransceiverDirection::RecvOnly, Some(m.mid.clone()), None, Vec::new())?
-            };
-
-            let (r_ssrc, r_rtx_ssrc) = m.primary_and_rtx_ssrc();
-            let tr = &mut self.transceivers[idx];
-            if let Some(c) = m.codecs.first() {
-                tr.payload_type = c.pt;
-                tr.rtx_payload_type = c.rtx_pt;
-            }
-            if let Some(ext_id) = m.extmap_id(EXT_MID) {
-                tr.mid_ext_id = Some(ext_id);
-            }
-            if r_ssrc.is_some() {
-                tr.receiver.remote_ssrc = r_ssrc;
-            }
-            if r_rtx_ssrc.is_some() {
-                tr.receiver.remote_rtx_ssrc = r_rtx_ssrc;
-            }
-            if m.direction.sends() && !tr.remote_track_announced {
-                tr.remote_track_announced = true;
-                let stream_ids = m.msid.as_ref().map(|(s, _)| vec![s.clone()]).unwrap_or_default();
-                self.events.push_back(RtcEvent::Track {
-                    transceiver_id: tr.id,
-                    mid: m.mid.clone(),
-                    track_id: tr.receiver.track.id(),
-                    stream_ids,
-                });
-            }
-        }
-        Ok(())
-    }
-
-    /// W3C `pc.addIceCandidate(cand)`.
-    pub fn add_ice_candidate(&mut self, cand: IceCandidateInit) -> Result<(), RtcError> {
-        self.ensure_open()?;
-        if self.remote_description().is_none() {
-            return Err(RtcError::InvalidStateError(
-                "cannot addIceCandidate before setRemoteDescription".into(),
-            ));
-        }
-        if cand.candidate.trim().is_empty() {
-            if let Some(t) = &self.transport {
-                t.send(TransportCmd::RemoteEndOfCandidates);
-            }
-            return Ok(());
-        }
-        if self.remote_candidates_count >= self.policy.max_ice_candidates_per_pc {
-            return Ok(()); // Bounded drop per spec/cap.
-        }
-        let Some(parsed) = IceCandidate::parse_sdp(&cand.candidate) else {
-            return Ok(()); // Ignore unsupported/TCP candidates gracefully.
-        };
-        if parsed.mdns_host.is_none() && !is_target_allowed(parsed.addr, &self.ice_security) {
-            return Ok(()); // Hard SSRF / blocked-port drop.
-        }
-        self.remote_candidates_count += 1;
-        if let Some(t) = &self.transport {
-            t.send(TransportCmd::AddRemoteCandidate(parsed));
-        }
-        Ok(())
-    }
-
-    pub fn get_stats(&self) -> RtcStatsReport {
-        self.transport
-            .as_ref()
-            .map_or_else(RtcStatsReport::default, TransportHandle::stats_snapshot)
-    }
-
-    /// Non-blocking drain of all queued `RtcEvent`s (called on JS/UI tick).
+    /// Non-blocking drain of queued `RtcEvent`s (called on JS/UI tick). The ICE and connection
+    /// states move at most once per batch, so a handler that reads one finds what its event told.
     pub fn poll_events(&mut self) -> Vec<RtcEvent> {
-        if let Some(local_answer) = self.retry_transport_sync {
-            self.sync_transceivers_to_transport(local_answer);
+        for track in self.ending.drain(..) { track.stop(); }
+        // A new task: what `setParameters` took is spent, and `getParameters` makes another.
+        for t in &mut self.transceivers {
+            if std::mem::replace(&mut t.sender.parameters_spent, true) { t.sender.last_parameters = None; }
         }
-        let actor_events = self
-            .transport
-            .as_ref()
-            .map(TransportHandle::drain_events)
-            .unwrap_or_default();
-        for ev in actor_events {
+        if let Some(t) = &mut self.transport { self.incoming.extend(t.drain_events()); }
+        while let Some(ev) = self.incoming.pop_front() {
+            let moved = |of: fn(&RtcEvent) -> bool| self.events.iter().any(of);
+            let wait = match &ev {
+                TransportEvent::IceGathering(..) => moved(|e| matches!(e, RtcEvent::IceGatheringStateChange(_))),
+                TransportEvent::IceConnection(_) | TransportEvent::DtlsState(_) =>
+                    moved(|e| matches!(e, RtcEvent::IceConnectionStateChange(_) | RtcEvent::ConnectionStateChange(_))),
+                _ => false,
+            };
+            if wait {
+                self.incoming.push_front(ev);
+                break;
+            }
             match ev {
-                TransportEvent::IceGathering(st) => {
-                    if self.ice_gathering_state != st {
-                        self.ice_gathering_state = st;
-                        self.events.push_back(RtcEvent::IceGatheringStateChange(st));
+                TransportEvent::IceGathering(round, st) => {
+                    if round != self.gathering_round || self.ice_gathering_state == st { continue; }
+                    self.ice_gathering_state = st;
+                    if st == IceGatheringState::Complete {
+                        self.finish_local_candidates();
+                        let last = IceCandidateInit { username_fragment: Some(self.gathering_ufrag()), ..self.transport_section() };
+                        self.events.push_back(RtcEvent::IceCandidate(Some(last)));
                     }
+                    self.events.push_back(RtcEvent::IceGatheringStateChange(st));
+                    if st == IceGatheringState::Complete { self.events.push_back(RtcEvent::IceCandidate(None)); }
                 }
                 TransportEvent::IceConnection(st) => {
                     if self.ice_connection_state != st {
@@ -791,44 +562,47 @@ impl RtcPeerConnection {
                 TransportEvent::DtlsState(st) => {
                     if self.dtls_state != st {
                         self.dtls_state = st;
+                        self.events.push_back(RtcEvent::DtlsStateChange(st));
                         self.recompute_connection_state();
                     }
                 }
-                TransportEvent::LocalCandidate(maybe) => {
-                    let init = maybe.map(|c| {
-                        self.local_candidates.push(c.clone());
-                        let mid = self
-                            .transceivers
-                            .first()
-                            .and_then(|t| t.mid.clone())
-                            .or_else(|| self.datachannel_mid.clone())
-                            .unwrap_or_else(|| "0".into());
-                        IceCandidateInit {
-                            candidate: c.to_sdp_value(),
-                            sdp_mid: Some(mid),
-                            sdp_mline_index: Some(0),
-                            username_fragment: Some(self.local_ufrag.clone()),
-                        }
+                TransportEvent::DtlsFailed(why) => self.events.push_back(RtcEvent::DtlsError(why)),
+                TransportEvent::SctpState(state, streams) => {
+                    if self.sctp.state != state { self.events.push_back(RtcEvent::SctpStateChange(state)); }
+                    self.sctp = Sctp { state, streams: streams.or(self.sctp.streams.filter(|_| state == SctpTransportState::Closed)) };
+                }
+                TransportEvent::SelectedPair => self.events.push_back(RtcEvent::SelectedCandidatePairChange),
+                TransportEvent::LocalCandidate(round, c) => if round == self.gathering_round { self.on_local_candidate(c); },
+                TransportEvent::ServerFailed(round, f) => if round == self.gathering_round {
+                    self.events.push_back(RtcEvent::IceCandidateError {
+                        address: f.local.map(|a| a.ip().to_string()), port: f.local.map_or(0, |a| a.port()),
+                        url: f.url, error_code: f.code, error_text: f.why,
                     });
-                    self.events.push_back(RtcEvent::IceCandidate(init));
+                },
+                TransportEvent::Submitted(id, count) => {
+                    if let Some(m) = self.data_channels.get_mut(&id) { m.pending_messages = m.pending_messages.saturating_sub(count); }
+                }
+                TransportEvent::Transmitted(id, total) => {
+                    if self.data_channels.get_mut(&id).is_some_and(|m| m.note_transmitted(total)) {
+                        self.events.push_back(RtcEvent::DataChannelBufferedAmountLow { id });
+                    }
+                }
+                TransportEvent::RemoteChannel(meta) => {
+                    self.events.push_back(RtcEvent::DataChannelOpened {
+                        id: meta.id, label: meta.label.clone(), protocol: meta.protocol.clone(),
+                        stream_id: meta.stream_id.unwrap_or_default(),
+                    });
+                    self.events.push_back(RtcEvent::DataChannelState { id: meta.id, state: meta.state });
+                    self.data_channels.insert(meta.id, DataChannelMeta { was_open: meta.state == DataChannelState::Open, ..meta });
                 }
                 TransportEvent::Rtc(rtc_ev) => {
-                    match &rtc_ev {
-                        RtcEvent::DataChannelOpened { id, label, protocol, stream_id } => {
-                            self.data_channels.entry(*id).or_insert_with(|| DataChannelMeta {
-                                id: *id, label: label.clone(), protocol: protocol.clone(),
-                                ordered: true, max_packet_life_time: None, max_retransmits: None,
-                                negotiated: false, stream_id: Some(*stream_id),
-                                state: DataChannelState::Open, counters: DataChannelCounters::new(),
-                                messages_sent: 0, bytes_sent: 0, messages_received: 0, bytes_received: 0,
-                            });
+                    if let RtcEvent::DataChannelState { id, state } = &rtc_ev {
+                        if let Some(m) = self.data_channels.get_mut(id) {
+                            // Script closed it before it heard that it had opened.
+                            if *state == DataChannelState::Open && m.state != DataChannelState::Connecting { continue; }
+                            m.state = *state;
+                            m.was_open |= *state == DataChannelState::Open;
                         }
-                        RtcEvent::DataChannelState { id, state } => {
-                            if let Some(m) = self.data_channels.get_mut(id) {
-                                m.state = *state;
-                            }
-                        }
-                        _ => {}
                     }
                     self.events.push_back(rtc_ev);
                 }
@@ -837,56 +611,28 @@ impl RtcPeerConnection {
         self.events.drain(..).collect()
     }
 
+    /// W3C `pc.close()`. Returns at once: the transport thread says goodbye to the peer and ends
+    /// on its own. Script hears nothing of it, so nothing is queued.
     pub fn close(&mut self) {
         if self.signaling_state == SignalingState::Closed {
             return;
         }
-        if let Some(mut t) = self.transport.take() {
-            t.shutdown();
-        }
-        self.sender_bindings.clear();
-        for tr in &self.transceivers {
+        self.transport = None;
+        for tr in self.transceivers.iter_mut().chain(&mut self.removed) {
+            tr.end();
             tr.receiver.track.stop();
         }
+        self.ending.clear();
         for m in self.data_channels.values_mut() {
             m.state = DataChannelState::Closed;
         }
+        self.events.clear();
+        self.incoming.clear();
+        self.operations.clear();
+        self.signaling_state = SignalingState::Closed;
         self.ice_connection_state = IceConnectionState::Closed;
         self.dtls_state = DtlsTransportState::Closed;
-        self.set_signaling_state(SignalingState::Closed);
-        self.recompute_connection_state();
-    }
-
-    fn save_rollback(&mut self) {
-        self.rollback = Some(RollbackSnapshot {
-            signaling_state: self.signaling_state,
-            current_local: self.current_local.clone(),
-            current_remote: self.current_remote.clone(),
-            transceivers: self.transceivers.clone(),
-        });
-    }
-
-    fn apply_rollback(&mut self) {
-        if let Some(snap) = self.rollback.take() {
-            self.current_local = snap.current_local;
-            self.current_remote = snap.current_remote;
-            let mut restored = snap.transceivers;
-            for tr in &mut restored {
-                if let Some(app) = self.transceivers.iter().find(|app| app.id == tr.id) {
-                    tr.sender.track = app.sender.track.clone();
-                    tr.direction = app.direction;
-                    tr.stopped = app.stopped;
-                }
-            }
-            self.transceivers = restored;
-            self.pending_local = None;
-            self.pending_remote = None;
-            self.set_signaling_state(snap.signaling_state);
-        } else {
-            self.pending_local = None;
-            self.pending_remote = None;
-            self.set_signaling_state(SignalingState::Stable);
-        }
+        self.connection_state = PeerConnectionState::Closed;
     }
 
     fn set_signaling_state(&mut self, next: SignalingState) {

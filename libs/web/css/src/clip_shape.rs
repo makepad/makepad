@@ -4,14 +4,14 @@
 //! and `polygon(round ...)`.
 #![forbid(unsafe_code)]
 
-use crate::bg_parse::url_value;
+use std::fmt::Write;
 use crate::calc::{parse_angle_ctx, parse_length, parse_length_percentage};
 use crate::calc_serialize::serialize_math_fn;
 use crate::cssom_serialize::{lp_computed, sides};
-use crate::cssom_specified::{ser_lp, ser_position, ser_single_lp_or_kw};
-use crate::shorthand::ident_in;
-use crate::tokenizer::{serialize, Token};
-use crate::values::{comp_function, comp_ident, split_commas, split_components, LengthCtx, LengthPercentage};
+use crate::cssom_specified::{fmt_f32, ser_lp, ser_position, ser_single_lp_or_kw};
+use crate::shorthand::{expand_quad, ident_in};
+use crate::tokenizer::{quoted_string, Token};
+use crate::values::{comp_function, comp_ident, components, split_commas, split_components, LengthCtx, LengthPercentage};
 
 pub(crate) const GEOMETRY_BOXES: &[&str] = &[
     "border-box", "padding-box", "content-box", "margin-box",
@@ -19,23 +19,7 @@ pub(crate) const GEOMETRY_BOXES: &[&str] = &[
 ];
 
 pub(crate) fn geometry_box_kw(c: &[Token]) -> Option<&'static str> {
-    let w = comp_ident(c)?;
-    GEOMETRY_BOXES.iter().copied().find(|k| w.eq_ignore_ascii_case(k))
-}
-
-fn fmt_f32(v: f32) -> String {
-    if v == 0.0 { "0".to_owned() } else { format!("{v}") }
-}
-
-fn ser_four(vals: &[String]) -> Option<String> {
-    let [t, r, b, l] = match vals {
-        [a] => [a.clone(), a.clone(), a.clone(), a.clone()],
-        [a, b] => [a.clone(), b.clone(), a.clone(), b.clone()],
-        [a, b, c] => [a.clone(), b.clone(), c.clone(), b.clone()],
-        [a, b, c, d] => [a.clone(), b.clone(), c.clone(), d.clone()],
-        _ => return None,
-    };
-    Some(sides([t, r, b, l]))
+    crate::shorthand::keyword_in(c, GEOMETRY_BOXES)
 }
 
 /// Parses `round <h>{1,4} [/ <v>{1,4}]?` for `inset()`, `xywh()`, `rect()`.
@@ -51,7 +35,7 @@ pub(crate) fn parse_round_radii(
         }
         let mut lps = Vec::with_capacity(slice.len());
         for c in slice {
-            if matches!(*c, [Token::Dimension { value, .. } | Token::Percentage(value)] if *value < 0.0) {
+            if crate::values::negative_literal(c) {
                 return None;
             }
             let lp = parse_length_percentage(c, ctx)?;
@@ -60,13 +44,7 @@ pub(crate) fn parse_round_radii(
             }
             lps.push(lp);
         }
-        Some(match lps.as_slice() {
-            [a] => [a.clone(), a.clone(), a.clone(), a.clone()],
-            [a, b] => [a.clone(), b.clone(), a.clone(), b.clone()],
-            [a, b, c] => [a.clone(), b.clone(), c.clone(), b.clone()],
-            [a, b, c, d] => [a.clone(), b.clone(), c.clone(), d.clone()],
-            _ => return None,
-        })
+        expand_quad(lps)
     };
     match slash {
         None => Some((parse_side(comps)?, None)),
@@ -79,10 +57,10 @@ pub(crate) fn format_round_computed(h: &[LengthPercentage; 4], v: Option<&[Lengt
     if all_zero(h) && v.is_none_or(all_zero) {
         return None;
     }
-    let hs = sides(std::array::from_fn(|i| lp_computed(&h[i])));
+    let hs = sides(std::array::from_fn(|i| crate::cssom_serialize_fx::coordinate(&h[i])));
     match v {
         Some(vr) => {
-            let vs = sides(std::array::from_fn(|i| lp_computed(&vr[i])));
+            let vs = sides(std::array::from_fn(|i| crate::cssom_serialize_fx::coordinate(&vr[i])));
             Some(if vs == hs { hs } else { format!("{hs} / {vs}") })
         }
         None => Some(hs),
@@ -97,7 +75,7 @@ fn ser_round_specified(comps: &[&[Token]], omit_zero: bool) -> Option<Option<Str
         }
         let vals: Vec<String> = slice.iter().map(|c| ser_lp(c)).collect::<Option<_>>()?;
         let is_zero = vals.iter().all(|s| s == "0px");
-        Some((ser_four(&vals)?, is_zero))
+        Some((sides(expand_quad(&vals)?), is_zero))
     };
     match slash {
         None => {
@@ -116,7 +94,7 @@ fn ser_round_specified(comps: &[&[Token]], omit_zero: bool) -> Option<Option<Str
 }
 
 /// Validates and canonically serializes SVG path data inside CSS `path("...")`.
-fn canonicalize_svg_path(raw: &str) -> Option<String> {
+fn canonicalize_svg_path(raw: &str, computed: bool) -> Option<String> {
     let bytes = raw.as_bytes();
     let mut i = 0;
     let mut tokens: Vec<String> = Vec::new();
@@ -177,27 +155,166 @@ fn canonicalize_svg_path(raw: &str) -> Option<String> {
         let n: f64 = raw[start..i].parse().ok()?;
         tokens.push(if n == 0.0 { "0".to_owned() } else { format!("{n}") });
     }
-    saw_cmd.then(|| tokens.join(" "))
+    let input = tokens.iter().map(String::as_str);
+    if computed { return absolute_path(input); }
+    path_commands(input, false, |_, _| Some(()))?;
+    Some(tokens.join(" "))
+}
+
+/// Expand implicit repetitions and validate each command. For path/path pairs
+/// coordinates resolve against the point at the beginning of each command (SVG 2 §9).
+/// For path/shape pairs the original relative verbs correspond to `by` commands.
+fn path_commands<'a>(tokens: impl Iterator<Item = &'a str>, absolute: bool,
+    mut emit: impl FnMut(char, &[f64]) -> Option<()>) -> Option<()> {
+    let mut tokens = tokens.peekable();
+    if !tokens.peek()?.eq_ignore_ascii_case("m") { return None; }
+    let (mut current, mut start) = ([0.0; 2], [0.0; 2]);
+    while let Some(command) = tokens.next() {
+        let cmd = command.chars().next()?;
+        let relative = cmd.is_ascii_lowercase();
+        let mut op = cmd.to_ascii_uppercase();
+        let count = match op {
+            'Z' => {
+                current = start;
+                emit('Z', &[])?;
+                continue;
+            }
+            'H' | 'V' => 1,
+            'M' | 'L' | 'T' => 2,
+            'S' | 'Q' => 4,
+            'C' => 6,
+            'A' => 7,
+            _ => return None,
+        };
+        loop {
+            let mut end = current;
+            let mut args = [0.0; 7];
+            for (j, arg) in args[..count].iter_mut().enumerate() {
+                let mut n = tokens.next()?.parse::<f64>().ok()?;
+                *arg = n;
+                if op != 'A' || j >= 5 {
+                    let axis = match op { 'V' => 1, 'A' => j - 5, _ => j % 2 };
+                    if relative { n += current[axis]; }
+                    end[axis] = n;
+                } else if (j == 3 || j == 4) && n != 0.0 && n != 1.0 {
+                    return None;
+                }
+                if !n.is_finite() { return None; }
+                if absolute { *arg = n; }
+            }
+            emit(if relative && !absolute { op.to_ascii_lowercase() } else { op }, &args[..count])?;
+            current = end;
+            if op == 'M' {
+                start = end;
+                op = 'L';
+            }
+            if tokens.peek().is_none_or(|t| t.starts_with(|c: char| c.is_ascii_alphabetic())) { break; }
+        }
+    }
+    Some(())
+}
+
+fn absolute_path<'a>(tokens: impl Iterator<Item = &'a str>) -> Option<String> {
+    let mut out = String::new();
+    path_commands(tokens, true, |op, args| {
+        if !out.is_empty() { out.push(' '); }
+        out.push(op);
+        for n in args { write!(out, " {n}").ok()?; }
+        Some(())
+    })?;
+    Some(out)
+}
+
+/// The fill rule and SVG data string of a `path()` function.
+fn path_parts(args: &[Token]) -> Option<(bool, &str)> {
+    let mut parts = crate::values::components(args);
+    let first = parts.next()?;
+    let (even, data) = if ident_in(first, &["nonzero", "evenodd"]) {
+        let [Token::Comma] = parts.next()? else { return None };
+        (ident_in(first, &["evenodd"]), parts.next()?)
+    } else { (false, first) };
+    let [Token::String(raw)] = data else { return None };
+    parts.next().is_none().then_some((even, raw.as_str()))
+}
+
+/// Convert the SVG command list to the corresponding computed shape() arguments.
+pub(crate) fn path_as_shape(args: &[Token]) -> Option<Vec<Token>> {
+    let (even, path) = path_parts(args)?;
+    let mut out = String::new();
+    path_commands(path.split_ascii_whitespace(), false, |op, args| {
+        let d = if op.is_ascii_lowercase() { "by" } else { "to" };
+        if out.is_empty() {
+            if even { out.push_str("evenodd "); }
+            let [x, y] = args else { return None };
+            write!(out, "from {x}px {y}px").ok()?;
+            return Some(());
+        }
+        out.push_str(", ");
+        match (op.to_ascii_uppercase(), args) {
+            ('Z', []) => out.push_str("close"),
+            ('M', [x, y]) => write!(out, "move {d} {x}px {y}px").ok()?,
+            ('L', [x, y]) => write!(out, "line {d} {x}px {y}px").ok()?,
+            ('H', [x]) => write!(out, "hline {d} {x}px").ok()?,
+            ('V', [y]) => write!(out, "vline {d} {y}px").ok()?,
+            ('T', [x, y]) => write!(out, "smooth {d} {x}px {y}px").ok()?,
+            ('Q' | 'S', [u, v, x, y]) => {
+                let name = if op.eq_ignore_ascii_case(&'S') { "smooth" } else { "curve" };
+                write!(out, "{name} {d} {x}px {y}px with {u}px {v}px").ok()?;
+            }
+            ('C', [u, v, a, b, x, y]) => write!(out, "curve {d} {x}px {y}px with {u}px {v}px / {a}px {b}px").ok()?,
+            ('A', [rx, ry, angle, large, cw, x, y]) => {
+                write!(out, "arc {d} {x}px {y}px of {rx}px {ry}px").ok()?;
+                if *cw != 0. { out.push_str(" cw"); }
+                if *large != 0. { out.push_str(" large"); }
+                if *angle != 0. { write!(out, " rotate {angle}deg").ok()?; }
+            }
+            _ => return None,
+        }
+        Some(())
+    })?;
+    Some(crate::tokenize(&out))
+}
+
+/// An arc with different endpoints uses the positive flag throughout the open interval.
+pub(crate) fn arc_flag(a: bool, b: bool, p: f32) -> bool {
+    (p < 1. && a) || (p > 0. && b)
+}
+
+/// Both path endpoints normalize to absolute coordinates before pairing.
+pub(crate) fn mix_path(a: &[Token], b: &[Token], p: f32) -> Option<String> {
+    let ((even, x), (other, y)) = (path_parts(a)?, path_parts(b)?);
+    if even != other { return None; }
+    let x = absolute_path(x.split_ascii_whitespace())?;
+    let y = absolute_path(y.split_ascii_whitespace())?;
+    let mut y = y.split_ascii_whitespace();
+    let mut arc = None;
+    let mut out = Vec::new();
+    for u in x.split_ascii_whitespace() {
+        let v = y.next()?;
+        if u.starts_with(|c: char| c.is_ascii_alphabetic()) {
+            if u != v { return None; }
+            arc = (u == "A").then_some(0);
+            out.push(u.to_owned());
+        } else {
+            let n = if matches!(arc, Some(3 | 4)) {
+                if arc_flag(u == "1", v == "1", p) { "1".to_owned() } else { "0".to_owned() }
+            } else {
+                crate::cssom_serialize::num(crate::anim_lerp::lerp(u.parse().ok()?, v.parse().ok()?, p))
+            };
+            out.push(n);
+            arc = arc.map(|i| i + 1);
+        }
+    }
+    if y.next().is_some() { return None; }
+    let prefix = if even { "evenodd, " } else { "" };
+    Some(format!("path({prefix}\"{}\")", out.join(" ")))
 }
 
 /// Parses & serializes CSS `path([<fill-rule>,]? <string>)`.
-pub(crate) fn parse_path_fn(args: &[Token]) -> Option<String> {
-    let parts = split_commas(args);
-    let (even_odd, str_tok) = match parts.as_slice() {
-        [s] => (false, split_components(s)),
-        [r, s] => {
-            let rc = split_components(r);
-            let [w] = rc.as_slice() else { return None };
-            if !ident_in(w, &["nonzero", "evenodd"]) {
-                return None;
-            }
-            (ident_in(w, &["evenodd"]), split_components(s))
-        }
-        _ => return None,
-    };
-    let [[Token::String(raw)]] = str_tok.as_slice() else { return None };
-    let canon = canonicalize_svg_path(raw)?;
-    let quoted = serialize(&[Token::String(canon)]);
+pub(crate) fn parse_path_fn(args: &[Token], computed: bool) -> Option<String> {
+    let (even_odd, raw) = path_parts(args)?;
+    let canon = canonicalize_svg_path(raw, computed)?;
+    let quoted = quoted_string(&canon);
     if even_odd {
         Some(format!("path(evenodd, {quoted})"))
     } else {
@@ -276,6 +393,11 @@ pub(crate) fn parse_shape_fn(args: &[Token], ctx: &LengthCtx, computed: bool) ->
                 let side = comp_ident(v).filter(|_| direction == "to")
                     .and_then(|w| sides.iter().find(|k| w.eq_ignore_ascii_case(k)));
                 let target = match side {
+                    Some(side) if computed => match *side {
+                        "center" => "50%",
+                        "left" | "top" | "x-start" | "y-start" => "0%",
+                        _ => "100%",
+                    }.to_owned(),
                     Some(side) => (*side).to_owned(),
                     None => ser_coord(v)?,
                 };
@@ -319,11 +441,16 @@ pub(crate) fn parse_shape_fn(args: &[Token], ctx: &LengthCtx, computed: bool) ->
                 value
             }
             "arc" => {
-                let [_, d, x, y, of_kw, rest @ ..] = c.as_slice() else { return None };
-                if !ident_in(of_kw, &["of"]) {
-                    return None;
-                }
+                let of = c.iter().position(|w| ident_in(w, &["of"])).filter(|i| *i >= 3)?;
+                let [_, d, target @ ..] = &c[..of] else { return None };
+                let rest = &c[of + 1..];
                 let dk = dir_kw(d)?;
+                // `to` takes a <position>, `by` a coordinate pair.
+                let target = match (dk, target) {
+                    ("by", [x, y]) => format!("{} {}", ser_coord(x)?, ser_coord(y)?),
+                    ("to", _) => position(target)?,
+                    _ => return None,
+                };
                 let mut idx = 0;
                 let rx = rest.get(idx).and_then(|t| ser_coord(t))?;
                 idx += 1;
@@ -349,7 +476,7 @@ pub(crate) fn parse_shape_fn(args: &[Token], ctx: &LengthCtx, computed: bool) ->
                         _ => return None,
                     }
                 }
-                let mut s = format!("arc {dk} {} {} of {rx}", ser_coord(x)?, ser_coord(y)?);
+                let mut s = format!("arc {dk} {target} of {rx}");
                 if let Some(ry_s) = ry {
                     s.push(' ');
                     s.push_str(&ry_s);
@@ -371,110 +498,101 @@ pub(crate) fn parse_shape_fn(args: &[Token], ctx: &LengthCtx, computed: bool) ->
     Some(format!("shape({})", out.join(", ")))
 }
 
-/// Canonical specified-value serializer for `clip-path`.
-pub(crate) fn ser_clip_path_specified(toks: &[Token]) -> Option<String> {
-    if ident_in(toks, &["none"]) {
-        return Some("none".to_owned());
-    }
-    let comps = split_components(toks);
-    if let [one] = comps.as_slice() {
-        if let Some(u) = url_value(one) {
-            return Some(format!("url({})", serialize(&[Token::String(u.to_owned())])));
+/// A geometry box alone is a clip source. With a basic shape it selects
+/// the reference box, and the default border box is omitted from CSSOM.
+pub(crate) enum ClipSource<'a> {
+    None,
+    Reference(String),
+    Shape { name: &'a str, args: &'a [Token], reference_box: Option<&'static str> },
+}
+
+pub(crate) fn clip_source(tokens: &[Token]) -> Option<ClipSource<'_>> {
+    if ident_in(tokens, &["none"]) { return Some(ClipSource::None); }
+    let mut parts = components(tokens);
+    let first = parts.next()?;
+    let (shape, reference_box) = if let Some(second) = parts.next() {
+        if parts.next().is_some() { return None; }
+        if let Some(b) = geometry_box_kw(second) {
+            (first, Some(b))
+        } else {
+            (second, Some(geometry_box_kw(first)?))
         }
-        if let Some(g) = geometry_box_kw(one) {
-            return Some(g.to_owned());
+    } else {
+        if let Some(css) = crate::url_mod::plain_url_css(first).or_else(|| geometry_box_kw(first).map(str::to_owned)) {
+            return Some(ClipSource::Reference(css));
         }
-    }
-    let (shape, gbox) = match comps.as_slice() {
-        [s] => (*s, None),
-        [s, b] if geometry_box_kw(b).is_some() => (*s, geometry_box_kw(b)),
-        [b, s] if geometry_box_kw(b).is_some() => (*s, geometry_box_kw(b)),
-        _ => return None,
+        (first, None)
     };
     let (name, args) = comp_function(shape)?;
+    let reference_box = reference_box.filter(|b| *b != "border-box");
+    Some(ClipSource::Shape { name, args, reference_box })
+}
+
+/// Optional polygon prelude: a fill rule, a rounding radius, or both.
+/// Leave radius validation to the specified and computed value parsers.
+pub(crate) fn polygon_parts(args: &[Token]) -> (bool, Option<&[Token]>, Vec<&[Token]>) {
+    let mut parts = split_commas(args);
+    let head = split_components(parts[0]);
+    let rule = |v: &[Token]| ident_in(v, &["nonzero", "evenodd"]);
+    let (even_odd, radius) = match head.as_slice() {
+        [w] if rule(w) => (ident_in(w, &["evenodd"]), None),
+        [keyword, len] if ident_in(keyword, &["round"]) => (false, Some(*len)),
+        [w, keyword, len] if rule(w) && ident_in(keyword, &["round"]) => (ident_in(w, &["evenodd"]), Some(*len)),
+        _ => return (false, None, parts),
+    };
+    parts.remove(0);
+    (even_odd, radius, parts)
+}
+
+pub(crate) fn polygon_point(tokens: &[Token]) -> Option<(&[Token], &[Token])> {
+    let mut parts = components(tokens);
+    let (x, y) = (parts.next()?, parts.next()?);
+    parts.next().is_none().then_some((x, y))
+}
+
+/// Canonical specified-value serializer for `clip-path`.
+pub(crate) fn ser_clip_path_specified(toks: &[Token]) -> Option<String> {
+    let (name, args, reference_box) = match clip_source(toks)? {
+        ClipSource::None => return Some("none".to_owned()),
+        ClipSource::Reference(css) => return Some(css),
+        ClipSource::Shape { name, args, reference_box } => (name, args, reference_box),
+    };
     let lname = name.to_ascii_lowercase();
     let ctx = LengthCtx::default();
     let s = match lname.as_str() {
-        "inset" => {
+        "inset" | "xywh" | "rect" => {
             let inner = split_components(args);
             let round = inner.iter().position(|c| ident_in(c, &["round"]));
-            let (off_c, rad_c) = match round {
-                Some(i) => (&inner[..i], Some(&inner[i + 1..])),
-                None => (inner.as_slice(), None),
+            let offsets = &inner[..round.unwrap_or(inner.len())];
+            let head = if lname == "inset" {
+                let values = offsets.iter().map(|c| ser_lp(c)).collect::<Option<Vec<_>>>()?;
+                sides(expand_quad(&values)?)
+            } else {
+                let [a, b, c, d] = offsets else { return None };
+                let edge = |c: &[Token]| {
+                    if lname == "rect" && ident_in(c, &["auto"]) { Some("auto".to_owned()) } else { ser_lp(c) }
+                };
+                format!("{} {} {} {}", edge(a)?, edge(b)?, edge(c)?, edge(d)?)
             };
-            let off_vals: Vec<String> = off_c.iter().map(|c| ser_lp(c)).collect::<Option<_>>()?;
-            let off_s = ser_four(&off_vals)?;
-            match rad_c {
-                None => format!("inset({off_s})"),
-                Some(rc) => match ser_round_specified(rc, false)? {
-                    Some(rs) => format!("inset({off_s} round {rs})"),
-                    None => format!("inset({off_s})"),
-                },
+            let radii = match round {
+                Some(i) => ser_round_specified(&inner[i + 1..], lname != "inset")?,
+                None => None,
+            };
+            match radii {
+                Some(rs) => format!("{lname}({head} round {rs})"),
+                None => format!("{lname}({head})"),
             }
         }
-        "xywh" => {
-            let inner = split_components(args);
-            let round = inner.iter().position(|c| ident_in(c, &["round"]));
-            let (xywh_c, rad_c) = match round {
-                Some(i) => (&inner[..i], Some(&inner[i + 1..])),
-                None => (inner.as_slice(), None),
-            };
-            let [x, y, w, h] = xywh_c else { return None };
-            let head = format!("{} {} {} {}", ser_lp(x)?, ser_lp(y)?, ser_lp(w)?, ser_lp(h)?);
-            match rad_c {
-                None => format!("xywh({head})"),
-                Some(rc) => match ser_round_specified(rc, true)? {
-                    Some(rs) => format!("xywh({head} round {rs})"),
-                    None => format!("xywh({head})"),
-                },
-            }
-        }
-        "rect" => {
-            let inner = split_components(args);
-            let round = inner.iter().position(|c| ident_in(c, &["round"]));
-            let (rect_c, rad_c) = match round {
-                Some(i) => (&inner[..i], Some(&inner[i + 1..])),
-                None => (inner.as_slice(), None),
-            };
-            let [t, r, b, l] = rect_c else { return None };
-            let edge = |c: &[Token]| if ident_in(c, &["auto"]) { Some("auto".to_owned()) } else { ser_lp(c) };
-            let head = format!("{} {} {} {}", edge(t)?, edge(r)?, edge(b)?, edge(l)?);
-            match rad_c {
-                None => format!("rect({head})"),
-                Some(rc) => match ser_round_specified(rc, true)? {
-                    Some(rs) => format!("rect({head} round {rs})"),
-                    None => format!("rect({head})"),
-                },
-            }
-        }
-        "circle" => {
+        "circle" | "ellipse" => {
             let inner = split_components(args);
             let at = inner.iter().position(|c| ident_in(c, &["at"]));
-            let (rad_c, pos_c) = match at { Some(i) => (&inner[..i], Some(&inner[i + 1..])), None => (inner.as_slice(), None) };
+            let radii = &inner[..at.unwrap_or(inner.len())];
             let mut parts = Vec::new();
-            if let [r] = rad_c {
-                if !ident_in(r, &["closest-side"]) {
-                    parts.push(ser_single_lp_or_kw(r)?);
-                }
-            }
-            if let Some(pc) = pos_c {
-                parts.push(format!("at {}", ser_position(pc, false)?));
-            }
-            format!("circle({})", parts.join(" "))
-        }
-        "ellipse" => {
-            let inner = split_components(args);
-            let at = inner.iter().position(|c| ident_in(c, &["at"]));
-            let (rad_c, pos_c) = match at { Some(i) => (&inner[..i], Some(&inner[i + 1..])), None => (inner.as_slice(), None) };
-            let mut parts = Vec::new();
-            match rad_c {
-                [] => {}
-                [rx] => {
-                    if !ident_in(rx, &["closest-side"]) {
-                        parts.push(ser_single_lp_or_kw(rx)?);
-                    }
-                }
-                [rx, ry] => {
+            match (lname.as_str(), radii) {
+                ("circle", [r]) if !ident_in(r, &["closest-side"]) => parts.push(ser_single_lp_or_kw(r)?),
+                ("circle", _) | (_, []) => {}
+                (_, [r]) if ident_in(r, &["closest-corner", "farthest-corner"]) => parts.push(ser_single_lp_or_kw(r)?),
+                (_, [rx, ry]) => {
                     if !(ident_in(rx, &["closest-side"]) && ident_in(ry, &["closest-side"])) {
                         parts.push(ser_single_lp_or_kw(rx)?);
                         parts.push(ser_single_lp_or_kw(ry)?);
@@ -482,60 +600,37 @@ pub(crate) fn ser_clip_path_specified(toks: &[Token]) -> Option<String> {
                 }
                 _ => return None,
             }
-            if let Some(pc) = pos_c {
-                parts.push(format!("at {}", ser_position(pc, false)?));
+            if let Some(i) = at {
+                parts.push(format!("at {}", ser_position(&inner[i + 1..], false)?));
             }
-            format!("ellipse({})", parts.join(" "))
+            format!("{lname}({})", parts.join(" "))
         }
         "polygon" => {
-            let mut parts = split_commas(args);
-            let mut prefix = String::new();
-            if let Some(first) = parts.first() {
-                let fc = split_components(first);
-                let is_zero_len = |tok: &[Token]| {
-                    matches!(tok, [Token::Number { value, .. }] | [Token::Dimension { value, .. }] if *value == 0.0)
-                };
-                match fc.as_slice() {
-                    [w] if ident_in(w, &["nonzero", "evenodd"]) => {
-                        if ident_in(w, &["evenodd"]) { prefix.push_str("evenodd, "); }
-                        parts.remove(0);
-                    }
-                    [kr, len] if ident_in(kr, &["round"]) => {
-                        parse_length(len, &ctx)?;
-                        if !is_zero_len(len) {
-                            prefix.push_str(&format!("round {}, ", ser_lp(len)?));
-                        }
-                        parts.remove(0);
-                    }
-                    [w, kr, len] if ident_in(w, &["nonzero", "evenodd"]) && ident_in(kr, &["round"]) => {
-                        parse_length(len, &ctx)?;
-                        let eo = ident_in(w, &["evenodd"]);
-                        let keep_r = !is_zero_len(len);
-                        match (eo, keep_r) {
-                            (true, true) => prefix.push_str(&format!("evenodd round {}, ", ser_lp(len)?)),
-                            (true, false) => prefix.push_str("evenodd, "),
-                            (false, true) => prefix.push_str(&format!("round {}, ", ser_lp(len)?)),
-                            (false, false) => {}
-                        }
-                        parts.remove(0);
-                    }
-                    _ => {}
+            let (even_odd, radius, parts) = polygon_parts(args);
+            let mut prefix = if even_odd { "evenodd".to_owned() } else { String::new() };
+            if let Some(len) = radius {
+                parse_length(len, &ctx)?;
+                let zero = matches!(len, [Token::Number { value, .. } | Token::Dimension { value, .. }] if *value == 0.0);
+                if !zero {
+                    if even_odd { prefix.push(' '); }
+                    write!(prefix, "round {}", ser_lp(len)?).ok()?;
                 }
             }
-            let mut pts = Vec::new();
+            if !prefix.is_empty() { prefix.push_str(", "); }
+            let mut pts = Vec::with_capacity(parts.len());
             for p in parts {
-                let [x, y] = split_components(p)[..] else { return None };
+                let (x, y) = polygon_point(p)?;
                 pts.push(format!("{} {}", ser_lp(x)?, ser_lp(y)?));
             }
             format!("polygon({prefix}{})", pts.join(", "))
         }
-        "path" => parse_path_fn(args)?,
+        "path" => parse_path_fn(args, false)?,
         "shape" => parse_shape_fn(args, &ctx, false)?,
         _ => return None,
     };
-    Some(match gbox {
-        Some(b) if b != "border-box" => format!("{s} {b}"),
-        _ => s,
+    Some(match reference_box {
+        Some(b) => format!("{s} {b}"),
+        None => s,
     })
 }
 
@@ -543,7 +638,7 @@ pub(crate) fn ser_clip_path_specified(toks: &[Token]) -> Option<String> {
 /// (CSS Shapes 1: border-box inset by half each border width, radii reduced by half the
 /// horizontal adjacent border width, clamped to zero).
 pub(crate) fn resolve_half_border_box(bx: &mut crate::style::BoxStyle) {
-    if !matches!(bx.clip_path, crate::style::ClipPath::None) {
+    if !matches!(bx.fx.clip_path, crate::style::ClipPath::None) {
         return;
     }
     if bx.ext.as_ref().and_then(|e| e.extra(crate::style::PropId::ClipPath)) != Some("half-border-box") {
@@ -557,11 +652,11 @@ pub(crate) fn resolve_half_border_box(bx: &mut crate::style::BoxStyle) {
         left: LengthPercentage::Px(bw.left * 0.5),
     };
     let h_adj = [bw.left * 0.5, bw.right * 0.5, bw.right * 0.5, bw.left * 0.5];
-    let radii = std::array::from_fn(|i| match bx.border_radius[i] {
+    let radii = std::array::from_fn(|i| match bx.paint.border_radius[i] {
         LengthPercentage::Px(r) => LengthPercentage::Px((r - h_adj[i]).max(0.0)),
         ref other => other.clone(),
     });
-    bx.clip_path = crate::style::ClipPath::Inset { edges, radii };
+    bx.fx_mut().clip_path = crate::style::ClipPath::Inset { edges, radii };
 }
 
 #[cfg(test)]
@@ -571,12 +666,35 @@ mod tests {
     use makepad_web_types::Color;
 
     #[test]
+    fn polygon_prelude_and_reference_box_keep_their_own_defaults() {
+        let engine = StyleEngine::new();
+        let clip = |value: &str| {
+            let decl = parse_inline_style(&format!("clip-path: {value}"));
+            read(&engine.compute_style(El("div"), None, &decl, Default::default()), "clip-path")
+        };
+        for (input, expected) in [
+            ("border-box polygon(nonzero round 0px, 1px 2px)", "polygon(1px 2px)"),
+            ("polygon(evenodd, 1px 2px) margin-box", "polygon(evenodd, 1px 2px) margin-box"),
+            ("margin-box polygon(evenodd round 3px, 1px 2px)", "polygon(evenodd round 3px, 1px 2px) margin-box"),
+            ("border-box", "border-box"),
+        ] {
+            assert_eq!(super::ser_clip_path_specified(&crate::tokenize(input)).as_deref(), Some(expected));
+            assert_eq!(clip(input), expected);
+        }
+        for bad in ["polygon(evenodd)", "polygon(round -1px, 0 0)", "polygon(0 1px 2px)", "url(a) fill-box"] {
+            assert_eq!(clip(bad), "none", "{bad}");
+        }
+    }
+
+    #[test]
     fn filter_image_function_and_shape_hline_vline_center() {
         let engine = StyleEngine::new();
         let style = |css: &str| -> ComputedStyle { engine.compute_style(El("div"), None, &parse_inline_style(css), Default::default()) };
+        let filters = style("filter: opacity(30%) url(a) blur(2px) url(b)");
+        assert_eq!(read(&filters, "filter"), r#"opacity(0.3) url("a") blur(2px) url("b")"#);
         let bg = |css: &str| {
             let s = style(&format!("background-image: {css}"));
-            (s.box_style.background_images.first().cloned().unwrap_or_default(), read(&s, "background-image"))
+            (s.box_style.paint.background_images.first().cloned().unwrap_or_default(), read(&s, "background-image"))
         };
         // The layer keeps the inner image; the computed value keeps the whole function.
         let (img, css) = bg("filter(url(a.png), blur(5px))");
@@ -597,7 +715,7 @@ mod tests {
         let clip = |css: &str| read(&style(&format!("clip-path: {css}")), "clip-path");
         assert_eq!(
             clip("shape(from 0 0, hline to center, vline to Y-END, hline to x-start, vline to top, close)"),
-            "shape(from 0px 0px, hline to center, vline to y-end, hline to x-start, vline to top, close)",
+            "shape(from 0px 0px, hline to 50%, vline to 100%, hline to 0%, vline to 0%, close)",
         );
         for bad in ["shape(from 0 0, hline to top)", "shape(from 0 0, vline to left)", "shape(from 0 0, hline by center)"] {
             assert_eq!(clip(bad), "none", "{bad} is invalid");

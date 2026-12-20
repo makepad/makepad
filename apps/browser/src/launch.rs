@@ -18,18 +18,22 @@ pub fn uptime_us() -> u128 {
     START.get_or_init(Instant::now).elapsed().as_micros()
 }
 
-/// The engine asked for: `--native` or `--cef`, else
-/// `MAKEPAD_BROWSER_ENGINE=native|cef`, else whatever the machine has.
+/// The engine asked for: always the pure-Rust native engine by default; CEF is
+/// strictly opt-in via `--cef` or `MAKEPAD_BROWSER_ENGINE=cef`.
 pub fn engine_mode() -> EngineMode {
-    let flag = std::env::args().skip(1).find_map(|arg| match arg.as_str() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    engine_mode_from(&args, std::env::var("MAKEPAD_BROWSER_ENGINE").ok().as_deref())
+}
+
+pub(crate) fn engine_mode_from(args: &[String], env_val: Option<&str>) -> EngineMode {
+    let flag = args.iter().find_map(|arg| match arg.as_str() {
         "--native" => Some(EngineMode::Native),
         "--cef" => Some(EngineMode::Cef),
         _ => None,
     });
-    flag.unwrap_or_else(|| match std::env::var("MAKEPAD_BROWSER_ENGINE").as_deref() {
-        Ok("native") => EngineMode::Native,
-        Ok("cef") => EngineMode::Cef,
-        _ => EngineMode::Auto,
+    flag.unwrap_or_else(|| match env_val {
+        Some("cef") => EngineMode::Cef,
+        _ => EngineMode::Native,
     })
 }
 
@@ -54,23 +58,31 @@ fn file_url(arg: &str) -> Option<String> {
     Some(url)
 }
 
-pub(crate) fn diag_enabled_from(args: &[String], env_val: Option<&str>) -> bool {
-    args.iter().any(|arg| arg == "--diag") || env_val.is_some_and(|v| !v.is_empty() && v != "0")
+/// A launch switch: `flag` on the command line, or its variable set to anything but empty or `0`.
+pub(crate) fn switch_from(args: &[String], flag: &str, env_val: Option<&str>) -> bool {
+    args.iter().any(|arg| arg == flag) || env_val.is_some_and(|v| !v.is_empty() && v != "0")
+}
+
+fn switch(flag: &str, var: &str) -> bool {
+    switch_from(&std::env::args().skip(1).collect::<Vec<_>>(), flag, std::env::var(var).ok().as_deref())
 }
 
 pub fn diag_enabled() -> bool {
-    diag_enabled_from(&std::env::args().skip(1).collect::<Vec<_>>(), std::env::var("MAKEPAD_BROWSER_DIAG").ok().as_deref())
-}
-
-pub(crate) fn fps_hud_enabled_from(args: &[String], env_val: Option<&str>) -> bool {
-    args.iter().any(|arg| arg == "--fps") || env_val.is_some_and(|v| !v.is_empty() && v != "0")
+    switch("--diag", "MAKEPAD_BROWSER_DIAG")
 }
 
 pub fn fps_hud_enabled() -> bool {
-    fps_hud_enabled_from(
-        &std::env::args().skip(1).collect::<Vec<_>>(),
-        std::env::var("MAKEPAD_BROWSER_FPS").ok().as_deref(),
-    )
+    switch("--fps", "MAKEPAD_BROWSER_FPS")
+}
+
+/// The native engine's initial JavaScript and WebAssembly JIT setting.
+/// An explicit opt-out overrides both an inherited environment and an earlier opt-in.
+pub fn js_jit_enabled() -> bool {
+    js_jit_from(&std::env::args().skip(1).collect::<Vec<_>>(), std::env::var("MAKEPAD_BROWSER_JIT").ok().as_deref())
+}
+
+fn js_jit_from(args: &[String], env_val: Option<&str>) -> bool {
+    !args.iter().any(|arg| arg == "--no-js-jit") && switch_from(args, "--js-jit", env_val)
 }
 
 /// URLs given on the command line (everything that is not a flag).
@@ -126,22 +138,46 @@ mod tests {
     #[test]
     fn fps_flag_and_environment_enable_the_hud() {
         let args = ["--fps".to_string()];
-        assert!(fps_hud_enabled_from(&args, Some("0")));
+        assert!(switch_from(&args, "--fps", Some("0")));
         assert!(initial_urls_from(args.into_iter()).is_empty());
         for v in [None, Some(""), Some("0")] {
-            assert!(!fps_hud_enabled_from(&["--fps-extra".into()], v));
+            assert!(!switch_from(&["--fps-extra".into()], "--fps", v));
         }
         for v in ["1", "on"] {
-            assert!(fps_hud_enabled_from(&[], Some(v)));
+            assert!(switch_from(&[], "--fps", Some(v)));
         }
+    }
+
+    #[test]
+    fn jit_launch_flags_override_the_environment() {
+        assert!(!js_jit_from(&[], None));
+        assert!(!js_jit_from(&[], Some("0")));
+        assert!(js_jit_from(&[], Some("1")));
+        assert!(js_jit_from(&["--js-jit".into()], Some("0")));
+        assert!(!js_jit_from(&["--no-js-jit".into()], Some("1")));
+        let both = ["--js-jit".into(), "--no-js-jit".into()];
+        assert!(!js_jit_from(&both, None));
+        assert!(initial_urls_from(both.into_iter()).is_empty());
+    }
+
+    #[test]
+    fn engine_mode_defaults_to_native() {
+        assert_eq!(EngineMode::default(), EngineMode::Native);
+        assert_eq!(engine_mode_from(&[], None), EngineMode::Native);
+        assert_eq!(engine_mode_from(&[], Some("")), EngineMode::Native);
+        assert_eq!(engine_mode_from(&[], Some("auto")), EngineMode::Native);
+        assert_eq!(engine_mode_from(&["--native".into()], Some("cef")), EngineMode::Native);
+        assert_eq!(engine_mode_from(&["--cef".into()], None), EngineMode::Cef);
+        assert_eq!(engine_mode_from(&[], Some("cef")), EngineMode::Cef);
     }
 
     #[test]
     fn launch_diag_flag_and_env_parsing() {
         let args = ["--diag".to_string(), "https://example.test/".to_string()];
-        assert!(diag_enabled_from(&args, None));
-        assert!(diag_enabled_from(&[], Some("1")));
-        for v in [None, Some(""), Some("0")] { assert!(!diag_enabled_from(&[], v)); }
+        assert!(switch_from(&args, "--diag", None));
+        assert!(!switch_from(&args, "--js-jit", None));
+        assert!(switch_from(&[], "--diag", Some("1")));
+        for v in [None, Some(""), Some("0")] { assert!(!switch_from(&[], "--diag", v)); }
         assert_eq!(initial_urls_from(args.into_iter()), ["https://example.test/"]);
     }
 }

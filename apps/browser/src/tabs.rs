@@ -65,7 +65,8 @@ impl Tab {
         }
     }
 
-    /// Title for the strip: the page title, else the host, else "New Tab".
+    /// Title for the strip: the page title, else the built-in page's name, else the host.
+    /// A `data:` address is its whole document, so it never stands in for a title.
     pub fn display_title(&self) -> String {
         if !self.title.trim().is_empty() {
             return self.title.clone();
@@ -73,7 +74,10 @@ impl Tab {
         if crate::theme::is_new_tab_url(&self.url) || self.url.is_empty() {
             return "New Tab".to_string();
         }
-        host_of(&self.url).unwrap_or_else(|| self.url.clone())
+        if crate::theme::is_native_welcome_url(&self.url) {
+            return crate::theme::WELCOME_TITLE.to_string();
+        }
+        host_of(&self.url).unwrap_or_else(|| crate::chrome::security::status(&self.url))
     }
 }
 
@@ -310,6 +314,25 @@ mod tests {
         model.remove(opener);
         model.remove(child);
         assert_eq!(model.active_id(), Some(other), "a closed opener falls back to the neighbour");
+    }
+
+    #[test]
+    fn untitled_built_in_and_data_pages_never_show_their_address() {
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        cx.with_vm(makepad_widgets::script_mod);
+        let palette = cx.with_vm(crate::theme::Palette::for_vm);
+        let mut model = TabModel::default();
+        let mut title = |url: &str| {
+            let id = model.insert(url, true, None);
+            model.tabs[model.index_of(id).unwrap()].display_title()
+        };
+        assert_eq!(title(&crate::theme::native_welcome_url(&palette)), crate::theme::WELCOME_TITLE);
+        assert_eq!(title(&palette.new_tab_url()), "New Tab");
+        assert_eq!(title("data:text/html,<p>no title"), "data:…");
+        assert_eq!(title("https://www.makepad.nl/x"), "makepad.nl");
+        let page = model.active_mut().unwrap();
+        page.title = "Tasks".into();
+        assert_eq!(page.display_title(), "Tasks", "the page's own title wins");
     }
 
     #[test]

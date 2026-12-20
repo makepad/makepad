@@ -14,6 +14,15 @@ use crate::sizing_l4::{stretch_min_max, stretch_size};
 use crate::writing_flex_pos::{widths_with_height, VerticalItem};
 use makepad_web_css::{AlignItems, BoxStyle, ContainerType, LengthOrAuto, Overflow, TableLayout};
 
+/// The item's min-content and max-content widths, at a definite cross size when it has one.
+fn content_widths(ctx: &mut Ctx, child: &BoxNode<'_>, cross: Option<f32>) -> (f32, f32) {
+    let (min, max) = match cross {
+        Some(cross) => widths_with_height(ctx, child, cross),
+        None => intrinsic_content_widths(ctx, child),
+    };
+    (min, crate::table::bounded_content_width(max))
+}
+
 /// The border-box intrinsic height of `child` laid out with the given width
 /// and main size treated as `auto`. Cached per set of constraints on the child
 /// (see [`crate::measure_cache`]); the container skips placing its own items.
@@ -47,15 +56,15 @@ pub(super) fn make_item<'a>(
     let (m_main, m_cross) =
         if main_x { (e.margin.horizontal(), e.margin.vertical()) } else { (e.margin.vertical(), e.margin.horizontal()) };
     let (size, min_prop, max_prop) = if main_x {
-        (&cs.width, &cs.min_width, &cs.max_width)
+        (&cs.width, &cs.limits.min_width, &cs.limits.max_width)
     } else {
-        (&cs.height, &cs.min_height, &cs.max_height)
+        (&cs.height, &cs.limits.min_height, &cs.limits.max_height)
     };
     // Percentages on the main axis resolve against the container's definite main size only
     // (Flexbox §9.2 step 3); an unresolved percentage basis falls back to content.
     let main_base = space.percent_bases(main_x).0;
     // Legacy `-webkit-box` ignores CSS Align `align-self` and overflow keywords (safe/unsafe).
-    let (align, self_align) = if container_bs.legacy_box {
+    let (align, self_align) = if container_bs.misc.legacy_box {
         let mut a = crate::align_util::align_items(container_bs);
         a.safe = false;
         (container_bs.align_items, a)
@@ -66,9 +75,9 @@ pub(super) fn make_item<'a>(
     // A cross percentage resolves only against a definite cross size (Flexbox §9.8).
     let cross_base = space.percent_bases(main_x).1;
     let (cross, min_cross, max_cross) = if main_x {
-        (&cs.height, &cs.min_height, &cs.max_height)
+        (&cs.height, &cs.limits.min_height, &cs.limits.max_height)
     } else {
-        (&cs.width, &cs.min_width, &cs.max_width)
+        (&cs.width, &cs.limits.min_width, &cs.limits.max_width)
     };
     let natural = match &child.kind {
         BoxKind::Replaced(r) => Some(natural_size(ctx, child, r)),
@@ -78,7 +87,7 @@ pub(super) fn make_item<'a>(
         BoxKind::Replaced(r) => natural.and_then(|s| natural_ratio(r, s)),
         _ => None,
     };
-    let ratio = crate::sizing::effective_ratio(&cs.aspect_ratio, natural_ratio);
+    let ratio = crate::sizing::effective_ratio(&cs.limits.aspect_ratio, natural_ratio);
     let calculated = crate::sizing_l4::definite_calc_sizes(cs, [space.percent_width, definite_h],
         [e.pb_width(), e.pb_height()], [None; 2], ratio);
     let cross_stretch = calculated[usize::from(main_x)].or_else(|| stretch_size(cross, cross_base, m_cross, pb_cross));
@@ -93,13 +102,13 @@ pub(super) fn make_item<'a>(
     let vertical = VerticalItem::measure(ctx, child, &e, definite_h, measure_cross.filter(|_| main_x).or(definite_h).unwrap_or(ctx.viewport.height), stretch_cross.filter(|_| main_x));
     let clamp_cross = |ctx: &mut Ctx, v: f32| {
         let (lo, hi) = if main_x {
-            stretch_min_max(min_cross, max_cross, cross_base, m_cross, pb_cross, cs.box_sizing)
+            stretch_min_max(min_cross, max_cross, cross_base, m_cross, pb_cross, cs.limits.box_sizing)
         } else {
             let mut intr = || intrinsic_content_widths(ctx, child);
             let avail_c = (content_w - m_cross - pb_cross).max(0.0);
             (
-                resolve_width_value(min_cross, cross_base, avail_c, pb_cross, m_cross, cs.box_sizing, &mut intr).unwrap_or(0.0),
-                resolve_width_value(max_cross, cross_base, avail_c, pb_cross, m_cross, cs.box_sizing, &mut intr).unwrap_or(f32::INFINITY),
+                resolve_width_value(min_cross, cross_base, avail_c, pb_cross, m_cross, cs.limits.box_sizing, &mut intr).unwrap_or(0.0),
+                resolve_width_value(max_cross, cross_base, avail_c, pb_cross, m_cross, cs.limits.box_sizing, &mut intr).unwrap_or(f32::INFINITY),
             )
         };
         clamp(v, lo, hi)
@@ -115,7 +124,7 @@ pub(super) fn make_item<'a>(
     };
 
     // A ratio turns a definite cross size into the main size (CSS Sizing 4 §5.1).
-    let cross_value = cross_stretch.or_else(|| content_size(cross, cross_base, pb_cross, cs.box_sizing));
+    let cross_value = cross_stretch.or_else(|| content_size(cross, cross_base, pb_cross, cs.limits.box_sizing));
     let definite_cross = cross_value.or(stretch_cross);
     let clamped_definite_cross = definite_cross.map(|c| clamp_cross(ctx, c));
     // Intrinsic keywords resolve along the item's inline axis. Vertical text
@@ -126,19 +135,16 @@ pub(super) fn make_item<'a>(
         if let Some(v) = stretch_size(prop, main_base, m_main, pb_main) { return Some(v); }
         if let Some(v) = vertical {
             let metrics = if main_x { (v.block, v.block) } else { (v.min_inline, v.max_inline) };
-            resolve_width_value(prop, main_base, avail, pb_main, m_main, cs.box_sizing, &mut || metrics)
+            resolve_width_value(prop, main_base, avail, pb_main, m_main, cs.limits.box_sizing, &mut || metrics)
         } else if main_x {
-            let mut intrinsic = || match clamped_definite_cross {
-                Some(dc) => widths_with_height(ctx, child, dc),
-                None => intrinsic_content_widths(ctx, child),
-            };
-            resolve_width_value(prop, main_base, avail, pb_main, m_main, cs.box_sizing, &mut intrinsic)
+            let mut intrinsic = || content_widths(ctx, child, clamped_definite_cross);
+            resolve_width_value(prop, main_base, avail, pb_main, m_main, cs.limits.box_sizing, &mut intrinsic)
         } else {
-            content_size(prop, main_base, pb_main, cs.box_sizing)
+            content_size(prop, main_base, pb_main, cs.limits.box_sizing)
         }
     };
     // `flex-basis: content` (and `auto` over an auto size) takes the content size.
-    let basis = if matches!(cs.flex_basis, LengthOrAuto::Auto) { size } else { &cs.flex_basis };
+    let basis = if matches!(cs.limits.flex_basis, LengthOrAuto::Auto) { size } else { &cs.limits.flex_basis };
     // CSS Tables 3 §3.1: for a column-axis table flex item, `height`/`flex-basis`
     // sizes the table grid box, so the flex item (wrapper box) adds captions.
     let table_cap_h = if !main_x && matches!(child.kind, BoxKind::Table) {
@@ -146,7 +152,7 @@ pub(super) fn make_item<'a>(
             WidthMode::Forced(w) => (w - pb_cross).max(0.0),
             _ => clamped_definite_cross.unwrap_or(content_w),
         };
-        crate::table::captions_height(ctx, child, cap_w, main_base)
+        crate::table::captions_height(ctx, child, cap_w)
     } else {
         0.0
     };
@@ -163,15 +169,11 @@ pub(super) fn make_item<'a>(
             if let Some(size) = sizes[usize::from(!main_x)] { return size; }
         }
         if let BoxKind::Replaced(r) = &child.kind {
-            replaced_flex_main(ctx, child, r, main_x, pb_main, pb_cross, m_cross, cross_base, definite_cross)
+            replaced_flex_main(ctx, child, r, main_x, pb_main, pb_cross, m_cross, cross_base, definite_cross, content_w)
         } else if let Some(v) = vertical {
             if main_x { v.block } else { v.max_inline }
         } else if main_x {
-            if let Some(c) = clamped_definite_cross {
-                widths_with_height(ctx, child, c).1
-            } else {
-                intrinsic_content_widths(ctx, child).1
-            }
+            content_widths(ctx, child, clamped_definite_cross).1
         } else {
             (measure_height(ctx, child, width_mode, content_w, definite_h, ignore_ratio) - pb_main).max(0.0)
         }
@@ -209,7 +211,7 @@ pub(super) fn make_item<'a>(
         let own_basis = main_value(ctx, size).or(from_ratio).unwrap_or_else(|| content_main(ctx, false));
         calc(ctx, main_id, own_basis)
     });
-    if matches!(cs.flex_basis, LengthOrAuto::Auto) {
+    if matches!(cs.limits.flex_basis, LengthOrAuto::Auto) {
         base = main_calc.unwrap_or(base);
     }
     base = calc(ctx, P::FlexBasis, base).unwrap_or(base);
@@ -217,13 +219,13 @@ pub(super) fn make_item<'a>(
     let mut transferred_max = f32::INFINITY;
     if let Some(r) = ratio {
         let (min_c, max_c) = if main_x {
-            stretch_min_max(min_cross, max_cross, cross_base, m_cross, pb_cross, cs.box_sizing)
+            stretch_min_max(min_cross, max_cross, cross_base, m_cross, pb_cross, cs.limits.box_sizing)
         } else {
             let mut intr = || intrinsic_content_widths(ctx, child);
             let avail_c = (content_w - m_cross - pb_cross).max(0.0);
             (
-                resolve_width_value(min_cross, cross_base, avail_c, pb_cross, m_cross, cs.box_sizing, &mut intr).unwrap_or(0.0),
-                resolve_width_value(max_cross, cross_base, avail_c, pb_cross, m_cross, cs.box_sizing, &mut intr).unwrap_or(f32::INFINITY),
+                resolve_width_value(min_cross, cross_base, avail_c, pb_cross, m_cross, cs.limits.box_sizing, &mut intr).unwrap_or(0.0),
+                resolve_width_value(max_cross, cross_base, avail_c, pb_cross, m_cross, cs.limits.box_sizing, &mut intr).unwrap_or(f32::INFINITY),
             )
         };
         let rbox = crate::sizing::ratio_box(cs);
@@ -266,10 +268,10 @@ pub(super) fn make_item<'a>(
                 && size.has_percent()
                 && crate::sizing::compressible_control(r);
             if compressible_pct {
-                let zero_pct = content_size(size, Some(0.0), pb_main, cs.box_sizing).unwrap_or(0.0);
+                let zero_pct = content_size(size, Some(0.0), pb_main, cs.limits.box_sizing).unwrap_or(0.0);
                 min = zero_pct.min(max).min(transferred_max);
             } else {
-                let content_min = replaced_flex_main(ctx, child, r, main_x, pb_main, pb_cross, m_cross, cross_base, definite_cross);
+                let content_min = replaced_flex_main(ctx, child, r, main_x, pb_main, pb_cross, m_cross, cross_base, definite_cross, content_w);
                 min = content_min
                     .min(main_calc.or_else(|| main_value(ctx, size)).map(|v| v + table_cap_h).unwrap_or(f32::INFINITY))
                     .min(from_ratio.unwrap_or(f32::INFINITY))
@@ -298,9 +300,9 @@ pub(super) fn make_item<'a>(
                 .min(transferred_max);
         }
     }
-    if matches!(child.kind, BoxKind::Table) && cs.container_type == ContainerType::Normal {
+    if matches!(child.kind, BoxKind::Table) && cs.fx.container_type == ContainerType::Normal {
         if main_x {
-            if !(cs.table_layout == TableLayout::Fixed && main_value(ctx, size).is_some()) {
+            if !(cs.misc.table_layout == TableLayout::Fixed && main_value(ctx, size).is_some()) {
                 min = min.max(intrinsic_content_widths(ctx, child).0);
             }
         } else {
@@ -318,8 +320,9 @@ pub(super) fn make_item<'a>(
         base,
         min,
         max,
-        definite_basis: specified.is_some() || main_calc.is_some() && matches!(cs.flex_basis, LengthOrAuto::Auto),
+        definite_basis: specified.is_some() || main_calc.is_some() && matches!(cs.limits.flex_basis, LengthOrAuto::Auto),
         target: 0.0,
+        growing_line: false,
         frozen: false,
         violation: 0.0,
         self_align,

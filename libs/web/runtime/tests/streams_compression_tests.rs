@@ -15,10 +15,15 @@ fn eval(page: &mut PageSession, source: &str) -> String {
         }).expect("EvalResult")
 }
 
-fn run(body: &str) {
+fn page() -> PageSession {
     let mut page = PageSession::with_transport(Size::new(320., 200.), RuntimeConfig::default(), MockTransport::default());
     page.handle_command(PageCommand::LoadHtml { base_url: "https://example.test/".into(),
         html: "<!doctype html><body></body>".into() }, &mut FixedTextMeasurer);
+    page
+}
+
+fn run(body: &str) {
+    let mut page = page();
     let common = r#"
         const check = (v, msg) => { if (!v) throw Error(msg); };
         const source = chunks => new ReadableStream({ start(c) { for (const v of chunks) c.enqueue(v); c.close(); } });
@@ -107,7 +112,7 @@ fn compression_and_decompression_roundtrip_all_three_formats() {
             const readError = rejects(new Response(ds.readable).text(), 'reader rejects corruption');
             const writer = ds.writable.getWriter();
             const closed = rejects(writer.closed, 'writer.closed rejects corruption');
-            await writer.write(new Uint8Array([255, 255, 255]));
+            await rejects(writer.write(new Uint8Array([255, 255, 255])), 'writer.write rejects malformed header');
             await rejects(writer.close(), 'writer.close rejects corruption');
             await Promise.all([closed, readError]);
         }
@@ -115,6 +120,81 @@ fn compression_and_decompression_roundtrip_all_three_formats() {
             let error;
             try { new C('br'); } catch (e) { error = e; }
             check(error instanceof TypeError, 'invalid format');
+        }
+    "#);
+}
+
+#[test]
+fn decompression_emits_before_close_and_obeys_reader_demand() {
+    run(r#"
+        for (const format of ['gzip', 'deflate', 'deflate-raw']) {
+            const input = new Uint8Array(180003).fill(81);
+            const packed = new Uint8Array(await new Response(
+                source([input]).pipeThrough(new CompressionStream(format))).arrayBuffer());
+            const ds = new DecompressionStream(format);
+            const writer = ds.writable.getWriter(), reader = ds.readable.getReader();
+            let finished = false;
+            const writing = writer.write(packed).then(() => { finished = true; });
+            const first = await reader.read();
+            check(!first.done && first.value.length > 0 && first.value.length <= 32768, 'bounded first read');
+            await Promise.resolve();
+            check(!finished, 'one write must wait for more reads');
+            packed.fill(0);
+            let count = first.value.length;
+            const close = writer.close();
+            for (;;) {
+                const { done, value } = await reader.read();
+                if (done) break;
+                check(value.length > 0 && value.length <= 32768, 'bounded output');
+                check(value[0] === 81 && value[value.length - 1] === 81, 'write snapshot');
+                count += value.length;
+            }
+            await Promise.all([writing, close]);
+            check(finished && count === input.length, 'all output bytes');
+        }
+    "#);
+}
+
+#[test]
+fn corrupt_trailer_errors_after_live_one_byte_writes() {
+    run(r#"
+        for (const format of ['gzip', 'deflate']) {
+            const input = new Uint8Array(8193).fill(101);
+            const packed = new Uint8Array(await new Response(
+                source([input]).pipeThrough(new CompressionStream(format))).arrayBuffer());
+            const ds = new DecompressionStream(format);
+            const writer = ds.writable.getWriter(), reader = ds.readable.getReader();
+            let count = 0;
+            const reading = rejects((async () => {
+                for (;;) {
+                    const { done, value } = await reader.read();
+                    if (done) return;
+                    count += value.length;
+                }
+            })(), 'corrupt trailer reaches reader');
+            for (let i = 0; i < packed.length - 1; i++) await writer.write(packed.subarray(i, i + 1));
+            check(count === input.length, 'all data before end of trailer');
+            const bad = new Uint8Array([packed[packed.length - 1] ^ 1]);
+            await rejects(writer.write(bad), 'corrupt trailer reaches writer');
+            await reading;
+        }
+    "#);
+}
+
+#[test]
+fn codec_cancellation_unblocks_a_partial_write() {
+    run(r#"
+        const packed = await new Response(source([new Uint8Array(100003)])
+            .pipeThrough(new CompressionStream('gzip'))).arrayBuffer();
+        for (const abort of [true, false]) {
+            const ds = new DecompressionStream('gzip');
+            const writer = ds.writable.getWriter(), reader = ds.readable.getReader();
+            const reason = { abort };
+            const writing = writer.write(packed).catch(e => e);
+            check((await reader.read()).value.length > 0, 'work before cancellation');
+            if (abort) await writer.abort(reason);
+            else await reader.cancel(reason);
+            check(await writing === reason, 'partial write rejects with cancellation reason');
         }
     "#);
 }
@@ -197,5 +277,236 @@ fn readable_stream_byob_reader_and_pipe_to() {
         aborter.abort('stop');
         check(await stopped.catch(e => e) === 'stop' && cancelled === 'stop' && aborted === 'stop', 'signal shutdown');
         check(!idle.locked && !dest.locked, 'abort releases locks');
+    "#);
+}
+
+#[test]
+fn tee_delivers_live_chunks_before_close_and_preserves_binary_views() {
+    run(r#"
+        let producer;
+        const input = new ReadableStream({type:'bytes', start(c){ producer = c; }});
+        const [left, right] = input.tee();
+        check(input.locked, 'tee owns the producer');
+        const reader = left.getReader({mode:'byob'});
+        const first = reader.read(new Uint8Array(4));
+        producer.enqueue(new Uint8Array([99, 2, 3, 99]).subarray(1,3));
+        const chunk = await first;
+        check(!chunk.done && String(chunk.value) === '2,3', 'first bytes before EOF');
+        chunk.value[0] = 9;
+        producer.enqueue(new Uint8Array([4]));
+        producer.close();
+        check(String((await reader.read(new Uint8Array(3))).value) === '4', 'second chunk');
+        check((await reader.read(new Uint8Array(1))).done, 'left EOF');
+        check(String(new Uint8Array(await new Response(right).arrayBuffer())) === '2,3,4', 'independent bytes');
+        const marker = {};
+        const [a,b] = source([marker, 7]).tee();
+        const [aa,bb] = await Promise.all([all(a), all(b)]);
+        check(aa[0] === marker && bb[0] === marker && aa[1] === 7 && bb[1] === 7, 'default streams share values');
+    "#);
+}
+
+#[test]
+fn cloned_streaming_bodies_keep_queued_and_future_bytes() {
+    run(r#"
+        for (const upload of [false,true]) {
+            let count = 0;
+            const source = new ReadableStream({async pull(c) {
+                await Promise.resolve();
+                c.enqueue(new Uint8Array([65 + count++]));
+                if (count === 3) c.close();
+            }});
+            const first = upload ? new Request('/segment', {method:'POST', body:source, duplex:'half'}) : new Response(source);
+            const second = first.clone();
+            check(first.body !== second.body && source.locked, 'clone splits a live body');
+            const left = first.text();
+            check(await second.text() === 'ABC' && await left === 'ABC' && count === 3, 'one producer, both consumers');
+        }
+    "#);
+}
+
+#[test]
+fn tee_propagates_failures_and_waits_for_both_cancellations() {
+    run(r#"
+        let reason;
+        const input = new ReadableStream({cancel(v){reason = v;}});
+        const [left,right] = input.tee();
+        let done = false;
+        const waiting = right.cancel('right').then(() => { done = true; });
+        await Promise.resolve();
+        check(!done && reason === undefined, 'first branch waits');
+        await left.cancel('left');
+        await waiting;
+        check(String(reason) === 'left,right', 'reasons keep branch order');
+        let producer;
+        const [a,b] = new ReadableStream({start(c){producer = c;}}).tee();
+        const reading = a.getReader().read().catch(e => e);
+        producer.error('broken');
+        check(await reading === 'broken' && await b.getReader().read().catch(e => e) === 'broken', 'error reaches both');
+        const [c,d] = source(['first','next']).tee();
+        const canceled = c.cancel();
+        check(String(await all(d)) === 'first,next', 'other branch continues');
+        await canceled;
+    "#);
+}
+
+#[test]
+fn tee_keeps_live_branches_and_cancel_reasons_across_collection() {
+    let mut page = page();
+    page.set_stress_gc(true);
+    eval(&mut page, r#"
+        var result = 'pending', next, waiting, copy, producer;
+        (() => {
+            const stream = new ReadableStream({async cancel([a,b]) {
+                await Promise.resolve();
+                result = a.data.join() + '|' + b.data.join();
+            }});
+            const [a,b] = stream.tee();
+            next = b;
+            waiting = a.cancel({data:new Uint8Array([0,5])});
+            const original = new Response(new ReadableStream({start(c) { producer = c; }}));
+            copy = original.clone();
+        })();
+    "#);
+    page.collect_garbage();
+    eval(&mut page, r#"
+        Promise.all([waiting,next.cancel({data:new Uint8Array([255,2])}),copy.text()])
+            .then(([, , text]) => { result += '|' + text; });
+        producer.enqueue(new Uint8Array([65]));
+        producer.close();
+    "#);
+    page.advance_time(Duration::ZERO, true, &mut FixedTextMeasurer);
+    assert_eq!(eval(&mut page, "result"), "0,5|255,2|A");
+}
+
+#[test]
+fn streams_abort_and_fetch_conformance() {
+    run(r#"
+        const source3 = () => source([1, 2, 3]);
+        check(await source3().cancel('x') === undefined, 'stream cancel');
+        check(await source3().getReader().cancel('x') === undefined, 'reader cancel');
+
+        const seen = [];
+        for await (const v of source3()) seen.push(v);
+        check(seen.join() === '1,2,3', 'for await ' + seen);
+        check(ReadableStream.prototype[Symbol.asyncIterator] === ReadableStream.prototype.values, 'values');
+        const early = source3();
+        for await (const v of early) break;
+        check(!early.locked, 'break releases the lock');
+        const from = [];
+        for await (const v of ReadableStream.from([Promise.resolve('a'), 'b'])) from.push(v);
+        check(from.join() === 'a,b', 'from ' + from);
+
+        const count = new CountQueuingStrategy({ highWaterMark: 4 });
+        const bytes = new ByteLengthQueuingStrategy({ highWaterMark: 16 });
+        check(count.highWaterMark === 4 && count.size('abc') === 1, 'count');
+        check(bytes.highWaterMark === 16 && bytes.size(new Uint8Array(3)) === 3, 'bytes');
+        check(count instanceof CountQueuingStrategy, 'instance');
+
+        const got = [];
+        await source3().pipeTo(new WritableStream({ write(c) { got.push(c); } }, { highWaterMark: 1 }));
+        check(got.join() === '1,2,3', 'hwm 1 ' + got);
+        const stalled = [];
+        source3().pipeTo(new WritableStream({ write(c) { stalled.push(c); } }, { highWaterMark: 0 }));
+        await Promise.resolve();
+        check(stalled.length === 0, 'hwm 0 backpressure ' + stalled);
+
+        const signal = new AbortController();
+        const order = [];
+        signal.signal.addEventListener('abort', () => order.push('first'));
+        signal.signal.onabort = () => order.push('onabort');
+        signal.signal.addEventListener('abort', { handleEvent(e) { order.push('object ' + e.type); } });
+        const gone = new AbortController();
+        signal.signal.addEventListener('abort', () => order.push('removed'), { signal: gone.signal });
+        gone.abort();
+        signal.signal.dispatchEvent(new Event('abort'));
+        check(order.join() === 'first,onabort,object abort', 'order ' + order);
+        order.length = 0;
+        signal.abort();
+        check(order.join() === 'first,onabort,object abort', 'abort ' + order);
+
+        for (const f of [Headers, Response, AbortController]) {
+            let name;
+            try { f(); } catch (e) { name = e.name; }
+            check(name === 'TypeError', f.name + ' without new');
+        }
+    "#);
+}
+
+#[test]
+fn a_cancelled_fetch_rejects_with_an_abort_error() {
+    let mut p = page();
+    eval(&mut p, "globalThis.names = new Set(); \
+        const c = new AbortController(); \
+        for (let i = 0; i < 160; i++) fetch('/x', { signal: c.signal }).catch(e => names.add((e instanceof DOMException) + ':' + e.name)); \
+        c.abort();");
+    p.advance_time(Duration::ZERO, true, &mut FixedTextMeasurer);
+    assert_eq!(eval(&mut p, "names.has('true:AbortError')"), "true");
+}
+
+#[test]
+fn iterators_queue_totals_and_pipe_writes_follow_the_standard() {
+    run(r#"
+        const it = new ReadableStream().values();
+        const proto = Object.getPrototypeOf(it);
+        const asyncProto = Object.getPrototypeOf(Object.getPrototypeOf(async function* () {}).prototype);
+        check(Object.getPrototypeOf(proto) === asyncProto, 'iterator prototype');
+        check(Object.keys(proto).sort().join() === 'next,return', 'iterator methods');
+        let threw = false;
+        try { ReadableStream.from('text'); } catch (e) { threw = e instanceof TypeError; }
+        check(threw, 'from() needs an object');
+
+        let c;
+        new ReadableStream({ start(x) { c = x; } });
+        c.enqueue(1);
+        const writes = [];
+        let control;
+        const input = new ReadableStream({ start(x) { control = x; } });
+        const done = input.pipeTo(new WritableStream({ write(v) { writes.push(v); } }));
+        for (let i = 0; i < 10; i++) await Promise.resolve();
+        control.enqueue('a');
+        check(writes.length === 0, 'enqueue must not call write');
+        control.close();
+        await done;
+        check(writes.join() === 'a', 'piped');
+    "#);
+}
+
+#[test]
+fn releasing_a_lock_rejects_pending_promises_and_replaces_settled_ones() {
+    run(r#"
+        const stream = new ReadableStream({type: 'bytes'});
+        for (const options of [undefined, {mode: 'byob'}]) {
+            const reader = stream.getReader(options);
+            const first = reader.closed;
+            const read = reader.read(new Uint8Array(1));
+            reader.releaseLock();
+            check(!stream.locked && reader.closed === first, 'pending reader.closed');
+            await rejects(first, 'released reader');
+            await rejects(read, 'queued read');
+        }
+        const reader = source([]).getReader();
+        const done = reader.closed;
+        reader.releaseLock();
+        check(reader.closed !== done, 'settled reader.closed');
+        await done;
+        await rejects(reader.closed, 'released after close');
+
+        const sink = new WritableStream();
+        const writer = sink.getWriter();
+        const ready = writer.ready, closed = writer.closed;
+        writer.releaseLock();
+        check(!sink.locked && writer.closed === closed, 'pending writer.closed');
+        check(writer.ready !== ready, 'settled writer.ready');
+        await ready;
+        await rejects(writer.ready, 'released writer.ready');
+        await rejects(closed, 'released writer.closed');
+
+        const next = sink.getWriter();
+        const finished = next.closed;
+        await next.close();
+        next.releaseLock();
+        check(next.closed !== finished, 'settled writer.closed');
+        await finished;
+        await rejects(next.closed, 'writer released after close');
     "#);
 }

@@ -137,6 +137,69 @@ fn semantic_roles_and_aria_precedence() {
 }
 
 #[test]
+fn delegated_listeners_preserve_article_text_and_controls() {
+    let mut s = make_session();
+    load_html(&mut s, r#"<!doctype html><body>
+        <div id="root"><main><section onclick="window.sectionClicked = true">
+            <h1>Morning briefing</h1><p>First paragraph</p>
+            <p><span id="watch">Second paragraph</span></p>
+            <button>Continue</button><button>Save draft</button>
+        </section></main></div>
+        <script>
+            window.clicks = 0;
+            const root = document.getElementById('root');
+            root.addEventListener('click', () => window.clicks++);
+            root.addEventListener('scroll', () => {});
+            document.getElementById('watch').addEventListener('mousemove', () => {});
+        </script>"#);
+    let snap = s.a11y_snapshot(&WebA11yFilter::default(), &mut FixedTextMeasurer);
+    find_node(&snap, WebA11yRole::Heading, "Morning briefing");
+    find_node(&snap, WebA11yRole::StaticText, "First paragraph");
+    find_node(&snap, WebA11yRole::StaticText, "Second paragraph");
+    let next = find_node(&snap, WebA11yRole::Button, "Continue").ref_id.unwrap();
+    find_node(&snap, WebA11yRole::Button, "Save draft").ref_id.unwrap();
+    assert_eq!(snap.nodes.iter().filter(|n| n.states.contains(WebA11yStates::CLICKABLE)).count(), 2);
+    assert_eq!(snap.nodes.iter().filter(|n| n.ref_id.is_some()).count(), 2);
+    let compact = format_snapshot_compact(&snap);
+    for text in ["Morning briefing", "First paragraph", "Second paragraph", "Continue", "Save draft"] {
+        assert_eq!(compact.matches(text).count(), 1, "{compact}");
+    }
+    let action = AiBrowserAction::Click { target: AiLocator::Ref { ref_id: next, snapshot_id: None }, button: 0 };
+    s.a11y_execute(&action, &mut FixedTextMeasurer).0.unwrap();
+    assert_eq!(eval_js(&mut s, "String(window.clicks)"), "1");
+}
+
+#[test]
+fn css_hidden_text_and_unicode_spoofers_are_filtered_at_extraction() {
+    let mut s = make_session();
+    let marks = "\u{00ad}\u{2060}\u{2065}\u{fe00}\u{fe0f}\u{e0000}\u{e007f}\u{e0100}\u{e01ef}";
+    load_html(&mut s, &format!(r#"<!doctype html><style>
+        .vanish {{ opacity:0 }} .empty {{ font-size:0 }} .clear {{ color:transparent }}
+        .clipped {{ clip-path:inset(100%) }} .flat {{ transform:scale(0) }}
+        </style><body>
+        <p>Read{marks}able</p>
+        <div class="vanish"><span id="silent">trap-opacity</span></div>
+        <h1>News<span class="empty">trap-size</span></h1>
+        <div class="clear">trap-alpha<span style="color:black">Visible child</span></div>
+        <button aria-labelledby="silent" aria-describedby="silent">Pay<span class="clipped">trap-clip</span></button>
+        <div contenteditable>Draft<span class="flat">trap-scale</span></div>
+        <section class="clipped"><p>trap-subtree</p></section>"#));
+    let snap = s.a11y_snapshot(&WebA11yFilter::default(), &mut FixedTextMeasurer);
+    find_node(&snap, WebA11yRole::StaticText, "Readable");
+    find_node(&snap, WebA11yRole::StaticText, "Visible child");
+    find_node(&snap, WebA11yRole::Heading, "News");
+    let button = find_node(&snap, WebA11yRole::Button, "Pay");
+    assert!(button.ref_id.is_some() && button.description.is_empty());
+    assert!(snap.nodes.iter().any(|n| n.value == "Draft"));
+    for wire in [format_snapshot_compact(&snap), format_snapshot_json(&snap)] {
+        assert!(wire.contains("Readable") && wire.contains("Draft"), "{wire}");
+        assert!(!wire.contains("trap-") && !wire.contains(|c: char| marks.contains(c)), "{wire}");
+    }
+    let scoped = WebA11yFilter { root: Some(AiLocator::Css { selector: "#silent".into(), nth: 0 }), ..Default::default() };
+    assert!(s.a11y_snapshot(&scoped, &mut FixedTextMeasurer).nodes.is_empty());
+}
+
+#[test]
 fn accname_precedence_and_cycles() {
     let mut s = make_session();
     load_html(
@@ -213,12 +276,13 @@ fn visibility_scroll_clip_and_occlusion() {
     assert!(!snap.nodes.iter().any(|n| n.name == "InertBtn"));
     find_node(&snap, WebA11yRole::Button, "VisVisibleChild");
 
-    // Overflow-clipped button is OFFSCREEN with zero clipped bounds.
-    let clipped_btn = find_node(&snap, WebA11yRole::Button, "ClippedBtn");
-    assert!(clipped_btn.states.contains(WebA11yStates::OFFSCREEN));
-    assert_eq!(clipped_btn.clipped_bounds, Rect::ZERO);
+    // An overflow-clipped button is OFFSCREEN with zero clipped bounds. Nobody can read its label.
+    let nameless: Vec<_> = snap.nodes.iter().filter(|n| n.role == WebA11yRole::Button && n.name.is_empty()).collect();
+    assert!(!snap.nodes.iter().any(|n| n.name == "ClippedBtn") && nameless.len() == 1, "{nameless:?}");
+    assert!(nameless[0].states.contains(WebA11yStates::OFFSCREEN));
+    assert_eq!(nameless[0].clipped_bounds, Rect::ZERO);
 
-    // Covered button has OCCLUDED state and refuses Click with ElementOccluded.
+    // The button under a half transparent cover can be read. It is OCCLUDED and refuses Click.
     let covered = find_node(&snap, WebA11yRole::Button, "CoveredBtn");
     assert!(covered.states.contains(WebA11yStates::OCCLUDED), "covered states: {:?}", covered.states.short_tokens());
     let cov_ref = covered.ref_id.unwrap();
@@ -297,6 +361,49 @@ fn stale_ref_rejected_after_dom_mutation_and_navigation() {
     assert!(diff.full_reset);
     let full = diff.full_snapshot.expect("full_snapshot populated on full_reset");
     assert_eq!(find_node(&full, WebA11yRole::Button, "NextPageBtn").ref_id, Some(WebA11yRef(1)));
+}
+
+#[test]
+fn batch_refuses_a_repurposed_button_even_with_the_same_node_and_role() {
+    let mut s = make_session();
+    load_html(&mut s, r#"<!doctype html><body>
+        <button id="first">Update</button><button id="second">Preview</button>
+        <script>
+            window.used = 0;
+            const second = document.getElementById('second');
+            second.addEventListener('click', () => window.used++);
+            document.getElementById('first').addEventListener('click', () => second.textContent = 'Delete');
+        </script>"#);
+    let snap = s.a11y_snapshot(&WebA11yFilter::default(), &mut FixedTextMeasurer);
+    let click = |name| AiBrowserAction::Click {
+        target: AiLocator::Ref {
+            ref_id: find_node(&snap, WebA11yRole::Button, name).ref_id.unwrap(), snapshot_id: Some(snap.snapshot_id),
+        },
+        button: 0,
+    };
+    let actions = [click("Update"), click("Preview")];
+    let (batch, _) = s.a11y_execute_batch(&actions, true, true, false, &mut FixedTextMeasurer);
+    let first = batch.results[0].outcome.as_ref().unwrap();
+    assert_ne!(first.dom_generation_before, first.dom_generation_after);
+    assert_eq!(batch.completed, 1);
+    assert!(matches!(batch.results[1].outcome, Err(AiActionError::StaleElementRef {
+        snapshot_generation, current_generation, ..
+    }) if snapshot_generation == snap.dom_generation && current_generation == first.dom_generation_after));
+    assert_eq!(eval_js(&mut s, "document.getElementById('second').textContent + ':' + window.used"), "Delete:0");
+    let stale = WebA11yFilter {
+        root: Some(AiLocator::Ref {
+            ref_id: find_node(&snap, WebA11yRole::Button, "Preview").ref_id.unwrap(),
+            snapshot_id: Some(snap.snapshot_id),
+        }),
+        ..Default::default()
+    };
+    assert!(s.a11y_snapshot(&stale, &mut FixedTextMeasurer).nodes.is_empty());
+    let fresh = s.a11y_snapshot(&WebA11yFilter::default(), &mut FixedTextMeasurer);
+    let changed = find_node(&fresh, WebA11yRole::Button, "Delete");
+    assert_eq!(changed.ref_id, find_node(&snap, WebA11yRole::Button, "Preview").ref_id);
+    let target = AiLocator::Ref { ref_id: changed.ref_id.unwrap(), snapshot_id: Some(fresh.snapshot_id) };
+    s.a11y_execute(&AiBrowserAction::Click { target, button: 0 }, &mut FixedTextMeasurer).0.unwrap();
+    assert_eq!(eval_js(&mut s, "String(window.used)"), "1");
 }
 
 #[test]
@@ -412,16 +519,21 @@ fn form_batch_fill_select_check_and_submit() {
     assert!(go_node.states.contains(WebA11yStates::DISABLED));
     let go_ref = go_node.ref_id.unwrap();
 
+    // Each field edit mutates the DOM. Resolve the next control against that live tree.
+    let field = |id: &str| AiLocator::Css { selector: format!("#{id}"), nth: 0 };
     let actions = vec![
         AiBrowserAction::ClearAndFill { target: AiLocator::Ref { ref_id: em_ref, snapshot_id: None }, text: "user@example.com".into(), submit: false },
-        AiBrowserAction::ClearAndFill { target: AiLocator::Ref { ref_id: pw_ref, snapshot_id: None }, text: "SampleVal99!".into(), submit: false },
-        AiBrowserAction::SelectOption { target: AiLocator::Ref { ref_id: co_ref, snapshot_id: None }, value: None, label: Some("United States".into()), index: None },
-        AiBrowserAction::SetChecked { target: AiLocator::Ref { ref_id: ex_ref, snapshot_id: None }, checked: true },
-        AiBrowserAction::SetChecked { target: AiLocator::Ref { ref_id: ex_ref, snapshot_id: None }, checked: true },
-        AiBrowserAction::Click { target: AiLocator::Ref { ref_id: go_ref, snapshot_id: None }, button: 0 },
+        AiBrowserAction::ClearAndFill { target: field("pw"), text: "SampleVal99!".into(), submit: false },
+        AiBrowserAction::SelectOption { target: field("co"), value: None, label: Some("United States".into()), index: None },
+        AiBrowserAction::SetChecked { target: field("ex"), checked: true },
+        AiBrowserAction::SetChecked { target: field("ex"), checked: true },
+        AiBrowserAction::Click { target: field("go"), button: 0 },
     ];
     let (batch, _) = s.a11y_execute_batch(&actions, true, true, false, &mut FixedTextMeasurer);
     assert_eq!(batch.completed, 6, "batch results: {:?}", batch.results);
+    for (item, expected) in batch.results.iter().zip([em_ref, pw_ref, co_ref, ex_ref, ex_ref, go_ref]) {
+        assert_eq!(item.outcome.as_ref().unwrap().target_ref, Some(expected));
+    }
     assert!(batch.navigated);
     // Password action summary must NEVER leak the plaintext password.
     let pw_res = batch.results[1].outcome.as_ref().unwrap();
@@ -442,6 +554,51 @@ fn form_batch_fill_select_check_and_submit() {
     assert!(post_body.contains("pin_field=SampleVal99%21"), "body: {post_body}");
     assert!(post_body.contains("country=US"), "body: {post_body}");
     assert!(post_body.contains("express=on"), "body: {post_body}");
+}
+
+#[test]
+fn native_password_protection_survives_aria_roles_and_focus_based_actions() {
+    for (role, expected) in [("textbox", WebA11yRole::TextBox), ("button", WebA11yRole::Button)] {
+        let mut s = make_session();
+        load_html(&mut s, &format!(r#"<!doctype html><body>
+            <input id="pw" type="PassWord" role="{role}" aria-label="Pass" value="InitialSecret">
+            <input aria-label="Public" value="Shown">
+            <script>document.getElementById('pw').addEventListener('keydown', e => window.lastKey = e.key)</script>"#));
+        let before = s.a11y_snapshot(&WebA11yFilter::default(), &mut FixedTextMeasurer);
+        let pw = find_node(&before, expected, "Pass");
+        assert!(pw.states.contains(WebA11yStates::PROTECTED));
+        assert_eq!(pw.value, "••••");
+        assert_eq!(find_node(&before, WebA11yRole::TextBox, "Public").value, "Shown");
+        let actions = [
+            AiBrowserAction::ClearAndFill {
+                target: AiLocator::Ref { ref_id: pw.ref_id.unwrap(), snapshot_id: Some(before.snapshot_id) },
+                text: "FilledSecret".into(), submit: false,
+            },
+            AiBrowserAction::TypeText { target: None, text: "TypedSecret".into(), submit: false },
+            AiBrowserAction::PressKey {
+                target: None, key: "Q".into(), code: None, shift: false, ctrl: false, alt: false, meta: false,
+            },
+        ];
+        let (batch, _) = s.a11y_execute_batch(&actions, true, true, true, &mut FixedTextMeasurer);
+        assert_eq!(batch.completed, 3, "{batch:?}");
+        for item in &batch.results {
+            let result = item.outcome.as_ref().unwrap();
+            assert_eq!(result.target_ref, pw.ref_id);
+            assert!(result.summary.contains("redacted") && !result.summary.contains('Q'), "{result:?}");
+        }
+        let actual = eval_js(&mut s, "document.getElementById('pw').value");
+        assert!(actual.contains("FilledSecret") && actual.contains("TypedSecret"), "{actual}");
+        assert_eq!(eval_js(&mut s, "window.lastKey"), "Q");
+        let after = s.a11y_snapshot(&WebA11yFilter::default(), &mut FixedTextMeasurer);
+        assert_eq!(find_node(&after, expected, "Pass").value, "••••");
+        let diff = batch.diff.as_ref().unwrap();
+        let wire = format!("{}{}{}{}{}{}{batch:?}", format_snapshot_compact(&before), format_snapshot_json(&before),
+            format_snapshot_compact(&after), format_snapshot_json(&after), format_diff_compact(diff), format_diff_json(diff));
+        assert!(wire.contains("Shown") && wire.contains("••••"));
+        for secret in ["InitialSecret", "FilledSecret", "TypedSecret"] {
+            assert!(!wire.contains(secret), "{wire}");
+        }
+    }
 }
 
 #[test]
@@ -562,7 +719,7 @@ fn shadow_dom_and_same_origin_iframe_traversal() {
         &mut s,
         r#"<!doctype html><html><body style="margin:20px">
             <div id="host"><button id="slotted">Slotted Action</button></div>
-            <iframe id="sub" width="300" height="120" srcdoc="<!doctype html><body style='margin:10px'><button id='ifbtn' onclick='window.parent.__ifClicks=(window.parent.__ifClicks||0)+1'>Frame Action</button></body>"></iframe>
+            <iframe id="sub" width="300" height="120" srcdoc="<!doctype html><body style='margin:10px'><button id='ifbtn' onclick='window.parent.__ifClicks=(window.parent.__ifClicks||0)+1'>Frame Action<span style='opacity:0'>hidden</span></button></body>"></iframe>
             <script>
                 window.__slottedClicks = 0;
                 window.__shadowClicks = 0;
@@ -592,11 +749,17 @@ fn shadow_dom_and_same_origin_iframe_traversal() {
     assert!(iframe_btn.bounds.x >= iframe_node.bounds.x);
     assert!(iframe_btn.bounds.y >= iframe_node.bounds.y);
 
+    let frame_action = AiLocator::Ref { ref_id: iframe_btn.ref_id.unwrap(), snapshot_id: Some(snap.snapshot_id) };
+    let scoped = WebA11yFilter { root: Some(frame_action.clone()), ..Default::default() };
+    let part = s.a11y_snapshot(&scoped, &mut FixedTextMeasurer);
+    assert_eq!(part.nodes.len(), 1);
+    assert_eq!(find_node(&part, WebA11yRole::Button, "Frame Action").bounds, iframe_btn.bounds);
+
     let (batch, _) = s.a11y_execute_batch(
         &[
-            AiBrowserAction::Click { target: AiLocator::Ref { ref_id: shadow_btn.ref_id.unwrap(), snapshot_id: None }, button: 0 },
-            AiBrowserAction::Click { target: AiLocator::Ref { ref_id: slotted_btn.ref_id.unwrap(), snapshot_id: None }, button: 0 },
-            AiBrowserAction::Click { target: AiLocator::Ref { ref_id: iframe_btn.ref_id.unwrap(), snapshot_id: None }, button: 0 },
+            AiBrowserAction::Click { target: AiLocator::Ref { ref_id: shadow_btn.ref_id.unwrap(), snapshot_id: Some(snap.snapshot_id) }, button: 0 },
+            AiBrowserAction::Click { target: AiLocator::Ref { ref_id: slotted_btn.ref_id.unwrap(), snapshot_id: Some(snap.snapshot_id) }, button: 0 },
+            AiBrowserAction::Click { target: frame_action, button: 0 },
         ],
         true,
         false,
@@ -694,11 +857,12 @@ fn deterministic_wait_settled_and_wait_for() {
 fn network_tail_strips_secrets() {
     let mut mock = MockTransport::default();
     let page_html = r#"<!doctype html><html><head>
-        <link rel="stylesheet" href="https://bob:csspass@site.test/app.css">
+        <link rel="stylesheet" href="https://alice:pw123@site.test/app.css">
     </head><body><script>
         fetch('https://site.test/api/secret', {
             headers: { 'Authorization': 'Bearer topsecret_req_token', 'Cookie': 'sid=req_cookie_secret' }
         });
+        fetch('https://site.test/api/write', { method: 'POST', body: 'private_payload' });
         fetch('https://site.test/api/missing');
     </script></body></html>"#;
     let mut page_resp = RawHttpResponse::new(200, page_html.as_bytes().to_vec());
@@ -710,7 +874,7 @@ fn network_tail_strips_secrets() {
 
     let mut css_resp = RawHttpResponse::new(200, b"body{color:black}".to_vec());
     css_resp.headers.push(("content-type".into(), "text/css".into()));
-    mock.insert("GET", &Url::parse("https://bob:csspass@site.test/app.css").unwrap(), css_resp);
+    mock.insert("GET", &Url::parse("https://alice:pw123@site.test/app.css").unwrap(), css_resp);
 
     let mut secret_resp = RawHttpResponse::new(200, br#"{"ok":true}"#.to_vec());
     secret_resp.headers = vec![
@@ -719,6 +883,8 @@ fn network_tail_strips_secrets() {
         ("authorization".into(), "Bearer leaked_resp_token".into()),
     ];
     mock.insert("GET", &Url::parse("https://site.test/api/secret").unwrap(), secret_resp);
+
+    mock.insert("POST", &Url::parse("https://site.test/api/write").unwrap(), RawHttpResponse::new(204, vec![]));
 
     let mut missing_resp = RawHttpResponse::new(404, b"nope".to_vec());
     missing_resp.headers.push(("content-type".into(), "text/plain".into()));
@@ -748,14 +914,19 @@ fn network_tail_strips_secrets() {
     let css = all.iter().find(|e| e.url.ends_with("/app.css")).expect("stylesheet logged");
     assert_eq!(css.url, "https://site.test/app.css");
     let sec = all.iter().find(|e| e.url.ends_with("/api/secret")).expect("secret fetch logged");
+    assert_eq!(sec.method, "GET");
     assert_eq!(sec.status, Some(200));
     assert_eq!(sec.mime, "application/json");
     assert_eq!(sec.bytes, 11);
     assert_eq!(sec.url, "https://site.test/api/secret");
 
+    let write = all.iter().find(|e| e.url.ends_with("/api/write")).expect("write fetch logged");
+    assert_eq!(write.status, Some(204));
+    assert_eq!(write.method, "POST");
+
     let serialized_all = format!("{all:?}");
     for forbidden in [
-        "alice", "pw123", "bob", "csspass", "nav_secret_val",
+        "private_payload", "alice", "pw123", "nav_secret_val",
         "supersecret_cookie_val", "leaked_resp_token", "topsecret_req_token", "req_cookie_secret",
     ] {
         assert!(!serialized_all.contains(forbidden), "secret '{forbidden}' leaked in network_tail: {serialized_all}");

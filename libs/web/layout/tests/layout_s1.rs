@@ -85,16 +85,14 @@ fn build(engine: &StyleEngine, n: &N, parent: Option<&ComputedStyle>) -> LayoutI
         N::Img(id, css, w, h) => LayoutInputNode::Element {
             id: LayoutNodeId(*id),
             tag: "img".to_string(),
-            style: engine.compute_style(El("img"), parent, &parse_inline_style(css), vp),
+            style: engine.compute_style(El("img"), parent, &parse_inline_style(css), vp).into(),
             children: Vec::new(),
             table_span: makepad_web_layout::TableSpan::ONE,
-            intrinsic_size: Some(Size::new(*w, *h)),
-            natural: None,
-            image: Some(ImageHandle(7)),
-            svg: None,
-            canvas: None,
-            video: None,
-            form: None,
+            replaced: makepad_web_layout::ReplacedInput {
+                intrinsic_size: Some(Size::new(*w, *h)),
+                content: Some(makepad_web_layout::PaintContent::Image(ImageHandle(7))),
+                ..Default::default()
+            },
             marker: None,
         },
     }
@@ -500,6 +498,24 @@ fn css_grid_auto_fit_and_alignment() {
     ]));
     rect_is(bbox(&tree, 2), [180.,40.,35.,20.], "centered in 395px column");
     rect_is(bbox(&tree, 3), [405.,0.,395.,100.], "empty auto-fit columns collapse their gaps");
+}
+
+#[test]
+fn table_empty_tracks_only_contribute_spacing_when_sized_or_fixed() {
+    for (table, empty, expected) in [
+        ("", "", 24.), ("", "width:0", 24.), ("", "width:12px", 38.),
+        ("table-layout:fixed;width:1px", "", 26.),
+    ] {
+        let t = layout(N::El(1, "table", table, vec![
+            N::El(2, "colgroup", "", vec![N::El(3, "col", "", vec![]), N::El(4, "col", empty, vec![])]),
+            N::El(5, "tr", "", vec![N::El(6, "td", "padding:0;width:20px", vec![])]),
+        ]));
+        near(bbox(&t, 1).width, expected, "empty column and its spacing");
+        if expected == 24. {
+            near(bbox(&t, 4).x, bbox(&t, 6).right(), "merged column at the preceding cell edge");
+            near(bbox(&t, 4).width, 0., "no phantom track");
+        }
+    }
 }
 
 #[test]

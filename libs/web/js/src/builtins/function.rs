@@ -10,9 +10,9 @@ use crate::vm::{JsContext, Vm};
 
 pub(super) fn install(vm: &mut Vm) {
     let proto = vm.realm.function_proto;
-    let func = crate::object::NativeFnId(vm.natives.len() as u32);
-    vm.natives.push(|_, _, _| Ok(JsValue::UNDEFINED));
+    let func = vm.register_native(|_, _, _| Ok(JsValue::UNDEFINED));
     vm.set_object_kind(proto, ObjectKind::NativeFn { func, name: Atom::EMPTY, length: 0, is_ctor: false });
+    vm.note_fn_realm(proto);
     let flags = PropFlags(PropFlags::CONFIGURABLE);
     let empty = vm.new_string("");
     vm.define_value(proto, Atom::LENGTH, JsValue::from_i32(0), flags);
@@ -114,7 +114,7 @@ pub(crate) fn create_dynamic_function(
     }
     let body = parts.pop().unwrap_or_else(|| std::rc::Rc::from(""));
     let params = parts.join(",");
-    let value = compile_function_parts(cx, &params, &body, is_async, is_generator)?;
+    let value = compile_function_parts(cx, "<Function>", &params, &body, is_async, is_generator)?;
     cx.root(value);
     if !cx.vm.native_new_target.is_undefined() {
         let proto = cx.prototype_for_new(cx.vm.native_new_target, default_proto)?;
@@ -126,30 +126,29 @@ pub(crate) fn create_dynamic_function(
 impl JsContext<'_> {
     /// Compile a host-provided function body in the global scope. The host checks
     /// its own script sink before calling this, e.g. when assigning an HTML handler.
+    ///
+    /// Its script location reads `<HostFunction>`, not the `<Function>` of code
+    /// that script compiled, so a host can tell the two apart (HTML gives the
+    /// latter the calling script's base URL, and a handler the document's).
     pub fn compile_function_body(&mut self, params: &str, body: &str) -> JsResult<JsValue> {
         self.vm.tick()?;
-        compile_function_parts(self, params, body, false, false)
+        compile_function_parts(self, "<HostFunction>", params, body, false, false)
     }
 }
 
 fn compile_function_parts(
-    cx: &mut JsContext<'_>, params: &str, body: &str, is_async: bool, is_generator: bool,
+    cx: &mut JsContext<'_>, source_name: &str, params: &str, body: &str, is_async: bool, is_generator: bool,
 ) -> JsResult<JsValue> {
     let vm = &mut *cx.vm;
     vm.check_alloc(params.len().saturating_add(body.len()))?;
     let active_module = vm.frames.last().and_then(|f| vm.heap.func(f.func).module_id());
-    let filename = vm.heap.alloc_str("<Function>");
-    let compiled = crate::parser::parse_function_flags(params, body, &mut vm.atoms, is_async, is_generator)
-        .and_then(|(ast, root)| {
-            crate::compiler::compile(
-                &ast,
-                root,
-                &vm.atoms,
-                &mut vm.heap,
-                filename,
-                crate::compiler::CompileMode::DynamicFunction(active_module),
-            )
-        });
+    let filename = vm.heap.alloc_str(source_name);
+    let compiled = vm.parse_and_compile(
+        |atoms| crate::parser::parse_function_flags(params, body, atoms, is_async, is_generator),
+        |(ast, root), atoms, heap| crate::compiler::compile(
+            &ast, root, atoms, heap, filename, crate::compiler::CompileMode::DynamicFunction(active_module),
+        ),
+    );
     vm.charge_atoms();
     let func = compiled.map_err(|e| vm.throw_error(crate::error::ErrorKind::SyntaxError, &e.message))?;
     Ok(cx.closure_object(func, Vec::new(), None))
@@ -174,6 +173,18 @@ fn apply(cx: &mut JsContext<'_>, this: JsValue, args: &[JsValue]) -> JsResult<Js
     cx.call(this, arg(args, 0), &list)
 }
 
+/// Bound functions and ShadowRealm wrappers inspect own length before
+/// reading name. Each caller applies its own length adjustment and name prefix.
+pub(super) fn name_and_length(cx: &mut JsContext<'_>, target: ObjId) -> JsResult<(JsValue, f64)> {
+    let this = JsValue::from_obj(target);
+    let length = if cx.mop_get_own_prop(target, Atom::LENGTH)?.is_some() {
+        let v = cx.get_prop(target, Atom::LENGTH, this)?;
+        v.as_number().filter(|n| !n.is_nan()).unwrap_or(0.0).trunc()
+    } else { 0.0 };
+    let name = cx.get_prop(target, Atom::NAME, this)?;
+    Ok((name, length))
+}
+
 fn bind(cx: &mut JsContext<'_>, this: JsValue, args: &[JsValue]) -> JsResult<JsValue> {
     let Some(target) = this.as_obj().filter(|_| cx.vm.is_callable(this)) else {
         return Err(cx.vm.type_error("Bind must be called on a function"));
@@ -181,11 +192,7 @@ fn bind(cx: &mut JsContext<'_>, this: JsValue, args: &[JsValue]) -> JsResult<JsV
     let bound_args: Vec<JsValue> = args.get(1..).unwrap_or(&[]).to_vec();
     let proto = cx.mop_get_proto(target)?;
     if let Some(p) = proto { cx.root(JsValue::from_obj(p)); }
-    let target_len = if cx.mop_get_own_prop(target, Atom::LENGTH)?.is_some() {
-        let v = cx.get_prop(target, Atom::LENGTH, this)?;
-        v.as_number().filter(|n| !n.is_nan()).unwrap_or(0.0).trunc()
-    } else { 0.0 };
-    let name = cx.get_prop(target, Atom::NAME, this)?;
+    let (name, target_len) = name_and_length(cx, target)?;
     let name = if name.is_string() { cx.to_string(name)?.to_string() } else { String::new() };
     let vm = &mut *cx.vm;
     let length = (target_len - bound_args.len() as f64).max(0.0);
@@ -215,9 +222,15 @@ fn to_string(cx: &mut JsContext<'_>, this: JsValue, _args: &[JsValue]) -> JsResu
             }
         }
     }
-    let name = cx.get_v(this, Atom::NAME)?;
-    let name = if name.is_string() { cx.to_string(name)?.to_string() } else { String::new() };
-    let name = if is_valid_native_name(&name) { &name } else { "" };
+    // The internal name, never the `name` property: no getter runs and a
+    // redefined `name` does not show. A bound function has none.
+    let atom = match this.as_obj().map(|o| &cx.vm.heap.obj(o).kind) {
+        Some(&ObjectKind::NativeFn { name, .. }) => Some(name),
+        Some(&ObjectKind::Closure { func, .. }) => Some(cx.vm.heap.func(func).name),
+        _ => None,
+    };
+    let name = atom.map(|atom| cx.vm.atoms.to_rc(atom));
+    let name = name.as_deref().filter(|n| is_valid_native_name(n)).unwrap_or("");
     Ok(cx.vm.new_string(&format!("function {name}() {body}")))
 }
 

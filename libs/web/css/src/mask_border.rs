@@ -9,17 +9,16 @@
 //! typed sides; cost is one pass over at most five components per value.
 
 use crate::calc::{parse_length, parse_length_percentage, parse_number};
-use crate::cssom_serialize::{lp_computed, num};
+use crate::cssom_serialize::{lp_computed, num, sides};
 use crate::cssom_specified::ser_lp;
 use crate::prop_id::PropId;
-use crate::props_ext::Val;
+use crate::props_ext::{format_pair, one_of, same, Comps, ParseFn, Val};
+use crate::shorthand::{ident_in, keyword_in};
 use crate::tokenizer::{tokenize, Token};
-use crate::values::{comp_ident, split_components, ColorCtx, LengthCtx, LengthPercentage};
-use crate::{BackgroundImage, BoxStyle, CalcNode, ComputedStyle};
+use crate::values::{split_components, ColorCtx, LengthCtx, LengthPercentage};
+use crate::{BackgroundImage, BoxStyle, CalcNode, ComputedStyle, RepeatAxis};
 use makepad_web_types::Color;
 use std::sync::Arc;
-
-type Comps<'a> = [&'a [Token]];
 
 /// The initial values the `mask` shorthand resets the mask border to, in
 /// `[source, slice, width, outset, repeat, mode]` order.
@@ -30,6 +29,13 @@ pub(crate) const LONGHANDS: [PropId; 6] = [
     PropId::MaskBorderSource, PropId::MaskBorderSlice, PropId::MaskBorderWidth,
     PropId::MaskBorderOutset, PropId::MaskBorderRepeat, PropId::MaskBorderMode,
 ];
+
+/// `border-image`'s longhands and initial values, in the order of [`LONGHANDS`] without `mode`.
+pub(crate) const BORDER_LONGHANDS: [PropId; 5] = [
+    PropId::BorderImageSource, PropId::BorderImageSlice, PropId::BorderImageWidth,
+    PropId::BorderImageOutset, PropId::BorderImageRepeat,
+];
+pub(crate) const BORDER_INITIAL: [&str; 5] = ["none", "100%", "1", "0", "stretch"];
 
 /// Which quad a value is: the types each of its sides admits.
 #[derive(Clone, Copy, PartialEq)]
@@ -44,16 +50,16 @@ enum Kind {
 
 fn kind(id: PropId) -> Option<Kind> {
     Some(match id {
-        PropId::MaskBorderSlice => Kind::Slice,
-        PropId::MaskBorderWidth => Kind::Width,
-        PropId::MaskBorderOutset => Kind::Outset,
+        PropId::MaskBorderSlice | PropId::BorderImageSlice => Kind::Slice,
+        PropId::MaskBorderWidth | PropId::BorderImageWidth => Kind::Width,
+        PropId::MaskBorderOutset | PropId::BorderImageOutset => Kind::Outset,
         _ => return None,
     })
 }
 
-/// One computed side of a quad.
+/// One computed side of a `border-image` or `mask-border` quad.
 #[derive(Clone, Debug, PartialEq)]
-enum Side {
+pub enum Side {
     Num(f32),
     Lp(LengthPercentage),
     Auto,
@@ -72,52 +78,22 @@ impl Side {
 /// A side in its specified and computed forms. A literal below zero is invalid;
 /// a math function is clamped into range.
 fn side(c: &[Token], kind: Kind, ctx: &LengthCtx) -> Option<(String, Side)> {
-    let literal = !matches!(c, [Token::Function(_), ..]);
-    let negative = match c {
-        [Token::Number { value, .. } | Token::Dimension { value, .. }] => *value < 0.0,
-        [Token::Percentage(v)] => *v < 0.0,
-        _ => false,
-    };
-    if literal && negative {
+    if crate::values::negative_literal(c) {
         return None;
     }
-    if kind == Kind::Width && comp_ident(c).is_some_and(|w| w.eq_ignore_ascii_case("auto")) {
+    if kind == Kind::Width && ident_in(c, &["auto"]) {
         return Some(("auto".to_owned(), Side::Auto));
     }
     if let Some(n) = parse_number(c, ctx) {
-        let spec = if literal { num(n) } else { ser_lp(c)? };
+        let spec = if matches!(c, [Token::Function(_), ..]) { ser_lp(c)? } else { num(n) };
         return Some((spec, Side::Num(n.max(0.0))));
     }
     let lp = match kind {
-        Kind::Slice => match parse_length_percentage(c, ctx)? {
-            l @ LengthPercentage::Percent(_) => l,
-            _ => return None,
-        },
+        Kind::Slice => LengthPercentage::Percent(crate::calc::parse_percentage(c, ctx)?),
         Kind::Width => parse_length_percentage(c, ctx)?,
         Kind::Outset => LengthPercentage::Px(parse_length(c, ctx)?),
     };
-    let lp = match lp {
-        LengthPercentage::Px(v) => LengthPercentage::Px(v.max(0.0)),
-        LengthPercentage::Percent(v) => LengthPercentage::Percent(v.max(0.0)),
-        l => l,
-    };
-    Some((ser_lp(c)?, Side::Lp(lp)))
-}
-
-/// The shortest of the 1-4 value forms of four sides (top, right, bottom, left).
-fn collapse(s: &[String; 4]) -> String {
-    let n = if s[3] != s[1] { 4 } else if s[2] != s[0] { 3 } else if s[1] != s[0] { 2 } else { 1 };
-    s[..n].join(" ")
-}
-
-fn four<T: Clone>(v: &[T]) -> Option<[T; 4]> {
-    Some(match v {
-        [a] => [a.clone(), a.clone(), a.clone(), a.clone()],
-        [a, b] => [a.clone(), b.clone(), a.clone(), b.clone()],
-        [a, b, c] => [a.clone(), b.clone(), c.clone(), b.clone()],
-        [a, b, c, d] => [a.clone(), b.clone(), c.clone(), d.clone()],
-        _ => return None,
-    })
+    Some((ser_lp(c)?, Side::Lp(lp.clamp_resolved())))
 }
 
 /// A parsed quad: specified side strings, computed sides and `fill`.
@@ -130,7 +106,7 @@ struct Quad {
 fn quad(c: &Comps<'_>, kind: Kind, ctx: &LengthCtx) -> Option<Quad> {
     let (mut fill, mut items) = (false, Vec::with_capacity(4));
     for (i, comp) in c.iter().enumerate() {
-        if kind == Kind::Slice && comp_ident(comp).is_some_and(|w| w.eq_ignore_ascii_case("fill")) {
+        if kind == Kind::Slice && ident_in(comp, &["fill"]) {
             // `fill` comes before or after the numbers, once.
             if fill || (i != 0 && i + 1 != c.len()) {
                 return None;
@@ -140,14 +116,22 @@ fn quad(c: &Comps<'_>, kind: Kind, ctx: &LengthCtx) -> Option<Quad> {
         }
         items.push(side(comp, kind, ctx)?);
     }
-    let (spec, sides): (Vec<_>, Vec<_>) = items.into_iter().unzip();
-    Some(Quad { spec: four(&spec)?, sides: four(&sides)?, fill })
+    let [(a, top), (b, right), (c, bottom), (d, left)] = crate::shorthand::expand_quad(items)?;
+    Some(Quad { spec: [a, b, c, d], sides: [top, right, bottom, left], fill })
 }
 
 impl Quad {
     fn computed(&self) -> String {
-        let s = self.sides.clone().map(|s| s.css());
-        with_fill(collapse(&s), self.fill)
+        with_fill(sides(self.sides.each_ref().map(Side::css)), self.fill)
+    }
+
+    /// The output keeps the target's fill flag. Interpolation also requires
+    /// matching flags, while addition follows the keyframe.
+    fn combine(&self, mut target: Self, side: impl Fn(&Side, &Side) -> Option<Side>) -> Option<String> {
+        for (from, to) in self.sides.iter().zip(&mut target.sides) {
+            *to = side(from, to)?;
+        }
+        Some(target.computed())
     }
 }
 
@@ -157,7 +141,7 @@ fn with_fill(s: String, fill: bool) -> String {
 
 fn quad_prop(c: &Comps<'_>, kind: Kind, ctx: &LengthCtx) -> Option<Val> {
     let q = quad(c, kind, ctx)?;
-    Some(Val { spec: with_fill(collapse(&q.spec), q.fill), comp: q.computed() })
+    Some(Val { spec: with_fill(sides(q.spec.each_ref()), q.fill), comp: q.computed() })
 }
 
 pub(crate) fn slice(c: &Comps<'_>, ctx: &LengthCtx) -> Option<Val> {
@@ -176,24 +160,23 @@ const REPEATS: [&str; 4] = ["stretch", "repeat", "round", "space"];
 
 /// `[stretch | repeat | round | space]{1,2}`; a repeated second keyword is left out.
 pub(crate) fn repeat(c: &Comps<'_>, _: &LengthCtx) -> Option<Val> {
-    let ws: Vec<String> = c.iter().map(|t| comp_ident(t).map(str::to_ascii_lowercase)).collect::<Option<_>>()?;
-    let ok = matches!(ws.len(), 1 | 2) && ws.iter().all(|w| REPEATS.contains(&w.as_str()));
-    let s = if ws.len() == 2 && ws[0] == ws[1] { ws[0].clone() } else { ws.join(" ") };
-    ok.then(|| Val { spec: s.clone(), comp: s })
+    match c {
+        [one] => same(keyword_in(one, &REPEATS)?.to_owned()),
+        [a, b] => same(format_pair(keyword_in(a, &REPEATS)?, keyword_in(b, &REPEATS)?)),
+        _ => None,
+    }
 }
 
 /// `luminance | alpha`.
 pub(crate) fn mode(c: &Comps<'_>, _: &LengthCtx) -> Option<Val> {
-    let [one] = c else { return None };
-    let w = comp_ident(one)?.to_ascii_lowercase();
-    matches!(w.as_str(), "luminance" | "alpha").then(|| Val { spec: w.clone(), comp: w })
+    same(one_of(c, &["luminance", "alpha"])?)
 }
 
 /// `none | <image>`.
 pub(crate) fn source(c: &Comps<'_>, ctx: &LengthCtx) -> Option<Val> {
     let [one] = c else { return None };
-    if comp_ident(one).is_some_and(|w| w.eq_ignore_ascii_case("none")) {
-        return Some(Val { spec: "none".to_owned(), comp: "none".to_owned() });
+    if ident_in(one, &["none"]) {
+        return same("none".to_owned());
     }
     let cc = ColorCtx { current: Color::BLACK, dark_mode: false };
     let images = crate::bg_parse::parse_background_images(one, ctx, cc)?;
@@ -213,28 +196,19 @@ fn is_delim_slash(c: &[Token]) -> bool {
 
 /// Expands `mask-border`: `<'mask-border-source'> || <'mask-border-slice'>
 /// [ / <'mask-border-width'>? [ / <'mask-border-outset'> ]? ]? || <'mask-border-repeat'>
-/// || <'mask-border-mode'>`; an omitted longhand takes its initial value.
-pub(crate) fn expand(value: &[Token], out: &mut Vec<(PropId, Vec<Token>)>) -> bool {
+/// || <'mask-border-mode'>`, or `border-image` (the same without the mode) when `border`;
+/// an omitted longhand takes its initial value.
+pub(crate) fn expand(value: &[Token], out: &mut Vec<(PropId, Vec<Token>)>, border: bool) -> bool {
     let comps = split_components(value);
     let ctx = LengthCtx::default();
     let mut parts: [Option<Vec<Token>>; 6] = Default::default();
-    let join = |cs: &[&[Token]]| {
-        let mut v = Vec::new();
-        for (i, c) in cs.iter().enumerate() {
-            if i > 0 {
-                v.push(Token::Whitespace);
-            }
-            v.extend_from_slice(c);
-        }
-        v
-    };
     let mut i = 0;
     while i < comps.len() {
         let rest = &comps[i..];
         let run = |pred: &dyn Fn(&[Token]) -> bool| rest.iter().take_while(|c| pred(c)).count();
-        let is_slice = |c: &[Token]| side(c, Kind::Slice, &ctx).is_some() || comp_ident(c).is_some_and(|w| w.eq_ignore_ascii_case("fill"));
-        let is_repeat = |c: &[Token]| comp_ident(c).is_some_and(|w| REPEATS.iter().any(|r| w.eq_ignore_ascii_case(r)));
-        let (slot, n) = if mode(&rest[..1], &ctx).is_some() {
+        let is_slice = |c: &[Token]| side(c, Kind::Slice, &ctx).is_some() || ident_in(c, &["fill"]);
+        let is_repeat = |c: &[Token]| ident_in(c, &REPEATS);
+        let (slot, n) = if !border && mode(&rest[..1], &ctx).is_some() {
             (5, 1)
         } else if is_repeat(rest[0]) {
             (4, run(&is_repeat).min(2))
@@ -248,14 +222,14 @@ pub(crate) fn expand(value: &[Token], out: &mut Vec<(PropId, Vec<Token>)>) -> bo
         if parts[slot].is_some() {
             return false;
         }
-        parts[slot] = Some(join(&rest[..n]));
+        parts[slot] = Some(rest[..n].join(&Token::Whitespace));
         i += n;
         // `slice / width`, `slice / / outset` or `slice / width / outset`.
         if slot == 1 && comps.get(i).is_some_and(|c| is_delim_slash(c)) {
             let count = |from: usize, k: Kind| comps[from..].iter().take_while(|c| side(c, k, &ctx).is_some()).count();
             let w = count(i + 1, Kind::Width);
             if w > 0 {
-                parts[2] = Some(join(&comps[i + 1..i + 1 + w]));
+                parts[2] = Some(comps[i + 1..i + 1 + w].join(&Token::Whitespace));
             }
             i += 1 + w;
             if comps.get(i).is_some_and(|c| is_delim_slash(c)) {
@@ -263,7 +237,7 @@ pub(crate) fn expand(value: &[Token], out: &mut Vec<(PropId, Vec<Token>)>) -> bo
                 if o == 0 {
                     return false;
                 }
-                parts[3] = Some(join(&comps[i + 1..i + 1 + o]));
+                parts[3] = Some(comps[i + 1..i + 1 + o].join(&Token::Whitespace));
                 i += 1 + o;
             } else if w == 0 {
                 return false;
@@ -273,49 +247,52 @@ pub(crate) fn expand(value: &[Token], out: &mut Vec<(PropId, Vec<Token>)>) -> bo
     if parts.iter().all(Option::is_none) {
         return false;
     }
-    let defs = [source as fn(&Comps<'_>, &LengthCtx) -> Option<Val>, slice, width, outset, repeat, mode];
-    for (k, part) in parts.into_iter().enumerate() {
-        let toks = part.unwrap_or_else(|| tokenize(INITIAL[k]));
+    let defs: [ParseFn; 6] = [source, slice, width, outset, repeat, mode];
+    let (ids, initial): (&[PropId], &[&str]) = if border { (&BORDER_LONGHANDS, &BORDER_INITIAL) } else { (&LONGHANDS, &INITIAL) };
+    for (k, part) in parts.into_iter().take(ids.len()).enumerate() {
+        let toks = part.unwrap_or_else(|| tokenize(initial[k]));
         if defs[k](&split_components(&toks), &ctx).is_none() {
             return false;
         }
-        out.push((LONGHANDS[k], toks));
+        out.push((ids[k], toks));
     }
     true
 }
 
-/// `mask-border` from its six longhands, in the order of [`LONGHANDS`].
+/// `mask-border` from its six longhands, in the order of [`LONGHANDS`], or `border-image`
+/// from its five ([`BORDER_LONGHANDS`]).
 pub(crate) fn rebuild(values: &[String]) -> String {
-    let wide = ["inherit", "initial", "unset", "revert", "revert-layer", "revert-rule"];
-    if values.len() != 6 || values.iter().any(|v| wide.iter().any(|k| v.eq_ignore_ascii_case(k))) {
+    let initial: &[&str] = match values.len() {
+        6 => &INITIAL,
+        5 => &BORDER_INITIAL,
+        _ => return String::new(),
+    };
+    if values.iter().any(|v| crate::shorthand::is_css_wide(v)) {
         return String::new();
     }
-    let (w, o) = (values[2] != INITIAL[2], values[3] != INITIAL[3]);
-    let mut parts: Vec<String> = Vec::new();
-    if values[0] != INITIAL[0] {
-        parts.push(values[0].clone());
+    let width = values[2] != initial[2];
+    let outset = values[3] != initial[3];
+    let mut parts: Vec<&str> = Vec::new();
+    if values[0] != initial[0] {
+        parts.push(&values[0]);
     }
-    let mut slice = values[1].clone();
-    if w || o {
-        slice.push_str(" /");
-        if w {
-            slice.push(' ');
-            slice.push_str(&values[2]);
+    if values[1] != initial[1] || width || outset {
+        parts.push(&values[1]);
+    }
+    if width || outset {
+        parts.push("/");
+        if width { parts.push(&values[2]); }
+    }
+    if outset {
+        parts.push("/");
+        parts.push(&values[3]);
+    }
+    for k in 4..values.len() {
+        if values[k] != initial[k] {
+            parts.push(&values[k]);
         }
     }
-    if o {
-        slice.push_str(" / ");
-        slice.push_str(&values[3]);
-    }
-    if values[1] != INITIAL[1] || w || o {
-        parts.push(slice);
-    }
-    for k in 4..6 {
-        if values[k] != INITIAL[k] {
-            parts.push(values[k].clone());
-        }
-    }
-    if parts.is_empty() { INITIAL[0].to_owned() } else { parts.join(" ") }
+    if parts.is_empty() { initial[0].to_owned() } else { parts.join(" ") }
 }
 
 fn computed_quad(kind: Kind, s: &str) -> Option<Quad> {
@@ -328,22 +305,13 @@ fn style_quad(id: PropId, s: &ComputedStyle) -> Option<Quad> {
     computed_quad(kind(id)?, css)
 }
 
-fn same_fill(a: &Quad, b: &Quad) -> Option<bool> {
-    (a.fill == b.fill).then_some(a.fill)
-}
-
-fn finish(sides: Option<Vec<Side>>, fill: bool) -> Option<String> {
-    let sides: [Side; 4] = sides?.try_into().ok()?;
-    Some(Quad { spec: Default::default(), sides, fill }.computed())
-}
-
 /// `a` → `b` at `p` for `mask-border-slice`, `-width` or `-outset`, by computed
 /// value per side (CSS Masking 1 §7). `None` when a pair of sides or `fill`
 /// differ in type: the property then animates discretely.
 pub fn mask_border_mix(id: PropId, a: &ComputedStyle, b: &ComputedStyle, p: f32) -> Option<String> {
     let (qa, qb) = (style_quad(id, a)?, style_quad(id, b)?);
-    let fill = same_fill(&qa, &qb)?;
-    let sides = qa.sides.iter().zip(&qb.sides).map(|(x, y)| {
+    if qa.fill != qb.fill { return None; }
+    qa.combine(qb, |x, y| {
         Some(match (x, y) {
             (Side::Num(x), Side::Num(y)) => Side::Num(crate::anim_lerp::lerp(*x, *y, p).max(0.0)),
             (Side::Lp(x), Side::Lp(y)) => Side::Lp(match (x, y) {
@@ -355,8 +323,7 @@ pub fn mask_border_mix(id: PropId, a: &ComputedStyle, b: &ComputedStyle, p: f32)
             (Side::Auto, Side::Auto) => Side::Auto,
             _ => return None,
         })
-    }).collect();
-    finish(sides, fill)
+    })
 }
 
 /// `underlying + value` for an additive `mask-border-slice`, `-width` or
@@ -364,7 +331,7 @@ pub fn mask_border_mix(id: PropId, a: &ComputedStyle, b: &ComputedStyle, p: f32)
 /// value then replaces the underlying one.
 pub fn mask_border_add(id: PropId, underlying: &ComputedStyle, value: &ComputedStyle) -> Option<String> {
     let (qu, qv) = (style_quad(id, underlying)?, style_quad(id, value)?);
-    let sides = qu.sides.iter().zip(&qv.sides).map(|(x, y)| {
+    qu.combine(qv, |x, y| {
         Some(match (x, y) {
             (Side::Num(x), Side::Num(y)) => Side::Num((x + y).max(0.0)),
             (Side::Lp(LengthPercentage::Px(x)), Side::Lp(LengthPercentage::Px(y))) => Side::Lp(LengthPercentage::Px(x + y)),
@@ -380,17 +347,59 @@ pub fn mask_border_add(id: PropId, underlying: &ComputedStyle, value: &ComputedS
             (Side::Auto, Side::Auto) => Side::Auto,
             _ => return None,
         })
-    }).collect();
-    finish(sides, qv.fill)
+    })
+}
+
+/// A box's computed `border-image-*` longhands, sides `[top, right, bottom, left]`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct BorderImage {
+    pub source: BackgroundImage,
+    /// Numbers (image pixels) or percentages of the image.
+    pub slice: [Side; 4],
+    /// The middle part is painted too.
+    pub fill: bool,
+    /// Numbers (multiples of the border width), lengths, percentages or `auto`.
+    pub width: [Side; 4],
+    /// Numbers (multiples of the border width) or lengths.
+    pub outset: [Side; 4],
+    /// Horizontal and vertical; `NoRepeat` is `stretch`.
+    pub repeat: [RepeatAxis; 2],
+}
+
+impl ComputedStyle {
+    /// The border image of this box, when `border-image-source` names one. The longhands are
+    /// stored as computed text, so this reads them back: linear in their length.
+    pub fn border_image(&self) -> Option<BorderImage> {
+        let text = |id| crate::props_ext::computed_str(&self.box_style, &self.inherited, id);
+        let source = text(PropId::BorderImageSource);
+        if source == "none" {
+            return None;
+        }
+        let colors = ColorCtx { current: self.inherited.color, dark_mode: false };
+        let source = crate::bg_parse::parse_background_images(&tokenize(source), &LengthCtx::default(), colors)?.into_iter().next()?;
+        let slice = computed_quad(Kind::Slice, text(PropId::BorderImageSlice))?;
+        let mut repeat = text(PropId::BorderImageRepeat).split_whitespace().map(|w| match w {
+            "repeat" => RepeatAxis::Repeat,
+            "round" => RepeatAxis::Round,
+            "space" => RepeatAxis::Space,
+            _ => RepeatAxis::NoRepeat,
+        });
+        let x = repeat.next().unwrap_or(RepeatAxis::NoRepeat);
+        Some(BorderImage {
+            source,
+            slice: slice.sides,
+            fill: slice.fill,
+            width: computed_quad(Kind::Width, text(PropId::BorderImageWidth))?.sides,
+            outset: computed_quad(Kind::Outset, text(PropId::BorderImageOutset))?.sides,
+            repeat: [x, repeat.next().unwrap_or(x)],
+        })
+    }
 }
 
 /// Stores a computed mask-border value, leaving the initial value unstored.
 pub fn set_mask_border(bx: &mut BoxStyle, id: PropId, css: String) {
     let initial = LONGHANDS.iter().position(|l| *l == id).map(|k| INITIAL[k]);
-    let keep = (initial != Some(css.as_str())).then_some(css);
-    if keep.is_some() || bx.ext.is_some() {
-        bx.ext.get_or_insert_with(Default::default).set_extra(id, keep);
-    }
+    bx.set_extra(id, (initial != Some(css.as_str())).then_some(css));
 }
 
 #[cfg(test)]
@@ -440,16 +449,25 @@ mod tests {
 
         let add = |id, u: &str, v: &str| mask_border_add(id, &style(id, u), &style(id, v));
         assert_eq!(add(w, "100 200 300 400", "100").as_deref(), Some("200 300 400 500"));
+        assert_eq!(add(s, "10% fill", "30%").as_deref(), Some("40%"));
+        assert_eq!(add(s, "10%", "30% fill").as_deref(), Some("40% fill"));
         assert_eq!(add(s, "100 200 300 400 fill", "100 fill").as_deref(), Some("200 300 400 500 fill"));
         assert_eq!(add(w, "10 20", "100px 150px"), None, "mismatched sides replace");
 
         let mut out = Vec::new();
-        assert!(expand(&tokenize("url(a.png) 10% / 2px / 3 round luminance"), &mut out));
+        assert!(expand(&tokenize("url(a.png) 10% / 2px / 3 round luminance"), &mut out, false));
         let got: Vec<String> = out.iter().map(|(_, t)| crate::tokenizer::serialize(t)).collect();
         assert_eq!(got, ["url(a.png)", "10%", "2px", "3", "round", "luminance"]);
         assert_eq!(rebuild(&got.iter().map(|s| s.replace("url(a.png)", "url(\"a.png\")")).collect::<Vec<_>>()),
             "url(\"a.png\") 10% / 2px / 3 round luminance");
-        assert!(!expand(&tokenize("10% / / round"), &mut Vec::new()));
+        assert!(!expand(&tokenize("10% / / round"), &mut Vec::new(), false));
+        // `border-image`: the same grammar without the mode, other initial values.
+        let mut out = Vec::new();
+        assert!(expand(&tokenize("1 2% 3 4% / / 2"), &mut out, true));
+        let got: Vec<String> = out.iter().map(|(_, t)| crate::tokenizer::serialize(t)).collect();
+        assert_eq!(got, ["none", "1 2% 3 4%", "1", "2", "stretch"]);
+        assert_eq!(rebuild(&got), "1 2% 3 4% / / 2");
+        assert!(!expand(&tokenize("10% luminance"), &mut Vec::new(), true));
 
         // Cascade: `mask` resets the mask border; an `ext`-only `mask-composite` inherits.
         use crate::ua::tests::{read, El};

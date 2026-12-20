@@ -16,7 +16,7 @@ use makepad_web_types::{
 };
 
 use crate::bind_state::{
-    compute_binds, kernel_buffers, validate_bindings, CopyBack, PassViews, Refresh, ViewCharge,
+    compute_binds, kernel_buffers, validate_bindings, CopyBack, PassViews, Refresh,
 };
 use crate::buffer::BufferEntry;
 use crate::hal_session::HalSession;
@@ -50,7 +50,7 @@ fn count_dispatch(limits: GpuLimits, dispatches_this_submit: &mut u32) -> Result
 pub fn prepare_compute_pass(
     session: &mut HalSession,
     limits: GpuLimits,
-    charge: ViewCharge,
+    views: &mut PassViews,
     dispatches_this_submit: &mut u32,
     compute_pipelines: &HashMap<GpuComputePipelineId, ComputePipelineEntry>,
     buffers: &mut HashMap<GpuBufferId, BufferEntry>,
@@ -59,7 +59,6 @@ pub fn prepare_compute_pass(
 ) -> Result<Vec<ComputeSegment>, GpuError> {
     let mut active_pipe: Option<GpuComputePipelineId> = None;
     let mut bound: &[GpuResourceBinding] = &[];
-    let mut views = PassViews::deferred(charge);
     let mut segments = Vec::new();
     let mut dispatches: Vec<PendingDispatch> = Vec::new();
 
@@ -108,10 +107,15 @@ pub fn prepare_compute_pass(
         let pipe = &compute_pipelines[&pid];
         let push = pipe.compute_desc.push_size as usize;
         let kbufs = kernel_buffers(pipe.layout.as_ref(), bound)?;
-        if !dispatches.is_empty() && views.conflicts(&kbufs, buffers) {
-            end_segment(&mut segments, &mut views, &mut dispatches);
+        // Refresh a sampled view only after earlier storage writes have run.
+        let reads_written = !views.written_images.is_empty() && bound.iter().any(|b| {
+            matches!(b, GpuResourceBinding::Texture { texture, sampled_format: Some(_), .. }
+                if textures.get(texture).is_some_and(|t| views.written_images.contains(&t.hal_id)))
+        });
+        if !dispatches.is_empty() && (reads_written || views.conflicts(&kbufs, buffers)) {
+            end_segment(&mut segments, views, &mut dispatches);
         }
-        let b = compute_binds(session, pipe.layout.as_ref(), push, bound, &kbufs, buffers, textures, &mut views)?;
+        let b = compute_binds(session, pipe.layout.as_ref(), push, bound, &kbufs, buffers, textures, views)?;
         if b.buffers.len() != pipe.buffer_count
             || b.textures.len() != pipe.texture_count
             || b.sampled.len() != pipe.sampled_count
@@ -119,13 +123,14 @@ pub fn prepare_compute_pass(
             return Err(GpuError::Validation("compute binding count mismatch".into()));
         }
         views.note_writes(&kbufs, buffers);
+        views.written_images.extend(b.textures.iter().copied());
         dispatches.push(PendingDispatch {
             pipeline: pipe.hal_id, groups, indirect, indirect_offset, params: b.params,
             buffers: b.buffers, textures: b.textures, sampled: b.sampled,
         });
     }
     if !dispatches.is_empty() {
-        end_segment(&mut segments, &mut views, &mut dispatches);
+        end_segment(&mut segments, views, &mut dispatches);
     }
     Ok(segments)
 }
@@ -136,6 +141,7 @@ pub fn run_compute_segments(session: &mut HalSession, segments: Vec<ComputeSegme
     for seg in segments {
         for r in seg.refreshes {
             match r {
+                Refresh::Texture { src, dst, params } => session.copy_texture(src, dst, params),
                 Refresh::Upload(view, bytes) => session.update_buffer(view, 0, &bytes),
                 Refresh::Copy { src, dst, offset, len } => session.copy_buffer(src, dst, offset, 0, len),
             }

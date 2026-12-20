@@ -20,7 +20,7 @@ pub struct RenderSlots {
     pub ubos: Vec<(GlobalId, u32)>,
     /// Storage buffers in IR order with their HAL buffer index (Metal buffer, HLSL `t` register).
     pub storage: Vec<(GlobalId, u32)>,
-    /// Sampled textures in IR order: the HAL binds draw texture `i` at texture index `i`.
+    /// Sampled and storage textures in IR order: the HAL binds draw texture `i` at texture index `i`.
     pub textures: Vec<GlobalId>,
     /// Samplers with their sampler slot (the HAL binds draw sampler `i` at slot `i`).
     pub samplers: Vec<(GlobalId, u32)>,
@@ -58,7 +58,7 @@ pub fn render_slots(ir: &IrModule, target: ShaderTargetDialect) -> RenderSlots {
                 let index = if hlsl { next(&mut t) } else { next(&mut buf) };
                 out.storage.push((g, index));
             }
-            IrGlobalKind::Io(IrIo::Texture(_)) => {
+            IrGlobalKind::Io(IrIo::Texture(_)) | IrGlobalKind::StorageTexture(_) => {
                 if hlsl {
                     next(&mut t);
                 }

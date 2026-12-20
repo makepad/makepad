@@ -1,18 +1,20 @@
 #![forbid(unsafe_code)]
 //! The document owns URL resolution, fetches and HTML scheduling. The realm owns
 //! module records, including the live bindings and the evaluation promise.
+use crate::csp::{Destination, Inline, Request};
 use crate::events_js::{dispatch, LiveEvent};
 use crate::fetch_js::Capability;
 use crate::import_map::ImportMap;
-use crate::js_host::{arg, field, report_throw, with_host, HostAction, WebHost};
+use crate::js_host::{arg, field, report_throw, host_parts, with_host, HostAction, WebHost};
 use crate::session::{Events, PageSession};
 use crate::{DecodedPayload, FetchId, FetchJob, ResourceKind};
 use makepad_js::error::JsResult;
 use makepad_js::vm::Vm;
-use makepad_js::{GcTracer, JsContext, JsException, JsValue, ModuleHooks, ModuleId, ModuleType, ObjId};
+use makepad_js::{GcTracer, ImportPhase, JsContext, JsException, JsRuntime, JsValue, ModuleHooks, ModuleId, ModuleType, ObjId};
 use makepad_web_dom::{Dom, NodeId};
 use makepad_web_net::{CredentialsMode, RedirectMode, RequestMode, Url};
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::rc::Rc;
 
 #[derive(Clone, Copy)]
 pub(crate) enum DeferItem {
@@ -122,21 +124,89 @@ impl GraphTarget {
 
 struct PendingGraph {
     root_url: ModuleKey,
+    /// The modules met so far, from the root on, and those of them still on their way: the graph
+    /// is complete, and walked as a whole, when none is.
+    seen: HashSet<ModuleKey>,
+    waits_for: HashSet<ModuleKey>,
+    /// What the policies of the document know the script by.
+    source: ModuleSource,
     target: GraphTarget,
     credentials: CredentialsMode,
     ready_to_run: bool,
     error: Option<LoadError>,
 }
 
+impl PendingGraph {
+    fn new(root_url: ModuleKey, source: ModuleSource, target: GraphTarget, credentials: CredentialsMode) -> Self {
+        Self { root_url, seen: HashSet::new(), waits_for: HashSet::new(), source, target, credentials, ready_to_run: false, error: None }
+    }
+
+    /// Goes on from `module`, which has come, to what it imports: past the modules already there,
+    /// up to those on their way. Returns the ones nobody has asked for yet.
+    fn follow<'a>(&mut self, module: &'a ModuleKey, entries: &'a HashMap<ModuleKey, ModuleEntry>) -> Vec<(ModuleKey, Url)> {
+        let mut missing = Vec::new();
+        let mut todo = vec![module];
+        while let Some(key) = todo.pop() {
+            let Some(ModuleEntry::Ready { dep_urls, .. }) = entries.get(key) else { continue };
+            for (dep, url) in dep_urls {
+                if !self.seen.insert(dep.clone()) { continue; }
+                match entries.get(dep) {
+                    Some(ModuleEntry::Fetching) => { self.waits_for.insert(dep.clone()); }
+                    Some(_) => todo.push(dep),
+                    None => {
+                        self.waits_for.insert(dep.clone());
+                        missing.push((dep.clone(), url.clone()));
+                    }
+                }
+            }
+        }
+        missing
+    }
+}
+
+/// Who asks for a module: the nonce of the script it belongs to, and whether markup put that there.
+#[derive(Clone, Default)]
+struct ModuleSource { nonce: String, parser_inserted: bool }
+
+/// What a document knows about its classic scripts: the base URL `import()`
+/// resolves against, and where the outstanding fetches were prepared.
+#[derive(Default)]
+pub(crate) struct ClassicScripts {
+    /// The base URL of the classic script running now; `eval` code takes it.
+    running_base: Option<Url>,
+    /// The base URL of the last inline script, for its functions and timer
+    /// strings, which run under the document's own URL.
+    inline_base: Option<Url>,
+    /// Preparation-time document per outstanding external classic script
+    /// (kept in the page's map only).
+    pub prepared_in: HashMap<u64, NodeId>,
+    /// The outstanding fetches known to be CORS requests.
+    pub asked_cors: HashSet<u64>,
+    /// Input bytes per script-created parser, including detached documents (page map only).
+    pub open_write_bytes: HashMap<NodeId, usize>,
+}
+
+/// HTML "ok status". A scheme without statuses reports 0.
+pub(crate) fn ok_status(status: u16) -> bool {
+    status == 0 || (200..300).contains(&status)
+}
+
 #[derive(Default)]
 pub(crate) struct DocumentModules {
+    pub classic: ClassicScripts,
     import_map: ImportMap,
     resolved_specifiers: HashSet<String>,
     entries: HashMap<ModuleKey, ModuleEntry>,
     url_by_fetch: HashMap<u64, ModuleKey>,
     integrity_by_fetch: HashMap<u64, String>,
+    /// The graph each fetch of a dependency is for; a graph's root has the id of the graph.
+    graph_by_fetch: HashMap<u64, u64>,
+    /// The nonces of the scripts that modules came with, for what those import later.
+    nonce_by_module: HashMap<ModuleId, String>,
     url_by_module: HashMap<ModuleId, Url>,
     graphs: BTreeMap<u64, PendingGraph>,
+    /// Modules whose fetches ended since the graphs last moved on.
+    arrived: Vec<ModuleKey>,
     pub evaluating_defer: bool,
     pub draining_defer: bool,
     advancing: bool,
@@ -169,6 +239,14 @@ impl DocumentModules {
         self.graphs.get(&id).is_some_and(|g| g.ready_to_run)
     }
 
+    /// A failed fetch is not kept in the module map (HTML "fetch a single module
+    /// script"): the next request for the URL fetches it again. Parse errors stay.
+    fn forget_failed_fetch(&mut self, key: &ModuleKey) {
+        if matches!(self.entries.get(key), Some(ModuleEntry::Failed(LoadError::Message(_)))) {
+            self.entries.remove(key);
+        }
+    }
+
     pub fn has_graph(&self, id: u64) -> bool { self.graphs.contains_key(&id) }
 
     pub fn has_script_loads(&self) -> bool {
@@ -185,12 +263,13 @@ impl DocumentModules {
         self.import_map.parse_and_merge(&dom.text_content(node), base, &self.resolved_specifiers)
     }
 
-    fn reserve(&mut self, key: &ModuleKey, id: u64, limit: usize) -> Result<bool, String> {
-        if self.entries.contains_key(key) { return Ok(false); }
-        if self.entries.len() >= limit { return Err("Document module count limit exceeded".into()); }
+    /// Whether fetch `id` is the one to bring module `key`, which nobody has asked for yet. A document
+    /// may have any number of modules: they count against its JS heap (`PageSession::modules_fit`).
+    fn reserve(&mut self, key: &ModuleKey, id: u64) -> bool {
+        if self.entries.contains_key(key) { return false; }
         self.entries.insert(key.to_owned(), ModuleEntry::Fetching);
         self.url_by_fetch.insert(id, key.to_owned());
-        Ok(true)
+        true
     }
 }
 
@@ -225,6 +304,37 @@ impl WebHost {
         self.module_maps().find_map(|(_, m)| m.graphs.get(&id).map(|g| g.ready_to_run))
     }
 
+    /// Marks a classic script of `doc` as running; `source_url` is `None` for an
+    /// inline script, whose base URL is the document's now. Returns what
+    /// `leave_classic_script` restores.
+    pub(crate) fn enter_classic_script(&mut self, doc: NodeId, source_url: Option<&str>) -> Option<Url> {
+        let base = match source_url.and_then(|u| Url::parse(u).ok()) {
+            Some(url) => url,
+            None => self.document_base(doc),
+        };
+        let mods = doc_mods!(self, doc)?;
+        if source_url.is_none() { mods.classic.inline_base = Some(base.clone()); }
+        mods.classic.running_base.replace(base)
+    }
+
+    pub(crate) fn leave_classic_script(&mut self, doc: NodeId, previous: Option<Url>) {
+        if let Some(mods) = doc_mods!(self, doc) { mods.classic.running_base = previous; }
+    }
+
+    /// The base URL of the script whose code is calling: an external script's own
+    /// URL, the running script's for `eval`, the last inline script's for code
+    /// under the document URL. `None` (`Function`, event handlers) takes the
+    /// document base URL.
+    fn calling_script_base(&mut self, vm: &Vm, doc: NodeId) -> Option<Url> {
+        let location = vm.script_location()?;
+        let (file, _line) = location.rsplit_once(':')?;
+        let document = self.document_url(doc).to_string();
+        let mods = doc_mods!(self, doc)?;
+        if file == "<eval>" { return mods.classic.running_base.clone(); }
+        if file == document { return mods.classic.inline_base.clone(); }
+        Url::parse(file).ok().filter(|u| matches!(u.scheme(), "http" | "https" | "file"))
+    }
+
     fn module_url(&self, mid: ModuleId) -> Option<&Url> {
         self.module_maps().find_map(|(_, m)| m.url_by_module.get(&mid))
     }
@@ -241,24 +351,22 @@ pub(crate) fn module_hooks() -> ModuleHooks {
 fn resolve_meta(cx: &mut JsContext, _: JsValue, args: &[JsValue]) -> JsResult<JsValue> {
     let mid = ModuleId(args[0].as_number().unwrap() as u32);
     let spec = cx.to_string(arg(args, 1))?;
-    with_host(cx, |vm, host| {
-        let doc = host.modules_doc(|m| m.url_by_module.contains_key(&mid));
-        let mods = doc.and_then(|doc| doc_mods!(host, doc)).ok_or_else(|| vm.type_error("The module's document is gone"))?;
-        let base = mods.url_by_module[&mid].clone();
-        let url = mods.resolve(&spec, &base).map_err(|s| vm.type_error(&s))?;
-        Ok(vm.new_string(&url.to_string()))
-    })
+    let (vm, host) = host_parts(cx)?;
+    let doc = host.modules_doc(|m| m.url_by_module.contains_key(&mid));
+    let mods = doc.and_then(|doc| doc_mods!(host, doc)).ok_or_else(|| vm.type_error("The module's document is gone"))?;
+    let base = mods.url_by_module[&mid].clone();
+    let url = mods.resolve(&spec, &base).map_err(|s| vm.type_error(&s))?;
+    Ok(vm.new_string(&url.to_string()))
 }
 
 fn init_import_meta(cx: &mut JsContext, mid: ModuleId, meta: ObjId) -> JsResult<()> {
-    with_host(cx, |vm, host| {
-        let url = vm.new_string(&host.module_url(mid).map(ToString::to_string).unwrap_or_default());
-        field(vm, meta, "url", url);
-        let cb = *host.modules.resolve_cb.get_or_insert_with(|| vm.new_native_fn("resolve", 1, resolve_meta, false));
-        let resolve = bound(vm, cb, vec![JsValue::number(mid.0 as f64)]);
-        field(vm, meta, "resolve", JsValue::from_obj(resolve));
-        Ok(())
-    })
+    let (vm, host) = host_parts(cx)?;
+    let url = vm.new_string(&host.module_url(mid).map(ToString::to_string).unwrap_or_default());
+    field(vm, meta, "url", url);
+    let cb = *host.modules.resolve_cb.get_or_insert_with(|| crate::frames::shared_native(vm, "resolve", 1, resolve_meta));
+    let resolve = bound(vm, cb, vec![JsValue::number(mid.0 as f64)]);
+    field(vm, meta, "resolve", JsValue::from_obj(resolve));
+    Ok(())
 }
 
 fn dynamic_import(cx: &mut JsContext, referrer: Option<ModuleId>, spec: &str) -> JsResult<ObjId> {
@@ -266,12 +374,41 @@ fn dynamic_import(cx: &mut JsContext, referrer: Option<ModuleId>, spec: &str) ->
 }
 
 pub(crate) fn typed_dynamic_import(cx: &mut JsContext, referrer: Option<ModuleId>, spec: &str, kind: ModuleType) -> JsResult<ObjId> {
+    import_module(cx, referrer, spec, RuntimeModuleKind::from(kind))
+}
+
+/// `import()` with its attributes as written, which lets the page name the
+/// module types the engine has none of (`css`).
+fn attributed_import(cx: &mut JsContext, referrer: Option<ModuleId>, spec: &str, phase: ImportPhase, attrs: &[(Rc<str>, Rc<str>)]) -> JsResult<ObjId> {
+    let mut kind = RuntimeModuleKind::JavaScript;
+    for (name, value) in attrs {
+        match (&**name == "type").then(|| RuntimeModuleKind::of_attribute(value)).flatten() {
+            Some(found) => kind = found,
+            None => return Err(cx.vm.type_error(&format!("Import attribute '{name}' is not supported"))),
+        }
+    }
+    if phase == ImportPhase::Source {
+        return Err(cx.vm.throw_error(makepad_js::ErrorKind::SyntaxError, "Module does not have a source phase representation"));
+    }
+    import_module(cx, referrer, spec, kind)
+}
+
+/// Set wherever page code is about to run.
+pub(crate) fn install_import_hook(js: &mut JsRuntime) {
+    js.set_attributed_import_hook(Some(attributed_import));
+}
+
+fn import_module(cx: &mut JsContext, referrer: Option<ModuleId>, spec: &str, kind: RuntimeModuleKind) -> JsResult<ObjId> {
     // `import()` resolves against, and loads into, the module's or the calling script's document.
     let (doc, url) = with_host(cx, |vm, h| {
         let doc = referrer.and_then(|m| h.modules_doc(|mods| mods.url_by_module.contains_key(&m)))
             .or_else(|| crate::frames_nav::caller_doc(vm, h)).unwrap_or(h.page.doc);
-        let base = match referrer.and_then(|m| h.module_url(m)) {
-            Some(url) => url.clone(),
+        let script_base = match referrer {
+            Some(m) => h.module_url(m).cloned(),
+            None => h.calling_script_base(vm, doc),
+        };
+        let base = match script_base {
+            Some(url) => url,
             None if doc == h.page.doc => h.page.base.clone(),
             None => h.document_base(doc),
         };
@@ -283,9 +420,9 @@ pub(crate) fn typed_dynamic_import(cx: &mut JsContext, referrer: Option<ModuleId
     let cap = Capability::new(cx);
     cx.root_reset(mark);
     let cap = cap?;
-    let key = ModuleKey::External(url.to_string(), RuntimeModuleKind::from(kind));
-    // A module whose fetch already failed rejects at once, with no host turn.
-    let failed = with_host(cx, |vm, h| Ok(match doc_mods!(h, doc).and_then(|m| m.entries.get(&key)) {
+    let key = ModuleKey::External(url.to_string(), kind);
+    // A module that does not parse rejects at once, with no host turn.
+    let failed = with_host(cx, |vm, h| Ok(match doc_mods!(h, doc).and_then(|m| { m.forget_failed_fetch(&key); m.entries.get(&key) }) {
         Some(ModuleEntry::Failed(e)) => Some(e.exception(vm)),
         _ => None,
     }))?;
@@ -294,24 +431,23 @@ pub(crate) fn typed_dynamic_import(cx: &mut JsContext, referrer: Option<ModuleId
         cap.settle(cx, Err(e))?;
         return Ok(cap.promise());
     }
-    with_host(cx, |vm, h| {
-        let graph_id = h.fresh_id();
-        let credentials = CredentialsMode::SameOrigin;
-        let limit = h.config.max_modules_per_document;
-        let mods = doc_mods!(h, doc).ok_or_else(|| vm.type_error("The document is not active"))?;
-        let submitted = mods.reserve(&key, graph_id, limit).map_err(|e| vm.type_error(&e))?;
-        mods.graphs.insert(graph_id, PendingGraph {
-            root_url: key, target: GraphTarget::DynamicImport { cap }, credentials, ready_to_run: false, error: None,
-        });
-        let blob = if url.scheme() == "blob" {
-            h.blob_urls.get(url.to_string().split('#').next().unwrap()).cloned()
-        } else { None };
-        let action = if submitted {
-            HostAction::ModuleFetch { url_id: graph_id, url, credentials, blocks_load: false, blob }
-        } else { HostAction::ModuleAdvance };
-        h.actions.push(action);
-        Ok(cap.promise())
-    })
+    let (vm, h) = host_parts(cx)?;
+    let graph_id = h.fresh_id();
+    let script = h.current_script.map(|(_, n)| h.element_nonce(n).to_owned());
+    let mods = doc_mods!(h, doc).ok_or_else(|| vm.type_error("The document is not active"))?;
+    let submitted = mods.reserve(&key, graph_id);
+    let nonce = referrer.and_then(|m| mods.nonce_by_module.get(&m).cloned()).or(script).unwrap_or_default();
+    let credentials = CredentialsMode::SameOrigin;
+    mods.graphs.insert(graph_id, PendingGraph::new(key, ModuleSource { nonce, parser_inserted: false },
+        GraphTarget::DynamicImport { cap }, credentials));
+    let blob = if url.scheme() == "blob" {
+        h.blob_url(&url).map(|entry| entry.blob.clone())
+    } else { None };
+    let action = if submitted {
+        HostAction::ModuleFetch { url_id: graph_id, url, credentials, blocks_load: false, blob }
+    } else { HostAction::ModuleAdvance };
+    h.actions.push(action);
+    Ok(cap.promise())
 }
 
 fn settled(cx: &mut JsContext, _: JsValue, args: &[JsValue]) -> JsResult<JsValue> {
@@ -369,6 +505,8 @@ pub(crate) fn javascript_mime(essence: &str) -> bool {
 impl PageSession {
     pub(crate) fn parse_import_map_script(&mut self, node: NodeId, events: &mut Events) {
         let doc = self.host.owner_document(node);
+        let text = self.host.page.dom.text_content(node);
+        if !self.host.csp_allows_inline(None, doc, Some(node), Inline::Script, &text) { return; }
         let base = if doc == self.host.page.doc { self.host.page.base.clone() } else { self.host.document_base(doc) };
         let Some(mods) = doc_mods!(self.host, doc) else { return };
         let result = mods.parse_import_map_node(&self.host.page.dom, &base, node);
@@ -385,6 +523,11 @@ impl PageSession {
     pub(crate) fn prepare_module_script(&mut self, node: NodeId, parser_inserted: bool, asynchronous: bool, src: Option<&str>, events: &mut Events) {
         let id = self.host.fresh_id();
         let doc = self.host.owner_document(node);
+        if src.is_none() {
+            let text = self.host.page.dom.text_content(node);
+            if !self.host.csp_allows_inline(None, doc, Some(node), Inline::Script, &text) { return; }
+        }
+        let script = ModuleSource { nonce: self.host.element_nonce(node).to_owned(), parser_inserted };
         let base = self.host.document_base(doc);
         // A frame document's module scripts load into its own module map and run in its realm.
         let frame = if doc == self.host.page.doc { None } else {
@@ -417,33 +560,22 @@ impl PageSession {
         };
         let integrity = dom.get_attr(node, "integrity").filter(|s| !s.trim().is_empty()).map(str::to_owned);
         let source = external.is_none().then(|| dom.text_content(node));
-        let limit = self.config.max_modules_per_document;
         let mods = doc_mods!(self.host, doc).expect("an active document");
-        mods.graphs.insert(id, PendingGraph {
-            root_url: key.clone(), credentials, target, ready_to_run: false, error: None,
-        });
-        let result = match external {
-            Some(Ok(url)) => match mods.reserve(&key, id, limit) {
-                Ok(true) => {
-                    if let Some(int) = integrity { mods.integrity_by_fetch.insert(id, int); }
-                    return self.submit_module_fetch(id, url, credentials, true, None, events);
-                }
-                other => other.map(|_| ()),
+        mods.forget_failed_fetch(&key);
+        mods.graphs.insert(id, PendingGraph::new(key.clone(), script.clone(), target, credentials));
+        match external {
+            Some(Ok(url)) => if mods.reserve(&key, id) {
+                if let Some(int) = integrity { mods.integrity_by_fetch.insert(id, int); }
+                self.worker.set_element_referrer(crate::fetch_worker::ResourceOverrideKey::Module(id), self.host.page.dom.get_attr(node, "referrerpolicy"));
+                return self.submit_module_fetch(id, url, credentials, true, None, events);
             },
-            Some(Err(error)) => Err(error),
-            None if mods.entries.len() >= limit => Err("Document module count limit exceeded".into()),
-            None => {
-                self.compile_document_module(doc, key, &source.unwrap_or_default(), base);
-                Ok(())
-            }
-        };
-        if let Err(msg) = result {
-            if let Some(graph) = doc_mods!(self.host, doc).and_then(|m| m.graphs.get_mut(&id)) { graph.error = Some(LoadError::Message(msg)); }
+            Some(Err(error)) => mods.graphs.get_mut(&id).unwrap().error = Some(LoadError::Message(error)),
+            None => self.compile_document_module(doc, key, &source.unwrap_or_default(), base, script.nonce),
         }
         self.advance_doc_modules(doc, events);
     }
 
-    fn compile_document_module(&mut self, doc: NodeId, key: ModuleKey, source: &str, base: Url) {
+    fn compile_document_module(&mut self, doc: NodeId, key: ModuleKey, source: &str, base: Url, nonce: String) {
         let js = self.js.as_mut().expect("script-enabled document");
         let Some(mods) = doc_mods!(self.host, doc) else { return };
         let url_str = base.to_string();
@@ -486,6 +618,7 @@ impl PageSession {
                     deps.push((ModuleKey::External(url.to_string(), kind), url));
                 }
                 mods.url_by_module.insert(id, base);
+                if !nonce.is_empty() { mods.nonce_by_module.insert(id, nonce); }
                 Ok(ModuleEntry::Ready { id, dep_urls: deps })
             });
         let ready = match &compiled { Ok(ModuleEntry::Ready { id, .. }) => Some(*id), _ => None };
@@ -508,7 +641,7 @@ impl PageSession {
     pub(crate) fn submit_module_fetch(
         &mut self,
         url_id: u64,
-        url: Url,
+        mut url: Url,
         credentials: CredentialsMode,
         blocks_load: bool,
         blob: Option<crate::blob_js::BlobData>,
@@ -516,13 +649,23 @@ impl PageSession {
     ) {
         // A fetch whose document navigated or went away has no owner left.
         let Some(doc) = self.host.modules_doc(|m| m.url_by_fetch.contains_key(&url_id)) else { return };
+        self.host.settle_meta_policies(doc);
+        self.host.upgrade_insecure(doc, &mut url);
+        if !self.csp_allows_module(doc, url_id, &url, None) {
+            return self.module_arrived(url_id, Err(format!("Content-Security-Policy refused the module {url}")), events);
+        }
         if let Some(blob) = blob {
+            let bytes = match blob.read_all_bytes() {
+                Ok(bytes) => bytes,
+                Err(e) => return self.module_arrived(url_id, Err(format!("The module blob {url} could not be read: {e}")), events),
+            };
             let payload = DecodedPayload::Bytes {
-                bytes: blob.slice_bytes().to_vec(),
+                bytes,
                 content_type: (!blob.mime.is_empty()).then_some(blob.mime),
                 headers: Vec::new(),
                 final_url: url,
                 status: 200,
+                status_text: Some("OK".into()),
                 redirected: false, manual_redirect: false,
                 same_origin_chain: true,
             };
@@ -531,8 +674,8 @@ impl PageSession {
         }
         let result = if self.pending.is_some() {
             Err("Document is navigating".into())
-        } else if self.requested >= self.config.max_subresources {
-            Err("Document subresource limit exceeded".into())
+        } else if !self.config.loads_subresources() {
+            Err("Subresources are off".into())
         } else {
             self.requested += 1;
             let fetch_id = FetchId(self.handle());
@@ -550,6 +693,7 @@ impl PageSession {
                 let meta = makepad_web_net::FetchMetadata {
                     destination: crate::fetch_worker::destination(kind), referrer: self.host.document_referrer_url(doc),
                     referrer_policy: self.host.document_referrer_policy(doc), user_activated: false,
+                    embedder_policy: self.host.document_coep(doc),
                 };
                 self.worker.submit_with_meta(job, meta, None, None)
             }
@@ -560,16 +704,54 @@ impl PageSession {
         }
     }
 
+    pub(crate) fn csp_allows_module_redirect(&mut self, url_id: u64, url: &Url, next: &Url) -> bool {
+        let Some(doc) = self.host.modules_doc(|m| m.url_by_fetch.contains_key(&url_id)) else { return true };
+        self.csp_allows_module(doc, url_id, url, Some(next))
+    }
+
+    /// Whether the policies of `doc` let the module fetch `url_id` go to `url`, or use what came
+    /// from where redirects led.
+    fn csp_allows_module(&mut self, doc: NodeId, url_id: u64, url: &Url, redirected_to: Option<&Url>) -> bool {
+        if self.host.csp(doc).is_none() { return true; }
+        let Some(mods) = doc_mods!(self.host, doc) else { return true };
+        let graph = mods.graph_by_fetch.get(&url_id).copied().unwrap_or(url_id);
+        let source = mods.graphs.get(&graph).map(|g| g.source.clone()).unwrap_or_default();
+        let integrity = mods.integrity_by_fetch.get(&url_id).cloned().unwrap_or_default();
+        let destination = match mods.url_by_fetch[&url_id].kind() {
+            RuntimeModuleKind::JavaScript => Destination::Script,
+            RuntimeModuleKind::Css => Destination::Style,
+            // Data, as far as policies go.
+            _ => Destination::Connect,
+        };
+        self.host.csp_allows_request(doc, &Request { nonce: &source.nonce, integrity: &integrity,
+            parser_inserted: source.parser_inserted, redirected_to, ..Request::new(url, destination) }, None)
+    }
+
     pub(crate) fn module_arrived(&mut self, url_id: u64, result: Result<DecodedPayload, String>, events: &mut Events) {
         let Some(doc) = self.host.modules_doc(|m| m.url_by_fetch.contains_key(&url_id)) else { return };
         let mods = doc_mods!(self.host, doc).expect("the fetch's document");
+        let asked = match &mods.url_by_fetch[&url_id] { ModuleKey::External(url, _) => Url::parse(url).ok(), ModuleKey::Inline(_) => None };
+        let result = match (result, asked) {
+            (Ok(DecodedPayload::Bytes { redirected: true, final_url, .. }), Some(asked))
+                if !self.csp_allows_module(doc, url_id, &asked, Some(&final_url)) => Err(format!("Content-Security-Policy refused the module {final_url}")),
+            (other, _) => other,
+        };
+        let result = if result.is_err() || self.modules_fit() { result } else { Err("Out of memory: the modules exceed the JavaScript heap limit".into()) };
+        let mods = doc_mods!(self.host, doc).expect("the fetch's document");
         let key = mods.url_by_fetch.remove(&url_id).expect("the fetch's module");
         let integrity = mods.integrity_by_fetch.remove(&url_id);
-        let result = match (integrity, result) {
-            (Some(expected), Ok(DecodedPayload::Bytes { bytes, .. })) if !crate::sri::matches_integrity(&expected, &bytes) => {
+        let graph = mods.graph_by_fetch.remove(&url_id).unwrap_or(url_id);
+        let nonce = mods.graphs.get(&graph).map(|g| g.source.nonce.clone()).unwrap_or_default();
+        let result = match result {
+            Ok(DecodedPayload::Bytes { status, final_url, .. }) if !ok_status(status) => {
+                Err(format!("HTTP status {status} for {final_url}"))
+            }
+            // Modules are asked for with CORS, so the document may read whatever came.
+            Ok(DecodedPayload::Bytes { bytes, same_origin_chain, .. }) if integrity.as_deref().is_some_and(|expected|
+                crate::fetch_worker::url_fetch_meta::check_integrity(expected, RequestMode::Cors, same_origin_chain, &bytes).is_err()) => {
                 Err("Failed module integrity check".into())
             }
-            (_, other) => other,
+            other => other,
         };
         let failed = |msg: String| Some(Err(LoadError::Message(msg)));
         // A JavaScript module records itself; any other kind is a leaf `(module, final URL)`.
@@ -580,7 +762,7 @@ impl PageSession {
                 } else {
                     match String::from_utf8(bytes) {
                         Ok(source) => {
-                            self.compile_document_module(doc, key.clone(), source.strip_prefix('\u{feff}').unwrap_or(&source), final_url);
+                            self.compile_document_module(doc, key.clone(), source.strip_prefix('\u{feff}').unwrap_or(&source), final_url, nonce);
                             None
                         }
                         Err(_) => failed(format!("Invalid UTF-8 module at {final_url}")),
@@ -642,82 +824,72 @@ impl PageSession {
                 }
                 Err(e) => ModuleEntry::Failed(e),
             };
-            mods.entries.insert(key, entry);
+            // Every script already waiting on this fetch gets its result, even
+            // if one of their handlers requests the URL again first.
+            if let ModuleEntry::Failed(error @ LoadError::Message(_)) = &entry {
+                for graph in mods.graphs.values_mut().filter(|g| !g.ready_to_run && g.root_url == key) {
+                    graph.error.get_or_insert_with(|| error.clone());
+                }
+            }
+            mods.entries.insert(key.clone(), entry);
         }
+        if let Some(mods) = doc_mods!(self.host, doc) { mods.arrived.push(key); }
         self.advance_doc_modules(doc, events);
+    }
+
+    /// Whether the JS heap has room for another module. Modules are never freed and no script runs
+    /// while a graph loads, so nothing else would stop a graph without end. The last eighth stays
+    /// free for the page to run in.
+    fn modules_fit(&mut self) -> bool {
+        let Some(js) = self.js.as_mut() else { return true };
+        let spare = js.budget().max_heap_bytes / 8;
+        if js.heap_room() >= spare { return true; }
+        js.collect_garbage(Some(&mut self.host));
+        js.heap_room() >= spare
     }
 }
 
-/// Walk the graph in spec DFS pre-order. Test membership before the depth limit
-/// so a cycle's back edge never counts as a new descendant. Continue fetching
-/// all reachable descendants before settling so network/MIME errors take
-/// priority over parse errors (HTML §8.1.6.3.5).
 enum GraphState {
-    Loading(Vec<(ModuleKey, Url)>),
+    Loading { seen: HashSet<ModuleKey>, waits_for: HashSet<ModuleKey>, missing: Vec<(ModuleKey, Url)> },
     Ready(Vec<(ModuleId, usize, ModuleId)>),
 }
 
 impl DocumentModules {
-    fn inspect(&self, root: &ModuleKey, max_depth: usize) -> Result<GraphState, LoadError> {
-        #[allow(clippy::too_many_arguments)]
-        fn walk<'a>(
-            mods: &'a DocumentModules,
-            key: &'a ModuleKey,
-            url: Option<&'a Url>,
-            depth: usize,
-            max_depth: usize,
-            seen: &mut HashSet<&'a ModuleKey>,
-            missing: &mut Vec<(ModuleKey, Url)>,
-            fetching: &mut bool,
-            edges: &mut Vec<(ModuleId, usize, ModuleId)>,
-            net_err: &mut Option<LoadError>,
-            js_err: &mut Option<LoadError>,
-        ) {
-            if depth > max_depth {
-                if net_err.is_none() {
-                    *net_err = Some(LoadError::Message("Module graph depth limit exceeded".into()));
-                }
-                return;
-            }
-            match mods.entries.get(key) {
-                None => match url {
-                    Some(u) => missing.push((key.clone(), u.clone())),
-                    None if net_err.is_none() => *net_err = Some(LoadError::Message("Module root unavailable".into())),
-                    None => {}
-                },
-                Some(ModuleEntry::Fetching) => *fetching = true,
-                Some(ModuleEntry::Failed(e @ LoadError::Message(_))) => {
-                    if net_err.is_none() { *net_err = Some(e.clone()); }
-                }
-                Some(ModuleEntry::Failed(e @ LoadError::Exception(..))) => {
-                    if js_err.is_none() { *js_err = Some(e.clone()); }
-                }
-                Some(ModuleEntry::Ready { id, dep_urls }) => {
-                    for (i, (dep, dep_url)) in dep_urls.iter().enumerate() {
-                        if let Some(ModuleEntry::Ready { id: child, .. }) = mods.entries.get(dep) {
-                            edges.push((*id, i, *child));
-                        }
-                        if seen.insert(dep) {
-                            walk(mods, dep, Some(dep_url), depth + 1, max_depth, seen, missing, fetching, edges, net_err, js_err);
-                        }
-                    }
-                }
-            }
-        }
-        let mut seen = HashSet::from([root]);
+    /// Walks the graph from `root` in spec DFS pre-order, with a stack of its own as import chains
+    /// have any length. All reachable descendants are in before it settles, so network and MIME
+    /// errors take priority over parse errors (HTML §8.1.6.3.5).
+    fn inspect(&self, root: &ModuleKey) -> Result<GraphState, LoadError> {
+        let mut seen = HashSet::new();
+        let mut waits_for = HashSet::new();
         let mut missing = Vec::new();
-        let mut fetching = false;
         let mut edges = Vec::new();
-        let mut net_err = None;
-        let mut js_err = None;
-        walk(self, root, None, 0, max_depth, &mut seen, &mut missing, &mut fetching, &mut edges, &mut net_err, &mut js_err);
-        if fetching || !missing.is_empty() {
-            return Ok(GraphState::Loading(missing));
+        let (mut net_err, mut js_err) = (None, None);
+        let mut todo = vec![(root, None)];
+        while let Some((key, url)) = todo.pop() {
+            if !seen.insert(key) { continue; }
+            match self.entries.get(key) {
+                None => match url {
+                    Some(url) => { waits_for.insert(key.clone()); missing.push((key.clone(), Url::clone(url))); }
+                    None => { net_err.get_or_insert_with(|| LoadError::Message("Module root unavailable".into())); }
+                },
+                Some(ModuleEntry::Fetching) => { waits_for.insert(key.clone()); }
+                Some(ModuleEntry::Failed(e @ LoadError::Message(_))) => { net_err.get_or_insert_with(|| e.clone()); }
+                Some(ModuleEntry::Failed(e @ LoadError::Exception(..))) => { js_err.get_or_insert_with(|| e.clone()); }
+                Some(ModuleEntry::Ready { id, dep_urls }) => {
+                    for (i, (dep, _)) in dep_urls.iter().enumerate() {
+                        if let Some(ModuleEntry::Ready { id: child, .. }) = self.entries.get(dep) { edges.push((*id, i, *child)); }
+                    }
+                    todo.extend(dep_urls.iter().rev().map(|(dep, url)| (dep, Some(url))));
+                }
+            }
         }
-        if let Some(e) = net_err.or(js_err) {
-            return Err(e);
+        if !waits_for.is_empty() {
+            return Ok(GraphState::Loading { seen: seen.into_iter().cloned().collect(), waits_for, missing });
         }
-        Ok(GraphState::Ready(edges))
+        match net_err.or(js_err) {
+            Some(e) => Err(e),
+            None => Ok(GraphState::Ready(edges)),
+        }
     }
 }
 
@@ -730,4 +902,4 @@ struct ModuleFetch {
 
 #[path = "modules_eval.rs"]
 mod modules_eval;
-use modules_eval::js_str_lit;
+pub(crate) use modules_eval::js_str_lit;

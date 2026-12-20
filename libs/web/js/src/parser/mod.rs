@@ -2,13 +2,14 @@
 //! with automatic semicolon insertion (ECMA-262 §12.10) and strict-mode
 //! directives.
 //!
-//! The parser also does the first half of scope analysis: it gathers each
-//! function's hoisted `var` names and whether it needs an `arguments` object,
-//! so the compiler can lay out a function's frame before emitting its body.
+//! Each function is checked in its own lexical context. A cold function
+//! leaves only its header, free names and child spans in the parent.
 
 use crate::ast::*;
 use crate::atom::{Atom, AtomTable};
-use crate::bytecode::FuncKind;
+use crate::bytecode::{DirectEvalSite, FuncKind};
+use crate::lazy::{LazyParse, LC_ALLOW_SUPER_CALL, LC_CLASS_INITIALIZER, LC_IN_FUNCTION, LC_SELF_BINDING};
+use crate::fast_hash::FastHashSet;
 use crate::lexer::Lexer;
 use crate::token::{Kw, ParseError, Tok, Token, P};
 use crate::value::number_to_string;
@@ -20,18 +21,73 @@ type PResult<T> = Result<T, ParseError>;
 /// source is a SyntaxError instead of a native stack overflow.
 const MAX_NESTING: u32 = 300;
 
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum Mode {
+    /// Retain this function and all its descendants.
+    #[default]
+    Eager,
+    /// Retain this function, but allow skimming its children.
+    Full,
+    /// Check the entire subtree and release its arena entries.
+    Skim,
+}
+
+#[derive(Clone, Copy)]
+enum Form {
+    Declaration,
+    Expression { pife: bool },
+    Class,
+    StaticBlock,
+}
+
+#[derive(Clone, Copy)]
+struct FunctionStart {
+    mark: AstMark,
+    start: usize,
+    parse: LazyParse,
+}
+
+// A parenthesized expression can turn out to be an arrow parameter list.
+// Keep its effects separate until the token after the closing paren.
+#[derive(Default)]
+struct Uses {
+    has_direct_eval: bool,
+    dynamic: bool,
+    reads_receiver: bool,
+    captures_receiver: bool,
+    /// How often the function names `arguments`, and how many of these are the list of an
+    /// `f.apply(this, arguments)`.
+    arguments: u32,
+    forwarded_arguments: u32,
+}
+
+impl Uses {
+    fn merge(&mut self, other: Self) {
+        self.has_direct_eval |= other.has_direct_eval;
+        self.dynamic |= other.dynamic;
+        self.reads_receiver |= other.reads_receiver;
+        self.captures_receiver |= other.captures_receiver;
+        self.arguments += other.arguments;
+        self.forwarded_arguments += other.forwarded_arguments;
+    }
+
+    fn forwards_arguments(&self) -> bool {
+        self.arguments != 0 && self.arguments == self.forwarded_arguments && !self.dynamic && !self.has_direct_eval
+    }
+}
+
 #[derive(Default)]
 struct FnCtx {
+    mode: Mode,
+    lexical: u8,
+    uses: Uses,
     is_module_top: bool,
     saw_tla: bool,
     is_async: bool,
     is_generator: bool,
     in_params: bool,
-    has_direct_eval: bool,
-    reads_receiver: bool,
-    captures_receiver: bool,
     var_names: Vec<Atom>,
-    uses_arguments: bool,
+    var_seen: FastHashSet<Atom>,
     strict: bool,
     strict_directive: bool,
     in_initializer: bool,
@@ -55,27 +111,55 @@ pub struct Parser<'a> {
     peeked: Option<Token>,
     /// End offset of the last consumed token (function source spans).
     prev_end: usize,
+    prev_line: u32,
+    /// Immediately after an opening parenthesis or a unary PIFE prefix.
+    pife: bool,
     funcs: Vec<FnCtx>,
     depth: u32,
     /// Inside a `for (` head, where `in` is not a binary operator.
     no_in: bool,
     /// Array and object literals with a comma after a spread element: no
     /// destructuring pattern.
-    rest_comma: std::collections::HashSet<u32>,
+    rest_comma: ExprSet,
     /// The identifier expression last read from a token with escapes.
     escaped_ident: Option<ExprId>,
     /// Index in `Ast::sources` of the text the lexer is reading.
     source_index: u8,
-    /// Records `Ast::lazy_parse`: off for a text with lone surrogates, which
-    /// a deferred compile could not read again.
-    record_lazy: bool,
     /// Set while parsing one function again (`parse_lazy`).
     reparse: Option<lazy::Reparse<'a>>,
 }
 
 /// Parses a whole script; the returned function node is its top-level code.
 pub fn parse_script(src: &str, atoms: &mut AtomTable) -> PResult<(Ast, FuncNodeId)> {
-    parse_program(src, &[], atoms, false, false)
+    parse_script_with_lazy(src, atoms, true)
+}
+
+pub fn parse_script_with_lazy(src: &str, atoms: &mut AtomTable, lazy: bool) -> PResult<(Ast, FuncNodeId)> {
+    parse_program(src, &[], atoms, false, false, None, lazy, Source::Script)
+}
+
+/// Embedder functions print as native code, even before their first call.
+pub fn parse_builtin_script(src: &str, atoms: &mut AtomTable, lazy: bool) -> PResult<(Ast, FuncNodeId)> {
+    parse_program(src, &[], atoms, false, false, None, lazy, Source::Builtin)
+}
+
+#[derive(Clone, Copy)]
+enum Source { Script, Builtin }
+
+/// Reads just the callee at a failing call site. Use the same grammar as
+/// the first parse so that escapes, literal keys and grouping agree.
+pub(crate) fn parse_callee(src: &str, atoms: &mut AtomTable, func: &crate::bytecode::FunctionBytecode) -> PResult<(Ast, ExprId)> {
+    let in_module = func.module_id().is_some() && func.strict();
+    let mut p = Parser::new_with_mode(src, atoms, false, !in_module)?;
+    p.in_module = in_module;
+    p.ast.can_reparse = false;
+    p.funcs.push(FnCtx {
+        is_async: func.is_async(), is_generator: func.is_generator(), strict: func.strict(), super_prop: true,
+        ..FnCtx::default()
+    });
+    let callee = p.left_hand_side()?;
+    if p.tok.tok != Tok::Eof { return p.unexpected(); }
+    Ok((p.ast, callee))
 }
 
 /// Parses eval code; `super_prop` says it may hold a `super` property, and
@@ -86,8 +170,10 @@ pub(crate) fn parse_eval_utf16(
     atoms: &mut AtomTable,
     strict: bool,
     super_prop: bool,
+    site: Option<&DirectEvalSite>,
+    lazy: bool,
 ) -> PResult<(Ast, FuncNodeId)> {
-    parse_program(src, surrogates, atoms, strict, super_prop)
+    parse_program(src, surrogates, atoms, strict, super_prop, site, lazy, Source::Script)
 }
 
 fn parse_program(
@@ -96,9 +182,19 @@ fn parse_program(
     atoms: &mut AtomTable,
     strict: bool,
     super_prop: bool,
+    site: Option<&DirectEvalSite>,
+    lazy: bool,
+    source: Source,
 ) -> PResult<(Ast, FuncNodeId)> {
     let mut p = Parser::new_with_surrogates(src, surrogates, atoms, true, true)?;
-    p.funcs.push(FnCtx { strict, super_prop, ..FnCtx::default() });
+    p.ast.hidden_source = matches!(source, Source::Builtin);
+    let lexical = site.map_or(0, |site| {
+        u8::from(site.in_function) * LC_IN_FUNCTION
+            | u8::from(site.allow_super_call) * LC_ALLOW_SUPER_CALL
+            | u8::from(site.class_initializer) * LC_CLASS_INITIALIZER
+    });
+    let mode = if lazy && p.ast.can_reparse && site.is_none() { Mode::Full } else { Mode::Eager };
+    p.funcs.push(FnCtx { strict, super_prop, mode, lexical, ..FnCtx::default() });
     let mut body = p.directives()?;
     while p.tok.tok != Tok::Eof {
         let item = p.statement_list_item()?;
@@ -106,24 +202,29 @@ fn parse_program(
         body.push(item);
     }
     let ctx = p.funcs.pop().expect("script context");
+    if mode == Mode::Full && ctx.uses.has_direct_eval && p.has_skipped_since(0) {
+        drop(p);
+        return parse_program(src, surrogates, atoms, strict, super_prop, site, false, source);
+    }
     let node = FuncNode {
         class_initializer: false,
         is_async: false,
         is_generator: false,
         name: None,
-        params: Vec::new(),
-        body,
+        code: FuncCode::new(Vec::new(), body, ctx.var_names),
+        source: None,
         kind: FuncKind::Script,
         strict: ctx.strict,
-        var_names: ctx.var_names,
         uses_arguments: false,
+        forwards_arguments: false,
         param_has_direct_eval: false,
-        body_has_direct_eval: ctx.has_direct_eval,
-        captures_receiver: ctx.captures_receiver,
+        body_has_direct_eval: ctx.uses.has_direct_eval,
+        captures_receiver: ctx.uses.captures_receiver,
         implicit_super: false,
         line: 1,
     };
     let id = p.ast.add_func(node);
+    p.check_function(id, lexical, true, &[], site)?;
     Ok((p.ast, id))
 }
 
@@ -141,10 +242,10 @@ pub(crate) fn parse_function_flags(
     // terminator, so a leading `-->` is not an HTML close comment (Annex B).
     let mut p = Parser::new_with_surrogates_at(params, &[], atoms, false, true, false)?;
     p.funcs.push(FnCtx::default());
-    p.funcs.push(FnCtx { is_async, is_generator, in_params: true, ..FnCtx::default() });
+    p.funcs.push(FnCtx { is_async, is_generator, in_params: true, lexical: LC_IN_FUNCTION, ..FnCtx::default() });
     let names = p.params_to(true)?;
     p.ctx().in_params = false;
-    let param_eval = std::mem::take(&mut p.ctx().has_direct_eval);
+    let param_eval = std::mem::take(&mut p.ctx().uses.has_direct_eval);
     p.lx = Lexer::new_with_mode(body_src, false, true);
     p.ast.sources.push(Rc::from(body_src));
     p.source_index = 1;
@@ -168,20 +269,19 @@ pub(crate) fn parse_function_flags(
         is_async,
         is_generator,
         name: Some(Atom::ANONYMOUS),
-        params: names,
-        body,
+        code: FuncCode::new(names, body, ctx.var_names),
+        source: Some(text),
         kind: FuncKind::Normal,
         strict: ctx.strict,
         param_has_direct_eval: param_eval,
-        body_has_direct_eval: ctx.has_direct_eval,
-        uses_arguments: ctx.uses_arguments,
-        captures_receiver: ctx.captures_receiver,
-        var_names: ctx.var_names,
+        body_has_direct_eval: ctx.uses.has_direct_eval,
+        uses_arguments: ctx.uses.arguments != 0,
+        forwards_arguments: ctx.uses.forwards_arguments() && !param_eval,
+        captures_receiver: ctx.uses.captures_receiver,
         implicit_super: false,
         line: 1,
     });
-    p.ast.func_spans.resize(root.0 as usize + 1, None);
-    p.ast.func_spans[root.0 as usize] = Some(text);
+    p.check_function(root, LC_IN_FUNCTION, true, &[], None)?;
     Ok((p.ast, root))
 }
 
@@ -216,7 +316,7 @@ impl<'a> Parser<'a> {
         let mut lx = Lexer::new_with_surrogates(src, surrogates, allow_hashbang, allow_html_comments);
         lx.set_at_line_start(at_line_start);
         let mut p = Self::from_lexer(lx, atoms, Rc::from(src))?;
-        p.record_lazy = surrogates.is_empty();
+        p.ast.can_reparse = surrogates.is_empty();
         Ok(p)
     }
 
@@ -227,17 +327,18 @@ impl<'a> Parser<'a> {
             lx,
             in_module: false,
             atoms,
-            ast: Ast { sources: vec![source], ..Ast::default() },
+            ast: Ast { sources: vec![source], can_reparse: true, ..Ast::default() },
             tok,
             peeked: None,
             prev_end: 0,
+            prev_line: 1,
+            pife: false,
             funcs: Vec::new(),
             depth: 0,
             no_in: false,
             rest_comma: Default::default(),
             escaped_ident: None,
             source_index: 0,
-            record_lazy: true,
             reparse: None,
         })
     }
@@ -266,6 +367,8 @@ impl<'a> Parser<'a> {
             }
         }
         self.prev_end = self.tok.end;
+        self.prev_line = self.tok.end_line;
+        self.pife = self.is_p(P::LParen);
         let next = match self.peeked.take() {
             Some(t) => t,
             None => self.lx.next_token(self.atoms)?,
@@ -331,8 +434,8 @@ impl<'a> Parser<'a> {
     fn is_strict_reserved(&self, a: Atom) -> bool {
         matches!(a, Atom::LET | Atom::STATIC | Atom::YIELD)
             || matches!(
-                &*self.atoms.to_rc(a),
-                "implements" | "interface" | "package" | "private" | "protected" | "public"
+                self.atoms.as_str(a),
+                Some("implements" | "interface" | "package" | "private" | "protected" | "public")
             )
     }
 
@@ -459,8 +562,15 @@ impl<'a> Parser<'a> {
     }
 
     fn declare_var(&mut self, name: Atom) {
+        const LINEAR: usize = 16;
         let ctx = self.ctx();
-        if !ctx.var_names.contains(&name) {
+        if ctx.var_names.len() <= LINEAR {
+            if ctx.var_names.contains(&name) { return; }
+            ctx.var_names.push(name);
+            if ctx.var_names.len() > LINEAR {
+                ctx.var_seen.extend(ctx.var_names.iter().copied());
+            }
+        } else if ctx.var_seen.insert(name) {
             ctx.var_names.push(name);
         }
     }
@@ -500,6 +610,10 @@ impl<'a> Parser<'a> {
     /// Early errors of a function's parameters and name, checked after its
     /// body so that a `"use strict"` directive there applies to them too.
     fn check_params(&self, name: Option<Atom>, params: &[Pattern], ctx: &FnCtx, kind: FuncKind) -> PResult<()> {
+        // Parameters are numbered, and counted, in 16 bits.
+        if u16::try_from(params.len()).is_err() {
+            return self.err("Too many parameters in function definition");
+        }
         let simple = params.iter().all(|p| p.name().is_some());
         if !simple && ctx.strict_directive {
             return self.err("Illegal use strict directive in function with non-simple parameters");
@@ -522,70 +636,111 @@ impl<'a> Parser<'a> {
             return self.err("Invalid function parameter");
         }
         if !simple || ctx.strict || ctx.is_generator || ctx.is_async || kind != FuncKind::Normal {
-            let mut seen = std::collections::HashSet::new();
-            if names.iter().any(|n| !seen.insert(*n)) {
+            let duplicate = if names.len() <= 8 {
+                names.iter().enumerate().any(|(i, n)| names[..i].contains(n))
+            } else {
+                let mut seen = FastHashSet::default();
+                names.iter().any(|n| !seen.insert(*n))
+            };
+            if duplicate {
                 return self.err("Duplicate parameter name");
             }
         }
         Ok(())
     }
 
-    /// Parameters and body of a function whose name, if any, is consumed;
-    /// its source text starts at byte `start`.
-    fn function(&mut self, name: Option<Atom>, kind: FuncKind, force_strict: bool, start: usize) -> PResult<FuncNodeId> {
-        let line = self.tok.line;
-        self.function_flags(name, kind, force_strict, false, false, line, start)
+    fn check_function(
+        &mut self,
+        id: FuncNodeId,
+        lexical: u8,
+        root: bool,
+        imports: &[ImportSpec],
+        site: Option<&DirectEvalSite>,
+    ) -> PResult<()> {
+        let names = early::check_function(&self.ast, id, self.atoms, lexical, root, imports, site)?;
+        let FuncCode::Parsed { free, .. } = &mut self.ast.funcs[id.0 as usize].code else { unreachable!() };
+        *free = names;
+        Ok(())
     }
 
+    fn has_skipped_since(&self, first: usize) -> bool {
+        self.ast.funcs[first..].iter().any(|f| matches!(f.code, FuncCode::Skipped(_)))
+    }
+
+    fn child_mode(&mut self, keep: bool) -> Mode {
+        match self.ctx().mode {
+            Mode::Full if !keep => Mode::Skim,
+            mode => mode,
+        }
+    }
+
+    /// The function's name or computed method key is already consumed.
     #[allow(clippy::too_many_arguments)]
     fn function_flags(
         &mut self,
         name: Option<Atom>,
         kind: FuncKind,
-        force_strict: bool,
+        form: Form,
         is_async: bool,
         is_generator: bool,
         line: u32,
         start: usize,
     ) -> PResult<FuncNodeId> {
-        let strict = force_strict || self.ctx().strict;
-        let super_prop = kind != FuncKind::Normal;
-        let (resume_at, resume_line) = (self.tok.start as u32, self.tok.line);
-        self.funcs.push(FnCtx { strict, is_async, is_generator, in_params: true, super_prop, ..Default::default() });
-        // `in` is an operator in parameter defaults, also in a `for (` head.
-        let saved_no_in = std::mem::replace(&mut self.no_in, false);
-        let params = self.expect_p(P::LParen).and_then(|_| self.params_to(false));
-        self.no_in = saved_no_in;
-        let params = params?;
-        let ctx = self.funcs.pop().unwrap();
-        let id = self.function_body(name, params, kind, ctx, line, start)?;
-        let flags = u8::from(strict) * crate::lazy::LP_STRICT | u8::from(name.is_some()) * crate::lazy::LP_OWN_NAME;
-        self.record_lazy_parse(id, resume_at, resume_line, line, flags);
-        Ok(id)
-    }
-
-    /// Records how function `id` is parsed again (`lazy.rs`).
-    fn record_lazy_parse(&mut self, id: FuncNodeId, resume_at: u32, resume_line: u32, line: u32, flags: u8) {
-        if self.record_lazy {
-            let flags = flags | u8::from(self.in_module) * crate::lazy::LP_MODULE;
-            self.ast.set_lazy_parse(id, crate::lazy::LazyParse { resume_at, resume_line, line, flags });
+        use crate::lazy::{LP_OWN_NAME, LP_STRICT};
+        if let Some(id) = self.seek_child(kind)? {
+            return Ok(id);
+        }
+        let block = matches!(form, Form::StaticBlock);
+        let strict = matches!(form, Form::Class | Form::StaticBlock) || self.ctx().strict;
+        let keep = block || matches!(kind, FuncKind::ClassConstructor | FuncKind::DerivedConstructor)
+            || matches!(form, Form::Expression { pife: true });
+        let mut mode = self.child_mode(keep);
+        let lexical = LC_IN_FUNCTION | u8::from(kind == FuncKind::DerivedConstructor) * LC_ALLOW_SUPER_CALL
+            | u8::from(block) * LC_CLASS_INITIALIZER
+            | u8::from(name.is_some() && matches!(form, Form::Expression { .. })) * LC_SELF_BINDING;
+        let flags = u8::from(strict) * LP_STRICT | u8::from(name.is_some()) * LP_OWN_NAME;
+        let head = FunctionStart {
+            mark: self.ast.mark(), start,
+            parse: LazyParse { resume_at: self.tok.start as u32, resume_line: self.tok.line, line, flags },
+        };
+        loop {
+            self.funcs.push(FnCtx {
+                strict, is_async, is_generator, mode, lexical, in_params: true,
+                super_prop: kind != FuncKind::Normal, in_initializer: block, await_reserved: block,
+                ..Default::default()
+            });
+            let params = if block {
+                Vec::new()
+            } else {
+                // `in` is an operator in defaults, including in a `for` head.
+                let saved = std::mem::replace(&mut self.no_in, false);
+                self.expect_p(P::LParen)?;
+                let params = self.params_to(false)?;
+                self.no_in = saved;
+                params
+            };
+            let ctx = self.funcs.pop().unwrap();
+            if let Some(id) = self.function_body(name, params, kind, ctx, head)? {
+                return Ok(id);
+            }
+            mode = Mode::Eager;
         }
     }
 
+    /// None means dynamic lookup requires a second, entirely eager parse.
     fn function_body(
         &mut self,
         name: Option<Atom>,
         params: Vec<Pattern>,
         kind: FuncKind,
         mut ctx: FnCtx,
-        line: u32,
-        start: usize,
-    ) -> PResult<FuncNodeId> {
+        head: FunctionStart,
+    ) -> PResult<Option<FuncNodeId>> {
         if self.cancelled() {
             return self.err("Deferred parse cancelled");
         }
         ctx.in_params = false;
-        let param_eval = std::mem::take(&mut ctx.has_direct_eval);
+        let param_eval = std::mem::take(&mut ctx.uses.has_direct_eval);
         self.funcs.push(ctx);
         let body = if kind == FuncKind::Arrow && !self.is_p(P::LBrace) {
             let line = self.tok.line;
@@ -607,42 +762,53 @@ impl<'a> Parser<'a> {
         };
         let ctx = self.funcs.pop().expect("function context");
         self.check_params(name, &params, &ctx, kind)?;
-        let mut uses_arguments = ctx.uses_arguments;
-        if kind == FuncKind::Arrow {
-            // `arguments` inside an arrow function is the enclosing function's.
-            self.ctx().uses_arguments |= uses_arguments;
-            self.ctx().captures_receiver |= ctx.reads_receiver || ctx.captures_receiver;
-            uses_arguments = false;
+        let dynamic = ctx.uses.dynamic || param_eval || ctx.uses.has_direct_eval;
+        self.ctx().uses.dynamic |= dynamic;
+        let retry = match ctx.mode {
+            Mode::Skim => dynamic && self.ctx().mode == Mode::Full,
+            Mode::Full => (param_eval || ctx.uses.has_direct_eval) && self.has_skipped_since(head.mark.funcs),
+            Mode::Eager => false,
+        };
+        if retry {
+            self.rewind(head.mark, head.parse.resume_at, head.parse.resume_line)?;
+            return Ok(None);
         }
+        let arrow = kind == FuncKind::Arrow;
+        let arrow_uses_arguments = arrow && ctx.uses.arguments != 0;
+        let arrow_captures_receiver = arrow && (ctx.uses.reads_receiver || ctx.uses.captures_receiver);
+        self.ctx().uses.arguments += u32::from(arrow_uses_arguments);
+        self.ctx().uses.captures_receiver |= arrow_captures_receiver;
         let id = self.ast.add_func(FuncNode {
             class_initializer: ctx.in_initializer,
             is_async: ctx.is_async,
             is_generator: ctx.is_generator,
             name,
-            params,
-            body,
+            code: FuncCode::new(params, body, ctx.var_names),
+            source: None,
             kind,
             strict: ctx.strict,
-            var_names: ctx.var_names,
-            uses_arguments,
+            uses_arguments: !arrow && ctx.uses.arguments != 0,
+            forwards_arguments: ctx.uses.forwards_arguments() && !param_eval,
             param_has_direct_eval: param_eval,
-            body_has_direct_eval: ctx.has_direct_eval,
-            captures_receiver: ctx.captures_receiver,
+            body_has_direct_eval: ctx.uses.has_direct_eval,
+            captures_receiver: ctx.uses.captures_receiver,
             implicit_super: false,
-            line,
+            line: head.parse.line,
         });
-        // The text is a span of the shared source: no copy per function.
-        if self.lx.source().is_char_boundary(start) && start <= self.prev_end {
-            self.ast.set_func_span(id, self.source_index, start, self.prev_end);
+        self.ast.set_func_span(id, self.source_index, head.start, self.prev_end);
+        self.check_function(id, ctx.lexical, false, &[], None)?;
+        if ctx.mode == Mode::Skim {
+            return Ok(Some(self.skim(id, head, ctx.lexical, arrow_uses_arguments, arrow_captures_receiver)));
         }
-        Ok(id)
+        Ok(Some(id))
     }
 }
 
 mod class;
+mod early;
 mod expr;
 mod lazy;
 mod module;
 mod stmt;
 pub(crate) use lazy::parse_lazy;
-pub use module::parse_module;
+pub use module::{parse_module, parse_module_with_lazy};

@@ -9,9 +9,9 @@
 //!     UsingInit(list)
 //!     try     { <init>; UsingAdd(list); bind ... the rest of the list }
 //!     finally {
-//!      L: PushCatch(H); DisposeNext(list) -> value, tag
-//!         tag 0: leave;  tag 2: Await;  Pop; PopTry; Jump L
-//!      H: DisposeMerge(kind, value); Jump L
+//!      L: try { DisposeNext(list) -> value, tag
+//!         tag 0: leave;  tag 2: Await;  Pop; Jump L }
+//!      H: catch: DisposeMerge(kind, value); Jump L
 //!     }
 //! ```
 //!
@@ -37,7 +37,7 @@ impl Compiler<'_> {
     /// the resources `body` added.
     pub(super) fn using_region(&mut self, body: impl FnOnce(&mut Self) -> CResult<()>) -> CResult<()> {
         let list = self.temp()?;
-        self.emit(Op::UsingInit(list));
+        self.emit(VOp::UsingInit(list));
         let at = self.finally_enter()?;
         let slot_mark = self.chain.next_slot();
         self.f().using.push(list);
@@ -54,13 +54,10 @@ impl Compiler<'_> {
 
     /// After the initializer of a `using` declaration: records the value on
     /// top of the stack, which stays there for the binding.
-    pub(super) fn using_add(&mut self, kind: VarKind) -> CResult<()> {
-        let Some(is_async) = kind.using() else { return Ok(()) };
-        let Some(&list) = self.f().using.last() else {
-            return self.err("A using declaration is not allowed here");
-        };
-        self.emit(Op::UsingAdd(list, is_async));
-        Ok(())
+    pub(super) fn using_add(&mut self, kind: VarKind) {
+        let Some(is_async) = kind.using() else { return };
+        let list = *self.f().using.last().expect("using declaration has a resource list");
+        self.emit(VOp::UsingAdd(list, is_async));
     }
 
     /// `for (using x = e; test; update) body`: the head's resources live for
@@ -86,31 +83,31 @@ impl Compiler<'_> {
     /// The finalizer of a `using` region. `kind` and `value` are the slots of
     /// the region's pending completion.
     fn dispose_loop(&mut self, list: u16, kind: u16, value: u16) {
+        debug_assert_eq!(value, kind + 1, "`DisposeMerge` reads the completion pair");
         let can_await = self.f().is_async;
         let start = self.here();
-        self.emit(Op::CheckFuel);
-        let handler = self.emit(Op::PushCatch(0));
-        self.emit(Op::DisposeNext(list));
-        self.emit(Op::Dup);
-        let finished = self.emit(Op::JumpIfFalse(0));
+        let handler = self.try_begin(Handler::Catch);
+        self.emit(VOp::DisposeNext(list));
+        self.emit(VOp::Dup);
+        let finished = self.emit(VOp::JumpIfFalse);
         if can_await {
-            self.emit(Op::PushI32(2));
-            self.emit(Op::StrictEq);
-            let no_await = self.emit(Op::JumpIfFalse(0));
-            self.emit(Op::Await);
+            self.emit(VOp::PushI32(2));
+            self.emit(VOp::Binary(BinOp::StrictEq));
+            let no_await = self.emit(VOp::JumpIfFalse);
+            self.emit(VOp::Await);
             self.patch(no_await);
         } else {
-            self.emit(Op::Pop);
+            self.emit(VOp::Pop);
         }
-        self.emit(Op::Pop);
-        self.emit(Op::PopTry);
-        self.emit(Op::Jump(start));
-        self.patch(handler);
-        self.emit(Op::DisposeMerge(kind, value));
-        self.emit(Op::Jump(start));
+        self.emit(VOp::Pop);
+        self.try_leave();
+        self.jump_back(start);
+        self.handler_here(handler);
+        self.emit(VOp::DisposeMerge(kind));
+        self.jump_back(start);
         self.patch(finished);
-        self.emit(Op::Pop);
-        self.emit(Op::Pop);
-        self.emit(Op::PopTry);
+        self.emit(VOp::Pop);
+        self.emit(VOp::Pop);
+        self.try_end();
     }
 }

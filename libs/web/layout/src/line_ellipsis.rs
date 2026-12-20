@@ -47,7 +47,7 @@ fn resolve_text_overflow_edges(style: &ComputedStyle, ltr: bool) -> (EdgeOverflo
         });
         if let (Some(left), Some(right)) = (edges.next(), edges.next()) { return (left, right); }
     }
-    let end = match bs.text_overflow {
+    let end = match bs.misc.text_overflow {
         TextOverflow::Clip => EdgeOverflow::Clip,
         TextOverflow::Ellipsis => bs.ext.as_deref().and_then(|e| e.text_overflow_str.as_deref())
             .map_or(EdgeOverflow::Ellipsis, |s| EdgeOverflow::String(s.into())),
@@ -58,7 +58,7 @@ fn resolve_text_overflow_edges(style: &ComputedStyle, ltr: bool) -> (EdgeOverflo
 pub(crate) fn clips_inline_axis(style: &ComputedStyle) -> bool {
     let bs = &style.box_style;
     let overflow = if style.inherited.writing_mode().is_vertical() { bs.overflow_y } else { bs.overflow_x };
-    bs.text_overflow == TextOverflow::Ellipsis && overflow != Overflow::Visible
+    bs.misc.text_overflow == TextOverflow::Ellipsis && overflow != Overflow::Visible
 }
 
 /// The advance marker `visual` draws at in a line of `block`. Paint shapes a marker's cursive
@@ -187,6 +187,8 @@ fn ellipsize(
         decoration: Default::default(),
         logical_idx: u32::MAX,
         rtl_visual: false,
+        combined: false,
+        trimmed: false,
     }));
     edge
 }

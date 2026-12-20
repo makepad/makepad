@@ -1,9 +1,9 @@
 #![forbid(unsafe_code)]
 
 //! Safe (`#![forbid(unsafe_code)]`) wrapper over `makepad-hal` sessions, command submission,
-//! synchronous pipeline/frame/readback/share waits, and `HalEvent::DeviceLost` propagation.
+//! ordered frame completion, deferred destruction, and `HalEvent::DeviceLost` propagation.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
@@ -12,14 +12,16 @@ use makepad_hal::codec::ArenaSink;
 use makepad_hal::events::HalEvent;
 use makepad_hal::types::{
     backend_id, dialect as hal_dialect, format as hal_fmt, info_flags, open_flags,
-    readback, target, Attr, BufferReadRange, Dispatch, FrameMeta, Id as HalId, OpenReq, Pass, Range, StrId, TextureCopyParams,
+    readback, target, Attr, BufferReadRange, ColorSlot, Dispatch, FrameMeta, Id as HalId, OpenReq, Pass, Range, StrId, TextureCopyParams,
 };
 use makepad_hal::{hal_open, hal_submit, HalInfo};
-use makepad_web_types::{GpuDeviceEvent, GpuError};
+use makepad_web_types::media::FrameLease;
+use makepad_web_types::{GpuDeviceEvent, GpuError, GpuFenceToken, GpuSurfaceLease};
 
 use crate::bind_state::{CopyBack, MergeBack};
 use crate::buffer::HeadlessBufferStore;
-use crate::pipeline::{PendingDispatch, PreparedDraw};
+use crate::host_frames::SurfaceRead;
+use crate::pipeline::{PendingDispatch, PreparedPass};
 
 /// Backend selection mode for `HalGpuBackend`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -51,7 +53,7 @@ fn headless_hal_info() -> HalInfo {
         backend: backend_id::HEADLESS,
         dialect: hal_dialect::NONE,
         flags: info_flags::WINDOW_BADGES,
-        formats: ((1u64 << hal_fmt::COUNT) - 1) | (1u64 << hal_fmt::RGBA8_SRGB),
+        formats: hal_fmt::all().fold(0, |bits, f| bits | 1u64 << f),
         msaa: 1,
         dpi: 1.0,
         max_texture: MAX_TEX,
@@ -68,7 +70,13 @@ fn backend_name_for(id: u32) -> &'static str {
         backend_id::VULKAN => "hal-vulkan",
         backend_id::D3D11 => "hal-d3d11",
         backend_id::GL => "hal-gl",
-        _ => "hal-headless",
+        backend_id::NVCHANNEL => "hal-nvchannel",
+        backend_id::AGX => "hal-agx",
+        backend_id::MALI => "hal-mali",
+        backend_id::AMD => "hal-amd",
+        backend_id::INTEL => "hal-intel",
+        backend_id::HEADLESS => "hal-headless",
+        _ => "hal-native",
     }
 }
 
@@ -173,25 +181,79 @@ enum SessionTransport {
     Headless(HeadlessBufferStore),
 }
 
+/// HAL copies the command and upload slices before returning. The three
+/// writers can therefore rotate even if a fourth pass arrives before the
+/// first FrameDone. Resources referenced by those passes live independently.
+pub const IN_FLIGHT_FRAMES: usize = 3;
+
+enum Retirement {
+    Buffer(HalId),
+    Texture(HalId),
+    Pipeline(HalId),
+    Presentation(GpuSurfaceLease),
+    Read(SurfaceRead),
+    Picture(FrameLease),
+    Signal(u64),
+}
+
+/// The HAL keeps the last generation even after a texture is gone.
+/// Reuse bounds its table by the concurrently held textures.
+#[derive(Default)]
+struct TextureIds {
+    live: Vec<u32>,
+    available: Vec<HalId>,
+}
+
+impl TextureIds {
+    fn take(&mut self) -> HalId {
+        if let Some(id) = self.available.pop() {
+            self.live[id.index as usize - 1] = id.gen;
+            return id;
+        }
+        self.live.push(1);
+        HalId::new(self.live.len() as u32, 1)
+    }
+
+    fn release(&mut self, id: HalId) -> bool {
+        let Some(index) = id.index.checked_sub(1) else { return false };
+        let Some(generation) = self.live.get_mut(index as usize) else { return false };
+        if *generation == 0 || *generation != id.gen { return false; }
+        *generation = 0;
+        if let Some(next) = id.gen.checked_add(1) {
+            self.available.push(HalId::new(id.index, next));
+        }
+        true
+    }
+}
+
 /// One isolated HAL session belonging to a `HalGpuDevice`.
 pub struct HalSession {
     info: HalInfo,
     pub writer: CmdWriter,
     transport: SessionTransport,
     next_buf: u32,
-    next_tex: u32,
+    textures: TextureIds,
     next_pipe: u32,
     next_req: u32,
     next_frame: u64,
     pub device_lost: Option<String>,
     pub pending_events: Vec<GpuDeviceEvent>,
-    ready_pipelines: HashMap<HalId, Result<(), String>>,
-    completed_frames: HashMap<u64, ()>,
+    // Registered until collected or destroyed. Replies may arrive in any order.
+    pending_pipelines: HashMap<HalId, Option<Result<(), String>>>,
+    staging: [CmdWriter; IN_FLIGHT_FRAMES - 1],
+    submitted: GpuFenceToken,
+    completed: GpuFenceToken,
+    retirements: VecDeque<(GpuFenceToken, Retirement)>,
+    transfers_pending: bool,
+    blocking_pumps: u64,
     shared_textures: HashMap<HalId, u64>,
+    /// The texture a share waits on, and whether the device gave it up instead of sharing it.
+    awaited_share: Option<(HalId, bool)>,
+    imported_textures: HashMap<HalId, bool>,
     readbacks: HashMap<u32, (u32, Vec<u8>)>,
     buffer_reads: HashMap<u32, (u32, Vec<Vec<u8>>)>,
     /// Writable storage views the prepared render pass writes: copied back into their
-    /// buffers once its frame completed, or merged where they overlap (see `draws`).
+    /// buffers in submission order, or merged where they overlap (see `draws`).
     render_copy_backs: Vec<CopyBack>,
     render_merges: Vec<MergeBack>,
 }
@@ -205,15 +267,22 @@ impl HalSession {
             writer: CmdWriter::new(info.session),
             transport,
             next_buf: 1,
-            next_tex: 1,
+            textures: TextureIds::default(),
             next_pipe: 1,
             next_req: 1,
             next_frame: 1,
             device_lost: None,
             pending_events: Vec::new(),
-            ready_pipelines: HashMap::new(),
-            completed_frames: HashMap::new(),
+            pending_pipelines: HashMap::new(),
+            staging: std::array::from_fn(|_| CmdWriter::new(info.session)),
+            submitted: GpuFenceToken(0),
+            completed: GpuFenceToken(0),
+            retirements: VecDeque::new(),
+            transfers_pending: false,
+            blocking_pumps: 0,
             shared_textures: HashMap::new(),
+            awaited_share: None,
+            imported_textures: HashMap::new(),
             readbacks: HashMap::new(),
             buffer_reads: HashMap::new(),
             render_copy_backs: Vec::new(),
@@ -245,9 +314,13 @@ impl HalSession {
     }
 
     pub fn alloc_texture_id(&mut self) -> HalId {
-        let idx = self.next_tex;
-        self.next_tex = self.next_tex.wrapping_add(1).max(1);
-        HalId::new(idx, 1)
+        self.textures.take()
+    }
+
+    /// The surface broker already submitted the destroys on the owning
+    /// session after the last compositor reader released its lease.
+    pub(crate) fn recycle_destroyed_textures(&mut self, ids: &mut Vec<HalId>) {
+        for id in ids.drain(..) { self.textures.release(id); }
     }
 
     pub fn alloc_pipeline_id(&mut self) -> HalId {
@@ -283,24 +356,37 @@ impl HalSession {
         let SessionTransport::GlobalHal(events) = &mut self.transport else { return };
         let device_lost = &mut self.device_lost;
         let pending_events = &mut self.pending_events;
-        let ready_pipelines = &mut self.ready_pipelines;
-        let completed_frames = &mut self.completed_frames;
+        let pending_pipelines = &mut self.pending_pipelines;
+        let completed = &mut self.completed;
+        self.blocking_pumps += u64::from(timeout_ns != 0);
         let shared_textures = &mut self.shared_textures;
+        let awaited_share = &mut self.awaited_share;
+        let imported_textures = &mut self.imported_textures;
         let readbacks = &mut self.readbacks;
         let buffer_reads = &mut self.buffer_reads;
 
         events.pump_hal_events(timeout_ns, |_, ev, held| match ev {
-            HalEvent::PipelineReady { pipeline } => { ready_pipelines.insert(pipeline, Ok(())); }
+            HalEvent::PipelineReady { pipeline } => {
+                if let Some(slot) = pending_pipelines.get_mut(&pipeline) { *slot = Some(Ok(())); }
+            }
             HalEvent::PipelineFailed { pipeline, log } => {
-                ready_pipelines.insert(pipeline, Err(String::from_utf8_lossy(log).into_owned()));
+                if let Some(slot) = pending_pipelines.get_mut(&pipeline) {
+                    *slot = Some(Err(String::from_utf8_lossy(log).into_owned()));
+                }
             }
             HalEvent::PipelineLayoutFailed { log, .. } => {
                 pending_events.push(GpuDeviceEvent::ValidationError(
                     String::from_utf8_lossy(log).into_owned(),
                 ));
             }
-            HalEvent::FrameDone { frame, .. } => { completed_frames.insert(frame, ()); }
+            // HAL retires frames in submission order, including dropped frames.
+            HalEvent::FrameDone { frame, .. } => { completed.0 = completed.0.max(frame); }
             HalEvent::TextureShared { texture, handle } => { shared_textures.insert(texture, handle); }
+            // A texture the device could not make as asked is evicted rather than shared.
+            HalEvent::TextureEvicted { texture } => {
+                if let Some((id, gone)) = awaited_share { *gone |= *id == texture; }
+            }
+            HalEvent::TextureImported { texture, ok } => { imported_textures.insert(texture, ok); }
             HalEvent::Readback { req, status, .. } => {
                 let bytes = held.first().map(|h| h.to_vec()).unwrap_or_default();
                 readbacks.insert(req, (status, bytes));
@@ -310,7 +396,7 @@ impl HalSession {
                 buffer_reads.insert(req, (status, slices));
             }
             HalEvent::DeviceLost { generation, .. } => {
-                let reason = format!("HAL GPU device lost (generation {generation})");
+                let reason = format!("The GPU device was lost (generation {generation})");
                 if device_lost.is_none() {
                     *device_lost = Some(reason.clone());
                     pending_events.push(GpuDeviceEvent::DeviceLost { reason });
@@ -318,6 +404,43 @@ impl HalSession {
             }
             _ => {}
         });
+        let queued = self.writer.len();
+        while self.retirements.front().is_some_and(|(fence, _)| *fence <= self.completed) {
+            let (_, entry) = self.retirements.pop_front().unwrap();
+            self.release(entry);
+        }
+        // A poll can be the last operation on an idle device.
+        if self.writer.len() > queued { self.flush(); }
+    }
+
+    pub fn poll_completed_fence(&mut self) -> GpuFenceToken {
+        self.pump(0);
+        self.completed
+    }
+
+    /// The number of HAL event requests that permitted the driver to block.
+    pub fn blocking_pumps(&self) -> u64 { self.blocking_pumps }
+
+    fn release(&mut self, entry: Retirement) {
+        match entry {
+            Retirement::Buffer(id) => self.writer.buffer_destroy(id),
+            Retirement::Texture(id) => {
+                if self.textures.release(id) { self.writer.texture_destroy(id); }
+            }
+            Retirement::Pipeline(id) => self.writer.pipeline_destroy(id),
+            Retirement::Presentation(lease) => drop(lease),
+            Retirement::Read(read) => drop(read),
+            Retirement::Picture(lease) => drop(lease),
+            Retirement::Signal(fence_id) => self.pending_events.push(GpuDeviceEvent::SubmissionComplete { fence_id }),
+        }
+    }
+
+    fn retire(&mut self, entry: Retirement) {
+        if self.submitted <= self.completed {
+            self.release(entry);
+        } else {
+            self.retirements.push_back((self.submitted, entry));
+        }
     }
 
     fn wait_until<T>(&mut self, label: &str, mut check: impl FnMut(&mut Self) -> Option<T>) -> Result<T, GpuError> {
@@ -330,7 +453,7 @@ impl HalSession {
                 return Ok(val);
             }
             if Instant::now() >= deadline {
-                return Err(GpuError::ContextLost(format!("timed out waiting for HAL {label}")));
+                return Err(GpuError::ContextLost(format!("timed out waiting for the GPU: {label}")));
             }
             self.pump(2_000_000);
         }
@@ -350,7 +473,7 @@ impl HalSession {
     pub fn update_buffer(&mut self, id: HalId, offset: u64, data: &[u8]) {
         if !data.is_empty() {
             match &mut self.transport {
-                SessionTransport::GlobalHal(_) => self.writer.buffer_update(id, offset, data),
+                SessionTransport::GlobalHal(_) => { self.transfers_pending = true; self.writer.buffer_update(id, offset, data); }
                 SessionTransport::Headless(store) => store.update(id, offset, data),
             }
         }
@@ -359,7 +482,7 @@ impl HalSession {
     pub fn clear_buffer(&mut self, id: HalId, offset: u64, len: u64) {
         if len > 0 {
             match &mut self.transport {
-                SessionTransport::GlobalHal(_) => self.writer.buffer_clear(id, offset, len),
+                SessionTransport::GlobalHal(_) => { self.transfers_pending = true; self.writer.buffer_clear(id, offset, len); }
                 SessionTransport::Headless(store) => store.clear(id, offset, len),
             }
         }
@@ -368,7 +491,7 @@ impl HalSession {
     pub fn copy_buffer(&mut self, src: HalId, dst: HalId, src_off: u64, dst_off: u64, len: u64) {
         if len > 0 {
             match &mut self.transport {
-                SessionTransport::GlobalHal(_) => self.writer.buffer_copy(src, dst, src_off, dst_off, len),
+                SessionTransport::GlobalHal(_) => { self.transfers_pending = true; self.writer.buffer_copy(src, dst, src_off, dst_off, len); }
                 SessionTransport::Headless(store) => store.copy(src, dst, src_off, dst_off, len),
             }
         }
@@ -376,7 +499,10 @@ impl HalSession {
 
     pub fn destroy_buffer(&mut self, id: HalId) {
         match &mut self.transport {
-            SessionTransport::GlobalHal(_) => self.writer.buffer_destroy(id),
+            SessionTransport::GlobalHal(_) => {
+                self.seal_transfers();
+                self.retire(Retirement::Buffer(id));
+            }
             SessionTransport::Headless(store) => store.destroy(id),
         }
     }
@@ -391,8 +517,16 @@ impl HalSession {
 
     pub fn update_texture(&mut self, id: HalId, mip: u16, rect: [u32; 4], layer: u32, data: &[u8]) {
         if !data.is_empty() && matches!(self.transport, SessionTransport::GlobalHal(_)) {
+            self.transfers_pending = true;
             self.writer.texture_update(id, mip, rect, layer, data);
         }
+    }
+
+    pub fn update_stencil_plane(&mut self, id: HalId, mip: u32, rect: [u32; 4], layer: u32, data: &[u8]) -> bool {
+        if self.info.flags & info_flags::STENCIL_PLANE_UPLOAD == 0 { return false; }
+        self.transfers_pending = true;
+        self.writer.texture_update_stencil(id, mip as u16, rect, layer, data);
+        true
     }
 
     /// A subresource upload: array layer `layer` of level `mip`, or for a volume slice `layer`
@@ -401,72 +535,214 @@ impl HalSession {
         if !volume || mip > 0 {
             self.update_texture(id, mip as u16, rect, layer, data);
         } else if !data.is_empty() && matches!(self.transport, SessionTransport::GlobalHal(_)) {
+            self.transfers_pending = true;
             self.writer.texture_update_3d_owned(id, rect, [layer as u16, 1], data.to_vec());
         }
     }
 
     pub fn copy_texture(&mut self, src: HalId, dst: HalId, params: TextureCopyParams) {
         if matches!(self.transport, SessionTransport::GlobalHal(_)) {
+            self.transfers_pending = true;
             self.writer.texture_copy_params(src, dst, params);
         }
     }
 
     pub fn generate_mips(&mut self, id: HalId) {
         if matches!(self.transport, SessionTransport::GlobalHal(_)) {
+            self.transfers_pending = true;
             self.writer.texture_generate_mips(id);
         }
     }
 
     pub fn destroy_texture(&mut self, id: HalId) {
         if matches!(self.transport, SessionTransport::GlobalHal(_)) {
-            self.writer.texture_destroy(id);
+            self.seal_transfers();
+            self.retire(Retirement::Texture(id));
+        } else {
+            self.textures.release(id);
         }
     }
 
     pub fn create_pipeline_sync(&mut self, dialect: u32, blob: &[u8]) -> Result<HalId, GpuError> {
+        let id = self.begin_pipeline(dialect, blob);
+        if let Err(e) = self.finish_pipeline(id) {
+            self.destroy_pipeline(id);
+            return Err(e);
+        }
+        Ok(id)
+    }
+
+    pub(crate) fn begin_pipeline(&mut self, dialect: u32, blob: &[u8]) -> HalId {
         let id = self.alloc_pipeline_id();
         if matches!(self.transport, SessionTransport::Headless(_)) {
-            return Ok(id);
+            return id;
         }
+        self.pending_pipelines.insert(id, None);
         self.writer.pipeline_create(id, dialect, Attr::default(), blob);
         self.flush();
-        let res = self.wait_until("pipeline compile", |s| s.ready_pipelines.remove(&id))?;
+        id
+    }
+
+    pub(crate) fn finish_pipeline(&mut self, id: HalId) -> Result<(), GpuError> {
+        if !self.pending_pipelines.contains_key(&id) { return Ok(()); }
+        let res = self.wait_until("pipeline compile", |s| s.pending_pipelines.get_mut(&id)?.take())?;
+        self.pending_pipelines.remove(&id);
         match res {
-            Ok(()) => Ok(id),
-            Err(log) => Err(GpuError::ShaderCompile(log)),
+            Ok(()) => Ok(()),
+            // the driver's text names the backend: it is for this process's log, not for the page
+            Err(log) => {
+                eprintln!("[web-gpu] pipeline failed: {log}");
+                Err(GpuError::ShaderCompile("the GPU driver refused the pipeline".into()))
+            }
         }
     }
 
     pub fn destroy_pipeline(&mut self, id: HalId) {
+        self.pending_pipelines.remove(&id);
         if matches!(self.transport, SessionTransport::GlobalHal(_)) {
+            self.retire(Retirement::Pipeline(id));
+        }
+    }
+
+    pub(crate) fn submit_frame(&mut self, frame_id: u64) {
+        self.flush();
+        self.submitted = GpuFenceToken(frame_id);
+        self.transfers_pending = false;
+        if matches!(self.transport, SessionTransport::Headless(_)) {
+            self.completed = self.submitted;
+            return;
+        }
+        let next = ((frame_id - 1) % self.staging.len() as u64) as usize;
+        std::mem::swap(&mut self.writer, &mut self.staging[next]);
+    }
+
+    /// A transfer outside a render or compute packet has no FrameDone of
+    /// its own. Only add a marker when a lifetime or signal depends on it.
+    fn seal_transfers(&mut self) {
+        if !self.transfers_pending { return; }
+        let frame = self.next_frame_id();
+        self.writer.frame_begin(frame, FrameMeta::default());
+        self.writer.frame_end(HalId::NONE, target::COMPUTE);
+        self.submit_frame(frame);
+    }
+
+    pub(crate) fn signal_fence(&mut self, id: u64) {
+        self.seal_transfers();
+        self.retire(Retirement::Signal(id));
+    }
+
+    pub(crate) fn retain_presentation(&mut self, lease: GpuSurfaceLease) {
+        self.seal_transfers();
+        // The global HAL orders this session's write before a later UI
+        // submission. Keep a second pin for early consumer drops. Producer
+        // serials and UI submission serials belong to different queues.
+        self.retire(Retirement::Presentation(lease));
+    }
+
+    /// Keeps a reader of another producer's frame until the work submitted so far, which
+    /// samples it, has completed.
+    pub(crate) fn retain_read(&mut self, read: SurfaceRead) {
+        self.seal_transfers();
+        self.retire(Retirement::Read(read));
+    }
+
+    pub(crate) fn retain_picture(&mut self, lease: FrameLease) {
+        self.seal_transfers();
+        self.retire(Retirement::Picture(lease));
+    }
+
+    /// Readers this queue still holds for work the GPU has not completed.
+    pub(crate) fn pending_reads(&self) -> usize {
+        self.retirements.iter().filter(|(_, entry)| matches!(entry, Retirement::Read(_) | Retirement::Picture(_))).count()
+    }
+
+    /// A lost device completes nothing more: nothing of it reads a leased frame again.
+    pub(crate) fn release_reads(&mut self) {
+        self.retirements.retain(|(_, entry)| !matches!(entry, Retirement::Read(_) | Retirement::Picture(_)));
+    }
+
+    /// Once the producer is gone, no slot can be reused. Native HAL
+    /// teardown orders the last destroy commands behind all submitted
+    /// work. Drop producer pins here, before a surviving reader takes the
+    /// session, so the session cannot own a reader of its own broker.
+    pub(crate) fn detach_producer(&mut self) {
+        for (id, _) in self.pending_pipelines.drain() {
             self.writer.pipeline_destroy(id);
         }
-    }
-
-    pub fn wait_frame(&mut self, frame_id: u64) -> Result<(), GpuError> {
-        self.flush();
-        if matches!(self.transport, SessionTransport::Headless(_)) {
-            return Ok(());
+        while let Some((_, entry)) = self.retirements.pop_front() {
+            if !matches!(entry, Retirement::Signal(_)) { self.release(entry); }
         }
-        self.wait_until("frame completion", |s| s.completed_frames.remove(&frame_id))
+        self.flush();
     }
 
-    pub fn share_texture(&mut self, id: HalId) -> Result<u64, GpuError> {
+    pub fn begin_texture_readback(&mut self, id: HalId, rect: [u32; 4]) -> u32 {
+        let req = self.next_req_id();
         if matches!(self.transport, SessionTransport::Headless(_)) {
-            return Ok(0);
+            self.readbacks.insert(req, (readback::NO_RASTER, Vec::new()));
+        } else {
+            self.writer.texture_readback(id, req, rect);
+            self.flush();
+        }
+        req
+    }
+
+    pub fn poll_texture_readback(&mut self, req: u32) -> Result<Option<(u32, Vec<u8>)>, GpuError> {
+        self.poll_completed_fence();
+        if let Some(reason) = &self.device_lost { return Err(GpuError::ContextLost(reason.clone())); }
+        match self.readbacks.remove(&req) {
+            Some((readback::DEVICE_LOST, _)) => Err(GpuError::ContextLost("device lost during texture readback".into())),
+            result => Ok(result),
+        }
+    }
+
+    /// The handle another session imports the texture by (zero: none, as headless). `None`
+    /// when the device could not make the texture shareable and gave it up.
+    pub fn share_texture(&mut self, id: HalId) -> Result<Option<u64>, GpuError> {
+        if matches!(self.transport, SessionTransport::Headless(_)) {
+            return Ok(Some(0));
         }
         self.writer.texture_share(id);
+        self.awaited_share = Some((id, false));
         self.flush();
-        self.wait_until("texture share", |s| s.shared_textures.remove(&id))
+        let answer = self.wait_until("texture share", |s| match s.shared_textures.remove(&id) {
+            Some(handle) => Some(Some(handle)),
+            None => (s.awaited_share == Some((id, true))).then_some(None),
+        });
+        self.awaited_share = None;
+        // A failed shared allocation is already gone on the device.
+        if matches!(answer, Ok(None)) { self.textures.release(id); }
+        answer
+    }
+
+    /// A texture over an image the host owns (`texture_handle::*`). The handle stays in this
+    /// process; a headless session has nothing behind the id.
+    pub(crate) fn import_texture(&mut self, handle: u64, kind: u32) -> Result<HalId, GpuError> {
+        self.import_textures(handle, [kind]).map(|[id]| id)
+    }
+
+    /// One round trip for all the planes, including the case in which only
+    /// one of them can be imported. Never leave a partial picture installed.
+    pub(crate) fn import_textures<const N: usize>(&mut self, handle: u64, kinds: [u32; N]) -> Result<[HalId; N], GpuError> {
+        let ids = kinds.map(|_| self.alloc_texture_id());
+        if matches!(self.transport, SessionTransport::Headless(_)) {
+            return Ok(ids);
+        }
+        for (id, kind) in ids.into_iter().zip(kinds) { self.writer.texture_import(id, handle, kind); }
+        self.flush();
+        self.wait_until("texture import", |s| ids.iter().all(|id| s.imported_textures.contains_key(id)).then_some(()))?;
+        let imported = ids.map(|id| self.imported_textures.remove(&id) == Some(true));
+        if imported.iter().all(|&ok| ok) { return Ok(ids); }
+        for (id, ok) in ids.into_iter().zip(imported) {
+            if ok { self.destroy_texture(id); } else { self.textures.release(id); }
+        }
+        Err(GpuError::Unsupported("the GPU cannot sample the host surface".into()))
     }
 
     pub fn readback_texture(&mut self, id: HalId, rect: [u32; 4]) -> Result<(u32, Vec<u8>), GpuError> {
-        if matches!(self.transport, SessionTransport::Headless(_)) {
-            return Ok((readback::NO_RASTER, Vec::new()));
-        }
-        let req = self.next_req_id();
-        self.writer.texture_readback(id, req, rect);
-        self.flush();
+        let req = self.begin_texture_readback(id, rect);
+        if let Some(result) = self.poll_texture_readback(req)? { return Ok(result); }
+        // A WebGL typed-array readPixels must return populated bytes on the
+        // calling site thread. Only this readback depends on its reply.
         let (status, bytes) = self.wait_until("texture readback", |s| s.readbacks.remove(&req))?;
         if status == readback::DEVICE_LOST {
             return Err(GpuError::ContextLost("device lost during texture readback".into()));
@@ -489,17 +765,18 @@ impl HalSession {
             return Err(GpuError::ContextLost("device lost during buffer readback".into()));
         }
         if status != readback::OK || slices.is_empty() {
-            return Err(GpuError::Validation(format!("HAL buffer readback failed (status {status})")));
+            return Err(GpuError::Validation(format!("buffer readback failed (status {status})")));
         }
         Ok(slices.remove(0))
     }
 
-    /// Encodes and submits a validated render pass frame and waits for completion.
+    /// Encodes and submits a validated render pass frame.
     pub fn submit_render_pass_frame(
         &mut self,
         pass: Pass,
+        colors: &[ColorSlot],
         primary_target: HalId,
-        prepared: Vec<PreparedDraw>,
+        mut prepared: PreparedPass<'_>,
     ) -> Result<(), GpuError> {
         let copy_backs = std::mem::take(&mut self.render_copy_backs);
         let merges = std::mem::take(&mut self.render_merges);
@@ -507,38 +784,7 @@ impl HalSession {
             self.writer.clear();
             return Ok(());
         }
-        let frame_id = self.next_frame_id();
-        self.writer.frame_begin(frame_id, FrameMeta::default());
-        self.writer.pass(pass);
-        for mut pd in prepared {
-            if !pd.textures.is_empty() {
-                pd.draw.tex = self.writer.put_ids(&pd.textures);
-            }
-            if !pd.storage.is_empty() {
-                pd.draw.storage_buffers = self.writer.put_ids(&pd.storage);
-            }
-            if let Some(range) = pd.inst_range {
-                pd.draw.inst_ranges = self.writer.put_pairs(&[range]);
-            }
-            for (slot, bytes) in &pd.inline_uniforms {
-                if (*slot as usize) < 4 && !bytes.is_empty() {
-                    pd.draw.uniforms[*slot as usize] = self.writer.put_uniform_bytes(bytes);
-                }
-            }
-            if let Some(mut ext) = pd.ext {
-                if pd.ubufs_extra.iter().any(|u| !u.is_none()) {
-                    ext.ubufs_extra = self.writer.put_ids(&pd.ubufs_extra);
-                }
-                if !pd.samplers.is_empty() {
-                    ext.samplers = self.writer.put_items(&pd.samplers);
-                }
-                self.writer.draw_ext(pd.draw, ext);
-            } else {
-                self.writer.draw(pd.draw);
-            }
-        }
-        self.writer.frame_end(primary_target, target::TEXTURE);
-        self.wait_frame(frame_id)?;
+        self.submit_draws(pass, colors, primary_target, &mut prepared)?;
         for c in copy_backs {
             self.copy_buffer(c.view, c.dst, 0, c.offset, c.len);
         }
@@ -548,7 +794,53 @@ impl HalSession {
         Ok(())
     }
 
-    /// Encodes and submits a validated compute pass frame and waits for completion.
+    fn submit_draws(&mut self, mut pass: Pass, colors: &[ColorSlot], primary_target: HalId, prepared: &mut PreparedPass<'_>) -> Result<(), GpuError> {
+        let frame_id = self.next_frame_id();
+        self.writer.frame_begin(frame_id, FrameMeta::default());
+        self.writer.put_pass_colors(&mut pass, colors);
+        let data = &mut prepared.bindings;
+        if !data.texture_mips.is_empty() {
+            let ranges: Vec<_> = prepared.draws.iter().map(|d| {
+                let r = self.writer.put_pairs(&data.texture_mips[d.binds.texture_mips.clone()]);
+                [r.off, r.len]
+            }).collect();
+            pass.texture_mip_ranges = self.writer.put_pairs(&ranges);
+        }
+        self.writer.pass(pass);
+        for pd in &mut prepared.draws {
+            let b = &pd.binds;
+            if !b.textures.is_empty() {
+                pd.draw.tex = self.writer.put_ids(&data.textures[b.textures.clone()]);
+            }
+            if !b.storage.is_empty() {
+                pd.draw.storage_buffers = self.writer.put_ids(&data.storage[b.storage.clone()]);
+            }
+            if let Some(range) = pd.inst_range {
+                pd.draw.inst_ranges = self.writer.put_pairs(&[range]);
+            }
+            for (slot, bytes) in pd.inline_uniforms(data) {
+                if (*slot as usize) < 4 && !bytes.is_empty() {
+                    pd.draw.uniforms[*slot as usize] = self.writer.put_uniform_bytes(bytes);
+                }
+            }
+            if let Some(mut ext) = pd.ext {
+                if b.ubufs[4..].iter().any(|u| !u.is_none()) {
+                    ext.ubufs_extra = self.writer.put_ids(&b.ubufs[4..]);
+                }
+                if !b.samplers.is_empty() {
+                    ext.samplers = self.writer.put_items(&data.samplers[b.samplers.clone()]);
+                }
+                self.writer.draw_ext(pd.draw, ext);
+            } else {
+                self.writer.draw(pd.draw);
+            }
+        }
+        self.writer.frame_end(primary_target, target::TEXTURE);
+        self.submit_frame(frame_id);
+        Ok(())
+    }
+
+    /// Encodes and submits a validated compute pass frame.
     pub fn submit_compute_pass_frame(
         &mut self,
         dispatches: Vec<PendingDispatch>,
@@ -583,15 +875,54 @@ impl HalSession {
         self.writer
             .compute_pass(StrId::default(), StrId::default(), &hal_dispatches);
         self.writer.frame_end(HalId::NONE, target::COMPUTE);
-        self.wait_frame(frame_id)
+        self.submit_frame(frame_id);
+        Ok(())
+    }
+}
+
+impl HalSession {
+    pub fn close(&mut self) {
+        if matches!(self.transport, SessionTransport::GlobalHal(_)) && self.info.session != 0 {
+            self.writer.quit();
+            self.flush();
+        }
+        self.transport = SessionTransport::Headless(HeadlessBufferStore::default());
     }
 }
 
 impl Drop for HalSession {
     fn drop(&mut self) {
-        if matches!(self.transport, SessionTransport::GlobalHal(_)) && self.info.session != 0 {
-            self.writer.quit();
-            self.flush();
-        }
+        self.close();
     }
+}
+
+#[test]
+fn texture_slots_are_reused_only_after_retirement_and_with_fresh_generations() {
+    let mut session = HalSession::new_headless(headless_hal_info());
+    session.submitted = GpuFenceToken(1);
+    let first = session.alloc_texture_id();
+    session.retire(Retirement::Texture(first));
+    let second = session.alloc_texture_id();
+    assert_ne!(first.index, second.index);
+    let (fence, entry) = session.retirements.pop_front().unwrap();
+    session.completed = fence;
+    session.release(entry);
+    let mut current = session.alloc_texture_id();
+    assert_eq!(current.index, first.index);
+    assert!(current.gen > first.gen);
+    assert!(!session.textures.release(first));
+    for _ in 0..1000 {
+        session.retire(Retirement::Texture(current));
+        assert!(!session.textures.release(current));
+        let next = session.alloc_texture_id();
+        assert_eq!(next.index, first.index);
+        assert_eq!(next.gen, current.gen + 1);
+        current = next;
+    }
+    assert_eq!(session.textures.live.len(), 2);
+    assert!(session.textures.release(second));
+    session.textures.live[current.index as usize - 1] = u32::MAX;
+    assert!(session.textures.release(HalId::new(current.index, u32::MAX)));
+    assert_eq!(session.alloc_texture_id().index, second.index);
+    assert_ne!(session.alloc_texture_id().index, current.index);
 }

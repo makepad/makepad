@@ -1,9 +1,9 @@
 //! Colours: hex, named and system colours and the colour functions.
 #![forbid(unsafe_code)]
 
-use crate::calc::{parse_calc, CalcUnit, CalcVal};
+use crate::calc::{clean_f64, parse_calc, CalcUnit, CalcVal};
 use crate::tokenizer::{tokenize, Token};
-use crate::values::{split_commas, split_components, LengthCtx};
+use crate::values::{only_component, split_commas, split_components, LengthCtx};
 use makepad_web_types::Color;
 
 fn hex_digit(b: u8) -> Option<u8> {
@@ -34,10 +34,6 @@ pub(crate) enum ColorArg {
     /// Degrees.
     Angle(f64),
     None,
-}
-
-fn clean_f64(v: f32) -> f64 {
-    if v.is_finite() { format!("{v}").parse::<f64>().unwrap_or(f64::from(v)) } else { f64::from(v) }
 }
 
 impl ColorArg {
@@ -76,38 +72,92 @@ impl ColorArg {
     }
 }
 
-/// The three channels and alpha of a colour function (CSS Color 4 §5):
-/// the legacy comma form (`legacy` names its channel types) or the modern
-/// space form with an optional `/ alpha`.
+pub(crate) fn color_function(name: &str) -> &str {
+    match name {
+        "rgba" => "rgb",
+        "hsla" => "hsl",
+        other => other,
+    }
+}
+
+/// CSS Color 4 percentage bases and ranges in the author-facing channel units.
+#[derive(Clone, Copy)]
+pub(crate) enum Channel {
+    Unbounded(f64),
+    Bounded(f64),
+    Nonnegative(f64),
+    Hue,
+}
+
+impl Channel {
+    pub(crate) fn for_function(name: &str) -> Option<[Self; 3]> {
+        use Channel::*;
+        Some(match name {
+            "rgb" => [Bounded(255.0); 3],
+            "hsl" => [Hue, Nonnegative(100.0), Unbounded(100.0)],
+            "hwb" => [Hue, Unbounded(100.0), Unbounded(100.0)],
+            "color" => [Unbounded(1.0); 3],
+            "lab" => [Bounded(100.0), Unbounded(125.0), Unbounded(125.0)],
+            "lch" => [Bounded(100.0), Nonnegative(150.0), Hue],
+            "oklab" => [Bounded(1.0), Unbounded(0.4), Unbounded(0.4)],
+            "oklch" => [Bounded(1.0), Nonnegative(0.4), Hue],
+            _ => return None,
+        })
+    }
+
+    pub(crate) fn percentage_base(self) -> Option<f64> {
+        match self {
+            Self::Hue => None,
+            Self::Unbounded(v) | Self::Bounded(v) | Self::Nonnegative(v) => Some(v),
+        }
+    }
+
+    pub(crate) fn normalize(self, v: f64) -> f64 {
+        if v.is_nan() { return f64::NAN; }
+        match self {
+            Self::Hue if !v.is_finite() => 0.0,
+            Self::Hue => v.rem_euclid(360.0),
+            Self::Bounded(hi) => v.clamp(0.0, hi),
+            Self::Nonnegative(_) => v.max(0.0),
+            Self::Unbounded(_) => v,
+        }
+    }
+}
+
+/// CSS Color 4 §5. Legacy comma syntax has a fourth argument for alpha.
+/// Space-separated and relative colors use an optional slash followed by alpha.
+pub(crate) fn channel_tokens<'a>(
+    parts: &[&'a [Token]],
+    commas: bool,
+) -> Option<([&'a [Token]; 3], Option<&'a [Token]>)> {
+    match parts {
+        [a, b, c] => Some(([*a, *b, *c], None)),
+        [a, b, c, alpha] if commas => Some(([*a, *b, *c], Some(*alpha))),
+        [a, b, c, [Token::Delim('/')], alpha] if !commas => Some(([*a, *b, *c], Some(*alpha))),
+        _ => None,
+    }
+}
+
 pub(crate) fn color_args(args: &[Token], name: &str) -> Option<([ColorArg; 3], Option<ColorArg>)> {
     use ColorArg as A;
-    let parts = split_commas(args);
-    let (comps, alpha, legacy): (Vec<&[Token]>, Option<&[Token]>, bool) = if parts.len() > 1 {
-        if !(3..=4).contains(&parts.len()) || !matches!(name, "rgb" | "rgba" | "hsl" | "hsla") {
+    let mut parts = split_commas(args);
+    let legacy = parts.len() > 1;
+    let ([x, y, z], alpha) = if legacy {
+        if !(3..=4).contains(&parts.len()) || !matches!(name, "rgb" | "hsl") {
             return None;
         }
-        let mut one = Vec::new();
-        for p in &parts {
-            match split_components(p).as_slice() {
-                [c] => one.push(*c),
-                _ => return None,
-            }
+        for part in &mut parts {
+            *part = only_component(part)?;
         }
-        let alpha = one.get(3).copied();
-        one.truncate(3);
-        (one, alpha, true)
+        channel_tokens(&parts, true)?
     } else {
-        match split_components(args).as_slice() {
-            [a, b, c] => (vec![*a, *b, *c], None, false),
-            [a, b, c, [Token::Delim('/')], al] => (vec![*a, *b, *c], Some(*al), false),
-            _ => return None,
-        }
+        channel_tokens(&split_components(args), false)?
     };
-    let mut ch = [A::None; 3];
-    for (slot, c) in ch.iter_mut().zip(&comps) {
-        *slot = A::of(c)?;
-    }
-    let alpha = alpha.map(A::of).map_or(Some(None), |a| a.map(Some))?;
+    let ch = [A::of(x)?, A::of(y)?, A::of(z)?];
+    let alpha = match alpha {
+        Some(a) => Some(A::of(a)?),
+        None => None,
+    };
     let hue_ok = |a: A| matches!(a, A::Number(_) | A::Angle(_)) || (!legacy && a == A::None);
     let ok = |a: A, num: bool, pct: bool| match a {
         A::Number(_) => num,
@@ -116,12 +166,12 @@ pub(crate) fn color_args(args: &[Token], name: &str) -> Option<([ColorArg; 3], O
         A::None => !legacy,
     };
     let valid = match name {
-        "rgb" | "rgba" if legacy => {
+        "rgb" if legacy => {
             let pct = matches!(ch[0], A::Percent(_));
             ch.iter().all(|a| ok(*a, !pct, pct))
         }
-        "rgb" | "rgba" => ch.iter().all(|a| ok(*a, true, true)),
-        "hsl" | "hsla" | "hwb" => hue_ok(ch[0]) && ch[1..].iter().all(|a| ok(*a, !legacy, true)),
+        "rgb" => ch.iter().all(|a| ok(*a, true, true)),
+        "hsl" | "hwb" => hue_ok(ch[0]) && ch[1..].iter().all(|a| ok(*a, !legacy, true)),
         "oklch" | "lch" => ch[..2].iter().all(|a| ok(*a, true, true)) && hue_ok(ch[2]),
         "oklab" | "lab" | "color" => ch.iter().all(|a| ok(*a, true, true)),
         _ => false,
@@ -302,6 +352,16 @@ impl From<Color> for ColorValue {
 }
 
 impl ColorValue {
+    /// CSS Color 4 §4.4.1. Allow for token rounding at the inclusive boundary.
+    pub(crate) fn powerless_polar_hue(self) -> bool {
+        let chroma = self.channels[1];
+        match self.space {
+            Space::Lch => chroma <= 0.0015 + 1e-9,
+            Space::Oklch => chroma <= 0.000004 + 1e-12,
+            _ => false,
+        }
+    }
+
     pub(crate) fn new(space: Space, channels: Channels, alpha: f64) -> Self {
         Self { space, channels: channels.map(or_zero), missing: channels.map(f64::is_nan), alpha }
     }
@@ -326,10 +386,10 @@ impl ColorValue {
             Linear => transform(&LINEAR_TO_XYZ, c),
             D65 => c, D50 => transform(&D50_TO_D65, c),
             Lab | Lch => transform(&D50_TO_D65, lab_to_d50(if self.space == Lch {
-                if c[1] <= 0.0015 + 1e-9 { [c[0], 0.0, 0.0] } else { cartesian(c) }
+                if self.powerless_polar_hue() { [c[0], 0.0, 0.0] } else { cartesian(c) }
             } else { c })),
             Oklab | Oklch => oklab_to_xyz(if self.space == Oklch {
-                if c[1] <= 0.000004 + 1e-12 { [c[0], 0.0, 0.0] } else { cartesian(c) }
+                if self.powerless_polar_hue() { [c[0], 0.0, 0.0] } else { cartesian(c) }
             } else { c }),
         };
         match target {
@@ -407,12 +467,7 @@ impl HueMethod {
 
 /// Parses a colour from CSS text (`currentcolor` is black).
 pub fn parse_color_str(s: &str) -> Option<Color> {
-    let tokens = tokenize(s);
-    let comps = split_components(&tokens);
-    match comps.as_slice() {
-        [one] => parse_color(one, Color::BLACK),
-        _ => None,
-    }
+    parse_color(only_component(&tokenize(s))?, Color::BLACK)
 }
 
 /// The entry of `name`, compared without case, in a table sorted by lowercase name.
@@ -453,6 +508,16 @@ pub(crate) fn color_keyword(index: u16) -> &'static str {
 
 pub(crate) fn named_color_ctx(name: &str, dark_mode: bool) -> Option<Color> {
     let find_sys = |n: &str| lookup(SYSTEM_COLORS, n).map(|(light, dark)| if dark_mode { dark } else { light });
+    if let Some(accent) = crate::values::unit_extras().accent {
+        if name.eq_ignore_ascii_case("accentcolor") { return Some(accent); }
+        if name.eq_ignore_ascii_case("accentcolortext") {
+            // Keep the system's paired foreground for the system accent.
+            let rgb = u32::from_be_bytes([0, accent.r, accent.g, accent.b]);
+            if accent.a != 255 || Some(rgb) != find_sys("accentcolor") {
+                return Some(crate::color_rcs::contrast_color(crate::color_rcs::ParsedColor::from_legacy_rgba(accent)));
+            }
+        }
+    }
     let v = lookup(NAMED_COLORS, name)
         .or_else(|| find_sys(name))
         .or_else(|| find_sys(lookup(DEPRECATED_SYSTEM_COLORS, name)?))?;
@@ -700,6 +765,29 @@ mod tests {
             "color(srgb 0 0 0 / 1rad)", "color(display-p3 1 2)"] {
             assert_eq!(parse_color_str(css), None, "{css}");
         }
+    }
+
+    #[test]
+    fn relative_color_channels_keep_units_and_missing_values() {
+        use crate::color_rcs::{parse_parsed_color, SerialSpace};
+        let ctx = ColorCtx { current: Color::BLACK, dark_mode: false };
+        let parse = |css: &str| parse_parsed_color(&tokenize(css), ctx).unwrap();
+        for (css, space, expected) in [
+            ("rgba(from red calc(r * 2) 25% 0)", SerialSpace::Srgb, [2.0, 0.25, 0.0]),
+            ("color(from color(xyz .1 .2 .3) xyz z y x)", SerialSpace::XyzD65, [0.3, 0.2, 0.1]),
+            ("lab(from red 25% 100% -100%)", SerialSpace::Lab, [25.0, 125.0, -125.0]),
+            ("oklch(from red 125% 50% 1.5turn)", SerialSpace::Oklch, [1.0, 0.2, 180.0]),
+        ] {
+            let parsed = parse(css);
+            assert_eq!(parsed.serial_space, space, "{css}");
+            for (v, value) in parsed.serial_ch.into_iter().zip(expected) {
+                assert!((v - value).abs() < 1e-6, "{css}: {v} vs {value}");
+            }
+        }
+        let missing = parse("hsla(from red h s none / 50%)");
+        assert_eq!(missing.serial_space, SerialSpace::Hsl);
+        assert_eq!(missing.serial_missing, [false, false, true]);
+        assert_eq!(missing.value.alpha, 0.5);
     }
 
     #[test]

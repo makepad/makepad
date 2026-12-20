@@ -9,6 +9,7 @@
 #![forbid(unsafe_code)]
 
 use crate::native_chrome_ux::{classify_url_security, http_host, PageSecurity};
+use crate::media_perm::PromptChoice;
 use crate::native_backend::NativeBackend;
 use crate::tabs::TabId;
 use makepad_web_renderer::wt::rtc::{MediaDeviceKind, PermissionScope};
@@ -222,6 +223,8 @@ impl NativeBackend {
             self.mark_changed();
             return;
         }
+        // A request that waits was made under the decisions the reset takes back.
+        if command == SitePermsCommand::ResetAll { self.respond_media_permission(cx, surface, id, PromptChoice::Dismiss); }
         let Some(perms) = self.site_perms(id) else { return };
         let changes: Vec<(PermKind, PermState)> = perms.rows.iter().filter_map(|&(kind, state)| match command {
             SitePermsCommand::Press(k) if k == kind => pressed(kind, state).map(|to| (kind, to)),

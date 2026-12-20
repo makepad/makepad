@@ -10,3 +10,6 @@ makepad-svg = { path = "../../svg" }
 makepad-web-types = { path = "../types" }
 makepad-web-css = { path = "../css" }
 makepad-web-layout = { path = "../layout" }
+harfrust = { version = "0.13.3", path = "../../harfrust" }
+ttf-parser = { version = "0.24.1", path = "../../ttf-parser", features = ["gvar-alloc"] }
+unicode-properties = { path = "../../unicode/unicode-properties" }

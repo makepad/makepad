@@ -1,10 +1,11 @@
 //! `AudioBufferSourceNode`: the W3C "playback of AudioBuffer contents" algorithm with sub-sample
 //! accurate start/stop, grain durations, and loops entered and wrapped in either direction.
 
+use crate::detmath::DetMath;
 use crate::buffer::{AudioBufferData, AudioBus};
-use crate::param::{AudioParamState, AutomationRate};
+use crate::param::{AudioParamState, AutomationRate, CurveSink};
 use crate::sched::{time_to_frame, Schedule, Window};
-use crate::{AudioError, RENDER_QUANTUM_FRAMES as Q};
+use crate::{Refusal, RENDER_QUANTUM_FRAMES as Q};
 use std::sync::Arc;
 
 /// W3C `AudioBufferSourceNode` DSP state.
@@ -47,32 +48,31 @@ impl AudioBufferSourceState {
         }
     }
 
+    /// Set the buffer once, or take it away. Answers the one before; a second one comes back.
     pub fn set_buffer(
         &mut self,
         buffer: Option<Arc<AudioBufferData>>,
-    ) -> Result<Option<Arc<AudioBufferData>>, AudioError> {
-        if self.buffer.is_some() && buffer.is_some() {
-            return Err(AudioError::InvalidState(
-                "AudioBufferSourceNode buffer can only be set once".into(),
-            ));
+    ) -> Result<Option<Arc<AudioBufferData>>, Arc<AudioBufferData>> {
+        match buffer {
+            Some(second) if self.buffer.is_some() => Err(second),
+            buffer => Ok(std::mem::replace(&mut self.buffer, buffer)),
         }
-        Ok(std::mem::replace(&mut self.buffer, buffer))
     }
 
-    pub fn start(&mut self, when: f64, offset: Option<f64>, duration: Option<f64>) -> Result<(), AudioError> {
+    pub fn start(&mut self, when: f64, offset: Option<f64>, duration: Option<f64>) -> Result<(), Refusal> {
         if offset.is_some_and(|o| !o.is_finite() || o < 0.0) {
-            return Err(AudioError::Range("start offset must be >= 0".into()));
+            return Err(Refusal::Range("start offset must be >= 0"));
         }
         if duration.is_some_and(|d| !d.is_finite() || d < 0.0) {
-            return Err(AudioError::Range("start duration must be >= 0".into()));
+            return Err(Refusal::Range("start duration must be >= 0"));
         }
-        self.sched.start(when, "AudioBufferSourceNode")?;
+        self.sched.start(when)?;
         self.offset = offset.unwrap_or(0.0);
         self.duration = duration;
         Ok(())
     }
 
-    pub fn stop(&mut self, when: f64) -> Result<(), AudioError> {
+    pub fn stop(&mut self, when: f64) -> Result<(), Refusal> {
         self.sched.stop(when)
     }
 
@@ -100,15 +100,16 @@ impl AudioBufferSourceState {
         &mut self,
         start_frame: u64,
         sample_rate: f32,
-        rate_mod: Option<&[f32; Q]>,
-        detune_mod: Option<&[f32; Q]>,
+        rate_mod: Option<&[f32]>,
+        detune_mod: Option<&[f32]>,
         out: &mut AudioBus,
-        retire_curve: &mut impl FnMut(Arc<[f32]>),
+        retire_curve: &mut impl CurveSink,
     ) -> bool {
         let mut rate_buf = [1.0f32; Q];
         let mut detune_buf = [0.0f32; Q];
-        self.playback_rate.compute_quantum(start_frame, sample_rate, rate_mod, &mut rate_buf, retire_curve);
-        self.detune.compute_quantum(start_frame, sample_rate, detune_mod, &mut detune_buf, retire_curve);
+        let n = out.frames();
+        self.playback_rate.compute_quantum(start_frame, sample_rate, rate_mod, &mut rate_buf[..n], retire_curve);
+        self.detune.compute_quantum(start_frame, sample_rate, detune_mod, &mut detune_buf[..n], retire_curve);
         out.silence(1);
         let sr = sample_rate as f64;
         // A source started without a buffer ends at once, before its start time, and a buffer
@@ -117,9 +118,9 @@ impl AudioBufferSourceState {
             self.sched.finish();
             return self.sched.finish_quantum(false, false);
         }
-        let Some(window) = self.sched.window(start_frame, sr) else { return false };
+        let Some(window) = self.sched.window(start_frame, sr, n) else { return false };
         let Some(buf) = self.buffer.take() else { return false };
-        let rate = rate_buf[0] as f64 * (detune_buf[0] as f64 / 1200.0).exp2();
+        let rate = rate_buf[0] as f64 * (detune_buf[0] as f64 / 1200.0).det_exp2();
         let played = self.render(&buf, window, rate * buf.sample_rate() as f64 / sr, out);
         self.buffer = Some(buf);
         self.sched.finish_quantum(played, window.stops)
